@@ -44,6 +44,25 @@ impl ActiveRequest<TextGenerationDefinition> {
         }
     }
 
+    /// PD: the decode side takes over a handed-off request — its KV pull has
+    /// landed and it enters decode. The client sees the prefill's first token
+    /// only now, because it streams from the decode (vLLM's disaggregated proxy
+    /// discards the prefill's output; SGLang's decode emits the token the
+    /// prefill sent along). So the first-token time moves here: TTFT includes
+    /// the prefill-to-decode gap and TPOT does not. The prefill end stays in
+    /// the stage log as the start of `pending:kv_pull`.
+    pub fn record_decode_takeover(&mut self, now: Time) {
+        debug_assert_eq!(
+            self.progress.output_tokens_emitted, 1,
+            "a decode takes over after the prefill's first token"
+        );
+        self.telemetry.first_output_time = Some(now);
+        self.telemetry.last_output_time = Some(now);
+        if let Some(first) = self.telemetry.output_times.first_mut() {
+            *first = now;
+        }
+    }
+
     pub fn record_token(&mut self, now: Time, log_tokens: bool) {
         self.progress.output_tokens_emitted += 1;
         self.telemetry.last_output_time = Some(now);

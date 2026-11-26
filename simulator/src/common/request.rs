@@ -448,6 +448,24 @@ mod tests {
     }
 
     #[test]
+    fn a_decode_takeover_moves_the_first_token_and_keeps_the_count() {
+        let request = text_request(RequestId(0), 8, 3, Time::ZERO);
+        let mut record = ActiveRequest::from_request(request);
+        record.record_first_token(Time::from_ms(1.0), true);
+
+        record.record_decode_takeover(Time::from_ms(5.0));
+        record.record_token(Time::from_ms(6.0), true);
+
+        assert_eq!(record.progress.output_tokens_emitted, 2);
+        assert_eq!(record.telemetry.first_output_time, Some(Time::from_ms(5.0)));
+        assert_eq!(record.telemetry.last_output_time, Some(Time::from_ms(6.0)));
+        assert_eq!(
+            record.telemetry.output_times,
+            vec![Time::from_ms(5.0), Time::from_ms(6.0)]
+        );
+    }
+
+    #[test]
     fn reserved_slots_do_not_create_arrived_requests() {
         let mut store = RequestStore::new();
         store.reserve_slots(2);

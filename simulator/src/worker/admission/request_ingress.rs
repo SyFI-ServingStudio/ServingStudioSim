@@ -23,7 +23,8 @@
 //! of the slices its stages hold, sized by the sender
 //! (`KvSource::Slices`, `kv/shared/handoff_bytes.rs`). A head that does not fit stops only its
 //! own rank. At the first formation at or after the pull lands it enters
-//! decode with the prefill's first token already emitted, and the prefill
+//! decode with the prefill's first token already emitted, which the client
+//! sees only now (`record_decode_takeover`), and the prefill
 //! instance is told (`PullComplete`) that it may release the source KV. As with
 //! vLLM's KV connector, pulls start and land on scheduling steps: the shell
 //! forms a batch at each step boundary, and only then does this run. Several
@@ -273,6 +274,7 @@ impl HandoffIngress {
                 let record = &mut store[request];
                 context.stamp_stage(record, pull.pull_end, PdStage::PendingDecode as u16);
                 context.stamp_stage(record, now, PdStage::Decode as u16);
+                record.record_decode_takeover(now);
                 record
                     .request
                     .definition
