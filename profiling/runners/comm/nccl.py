@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import graph_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -122,10 +123,11 @@ def _broadcast_per_rank_batch(
     rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank. Per size: check bit-exact delivery of the
-    root's buffer once (outside timing), then time ``rep`` back-to-back broadcasts
-    on every rank and keep the slowest rank's mean (the root's send can retire
-    before the last receiver has its copy)."""
-    del world_size
+    root's buffer once (outside timing), then time the broadcast under CUDA-graph
+    replay (``_graph``) and keep the slowest rank's mean (the root's send can
+    retire before the last receiver has its copy). Graph replay keeps the eager
+    host launch cost (14-26 us per call, varying run to run) out of small sizes."""
+    del world_size, warmup, rep
     try:
         import torch
         import torch.distributed as dist
@@ -155,23 +157,7 @@ def _broadcast_per_rank_batch(
                     )
                 del expected
 
-            for _ in range(warmup):
-                dist.broadcast(tensor, src=0)
-            torch.cuda.synchronize()
-
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                dist.broadcast(tensor, src=0)
-            end.record()
-            torch.cuda.synchronize()
-            slowest = torch.tensor(
-                [start.elapsed_time(end) / rep], dtype=torch.float64, device="cuda"
-            )
-            dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-            time_ms = float(slowest.item())
+            time_ms = graph_time_ms(torch, lambda t=tensor: dist.broadcast(t, src=0), actual_bytes)
 
             del tensor, raw
             torch.cuda.empty_cache()

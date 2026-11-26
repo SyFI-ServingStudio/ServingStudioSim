@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from profiling.kernels.row_scatter_gather import spec_error
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import graph_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -78,7 +79,7 @@ def _per_rank_batch(
     warmup: int,
     rep: int,
 ) -> list[dict] | None:
-    del world_size
+    del world_size, warmup, rep
     try:
         import torch
         import torch.distributed as dist
@@ -125,27 +126,13 @@ def _per_rank_batch(
                 raise KernelLaunchFailed("gather delivered wrong rows to the root")
             del blocks
 
-            for _ in range(warmup):
-                _call(dist, ops)
-            torch.cuda.synchronize()
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                _call(dist, ops)
-            end.record()
-            torch.cuda.synchronize()
-            slowest = torch.tensor(
-                [start.elapsed_time(end) / rep], dtype=torch.float64, device="cuda"
-            )
-            dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-            time_ms = float(slowest.item())
+            moved = total * hidden * 2
+            run_once = (lambda ops=ops: _call(dist, ops)) if ops else None
+            time_ms = graph_time_ms(torch, run_once, moved)
             del ops, root_buf, own_buf
             torch.cuda.empty_cache()
 
             seconds = time_ms / 1e3
-            moved = total * hidden * 2
             gbps = moved / seconds / 1e9 if seconds > 0 else 0.0
             results.append({"time_ms": time_ms, "algbw_gbps": gbps, "busbw_gbps": gbps})
     except RuntimeError as exc:

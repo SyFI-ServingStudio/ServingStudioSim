@@ -22,7 +22,7 @@
 use crate::common::Fabric;
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
-use crate::timing::kernels::engine::{register_kernel, KernelSpec};
+use crate::timing::kernels::engine::{register_kernel, KernelSpec, OffGrid};
 use crate::timing::sweep::{Coords, SweepGrid};
 use crate::timing::{Dim, KernelConfig, SweepCoords};
 
@@ -145,6 +145,20 @@ impl KernelSpec for RowScatterGatherSpec {
         CacheKind::Cache2DLinear(Extrapolation::Weighted)
     }
 
+    /// Past the total axis the transfer is bandwidth-bound: hold the edge
+    /// cell's achieved bandwidth at the same imbalance. The weighted fit's total
+    /// slope mixes the one-peer rows (one link) into equal splits (seven links)
+    /// and over-predicted 1.5-1.8x at 1.5-2x the grid. The bytes are the
+    /// profiler's own count, `sum(peer_tokens) · hidden · 2`.
+    fn off_grid(
+        config: &Self::Config,
+        input: &Self::Input,
+        _backend: &'static str,
+    ) -> OffGrid<Self::Input> {
+        let total: u64 = input.peer_tokens.iter().map(|&t| u64::from(t)).sum();
+        OffGrid::Bandwidth(total as f64 * config.hidden_size.get() as f64 * 2.0)
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -240,6 +254,19 @@ mod tests {
             canonical_peer_tokens(7, 1024, 7.0),
             vec![1024, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    /// Beyond the grid the bytes must be the profiler's count (all peer rows at
+    /// bf16), or holding the edge bandwidth scales the wrong quantity.
+    #[test]
+    fn off_grid_holds_bandwidth_over_all_peer_bytes() {
+        let input = RowScatterGatherKernelInput {
+            peer_tokens: vec![2000, 0, 3000, 1000, 2000, 2000, 2000],
+        };
+        match RowScatterGatherSpec::off_grid(&cfg(), &input, "nccl") {
+            OffGrid::Bandwidth(bytes) => assert_eq!(bytes, 12000.0 * 4096.0 * 2.0),
+            _ => panic!("expected the edge-bandwidth policy"),
+        }
     }
 
     /// Payload fields must equal Python `RowScatterGatherArgs` plus backend.

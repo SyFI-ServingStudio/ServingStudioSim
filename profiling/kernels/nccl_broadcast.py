@@ -67,11 +67,11 @@ DOC = KernelDoc(
         "The fabric label keys the result but does not select links.",
     ),
     method=(
-        "Wall time between two CUDA events around repeated calls. Each size runs 50 "
-        "warm-up broadcasts, a barrier, then 100 timed calls back to back in the "
-        "same live process group; the slowest GPU's mean per call is kept. Every "
-        "size is first checked bit for bit: every GPU must hold the root's buffer. "
-        "Energy is not measured for collectives."
+        "Every size is first checked bit for bit: every GPU must hold the root's buffer. "
+        "Then 20 eager warm-up calls, 4 to 100 calls captured in one CUDA graph and "
+        "replayed 20 times back to back; CUDA-event time per call on each GPU, the "
+        "slowest GPU kept. Replay keeps host launch cost out of small sizes. Energy is "
+        "not measured for collectives."
     ),
     reference=None,
 )
