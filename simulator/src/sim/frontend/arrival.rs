@@ -32,6 +32,16 @@ pub struct SchedulingDeclaration {
     pub priority: i32,
 }
 
+/// Cross-session edges a row declares through the `dependency` tag, still in
+/// source request ids; `dependency::ReleaseDependencies` resolves them once the
+/// whole trace is loaded (a `depends_on` may name a later row).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeclaredDependency {
+    pub spawned_by: Option<String>,
+    pub spawn_wait: Time,
+    pub depends_on: Vec<String>,
+}
+
 /// One parsed row with a statically known request definition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduledRequest<Definition: RequestDefinition> {
@@ -39,6 +49,8 @@ pub struct ScheduledRequest<Definition: RequestDefinition> {
     pub slo: SloContract,
     pub scheduling: SchedulingDeclaration,
     pub definition: Definition,
+    /// Boxed: only rows of a trace declaring the `dependency` tag carry one.
+    pub dependency: Option<Box<DeclaredDependency>>,
 }
 
 impl<Definition: RequestDefinition> ScheduledRequest<Definition> {
