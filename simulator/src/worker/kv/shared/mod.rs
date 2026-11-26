@@ -14,6 +14,8 @@
 //!   peak-occupancy projection.
 //! - [`request_ledger`] — the request-keyed side tables (placement, promised,
 //!   held, resolved prefill context) and their per-partition sums.
+//! - [`phase_switch_kv`] — a phase-switched server's TP-prefill replica and
+//!   KDA-state gather beside the owner's charge.
 //! - [`prefix_cache`] — the evictable retained-session tier and its four
 //!   replacement policies.
 //! - [`prefix_cache_journal`] — turning cache mutations into logged events.
@@ -30,6 +32,7 @@ pub(crate) mod balanced_retention;
 pub(crate) mod handoff_bytes;
 pub(crate) mod kv_accounting;
 pub(crate) mod kv_cache_report;
+pub(crate) mod phase_switch_kv;
 pub(crate) mod prefix_cache;
 pub(crate) mod prefix_cache_journal;
 pub(crate) mod request_ledger;

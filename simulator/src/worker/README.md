@@ -535,7 +535,11 @@ default; the PD decode recipe ignores both. Rules: `doc/detailed_design/L5.md`
 every partition, and `speculative` takes a shared prefill budget
 (`prefill_budget_scope: shared`) and an optional decode-starvation bound
 (`admission/phase_switch.rs`). The phase-switched arch
-`glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2` requires the policy.
+`glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2` requires the policy,
+full-footprint admission and the copy-engine keys; its store charges each
+prefilling prompt's TP replica on every partition, binds the decode owner at
+the final chunk, and holds decode until the KDA gather lands
+(`kv/shared/phase_switch_kv.rs`; L5.md §4).
 
 KV admission is a separate selector component (`kv_admission_policy`), shared
 by `chunked_prefill` and `speculative`:

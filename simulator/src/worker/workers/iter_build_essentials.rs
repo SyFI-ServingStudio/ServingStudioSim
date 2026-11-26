@@ -211,12 +211,13 @@ pub(super) fn prepare_iter_build_essentials(
         }
     }
 
-    let sampler = KvSampler::open_opt(
+    let sampler = KvSampler::open_opt_with_replica(
         cost_log_dir.as_deref(),
         pool_tag,
         id,
         num_partitions,
         config.kv_log_stride,
+        config.phase_switch_kv.is_some(),
     );
     // Every iter-family worker evaluates one whole iteration, so its manifest is
     // the degenerate single-`iter` document.

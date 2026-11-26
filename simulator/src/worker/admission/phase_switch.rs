@@ -11,7 +11,9 @@
 //! `decode_starvation` of simulated time. Without either knob prefill always
 //! wins, as SGLang's non-mixed scheduler does.
 
-use crate::common::Time;
+use crate::common::{RequestId, Time};
+
+use super::placement::{LoadBalance, PartitionLoad};
 
 /// Resolved knobs; the default changes nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -62,6 +64,92 @@ impl DecodeStarvation {
         } else {
             *self = Self::default();
         }
+    }
+}
+
+/// A phase-switched server's TP prefill on the admission side: the owner a
+/// prompt binds to at its final chunk, and the copy-engine queue of KDA
+/// gathers between prefill end and decode (`kv::shared::phase_switch_kv`).
+#[derive(Debug)]
+pub(crate) struct TpPrefill {
+    /// The selector's `dp_placement`, choosing among the ranks that fit.
+    owner_balance: LoadBalance,
+    /// When the worker's copy engine finishes its last queued gather (FIFO).
+    copy_free_at: Time,
+    /// Gathers in flight, in landing order.
+    gathers: Vec<TpGather>,
+    /// A pass that formed nothing while gathers ran: the next is due when
+    /// the first lands.
+    idle_until: Option<Time>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TpGather {
+    pub(crate) lands: Time,
+    pub(crate) request: RequestId,
+    pub(crate) owner: u16,
+    pub(crate) remaining_output_tokens: u32,
+}
+
+impl TpPrefill {
+    pub(crate) fn new(owner_balance: LoadBalance) -> Self {
+        Self {
+            owner_balance,
+            copy_free_at: Time::ZERO,
+            gathers: Vec::new(),
+            idle_until: None,
+        }
+    }
+
+    /// The owner among the ranks `fits` admits, by `loads`; `None` when none.
+    pub(crate) fn choose_owner(&mut self, loads: &[PartitionLoad], fits: &[bool]) -> Option<u16> {
+        self.owner_balance
+            .choose_among(loads, fits)
+            .map(|owner| owner as u16)
+    }
+
+    /// Queue `request`'s gather of `copy` behind the copy engine's backlog.
+    pub(crate) fn start_gather(
+        &mut self,
+        request: RequestId,
+        owner: u16,
+        remaining_output_tokens: u32,
+        copy: Time,
+        now: Time,
+    ) {
+        let lands = self.copy_free_at.max(now) + copy;
+        self.copy_free_at = lands;
+        self.gathers.push(TpGather {
+            lands,
+            request,
+            owner,
+            remaining_output_tokens,
+        });
+    }
+
+    /// Gathers landed by `now`, in landing order.
+    pub(crate) fn take_landed(&mut self, now: Time) -> Vec<TpGather> {
+        self.idle_until = None;
+        let landed = self.gathers.partition_point(|gather| gather.lands <= now);
+        self.gathers.drain(..landed).collect()
+    }
+
+    pub(crate) fn next_landing(&self) -> Option<Time> {
+        self.gathers.first().map(|gather| gather.lands)
+    }
+
+    /// A pass formed nothing: wait for the next landing.
+    pub(crate) fn idle_on_gathers(&mut self) {
+        self.idle_until = self.next_landing();
+    }
+
+    pub(crate) fn idle_until(&self) -> Option<Time> {
+        self.idle_until
+    }
+
+    /// Drop a cancelled request's gather; the store releases its charges.
+    pub(crate) fn cancel(&mut self, request: RequestId) {
+        self.gathers.retain(|gather| gather.request != request);
     }
 }
 

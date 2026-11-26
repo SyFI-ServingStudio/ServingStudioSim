@@ -98,6 +98,45 @@ impl LoadBalance {
     }
 }
 
+impl LoadBalance {
+    /// [`Self::choose_by_load`] restricted to the partitions `eligible`
+    /// admits; `None` when it admits none.
+    pub(crate) fn choose_among(
+        &mut self,
+        loads: &[PartitionLoad],
+        eligible: &[bool],
+    ) -> Option<usize> {
+        let num_partitions = eligible.len();
+        let (start, by_load) = match *self {
+            Self::Single => return eligible.first().copied().unwrap_or(false).then_some(0),
+            Self::RoundRobin { next } => (next as usize % num_partitions, false),
+            Self::LeastLoaded { next } => (next as usize % num_partitions, true),
+        };
+        let mut best: Option<(usize, f64)> = None;
+        for offset in 0..num_partitions {
+            let partition = (start + offset) % num_partitions;
+            if !eligible[partition] {
+                continue;
+            }
+            if !by_load {
+                best = Some((partition, 0.0));
+                break;
+            }
+            let score = loads[partition].vllm_score();
+            if best.is_none_or(|(_, best_score)| score < best_score) {
+                best = Some((partition, score));
+            }
+        }
+        let (chosen, _) = best?;
+        match self {
+            Self::RoundRobin { next } => *next = ((chosen + 1) % num_partitions) as u16,
+            Self::LeastLoaded { next } => *next = ((start + 1) % num_partitions) as u16,
+            Self::Single => {}
+        }
+        Some(chosen)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +214,22 @@ mod tests {
         assert_eq!(placement.choose_by_load(&loads), 1);
         assert!(!placement.needs_load());
         assert!(LoadBalance::LeastLoaded { next: 0 }.needs_load());
+    }
+
+    #[test]
+    fn choose_among_skips_ranks_that_do_not_fit() {
+        let loads = [load(0, 0, 0.0), load(0, 5, 0.0), load(0, 1, 0.0)];
+        let mut least = LoadBalance::LeastLoaded { next: 0 };
+        assert_eq!(least.choose_among(&loads, &[false, true, true]), Some(2));
+        assert_eq!(least.choose_among(&loads, &[false, false, false]), None);
+        let mut round_robin = LoadBalance::RoundRobin { next: 0 };
+        assert_eq!(
+            round_robin.choose_among(&loads, &[false, true, true]),
+            Some(1)
+        );
+        assert_eq!(
+            round_robin.choose_among(&loads, &[true, true, false]),
+            Some(0)
+        );
     }
 }

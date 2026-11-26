@@ -65,7 +65,7 @@ use crate::worker::types::IterBatchPlan;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
-use super::phase_switch::{DecodeStarvation, PhaseSwitchConfig};
+use super::phase_switch::{DecodeStarvation, PhaseSwitchConfig, TpPrefill};
 use super::policy::{ForceSchedule, QueueAccess, Queued};
 use super::prefill_delayer::{PrefillDelayer, RankFacts, RankOutcome};
 use super::prefill_rank::{PrefillRank, Rank};
@@ -163,6 +163,10 @@ pub struct ChunkedPrefillAdmission<
     phase_switch: PhaseSwitchConfig,
     /// Prefill iterations live decode has waited through.
     starvation: DecodeStarvation,
+    /// TP prefill over every partition with late owner binding and KDA
+    /// gathers (a phase-switched store); `None`: each prompt prefills on its
+    /// partition.
+    tp: Option<TpPrefill>,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -273,6 +277,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             formed_iterations: 0,
             phase_switch: PhaseSwitchConfig::default(),
             starvation: DecodeStarvation::default(),
+            tp: None,
         }
     }
 
@@ -310,6 +315,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             formed_iterations: self.formed_iterations,
             phase_switch: self.phase_switch,
             starvation: self.starvation,
+            tp: self.tp,
         }
     }
 }
@@ -393,6 +399,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         partition: u16,
         reprocessed: bool,
         completed: &mut Vec<RequestId>,
+        tp: Option<&mut TpPrefill>,
         now: Time,
     ) {
         {
@@ -423,13 +430,67 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 .target_output_tokens
                 .saturating_sub(record.progress.output_tokens_emitted)
         };
+        let complete = context.requests.borrow()[request].is_complete();
+        if let Some(tp) = tp {
+            // A TP prefill's replicas go; a decoding request waits for its
+            // KDA gather before it joins decode.
+            if let Some(copy) = kv_store.finish_tp_prefill(request, partition) {
+                if !complete {
+                    tp.start_gather(request, partition, remaining_output_tokens, copy, now);
+                    return;
+                }
+            }
+        }
         kv_store.finish_chunked_prefill(request, partition, remaining_output_tokens);
-        if context.requests.borrow()[request].is_complete() {
+        if complete {
             completed.push(request);
         }
     }
 
     /// Gate fresh admission with SGLang's prefill delayer.
+    /// Prefill every prompt under TP over all partitions: a prompt binds to
+    /// its decode owner (chosen by `owner_balance` among the ranks that fit)
+    /// at its final chunk and enters decode once its KDA gather lands. Needs
+    /// a phase-switched store and full-footprint admission.
+    pub(crate) fn with_tp_prefill(mut self, owner_balance: LoadBalance) -> Self {
+        assert!(
+            self.bounded_config().is_none(),
+            "TP prefill reserves full footprints"
+        );
+        self.tp = Some(TpPrefill::new(owner_balance));
+        self
+    }
+
+    /// Bind `request`'s final chunk to an owner that fits its decode
+    /// footprint; `None` when no rank fits yet.
+    fn bind_tp_owner<K: ChunkedPrefillKv>(
+        tp: &mut TpPrefill,
+        kv_store: &mut K,
+        request: RequestId,
+        post_prefill_context_tokens: u32,
+        remaining_output_tokens: u32,
+    ) -> Option<u16> {
+        let footprint = kv_store.footprint(
+            request,
+            post_prefill_context_tokens,
+            remaining_output_tokens,
+        );
+        let partitions = kv_store.num_partitions() as u16;
+        let fits: Vec<bool> = (0..partitions)
+            .map(|partition| kv_store.tp_owner_fits(request, partition, &footprint))
+            .collect();
+        let loads: Vec<PartitionLoad> = (0..partitions)
+            .map(|partition| PartitionLoad {
+                waiting: 0,
+                running: kv_store.status_active(partition),
+                kv_usage: kv_store.kv_usage(partition),
+            })
+            .collect();
+        let owner = tp.choose_owner(&loads, &fits)?;
+        kv_store.bind_tp_owner(request, owner, footprint);
+        Some(owner)
+    }
+
     pub(crate) fn with_prefill_delayer(mut self, delayer: PrefillDelayer) -> Self {
         self.delayer = Some(delayer);
         self
@@ -696,15 +757,31 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         partition
     }
 
-    fn place<K: ChunkedPrefillKv>(&mut self, kv_store: &K, session_input: SessionInput) -> usize {
+    /// Retained KV's hard affinity, then a sticky session's last partition.
+    fn affine_partition<K: ChunkedPrefillKv>(
+        &self,
+        kv_store: &K,
+        session_input: SessionInput,
+    ) -> Option<usize> {
         if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
-            return usize::from(partition);
+            return Some(usize::from(partition));
         }
         if let Some(&partition) = session_input
             .session_id()
             .and_then(|session_id| self.session_partitions.as_ref()?.get(&session_id))
         {
-            return partition;
+            return Some(partition);
+        }
+        None
+    }
+
+    fn place<K: ChunkedPrefillKv>(&mut self, kv_store: &K, session_input: SessionInput) -> usize {
+        // Under TP prefill every rank prefills every prompt and the owner is
+        // bound by load at the final chunk: the lane has no affinity.
+        if self.tp.is_none() {
+            if let Some(partition) = self.affine_partition(kv_store, session_input) {
+                return partition;
+            }
         }
         if !self.balance.needs_load() {
             return self.balance.choose(self.partition_policies.len());
@@ -1099,6 +1176,8 @@ where
                 ),
             };
             let fits = match bounded_config {
+                None if self.tp.is_some() => kv_store
+                    .tp_admit_fits(resolved_prefill.post_prefill_context_tokens(), &footprint),
                 None => kv_store.fits(partition, &footprint),
                 Some(config) => kv_store.fits_bounded_future(
                     partition,
@@ -1156,7 +1235,23 @@ where
                     .is_none(),
                 "request entered two simultaneous prefill episodes"
             );
-            kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
+            // Under TP prefill the replica replaces the lane's charge, and a
+            // final first chunk binds the owner now.
+            let mut chunk_partition = partition;
+            if let Some(tp) = self.tp.as_mut() {
+                kv_store.begin_tp_prefill(candidate.request_id);
+                if chunk_tokens >= resolved_prefill.remaining_prefill_tokens() {
+                    chunk_partition = Self::bind_tp_owner(
+                        tp,
+                        kv_store,
+                        candidate.request_id,
+                        resolved_prefill.post_prefill_context_tokens(),
+                        candidate.remaining_output_tokens,
+                    )
+                    .expect("tp_admit_fits found an owner for the footprint");
+                }
+            }
+            kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
             remaining_budget -= chunk_tokens + drafting_slots;
             admitted_prompts += 1;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
@@ -1189,7 +1284,24 @@ where
         if chunk_tokens == 0 {
             return (0, 0);
         }
-        kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
+        let mut chunk_partition = partition;
+        if let Some(tp) = self.tp.as_mut() {
+            let resolved = kv_store.resolved_prefill_context(candidate.request_id);
+            if chunk_tokens >= resolved.remaining_prefill_tokens() {
+                // The final chunk waits for a rank that fits its decode.
+                let Some(owner) = Self::bind_tp_owner(
+                    tp,
+                    kv_store,
+                    candidate.request_id,
+                    resolved.post_prefill_context_tokens(),
+                    candidate.remaining_output_tokens,
+                ) else {
+                    return (0, 0);
+                };
+                chunk_partition = owner;
+            }
+        }
+        kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
         (chunk_tokens, chunk_tokens + self.drafting_slots)
     }
 }
@@ -1374,6 +1486,16 @@ where
             return false;
         }
         self.reads.land(kv_store, now);
+        if let Some(tp) = self.tp.as_mut() {
+            for gather in tp.take_landed(now) {
+                kv_store.land_tp_gather(gather.request);
+                kv_store.finish_chunked_prefill(
+                    gather.request,
+                    gather.owner,
+                    gather.remaining_output_tokens,
+                );
+            }
+        }
         self.advance_handoffs(kv_store, context, events, now);
         let num_partitions = kv_store.num_partitions();
         debug_assert_eq!(self.partition_policies.len(), num_partitions);
@@ -1577,6 +1699,9 @@ where
         if has_batch && self.phase_switch.bounds_starvation() {
             self.starvation.record(decode_starved, now);
         }
+        if let Some(tp) = self.tp.as_mut().filter(|_| !has_batch) {
+            tp.idle_on_gathers();
+        }
         if self.delayer.is_some() && !prefill_held {
             let outcomes: Vec<RankOutcome> = (0..num_partitions as u16)
                 .map(|partition| {
@@ -1658,6 +1783,7 @@ where
                         partition,
                         reprocessed,
                         &mut completed,
+                        self.tp.as_mut(),
                         now,
                     );
                 }
@@ -1711,6 +1837,7 @@ where
                             partition,
                             reprocessed,
                             &mut completed,
+                            self.tp.as_mut(),
                             now,
                         ),
                     }
@@ -1751,11 +1878,20 @@ where
     }
 
     fn next_read_landing(&self, kv_store: &K) -> Option<Time> {
-        kv_store.next_tier_landing()
+        let gather = self.tp.as_ref().and_then(TpPrefill::next_landing);
+        match (kv_store.next_tier_landing(), gather) {
+            (Some(read), Some(gather)) => Some(read.min(gather)),
+            (read, gather) => read.or(gather),
+        }
     }
 
     fn next_pass_not_before(&self) -> Option<Time> {
-        self.delayer.as_ref().and_then(PrefillDelayer::idle_until)
+        let delayer = self.delayer.as_ref().and_then(PrefillDelayer::idle_until);
+        let gathers = self.tp.as_ref().and_then(TpPrefill::idle_until);
+        match (delayer, gathers) {
+            (Some(delayer), Some(gathers)) => Some(delayer.min(gathers)),
+            (delayer, gathers) => delayer.or(gathers),
+        }
     }
 
     fn cancel_pending(&mut self, request: RequestId) -> bool {
@@ -1764,6 +1900,9 @@ where
         }
         if let Some(delayer) = self.delayer.as_mut() {
             delayer.on_cancelled(request);
+        }
+        if let Some(tp) = self.tp.as_mut() {
+            tp.cancel(request);
         }
         for (policy, _) in &mut self.partition_policies {
             if policy.remove(request).is_some() {

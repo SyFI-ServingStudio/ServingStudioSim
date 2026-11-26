@@ -1,7 +1,10 @@
 # Phase-switched variant of glm53_flash_b200_dflash2_colocated_smoke.yaml on the same eight B200s and trace:
 # every iteration is all prefill, run TP8 (EP8) over every rank's chunks, or all decode, run by the
 # DP8 / KDA-TP / EP8 DFlash2 decode graph (arch glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2).
-# One shared prefill budget, prefix reuse off (the hit's copy to every TP rank is not modelled).
+# One shared prefill budget, prefix reuse off (balanced 1/N retention is not modelled yet). Each
+# prompt holds a replica on every rank while it prefills, binds to its decode owner at the final
+# chunk, and enters decode once its KDA state is gathered (none to move here: kda_tp_sliced over
+# all eight ranks).
 deployment: unified
 
 workload:
@@ -32,6 +35,7 @@ pools:
           # UNMEASURED placeholder: no vLLM startup memory profile of the TP8 prefill exists yet, so
           # nothing is deducted from the KV budget. Replace with the measured value.
           prefill_activation_workspace_gb: 0.0
+          kda_state_placement: kda_tp_sliced
           cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176,
             184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400,
             416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704,
@@ -53,3 +57,9 @@ pools:
           gpu_time_multiplier: 1.0
           attn_gpu_memory_gb: 110.12
           dp_placement: vllm-least-loaded
+          # Copy engine for the KDA gather, priced as balanced retention's peer pull. Values from
+          # wt-dsv41-host-tier/logs/20261116_70_host_tier/fold.yaml; their raw measurement is not
+          # re-checked here.
+          retained_copy_latency_us: 29.0
+          retained_copy_us_per_piece: 0.7965
+          retained_copy_gb_per_s: 577.8

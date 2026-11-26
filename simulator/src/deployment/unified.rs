@@ -854,17 +854,28 @@ impl Deployment for UnifiedDeployment {
                     "unified: a phase-switched arch runs one phase per iteration; its worker needs \
                      batch_policy: separate-prefill-global"
                 );
-                // A prefix hit lives on its previous owner, but TP prefill
-                // reads it on every rank: the copy-engine pull that would put
-                // it there is not modelled, so this server reuses nothing.
+                ensure!(
+                    worker_config.kv_admission
+                        == crate::worker::config::KvAdmissionConfig::FullFootprint,
+                    "unified: a phase-switched arch charges TP-prefill replicas against full \
+                     footprints; its worker needs kv_admission_policy full-footprint"
+                );
+                ensure!(
+                    worker_config.copy_engine.is_some(),
+                    "unified: a phase-switched arch gathers KDA state on the copy engine; set \
+                     retained_copy_latency_us, retained_copy_us_per_piece and \
+                     retained_copy_gb_per_s"
+                );
+                // Balanced 1/N retention and a hit's all-gather to every TP
+                // rank are not modelled yet, so this server reuses nothing.
                 ensure!(
                     worker_config.prefix_tiers.is_empty(),
                     "unified: a phase-switched arch does not model the balanced tier read plus \
                      peer pull a host-tier hit needs; remove the prefix tiers"
                 );
                 tracing::warn!(
-                    "phase-switched arch: prefix cache disabled (the hit's copy to every TP \
-                     prefill rank is not modelled)"
+                    "phase-switched arch: prefix cache disabled (balanced retention and the \
+                     hit's all-gather are not modelled)"
                 );
                 worker_config.prefix_cache = crate::worker::kv::PrefixCacheConfig::Disabled;
                 let model = Arc::new(

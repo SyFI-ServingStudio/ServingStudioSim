@@ -760,6 +760,13 @@ pub struct WorkerConfig {
     pub prefill_max_requests: Option<u32>,
     /// Shared prefill budget and decode-starvation bound (speculative only).
     pub phase_switch: crate::worker::admission::PhaseSwitchConfig,
+    /// The measured copy engine a phase-switched server gathers KDA state
+    /// with (speculative only); `None` when the selector sets none.
+    pub copy_engine: Option<crate::worker::kv::BalancedRetentionSpec>,
+    /// A phase-switched server's KV facts (TP-prefill replica, KDA gather,
+    /// copy engine), set by the speculative recipe from its model; `None`
+    /// for every other worker.
+    pub phase_switch_kv: Option<crate::worker::kv::PhaseSwitchKvConfig>,
 }
 
 impl Default for WorkerConfig {
@@ -813,6 +820,8 @@ impl Default for WorkerConfig {
             prefill_delayer: None,
             prefill_max_requests: None,
             phase_switch: Default::default(),
+            phase_switch_kv: None,
+            copy_engine: None,
         }
     }
 }

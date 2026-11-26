@@ -164,8 +164,8 @@ pub fn cost_log_schema() -> Arc<Schema> {
 /// same reasoning that drops `wall_end_ms` from `cost_log`. `pool_tag` is part of
 /// the key because `worker_id` restarts at 0 per pool (PD's prefill#0 vs
 /// decode#0), exactly as in `cost_log`.
-pub fn kv_snapshot_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
+pub fn kv_snapshot_schema(replica_column: bool) -> Arc<Schema> {
+    let mut fields = vec![
         Field::new("pool_tag", DataType::Utf8, false),
         Field::new("worker_id", DataType::UInt16, false),
         Field::new("group_id", DataType::UInt16, false),
@@ -181,7 +181,14 @@ pub fn kv_snapshot_schema() -> Arc<Schema> {
         Field::new("retained_prefix_kv", DataType::UInt64, false),
         Field::new("projected_peak", DataType::UInt64, false),
         Field::new("promised_kv", DataType::UInt64, false),
-    ]))
+    ];
+    // `replica_kv`: cross-partition charges (a phase-switched server's TP
+    // prefill replicas and KDA slices on other ranks), part of `active_kv`.
+    // Only such a server's files carry the column.
+    if replica_column {
+        fields.push(Field::new("replica_kv", DataType::UInt64, false));
+    }
+    Arc::new(Schema::new(fields))
 }
 
 /// `prefix_cache_event` — an exact per-worker replay of retained-prefix cache

@@ -225,6 +225,10 @@ impl Glm53FlashDflash2Model {
         }
     }
 
+    pub(crate) fn target(&self) -> &Glm53FlashDpAttnEpModel {
+        &self.target
+    }
+
     pub(crate) fn draft_tokens(&self) -> u32 {
         self.draft_tokens
     }

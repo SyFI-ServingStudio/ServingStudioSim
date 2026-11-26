@@ -54,6 +54,16 @@ pub struct BalancedRetentionSpec {
     pub pieces_per_block: u32,
 }
 
+impl BalancedRetentionSpec {
+    /// The copy engine's time for one batch of `pieces` contiguous pieces
+    /// carrying `bytes` from peer HBM. Every copy-engine move is priced here,
+    /// so a measured kernel replaces this one function.
+    pub fn copy_time(&self, pieces: u64, bytes: u64) -> Time {
+        let us = pieces as f64 * self.copy_us_per_piece + bytes as f64 / self.copy_bytes_per_us;
+        self.copy_latency + Time::from_ns((us * 1e3).round() as u64)
+    }
+}
+
 /// A retained entry's charge as a fraction `num / den` of what the pool's
 /// layout charges it. [`Self::ONE`] leaves every charge as it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,11 +183,9 @@ impl BalancedRetention {
         }
         let bytes = (tokens * self.pull_bytes_per_span).div_ceil(SPAN_TOKENS);
         let pieces = tokens.div_ceil(self.block_tokens) * u64::from(self.spec.pieces_per_block);
-        let us = pieces as f64 * self.spec.copy_us_per_piece
-            + bytes as f64 / self.spec.copy_bytes_per_us;
         Some(PrefixCopy {
             bytes,
-            duration: self.spec.copy_latency + Time::from_ns((us * 1e3).round() as u64),
+            duration: self.spec.copy_time(pieces, bytes),
         })
     }
 }

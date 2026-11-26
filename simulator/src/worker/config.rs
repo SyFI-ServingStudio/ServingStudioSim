@@ -1030,6 +1030,18 @@ pub struct PhaseSwitchSpec {
     /// iterations, the next iteration is decode-only. Absent: no bound.
     #[serde(default)]
     decode_starvation_ms: Option<f64>,
+    /// The copy engine a phase-switched server gathers each request's KDA
+    /// state with after TP prefill, measured as balanced retention's peer
+    /// pull: submit and sync of one batch (us). Required by a
+    /// phase-switched arch; set all three or none.
+    #[serde(default)]
+    retained_copy_latency_us: Option<f64>,
+    /// Copy-engine time per contiguous piece (us).
+    #[serde(default)]
+    retained_copy_us_per_piece: Option<f64>,
+    /// Contiguous peer-copy line rate (GB/s, 1e9 B/s).
+    #[serde(default)]
+    retained_copy_gb_per_s: Option<f64>,
 }
 
 /// See [`PhaseSwitchSpec::prefill_budget_scope`].
@@ -1044,6 +1056,42 @@ pub enum PrefillBudgetScopeKind {
 const PREFILL_BUDGET_SCOPE_CHOICES: [&str; 2] = ["per-partition", "shared"];
 
 impl PhaseSwitchSpec {
+    /// The copy engine's measured cost; `None` when no key is set.
+    pub(crate) fn copy_engine(
+        &self,
+        owner: &str,
+    ) -> Result<Option<crate::worker::kv::BalancedRetentionSpec>> {
+        let (latency, per_piece, rate) = match (
+            self.retained_copy_latency_us,
+            self.retained_copy_us_per_piece,
+            self.retained_copy_gb_per_s,
+        ) {
+            (None, None, None) => return Ok(None),
+            (Some(latency), Some(per_piece), Some(rate)) => (latency, per_piece, rate),
+            _ => anyhow::bail!(
+                "{owner}: retained_copy_latency_us, retained_copy_us_per_piece and \
+                 retained_copy_gb_per_s go together"
+            ),
+        };
+        ensure!(
+            rate.is_finite()
+                && rate > 0.0
+                && latency.is_finite()
+                && latency >= 0.0
+                && per_piece.is_finite()
+                && per_piece >= 0.0,
+            "{owner}: the copy engine needs retained_copy_gb_per_s > 0 and a latency and \
+             per-piece time >= 0"
+        );
+        Ok(Some(crate::worker::kv::BalancedRetentionSpec {
+            copy_latency: crate::common::Time::from_ns((latency * 1e3).round() as u64),
+            copy_us_per_piece: per_piece,
+            copy_bytes_per_us: rate * 1e3,
+            // Only a retained prefix's pull counts pieces per block.
+            pieces_per_block: 1,
+        }))
+    }
+
     pub(crate) fn resolve(
         self,
         owner: &str,
@@ -1947,6 +1995,7 @@ impl IterWorkerSel {
                 (config.prefill_delayer, config.prefill_max_requests) =
                     prefill_delayer.resolve(owner, true)?;
                 config.phase_switch = phase_switch.resolve(owner, *batch_policy)?;
+                config.copy_engine = phase_switch.copy_engine(owner)?;
             }
             _ => {}
         }
