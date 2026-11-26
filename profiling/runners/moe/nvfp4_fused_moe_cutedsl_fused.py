@@ -4,7 +4,10 @@ A routing kernel, then one persistent CuTe DSL launch that runs FC1 (SwiGLU + NV
 requant), FC2 and the weighted finalize, overlapped with the router by PDL.
 
 The kernels are a temporary vendored copy (pfused_vendor/, see the file headers),
-built for one shape: hidden 4096, intermediate 2048, 36 local experts, top-8. Their
+built for hidden 4096, intermediate 2048, top-8 and 1..128 local experts in one call
+(EP8: 36, EP4: 72). The expert count sizes the router's histograms and tile-table
+offset (ME 64 / 128) and the fused kernel's gate banks and weight prefetch (P_NE,
+set only away from 36, so the 36-expert kernels compile as before). Their
 compile-time options are passed as the config dicts below. The chain per token band
 is fixed (no per-shape search):
 
@@ -41,7 +44,10 @@ from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.moe.exact_topk import exact_topk_ids
 
 _VENDOR = Path(__file__).resolve().parent / "pfused_vendor"
-E_LOCAL, HIDDEN, INTER, TOPK = 36, 4096, 2048, 8
+HIDDEN, INTER, TOPK = 4096, 2048, 8
+# The router's expert capacity (pfused_vendor/p_route8.cuh ME); the fused kernel takes any
+# count up to it (P_NE). 36 (EP8) is the count the kernels were first built for.
+E_MAX, E_BUILT = 128, 36
 COS_MIN = 0.99998
 
 # Compile-time options shared by every chain (H_ZBYTES=0: the fused kernel zeroes
@@ -130,20 +136,17 @@ def profile_nvfp4_fused_moe_cutedsl_fused(**args: Any) -> ComputeMetrics:
         raise ProfilerNotImplemented(
             f"CuTe DSL / torch extension build unavailable: {exc}"
         ) from exc
-    shape = (
-        args["hidden_size"],
-        args["intermediate_size"],
-        args["num_local_experts"],
-        args["top_k"],
-    )
+    shape = (args["hidden_size"], args["intermediate_size"], args["top_k"])
+    e_local = int(args["num_local_experts"])
     if (
-        shape != (HIDDEN, INTER, E_LOCAL, TOPK)
+        shape != (HIDDEN, INTER, TOPK)
+        or not 1 <= e_local <= E_MAX
         or args["weight_format"] != "nvfp4_e2m1"
         or args["group_size"] != 16
     ):
         raise ProfilerNotImplemented(
-            f"the vendored kernels are built for H=4096 I=2048 E_local=36 top_k=8 NVFP4/16, "
-            f"got {shape}"
+            f"the vendored kernels are built for H=4096 I=2048 top_k=8 NVFP4/16 and "
+            f"1..{E_MAX} local experts, got (H, I, top_k) {shape}, E_local {e_local}"
         )
     try:
         return _run(torch, F, args)
@@ -154,13 +157,15 @@ def profile_nvfp4_fused_moe_cutedsl_fused(**args: Any) -> ComputeMetrics:
 
 
 def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
-    E, H, II = E_LOCAL, HIDDEN, INTER
+    E, H, II = int(args["num_local_experts"]), HIDDEN, INTER
     T = int(args["num_tokens"])
     peb = tuple(int(v) for v in args["per_expert_batches"])
     ch = chain_for(T)
     build_dir = str(_router_build_dir())
     route_mod = _load("p_route.py", {})
     var = _VARIANTS[ch["variant"]]
+    if E != E_BUILT:  # gate banks and weight prefetch sized for E experts
+        var = dict(var, P_NE=E)
     pm = _load(
         "p_fused_dyn.py" if var.get("P_DYN") else "p_fused.py", dict(_RUN_ENV, **_FUSED_BASE, **var)
     )
@@ -216,7 +221,7 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
         T, TOPK, E, H, slots, ch["ocfg"], copy=True, pdl=True, shared=orc, build_dir=build_dir
     )
     rtr.bits |= ch["bits"]
-    # FC1->FC2 gate banks: 2 x _PNG (36 experts x _PGS token-tile slots), then the zero/epoch
+    # FC1->FC2 gate banks: 2 x _PNG (E experts x _PGS token-tile slots), then the zero/epoch
     # counters, per-CTA bookkeeping and the dynamic-claim counters at the tail (_PDOFF): the
     # layout the vendored fused kernel indexes.
     png = int(pm._PNG)

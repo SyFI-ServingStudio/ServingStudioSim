@@ -261,8 +261,8 @@ register(
         backend="cutedsl_routed_fused_fc1_fc2_sm100",
         # Same logical I/O as flashinfer_trtllm_routed_sm100 (top-k IDs and fp32
         # weights in, finalized BF16 out). The kernels are a temporary vendored copy
-        # (runners/moe/pfused_vendor) built for H=4096 I=2048 36 local experts top-8;
-        # other shapes raise ProfilerNotImplemented.
+        # (runners/moe/pfused_vendor) built for H=4096 I=2048 top-8 and 1..128 local
+        # experts in one call (EP8 36, EP4 72); other shapes raise ProfilerNotImplemented.
         supports=BackendSupport(
             compute=frozenset({DType.NVFP4_E2M1}),
             sm_targets=frozenset({"sm_100a"}),
