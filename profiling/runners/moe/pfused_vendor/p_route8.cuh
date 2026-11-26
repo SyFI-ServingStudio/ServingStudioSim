@@ -1,6 +1,9 @@
 // Vendored kernel source, temporary: delete once the kernel ships as a callable package.
 // Origin: untracked development tree moe-copy-gap/lanes/P_fused/p_route8.cuh, tree HEAD d3563d86, file mtime 2026-11-12 17:42 PST.
 // Only change: compile-time config is read from the module global _PFUSED_CFG (a dict) instead of os.environ.
+// Expert capacity (ported from ssengine-5.3-flash-decode a7b4b84, without its ebase argument): template ME = capacity
+// of the per-block histograms, ghist rows and the tile-table offset (table at counts + ME). ME = 64 for E <= 64 (the
+// code before the port, EP8's 36) or 128 for E <= 128 (EP4's 72; NT >= 128).
 // Lane P copy of lane O's o_route.cuh (do not edit O's file). Added: bits & 16 = zero out[T, H] bf16 rows of the
 // block's own tokens at kernel start (moves the fused kernel's 8 MB zero-fill into the latency-bound router).
 // bits & 64 = zero stores with an L2 evict_last policy (else __stcs).
@@ -33,14 +36,16 @@ __device__ __forceinline__ unsigned o_ld_acq(const unsigned* p) {
   unsigned v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
 }
 
-template <int TB, int NT, int MODE>
+template <int TB, int NT, int MODE, int ME>
 __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1) o_route_kernel(
     const int* __restrict__ ids, const float* __restrict__ tw, const int4* __restrict__ x4, const int* __restrict__ xsf,
     int* __restrict__ counts, int* __restrict__ perm, float* __restrict__ rw, int4* __restrict__ xg4, int* __restrict__ sfb,
     int* ghist, unsigned* gbar, const int* __restrict__ pslot, int bits, int E, int SLOTS, int4* __restrict__ zo) {
   constexpr int K = 8, SFW = 64, HW4 = 128, P = TB * K, NW = NT / 32, PW = (P + 31) / 32, U = 8;
-  constexpr int XPT = (TB * HW4 + NT - 1) / NT, SPT = (TB * SFW + NT - 1) / NT, NS = NT / 16;
+  constexpr int EQ = ME / 4;  // int4 per ghist row
+  constexpr int XPT = (TB * HW4 + NT - 1) / NT, SPT = (TB * SFW + NT - 1) / NT, NS = NT / EQ;
   static_assert(P <= NT && NT % 32 == 0 && NT >= 64, "shape");
+  static_assert((ME == 64 || ME == 128) && NT >= ME, "expert capacity");
   if (bits & 1) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, t0 = b * TB, nb = gridDim.x;
   if (bits & 16) {  // lane P: zero this block's out rows (H bf16 = 512 int4 per token), fire-and-forget
@@ -56,13 +61,13 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
   }
   constexpr bool HP = (MODE == 0 || MODE == 5 || MODE == 7);  // smem-histogram prefix over ids
   constexpr int HR = (MODE == 7) ? 1 : NW;  // lane P round 4: MODE 7 = MODE 0 with one shared histogram row (less smem)
-  __shared__ int s_h[HP ? HR : 1][64];
-  __shared__ int s_wc[PW][64];
+  __shared__ int s_h[HP ? HR : 1][ME];
+  __shared__ int s_wc[PW][ME];
   __shared__ int s_id[P];
   __shared__ int s_slot[P];
-  __shared__ int s_pre[64];
-  __shared__ int s_tot[64];
-  __shared__ int s_red[(MODE == 1 || MODE == 4 || MODE == 5) ? NS : 1][64];
+  __shared__ int s_pre[ME];
+  __shared__ int s_tot[ME];
+  __shared__ int s_red[(MODE == 1 || MODE == 4 || MODE == 5) ? NS : 1][ME];
   int4 xv[XPT];
   int sfv[SPT];
   const bool copy = !(bits & 4);
@@ -77,8 +82,8 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
     myid = ids[t0 * K + tid]; myw = tw[t0 * K + tid];
     if (MODE >= 2 && MODE != 5 && MODE != 7) ps = pslot[t0 * K + tid];
   }
-  for (int i = tid; i < PW * 64; i += NT) (&s_wc[0][0])[i] = 0;
-  if (HP) for (int i = tid; i < HR * 64; i += NT) (&s_h[0][0])[i] = 0;
+  for (int i = tid; i < PW * ME; i += NT) (&s_wc[0][0])[i] = 0;
+  if (HP) for (int i = tid; i < HR * ME; i += NT) (&s_h[0][0])[i] = 0;
   __syncthreads();
   int xr = 0;
   if ((MODE == 0 || MODE == 3 || MODE == 5 || MODE == 7) && !(bits & 4096)) {  // ids of tokens [p0, t0) = int4 [2*p0, 2*t0)
@@ -104,7 +109,7 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
   }
   if (bits & 8192) {  // lane P round 11 ledger rung: stop after the id reads (sink keeps the loads alive)
     __syncthreads();
-    if (tid < 64) ghist[b * 64 + tid] = (HP ? s_h[0][tid] : 0) ^ myid ^ xr ^ __float_as_int(myw);
+    if (tid < ME) ghist[b * ME + tid] = (HP ? s_h[0][tid] : 0) ^ myid ^ xr ^ __float_as_int(myw);
     return;
   }
   // own pairs: rank among earlier pairs of the block with the same expert (top-k ids of one token are distinct)
@@ -123,7 +128,7 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
     for (int k = 0; k < K; ++k) c += s_id[tid * K + k] >= 0;
     ((int*)zo)[t0 + tid] = c;
   }
-  if (tid < 64) {
+  if (tid < ME) {
     int v = 0, o = 0;
     if (HP) {
 #pragma unroll
@@ -132,7 +137,7 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
 #pragma unroll
     for (int w = 0; w < PW; ++w) o += s_wc[w][tid];
     s_pre[tid] = v; s_tot[tid] = o;
-    if (MODE == 1 || MODE == 4) ghist[b * 64 + tid] = o;
+    if (MODE == 1 || MODE == 4) ghist[b * ME + tid] = o;
   }
   if (MODE == 1 || MODE == 4) {
     __syncthreads();
@@ -150,14 +155,14 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
       __threadfence();
     }
     __syncthreads();
-    const int e4 = tid & 15, st = tid >> 4;
+    const int e4 = tid % EQ, st = tid / EQ;
     int4 acc = make_int4(0, 0, 0, 0);
     const int4* gh4 = (const int4*)ghist;
 #pragma unroll 8
-    for (int j = st; j < b; j += NS) { const int4 v = __ldcg(gh4 + j * 16 + e4); acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w; }
+    for (int j = st; j < b; j += NS) { const int4 v = __ldcg(gh4 + j * EQ + e4); acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w; }
     s_red[st][e4 * 4 + 0] = acc.x; s_red[st][e4 * 4 + 1] = acc.y; s_red[st][e4 * 4 + 2] = acc.z; s_red[st][e4 * 4 + 3] = acc.w;
     __syncthreads();
-    if (tid < 64) {
+    if (tid < ME) {
       int v = 0;
 #pragma unroll
       for (int s = 0; s < NS; ++s) v += s_red[s][tid];
@@ -175,14 +180,14 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
   }
   if (MODE == 5) {
     asm volatile("griddepcontrol.wait;" ::: "memory");  // chunk histograms complete
-    const int e4 = tid & 15, st = tid >> 4, c = t0 >> 6;
+    const int e4 = tid % EQ, st = tid / EQ, c = t0 >> 6;
     int4 acc = make_int4(0, 0, 0, 0);
     const int4* gh4 = (const int4*)ghist;
 #pragma unroll 8
-    for (int j = st; j < c; j += NS) { const int4 v = __ldcg(gh4 + j * 16 + e4); acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w; }
+    for (int j = st; j < c; j += NS) { const int4 v = __ldcg(gh4 + j * EQ + e4); acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w; }
     s_red[st][e4 * 4 + 0] = acc.x; s_red[st][e4 * 4 + 1] = acc.y; s_red[st][e4 * 4 + 2] = acc.z; s_red[st][e4 * 4 + 3] = acc.w;
     __syncthreads();
-    if (tid < 64) {
+    if (tid < ME) {
       int v = s_pre[tid];
 #pragma unroll
       for (int s = 0; s < NS; ++s) v += s_red[s][tid];
@@ -215,22 +220,32 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
     // m | n<<8 | e<<16 | phase<<24, FC1 then FC2, expert-major / token tile / weight tile fastest = the RR order;
     // ntc = 32 weight tiles per token tile, 16 pairs for P_CL=2), then 160 x -1 (end marker for every CTA stride).
     // round 8b: warp-0 shuffle scan + int4 stores spread over all threads (was tid0 serial scan + scalar per-tile stores)
-    __shared__ int s_tp[65];
+    __shared__ int s_tp[ME + 1];
     const int ntc = (bits & 512) ? 16 : 32, q = ntc / 4;
-    if (wid == 0) {
-      const int e0 = lane * 2, e1 = e0 + 1;
-      const int c0 = e0 < E ? (s_pre[e0] + s_tot[e0] + 127) / 128 : 0;
-      const int c1 = e1 < E ? (s_pre[e1] + s_tot[e1] + 127) / 128 : 0;
-      const int sm = c0 + c1; int x = sm;
+    if (wid == 0) {  // ME / 32 consecutive experts per lane
+      constexpr int EPL = ME / 32;
+      int cc[EPL], sm = 0;
+#pragma unroll
+      for (int k = 0; k < EPL; ++k) {
+        const int ek = lane * EPL + k;
+        cc[k] = ek < E ? (s_pre[ek] + s_tot[ek] + 127) / 128 : 0;
+        sm += cc[k];
+      }
+      int x = sm;
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
-      if (e0 < E) s_tp[e0] = x - sm;
-      if (e1 < E) s_tp[e1] = x - sm + c0;
+      int run = x - sm;
+#pragma unroll
+      for (int k = 0; k < EPL; ++k) {
+        const int ek = lane * EPL + k;
+        if (ek < E) s_tp[ek] = run;
+        run += cc[k];
+      }
       if (lane == 31) s_tp[E] = x;
     }
     __syncthreads();
     const int S = s_tp[E], half = S * ntc, sq = S * q;
-    int* tab = counts + 64;
+    int* tab = counts + ME;
     int4* tab4 = (int4*)tab;
     for (int i = tid; i < 2 * sq; i += NT) {
       const int ph = i >= sq ? 1 : 0, j = i - ph * sq, u = j / q, m0 = (j % q) * 4;
@@ -288,11 +303,12 @@ __global__ void __launch_bounds__(NT, (MODE == 1 || MODE == 4) ? (1024 / NT) : 1
 }
 
 // per-64-token-chunk histogram of local expert ids (MODE 5 first launch). 128 threads, one int4 (4 ids) each.
+template <int ME>
 __global__ void __launch_bounds__(128) o_hist_kernel(const int4* __restrict__ ids4, int* __restrict__ ghist, int E) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  __shared__ int h[64];
+  __shared__ int h[ME];
   const int c = blockIdx.x, tid = threadIdx.x;
-  if (tid < 64) h[tid] = 0;
+  if (tid < ME) h[tid] = 0;
   const int4 a = ids4[c * 128 + tid];
   __syncthreads();
   if ((unsigned)a.x < (unsigned)E) atomicAdd(&h[a.x], 1);
@@ -300,14 +316,14 @@ __global__ void __launch_bounds__(128) o_hist_kernel(const int4* __restrict__ id
   if ((unsigned)a.z < (unsigned)E) atomicAdd(&h[a.z], 1);
   if ((unsigned)a.w < (unsigned)E) atomicAdd(&h[a.w], 1);
   __syncthreads();
-  if (tid < 64) ghist[c * 64 + tid] = h[tid];
+  if (tid < ME) ghist[c * ME + tid] = h[tid];
 }
 
 __global__ void o_empty_kernel(int bits) {
   if (bits & 1) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
-template <int TB, int NT, int MODE>
+template <int TB, int NT, int MODE, int ME>
 static void o_launch(int T, cudaStream_t st, const int* ids, const float* tw, const int4* x4, const int* xsf, int* counts,
                      int* perm, float* rw, int4* xg4, int* sfb, int* ghist, unsigned* gbar, const int* pslot, int bits,
                      int E, int slots, int4* zo) {
@@ -316,26 +332,26 @@ static void o_launch(int T, cudaStream_t st, const int* ids, const float* tw, co
     int per_sm = 0, dev = 0, nsm = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, o_route_kernel<TB, NT, MODE>, NT, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, o_route_kernel<TB, NT, MODE, ME>, NT, 0);
     TORCH_CHECK(nb <= per_sm * nsm, "grid barrier needs co-residency: nb=", nb, " per_sm=", per_sm, " nsm=", nsm);
   }
   if (MODE == 5) {
     TORCH_CHECK(T % 64 == 0 && 64 % TB == 0);
-    o_hist_kernel<<<T / 64, 128, 0, st>>>((const int4*)ids, ghist, E);
+    o_hist_kernel<ME><<<T / 64, 128, 0, st>>>((const int4*)ids, ghist, E);
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(nb); cfg.blockDim = dim3(NT); cfg.dynamicSmemBytes = 0; cfg.stream = st;
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = at; cfg.numAttrs = 1;
-    TORCH_CHECK(cudaLaunchKernelEx(&cfg, o_route_kernel<TB, NT, MODE>, ids, tw, x4, xsf, counts, perm, rw, xg4, sfb, ghist,
+    TORCH_CHECK(cudaLaunchKernelEx(&cfg, o_route_kernel<TB, NT, MODE, ME>, ids, tw, x4, xsf, counts, perm, rw, xg4, sfb, ghist,
                                    gbar, pslot, bits, E, slots, zo) == cudaSuccess);
     return;
   }
   if (bits & 32) {  // lane P: max-shared carveout so a following large-smem kernel can co-reside / launch without an SM reconfig
     static bool done = false;
-    if (!done) { cudaFuncSetAttribute(o_route_kernel<TB, NT, MODE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100); done = true; }
+    if (!done) { cudaFuncSetAttribute(o_route_kernel<TB, NT, MODE, ME>, cudaFuncAttributePreferredSharedMemoryCarveout, 100); done = true; }
   }
-  o_route_kernel<TB, NT, MODE><<<nb, NT, 0, st>>>(ids, tw, x4, xsf, counts, perm, rw, xg4, sfb, ghist, gbar, pslot, bits, E, slots, zo);
+  o_route_kernel<TB, NT, MODE, ME><<<nb, NT, 0, st>>>(ids, tw, x4, xsf, counts, perm, rw, xg4, sfb, ghist, gbar, pslot, bits, E, slots, zo);
 }
 
 void o_route(torch::Tensor ids, torch::Tensor tw, torch::Tensor x, torch::Tensor xsf, torch::Tensor counts,
@@ -344,29 +360,40 @@ void o_route(torch::Tensor ids, torch::Tensor tw, torch::Tensor x, torch::Tensor
              int64_t bits, torch::Tensor zout) {
   auto st = c10::cuda::getCurrentCUDAStream();
   const int T = (int)ids.size(0);
-  TORCH_CHECK(T % tb == 0 && slots % 128 == 0 && ids.size(1) == 8 && x.size(1) == 2048 && E <= 64);
-  TORCH_CHECK(mode == 6 || mode == 0 || mode == 2 || mode == 3 || ghist.numel() >= (T / tb) * 64);
+  TORCH_CHECK(T % tb == 0 && slots % 128 == 0 && ids.size(1) == 8 && x.size(1) == 2048 && E <= 128);
+  const int me = E <= 64 ? 64 : 128;  // ME: histogram / ghist row / table-offset capacity
+  TORCH_CHECK(me == 64 || nt >= 128, "E > 64 needs NT >= 128");
+  TORCH_CHECK(!(bits & 131072) || E <= 36, "P_FLAG flag layout holds 36 experts");
+  TORCH_CHECK(mode == 6 || mode == 0 || mode == 2 || mode == 3 || ghist.numel() >= (T / tb) * me);
 #define O_ARGS T, st, (const int*)ids.data_ptr(), (const float*)tw.data_ptr(), (const int4*)x.data_ptr(), \
     (const int*)xsf.data_ptr(), (int*)counts.data_ptr(), (int*)perm.data_ptr(), (float*)rw.data_ptr(), \
     (int4*)xg.data_ptr(), (int*)sfb.data_ptr(), (int*)ghist.data_ptr(), (unsigned*)gbar.data_ptr(), \
     (const int*)pslot.data_ptr(), (int)bits, (int)E, (int)slots, (int4*)zout.data_ptr()
+#define O_SWITCH(TB_, NT_, ME_)                                  \
+    switch (mode) {                                              \
+      case 0: o_launch<TB_, NT_, 0, ME_>(O_ARGS); break;         \
+      case 1: o_launch<TB_, NT_, 1, ME_>(O_ARGS); break;         \
+      case 2: o_launch<TB_, NT_, 2, ME_>(O_ARGS); break;         \
+      case 3: o_launch<TB_, NT_, 3, ME_>(O_ARGS); break;         \
+      case 4: o_launch<TB_, NT_, 4, ME_>(O_ARGS); break;         \
+      case 5: o_launch<TB_, NT_, 5, ME_>(O_ARGS); break;         \
+      case 6: o_launch<TB_, NT_, 6, ME_>(O_ARGS); break;         \
+      case 7: o_launch<TB_, NT_, 7, ME_>(O_ARGS); break;         \
+      default: TORCH_CHECK(false, "mode");                       \
+    }
 #define O_CASE(TB_, NT_)                                         \
   if (tb == TB_ && nt == NT_) {                                  \
-    switch (mode) {                                              \
-      case 0: o_launch<TB_, NT_, 0>(O_ARGS); break;              \
-      case 1: o_launch<TB_, NT_, 1>(O_ARGS); break;              \
-      case 2: o_launch<TB_, NT_, 2>(O_ARGS); break;              \
-      case 3: o_launch<TB_, NT_, 3>(O_ARGS); break;              \
-      case 4: o_launch<TB_, NT_, 4>(O_ARGS); break;              \
-      case 5: o_launch<TB_, NT_, 5>(O_ARGS); break;              \
-      case 6: o_launch<TB_, NT_, 6>(O_ARGS); break;              \
-      case 7: o_launch<TB_, NT_, 7>(O_ARGS); break;              \
-      default: TORCH_CHECK(false, "mode");                       \
-    }                                                            \
+    if (me == 64) { O_SWITCH(TB_, NT_, 64) } else { O_SWITCH(TB_, NT_, 128) } \
     TORCH_CHECK(cudaGetLastError() == cudaSuccess);              \
     return;                                                      \
   }
-  O_CASE(1, 64) O_CASE(1, 128) O_CASE(2, 128) O_CASE(2, 256) O_CASE(4, 128) O_CASE(4, 256) O_CASE(8, 128)
+#define O_CASE64(TB_, NT_)                                       \
+  if (tb == TB_ && nt == NT_) {                                  \
+    O_SWITCH(TB_, NT_, 64)                                       \
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);              \
+    return;                                                      \
+  }
+  O_CASE64(1, 64) O_CASE(1, 128) O_CASE(2, 128) O_CASE(2, 256) O_CASE(4, 128) O_CASE(4, 256) O_CASE(8, 128)
   O_CASE(8, 256) O_CASE(16, 256) O_CASE(16, 512) O_CASE(32, 256) O_CASE(32, 512)
   TORCH_CHECK(false, "no instantiation for tb/nt ", tb, "/", nt);
 }
@@ -374,7 +401,7 @@ void o_route(torch::Tensor ids, torch::Tensor tw, torch::Tensor x, torch::Tensor
 // lane P round 4: static smem / regs of one instantiation (for the co-residency budget)
 std::vector<int64_t> o_attr(int64_t tb, int64_t nt, int64_t mode) {
   cudaFuncAttributes a{};
-#define O_ATTR(TB_, NT_, M_) if (tb == TB_ && nt == NT_ && mode == M_) cudaFuncGetAttributes(&a, o_route_kernel<TB_, NT_, M_>);
+#define O_ATTR(TB_, NT_, M_) if (tb == TB_ && nt == NT_ && mode == M_) cudaFuncGetAttributes(&a, o_route_kernel<TB_, NT_, M_, 64>);
   O_ATTR(2, 128, 0) O_ATTR(2, 128, 7) O_ATTR(2, 128, 5) O_ATTR(4, 128, 0) O_ATTR(4, 128, 7) O_ATTR(8, 256, 0) O_ATTR(8, 256, 7)
   O_ATTR(16, 256, 0) O_ATTR(16, 256, 7) O_ATTR(8, 128, 0) O_ATTR(8, 128, 7) O_ATTR(16, 256, 5) O_ATTR(8, 256, 5)
   return {(int64_t)a.sharedSizeBytes, (int64_t)a.numRegs, (int64_t)a.maxThreadsPerBlock};
@@ -457,6 +484,7 @@ __global__ void __launch_bounds__(256) o_sfloor_kernel(const int4* __restrict__ 
 
 void o_sfloor(torch::Tensor ids, torch::Tensor out, int64_t E, int64_t nblocks, int64_t nt, int64_t bits) {
   auto st = c10::cuda::getCurrentCUDAStream();
+  TORCH_CHECK(E <= 64, "o_sfloor: E <= 64");
   const int T = (int)ids.size(0);
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((int)nblocks); cfg.blockDim = dim3((int)nt); cfg.dynamicSmemBytes = 0; cfg.stream = st;

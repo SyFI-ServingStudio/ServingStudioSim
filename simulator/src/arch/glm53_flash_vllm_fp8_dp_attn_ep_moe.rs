@@ -52,7 +52,7 @@
 //! prices from measured leaves:
 //!
 //! - `expert_exchange: FixedPattern`: the NVFP4 exchange as the fixed-pattern
-//!   MNNVL all-gather + reduce-scatter ([`FixedExpertExchange`], EP8 rows).
+//!   MNNVL all-gather + reduce-scatter ([`FixedExpertExchange`], rows at the EP size).
 //! - `kda_tp_gpus = b > 1`: the KDA layers only run tensor-parallel over
 //!   groups of `b` ranks. Every rank still owns its requests (scheduler, KV
 //!   cache, DSA layers, FFN and MoE stay rank-local); each KDA layer
@@ -192,7 +192,7 @@ pub enum ExpertExchange {
     /// vLLM's profiled all-gatherv and bf16 reduce-scatterv.
     #[default]
     MeasuredAllgather,
-    /// [`FixedExpertExchange`] (NVFP4, EP 8 only).
+    /// [`FixedExpertExchange`] (NVFP4; rows at the EP size).
     FixedPattern,
 }
 
@@ -422,16 +422,13 @@ pub fn build_configs(
                  NVFP4 checkpoint",
             ));
         }
-        ExpertExchange::FixedPattern => Some(
-            FixedExpertExchangeConfig::new(
-                &gpu,
-                dp.into(),
-                model.hidden,
-                model.num_experts_per_tok,
-                max_total_tokens,
-            )
-            .map_err(fit_failed)?,
-        ),
+        ExpertExchange::FixedPattern => Some(FixedExpertExchangeConfig::new(
+            &gpu,
+            dp.into(),
+            model.hidden,
+            model.num_experts_per_tok,
+            max_total_tokens,
+        )),
     };
     let mut template = local.routed[0].clone();
     template.ep_size = dp;

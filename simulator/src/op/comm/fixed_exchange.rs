@@ -34,8 +34,6 @@ use crate::timing::{
 const PUSH_BACKENDS: &[&str] = &["mnnvl_lamport"];
 /// Push, or each owner reading its peers' fabric-mapped buffers.
 const PUSH_OR_PULL_BACKENDS: &[&str] = &["mnnvl_lamport", "mnnvl_pull"];
-/// The only EP group the expert exchange's rows span.
-pub const FIXED_EXPERT_EXCHANGE_EP_SIZE: u32 = 8;
 const FABRIC: &str = "nvlink";
 
 /// The expert exchange's two kernels for one EP group.
@@ -49,21 +47,16 @@ pub struct FixedExpertExchangeConfig {
 
 impl FixedExpertExchangeConfig {
     /// `max_total_tokens` is the largest row count summed over the group (the
-    /// measured grids' total axis).
+    /// measured grids' total axis). Both kernels are keyed by `ep_size`; a
+    /// group without measured rows fails at the row lookup.
     pub fn new(
         gpu_name: &str,
         ep_size: u32,
         hidden: u32,
         top_k: u32,
         max_total_tokens: u32,
-    ) -> Result<Self, String> {
-        if ep_size != FIXED_EXPERT_EXCHANGE_EP_SIZE {
-            return Err(format!(
-                "ep_size {ep_size}: the fixed-pattern expert exchange has rows at \
-                 {FIXED_EXPERT_EXCHANGE_EP_SIZE} GPUs only"
-            ));
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             dispatch: MoeEpQuantizedAllGatherKernelConfig {
                 backends: PUSH_BACKENDS.to_vec(),
                 gpu_name: gpu_name.to_string(),
@@ -83,7 +76,7 @@ impl FixedExpertExchangeConfig {
                 fabric: FABRIC.into(),
                 max_total_tokens,
             },
-        })
+        }
     }
 }
 
@@ -97,7 +90,7 @@ pub struct FixedExpertExchange {
 impl FixedExpertExchange {
     /// The path, for the caller's cost-tree label.
     pub const LABEL: &'static str =
-        "measured fixed-pattern MNNVL all-gather + reduce-scatter (mnnvl_lamport EP8 rows)";
+        "measured fixed-pattern MNNVL all-gather + reduce-scatter (mnnvl_lamport rows at the EP size)";
 
     /// `prefix` is the MoE layer's name; the leaves are
     /// `<prefix>.dispatch_fast_all_gather` and
@@ -292,7 +285,7 @@ mod tests {
     /// rows per rank.
     #[test]
     fn expert_exchange_is_a_pushed_gather_and_reduce_scatter() {
-        let config = FixedExpertExchangeConfig::new(GPU, 8, 4096, 8, 65536).unwrap();
+        let config = FixedExpertExchangeConfig::new(GPU, 8, 4096, 8, 65536);
         let exchange = FixedExpertExchange::build("l0.moe", config, &bridge()).unwrap();
         let mut builder = CostTreeBuilder::new();
         let root = CostNode::Sum(vec![
@@ -336,21 +329,20 @@ mod tests {
         );
     }
 
-    /// The rows exist at EP8 only: another group must fail at config time, not
-    /// extrapolate over the group size.
+    /// The EP size keys both kernels: an EP4 group reads 4-GPU rows, never the
+    /// 8-GPU ones.
     #[test]
-    fn expert_exchange_refuses_groups_without_rows() {
-        for ep_size in [2, 4, 16] {
-            let error = FixedExpertExchangeConfig::new(GPU, ep_size, 4096, 8, 65536).unwrap_err();
-            assert!(error.contains(&format!("ep_size {ep_size}")), "{error}");
-        }
+    fn expert_exchange_keys_both_kernels_by_the_ep_size() {
+        let config = FixedExpertExchangeConfig::new(GPU, 4, 4096, 8, 32768);
+        assert_eq!(config.dispatch.num_gpus, 4);
+        assert_eq!(config.combine.num_gpus, 4);
     }
 
     /// A step in which no rank has rows launches nothing, but both slots are
     /// still filled so the layout does not depend on the batch.
     #[test]
     fn idle_expert_exchange_fills_both_slots_with_zero() {
-        let config = FixedExpertExchangeConfig::new(GPU, 8, 4096, 8, 65536).unwrap();
+        let config = FixedExpertExchangeConfig::new(GPU, 8, 4096, 8, 65536);
         let exchange = FixedExpertExchange::build("l0.moe", config, &bridge()).unwrap();
         let mut buf = [LeafMetrics::MISS; 2];
         let mut inputs = Vec::new();

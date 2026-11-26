@@ -1,6 +1,7 @@
-//! GLM-5.3-Flash NVFP4 + DFlash2 on one 8x B200 node: attention DP, the KDA
-//! layers tensor-parallel in groups, MoE EP8 behind the fixed-pattern
-//! exchange, and the design's kernels. Selector tag
+//! GLM-5.3-Flash NVFP4 + DFlash2 on the B200s of one node (8, or a 4-GPU
+//! pool such as the PD decode pool): attention DP, the KDA layers
+//! tensor-parallel in groups, MoE EP over all of them behind the
+//! fixed-pattern exchange, and the design's kernels. Selector tag
 //! `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`.
 //!
 //! Not a vLLM layout. It is a fixed configuration of
@@ -74,7 +75,7 @@
 //! | DSA, dense FFN, shared expert, router gate, mHC pre/post | measured |
 //! | KDA input all-gather / output reduce-scatter | measured at the group size `b` (`row_all_gather` / `moe_ep_reduce_scatter`) |
 //! | routed experts, dispatch quant, router top-k select | measured |
-//! | exchange dispatch + combine | measured (`moe_ep_quantized_all_gather` / `moe_ep_reduce_scatter` `mnnvl_lamport`, B200 EP8) |
+//! | exchange dispatch + combine | measured (`moe_ep_quantized_all_gather` / `moe_ep_reduce_scatter` `mnnvl_lamport`, B200, rows at the EP size) |
 //! | shared-expert exposure | measured table (`model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json`) |
 //! | DFlash2 draft (TP1 per rank) | measured |
 //! | mHC boundaries | measured, faster of `vllm_tilelang(_post_addend)` and `cuda_one_launch` per row count |
