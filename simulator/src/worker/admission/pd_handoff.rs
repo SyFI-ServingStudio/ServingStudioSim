@@ -46,6 +46,38 @@
 //! supersedes the session's shorter copies here and pool-wide
 //! (`HandoffKv::invalidate_older_copies`); the landing carries the session
 //! and tokens so L6 invalidates the other heads' HBM copies too.
+//!
+//! Pending cap ([`PendingCap`], `pd_max_pending_kv_fraction`). A sticky
+//! write-back waits on HBM's loading area, and the decode keeps its copy
+//! meanwhile, so the head must not let its own requests close that area for
+//! good. The head's *pending* KV is what it has committed to requests not yet
+//! released to the decode: its reservations (running prefills), its held
+//! hand-offs (`HandoffKv::committed_kv_units`), and for each request whose
+//! tier read has started (reading or landed, not yet admitted; `FreshReads`)
+//! the larger of its whole footprint and what its read holds. Retained
+//! prefixes are evictable and not pending; write-backs land without waiting
+//! on anything and are not either.
+//! A new request is admitted, or its tier read started, only while pending
+//! plus its footprint stays within the limit, or when nothing is pending (a
+//! request larger than the limit then runs alone). Landed reads, running
+//! prefills and write-backs are never gated.
+//!
+//! The default limit is the capacity less HBM's loading area `A`
+//! ([`KvCacheStore::pending_kv_limit`](crate::worker::kv::KvCacheStore)).
+//! Invariant: `pending <= capacity - A` whenever more than one request is
+//! pending. Why the phase-4 circular wait cannot form: a write-back waits only
+//! while the area holds something. Reads and write-backs in flight land on
+//! their own, so a lasting wait needs the area full of landed reads whose
+//! requests admission refuses. The front one, `x`, is refused only if
+//! `promised + max(held, A) + footprint(x) > capacity`. With no write-back in
+//! flight `held` is the hand-offs plus the other reads' holds, each counted
+//! in pending at least at its hold, so `promised + held + footprint(x) <= pending <=
+//! capacity - A`, and `promised + A + footprint(x) <= capacity` likewise: `x`
+//! fits, is admitted (the cap does not gate it), and gives its area share
+//! back. So the area drains, and a write-back starts and lands, freeing the
+//! decode, which can then pull and release the head's hand-offs. Without a
+//! loading area (unstaged write-backs wait for their hold to fit) the default
+//! limit is the whole capacity and the cap adds nothing.
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -56,6 +88,26 @@ use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{HandBack, HandoffKv, StageHandoffBytes, WritebackRoom};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::types::DecodeWriteback;
+
+/// A PD prefill head's pending KV against its limit, for one formation
+/// (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingCap {
+    limit: u64,
+    pending: u64,
+}
+
+impl PendingCap {
+    /// Commit `units` more if pending stays within the limit or nothing is
+    /// pending yet; otherwise commit nothing.
+    pub(super) fn take(&mut self, units: u64) -> bool {
+        if self.pending > 0 && self.pending + units > self.limit {
+            return false;
+        }
+        self.pending += units;
+        true
+    }
+}
 
 /// One request handed off to a PD decode pool, until the shell emits it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +138,8 @@ pub(crate) struct PdHandoff {
     handed_off: Vec<PrefillHandoff>,
     /// Taking the decode's write-backs back in; `None` without.
     writeback: Option<PdWriteback>,
+    /// The bound on pending KV units; `None`: unbounded.
+    pending_limit: Option<u64>,
 }
 
 /// The write-back side of [`PdHandoff`].
@@ -123,7 +177,36 @@ impl PdHandoff {
             stage_bytes,
             handed_off: Vec::new(),
             writeback: None,
+            pending_limit: None,
         }
+    }
+
+    /// Bound the head's pending KV by `limit` units (module docs).
+    pub(crate) fn with_pending_limit(mut self, limit: u64) -> Self {
+        self.pending_limit = Some(limit);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_pending_limit(mut self) -> Self {
+        self.pending_limit = None;
+        self
+    }
+
+    /// This formation's pending cap: the store's committed KV (tier reads'
+    /// holds included) plus `reading_units`, what the whole footprints of the
+    /// requests whose tier reads have started exceed their holds by; `None`
+    /// when unbounded.
+    pub(super) fn pending_cap<K: HandoffKv>(
+        &self,
+        kv_store: &K,
+        partition: PartitionId,
+        reading_units: u64,
+    ) -> Option<PendingCap> {
+        self.pending_limit.map(|limit| PendingCap {
+            limit,
+            pending: kv_store.committed_kv_units(partition) + reading_units,
+        })
     }
 
     /// Take each finished session round's context back from the decode,

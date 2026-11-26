@@ -515,7 +515,14 @@ room, the decode rank scatters each stage its slice (`submit_scatter`, kind
 `pd_kv_writeback`), and at the landing the context supersedes every older copy
 of the session (`KvCacheStore::invalidate`: HBM and each tier) and becomes the
 retained prefix (`kv/kv_cache_store/writeback.rs`). The head's
-`WritebackLanded` frees the decode's hold. With a `pd` deployment's
+`WritebackLanded` frees the decode's hold. Because the decode keeps its copy
+while a write-back waits, the head bounds its pending KV
+(`pd_max_pending_kv_fraction`, `PdHandoff::with_pending_limit`, default with a
+sticky write-back: capacity less the loading area): running prefills, held
+hand-offs (`HandoffKv::committed_kv_units`) and started tier reads at their
+whole footprint; a fresh request is admitted, or its read started, only within
+it, so landed reads can always be admitted and the area drains for the
+write-backs (`admission/pd_handoff.rs`). With a `pd` deployment's
 `shared_pool` the heads' DRAM tiers are one shared pool
 (`kv/shared/shared_pool.rs`, `WorkerConfig::shared_dram_pool`,
 `with_host_tiers` → `KvCacheStore::with_pooled_prefix_tiers`), and with

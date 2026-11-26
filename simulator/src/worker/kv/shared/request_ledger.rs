@@ -337,6 +337,25 @@ impl RequestLedger {
         Some((partition, kv_tokens))
     }
 
+    /// The units `request` holds; 0 when it holds nothing.
+    pub(crate) fn held_units(&self, request: RequestId) -> u64 {
+        self.held.get(&request).map_or(0, |&(_, units, _)| units)
+    }
+
+    /// Units held on `partition` by the requests `counts` accepts, without
+    /// the loading-area floor.
+    pub(crate) fn partition_held_where(
+        &self,
+        partition: PartitionId,
+        mut counts: impl FnMut(RequestId) -> bool,
+    ) -> u64 {
+        self.held
+            .iter()
+            .filter(|&(&request, &(held_on, _, _))| held_on == partition && counts(request))
+            .map(|(_, &(_, units, _))| units)
+            .sum()
+    }
+
     /// Held units, at least the partition's loading area.
     #[inline]
     pub(crate) fn partition_held(&self, partition: PartitionId) -> u64 {
@@ -348,6 +367,10 @@ impl RequestLedger {
     /// retained-prefix tier never use them.
     pub(crate) fn set_loading_area(&mut self, partition: PartitionId, units: u64) {
         self.loading_area_by_partition[partition as usize] = units;
+    }
+
+    pub(crate) fn loading_area(&self, partition: PartitionId) -> u64 {
+        self.loading_area_by_partition[partition as usize]
     }
 
     // ── resolved prefill context ─────────────────────────────────────────────

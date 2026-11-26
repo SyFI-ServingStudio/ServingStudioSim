@@ -282,6 +282,7 @@ fn build_pipeline_prefill(
     let IterWorkerSel::PipelineChunkedPrefill {
         pd_release,
         writeback_target,
+        pd_max_pending_kv_fraction,
         ..
     } = &pg.worker
     else {
@@ -323,6 +324,13 @@ fn build_pipeline_prefill(
     );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
     prefill_wc.pd_writeback = writeback;
+    if let Some(fraction) = *pd_max_pending_kv_fraction {
+        ensure!(
+            fraction > 0.0 && fraction <= 1.0,
+            "pd: pd_max_pending_kv_fraction ({fraction}) must be in (0, 1]"
+        );
+    }
+    prefill_wc.pd_max_pending_kv_fraction = *pd_max_pending_kv_fraction;
     let IterWorkerSel::Speculative { draft_tokens, .. } = &dg.worker else {
         bail!(
             "pd: a pipeline prefill pool pairs with a speculative decode pool (worker \

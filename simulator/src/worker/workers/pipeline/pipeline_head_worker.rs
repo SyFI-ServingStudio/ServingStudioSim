@@ -2555,6 +2555,83 @@ mod tests {
         assert_eq!(first, second, "{landed:?}");
     }
 
+    /// The phase-4 circular wait. A 120-token head with a 48-token loading
+    /// area hands off A (session 1, 30 tokens), B1 and B2 (40 each); the
+    /// decode pulls A at 30 ms, and is then full: it pulls nothing more until
+    /// A's write-back (30 tokens, 31 in the area) lands. Two pre-run sessions
+    /// arrive at 30 ms whose staged reads take 11 and 31 tokens of the area.
+    /// Without the pending limit both reads start beside the held B1 and B2;
+    /// the first lands but cannot be admitted (80 held + 30 of the second
+    /// read + its own 15 > 120), so the second keeps 31 tokens of the area,
+    /// A's write-back never fits beside it, and nothing moves again. With the
+    /// default limit (120 - 48 = 72) B2 waits behind A and B1 and the second
+    /// read behind the first, the write-back fits, and every request goes
+    /// through.
+    fn circular_wait(limited: bool) -> (usize, usize) {
+        let store = shared_with(&[(0, 30, 5), (1, 40, 5), (2, 40, 5), (3, 4, 5), (4, 4, 5)]);
+        for (id, session, declared, arrival_ms) in [
+            (0, 1, 0, 0.0),
+            (1, 2, 0, 0.0),
+            (2, 3, 0, 0.0),
+            (3, 4, 10, 30.0),
+            (4, 5, 30, 30.0),
+        ] {
+            as_session(&store, id, session, declared, arrival_ms);
+        }
+        let (mut worker, groups, decode) = writeback_head(
+            Rc::clone(&store),
+            staged_config(tiered_config().prefix_tiers),
+            true,
+        );
+        if !limited {
+            worker.admission.without_pd_pending_limit();
+        }
+        let mut events = Vec::new();
+        for id in 0..3 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(&mut worker, Time::ZERO, Time::from_ms(29.0), &mut events);
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(0),
+            at: Time::from_ms(30.0),
+        });
+        for id in 3..5 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(
+            &mut worker,
+            Time::from_ms(30.0),
+            Time::from_ms(31.0),
+            &mut events,
+        );
+        worker.enqueue(writeback(0, 30, &groups, decode, 32.0));
+        let mut released = vec![RequestId(0)];
+        for step in 0..100 {
+            let from = Time::from_ms(32.0 + f64::from(step) * 5.0);
+            run_until(&mut worker, from, from + Time::from_ms(5.0), &mut events);
+            // The decode makes room only when A's write-back has landed.
+            if writebacks_landed(&events).is_empty() {
+                continue;
+            }
+            let at = from + Time::from_ms(5.0);
+            for (req, ..) in handed_off(&events) {
+                if !released.contains(&req) {
+                    released.push(req);
+                    worker.enqueue(PipelineHeadMsg::ReleaseKv { req, at });
+                }
+            }
+        }
+        (handed_off(&events).len(), writebacks_landed(&events).len())
+    }
+
+    #[test]
+    fn the_pending_limit_keeps_the_loading_area_free_for_a_writeback() {
+        assert_eq!(circular_wait(true), (5, 1));
+        let (handed_off, landed) = circular_wait(false);
+        assert_eq!(landed, 0, "the write-back never starts");
+        assert!(handed_off < 5, "{handed_off} hand-offs");
+    }
+
     fn pd_head_config() -> WorkerConfig {
         WorkerConfig {
             max_batch_tokens: Some(64),

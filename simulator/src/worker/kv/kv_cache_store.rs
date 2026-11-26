@@ -296,6 +296,18 @@ impl HandoffKv for KvCacheStore {
         KvCacheStore::has_writeback_room(self, partition, tokens)
     }
 
+    fn committed_kv_units(&self, partition: PartitionId) -> u64 {
+        KvCacheStore::committed_kv_units(self, partition)
+    }
+
+    fn held_units(&self, request: RequestId) -> u64 {
+        self.ledger.held_units(request)
+    }
+
+    fn footprint_units(&self, footprint: &KvFootprint) -> u64 {
+        footprint.reserved_units()
+    }
+
     fn start_writeback(
         &mut self,
         partition: PartitionId,

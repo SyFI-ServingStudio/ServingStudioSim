@@ -82,6 +82,16 @@ impl Deployment for PpDeployment {
                  pipeline decodes its own requests"
             );
         }
+        if let IterWorkerSel::PipelineChunkedPrefill {
+            pd_max_pending_kv_fraction: Some(_),
+            ..
+        } = &g.worker
+        {
+            bail!(
+                "pp: pd_max_pending_kv_fraction applies to a pd deployment's pipeline prefill \
+                 pool; a pp pipeline decodes its own requests"
+            );
+        }
         let worker_config = worker_config(
             &cfg.io,
             &g.worker,

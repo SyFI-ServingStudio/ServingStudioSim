@@ -59,7 +59,11 @@
 //! the decode side's pull lands, then retains or drops it (`pd_handoff.rs`).
 //! Its stages are logged in the PD vocabulary. With a write-back
 //! (`with_pd_writeback`) the decode returns each finished session round's
-//! whole context, which lands here as the session's retained prefix.
+//! whole context, which lands here as the session's retained prefix. A pending
+//! cap (`with_pd_pending_limit`) bounds the KV committed to requests not yet
+//! released: each formation takes the head's pending KV once, and a fresh
+//! request is admitted, or its tier read started, only within the cap
+//! (`pd_handoff.rs`).
 //!
 //! Under balanced retention (`with_balanced_retention`, not vLLM) a retained
 //! context lies once over the stages, and a hit first pulls each stage's
@@ -87,7 +91,7 @@ use super::chunked_prefill_admission::ChunkEndAlignment;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
-use super::pd_handoff::{LandedWriteback, PdHandoff, PrefillHandoff};
+use super::pd_handoff::{LandedWriteback, PdHandoff, PendingCap, PrefillHandoff};
 use super::policy::{ForceSchedule, Queued};
 use super::prefill_rank::{PrefillRank, Rank};
 use super::read_wait::ReadWait;
@@ -99,6 +103,12 @@ use super::{
 
 /// The only attention partition of a pipeline head.
 const PARTITION: u16 = 0;
+
+/// A fresh candidate's context after its prefill: its declared prefix and
+/// its fresh prompt, whatever HBM or a tier holds of it.
+fn post_prefill_context_tokens(candidate: &AdmissionCandidate) -> u32 {
+    candidate.fresh_prompt_tokens + candidate.session_input.declared_prefix_tokens()
+}
 
 pub struct PipelinedChunkedPrefillAdmission<P: PendingOrderPolicy> {
     policy: Deadline<P>,
@@ -135,6 +145,8 @@ pub struct PipelinedChunkedPrefillAdmission<P: PendingOrderPolicy> {
     /// The prefill side of a PD deployment: a request is handed off at its
     /// first token and its context held until the decode side's pull lands.
     pd_handoff: Option<PdHandoff>,
+    /// The formation's pending cap, with a PD pending limit.
+    pending_cap: Option<PendingCap>,
     /// The stage codes stamped: the unified vocabulary, or PD's as a PD
     /// prefill.
     stages: LifecycleStages,
@@ -286,6 +298,7 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
             reads: FreshReads::new(1),
             external_decode: None,
             pd_handoff: None,
+            pending_cap: None,
             stages: LocalIngress::STAGES,
             back: None,
             copies: None,
@@ -331,6 +344,14 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self.reads.reading()
     }
 
+    /// Lift the PD head's pending limit, to show what it prevents.
+    #[cfg(test)]
+    pub(crate) fn without_pd_pending_limit(&mut self) {
+        if let Some(pd_handoff) = self.pd_handoff.take() {
+            self.pd_handoff = Some(pd_handoff.without_pending_limit());
+        }
+    }
+
     /// Run each request to its first token and take its context back from a
     /// decode elsewhere. Not vLLM.
     pub(crate) fn with_external_decode(mut self) -> Self {
@@ -360,6 +381,16 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self.pd_handoff = Some(PdHandoff::new(release, stage_bytes));
         // The vocabulary a PD decode pool's lifecycle stamps too.
         self.stages = HandoffIngress::STAGES;
+        self
+    }
+
+    /// Bound the PD head's pending KV by `limit` units (`pd_handoff.rs`).
+    pub(crate) fn with_pd_pending_limit(mut self, limit: u64) -> Self {
+        let pd_handoff = self
+            .pd_handoff
+            .take()
+            .expect("a pending limit bounds a PD prefill head");
+        self.pd_handoff = Some(pd_handoff.with_pending_limit(limit));
         self
     }
 
@@ -533,9 +564,26 @@ where
         let mut remaining_budget = budget;
         let mut passed_over = Vec::new();
         let (policy, policy_context) = (&mut self.policy, &mut self.policy_context);
+        let pending_cap = &mut self.pending_cap;
+        let mut start_gate = |kv_store: &K, candidate: &AdmissionCandidate| {
+            pending_cap.as_mut().is_none_or(|cap| {
+                let footprint = kv_store.footprint(
+                    candidate.request_id,
+                    post_prefill_context_tokens(candidate),
+                    candidate.remaining_output_tokens,
+                );
+                cap.take(kv_store.footprint_units(&footprint))
+            })
+        };
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
-            self.reads
-                .start_staged_reads(PARTITION, policy, policy_context, kv_store, now);
+            self.reads.start_staged_reads(
+                PARTITION,
+                policy,
+                policy_context,
+                kv_store,
+                &mut start_gate,
+                now,
+            );
         }
         while remaining_budget > 0 {
             let Some((source, candidate)) =
@@ -552,6 +600,7 @@ where
                 source,
                 candidate,
                 &mut passed_over,
+                &mut start_gate,
                 now,
             ) {
                 AtHead::Admit => {}
@@ -597,6 +646,10 @@ where
                 candidate.remaining_output_tokens,
             );
             if !kv_store.fits(PARTITION, &footprint) {
+                break;
+            }
+            // A landed read's request was counted when its read started.
+            if source != FreshSource::Landed && !start_gate(kv_store, &candidate) {
                 break;
             }
             self.reads
@@ -785,6 +838,23 @@ where
             }
             remaining_budget = remaining_budget.min(rule);
         }
+        self.pending_cap = self.pd_handoff.as_ref().and_then(|pd_handoff| {
+            let reading_units = self
+                .reads
+                .candidates(PARTITION)
+                .map(|candidate| {
+                    let footprint = kv_store.footprint(
+                        candidate.request_id,
+                        post_prefill_context_tokens(candidate),
+                        candidate.remaining_output_tokens,
+                    );
+                    kv_store
+                        .footprint_units(&footprint)
+                        .saturating_sub(kv_store.held_units(candidate.request_id))
+                })
+                .sum();
+            pd_handoff.pending_cap(kv_store, PARTITION, reading_units)
+        });
         self.fill_prefill(
             self.started_order,
             kv_store,

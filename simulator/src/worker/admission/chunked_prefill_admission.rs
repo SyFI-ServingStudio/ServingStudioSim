@@ -1088,8 +1088,14 @@ where
             && (self.delayer.is_none() || step.admits)
         {
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
-            self.reads
-                .start_staged_reads(partition, policy, policy_context, kv_store, now);
+            self.reads.start_staged_reads(
+                partition,
+                policy,
+                policy_context,
+                kv_store,
+                &mut |_, _| true,
+                now,
+            );
         }
         let mut admitted_prompts = 0;
         while step.admits && remaining_budget > drafting_slots {
@@ -1120,6 +1126,7 @@ where
                 source,
                 candidate,
                 &mut passed_over,
+                &mut |_, _| true,
                 now,
             ) {
                 AtHead::Admit => {}

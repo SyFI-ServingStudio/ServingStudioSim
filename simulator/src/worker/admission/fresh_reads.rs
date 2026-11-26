@@ -24,6 +24,12 @@
 //! nothing, and a landed one whose context HBM evicted again goes back to the
 //! pending order to be read again.
 //!
+//! A PD prefill head bounds its pending KV (`pd_handoff.rs`): each call that
+//! may start a read takes a `start_gate`, which commits the request's whole
+//! footprint under that bound or refuses the read. A refusal stops the
+//! loading pass (no later read jumps it) or, unstaged, admission. The other
+//! lifecycle passes a gate that always admits.
+//!
 //! The lifecycle owns its partitions' queues (`Deadline`) and hands each call
 //! the one partition it works on; this module owns only the requests out of
 //! those queues and when their reads start. Every request ranks by
@@ -105,6 +111,22 @@ impl FreshReads {
         self.landed[usize::from(partition)].len()
     }
 
+    /// `partition`'s requests reading or landed and not yet admitted.
+    pub(super) fn candidates(
+        &self,
+        partition: PartitionId,
+    ) -> impl Iterator<Item = &AdmissionCandidate> + '_ {
+        self.reading
+            .values()
+            .filter(move |(on, _)| *on == partition)
+            .map(|(_, candidate)| candidate)
+            .chain(
+                self.landed[usize::from(partition)]
+                    .iter()
+                    .map(|landed| &landed.candidate),
+            )
+    }
+
     /// Requests reading or landed and not yet admitted.
     pub(super) fn len(&self) -> usize {
         self.reading.len() + self.landed.iter().map(VecDeque::len).sum::<usize>()
@@ -180,14 +202,15 @@ impl FreshReads {
 
     /// Staged loading: start `partition`'s reads of the overdue requests,
     /// then of the pending order, in order, while the loading area each lands
-    /// in has room (module docs). The pass ends once both landing queues have
-    /// stopped.
+    /// in has room and `start_gate` admits each (module docs). The pass ends
+    /// once both landing queues have stopped.
     pub(super) fn start_staged_reads<P: PendingOrderPolicy, K: TieredPrefixKv>(
         &mut self,
         partition: PartitionId,
         policy: &mut Deadline<P>,
         policy_context: &mut P::Context,
         kv_store: &mut K,
+        start_gate: &mut dyn FnMut(&K, &AdmissionCandidate) -> bool,
         now: Time,
     ) {
         let (mut hbm_stopped, mut dram_stopped) = (false, false);
@@ -226,6 +249,11 @@ impl FreshReads {
                 kept.push((source, candidate));
                 continue;
             }
+            if !start_gate(kv_store, &candidate) {
+                (hbm_stopped, dram_stopped) = (true, true);
+                kept.push((source, candidate));
+                continue;
+            }
             kv_store.start_tier_read(
                 partition,
                 candidate.request_id,
@@ -259,8 +287,9 @@ impl FreshReads {
 
     /// Decide what admission does with the candidate [`Self::peek`] returned
     /// (module docs). A landed candidate's context goes back into HBM; one
-    /// whose partition's tiers hold more than HBM starts its read or is
-    /// passed over (`passed_over` takes it), or stops admission.
+    /// whose partition's tiers hold more than HBM starts its read (if
+    /// `start_gate` admits it) or is passed over (`passed_over` takes it), or
+    /// stops admission.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn at_head<P: PendingOrderPolicy, K: TieredPrefixKv>(
         &mut self,
@@ -271,6 +300,7 @@ impl FreshReads {
         source: FreshSource,
         candidate: AdmissionCandidate,
         passed_over: &mut Vec<(FreshSource, AdmissionCandidate)>,
+        start_gate: &mut dyn FnMut(&K, &AdmissionCandidate) -> bool,
         now: Time,
     ) -> AtHead {
         let landed = &mut self.landed[usize::from(partition)];
@@ -312,7 +342,7 @@ impl FreshReads {
         }
         // The whole request must fit before its read starts (vLLM's waiting
         // loop stops at an async load that cannot allocate).
-        if !kv_store.fits(partition, &read.hold) {
+        if !kv_store.fits(partition, &read.hold) || !start_gate(kv_store, &candidate) {
             return AtHead::Stop;
         }
         kv_store.start_tier_read(

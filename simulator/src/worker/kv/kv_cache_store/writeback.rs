@@ -40,6 +40,29 @@ impl KvCacheStore {
         })
     }
 
+    /// See `HandoffKv::committed_kv_units`: residents, reservations and
+    /// every hold but a write-back's.
+    pub(crate) fn committed_kv_units(&self, partition: PartitionId) -> u64 {
+        let held = self
+            .ledger
+            .partition_held_where(partition, |request| !self.writebacks.contains(request));
+        self.partitions[partition as usize].resident_units()
+            + self.ledger.partition_promised(partition)
+            + held
+    }
+
+    /// A PD prefill's bound on its pending KV (`pd_max_pending_kv_fraction`):
+    /// `fraction` of the partition's capacity or, by default, the capacity
+    /// less HBM's loading area, which then stays free for write-backs and
+    /// staged reads (`admission/pd_handoff.rs`).
+    pub(crate) fn pending_kv_limit(&self, partition: PartitionId, fraction: Option<f64>) -> u64 {
+        let capacity = self.partitions[partition as usize].capacity_units();
+        match fraction {
+            Some(fraction) => (capacity as f64 * fraction) as u64,
+            None => capacity - self.ledger.loading_area(partition),
+        }
+    }
+
     pub(crate) fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom {
         let room = match self.writeback_staged_charge(partition, tokens) {
             Some(staged) => self.tier_chains[slot_of(self.group_cache, partition)]

@@ -553,6 +553,17 @@ pub trait HandoffKv: IterWorkerKv {
     /// read); unstaged, when its hold fits, never when it exceeds the
     /// partition.
     fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom;
+    /// The KV a PD prefill has committed to requests it has not released to
+    /// the decode: its residents, its reservations (running prefills), its
+    /// held hand-offs and its tier reads' holds. Not write-backs' holds,
+    /// which land without waiting on anything; retained prefixes are
+    /// evictable.
+    fn committed_kv_units(&self, partition: PartitionId) -> u64;
+    /// The units `request` holds (a hand-off, a tier read or a write-back);
+    /// 0 when it holds nothing.
+    fn held_units(&self, request: RequestId) -> u64;
+    /// The units `footprint` reserves.
+    fn footprint_units(&self, footprint: &Self::Footprint) -> u64;
     /// Start `request`'s write-back of `round`, `tokens` context tokens
     /// landing at `ready`: take its share of HBM's loading area and hold its
     /// footprint, evicting retained prefixes through the victim chain.

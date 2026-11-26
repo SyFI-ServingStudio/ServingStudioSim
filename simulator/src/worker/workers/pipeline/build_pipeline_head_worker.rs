@@ -199,6 +199,14 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         } else if config.pd_writeback {
             admission = admission.with_pd_writeback(cluster.clone());
         }
+        // A sticky write-back waits on HBM's loading area: by default the
+        // head keeps its pending KV out of it (`pd_handoff.rs`).
+        let sticky_writeback = config.pd_writeback && !config.pd_writeback_pool;
+        if config.pd_max_pending_kv_fraction.is_some() || sticky_writeback {
+            admission = admission.with_pd_pending_limit(
+                kv_store.pending_kv_limit(0, config.pd_max_pending_kv_fraction),
+            );
+        }
     } else {
         assert!(
             !config.pd_writeback,

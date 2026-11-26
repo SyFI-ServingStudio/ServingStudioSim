@@ -723,6 +723,10 @@ pub struct WorkerConfig {
     /// Read by the PD speculative decode recipe and, with `pd_handoff`, the
     /// pipeline recipe.
     pub pd_writeback: bool,
+    /// PD prefill: the bound on the head's pending KV as a fraction of its
+    /// capacity (`pd_max_pending_kv_fraction`); `None`: the derived default
+    /// (`admission/pd_handoff.rs`). Only the pipeline recipe reads it.
+    pub pd_max_pending_kv_fraction: Option<f64>,
     /// With `pd_writeback` on a PD prefill head: the round goes into the
     /// shared DRAM pool (`writeback_target: shared-pool`), not this head's
     /// HBM. Only the pipeline recipe reads it.
@@ -830,6 +834,7 @@ impl Default for WorkerConfig {
             external_decode: false,
             pd_handoff: None,
             pd_writeback: false,
+            pd_max_pending_kv_fraction: None,
             pd_writeback_pool: false,
             shared_dram_pool: None,
             prefix_tiers: Vec::new(),

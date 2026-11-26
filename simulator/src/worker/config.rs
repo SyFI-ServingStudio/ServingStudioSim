@@ -1805,6 +1805,19 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
         writeback_target: Option<WritebackTarget>,
+        /// As the prefill pool of a `pd` deployment, the bound on the KV the
+        /// pipeline commits to requests it has not yet released to the
+        /// decode (running prefills, held hand-offs, started tier reads at
+        /// their whole footprint), as a fraction of its HBM KV capacity in
+        /// (0, 1]: a fresh request is admitted, or its tier read started,
+        /// only within it, or when nothing is pending. Unset: with
+        /// `writeback_target: sticky-prefill`, the capacity less
+        /// `prefix_tier_loading_area`, which keeps the loading area free for
+        /// write-backs so the prefill and decode cannot wait on each other
+        /// (`admission/pd_handoff.rs`); otherwise unbounded. Not vLLM. Only
+        /// a `pd` deployment reads it.
+        #[serde(default)]
+        pd_max_pending_kv_fraction: Option<f64>,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]

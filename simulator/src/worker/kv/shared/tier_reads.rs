@@ -309,6 +309,10 @@ impl InboundWritebacks {
         landed
     }
 
+    pub(crate) fn contains(&self, request: RequestId) -> bool {
+        self.records.contains_key(&request)
+    }
+
     pub(crate) fn take(&mut self, request: RequestId) -> InboundWriteback {
         self.records
             .remove(&request)
