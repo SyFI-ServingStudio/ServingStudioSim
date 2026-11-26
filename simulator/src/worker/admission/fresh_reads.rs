@@ -100,6 +100,11 @@ impl FreshReads {
         self.reading.len()
     }
 
+    /// `partition`'s requests whose read has landed, not yet admitted.
+    pub(super) fn landed_len(&self, partition: PartitionId) -> usize {
+        self.landed[usize::from(partition)].len()
+    }
+
     /// Requests reading or landed and not yet admitted.
     pub(super) fn len(&self) -> usize {
         self.reading.len() + self.landed.iter().map(VecDeque::len).sum::<usize>()

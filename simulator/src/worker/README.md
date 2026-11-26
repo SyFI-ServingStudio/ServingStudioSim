@@ -524,6 +524,13 @@ chooses where a cold request lands. `round-robin` (default) rotates blindly;
 waiting requests penalised by `6 * max(0, kv_usage - 0.5)` each, scan start
 rotated per placement. Retained-prefix affinity still wins over both.
 
+Both colocated chunked selectors also take SGLang's prefill delayer
+(`prefill_delayer`, `admission/prefill_delayer.rs`), a lifecycle gate on fresh
+admission negotiated once per formation over every attention DP rank, and
+`prefill_max_requests`, a per-rank cap on fresh prompts per iteration. Off by
+default; the PD decode recipe ignores both. Rules: `doc/detailed_design/L5.md`
+§4.
+
 KV admission is a separate selector component (`kv_admission_policy`), shared
 by `chunked_prefill` and `speculative`:
 

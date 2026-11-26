@@ -412,6 +412,8 @@ pub const ALL_STREAMS: &[&str] = &[
     "gpu_cluster",
     "kv_snapshot",
     "network_event",
+    "prefill_delayer",
+    "prefill_delayer_request",
     "prefix_cache_event",
     "request_state",
     "request_slo",

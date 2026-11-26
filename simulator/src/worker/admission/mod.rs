@@ -16,6 +16,7 @@ mod pd_handoff;
 mod pipelined_chunked_prefill_admission;
 mod placement;
 mod policy;
+mod prefill_delayer;
 mod prefill_handoff_admission;
 mod prefill_rank;
 mod read_wait;
@@ -41,6 +42,8 @@ pub use policy::{
     AdmissionCandidate, Deadline, FifoOrder, ForceSchedule, HitsFirst, LongestPrefixMatch,
     PendingOrder, PendingOrderKind, PendingOrderPolicy, SessionStartOrder, ShortestJobFirst,
 };
+pub(crate) use prefill_delayer::PrefillDelayer;
+pub use prefill_delayer::PrefillDelayerConfig;
 pub use prefill_handoff_admission::PrefillHandoffAdmission;
 pub use prefill_rank::{PrefillRank, SquareCost};
 pub use read_wait::{ReadWait, ReadWaitPolicy};
@@ -82,6 +85,12 @@ pub trait IterAdmission<K: KvStore> {
     }
     /// When the next host-tier read lands.
     fn next_read_landing(&self, _kv_store: &K) -> Option<Time> {
+        None
+    }
+    /// The earliest time an idle worker may form its next batch, when a gate
+    /// spaces its passes (a delayed prefill delayer pass that ran nothing);
+    /// `None`: whenever there is work.
+    fn next_pass_not_before(&self) -> Option<Time> {
         None
     }
 }

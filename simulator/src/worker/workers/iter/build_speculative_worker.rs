@@ -35,7 +35,7 @@ use crate::worker::kv::{KvCacheStore, SharedKvAccounting, TierBytes};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
-use super::build_chunked_prefill_worker::with_chunked_scheduling;
+use super::build_chunked_prefill_worker::{with_chunked_scheduling, with_prefill_gates};
 use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
@@ -54,6 +54,14 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> SpeculativeWorker<M> {
+    // The delayer's per-rank running cap defaults to the verify windows one
+    // iteration's token budget holds.
+    let default_max_running = config.max_batch_tokens.map(|max_batch_tokens| {
+        max_batch_tokens
+            / (config.speculative_draft_tokens + 1 + model.drafting_slots_per_request())
+    });
+    let num_partitions = model.num_attn_dp_groups().max(1) as usize;
+    let delayer_log_dir = cost_log_dir.clone();
     let parts = speculative_parts(
         id,
         pool_tag,
@@ -65,12 +73,14 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         gpu_name,
         &cluster,
     );
-    IterBatchWorker::from_components(
-        parts.context,
-        parts.kv_store,
+    let admission = with_prefill_gates(
         parts.admission,
-        parts.execution,
-    )
+        &config,
+        default_max_running,
+        num_partitions,
+        (delayer_log_dir.as_deref(), pool_tag, id),
+    );
+    IterBatchWorker::from_components(parts.context, parts.kv_store, admission, parts.execution)
 }
 
 /// A speculating chunked-prefill worker's axes, its lifecycle still taking

@@ -1544,6 +1544,7 @@ mod tests {
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
+            prefill_delayer: Default::default(),
         }
     }
 
@@ -1728,6 +1729,7 @@ pools:
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
+            prefill_delayer: Default::default(),
         }
     }
 

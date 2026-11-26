@@ -43,6 +43,14 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> PdSpeculativeDecodeWorker<M> {
+    if config.prefill_delayer.is_some() || config.prefill_max_requests.is_some() {
+        // SGLang ignores `--enable-prefill-delayer` on a decode engine too.
+        tracing::warn!(
+            worker = id.0,
+            pool_tag,
+            "ignoring prefill_delayer / prefill_max_requests on a PD decode pool (no prefill)"
+        );
+    }
     let parts = speculative_parts(
         id,
         pool_tag,

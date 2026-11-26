@@ -191,6 +191,13 @@ where
     fn next_wakeup(&self, now: Time) -> Option<Time> {
         match self.iteration_fsm.worker_state {
             WorkerFsmState::Idle => {
+                if let Some(at) = self.admission.next_pass_not_before().filter(|&at| at > now) {
+                    return Some(
+                        self.admission
+                            .next_read_landing(&self.kv_store)
+                            .map_or(at, |landing| landing.min(at)),
+                    );
+                }
                 // A request whose host-tier read runs can do nothing before
                 // its read lands.
                 let status = self.status();
@@ -1918,5 +1925,125 @@ mod tests {
         }
         assert_eq!(events.len(), 3);
         assert_eq!(hit(&store, 2), Some(50));
+    }
+
+    fn delayer_config(max_delay_passes: u32, idle_pass_ms: f64) -> WorkerConfig {
+        WorkerConfig {
+            max_batch_tokens: Some(16),
+            batch_policy: BatchPolicy::SeparatePrefillPriority,
+            prefill_delayer: Some(crate::worker::admission::PrefillDelayerConfig {
+                max_delay_passes,
+                token_usage_low_watermark: None,
+                queue_min_ratio: None,
+                max_delay: Time::from_ms(5000.0),
+                bs_window: 16,
+                idle_pass: Time::from_ms(idle_pass_ms),
+                max_running_requests: Some(8),
+            }),
+            ..WorkerConfig::default()
+        }
+    }
+
+    fn two_rank_worker(
+        store: SharedRequests,
+        config: WorkerConfig,
+    ) -> ChunkedPrefillWorker<FakeModel> {
+        chunked_worker_with(store, FakeModel::with_dp_groups(1.0, 2), config)
+    }
+
+    fn admits(worker: &ChunkedPrefillWorker<FakeModel>) -> (usize, usize) {
+        (
+            worker.kv_store.prefill_admits(0).count(),
+            worker.kv_store.prefill_admits(1).count(),
+        )
+    }
+
+    #[test]
+    fn the_prefill_delayer_holds_one_rank_prefill_until_it_times_out() {
+        // One queued request on rank 0, nothing on rank 1: `mixed`, so the
+        // delayer delays `max_delay_passes - 1` passes, then times out.
+        let store = shared_with(&[(0, 4, 3)]);
+        let mut worker = two_rank_worker(Rc::clone(&store), delayer_config(3, 0.0));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert!(!worker.form_batch(Time::ZERO, &mut Vec::new()));
+        assert!(!worker.form_batch(Time::ZERO, &mut Vec::new()));
+        assert!(worker.form_batch(Time::ZERO, &mut Vec::new()));
+        assert_eq!(admits(&worker), (1, 0));
+    }
+
+    #[test]
+    fn prefillable_ranks_on_every_partition_are_released_together() {
+        let store = shared_with(&[(0, 4, 3), (1, 4, 3)]);
+        let mut worker = two_rank_worker(Rc::clone(&store), delayer_config(30, 0.0));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        // `all`, no decode yet: R - 0 >= max_prefill_bs, so no wait.
+        assert!(worker.form_batch(Time::ZERO, &mut Vec::new()));
+        assert_eq!(admits(&worker), (1, 1));
+    }
+
+    #[test]
+    fn a_started_chunk_runs_while_the_delayer_holds_fresh_prompts() {
+        // 24-token prompt on rank 0 under a 16-token budget, a decoding
+        // request on rank 1. A third request queues behind the started prompt
+        // on rank 0; rank 1 has nothing to prefill, so the pass is `mixed` and
+        // denied: the started chunk runs, the fresh prompt waits.
+        let store = shared_with(&[(0, 24, 3), (1, 4, 50), (2, 4, 3)]);
+        let mut worker = two_rank_worker(Rc::clone(&store), delayer_config(30, 0.0));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        run_iteration(&mut worker, Time::ZERO);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert!(worker.form_batch(Time::from_ms(1.0), &mut Vec::new()));
+        assert_eq!(admits(&worker), (1, 0));
+        assert_eq!(
+            worker.kv_store.prefill_admits(0).next(),
+            Some(RequestId(0)),
+            "only the started prompt's chunk runs"
+        );
+        assert!(
+            !worker.batch_plan.partition_runs_decode(0)
+                && worker.batch_plan.partition_runs_decode(1),
+            "the prefill-free rank decodes"
+        );
+    }
+
+    #[test]
+    fn an_idle_pass_spaces_the_next_delayed_pass() {
+        let store = shared_with(&[(0, 4, 3)]);
+        let mut worker = two_rank_worker(Rc::clone(&store), delayer_config(3, 1.0));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        let mut events = Vec::new();
+        assert_eq!(
+            worker.tick(Time::ZERO, &mut events),
+            Some(Time::from_ms(1.0))
+        );
+        // Not due: no pass, so no delay is spent.
+        assert!(!worker.form_batch(Time::from_ms(0.5), &mut Vec::new()));
+        assert_eq!(
+            worker.tick(Time::from_ms(1.0), &mut events),
+            Some(Time::from_ms(2.0))
+        );
+        assert!(worker.form_batch(Time::from_ms(2.0), &mut Vec::new()));
+        assert_eq!(admits(&worker), (1, 0));
+    }
+
+    #[test]
+    fn prefill_max_requests_caps_fresh_prompts_per_rank_and_iteration() {
+        let store = shared_with(&[(0, 4, 3), (1, 4, 3), (2, 4, 3)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                prefill_max_requests: Some(2),
+                ..WorkerConfig::default()
+            },
+        );
+        for id in 0..3 {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        assert!(worker.form_batch(Time::ZERO, &mut Vec::new()));
+        assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
     }
 }

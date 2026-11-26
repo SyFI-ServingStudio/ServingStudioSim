@@ -18,9 +18,9 @@ use std::sync::Arc;
 
 use crate::arch::contract::IterwiseUnifiedModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
-use crate::log::PrefixCacheLogger;
+use crate::log::{PrefillDelayerLogger, PrefixCacheLogger};
 use crate::worker::admission::{
-    ChunkEndAlignment, ChunkedPrefillAdmission, LoadBalance, PendingOrder,
+    ChunkEndAlignment, ChunkedPrefillAdmission, LoadBalance, PendingOrder, PrefillDelayer,
 };
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
@@ -71,6 +71,46 @@ pub(super) fn with_chunked_scheduling<D>(
     admission
 }
 
+/// The colocated lifecycle's fresh-admission gates: SGLang's prefill delayer
+/// (`config.prefill_delayer`, its per-rank `max_running_requests` defaulting
+/// to `default_max_running`) and `prefill_max_requests`. A PD decode pool
+/// prefills nothing and takes neither.
+pub(super) fn with_prefill_gates<D>(
+    admission: ChunkedPrefillAdmission<PendingOrder, D>,
+    config: &WorkerConfig,
+    default_max_running: Option<u32>,
+    num_partitions: usize,
+    log: (Option<&std::path::Path>, &'static str, WorkerId),
+) -> ChunkedPrefillAdmission<PendingOrder, D> {
+    let mut admission = admission;
+    if let Some(delayer) = config.prefill_delayer {
+        let max_running = delayer
+            .max_running_requests
+            .or(default_max_running)
+            .expect("prefill delayer needs max_running_requests");
+        let (log_dir, pool_tag, id) = log;
+        tracing::info!(
+            worker = id.0,
+            pool_tag,
+            max_running,
+            ?delayer,
+            "prefill delayer"
+        );
+        admission = admission.with_prefill_delayer(PrefillDelayer::new(
+            delayer,
+            max_running,
+            config.prefill_max_requests,
+            num_partitions,
+            id.0,
+            PrefillDelayerLogger::open_opt(log_dir, pool_tag, id),
+        ));
+    }
+    if let Some(cap) = config.prefill_max_requests {
+        admission = admission.with_prefill_max_requests(cap);
+    }
+    admission
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     id: WorkerId,
@@ -87,6 +127,7 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         .max_batch_tokens
         .expect("chunked-prefill worker requires max_batch_tokens");
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let delayer_log_dir = cost_log_dir.clone();
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let kv_cache_layout = model.kv_cache_layout();
     let kv_accounting = resolve_kv_accounting(&kv_cache_layout, model.num_attn_shards(), &config);
@@ -145,6 +186,13 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         chunk_end_quantum.map(ChunkEndAlignment::on_blocks),
         &config,
         id,
+    );
+    let admission = with_prefill_gates(
+        admission,
+        &config,
+        None,
+        num_partitions,
+        (delayer_log_dir.as_deref(), pool_tag, id),
     );
     let admission = match config.back_batching {
         Some(spec) => admission.with_back_stash(BackStash::new(

@@ -990,6 +990,132 @@ impl ForceScheduleSpec {
     }
 }
 
+/// SGLang's prefill delayer and `prefill_max_requests`, flattened into both
+/// colocated chunked selectors (`chunked_prefill`, `speculative`); see
+/// `admission/prefill_delayer.rs`. Off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, ParamStruct)]
+pub struct PrefillDelayerSpec {
+    /// Negotiate fresh-prompt admission across the attention DP ranks once
+    /// per pass (SGLang `enable_prefill_delayer`).
+    #[serde(default)]
+    #[param(default = false)]
+    prefill_delayer: bool,
+    /// At most this many passes per wait, minus one (SGLang default 30).
+    #[serde(default)]
+    prefill_delayer_max_delay_passes: Option<u32>,
+    /// A prefillable rank whose KV usage is below this releases the pass.
+    #[serde(default)]
+    prefill_delayer_token_usage_low_watermark: Option<f64>,
+    /// Opt-in queue trigger: wait until each rank's queue reaches
+    /// `min(running * ratio, prefill_max_requests or max_prefill_bs)`.
+    #[serde(default)]
+    prefill_delayer_queue_min_ratio: Option<f64>,
+    /// The queue trigger's cap on one wait, in simulated ms (SGLang reads
+    /// wall time; default 5000).
+    #[serde(default)]
+    prefill_delayer_max_delay_ms: Option<f64>,
+    /// Prefill attempts each rank's tracker keeps (SGLang default 16).
+    #[serde(default)]
+    prefill_delayer_bs_window: Option<u32>,
+    /// Sim-only: ms between two delayed passes that ran nothing; absent or
+    /// 0 is the next simulator tick.
+    #[serde(default)]
+    prefill_delayer_idle_pass_ms: Option<f64>,
+    /// The delayer's per-rank `max_running_requests`. Absent: the speculative
+    /// selector derives `max_batch_tokens / (draft_tokens + 1 + drafting
+    /// slots)`; `chunked_prefill` requires it. Read only by the delayer; it
+    /// does not cap admission.
+    #[serde(default)]
+    max_running_requests: Option<u32>,
+    /// Per attention DP rank, at most this many fresh prompts admitted per
+    /// iteration (SGLang `add_one_req`; started chunks do not count), and the
+    /// delayer's queue-trigger cap. Absent: no cap.
+    #[serde(default)]
+    prefill_max_requests: Option<u32>,
+}
+
+impl PrefillDelayerSpec {
+    /// The delayer (`None` when off) and `prefill_max_requests`.
+    pub(crate) fn resolve(
+        self,
+        owner: &str,
+        speculative: bool,
+    ) -> Result<(
+        Option<crate::worker::admission::PrefillDelayerConfig>,
+        Option<u32>,
+    )> {
+        ensure!(
+            self.prefill_max_requests.is_none_or(|cap| cap > 0),
+            "{owner}: prefill_max_requests must be positive"
+        );
+        if !self.prefill_delayer {
+            ensure!(
+                self.prefill_delayer_max_delay_passes.is_none()
+                    && self.prefill_delayer_token_usage_low_watermark.is_none()
+                    && self.prefill_delayer_queue_min_ratio.is_none()
+                    && self.prefill_delayer_max_delay_ms.is_none()
+                    && self.prefill_delayer_bs_window.is_none()
+                    && self.prefill_delayer_idle_pass_ms.is_none()
+                    && self.max_running_requests.is_none(),
+                "{owner}: prefill_delayer_* and max_running_requests need prefill_delayer: true"
+            );
+            return Ok((None, self.prefill_max_requests));
+        }
+        let max_delay_passes = self.prefill_delayer_max_delay_passes.unwrap_or(30);
+        ensure!(
+            max_delay_passes > 0,
+            "{owner}: prefill_delayer_max_delay_passes must be positive"
+        );
+        if let Some(low) = self.prefill_delayer_token_usage_low_watermark {
+            ensure!(
+                low.is_finite() && low > 0.0 && low <= 1.0,
+                "{owner}: prefill_delayer_token_usage_low_watermark must be in (0, 1]"
+            );
+        }
+        if let Some(ratio) = self.prefill_delayer_queue_min_ratio {
+            ensure!(
+                ratio.is_finite() && ratio > 0.0,
+                "{owner}: prefill_delayer_queue_min_ratio must be > 0"
+            );
+        }
+        let max_delay_ms = self.prefill_delayer_max_delay_ms.unwrap_or(5000.0);
+        ensure!(
+            max_delay_ms.is_finite() && max_delay_ms > 0.0,
+            "{owner}: prefill_delayer_max_delay_ms must be > 0"
+        );
+        let bs_window = self.prefill_delayer_bs_window.unwrap_or(16);
+        ensure!(
+            bs_window > 0,
+            "{owner}: prefill_delayer_bs_window must be positive"
+        );
+        let idle_pass_ms = self.prefill_delayer_idle_pass_ms.unwrap_or(0.0);
+        ensure!(
+            idle_pass_ms.is_finite() && idle_pass_ms >= 0.0,
+            "{owner}: prefill_delayer_idle_pass_ms must be >= 0"
+        );
+        ensure!(
+            self.max_running_requests.is_none_or(|max| max > 0),
+            "{owner}: max_running_requests must be positive"
+        );
+        ensure!(
+            speculative || self.max_running_requests.is_some(),
+            "{owner}: prefill_delayer on chunked_prefill needs max_running_requests"
+        );
+        Ok((
+            Some(crate::worker::admission::PrefillDelayerConfig {
+                max_delay_passes,
+                token_usage_low_watermark: self.prefill_delayer_token_usage_low_watermark,
+                queue_min_ratio: self.prefill_delayer_queue_min_ratio,
+                max_delay: Time::from_ms(max_delay_ms),
+                bs_window,
+                idle_pass: Time::from_ms(idle_pass_ms),
+                max_running_requests: self.max_running_requests,
+            }),
+            self.prefill_max_requests,
+        ))
+    }
+}
+
 /// Squared-lateness ranked prefill order (`prefill_rank.rs`). Flattened into
 /// both chunked selectors; `square_lambda_per_s > 0` turns it on and replaces
 /// `pending_order`, `srpt` and the force-schedule bound. Not vLLM.
@@ -1291,6 +1417,10 @@ pub enum IterWorkerSel {
         /// Per-rank squared-lateness order; see [`SquareCostSpec`].
         #[serde(flatten)]
         square_cost: SquareCostSpec,
+        /// SGLang's prefill delayer and `prefill_max_requests`; see
+        /// [`PrefillDelayerSpec`].
+        #[serde(flatten)]
+        prefill_delayer: PrefillDelayerSpec,
     },
     /// Chunked prefill with a speculating decode engine: one verify pass per
     /// iteration submits `draft_tokens + 1` rows per resident decode, fewer for a
@@ -1380,6 +1510,10 @@ pub enum IterWorkerSel {
         /// Per-rank squared-lateness order; see [`SquareCostSpec`].
         #[serde(flatten)]
         square_cost: SquareCostSpec,
+        /// SGLang's prefill delayer and `prefill_max_requests`; see
+        /// [`PrefillDelayerSpec`].
+        #[serde(flatten)]
+        prefill_delayer: PrefillDelayerSpec,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1680,6 +1814,21 @@ impl IterWorkerSel {
         };
         config.microbatch_budget =
             microbatch_budget.resolve(owner, *max_batch_tokens, pipelined)?;
+        match self {
+            Self::ChunkedPrefill {
+                prefill_delayer, ..
+            } => {
+                (config.prefill_delayer, config.prefill_max_requests) =
+                    prefill_delayer.resolve(owner, false)?;
+            }
+            Self::Speculative {
+                prefill_delayer, ..
+            } => {
+                (config.prefill_delayer, config.prefill_max_requests) =
+                    prefill_delayer.resolve(owner, true)?;
+            }
+            _ => {}
+        }
         config.started_order = if *srpt {
             StartedOrder::ShortestRemaining
         } else {
@@ -1836,6 +1985,39 @@ mod tests {
         let mut config = WorkerConfig::default();
         worker.apply_chunked_scheduling("t", &mut config)?;
         Ok(config)
+    }
+
+    #[test]
+    fn the_prefill_delayer_resolves_sglang_defaults_and_rejects_orphan_knobs() {
+        let config =
+            chunked_scheduling("speculative", "draft_tokens: 5\nprefill_delayer: true\n").unwrap();
+        let delayer = config.prefill_delayer.expect("delayer on");
+        assert_eq!(delayer.max_delay_passes, 30);
+        assert_eq!(delayer.bs_window, 16);
+        assert_eq!(delayer.max_delay, Time::from_ms(5000.0));
+        assert_eq!(delayer.max_running_requests, None);
+        assert!(chunked_scheduling("chunked_prefill", "prefill_delayer: true\n").is_err());
+        assert!(chunked_scheduling(
+            "chunked_prefill",
+            "prefill_delayer: true\nmax_running_requests: 64\n"
+        )
+        .is_ok());
+        assert!(chunked_scheduling(
+            "speculative",
+            "draft_tokens: 5\nprefill_delayer_max_delay_passes: 5\n"
+        )
+        .is_err());
+        assert!(chunked_scheduling(
+            "speculative",
+            "draft_tokens: 5\nprefill_delayer: true\nprefill_delayer_token_usage_low_watermark: 1.5\n"
+        )
+        .is_err());
+        let capped = chunked_scheduling("chunked_prefill", "prefill_max_requests: 4\n").unwrap();
+        assert_eq!(
+            (capped.prefill_delayer, capped.prefill_max_requests),
+            (None, Some(4))
+        );
+        assert!(chunked_scheduling("chunked_prefill", "prefill_max_requests: 0\n").is_err());
     }
 
     #[test]

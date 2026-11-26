@@ -751,6 +751,13 @@ pub struct WorkerConfig {
     /// Attention-DP partition placement (from the chunked-prefill selector).
     /// Only multi-partition chunked-prefill workers read it.
     pub dp_placement: crate::worker::config::DpPlacement,
+    /// SGLang's prefill delayer on a colocated chunked lifecycle; `None`: off.
+    /// Only the colocated `chunked_prefill` and `speculative` recipes read it
+    /// (a PD decode pool runs no prefill).
+    pub prefill_delayer: Option<crate::worker::admission::PrefillDelayerConfig>,
+    /// Per attention DP rank, at most this many fresh prompts admitted per
+    /// iteration; `None`: no cap. Only the chunked recipes read it.
+    pub prefill_max_requests: Option<u32>,
 }
 
 impl Default for WorkerConfig {
@@ -801,6 +808,8 @@ impl Default for WorkerConfig {
             speculative_draft_tokens: 0,
             speculative_acceptance_seed: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
+            prefill_delayer: None,
+            prefill_max_requests: None,
         }
     }
 }
