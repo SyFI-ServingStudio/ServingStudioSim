@@ -79,16 +79,20 @@ pub(crate) enum CrossCharge {
     ScatterHold,
     /// A tier read's balanced landing, `1/N` on every rank.
     ReadHold,
+    /// A DSA context-parallel prefill's copy of the request's DSA KV (MLA
+    /// latent, indexer, kpool tail) on every rank but its owner.
+    CpPrefixCopy,
 }
 
 impl CrossCharge {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Replica,
         Self::GatherSource,
         Self::KdaPeers,
         Self::PromptSlices,
         Self::ScatterHold,
         Self::ReadHold,
+        Self::CpPrefixCopy,
     ];
 }
 
@@ -389,6 +393,13 @@ impl RequestLedger {
             .get_mut(&request)
             .expect("chunked prefill context must exist")
             .schedule_chunk(chunk_tokens);
+    }
+
+    pub(crate) fn unschedule_prefill_chunk(&mut self, request: RequestId) {
+        self.resolved_prefill_contexts
+            .get_mut(&request)
+            .expect("chunked prefill context must exist")
+            .schedule_chunk(0);
     }
 
     pub(crate) fn complete_prefill_chunk(&mut self, request: RequestId) {
