@@ -2420,6 +2420,7 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         indexer_max_logits_mb: *indexer_max_logits_mb,
         draft_tokens: *draft_tokens,
+        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange::FixedPattern,
     };
     let decode =
         glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(&decode_sel, gpu, name, bridge)

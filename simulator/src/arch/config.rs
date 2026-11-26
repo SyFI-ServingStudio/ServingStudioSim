@@ -378,7 +378,7 @@ pub enum DsaQLoraGemmMode {
 
 const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"];
 
-const EXPERT_EXCHANGES: [&str; 2] =
+const EXPERT_EXCHANGES: [&str; 3] =
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::EXPERT_EXCHANGES;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
 const DRAFT_TOPKS: [&str; 2] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_TOPKS;
@@ -392,6 +392,12 @@ const fn default_kda_tp_gpus() -> u16 {
 }
 
 /// The KDA-TP design's one-node EP group.
+const KDA_TP_FUSED_EXPERT_EXCHANGES: [&str; 2] = ["fixed_pattern", "mega_moe"];
+
+const fn default_fixed_pattern() -> crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange {
+    crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange::FixedPattern
+}
+
 const fn default_kda_tp_fused_ep_size() -> u16 {
     8
 }
@@ -1644,8 +1650,10 @@ pub enum IterArchSel {
         #[param(string, default = "recurrent_per_position", choices = KDA_SPEC_VERIFIES, cache_key)]
         kda_spec_verify: crate::worklet::KdaSpecVerify,
         /// Expert exchange: `measured_allgather` (vLLM's all-gatherv and
-        /// reduce-scatterv) or `fixed_pattern` (the fixed-pattern MNNVL
-        /// exchange as measured; NVFP4 EP 8).
+        /// reduce-scatterv), `fixed_pattern` (the fixed-pattern MNNVL
+        /// exchange as measured; NVFP4 EP 8) or `mega_moe` (DeepGEMM's NVFP4
+        /// mega MoE: dispatch, routed and shared experts and combine in one
+        /// kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
         #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
         expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange,
@@ -1797,6 +1805,14 @@ pub enum IterArchSel {
         #[serde(default = "default_dflash2_draft_tokens")]
         #[param(default = 7, cache_key)]
         draft_tokens: u32,
+        /// The MoE layer's kernels, fixed at engine startup: `fixed_pattern`
+        /// (the design's fused routed experts behind the fixed-pattern
+        /// exchange, the shared expert beside them) or `mega_moe` (DeepGEMM's
+        /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
+        /// one launch).
+        #[serde(default = "default_fixed_pattern")]
+        #[param(string, default = "fixed_pattern", choices = KDA_TP_FUSED_EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange,
     },
     /// GLM-5.3-Flash NVFP4 + DFlash2 as one phase-switched server: prefill
     /// iterations run TP-`prefill_tp_size` (EP = TP) over every rank's chunks,
