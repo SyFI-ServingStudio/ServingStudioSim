@@ -5,7 +5,9 @@
 //!
 //! One CostTree, `Sum[prefill phase, decode phase]`:
 //!
-//! - prefill phase: the TP-N target ([`Glm53FlashVllmModel`], EP = TP = N)
+//! - prefill phase: the TP-N target ([`Glm53FlashVllmModel`], EP = TP = N,
+//!   on the PD prefill head's kernels,
+//!   [`crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SSENGINE_PREFILL_KERNELS`])
 //!   over the merged chunk pairs of all groups, then each rank's DFlash2
 //!   proposer over its own prefill endpoints (Max over ranks), the proposer
 //!   the decode graph runs ([`Glm53FlashDflash2Model::compile_drafts`]);

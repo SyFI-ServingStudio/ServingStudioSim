@@ -338,8 +338,11 @@ def render_skeleton(roles: list[Role], pool_arch: dict[str, str] | None = None) 
 
 def validate_backend_map(nested: dict, roles: list[Role]) -> list[str]:
     """Validate a nested `pool -> role -> backends` map against the enumerated
-    roles. Reports: an unknown role key; a role left unassigned (strict coverage);
-    an unknown backend; a backend incompatible with the role's dtype."""
+    roles. Reports: an unknown role key; a role of a pool the map names left
+    unassigned (strict coverage per pool); an unknown backend; a backend
+    incompatible with the role's dtype. A pool the map does not name keeps its
+    arch's declared backends, so one pool's kernel set (e.g. a tuned engine's
+    prefill pool) can be pinned without restating every other pool's roles."""
     errors: list[str] = []
     # Only per-pool roles are override targets; deployment-level kernels (pool
     # "") aren't routable by the per-pool map, so they're exempt from coverage.
@@ -379,7 +382,10 @@ def validate_backend_map(nested: dict, roles: list[Role]) -> list[str]:
                         f"at {at} (options: {role.options})"
                     )
 
-    missing = [r.key for r in pooled if (r.pool, r.name) not in seen]
+    named_pools = set(nested)
+    missing = [
+        r.key for r in pooled if r.pool in named_pools and (r.pool, r.name) not in seen
+    ]
     if missing:
         shown = ", ".join(missing[:6]) + (" …" if len(missing) > 6 else "")
         errors.append(

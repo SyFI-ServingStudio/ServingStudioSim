@@ -18,6 +18,9 @@ use serde::Deserialize;
 
 use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 use crate::arch::contract::SpeculativeUnifiedModel;
+use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
+    Glm53FlashPrefillKernels, SSENGINE_PREFILL_KERNELS,
+};
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::{self, Glm53FlashDflash2Model};
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::Dflash2DraftChain;
 use crate::arch::kv_layout::KvCacheLayout;
@@ -1681,6 +1684,45 @@ pub fn glm53_flash_vllm_fp8_kda_dsa_moe(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashVllmModel> {
+    glm53_flash_tp_with_kernels(
+        model_spec,
+        quant,
+        tp_size,
+        enable_expert_parallel,
+        max_model_len,
+        routing_kind,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        kernel_path,
+        None,
+        gpu,
+        name,
+        bridge,
+    )
+}
+
+/// [`glm53_flash_vllm_fp8_kda_dsa_moe`] with `prefill_kernels` (if any) in
+/// place of the fork's on the roles that set names.
+#[allow(clippy::too_many_arguments)]
+fn glm53_flash_tp_with_kernels(
+    model_spec: &ModelSpec,
+    quant: Glm53FlashQuant,
+    tp_size: u16,
+    enable_expert_parallel: bool,
+    max_model_len: u32,
+    routing_kind: RoutingKind,
+    routing_seed: Option<u64>,
+    expert_popularity_file: Option<&str>,
+    token_corpus_file: Option<&str>,
+    cudagraph_capture_sizes: &[u32],
+    kernel_path: Glm53FlashKernelPath,
+    prefill_kernels: Option<&Glm53FlashPrefillKernels>,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<Glm53FlashVllmModel> {
     let (model_cfg, demand) = glm53_flash_model_and_demand(
         model_spec,
         quant,
@@ -1698,8 +1740,12 @@ pub fn glm53_flash_vllm_fp8_kda_dsa_moe(
         cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
         kernel_path,
     };
-    let configs = glm53_flash_vllm_fp8_kda_dsa_moe::build_configs(&model_cfg, &parallel, &demand)
-        .context("expanding GLM-5.3-Flash architecture configs")?;
+    let mut configs =
+        glm53_flash_vllm_fp8_kda_dsa_moe::build_configs(&model_cfg, &parallel, &demand)
+            .context("expanding GLM-5.3-Flash architecture configs")?;
+    if let Some(kernels) = prefill_kernels {
+        kernels.apply(&mut configs);
+    }
     let resolved = glm53_flash_vllm_fp8_kda_dsa_moe::resolve_configs(&configs);
     glm53_flash_vllm_fp8_kda_dsa_moe::build(name.to_string(), resolved, bridge)
         .context("building GLM-5.3-Flash model (often a missing profile.db row)")
@@ -2381,7 +2427,9 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
     if *indexer_max_logits_mb == 0 {
         bail!("indexer_max_logits_mb must be positive");
     }
-    let prefill = glm53_flash_vllm_fp8_kda_dsa_moe(
+    // The TP prefill runs the PD prefill head's kernels (SSEngine's), so a
+    // prefill costs the same kernels in both deployments.
+    let prefill = glm53_flash_tp_with_kernels(
         model,
         Glm53FlashQuant::Nvfp4,
         *prefill_tp_size,
@@ -2397,6 +2445,7 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
             mla_layout_copies: false,
             indexer_max_logits_mb: *indexer_max_logits_mb,
         },
+        Some(&SSENGINE_PREFILL_KERNELS),
         gpu,
         &format!("{name}.prefill_tp{prefill_tp_size}"),
         bridge,

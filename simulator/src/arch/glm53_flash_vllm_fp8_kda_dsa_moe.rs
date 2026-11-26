@@ -504,6 +504,44 @@ impl Default for Glm53FlashKernelPath {
     }
 }
 
+/// The prefill kernels an engine built on this graph runs where they differ
+/// from the vLLM fork's (this file's `*_BACKENDS`), set on the configs after
+/// [`build_configs`]. Each list prices at its fastest measured row per shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Glm53FlashPrefillKernels {
+    /// KDA chunked prefill (`kda.chunk_prefill`).
+    pub kda_chunk_prefill: &'static [&'static str],
+    /// KDA short causal conv over prefill tokens (`kda.short_conv_prefill`).
+    pub kda_conv_prefill: &'static [&'static str],
+    /// Every fused mHC post + pre boundary (`*_mhc_post_pre`); the first pre
+    /// and the terminal post stay TileLang.
+    pub mhc_post_pre: &'static [&'static str],
+    /// The DSA indexer's prefill top-k (`dsa.indexer.topk_prefill`).
+    pub dsa_topk_prefill: &'static [&'static str],
+}
+
+/// SSEngine's prefill (pp-impl, the engine `presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml`
+/// replicates): the roles its `backends_file` moves off vLLM's defaults. A
+/// test checks this set against that file.
+pub const SSENGINE_PREFILL_KERNELS: Glm53FlashPrefillKernels = Glm53FlashPrefillKernels {
+    kda_chunk_prefill: &["flashinfer_cute_persistent"],
+    kda_conv_prefill: &["dao_channellast"],
+    mhc_post_pre: &["deepgemm_mega_nonshifted"],
+    // The faster per launch; a launch packing several requests runs on vLLM
+    // only, which takes row starts.
+    dsa_topk_prefill: &["deep_select", "vllm_cuda"],
+};
+
+impl Glm53FlashPrefillKernels {
+    /// Set these kernels on `configs`.
+    pub fn apply(&self, configs: &mut Glm53FlashVllmConfigs) {
+        configs.kda.chunk_prefill_backends = self.kda_chunk_prefill.to_vec();
+        configs.kda.conv_prefill_backends = self.kda_conv_prefill.to_vec();
+        configs.mhc_fused.backends = self.mhc_post_pre.to_vec();
+        configs.dsa.topk_prefill_backends = self.dsa_topk_prefill.to_vec();
+    }
+}
+
 /// Which attention and FFN a layer group carries, and how it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttnKind {
@@ -1860,6 +1898,36 @@ fn fit_failed(reason: impl Into<String>) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SSENGINE_PREFILL_KERNELS` is the tuned SSEngine preset's backends file
+    /// on the roles it names, on every layer kind that has the role.
+    #[test]
+    fn ssengine_prefill_kernels_match_the_tuned_engine_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml");
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let backends = doc["backends"].as_mapping().unwrap();
+        let kernels = SSENGINE_PREFILL_KERNELS;
+        let expected: [(&str, &[&str]); 5] = [
+            (".kda.chunk_prefill", kernels.kda_chunk_prefill),
+            (".kda.short_conv_prefill", kernels.kda_conv_prefill),
+            (".attn_mhc_post_pre", kernels.mhc_post_pre),
+            (".ffn_mhc_post_pre", kernels.mhc_post_pre),
+            (".dsa.indexer.topk_prefill", kernels.dsa_topk_prefill),
+        ];
+        for (suffix, want) in expected {
+            let rows: Vec<Vec<String>> = backends
+                .iter()
+                .filter(|(key, _)| key.as_str().unwrap().ends_with(suffix))
+                .map(|(_, value)| serde_yaml::from_value(value.clone()).unwrap())
+                .collect();
+            assert!(!rows.is_empty(), "no {suffix} role in {}", path.display());
+            for row in rows {
+                assert_eq!(row, want, "{suffix}");
+            }
+        }
+    }
 
     fn state_part(layout: &KvCacheLayout, name: &str) -> KvCachePart {
         *layout
