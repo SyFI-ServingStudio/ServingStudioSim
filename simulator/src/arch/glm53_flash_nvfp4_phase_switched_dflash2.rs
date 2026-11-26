@@ -25,10 +25,23 @@
 //! measured (vLLM's startup memory profile of the TP-N prefill at the chunk
 //! size); the build fails without it.
 //!
-//! Not modelled here (see the phase-7 report): the replica KV every rank holds
-//! during TP-N prefill, late owner binding, and the KDA-state gather to the
-//! owner at prefill end. The KV layout is the decode graph's (owner holds the
-//! request's whole state).
+//! KV ([`SpeculativeUnifiedModel::phase_switch_kv`], charged by the worker's
+//! store): while a prompt prefills, every rank holds a replica (MLA latent,
+//! indexer keys and kpool tail whole, one `1/N` head slice of the KDA state);
+//! the prompt binds to its decode owner at its final chunk and its KDA state
+//! is gathered to the owner's KDA-TP group before it decodes.
+//! `kda_state_placement` picks where decode keeps that state: `owner` (all
+//! heads on the owner, the DP graph's layout) or `kda_tp_sliced` (each rank
+//! of the owner's group its head slice; the owner's layout then charges only
+//! its slice).
+//!
+//! Assumptions:
+//! - the DFlash2 draft window stays per rank: the prefill phase's proposer is
+//!   each rank's own (Max over ranks) and the replica carries no draft window;
+//! - a KDA-TP group is `kda_tp_gpus` consecutive ranks.
+//!
+//! Not modelled: prefix reuse (balanced `1/N` retention and the hit's
+//! all-gather); the deployment disables the prefix cache.
 
 use crate::arch::contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput,
@@ -36,7 +49,8 @@ use crate::arch::contract::{
 };
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::Glm53FlashVllmModel;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::arch::PhaseSwitchKvLayout;
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, SlotInput,
@@ -139,10 +153,59 @@ fn prefill_placeholder(groups: usize, draft_tokens: u32) -> SpeculativeArchInput
     }
 }
 
+/// Where decode keeps a request's KDA state (selector `kda_state_placement`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KdaStatePlacement {
+    /// The owner rank holds all heads (the DP graph's TP1 layout).
+    #[default]
+    Owner,
+    /// Each rank of the owner's KDA-TP group holds its head slice, as the
+    /// group's KDA kernels read it.
+    KdaTpSliced,
+}
+
+pub const KDA_STATE_PLACEMENT_CHOICES: [&str; 2] = ["owner", "kda_tp_sliced"];
+
+/// The KDA part's name in the Flash layouts.
+const KDA_PART: &str = "kda";
+/// The DFlash2 draft window's part.
+const DRAFT_PART: &str = "dflash2_draft";
+
+/// `part` with its bytes (and padding) cut to one of `ways` slices.
+fn sliced(part: KvCachePart, ways: u16) -> KvCachePart {
+    let ways = u64::from(ways.max(1));
+    let mut part = part;
+    part.bytes_per_entry = part.bytes_per_entry.div_ceil(ways);
+    part.overhead.padded_bytes_per_entry = part
+        .overhead
+        .padded_bytes_per_entry
+        .map(|bytes| bytes.div_ceil(ways));
+    part
+}
+
+/// `layout` with its KDA part sliced `ways` ways and, when `drop_draft`, no
+/// draft window.
+fn with_kda_sliced(layout: &KvCacheLayout, ways: u16, drop_draft: bool) -> KvCacheLayout {
+    let mut out = KvCacheLayout::new().with_engine(layout.engine);
+    for part in &layout.parts {
+        if drop_draft && part.name == DRAFT_PART {
+            continue;
+        }
+        out = out.with_part(if part.name == KDA_PART {
+            sliced(*part, ways)
+        } else {
+            *part
+        });
+    }
+    out
+}
+
 pub struct Glm53FlashPhaseSwitchedModel {
     prefill: Glm53FlashVllmModel,
     decode: Glm53FlashDflash2Model,
     activation_workspace_bytes: u64,
+    kda_state_placement: KdaStatePlacement,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
@@ -240,8 +303,39 @@ impl SpeculativeUnifiedModel for Glm53FlashPhaseSwitchedModel {
         }
     }
 
+    /// The decode graph's owner layout; under `kda_tp_sliced` the owner keeps
+    /// only its head slice (its peers' slices are cross-partition charges).
     fn kv_cache_layout(&self) -> KvCacheLayout {
-        self.decode.kv_cache_layout()
+        let layout = self.decode.kv_cache_layout();
+        match self.kda_state_placement {
+            KdaStatePlacement::Owner => layout,
+            KdaStatePlacement::KdaTpSliced => {
+                with_kda_sliced(&layout, self.decode.target().kda_tp_gpus, false)
+            }
+        }
+    }
+
+    fn phase_switch_kv(&self) -> Option<PhaseSwitchKvLayout> {
+        let layout = self.decode.kv_cache_layout();
+        let kda = layout
+            .parts
+            .iter()
+            .find(|part| part.name == KDA_PART)
+            .copied()
+            .expect("the GLM-5.3-Flash layout has a KDA part");
+        let target = self.decode.target();
+        Some(PhaseSwitchKvLayout {
+            // Every TP-N rank holds the MLA latent, indexer and kpool tail
+            // whole and one head slice of the KDA state; the draft window
+            // stays with the owner (assumption).
+            replica: with_kda_sliced(&layout, self.prefill.tp_size, true),
+            kda_state: KvCacheLayout::new()
+                .with_engine(layout.engine)
+                .with_part(kda),
+            kda_state_pieces: u64::from(target.kda_layers) * u64::from(target.kda_state_pages),
+            kda_group_gpus: target.kda_tp_gpus,
+            kda_sliced: self.kda_state_placement == KdaStatePlacement::KdaTpSliced,
+        })
     }
 
     fn max_model_len(&self) -> u32 {
@@ -299,6 +393,7 @@ pub fn build(
     prefill: Glm53FlashVllmModel,
     decode: Glm53FlashDflash2Model,
     activation_workspace_bytes: u64,
+    kda_state_placement: KdaStatePlacement,
 ) -> Result<Glm53FlashPhaseSwitchedModel, BuildError> {
     let fit_failed = |reason: String| BuildError::FitFailed {
         kind: ARCH_TAG,
@@ -321,6 +416,7 @@ pub fn build(
         prefill,
         decode,
         activation_workspace_bytes,
+        kda_state_placement,
         cost_flat: Vec::new(),
         n_slots: 0,
     };

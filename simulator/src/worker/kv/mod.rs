@@ -20,7 +20,9 @@ pub use shared::handoff_bytes::{check_handoff_layouts, StageHandoffBytes};
 pub(crate) use shared::kv_accounting::{KvAccounting, KvAccountingOptions, SharedKvAccounting};
 pub use shared::kv_accounting::{KvOverhead, PartCharge, PartPadding, PrefixResumePoints};
 pub use shared::kv_cache_report::KvCacheReport;
+pub use shared::phase_switch_kv::PhaseSwitchKvConfig;
 pub use shared::prefix_cache::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
+pub use shared::shared_pool::{SharedDramPool, SharedTierPool};
 pub use shared::state_retention::StateRetention;
 pub use shared::tier_chain::{
     LoadingQueue, StagedCharge, TierBytes, TierSpec, TierStateOptions, TierWrites, DRAM_TIER,
@@ -332,6 +334,58 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
         partition: PartitionId,
         remaining_output_tokens: u32,
     );
+
+    // ── phase-switched TP prefill (`shared::phase_switch_kv`) ────────────────
+    // Every prompt prefills under TP over all partitions: it holds a replica
+    // on each until its final chunk binds it to an owner, then the owner's
+    // KDA-TP group gathers the KDA state before decode. Inert by default.
+
+    /// Whether prompts prefill under TP over every partition.
+    fn tp_prefill(&self) -> bool {
+        false
+    }
+    /// Whether a prompt reaching `post_prefill_context_tokens` can start: its
+    /// replica fits on every partition and `footprint` on some owner.
+    fn tp_admit_fits(
+        &self,
+        _post_prefill_context_tokens: u32,
+        _footprint: &Self::Footprint,
+    ) -> bool {
+        unreachable!("tp_admit_fits needs a phase-switched store")
+    }
+    /// Turn a just-reserved prompt's lane charge into a replica on every
+    /// partition.
+    fn begin_tp_prefill(&mut self, _request: RequestId) {
+        unreachable!("begin_tp_prefill needs a phase-switched store")
+    }
+    /// Whether `owner` takes `footprint` once the prompt's replica there goes.
+    fn tp_owner_fits(
+        &self,
+        _request: RequestId,
+        _owner: PartitionId,
+        _footprint: &Self::Footprint,
+    ) -> bool {
+        unreachable!("tp_owner_fits needs a phase-switched store")
+    }
+    /// Charge `owner` the decode `footprint` in place of its replica.
+    fn bind_tp_owner(
+        &mut self,
+        _request: RequestId,
+        _owner: PartitionId,
+        _footprint: Self::Footprint,
+    ) {
+        unreachable!("bind_tp_owner needs a phase-switched store")
+    }
+    /// Prefill ended: drop the replicas but the KDA slices the owner's group
+    /// still gathers, and charge the group's peers their decode slices. The
+    /// gather's copy time; `None` when nothing moves.
+    fn finish_tp_prefill(&mut self, _request: RequestId, _owner: PartitionId) -> Option<Time> {
+        unreachable!("finish_tp_prefill needs a phase-switched store")
+    }
+    /// The KDA gather landed: its sources free their slices.
+    fn land_tp_gather(&mut self, _request: RequestId) {
+        unreachable!("land_tp_gather needs a phase-switched store")
+    }
 }
 
 pub trait IterWorkerKv: KvStore {
@@ -510,4 +564,37 @@ pub trait HandoffKv: IterWorkerKv {
     /// tiers as the finished round; otherwise (a later round has already
     /// left) it is dropped.
     fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time);
+
+    /// `writeback_target: shared-pool`: put `request`'s finished `round`,
+    /// `tokens` context tokens, into the shared DRAM pool this store's
+    /// partition is a member of, written from the decode rank's comm group
+    /// `writer_gid` at `now` (`TierChain::put_round`): placed and priced by
+    /// the pool, with no hold on this store's HBM. Returns when it lands
+    /// (it is tracked as a write-back, [`Self::take_landed_writebacks`]);
+    /// `None` when it is larger than every segment (nothing is written).
+    fn start_pool_writeback(
+        &mut self,
+        _partition: PartitionId,
+        _request: RequestId,
+        _round: HandBack,
+        _tokens: u64,
+        _writer_gid: u16,
+        _now: Time,
+    ) -> Option<Time> {
+        unreachable!("only a shared DRAM pool member takes a pool write-back")
+    }
+    /// A round of the session of `tokens` context tokens landed in the shared
+    /// pool: drop every shorter copy of the session here (HBM's retained
+    /// prefix) and in the pool and every member's SSD, on behalf of
+    /// `request` at `now`.
+    fn invalidate_older_copies(
+        &mut self,
+        _partition: PartitionId,
+        _request: RequestId,
+        _session_id: u32,
+        _tokens: u64,
+        _now: Time,
+    ) {
+        unreachable!("only a shared DRAM pool member drops copies a pool write-back superseded")
+    }
 }

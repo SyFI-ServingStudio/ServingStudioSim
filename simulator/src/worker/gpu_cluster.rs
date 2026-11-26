@@ -675,6 +675,17 @@ impl GpuCluster {
         self.groups.len()
     }
 
+    /// GPUs (link count) of comm group `gid`.
+    pub fn group_gpus(&self, gid: u16) -> u16 {
+        self.groups[gid as usize].count
+    }
+
+    /// The NVLink domain holding every GPU of comm group `gid`; `None` when
+    /// it spans several or was never allocated.
+    pub fn group_domain(&self, gid: u16) -> Option<u16> {
+        self.groups[gid as usize].nvl_domain
+    }
+
     /// Registered comm groups as `(gid, base, count, owner_pool_tag,
     /// owner_worker_id)`, `gid` = registration index. Members are the contiguous
     /// GPU block `[base, base+count)`. The one read path for L7 to export the

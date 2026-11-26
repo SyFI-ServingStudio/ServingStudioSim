@@ -51,6 +51,30 @@ pub(crate) struct RequestLedger {
     /// Runtime prefill facts stay beside placement; the shared request record
     /// carries only the immutable declaration.
     resolved_prefill_contexts: HashMap<RequestId, ResolvedPrefillContext>,
+    /// Charges a request holds on partitions other than (or beside) its own,
+    /// as `(partition mask, units per partition)`: a phase-switched server's
+    /// TP-prefill replica, the KDA slices awaiting a gather, a decode's KDA
+    /// slices on its KDA-TP peers. Empty for every other worker.
+    cross: HashMap<(RequestId, CrossCharge), (u64, u64)>,
+    /// Units of `cross` on each partition.
+    cross_by_partition: Vec<u64>,
+}
+
+/// What a cross-partition charge holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CrossCharge {
+    /// A TP-prefilling request's per-rank copy (MLA, indexer, kpool tail
+    /// whole; KDA one slice).
+    Replica,
+    /// The KDA slices left on ranks outside the owner's KDA-TP group until the
+    /// gather to the group lands.
+    GatherSource,
+    /// The KDA head slices the owner's KDA-TP peers hold for it.
+    KdaPeers,
+}
+
+impl CrossCharge {
+    const ALL: [Self; 3] = [Self::Replica, Self::GatherSource, Self::KdaPeers];
 }
 
 impl RequestLedger {
@@ -65,7 +89,90 @@ impl RequestLedger {
             loading_area_by_partition: vec![0; num_partitions],
             placement: HashMap::new(),
             resolved_prefill_contexts: HashMap::new(),
+            cross: HashMap::new(),
+            cross_by_partition: vec![0; num_partitions],
         }
+    }
+
+    // ── cross-partition charges ──────────────────────────────────────────────
+
+    /// Charge `units` on every partition in `mask` for `request`'s `kind`,
+    /// replacing what that kind held.
+    pub(crate) fn set_cross(
+        &mut self,
+        request: RequestId,
+        kind: CrossCharge,
+        mask: u64,
+        units: u64,
+    ) {
+        self.clear_cross(request, kind);
+        if mask == 0 || units == 0 {
+            return;
+        }
+        self.apply_cross(mask, units, true);
+        self.cross.insert((request, kind), (mask, units));
+    }
+
+    pub(crate) fn clear_cross(&mut self, request: RequestId, kind: CrossCharge) {
+        if let Some((mask, units)) = self.cross.remove(&(request, kind)) {
+            self.apply_cross(mask, units, false);
+        }
+    }
+
+    pub(crate) fn clear_all_cross(&mut self, request: RequestId) {
+        if self.cross.is_empty() {
+            return;
+        }
+        for kind in CrossCharge::ALL {
+            self.clear_cross(request, kind);
+        }
+    }
+
+    /// `request`'s `kind` charge as `(mask, units)`.
+    pub(crate) fn cross_charge(&self, request: RequestId, kind: CrossCharge) -> Option<(u64, u64)> {
+        self.cross.get(&(request, kind)).copied()
+    }
+
+    fn apply_cross(&mut self, mask: u64, units: u64, add: bool) {
+        for (partition, total) in self.cross_by_partition.iter_mut().enumerate() {
+            if mask >> partition & 1 == 1 {
+                if add {
+                    *total += units;
+                } else {
+                    *total -= units;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn partition_cross(&self, partition: PartitionId) -> u64 {
+        self.cross_by_partition[partition as usize]
+    }
+
+    /// Held units plus cross-partition charges: everything on `partition`
+    /// beside its own residents and promises.
+    #[inline]
+    pub(crate) fn partition_held_and_cross(&self, partition: PartitionId) -> u64 {
+        self.partition_held(partition) + self.partition_cross(partition)
+    }
+
+    /// Move a chunked prefill's reservation and placement to `to`, charging
+    /// `charge` there.
+    pub(crate) fn rebind_chunked_prefill(
+        &mut self,
+        request: RequestId,
+        to: PartitionId,
+        charge: u64,
+    ) {
+        let (from, previous) = self
+            .chunked_prefill
+            .remove(&request)
+            .expect("rebinding needs a chunked prefill");
+        self.remove_reserved(from, previous);
+        self.chunked_prefill.insert(request, (to, charge));
+        self.add_reserved(to, charge);
+        self.placement.insert(request, to);
     }
 
     // ── placement ────────────────────────────────────────────────────────────

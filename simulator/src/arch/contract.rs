@@ -404,6 +404,26 @@ pub struct SpeculativeArchInput {
     pub tokens_per_source_rank: Vec<u32>,
 }
 
+/// What a phase-switched server's KV store charges beyond the owner layout
+/// ([`SpeculativeUnifiedModel::kv_cache_layout`]). During TP-N prefill every
+/// rank holds `replica` of each prefilling request; after it the KDA state is
+/// gathered to the owner's KDA-TP group.
+#[derive(Clone, Debug)]
+pub struct PhaseSwitchKvLayout {
+    /// One rank's copy of a prefilling request.
+    pub replica: KvCacheLayout,
+    /// One request's whole KDA state (all heads), as its own layout.
+    pub kda_state: KvCacheLayout,
+    /// Contiguous pieces of the whole KDA state one source rank sends: one
+    /// per KDA layer and state page (a head slice of a page is contiguous).
+    pub kda_state_pieces: u64,
+    /// Ranks of one KDA-TP group in decode (consecutive ranks).
+    pub kda_group_gpus: u16,
+    /// Decode keeps the KDA state sliced over the group (`kda_tp_sliced`);
+    /// otherwise the owner holds all of it.
+    pub kda_sliced: bool,
+}
+
 /// Iter-wise query face for a speculative co-located worker.
 ///
 /// Mirrors [`IterwiseUnifiedModel`]'s reusable-buffer protocol but accepts only
@@ -484,6 +504,13 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// reuses the verify rows and adds none.
     fn drafting_slots_per_request(&self) -> u32 {
         0
+    }
+
+    /// A phase-switched server's per-request KV facts beyond its owner
+    /// layout (TP-prefill replica, KDA state and its placement); `None` for
+    /// every model that prefills where it decodes.
+    fn phase_switch_kv(&self) -> Option<PhaseSwitchKvLayout> {
+        None
     }
 
     /// Bytes per GPU the model needs beside its weights and KV that the

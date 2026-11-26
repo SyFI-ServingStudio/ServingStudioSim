@@ -51,6 +51,10 @@ pub struct KvSubmit {
     pub retained_prefix_kv: u64,
     pub projected_peak: u64,
     pub promised_kv: u64,
+    /// Cross-partition charges on the group (a phase-switched server's TP
+    /// prefill replicas and KDA slices); logged only by a sampler opened with
+    /// the `replica_kv` column.
+    pub replica_kv: u64,
 }
 
 /// Per-group sampling accumulator. `window_count` is the stride counter (submits
@@ -69,6 +73,7 @@ struct Slot {
     last_time_ms: f64,
     last_projected_peak: u64,
     last_promised: u64,
+    last_replica: u64,
 }
 
 /// Sim-thread handle: runs the sampling policy, buffers the emitted
@@ -89,6 +94,27 @@ pub struct KvSampler {
 }
 
 impl KvSampler {
+    /// [`Self::open`] for a worker whose KV store carries cross-partition
+    /// charges (a phase-switched server): its file gains the `replica_kv`
+    /// column. Every other worker's file keeps the plain schema.
+    pub fn open_opt_with_replica(
+        log_dir: Option<&Path>,
+        pool_tag: &'static str,
+        worker_id: WorkerId,
+        num_groups: usize,
+        stride: u32,
+        replica_column: bool,
+    ) -> Option<Self> {
+        let dir = log_dir?;
+        match Self::open_with(dir, pool_tag, worker_id, num_groups, stride, replica_column) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!("kv_snapshot disabled: failed to open writer: {e:#}");
+                None
+            }
+        }
+    }
+
     /// Convenience for worker construction: `None` when there is no log dir or the
     /// writer fails to open (logged, never fatal — a logging problem must not abort
     /// the sim), mirroring how `CostBuffers` degrades its `CostLogger`.
@@ -122,19 +148,30 @@ impl KvSampler {
         num_groups: usize,
         stride: u32,
     ) -> Result<Self> {
+        Self::open_with(log_dir, pool_tag, worker_id, num_groups, stride, false)
+    }
+
+    fn open_with(
+        log_dir: &Path,
+        pool_tag: &'static str,
+        worker_id: WorkerId,
+        num_groups: usize,
+        stride: u32,
+        replica_column: bool,
+    ) -> Result<Self> {
         let kv_dir = log_dir.join("raw").join("kv_snapshot");
         std::fs::create_dir_all(&kv_dir)?;
         let path = kv_dir.join(format!(
             "{}.parquet",
             cost_artifact_stem(pool_tag, worker_id)
         ));
-        let mut writer = StreamingParquetWriter::new(path, kv_snapshot_schema());
+        let mut writer = StreamingParquetWriter::new(path, kv_snapshot_schema(replica_column));
         let (tx, rx) = sync_channel::<Vec<KvSnapshotEntry>>(CHANNEL_CAP);
         let handle = std::thread::Builder::new()
             .name("vibesim-kv-sampler".to_string())
             .spawn(move || -> Result<()> {
                 for chunk in rx {
-                    writer.write(&kv_to_record_batch(pool_tag, &chunk)?)?;
+                    writer.write(&kv_to_record_batch(pool_tag, &chunk, replica_column)?)?;
                 }
                 writer.close()?;
                 Ok(())
@@ -177,6 +214,7 @@ impl KvSampler {
         slot.last_time_ms = now.as_ms();
         slot.last_projected_peak = occupancy.projected_peak;
         slot.last_promised = occupancy.promised_kv;
+        slot.last_replica = occupancy.replica_kv;
         slot.window_count += 1;
         // Baseline anchors the series at the first submit; afterwards emit once the
         // window fills `stride` submits.
@@ -193,6 +231,7 @@ impl KvSampler {
             retained_prefix_kv: slot.retained_prefix_at_peak_active,
             projected_peak: slot.last_projected_peak,
             promised_kv: slot.last_promised,
+            replica_kv: slot.last_replica,
         };
         slot.emitted_any = true;
         slot.window_count = 0;
@@ -280,6 +319,7 @@ impl KvSampler {
                 retained_prefix_kv: slot.retained_prefix_at_peak_active,
                 projected_peak: slot.last_projected_peak,
                 promised_kv: slot.last_promised,
+                replica_kv: slot.last_replica,
             })
             .collect();
         self.buf.extend(tails);
@@ -310,6 +350,7 @@ mod tests {
             retained_prefix_kv,
             projected_peak: active_kv,
             promised_kv: 0,
+            replica_kv: 0,
         }
     }
 

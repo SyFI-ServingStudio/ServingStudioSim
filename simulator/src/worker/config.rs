@@ -177,7 +177,11 @@ pub enum WritebackTarget {
     /// as the session's retained prefix, so the next round there hits its
     /// prompt and outputs.
     StickyPrefill,
-    /// A pool shared by the prefill pipelines. Not implemented (phase 5).
+    /// The prefill pipelines' shared DRAM pool (the deployment's
+    /// `shared_pool`, which must be enabled), through the pipeline that
+    /// prefilled the round; it supersedes the session's shorter copies on
+    /// every pipeline, and the next round reads it from the pool wherever it
+    /// is routed.
     SharedPool,
 }
 
@@ -663,6 +667,31 @@ impl Default for PrefixTierSpec {
 }
 
 impl PrefixTierSpec {
+    /// This spec with its DRAM tier the head's segment of a PD shared DRAM
+    /// pool (`shared_pool`): `segment_gb` per GPU, written as `writes`, at
+    /// this spec's own `dram_tier_gb_per_s` (the host link a private DRAM
+    /// tier would use). Refuses a private DRAM tier: the pool replaces it.
+    pub(crate) fn with_shared_dram(
+        mut self,
+        owner: &str,
+        segment_gb: f64,
+        writes: DramTierWrites,
+    ) -> Result<Self> {
+        ensure!(
+            self.dram_tier_gb == 0.0,
+            "{owner}: shared_pool replaces the prefill worker's DRAM tier; set dram_tier_gb: 0 \
+             (got {})",
+            self.dram_tier_gb
+        );
+        ensure!(
+            segment_gb > 0.0,
+            "{owner}: shared_pool.segment_gb must be positive"
+        );
+        self.dram_tier_gb = segment_gb;
+        self.dram_tier_writes = writes;
+        Ok(self)
+    }
+
     /// Validate the tiers and set them on `config`.
     pub(crate) fn apply(self, owner: &str, config: &mut WorkerConfig) -> Result<()> {
         let (dram_gb, ssd_gb) = (self.dram_tier_gb, self.ssd_tier_gb);
@@ -761,7 +790,7 @@ pub enum DramTierWrites {
     HbmEvictionsExclusive,
 }
 
-const DRAM_TIER_WRITES_CHOICES: [&str; 3] =
+pub(crate) const DRAM_TIER_WRITES_CHOICES: [&str; 3] =
     ["every-context", "hbm-evictions", "hbm-evictions-exclusive"];
 
 /// What the SSD tier is written (`ssd_tier_writes`).
@@ -1030,6 +1059,17 @@ pub struct PhaseSwitchSpec {
     /// iterations, the next iteration is decode-only. Absent: no bound.
     #[serde(default)]
     decode_starvation_ms: Option<f64>,
+    /// Retired: a phase-switched server's KDA gather is priced by the
+    /// measured `copy_engine_batch` L1 kernel (route `peer_pull`). Setting it
+    /// is an error that says so.
+    #[serde(default)]
+    retained_copy_latency_us: Option<f64>,
+    /// Retired with `retained_copy_latency_us`.
+    #[serde(default)]
+    retained_copy_us_per_piece: Option<f64>,
+    /// Retired with `retained_copy_latency_us`.
+    #[serde(default)]
+    retained_copy_gb_per_s: Option<f64>,
 }
 
 /// See [`PhaseSwitchSpec::prefill_budget_scope`].
@@ -1043,7 +1083,45 @@ pub enum PrefillBudgetScopeKind {
 
 const PREFILL_BUDGET_SCOPE_CHOICES: [&str; 2] = ["per-partition", "shared"];
 
+/// The copy-engine constants `retained_copy_latency_us`,
+/// `retained_copy_us_per_piece` and `retained_copy_gb_per_s` are retired:
+/// every peer copy-engine move is priced by the measured `copy_engine_batch`
+/// kernel. Setting any of them is an error naming them.
+fn reject_retired_copy_keys(
+    owner: &str,
+    latency_us: Option<f64>,
+    us_per_piece: Option<f64>,
+    gb_per_s: Option<f64>,
+) -> Result<()> {
+    let retired: Vec<&str> = [
+        ("retained_copy_latency_us", latency_us),
+        ("retained_copy_us_per_piece", us_per_piece),
+        ("retained_copy_gb_per_s", gb_per_s),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.is_some().then_some(name))
+    .collect();
+    ensure!(
+        retired.is_empty(),
+        "{owner}: {} retired: copy-engine moves are priced by the measured \
+         copy_engine_batch kernel (route peer_pull, profiled per GPU in profile.db); \
+         remove the key(s)",
+        retired.join(", ")
+    );
+    Ok(())
+}
+
 impl PhaseSwitchSpec {
+    /// Errors when a retired copy-engine constant is set.
+    fn reject_retired_copy_keys(&self, owner: &str) -> Result<()> {
+        reject_retired_copy_keys(
+            owner,
+            self.retained_copy_latency_us,
+            self.retained_copy_us_per_piece,
+            self.retained_copy_gb_per_s,
+        )
+    }
+
     pub(crate) fn resolve(
         self,
         owner: &str,
@@ -1709,8 +1787,9 @@ pub enum IterWorkerSel {
         pd_release: Option<PdRelease>,
         /// As the prefill pool of a `pd` deployment, where the decode sends
         /// each finished session round's whole context: `none` (default)
-        /// nowhere, `sticky-prefill` back to this pipeline (see
-        /// [`WritebackTarget`]). Only a `pd` deployment reads it.
+        /// nowhere, `sticky-prefill` back to this pipeline, `shared-pool`
+        /// into the deployment's `shared_pool` (see [`WritebackTarget`]).
+        /// Only a `pd` deployment reads it.
         #[serde(default)]
         #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
         writeback_target: Option<WritebackTarget>,
@@ -1851,21 +1930,12 @@ impl IterWorkerSel {
         else {
             return Ok(None);
         };
-        let retired: Vec<&str> = [
-            ("retained_copy_latency_us", retained_copy_latency_us),
-            ("retained_copy_us_per_piece", retained_copy_us_per_piece),
-            ("retained_copy_gb_per_s", retained_copy_gb_per_s),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| value.is_some().then_some(name))
-        .collect();
-        ensure!(
-            retired.is_empty(),
-            "{owner}: {} retired: balanced retention's pull is priced by the measured \
-             copy_engine_batch kernel (route peer_pull, profiled per GPU in profile.db); \
-             remove the key(s)",
-            retired.join(", ")
-        );
+        reject_retired_copy_keys(
+            owner,
+            *retained_copy_latency_us,
+            *retained_copy_us_per_piece,
+            *retained_copy_gb_per_s,
+        )?;
         if !*balanced_retained_kv {
             return Ok(None);
         }
@@ -1962,6 +2032,7 @@ impl IterWorkerSel {
                 (config.prefill_delayer, config.prefill_max_requests) =
                     prefill_delayer.resolve(owner, true)?;
                 config.phase_switch = phase_switch.resolve(owner, *batch_policy)?;
+                phase_switch.reject_retired_copy_keys(owner)?;
             }
             _ => {}
         }
@@ -2689,5 +2760,18 @@ mod tests {
             err.contains("retained_copy_us_per_piece, retained_copy_gb_per_s"),
             "{err}"
         );
+    }
+
+    /// A phase-switched server's copy constants are retired the same way.
+    #[test]
+    fn retired_phase_switch_copy_constants_are_rejected() {
+        let err = chunked_scheduling(
+            "speculative",
+            "draft_tokens: 7\nretained_copy_latency_us: 29.0\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("retained_copy_latency_us retired"), "{err}");
+        assert!(chunked_scheduling("speculative", "draft_tokens: 7\n").is_ok());
     }
 }

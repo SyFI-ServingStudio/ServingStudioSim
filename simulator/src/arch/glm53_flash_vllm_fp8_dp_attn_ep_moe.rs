@@ -1007,6 +1007,10 @@ pub struct Glm53FlashDpAttnEpModel {
     hc_contract_mean: Op<ElementwiseKernel>,
     final_norm: Op<RmsNormKernel>,
     lm_head: Op<SingleGemmKernel>,
+    /// KDA layers and the state pages each keeps per request (the TP1
+    /// state the owner layout charges).
+    pub kda_layers: u32,
+    pub kda_state_pages: u32,
     kv_cache_layout: KvCacheLayout,
     /// The RecoverSSM commit a verify graph's KDA layers need, per owner rank;
     /// `None` at width 1.
@@ -1117,6 +1121,8 @@ pub fn build(
             sizes
         },
         fixed_exchange: cfg.fixed_exchange.is_some(),
+        kda_layers,
+        kda_state_pages: tp1.kda.state_pages_per_request,
         kv_cache_layout,
         kda_commit: tp_arch::kda_commit_plan(&tp1),
         kda_commitless_verify: tp_arch::commitless_verify(&tp1),

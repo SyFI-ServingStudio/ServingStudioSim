@@ -2354,6 +2354,7 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         indexer_max_logits_mb,
         draft_tokens,
         prefill_activation_workspace_gb,
+        kda_state_placement,
     } = sel
     else {
         bail!("{sel:?} is not {ARCH_TAG}");
@@ -2414,8 +2415,13 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         bridge,
     )
     .context("building the phase-switched server's TP prefill target")?;
-    build(prefill, decode, (workspace_gb * 1e9).round() as u64)
-        .context("pairing the TP prefill with the decode graph")
+    build(
+        prefill,
+        decode,
+        (workspace_gb * 1e9).round() as u64,
+        *kda_state_placement,
+    )
+    .context("pairing the TP prefill with the decode graph")
 }
 
 /// Build the GLM target graph driven by a DFlash2 block-parallel proposer.

@@ -310,6 +310,49 @@ pub struct PdConfig {
     /// NVLink domain. Wired for a pipeline prefill pool only.
     #[serde(default)]
     pub network: Option<NetworkSpec>,
+    /// A Mooncake-like DRAM pool the prefill heads share as their DRAM tier.
+    /// Absent or disabled = each head's own tiers. Wired for a pipeline
+    /// prefill pool only.
+    #[serde(default)]
+    pub shared_pool: Option<SharedPoolSpec>,
+}
+
+/// The PD prefill heads' shared DRAM tier: one cluster-owned tier (one
+/// ledger, one session index, one LRU) of a segment per prefill pipeline,
+/// replacing each head's private DRAM tier; its SSD stays the head's own.
+/// A write goes to the writer's segment while it has room, else to the
+/// least-full one; a segment on another node is reached over the cluster
+/// network's inter-domain fabric. A GPU on a segment's node reads and writes
+/// it over its host link at the prefill worker's own `dram_tier_gb_per_s`,
+/// the same key and value its private DRAM tier would use.
+#[derive(Debug, Clone, Copy, Deserialize, ParamStruct)]
+#[serde(deny_unknown_fields)]
+pub struct SharedPoolSpec {
+    /// Turn the pool on; `false` keeps each head's own tiers.
+    #[serde(default = "default_true")]
+    #[param(default = true)]
+    pub enable: bool,
+    /// Each prefill pipeline's segment, per GPU of the pipeline (GB), as
+    /// `dram_tier_gb` is per GPU. The prefill worker's `dram_tier_gb` must be 0.
+    pub segment_gb: f64,
+    /// What the pool is written: `hbm-evictions-exclusive` (default; a victim
+    /// tier a read moves back to HBM), `hbm-evictions` (a victim tier a read
+    /// copies from) or `every-context` (inclusive write-through).
+    #[serde(default = "default_pool_writes")]
+    #[param(
+        string,
+        default = "hbm-evictions-exclusive",
+        choices = crate::worker::config::DRAM_TIER_WRITES_CHOICES
+    )]
+    pub writes: crate::worker::config::DramTierWrites,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_pool_writes() -> crate::worker::config::DramTierWrites {
+    crate::worker::config::DramTierWrites::HbmEvictionsExclusive
 }
 
 /// A deployment's cluster network: GPUs in one NVLink domain move data on the

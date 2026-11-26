@@ -622,6 +622,9 @@ pub struct KvSnapshotEntry {
     pub projected_peak: u64,
     /// Admitted-but-not-yet-realized tokens (the `promised` ledger).
     pub promised_kv: u64,
+    /// Cross-partition charges (phase-switched servers only; see
+    /// `kv_snapshot_schema`).
+    pub replica_kv: u64,
 }
 
 /// `pool_tag` is the whole chunk's stream tag (one worker owns one `KvSampler`),
@@ -630,6 +633,7 @@ pub struct KvSnapshotEntry {
 pub(crate) fn kv_to_record_batch(
     pool_tag: &str,
     entries: &[KvSnapshotEntry],
+    replica_column: bool,
 ) -> Result<RecordBatch> {
     let pool: Vec<&str> = entries.iter().map(|_| pool_tag).collect();
     let worker_id: Vec<u16> = entries.iter().map(|e| e.worker_id).collect();
@@ -639,19 +643,24 @@ pub(crate) fn kv_to_record_batch(
     let retained_prefix: Vec<u64> = entries.iter().map(|e| e.retained_prefix_kv).collect();
     let peak: Vec<u64> = entries.iter().map(|e| e.projected_peak).collect();
     let promised: Vec<u64> = entries.iter().map(|e| e.promised_kv).collect();
-
+    let mut columns: Vec<arrow_array::ArrayRef> = vec![
+        Arc::new(StringArray::from(pool)),
+        Arc::new(UInt16Array::from(worker_id)),
+        Arc::new(UInt16Array::from(group_id)),
+        Arc::new(Float64Array::from(time_ms)),
+        Arc::new(UInt64Array::from(active)),
+        Arc::new(UInt64Array::from(retained_prefix)),
+        Arc::new(UInt64Array::from(peak)),
+        Arc::new(UInt64Array::from(promised)),
+    ];
+    if replica_column {
+        columns.push(Arc::new(UInt64Array::from(
+            entries.iter().map(|e| e.replica_kv).collect::<Vec<_>>(),
+        )));
+    }
     Ok(RecordBatch::try_new(
-        kv_snapshot_schema(),
-        vec![
-            Arc::new(StringArray::from(pool)),
-            Arc::new(UInt16Array::from(worker_id)),
-            Arc::new(UInt16Array::from(group_id)),
-            Arc::new(Float64Array::from(time_ms)),
-            Arc::new(UInt64Array::from(active)),
-            Arc::new(UInt64Array::from(retained_prefix)),
-            Arc::new(UInt64Array::from(peak)),
-            Arc::new(UInt64Array::from(promised)),
-        ],
+        kv_snapshot_schema(replica_column),
+        columns,
     )?)
 }
 

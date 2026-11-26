@@ -22,7 +22,7 @@
 use crate::common::{RequestId, Time};
 use crate::log::{PrefixCacheEventKind, PrefixCacheEvictionReason, PrefixCacheRetentionReason};
 use crate::worker::kv::shared::state_retention::StateTag;
-use crate::worker::kv::shared::tier_chain::{LoadingQueue, StagedCharge};
+use crate::worker::kv::shared::tier_chain::{LoadingQueue, RoundContext, StagedCharge};
 use crate::worker::kv::shared::tier_reads::InboundWriteback;
 use crate::worker::kv::{HandBack, WritebackRoom};
 use crate::worker::shared::advance_scope::PartitionId;
@@ -78,7 +78,7 @@ impl KvCacheStore {
         let evicted = self.hold_for_read(request, partition, hold_units, tokens, now);
         if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
             for context in evicted {
-                chain.take_hbm_eviction(context);
+                chain.take_hbm_eviction(context, now);
             }
         }
         self.log_tier_events(partition, request, now);
@@ -90,13 +90,95 @@ impl KvCacheStore {
                 round,
                 tokens,
                 staged,
+                pooled: false,
             },
         );
+    }
+
+    /// See `HandoffKv::start_pool_writeback`. The round's context, its
+    /// prompt plus every output but the last, resumes where a hand-back's
+    /// does; the pool computes its round-end states from the session's entry
+    /// there.
+    pub(crate) fn start_pool_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        writer_gid: u16,
+        now: Time,
+    ) -> Option<Time> {
+        let HandBack {
+            session_id,
+            prompt_end,
+            shared,
+            ..
+        } = round;
+        let context = RoundContext {
+            positions: self.accounting.resume_positions(prompt_end, tokens),
+            prompt_end,
+            shared,
+        };
+        let ready =
+            self.tier_chains[partition as usize].put_round(session_id, context, writer_gid, now);
+        self.log_tier_events(partition, request, now);
+        let ready = ready?;
+        if let Some(reads) = self.tier_reads.as_mut() {
+            reads.note_stored(partition, session_id, tokens);
+        }
+        self.writebacks.start(
+            request,
+            ready,
+            InboundWriteback {
+                partition,
+                round,
+                tokens,
+                staged: None,
+                pooled: true,
+            },
+        );
+        Some(ready)
+    }
+
+    /// See `HandoffKv::invalidate_older_copies`.
+    pub(crate) fn invalidate_older_copies(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        session_id: u32,
+        tokens: u64,
+        now: Time,
+    ) {
+        if self.prefix_caches[partition as usize].entry_tokens(session_id) < tokens {
+            if let Some(mutation) = self.prefix_caches[partition as usize].invalidate(session_id) {
+                self.journal_mutation(
+                    request,
+                    partition,
+                    now,
+                    mutation,
+                    PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::Invalidated),
+                    0,
+                );
+            }
+        }
+        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
+            chain.invalidate_older(session_id, tokens);
+            self.log_tier_events(partition, request, now);
+        }
     }
 
     pub(crate) fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
         let writeback = self.writebacks.take(request);
         let partition = writeback.partition;
+        if writeback.pooled {
+            // The round is in the pool already; it supersedes the shorter
+            // copies of its session, unless a later round has left since.
+            if current {
+                let session_id = writeback.round.session_id;
+                self.invalidate_older_copies(partition, request, session_id, writeback.tokens, now);
+            }
+            return;
+        }
         self.ledger.take_held(request);
         if let Some(staged) = writeback.staged {
             self.tier_chains[partition as usize].release_area(LoadingQueue::Hbm, staged);

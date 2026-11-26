@@ -143,14 +143,16 @@ pub(crate) fn with_host_tiers(
          state in its host tiers; this one stores none per GPU (full attention)",
         id.0
     );
-    let kv_store = kv_store.with_prefix_tiers(
-        &config.prefix_tiers,
-        tier_bytes,
-        TierStateOptions {
-            compression_ratio: config.tier_state_compression_ratio,
-            anchors_in_place: config.recurrent_state_anchors_in_place,
-        },
-    );
+    let options = TierStateOptions {
+        compression_ratio: config.tier_state_compression_ratio,
+        anchors_in_place: config.recurrent_state_anchors_in_place,
+    };
+    let kv_store = match &config.shared_dram_pool {
+        Some(pool) => {
+            kv_store.with_pooled_prefix_tiers(&config.prefix_tiers, tier_bytes, options, pool)
+        }
+        None => kv_store.with_prefix_tiers(&config.prefix_tiers, tier_bytes, options),
+    };
     let kv_store = if area > 0.0 {
         kv_store.with_loading_area(area)
     } else {
@@ -211,12 +213,13 @@ pub(super) fn prepare_iter_build_essentials(
         }
     }
 
-    let sampler = KvSampler::open_opt(
+    let sampler = KvSampler::open_opt_with_replica(
         cost_log_dir.as_deref(),
         pool_tag,
         id,
         num_partitions,
         config.kv_log_stride,
+        config.phase_switch_kv.is_some(),
     );
     // Every iter-family worker evaluates one whole iteration, so its manifest is
     // the degenerate single-`iter` document.

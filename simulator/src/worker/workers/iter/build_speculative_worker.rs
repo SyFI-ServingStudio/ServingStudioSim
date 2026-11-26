@@ -75,6 +75,20 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
                 config.attn_kv_bytes
             )
         });
+    // A phase-switched server prefills under TP over every rank; its store
+    // charges the replicas and KDA gathers the model declares.
+    config.phase_switch_kv =
+        model
+            .phase_switch_kv()
+            .map(|layout| crate::worker::kv::PhaseSwitchKvConfig {
+                layout,
+                copy: config.copy_engine.clone().unwrap_or_else(|| {
+                    panic!(
+                        "a phase-switched arch gathers KDA state on the copy engine; its \
+                         deployment sets the measured copy_engine_batch kernel"
+                    )
+                }),
+            });
     let parts = speculative_parts(
         id,
         pool_tag,
@@ -192,6 +206,10 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         pool_tag,
         id,
     );
+    let kv_store = match &config.phase_switch_kv {
+        Some(phase_switch_kv) => kv_store.with_phase_switch_kv(phase_switch_kv),
+        None => kv_store,
+    };
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.
@@ -208,6 +226,11 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         drafting_slots,
     );
     let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id);
+    let admission = if config.phase_switch_kv.is_some() {
+        admission.with_tp_prefill(LoadBalance::for_dp(num_partitions, config.dp_placement))
+    } else {
+        admission
+    };
 
     SpeculativeParts {
         context: essentials.context,

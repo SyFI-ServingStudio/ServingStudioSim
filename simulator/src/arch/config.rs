@@ -1864,6 +1864,17 @@ pub enum IterArchSel {
         /// fails without it.
         #[serde(default)]
         prefill_activation_workspace_gb: Option<f64>,
+        /// Where decode keeps a request's KDA state: `owner` (the owner rank
+        /// holds all heads) or `kda_tp_sliced` (each rank of the owner's
+        /// KDA-TP group holds its head slice).
+        #[serde(default)]
+        #[param(
+            string,
+            default = "owner",
+            choices = crate::arch::glm53_flash_nvfp4_phase_switched_dflash2::KDA_STATE_PLACEMENT_CHOICES
+        )]
+        kda_state_placement:
+            crate::arch::glm53_flash_nvfp4_phase_switched_dflash2::KdaStatePlacement,
     },
     /// SGLang's B200 NVFP4 launch graph under pure tensor parallelism. Every
     /// rank owns all experts (EP1) and shards the routed intermediate axis by

@@ -515,7 +515,15 @@ room, the decode rank scatters each stage its slice (`submit_scatter`, kind
 `pd_kv_writeback`), and at the landing the context supersedes every older copy
 of the session (`KvCacheStore::invalidate`: HBM and each tier) and becomes the
 retained prefix (`kv/kv_cache_store/writeback.rs`). The head's
-`WritebackLanded` frees the decode's hold.
+`WritebackLanded` frees the decode's hold. With a `pd` deployment's
+`shared_pool` the heads' DRAM tiers are one shared pool
+(`kv/shared/shared_pool.rs`, `WorkerConfig::shared_dram_pool`,
+`with_host_tiers` → `KvCacheStore::with_pooled_prefix_tiers`), and with
+`writeback_target: shared-pool` (`pd_writeback_pool`,
+`with_pd_pool_writeback`) the round goes into the pool without waiting on
+HBM (`start_pool_writeback`), superseding the session's shorter copies on
+every head at the landing (`invalidate_older_copies`, and L6's
+`InvalidateSession` to the other heads).
 
 With several attention partitions (an attention-DP arch), `dp_placement`
 chooses where a cold request lands. `round-robin` (default) rotates blindly;
@@ -535,7 +543,11 @@ default; the PD decode recipe ignores both. Rules: `doc/detailed_design/L5.md`
 every partition, and `speculative` takes a shared prefill budget
 (`prefill_budget_scope: shared`) and an optional decode-starvation bound
 (`admission/phase_switch.rs`). The phase-switched arch
-`glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2` requires the policy.
+`glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2` requires the policy,
+full-footprint admission and the copy-engine keys; its store charges each
+prefilling prompt's TP replica on every partition, binds the decode owner at
+the final chunk, and holds decode until the KDA gather lands
+(`kv/shared/phase_switch_kv.rs`; L5.md §4).
 
 KV admission is a separate selector component (`kv_admission_policy`), shared
 by `chunked_prefill` and `speculative`:

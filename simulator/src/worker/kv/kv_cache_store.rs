@@ -34,13 +34,15 @@ use crate::log::{
     PrefixCacheEvictionReason, PrefixCacheLogger, PrefixCacheRetentionReason, HBM_TIER,
 };
 use crate::worker::kv::shared::kv_accounting::SharedKvAccounting;
+use crate::worker::kv::shared::phase_switch_kv::{PhaseSwitchKv, PhaseSwitchKvConfig};
 use crate::worker::kv::shared::prefix_cache::{
     PrefixCache, PrefixCacheBudget, PrefixCacheInsertResult, PrefixCacheMutation,
     PrefixCacheMutationKind, PrefixCacheReturnMetadata,
 };
 use crate::worker::kv::shared::prefix_cache_journal::PrefixCacheJournal;
-use crate::worker::kv::shared::request_ledger::RequestLedger;
+use crate::worker::kv::shared::request_ledger::{CrossCharge, RequestLedger};
 use crate::worker::kv::shared::resident_partition::ResidentPartitionState;
+use crate::worker::kv::shared::shared_pool::SharedDramPool;
 use crate::worker::kv::shared::state_retention::Carried;
 use crate::worker::kv::shared::tier_chain::{
     LeavingContext, LoadingQueue, RoundContext, TierBytes, TierChain, TierHit, TierSpec,
@@ -96,6 +98,9 @@ pub struct KvCacheStore {
     tiers_reports: Option<SharedTiersReports>,
     journal: PrefixCacheJournal,
     sampler: Option<KvSampler>,
+    /// A phase-switched server's TP-prefill replicas and KDA gathers; `None`
+    /// for every store whose requests prefill where they decode.
+    phase_switch: Option<PhaseSwitchKv>,
 }
 
 impl KvStore for KvCacheStore {
@@ -162,13 +167,15 @@ impl KvStore for KvCacheStore {
     }
 }
 
-
 impl KvCacheStore {
     /// The partition holding the most retained tokens of `session_input`'s
     /// prefix, and that count (ties go to the lower partition). Standalone and
     /// pinned-prefix inputs create no affinity. Shared by in-worker partition
     /// placement and the pool-level replica placement.
-    pub(crate) fn retained_prefix(&self, session_input: SessionInput) -> Option<(PartitionId, u32)> {
+    pub(crate) fn retained_prefix(
+        &self,
+        session_input: SessionInput,
+    ) -> Option<(PartitionId, u32)> {
         let (session_id, declared_prefix_tokens) = match session_input {
             // A pinned prefix is resident on every partition, so it creates no
             // placement affinity.
@@ -224,7 +231,7 @@ impl IterWorkerKv for KvCacheStore {
     fn kv_usage(&self, partition: PartitionId) -> f64 {
         let partition_state = &self.partitions[partition as usize];
         let used = partition_state.resident_units()
-            + self.ledger.partition_held(partition)
+            + self.ledger.partition_held_and_cross(partition)
             + self.ledger.partition_promised(partition);
         used as f64 / partition_state.capacity_units().max(1) as f64
     }
@@ -299,6 +306,29 @@ impl HandoffKv for KvCacheStore {
     fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
         KvCacheStore::restore_writeback(self, request, current, now);
     }
+
+    fn start_pool_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        writer_gid: u16,
+        now: Time,
+    ) -> Option<Time> {
+        KvCacheStore::start_pool_writeback(self, partition, request, round, tokens, writer_gid, now)
+    }
+
+    fn invalidate_older_copies(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        session_id: u32,
+        tokens: u64,
+        now: Time,
+    ) {
+        KvCacheStore::invalidate_older_copies(self, partition, request, session_id, tokens, now);
+    }
 }
 
 impl ChunkedPrefillKv for KvCacheStore {
@@ -333,7 +363,7 @@ impl ChunkedPrefillKv for KvCacheStore {
         let partition_state = &self.partitions[partition as usize];
         let protected_units = partition_state.resident_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition)
+            + self.ledger.partition_held_and_cross(partition)
             + footprint.reserved_units();
         let mut running_future =
             partition_state.bounded_future_decode_units(max_future_tokens, new_token_ratio);
@@ -363,7 +393,7 @@ impl ChunkedPrefillKv for KvCacheStore {
             .expect("positive decode allocation requires a live request");
         let protected = partition_state.resident_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition);
+            + self.ledger.partition_held_and_cross(partition);
         let capacity = partition_state.capacity_units();
         let slack_after_step = capacity.saturating_sub(protected.saturating_add(required));
         // Live checkpoints keep their precedence over retained prefixes but,
@@ -416,6 +446,92 @@ impl ChunkedPrefillKv for KvCacheStore {
 
     fn complete_prefill_chunk(&mut self, request: RequestId) {
         self.ledger.complete_prefill_chunk(request);
+    }
+
+    fn tp_prefill(&self) -> bool {
+        self.phase_switch.is_some()
+    }
+
+    fn tp_admit_fits(&self, post_prefill_context_tokens: u32, footprint: &KvFootprint) -> bool {
+        let replica = self
+            .phase_switch()
+            .replica_units(u64::from(post_prefill_context_tokens));
+        let partitions = self.num_partitions() as PartitionId;
+        (0..partitions).all(|partition| self.fits_units(partition, replica, 0))
+            && (0..partitions).any(|partition| self.fits(partition, footprint))
+    }
+
+    fn begin_tp_prefill(&mut self, request: RequestId) {
+        let phase_switch = self.phase_switch();
+        let context_tokens = self
+            .ledger
+            .prefill_context(request)
+            .expect("a TP prefill starts from a reserved context")
+            .post_prefill_context_tokens();
+        let (mask, units) = (
+            phase_switch.all_mask(),
+            phase_switch.replica_units(u64::from(context_tokens)),
+        );
+        let lane = self
+            .ledger
+            .placement(request)
+            .expect("a reserved prompt has a placement");
+        self.ledger.rebind_chunked_prefill(request, lane, 0);
+        self.ledger
+            .set_cross(request, CrossCharge::Replica, mask, units);
+    }
+
+    fn tp_owner_fits(
+        &self,
+        request: RequestId,
+        owner: PartitionId,
+        footprint: &KvFootprint,
+    ) -> bool {
+        let credit = self
+            .ledger
+            .cross_charge(request, CrossCharge::Replica)
+            .filter(|&(mask, _)| mask >> owner & 1 == 1)
+            .map_or(0, |(_, units)| units);
+        self.fits_units(owner, footprint.reserved_units(), credit)
+    }
+
+    fn bind_tp_owner(&mut self, request: RequestId, owner: PartitionId, footprint: KvFootprint) {
+        let mask = self.phase_switch().all_mask() & !(1u64 << owner);
+        let (_, units) = self
+            .ledger
+            .cross_charge(request, CrossCharge::Replica)
+            .expect("binding needs a TP prefill replica");
+        self.ledger
+            .rebind_chunked_prefill(request, owner, footprint.reserved_units());
+        self.ledger
+            .set_cross(request, CrossCharge::Replica, mask, units);
+    }
+
+    fn finish_tp_prefill(&mut self, request: RequestId, owner: PartitionId) -> Option<Time> {
+        let phase_switch = self.phase_switch();
+        let holders = phase_switch.holder_mask(owner);
+        let sources = phase_switch.all_mask() & !holders;
+        let gather = phase_switch.gather_time();
+        let (source_units, peer_units) = (
+            phase_switch.source_slice_units(),
+            phase_switch.peer_slice_units(),
+        );
+        self.ledger.clear_cross(request, CrossCharge::Replica);
+        if gather.is_some() {
+            self.ledger
+                .set_cross(request, CrossCharge::GatherSource, sources, source_units);
+        }
+        self.ledger.set_cross(
+            request,
+            CrossCharge::KdaPeers,
+            holders & !(1u64 << owner),
+            peer_units,
+        );
+        gather
+    }
+
+    fn land_tp_gather(&mut self, request: RequestId) {
+        self.ledger.clear_cross(request, CrossCharge::GatherSource);
     }
 
     fn finish_chunked_prefill(
@@ -590,6 +706,7 @@ impl TieredPrefixKv for KvCacheStore {
             chain.seed(
                 session_id,
                 self.accounting.resume_positions(hit.tokens, hit.tokens),
+                now,
             );
             reads.note_stored(partition, session_id, hit.tokens);
             reads.note_warm_start(partition, hit.tokens);
@@ -612,7 +729,7 @@ impl TieredPrefixKv for KvCacheStore {
             },
         );
         for context in evicted {
-            chain.take_hbm_eviction(context);
+            chain.take_hbm_eviction(context, now);
         }
         self.log_tier_events(partition, request, now);
     }
@@ -850,7 +967,7 @@ impl SlotPipelineKv for KvCacheStore {
     fn estimated_peak(&self, partition: PartitionId) -> u64 {
         self.partitions[partition as usize].projected_peak_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition)
+            + self.ledger.partition_held_and_cross(partition)
             + self.prefix_caches[partition as usize].used_units()
     }
 
@@ -907,8 +1024,43 @@ impl KvCacheStore {
             tiers_reports: None,
             journal: PrefixCacheJournal::new(prefix_cache_logger),
             sampler,
+            phase_switch: None,
             accounting,
         }
+    }
+
+    /// Prefill every prompt under TP over all partitions
+    /// ([`PhaseSwitchKv`]): replicas and KDA gathers become cross-partition
+    /// charges beside each owner's.
+    pub(crate) fn with_phase_switch_kv(mut self, config: &PhaseSwitchKvConfig) -> Self {
+        let resolved = PhaseSwitchKv::resolve(
+            config,
+            self.accounting.options(),
+            self.accounting.bytes_per_unit(),
+            u16::try_from(self.partitions.len()).expect("partition count fits u16"),
+        )
+        .unwrap_or_else(|error| panic!("phase-switched KV: {error:#}"));
+        self.phase_switch = Some(resolved);
+        self
+    }
+
+    /// Whether `partition` takes `add` more units once `credit` of what it
+    /// already reserves is released.
+    fn fits_units(&self, partition: PartitionId, add: u64, credit: u64) -> bool {
+        let partition_state = &self.partitions[partition as usize];
+        let reserved_units = (self.ledger.partition_promised(partition)
+            + self.ledger.partition_held_and_cross(partition)
+            + add)
+            .saturating_sub(credit);
+        partition_state.resident_units() + reserved_units <= partition_state.capacity_units()
+            && partition_state.projected_peak_units() + reserved_units
+                <= partition_state.capacity_units()
+    }
+
+    fn phase_switch(&self) -> &PhaseSwitchKv {
+        self.phase_switch
+            .as_ref()
+            .expect("TP prefill needs a phase-switched store")
     }
 
     /// A decode run elsewhere hands each round's output back
@@ -932,10 +1084,38 @@ impl KvCacheStore {
     /// A tier read moves the states that survive the round as an HBM take
     /// keeps them ([`Self::with_external_decode`]).
     pub(crate) fn with_prefix_tiers(
+        self,
+        specs: &[TierSpec],
+        bytes: TierBytes,
+        options: TierStateOptions,
+    ) -> Self {
+        self.with_tier_chains(specs, bytes, options, None)
+    }
+
+    /// [`Self::with_prefix_tiers`] with the DRAM tier the shared `pool`
+    /// (`shared_pool.rs`): this store's one partition joins it as a member,
+    /// contributing `specs[0]` as its segment, its SSD behind the pool.
+    pub(crate) fn with_pooled_prefix_tiers(
+        self,
+        specs: &[TierSpec],
+        bytes: TierBytes,
+        options: TierStateOptions,
+        pool: &SharedDramPool,
+    ) -> Self {
+        assert_eq!(
+            self.partitions.len(),
+            1,
+            "a shared DRAM pool member is one partition (a pipeline head)"
+        );
+        self.with_tier_chains(specs, bytes, options, Some(pool))
+    }
+
+    fn with_tier_chains(
         mut self,
         specs: &[TierSpec],
         bytes: TierBytes,
         options: TierStateOptions,
+        pool: Option<&SharedDramPool>,
     ) -> Self {
         if !specs.is_empty() {
             let retention = self.accounting.state_retention();
@@ -946,8 +1126,17 @@ impl KvCacheStore {
                 .map_or(1, PrefixCache::states_added_per_round);
             self.tier_chains = (0..self.partitions.len())
                 .map(|_| {
-                    let mut chain =
-                        TierChain::new(specs, bytes, retention, added_per_round, options);
+                    let mut chain = match pool {
+                        Some(pool) => TierChain::pooled(
+                            specs,
+                            bytes,
+                            retention,
+                            added_per_round,
+                            options,
+                            pool,
+                        ),
+                        None => TierChain::new(specs, bytes, retention, added_per_round, options),
+                    };
                     if logging {
                         chain.record_events();
                     }
@@ -1075,7 +1264,7 @@ impl KvCacheStore {
                 chain.take_area(LoadingQueue::Hbm, staged);
                 let ready = chain.hop(session_id, hit_tokens, staged, now);
                 for context in evicted {
-                    chain.take_hbm_eviction(context);
+                    chain.take_hbm_eviction(context, now);
                 }
                 self.tier_reads
                     .as_mut()
@@ -1132,13 +1321,7 @@ impl KvCacheStore {
 
     #[inline]
     pub(crate) fn fits(&self, partition: PartitionId, footprint: &KvFootprint) -> bool {
-        let partition_state = &self.partitions[partition as usize];
-        let reserved_units = self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition)
-            + footprint.reserved_units();
-        partition_state.resident_units() + reserved_units <= partition_state.capacity_units()
-            && partition_state.projected_peak_units() + reserved_units
-                <= partition_state.capacity_units()
+        self.fits_units(partition, footprint.reserved_units(), 0)
     }
 
     pub(crate) fn reserve(
@@ -1232,6 +1415,7 @@ impl KvCacheStore {
         self.ledger.forget_chunked_prefill(request);
         self.partitions[partition as usize].release_decode(request);
         self.ledger.forget_placement(request);
+        self.ledger.clear_all_cross(request);
         self.drop_carried_states(request, partition);
     }
 
@@ -1324,6 +1508,7 @@ impl KvCacheStore {
                     prompt_end: round.prompt_end,
                     shared: round.shared,
                 },
+                now,
             );
             self.log_tier_events(partition, request, now);
         }
@@ -1337,6 +1522,7 @@ impl KvCacheStore {
         request: RequestId,
         _current_kv: u64,
     ) -> Option<PartitionId> {
+        self.ledger.clear_all_cross(request);
         let Some(partition) = self.ledger.forget_placement(request) else {
             self.ledger.take_held(request);
             self.ledger.forget_chunked_prefill(request);
@@ -1427,7 +1613,7 @@ impl KvCacheStore {
         }
         let retained_prefix_kv = self.prefix_caches[partition as usize].used_units();
         let live_checkpoints = self.clamped_live_checkpoint_units(partition);
-        let held = self.ledger.partition_held(partition);
+        let held = self.ledger.partition_held_and_cross(partition);
         let submit = KvSubmit {
             active_kv: self.partitions[partition as usize].resident_units()
                 + held
@@ -1439,6 +1625,7 @@ impl KvCacheStore {
                 + retained_prefix_kv
                 + live_checkpoints,
             promised_kv: self.ledger.partition_promised(partition),
+            replica_kv: self.ledger.partition_cross(partition),
         };
         self.sampler
             .as_mut()
@@ -1492,8 +1679,8 @@ impl KvCacheStore {
     /// Hard-tier occupancy: whichever of the immediate and the projected total
     /// is larger, including everything reserved but not yet resident.
     fn non_cache_peak(&self, partition: PartitionId) -> u64 {
-        let reserved =
-            self.ledger.partition_promised(partition) + self.ledger.partition_held(partition);
+        let reserved = self.ledger.partition_promised(partition)
+            + self.ledger.partition_held_and_cross(partition);
         let partition_state = &self.partitions[partition as usize];
         (partition_state.resident_units() + reserved)
             .max(partition_state.projected_peak_units() + reserved)
@@ -1536,7 +1723,7 @@ impl KvCacheStore {
         let partition_state = &self.partitions[partition as usize];
         let protected = partition_state.resident_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition);
+            + self.ledger.partition_held_and_cross(partition);
         let slack = partition_state.capacity_units().saturating_sub(protected);
         let physical_limit = slack - partition_state.live_checkpoint_units().min(slack);
         self.prefix_caches[partition as usize].shrink_to(physical_limit)
@@ -1584,7 +1771,7 @@ impl KvCacheStore {
         if let (Some(evicted), Some(chain)) =
             (evicted, self.tier_chains.get_mut(partition as usize))
         {
-            chain.take_hbm_eviction(evicted);
+            chain.take_hbm_eviction(evicted, now);
             self.log_tier_events(partition, request, now);
         }
     }
@@ -1648,7 +1835,7 @@ impl KvCacheStore {
         }
         if let Some(unkept) = insert_result.unkept {
             if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
-                chain.take_hbm_eviction(unkept);
+                chain.take_hbm_eviction(unkept, now);
                 self.log_tier_events(partition, request, now);
             }
         }
@@ -1845,12 +2032,15 @@ mod tests {
             Some((1, 300)),
             "SSD is written through"
         );
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 7,
-            positions: kv_store.accounting.resume_positions(300, 300),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        kv_store.tier_chains[0].take_hbm_eviction(
+            LeavingContext {
+                session_id: 7,
+                positions: kv_store.accounting.resume_positions(300, 300),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            },
+            Time::ZERO,
+        );
         assert_eq!(tier_hit(&kv_store, 7, 300), Some((0, 300)));
         // The next request shares only 200 tokens: DRAM's entry is cut there.
         admit(&mut kv_store, 2, session(7, 200), 50);
@@ -2037,12 +2227,15 @@ mod tests {
         // in DRAM and land in HBM's area; sessions 2 and 3 (5000 each) are
         // only in SSD.
         let mut kv_store = staged_store(&[6_000, 5_000, 5_000], true);
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 1,
-            positions: kv_store.accounting.resume_positions(6_000, 6_000),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        kv_store.tier_chains[0].take_hbm_eviction(
+            LeavingContext {
+                session_id: 1,
+                positions: kv_store.accounting.resume_positions(6_000, 6_000),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            },
+            Time::ZERO,
+        );
         assert!(stage(&mut kv_store, 1, 6_000, Time::ZERO));
         assert!(stage(&mut kv_store, 2, 5_000, Time::ZERO));
         assert!(stage(&mut kv_store, 3, 5_000, Time::ZERO));
@@ -2219,6 +2412,88 @@ mod tests {
         complete(&mut kv_store, 4, session(9, 0), 1);
         let read = plan(&kv_store, 5, session(9, 300), 10, Time::ZERO).unwrap();
         assert_eq!((read.tier, read.hit_tokens), (1, 300));
+    }
+
+    /// Four ranks of 100 one-byte units under TP-4 prefill: one token of
+    /// MLA per token on every rank, an 80 B KDA state sliced 20 B per rank
+    /// in prefill and over KDA-TP groups of two in decode.
+    fn phase_switched_store() -> KvCacheStore {
+        use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+        let layout = crate::arch::PhaseSwitchKvLayout {
+            replica: KvCacheLayout::new()
+                .with_part(KvCachePart::per_token("mla", 1))
+                .with_part(KvCachePart::per_request("kda", 20)),
+            kda_state: KvCacheLayout::new().with_part(KvCachePart::per_request("kda", 80)),
+            kda_state_pieces: 3,
+            kda_group_gpus: 2,
+            kda_sliced: true,
+        };
+        KvCacheStore::without_prefix_cache(4, KvAccounting::tokens_for_test(100), None)
+            .with_phase_switch_kv(&PhaseSwitchKvConfig {
+                layout,
+                copy: crate::worker::kv::BalancedRetentionSpec {
+                    copy: crate::worker::shared::copy_engine::CopyEngine::linear(
+                        Time::from_us(10),
+                        1.0,
+                        2.0,
+                    ),
+                    pieces_per_block: 1,
+                },
+            })
+    }
+
+    fn charges(kv_store: &KvCacheStore) -> Vec<u64> {
+        (0..4)
+            .map(|partition| {
+                kv_store.ledger.partition_promised(partition)
+                    + kv_store.ledger.partition_held_and_cross(partition)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tp_prefill_replica_charges_every_rank_until_its_owner_binds() {
+        let mut kv_store = phase_switched_store();
+        let request = RequestId(0);
+        let resolved = kv_store.preview_prefill_context(0, 50, SessionInput::Standalone);
+        let footprint = kv_store.footprint(request, 50, 10);
+        assert!(kv_store.tp_admit_fits(50, &footprint));
+        kv_store.reserve_chunked_prefill_context(request, 0, resolved, footprint, Time::ZERO);
+        kv_store.begin_tp_prefill(request);
+        // The lane keeps no charge of its own: 50 tokens of MLA and one KDA
+        // slice on every rank.
+        assert_eq!(charges(&kv_store), vec![70; 4]);
+        // A second prompt's replica no longer fits on every rank.
+        let second = kv_store.footprint(RequestId(1), 40, 1);
+        assert!(!kv_store.tp_admit_fits(40, &second));
+
+        let footprint = kv_store.footprint(request, 50, 10);
+        let owner_charge = footprint.reserved_units();
+        assert!(kv_store.tp_owner_fits(request, 2, &footprint));
+        kv_store.bind_tp_owner(request, 2, footprint);
+        assert_eq!(charges(&kv_store), vec![70, 70, owner_charge, 70]);
+
+        // Prefill ends: the ranks outside the owner's group (0, 1) keep the
+        // slices its group gathers, the peer (3) its half of the state.
+        let gather = kv_store.finish_tp_prefill(request, 2);
+        // Each holder pulls 80 * (1/2 - 1/4) = 20 B in 3 * (4/2 - 1) pieces.
+        assert_eq!(gather, Some(Time::from_us(10) + Time::from_us(3 + 10)));
+        assert_eq!(charges(&kv_store), vec![20, 20, owner_charge, 40]);
+        kv_store.land_tp_gather(request);
+        assert_eq!(charges(&kv_store), vec![0, 0, owner_charge, 40]);
+    }
+
+    #[test]
+    fn releasing_a_tp_prefill_frees_its_replicas_on_every_rank() {
+        let mut kv_store = phase_switched_store();
+        let request = RequestId(0);
+        let resolved = kv_store.preview_prefill_context(1, 30, SessionInput::Standalone);
+        let footprint = kv_store.footprint(request, 30, 5);
+        kv_store.reserve_chunked_prefill_context(request, 1, resolved, footprint, Time::ZERO);
+        kv_store.begin_tp_prefill(request);
+        assert_eq!(charges(&kv_store), vec![50; 4]);
+        kv_store.release(request, 1);
+        assert_eq!(charges(&kv_store), vec![0; 4]);
     }
 
     #[test]
@@ -3158,7 +3433,13 @@ mod tests {
     /// later (and keeps per advance call rather than per token) fails here too.
     fn observe(
         kv_store: &KvCacheStore,
-    ) -> (Vec<u64>, f64, Vec<(RequestId, u64, Option<u64>)>, bool, String) {
+    ) -> (
+        Vec<u64>,
+        f64,
+        Vec<(RequestId, u64, Option<u64>)>,
+        bool,
+        String,
+    ) {
         let partition = &kv_store.partitions[0];
         let members = kv_store
             .decode_members(0)
