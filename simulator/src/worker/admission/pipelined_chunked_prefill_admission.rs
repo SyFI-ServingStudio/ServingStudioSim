@@ -89,8 +89,8 @@ use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
 use super::pd_handoff::{LandedWriteback, PdHandoff, PrefillHandoff};
 use super::policy::{ForceSchedule, Queued};
-use super::read_wait::ReadWait;
 use super::prefill_rank::{PrefillRank, Rank};
+use super::read_wait::ReadWait;
 use super::request_ingress::{HandoffIngress, LifecycleStages, LocalIngress, RequestIngress};
 use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
 use super::{
@@ -529,6 +529,7 @@ where
         gate: FreshGate,
     ) -> Admitted {
         let mut finished = 0;
+        let mut prompts = 0;
         let mut remaining_budget = budget;
         let mut passed_over = Vec::new();
         let (policy, policy_context) = (&mut self.policy, &mut self.policy_context);
@@ -607,6 +608,7 @@ where
                 footprint,
                 now,
             );
+            prompts += 1;
             {
                 let mut store = context.requests.borrow_mut();
                 store.mark_admitted(candidate.request_id);
@@ -641,6 +643,7 @@ where
         Admitted {
             taken: budget - remaining_budget,
             finished,
+            prompts,
         }
     }
 

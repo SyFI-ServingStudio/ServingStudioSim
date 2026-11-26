@@ -1,10 +1,11 @@
 # Phase-switched variant of glm53_flash_b200_dflash2_colocated_smoke.yaml on the same eight B200s and trace:
 # every iteration is all prefill, run TP8 (EP8) over every rank's chunks, or all decode, run by the
 # DP8 / KDA-TP / EP8 DFlash2 decode graph (arch glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2).
-# One shared prefill budget, prefix reuse off (balanced 1/N retention is not modelled yet). Each
-# prompt holds a replica on every rank while it prefills, binds to its decode owner at the final
-# chunk, and enters decode once its KDA state is gathered (none to move here: kda_tp_sliced over
-# all eight ranks).
+# One shared prefill budget. Each prompt holds a replica on every rank while it prefills, binds to
+# its decode owner at the final chunk, and enters decode once its KDA state is gathered (none to move
+# here: kda_tp_sliced over all eight ranks). Finished contexts are retained balanced, 1/8 per rank,
+# in one group prefix cache once the owner's decode-end scatter lands; a hit all-gathers 7/8 of its
+# KV before its first chunk. Copy-engine moves are in raw/tp_copy.
 deployment: unified
 
 workload:
@@ -57,5 +58,5 @@ pools:
           gpu_time_multiplier: 1.0
           attn_gpu_memory_gb: 110.12
           dp_placement: vllm-least-loaded
-          # The KDA gather after TP prefill is priced by the measured copy_engine_batch kernel
-          # (route peer_pull) from profile.db.
+          # Gathers, hit all-gathers and scatters run on the copy engine, priced by the measured
+          # copy_engine_batch kernel (route peer_pull) from profile.db.

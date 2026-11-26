@@ -1,0 +1,64 @@
+# Workloads of `presets/pd_cluster_compare/`
+
+Colocated versus PD-disaggregated GLM-5.3-Flash NVFP4 on 8 B200, on two agentic workloads. The CSVs here are
+generated, git-ignored, and pinned by the tracked `*.manifest.json` beside each one (inputs, parameters, sha256 of
+the output). Regenerate everything from the repo root, after `source <workspace>/.env`:
+
+```bash
+bash trace/pd_cluster/make_all.sh      # ~5 min, CPU only
+```
+
+Every file carries an `accept_rate` column (the `speculative` tag), the GLM-5.3 DFlash2 per-position chain of
+`presets/glm53_dflash2_smoke.csv`: the speculative worker refuses a request without one.
+
+## AgentX (`agentx_{prefill-only,full}_c{128,256,512}.csv`)
+
+The `agentx` scenario of agentx-harness 1.0.7 (AIPerf) as `pp-impl/lanes/release/benchmarks/agentx.py` ran it:
+corpus `semianalysis_cc_traces_weka_062126_256k` (HF `semianalysisai/cc-traces-weka-062126-256k`, 393 traces,
+68,266 requests), `--random-seed 20260707`, closed loop with `--concurrency` lanes, `max_completion_tokens:1`.
+
+- Stage 1, `trace/agentx/aiperf_graph.py` (runs in the agentx venv): AIPerf's own `WekaTraceLoader` builds the
+  conversation graph (root, subagent and flattened-agent chains, SPAWN branches, joins, end-to-start delays,
+  cross-stream replay barriers). Only prompt synthesis is stubbed out. Output: `agentx_graph_062126_256k.json.gz`.
+- Stage 2, `trace/agentx/agentx_to_sessions.py`: lanes, start-point snapshots, warm-up primers, recycling, prefix
+  lengths and waits, written as session-execution-v2 rows with the `dependency` tag. Its docstring lists how each
+  AIPerf replay rule maps, and which are approximated.
+- `prefill-only`: every request asks for 1 output token, as the release runs did. `full`: recorded output lengths.
+- Warm-up per lane is 10 at c128 and 1 at c256/c512, as the release runs (`comparison.csv`).
+- Presets: `input_file_tags: [dependency, speculative]`, `arrival_mode: saturated`, `max_concurrency` = the lane
+  count of the file. One slot is one session tree: it frees when the tree and all its subagents finish.
+- Warm-up requests (primers and the accelerated substage) ask for 1 output token in both modes, as AIPerf's do.
+
+Measurement window: `<file>.requests.csv` gives every request id its lane, tree, source identity and `phase`
+(`warmup` = AIPerf's warm-up primers and accelerated warm-up; `profiling` = the rest). The window is the 900 s
+(release `--benchmark-duration`) after the last warm-up request completes; a profiling request counts when its first
+token falls inside it:
+
+```bash
+uv run python trace/agentx/window.py <run log_dir> trace/pd_cluster/agentx_prefill-only_c128.csv
+```
+
+At c128 the warm-up drains about 200 s into the run, so the presets run 1500 s.
+
+## TraceLab v3.1 (`v31pd_preserving_spec.csv`, `v31pd_d150_prefill_spec.csv`)
+
+The two files of `data/tracelab-v3.1-pd/` (README there), 8,723 sessions, 994,110 rounds, Poisson 1 session/s:
+
+- `v31pd_preserving.csv` -> `v31pd_preserving_spec.csv`, full serving: waits hold no decode time; the simulator
+  runs decode. Only the `accept_rate` column is added.
+- `v31pd_d150.csv` -> `v31pd_d150_prefill_spec.csv`, prefill-only: waits already hold (output_len-1)/150 s of decode.
+  `trace/pd_cluster/v31_for_sim.py --prefill-only` sets output to 1 token and caps each prefix at what the server
+  holds (previous prompt + 1 output token), the no-KV-hand-back rule of `data/tracelab-v3.1-pd/m6/make_trace.py`.
+  Prompt lengths do not change.
+
+Run shape (Agent Prefill Scheduling v3.1 study): `trace_timed`, `request_rate: 2.0` (the Sim divides each arrival
+time by the rate, so the 1 session/s files arrive at 2 sessions/s, as the study's 2 sessions/s), `max_concurrency` swept, `run_to_end: false`,
+`duration_ms: 12600000` (210 min). Report the whole window [0, 210) min and the steady window (first token in
+[150, 210) min).
+
+`max_concurrency` is the load knob. At 2 sessions/s all 8,723 sessions arrive within 73 min and each then holds
+its slot through hours of tool waits, so a cap of 8,723 or more is no cap at all. The 4-GPU study's c3000-c8000
+do not carry over: on colocated DP8 every cap from 500 up is deep overload (steady TTFT p50 of minutes). The knee
+sits where the active sessions' prefixes stop fitting the KV cache and the prefix hit rate collapses (full: c200
+hit 0.96, c300 0.06; prefill-only: c400 0.95, c450 0.16). The preset sweeps bracket that knee and extend above it
+for deployments with more KV.

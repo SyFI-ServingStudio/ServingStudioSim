@@ -77,6 +77,9 @@ pub(super) struct Admitted {
     pub taken: u32,
     /// Admitted prompts whose whole prefill is in this step.
     pub finished: u32,
+    /// Prompts admitted, a TP prompt waiting on its prefix hit's
+    /// all-gather (which takes no budget yet) included.
+    pub prompts: u32,
 }
 
 impl FreshGate {

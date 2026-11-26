@@ -424,4 +424,5 @@ pub const ALL_STREAMS: &[&str] = &[
     "prefix_cache_event",
     "request_state",
     "request_slo",
+    "tp_copy",
 ];

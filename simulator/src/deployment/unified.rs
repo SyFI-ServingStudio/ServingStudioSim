@@ -860,8 +860,8 @@ impl Deployment for UnifiedDeployment {
                     "unified: a phase-switched arch charges TP-prefill replicas against full \
                      footprints; its worker needs kv_admission_policy full-footprint"
                 );
-                // The KDA gather after TP prefill is a peer pull on the
-                // copy engine, priced by the measured kernel on this GPU.
+                // Gathers, hit all-gathers and scatters are peer pulls on
+                // the copy engine, priced by the measured kernel on this GPU.
                 worker_config.copy_engine = Some(crate::worker::kv::BalancedRetentionSpec {
                     copy: crate::worker::shared::copy_engine::CopyEngine::profiled(
                         crate::timing::kernels::CopyRoute::PeerPull,
@@ -871,18 +871,15 @@ impl Deployment for UnifiedDeployment {
                     // Only a retained prefix's pull counts pieces per block.
                     pieces_per_block: 1,
                 });
-                // Balanced 1/N retention and a hit's all-gather to every TP
-                // rank are not modelled yet, so this server reuses nothing.
+                // Retained contexts are balanced over the ranks behind one
+                // group prefix cache; its host tiers read each GPU's share
+                // straight into HBM.
                 ensure!(
-                    worker_config.prefix_tiers.is_empty(),
-                    "unified: a phase-switched arch does not model the balanced tier read plus \
-                     peer pull a host-tier hit needs; remove the prefix tiers"
+                    worker_config.prefix_tier_loading_area == 0.0
+                        && worker_config.shared_dram_pool.is_none(),
+                    "unified: a phase-switched arch reads balanced tier hits without a loading \
+                     area or a shared DRAM pool"
                 );
-                tracing::warn!(
-                    "phase-switched arch: prefix cache disabled (balanced retention and the \
-                     hit's all-gather are not modelled)"
-                );
-                worker_config.prefix_cache = crate::worker::kv::PrefixCacheConfig::Disabled;
                 let model = Arc::new(
                     arch_build::glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
                         &g.arch, &gpu_name, MODEL_NAME, bridge,

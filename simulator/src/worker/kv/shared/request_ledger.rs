@@ -71,10 +71,25 @@ pub(crate) enum CrossCharge {
     GatherSource,
     /// The KDA head slices the owner's KDA-TP peers hold for it.
     KdaPeers,
+    /// The prompt slices non-owner ranks keep through decode
+    /// (`retain_rebalance: keep-prefill-slices`).
+    PromptSlices,
+    /// A finished context the owner still holds whole until its scatter to
+    /// the peers lands.
+    ScatterHold,
+    /// A tier read's balanced landing, `1/N` on every rank.
+    ReadHold,
 }
 
 impl CrossCharge {
-    const ALL: [Self; 3] = [Self::Replica, Self::GatherSource, Self::KdaPeers];
+    const ALL: [Self; 6] = [
+        Self::Replica,
+        Self::GatherSource,
+        Self::KdaPeers,
+        Self::PromptSlices,
+        Self::ScatterHold,
+        Self::ReadHold,
+    ];
 }
 
 impl RequestLedger {

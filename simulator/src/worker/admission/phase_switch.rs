@@ -11,6 +11,8 @@
 //! `decode_starvation` of simulated time. Without either knob prefill always
 //! wins, as SGLang's non-mixed scheduler does.
 
+use std::collections::HashMap;
+
 use crate::common::{RequestId, Time};
 
 use super::placement::{LoadBalance, PartitionLoad};
@@ -68,36 +70,30 @@ impl DecodeStarvation {
 }
 
 /// A phase-switched server's TP prefill on the admission side: the owner a
-/// prompt binds to at its final chunk, and the copy-engine queue of KDA
-/// gathers between prefill end and decode (`kv::shared::phase_switch_kv`).
+/// prompt binds to at its final chunk, and the prompts whose prefix hit's
+/// all-gather has not landed. The copy engine itself, and the KDA gathers
+/// that hold requests out of decode, live in the store
+/// (`kv::kv_cache_store::tp_prefill`).
 #[derive(Debug)]
 pub(crate) struct TpPrefill {
     /// The selector's `dp_placement`, choosing among the ranks that fit.
     owner_balance: LoadBalance,
-    /// When the worker's copy engine finishes its last queued gather (FIFO).
-    copy_free_at: Time,
-    /// Gathers in flight, in landing order.
-    gathers: Vec<TpGather>,
-    /// A pass that formed nothing while gathers ran: the next is due when
+    /// A hit's all-gather landing, before which its first chunk cannot run.
+    pulls: HashMap<RequestId, Time>,
+    /// A pass that formed nothing while copies ran: the next is due when
     /// the first lands.
     idle_until: Option<Time>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TpGather {
-    pub(crate) lands: Time,
-    pub(crate) request: RequestId,
-    pub(crate) owner: u16,
-    pub(crate) remaining_output_tokens: u32,
+    /// The pass being formed.
+    now: Time,
 }
 
 impl TpPrefill {
     pub(crate) fn new(owner_balance: LoadBalance) -> Self {
         Self {
             owner_balance,
-            copy_free_at: Time::ZERO,
-            gathers: Vec::new(),
+            pulls: HashMap::new(),
             idle_until: None,
+            now: Time::ZERO,
         }
     }
 
@@ -108,48 +104,44 @@ impl TpPrefill {
             .map(|owner| owner as u16)
     }
 
-    /// Queue `request`'s gather of `copy` behind the copy engine's backlog.
-    pub(crate) fn start_gather(
-        &mut self,
-        request: RequestId,
-        owner: u16,
-        remaining_output_tokens: u32,
-        copy: Time,
-        now: Time,
-    ) {
-        let lands = self.copy_free_at.max(now) + copy;
-        self.copy_free_at = lands;
-        self.gathers.push(TpGather {
-            lands,
-            request,
-            owner,
-            remaining_output_tokens,
-        });
+    pub(crate) fn wait_for_pull(&mut self, request: RequestId, lands: Time) {
+        self.pulls.insert(request, lands);
     }
 
-    /// Gathers landed by `now`, in landing order.
-    pub(crate) fn take_landed(&mut self, now: Time) -> Vec<TpGather> {
+    /// Whether `request`'s chunks may run in this pass: no all-gather
+    /// pending.
+    pub(crate) fn pulled(&mut self, request: RequestId) -> bool {
+        match self.pulls.get(&request) {
+            Some(&lands) if lands > self.now => false,
+            Some(_) => {
+                self.pulls.remove(&request);
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// A new pass forms at `now`.
+    pub(crate) fn start_pass(&mut self, now: Time) {
         self.idle_until = None;
-        let landed = self.gathers.partition_point(|gather| gather.lands <= now);
-        self.gathers.drain(..landed).collect()
+        self.now = now;
     }
 
-    pub(crate) fn next_landing(&self) -> Option<Time> {
-        self.gathers.first().map(|gather| gather.lands)
-    }
-
-    /// A pass formed nothing: wait for the next landing.
-    pub(crate) fn idle_on_gathers(&mut self) {
-        self.idle_until = self.next_landing();
+    /// A pass formed nothing: wait for the copy engine's next landing.
+    pub(crate) fn idle_until_landing(&mut self, landing: Option<Time>) {
+        self.idle_until = landing;
     }
 
     pub(crate) fn idle_until(&self) -> Option<Time> {
         self.idle_until
     }
 
-    /// Drop a cancelled request's gather; the store releases its charges.
+    pub(crate) fn now(&self) -> Time {
+        self.now
+    }
+
     pub(crate) fn cancel(&mut self, request: RequestId) {
-        self.gathers.retain(|gather| gather.request != request);
+        self.pulls.remove(&request);
     }
 }
 
