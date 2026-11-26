@@ -26,7 +26,7 @@
 //! decides *whether* a partition runs decode; this decides *how far* it moves.
 
 use crate::arch::contract::SpeculativeDecodeInput;
-use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time, UnifiedStage};
+use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
 use crate::worker::kv::IterWorkerKv;
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 use crate::worker::shared::context::WorkerContext;
@@ -50,13 +50,16 @@ pub trait DecodeCompletion<K: IterWorkerKv> {
     fn query_tokens_at(&self, resident_kv: u64) -> u32;
 
     /// Retire this iteration's accepted tokens on one partition, appending any
-    /// request that finished to `completed`, and advance KV to match.
+    /// request that finished to `completed` (stamped `done_stage`, the
+    /// lifecycle's terminal stage in its deployment's vocabulary), and advance
+    /// KV to match.
     fn complete_decodes(
         &mut self,
         kv_store: &mut K,
         partition: PartitionId,
         context: &WorkerContext,
         completed: &mut Vec<RequestId>,
+        done_stage: u16,
         now: Time,
     );
 }
@@ -81,6 +84,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SingleTokenDecodeCompletion {
         partition: PartitionId,
         context: &WorkerContext,
         completed: &mut Vec<RequestId>,
+        done_stage: u16,
         now: Time,
     ) {
         {
@@ -89,7 +93,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SingleTokenDecodeCompletion {
                 let record = &mut store[request];
                 record.record_token(now, context.log_tokens());
                 if record.is_complete() {
-                    context.stamp_stage(record, now, UnifiedStage::Done as u16);
+                    context.stamp_stage(record, now, done_stage);
                     completed.push(request);
                 }
             });
@@ -202,6 +206,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SpeculativeDecodeCompletion {
         partition: PartitionId,
         context: &WorkerContext,
         completed: &mut Vec<RequestId>,
+        done_stage: u16,
         now: Time,
     ) {
         for bucket in &mut self.request_buckets {
@@ -263,7 +268,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SpeculativeDecodeCompletion {
                 }
                 self.request_buckets[accepted as usize].push(request);
                 if record.is_complete() {
-                    context.stamp_stage(record, now, UnifiedStage::Done as u16);
+                    context.stamp_stage(record, now, done_stage);
                     completed.push(request);
                 }
             });
@@ -327,7 +332,7 @@ fn splitmix64(mut value: u64) -> u64 {
 mod tests {
     use super::*;
 
-    use crate::common::{PoolId, SharedRequests, WorkerId};
+    use crate::common::{PoolId, SharedRequests, UnifiedStage, WorkerId};
     use crate::test_helpers::shared_with;
     use crate::worker::kv::{KvAccounting, KvCacheStore, KvStore};
 
@@ -446,7 +451,14 @@ mod tests {
             .progress
             .output_tokens_emitted;
         let mut completed = Vec::new();
-        policy.complete_decodes(kv_store, 0, context, &mut completed, Time::from_ms(1.0));
+        policy.complete_decodes(
+            kv_store,
+            0,
+            context,
+            &mut completed,
+            UnifiedStage::Done as u16,
+            Time::from_ms(1.0),
+        );
         let after = context.requests.borrow()[RequestId(0)]
             .progress
             .output_tokens_emitted;
@@ -572,6 +584,7 @@ mod tests {
             0,
             &context,
             &mut completed,
+            UnifiedStage::Done as u16,
             Time::from_ms(1.0),
         );
         assert_eq!(completed, vec![RequestId(0)]);
@@ -614,6 +627,7 @@ mod tests {
             0,
             &context,
             &mut completed,
+            UnifiedStage::Done as u16,
             Time::from_ms(1.0),
         );
 
@@ -657,6 +671,7 @@ mod tests {
                 0,
                 &context,
                 &mut completed,
+                UnifiedStage::Done as u16,
                 Time::from_ms(1.0),
             );
             let emitted = context.requests.borrow()[RequestId(2)]
@@ -712,6 +727,7 @@ mod tests {
             0,
             &context,
             &mut completed,
+            UnifiedStage::Done as u16,
             Time::from_ms(1.0),
         );
         assert!(completed.is_empty());

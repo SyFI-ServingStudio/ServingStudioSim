@@ -34,6 +34,43 @@ use crate::worker::workers::iter_build_essentials::{
     resolve_kv_accounting, with_host_tiers,
 };
 
+/// The config's per-rank scheduling options on a chunked lifecycle: chunk-end
+/// alignment, prefill budget, started order, force-schedule bound, ranked
+/// order, sticky sessions under host tiers or `external_decode`, the tier
+/// read-wait bound, and `external_decode`. Shared with the speculative recipe,
+/// so a speculating engine schedules prompts by the same rules.
+pub(super) fn with_chunked_scheduling<D>(
+    admission: ChunkedPrefillAdmission<PendingOrder, D>,
+    chunk_end_alignment: Option<ChunkEndAlignment>,
+    config: &WorkerConfig,
+    id: WorkerId,
+) -> ChunkedPrefillAdmission<PendingOrder, D> {
+    let admission = match chunk_end_alignment {
+        Some(alignment) => admission.with_chunk_end_alignment(alignment),
+        None => admission,
+    }
+    .with_microbatch_budget(config.microbatch_budget)
+    .with_budget_tally(id.0)
+    .with_started_order(config.started_order);
+    let mut admission = match config.force_schedule {
+        Some(schedule) => admission.with_force_schedule(schedule),
+        None => admission,
+    };
+    if let Some(rank) = config.prefill_rank {
+        admission = admission.with_prefill_rank(rank);
+    }
+    if !config.prefix_tiers.is_empty() || config.external_decode {
+        admission = admission.with_sticky_sessions();
+    }
+    if let Some(read_wait) = config.prefix_tier_read_wait {
+        admission = admission.with_read_wait(read_wait);
+    }
+    if config.external_decode {
+        admission = admission.with_external_decode();
+    }
+    admission
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     id: WorkerId,
@@ -103,29 +140,12 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         config.kv_admission,
         balance,
     );
-    let admission = match chunk_end_quantum {
-        Some(quantum) => admission.with_chunk_end_alignment(ChunkEndAlignment::on_blocks(quantum)),
-        None => admission,
-    }
-    .with_microbatch_budget(config.microbatch_budget)
-    .with_budget_tally(id.0)
-    .with_started_order(config.started_order);
-    let mut admission = match config.force_schedule {
-        Some(schedule) => admission.with_force_schedule(schedule),
-        None => admission,
-    };
-    if let Some(rank) = config.prefill_rank {
-        admission = admission.with_prefill_rank(rank);
-    }
-    if !config.prefix_tiers.is_empty() || config.external_decode {
-        admission = admission.with_sticky_sessions();
-    }
-    if let Some(read_wait) = config.prefix_tier_read_wait {
-        admission = admission.with_read_wait(read_wait);
-    }
-    if config.external_decode {
-        admission = admission.with_external_decode();
-    }
+    let admission = with_chunked_scheduling(
+        admission,
+        chunk_end_quantum.map(ChunkEndAlignment::on_blocks),
+        &config,
+        id,
+    );
     let admission = match config.back_batching {
         Some(spec) => admission.with_back_stash(BackStash::new(
             spec,

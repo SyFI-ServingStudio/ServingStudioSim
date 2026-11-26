@@ -1,0 +1,270 @@
+//! PD decode on a speculating model: the colocated `speculative` worker with a
+//! hand-off ingress.
+//!
+//! Every axis is the `speculative` recipe's (`speculative_parts`): the KV store
+//! with its prefix cache and host tiers, `ChunkedPrefillAdmission` with
+//! `SpeculativeDecodeCompletion` and the same scheduling options,
+//! `SpeculativeIterExecution`, and the whole-iteration shell. Only the
+//! lifecycle's ingress differs: `HandoffIngress` instead of `LocalIngress`, so
+//! the worker speaks the PD decode protocol (`PdDecodeMsg` / `PdDecodeEvent`)
+//! and a request handed off by a prefill instance is placed on a rank by the
+//! configured `dp_placement`, reserves its footprint there, pulls its prompt KV
+//! into that rank's GPUs and enters decode. A colocated run and a PD decode
+//! pool therefore decode alike.
+//!
+//! Each attention DP rank receives on its own comm group, over its own
+//! `num_attn_shards` GPUs (rank `r` holds GPUs `r * num_attn_shards ..` of the
+//! worker's block, the layout `num_attn_shards` derives from), so pulls to
+//! different ranks do not share a receive link.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::arch::contract::SpeculativeUnifiedModel;
+use crate::common::{PoolId, SharedRequests, WorkerId};
+use crate::worker::admission::HandoffIngress;
+use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::types::WorkerConfig;
+
+use super::build_speculative_worker::speculative_parts;
+use super::iter_batch_worker::{IterBatchWorker, PdSpeculativeDecodeWorker};
+
+// No deployment pairs a prefill pool with a speculative decode pool yet (the
+// GLM-5.3-Flash pipeline-prefill pairing comes with its `pd` arm); tests build it.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
+    id: WorkerId,
+    pool_tag: &'static str,
+    model: Arc<M>,
+    requests: SharedRequests,
+    config: WorkerConfig,
+    cost_log_dir: Option<PathBuf>,
+    pool: PoolId,
+    gpu_name: &str,
+    cluster: SharedGpuCluster,
+) -> PdSpeculativeDecodeWorker<M> {
+    let parts = speculative_parts(
+        id,
+        pool_tag,
+        model,
+        requests,
+        &config,
+        cost_log_dir,
+        pool,
+        gpu_name,
+        &cluster,
+    );
+    let receive_group_ids = (0..parts.kv_store.num_partitions() as u16)
+        .map(|rank| {
+            cluster.borrow_mut().register_comm_group(
+                parts.allocation_base + rank * parts.num_attn_shards,
+                parts.num_attn_shards,
+                pool_tag,
+                id.0,
+            )
+        })
+        .collect();
+    let admission = parts.admission.with_ingress(HandoffIngress::new(
+        cluster,
+        receive_group_ids,
+        parts.kv_accounting,
+    ));
+    IterBatchWorker::from_components(parts.context, parts.kv_store, admission, parts.execution)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
+    use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
+    use crate::test_helpers::{prefilled_store, FakeSpeculativeModel};
+    use crate::worker::config::DpPlacement;
+    use crate::worker::gpu_cluster::{CostSource, GpuCluster};
+    use crate::worker::iter_worker::IterWorker;
+    use crate::worker::types::{PdDecodeEvent, PdDecodeMsg};
+
+    const DRAFT_TOKENS: u32 = 3;
+    const PREFILL: WorkerId = WorkerId(9);
+
+    #[test]
+    fn the_recipe_speaks_the_pd_decode_protocol() {
+        // Compile-time proof: `PdFlow`'s decode bound accepts the tuple, for the
+        // fake and for the GLM-5.3-Flash DFlash2 arch it will deploy.
+        fn assert_pd_decode<W: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>>() {}
+        assert_pd_decode::<PdSpeculativeDecodeWorker<FakeSpeculativeModel>>();
+        assert_pd_decode::<PdSpeculativeDecodeWorker<Glm53FlashDflash2Model>>();
+    }
+
+    /// 100 bytes per ms per link: a one-byte-per-token context of `t` tokens
+    /// pulls in `t / 100` ms.
+    fn slow_cluster() -> SharedGpuCluster {
+        Rc::new(RefCell::new(GpuCluster::new(CostSource::analytic(1e-4))))
+    }
+
+    fn config(dp_placement: DpPlacement, attn_kv_bytes: u64) -> WorkerConfig {
+        WorkerConfig {
+            attn_kv_bytes,
+            max_batch_tokens: Some(256),
+            speculative_draft_tokens: DRAFT_TOKENS,
+            speculative_acceptance_seed: Some(3),
+            dp_placement,
+            ..WorkerConfig::default()
+        }
+    }
+
+    /// `(id, prompt, output)` rows, prefilled elsewhere and speculating.
+    fn handed_off(rows: &[(u32, u32, u32)]) -> SharedRequests {
+        let store = prefilled_store(rows);
+        for &(id, ..) in rows {
+            store.borrow_mut()[RequestId(id)]
+                .request
+                .definition
+                .decoding = DecodingStrategy::Speculative {
+                accept_rate: AcceptanceProfile::Uniform(1.0),
+            };
+        }
+        store
+    }
+
+    fn build(
+        requests: SharedRequests,
+        config: WorkerConfig,
+        cluster: &SharedGpuCluster,
+    ) -> PdSpeculativeDecodeWorker<FakeSpeculativeModel> {
+        build_pd_speculative_decode_worker(
+            WorkerId(0),
+            "decode",
+            Arc::new(FakeSpeculativeModel {
+                ms: 1.0,
+                dp_groups: 2,
+                draft_tokens: DRAFT_TOKENS,
+            }),
+            requests,
+            config,
+            None,
+            PoolId(1),
+            "test-gpu",
+            Rc::clone(cluster),
+        )
+    }
+
+    /// A prefill instance's send group over its own GPU.
+    fn send_group(cluster: &SharedGpuCluster) -> u16 {
+        let mut cluster = cluster.borrow_mut();
+        let base = cluster.num_groups() as u16;
+        cluster.register_comm_group(1000 + base, 1, "prefill", PREFILL.0)
+    }
+
+    fn handoff(req: u32, send_gid: u16, tokens: u64) -> PdDecodeMsg {
+        PdDecodeMsg::Handoff {
+            req: RequestId(req),
+            send_gid,
+            tokens,
+            prefill_worker: PREFILL,
+        }
+    }
+
+    /// Ticks every 0.5 ms over `[from, to)`, recording each event's time.
+    fn run(
+        worker: &mut PdSpeculativeDecodeWorker<FakeSpeculativeModel>,
+        from: f64,
+        to: f64,
+        log: &mut Vec<(Time, PdDecodeEvent)>,
+    ) {
+        let mut events = Vec::new();
+        let mut now = from;
+        while now < to {
+            worker.tick(Time::from_ms(now), &mut events);
+            log.extend(events.drain(..).map(|event| (Time::from_ms(now), event)));
+            now += 0.5;
+        }
+    }
+
+    fn pulled_at(log: &[(Time, PdDecodeEvent)], req: u32) -> Time {
+        log.iter()
+            .find_map(|(at, event)| match event {
+                PdDecodeEvent::PullComplete { req: r, .. } if *r == RequestId(req) => Some(*at),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("request {req} was never pulled"))
+    }
+
+    fn completed_at(log: &[(Time, PdDecodeEvent)], req: u32) -> Time {
+        log.iter()
+            .find_map(|(at, event)| match event {
+                PdDecodeEvent::RequestComplete { req: r, .. } if *r == RequestId(req) => Some(*at),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("request {req} never completed"))
+    }
+
+    #[test]
+    fn each_rank_receives_on_its_own_gpus() {
+        let cluster = slow_cluster();
+        let worker = build(
+            handed_off(&[]),
+            config(DpPlacement::RoundRobin, 1_000_000),
+            &cluster,
+        );
+        let groups: Vec<_> = cluster
+            .borrow()
+            .comm_groups()
+            .filter(|&(.., tag, owner)| tag == "decode" && owner == 0)
+            .map(|(gid, base, count, ..)| (gid, base, count))
+            .collect();
+        // Two DP ranks of one GPU each, at GPUs 0 and 1.
+        assert_eq!(groups, vec![(0, 0, 1), (1, 1, 1)]);
+        drop(worker);
+    }
+
+    #[test]
+    fn a_hand_off_is_placed_before_its_pull_and_ranks_pull_in_parallel() {
+        // Two 100-token contexts from two senders: the balancer puts them on
+        // different ranks before either pull starts, so the pulls share no link
+        // and both land after 1 ms. On one receive group the second would
+        // land at 2 ms.
+        for placement in [DpPlacement::RoundRobin, DpPlacement::VllmLeastLoaded] {
+            let cluster = slow_cluster();
+            let store = handed_off(&[(0, 100, 9), (1, 100, 9)]);
+            let mut worker = build(Rc::clone(&store), config(placement, 1_000_000), &cluster);
+            let (a, b) = (send_group(&cluster), send_group(&cluster));
+            worker.enqueue(handoff(0, a, 100));
+            worker.enqueue(handoff(1, b, 100));
+            let mut log = Vec::new();
+            run(&mut worker, 0.0, 40.0, &mut log);
+            assert_eq!(pulled_at(&log, 0), Time::from_ms(1.0), "{placement:?}");
+            assert_eq!(pulled_at(&log, 1), Time::from_ms(1.0), "{placement:?}");
+            let store = store.borrow();
+            let (r0, r1) = (&store[RequestId(0)], &store[RequestId(1)]);
+            assert!(r0.lifecycle.completed && r1.lifecycle.completed);
+            assert_eq!(r0.progress.output_tokens_emitted, 9);
+            assert_eq!(r1.progress.output_tokens_emitted, 9);
+        }
+    }
+
+    #[test]
+    fn a_head_that_does_not_fit_stalls_only_its_own_rank() {
+        // Round robin: 0 and 2 on rank 0, 1 and 3 on rank 1. Rank 0 holds 0's
+        // context, so 2 waits for 0 to finish; 3 on rank 1 pulls at once.
+        let cluster = slow_cluster();
+        let store = handed_off(&[(0, 600, 40), (1, 10, 9), (2, 600, 40), (3, 10, 9)]);
+        let mut worker = build(
+            Rc::clone(&store),
+            config(DpPlacement::RoundRobin, 1_000),
+            &cluster,
+        );
+        for (req, tokens) in [(0, 600), (1, 10), (2, 600), (3, 10)] {
+            let sender = send_group(&cluster);
+            worker.enqueue(handoff(req, sender, tokens));
+        }
+        let mut log = Vec::new();
+        run(&mut worker, 0.0, 200.0, &mut log);
+        assert!(pulled_at(&log, 3) < completed_at(&log, 0));
+        assert!(pulled_at(&log, 2) >= completed_at(&log, 0));
+        assert!(store.borrow()[RequestId(2)].lifecycle.completed);
+    }
+}

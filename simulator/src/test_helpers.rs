@@ -8,7 +8,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::arch::contract::{
-    AttnArchInput, AttnLayerwiseModel, FfnArchInput, IterwiseUnifiedModel, UnifiedArchInput,
+    AttnArchInput, AttnLayerwiseModel, FfnArchInput, IterwiseUnifiedModel, SpeculativeArchInput,
+    SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use crate::common::{
     DecodingStrategy, Request, RequestCore, RequestId, RequestStore, SchedulingContract,
@@ -122,6 +123,42 @@ impl IterwiseUnifiedModel for FakeModel {
             crate::arch::kv_layout::KvCacheLayout::new()
                 .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1))
         })
+    }
+    fn gpus_per_replica(&self) -> u16 {
+        self.dp_groups
+    }
+    fn num_attn_dp_groups(&self) -> u16 {
+        self.dp_groups
+    }
+}
+
+/// Fixed-cost stand-in for a speculating L4 model: every verify iteration
+/// costs `ms` and drafts `draft_tokens`, one GPU per attention DP group, one KV
+/// byte per token. The speculative face of [`FakeModel`].
+pub(crate) struct FakeSpeculativeModel {
+    pub ms: f64,
+    pub dp_groups: u16,
+    pub draft_tokens: u32,
+}
+
+impl SpeculativeUnifiedModel for FakeSpeculativeModel {
+    fn eval_speculative_iter(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        _scratch: &mut Vec<LeafMetrics>,
+    ) -> LeafMetrics {
+        slots.clear();
+        assert_eq!(batch.groups.len(), self.dp_groups as usize);
+        assert_eq!(batch.draft_tokens, self.draft_tokens);
+        lm(self.ms)
+    }
+    fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+        crate::arch::kv_layout::KvCacheLayout::new()
+            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1))
+    }
+    fn max_model_len(&self) -> u32 {
+        8192
     }
     fn gpus_per_replica(&self) -> u16 {
         self.dp_groups

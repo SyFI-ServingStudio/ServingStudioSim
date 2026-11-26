@@ -34,18 +34,26 @@
 //! ran on, as a router that knows where its host copy lives would. With
 //! `external_decode` a request completes at its first token and its decode
 //! elsewhere hands the context back (`external_decode.rs`). Not vLLM.
+//!
+//! Requests enter through a `RequestIngress` sub-axis (`request_ingress.rs`):
+//! `LocalIngress` prefills every request here (colocated serving);
+//! `HandoffIngress` takes PD hand-offs, places each on a rank like a fresh
+//! request, pulls its prompt KV into that rank and puts it straight into
+//! decode. Placement, decode, retraction and completion are this lifecycle's
+//! either way, so a request decodes the same whichever way it arrived; the
+//! ingress also fixes the message protocol and the stage vocabulary.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use crate::common::{RequestId, SessionInput, Time, UnifiedStage};
+use crate::common::{RequestId, SessionInput, Time};
 use crate::worker::config::{
     BatchPolicy, BoundedFutureKvAdmissionConfig, DecodeRetractionPolicy, KvAdmissionConfig,
 };
 use crate::worker::kv::{ChunkedPrefillKv, ResolvedPrefillContext, TieredPrefixKv};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::{IterBatchPlan, WorkerEventCommon, WorkerMsgCommon};
+use crate::worker::types::IterBatchPlan;
 
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
@@ -53,6 +61,7 @@ use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
 use super::policy::{ForceSchedule, Queued};
 use super::prefill_rank::{PrefillRank, Rank};
 use super::read_wait::ReadWait;
+use super::request_ingress::{Inbound, LocalIngress, RequestIngress};
 use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
 use super::{
     AdmissionCandidate, Deadline, DecodeCompletion, EnqueueSequence, IterAdmission, LoadBalance,
@@ -86,7 +95,11 @@ impl ChunkEndAlignment {
     }
 }
 
-pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeCompletion> {
+pub struct ChunkedPrefillAdmission<
+    P: PendingOrderPolicy,
+    D = SingleTokenDecodeCompletion,
+    I = LocalIngress,
+> {
     partition_policies: Vec<(Deadline<P>, P::Context)>,
     enqueue_sequence: EnqueueSequence,
     max_batch_tokens: u32,
@@ -127,6 +140,8 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
     back: Option<BackBatching>,
+    /// Where requests come from: prefilled here, or handed off with their KV.
+    ingress: I,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -173,7 +188,7 @@ impl<P: PendingOrderPolicy> ChunkedPrefillAdmission<P, SingleTokenDecodeCompleti
     }
 }
 
-impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
+impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
     pub(crate) fn with_decode_completion(
         partition_policies: Vec<(P, P::Context)>,
         max_batch_tokens: u32,
@@ -230,9 +245,43 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             session_partitions: None,
             external_decode: None,
             back: None,
+            ingress: LocalIngress,
         }
     }
 
+    /// Take requests through `ingress` instead of prefilling every one here.
+    pub(crate) fn with_ingress<I: RequestIngress>(
+        self,
+        ingress: I,
+    ) -> ChunkedPrefillAdmission<P, D, I> {
+        ChunkedPrefillAdmission {
+            partition_policies: self.partition_policies,
+            enqueue_sequence: self.enqueue_sequence,
+            max_batch_tokens: self.max_batch_tokens,
+            budget: self.budget,
+            tally: self.tally,
+            started_order: self.started_order,
+            batch_policy: self.batch_policy,
+            kv_admission: self.kv_admission,
+            current_new_token_ratio: self.current_new_token_ratio,
+            balance: self.balance,
+            started_prefills: self.started_prefills,
+            chunk_end_alignment: self.chunk_end_alignment,
+            prefill_episodes: self.prefill_episodes,
+            admission_order: self.admission_order,
+            next_admission: self.next_admission,
+            decode_completion: self.decode_completion,
+            drafting_slots: self.drafting_slots,
+            reads: self.reads,
+            session_partitions: self.session_partitions,
+            external_decode: self.external_decode,
+            back: self.back,
+            ingress,
+        }
+    }
+}
+
+impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, I> {
     /// Batch the back pass of a bounded-replay arch through `stash`.
     pub(crate) fn with_back_stash(mut self, stash: BackStash) -> Self {
         self.back = Some(BackBatching {
@@ -326,10 +375,10 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
                 record,
                 now,
                 if record.is_complete() {
-                    UnifiedStage::Done
+                    I::STAGES.done
                 } else {
-                    UnifiedStage::Decode
-                } as u16,
+                    I::STAGES.decode
+                },
             );
         }
         let remaining_output_tokens = {
@@ -471,12 +520,32 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             .iter()
             .enumerate()
             .map(|(partition, (policy, _))| PartitionLoad {
-                waiting: u32::try_from(policy.len()).expect("pending queue exceeds u32"),
+                waiting: u32::try_from(policy.len()).expect("pending queue exceeds u32")
+                    + self.ingress.waiting_handoffs(partition),
                 running: kv_store.status_active(partition as u16),
                 kv_usage: kv_store.kv_usage(partition as u16),
             })
             .collect();
         self.balance.choose_by_load(&loads)
+    }
+
+    /// Put the hand-offs whose pulls landed into decode, where they join the
+    /// running set in the order FCFS retraction reads, then start the pulls
+    /// that fit. Nothing for a local ingress.
+    fn advance_handoffs<K: ChunkedPrefillKv>(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        events: &mut Vec<I::Event>,
+        now: Time,
+    ) {
+        let mut entered_decode = Vec::new();
+        self.ingress
+            .advance_handoffs(kv_store, context, events, &mut entered_decode, now);
+        for request in entered_decode {
+            self.admission_order.insert(request, self.next_admission);
+            self.next_admission += 1;
+        }
     }
 
     fn bounded_config(&self) -> Option<BoundedFutureKvAdmissionConfig> {
@@ -581,7 +650,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             let mut store = context.requests.borrow_mut();
             let record = &mut store[request];
             record.record_retraction();
-            context.stamp_stage(record, now, UnifiedStage::Pending as u16);
+            context.stamp_stage(record, now, I::STAGES.pending);
             (
                 record
                     .request
@@ -675,10 +744,11 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
     }
 }
 
-impl<P, D, K> FillPrefillBudget<K> for ChunkedPrefillAdmission<P, D>
+impl<P, D, I, K> FillPrefillBudget<K> for ChunkedPrefillAdmission<P, D, I>
 where
     P: PendingOrderPolicy,
     D: DecodeCompletion<K>,
+    I: RequestIngress,
     K: TieredPrefixKv,
 {
     type Step = FreshAdmissionStep;
@@ -858,7 +928,7 @@ where
                     record
                         .record_prefix_cache_hit_tokens(resolved_prefill.resident_prefix_tokens());
                 }
-                context.stamp_stage(record, now, UnifiedStage::Prefill as u16);
+                context.stamp_stage(record, now, I::STAGES.prefill);
             }
             assert!(
                 self.prefill_episodes
@@ -903,18 +973,33 @@ where
     }
 }
 
-impl<P, D, K> IterAdmission<K> for ChunkedPrefillAdmission<P, D>
+impl<P, D, I, K> IterAdmission<K> for ChunkedPrefillAdmission<P, D, I>
 where
     P: PendingOrderPolicy,
     D: DecodeCompletion<K>,
+    I: RequestIngress,
     K: TieredPrefixKv,
 {
-    type Msg = WorkerMsgCommon;
-    type Event = WorkerEventCommon;
+    type Msg = I::Msg;
+    type Event = I::Event;
 
     fn accept_message(&mut self, kv_store: &mut K, msg: Self::Msg, context: &WorkerContext) {
-        let WorkerMsgCommon::Request(request) = msg;
         debug_assert_eq!(self.partition_policies.len(), kv_store.num_partitions());
+        let request = match I::route(msg) {
+            Inbound::Request(request) => request,
+            Inbound::Handoff(handoff) => {
+                // Placed now, as a fresh request would be: the rank whose
+                // GPUs receive the pull.
+                let session_input = context.requests.borrow()[I::handoff_request(&handoff)]
+                    .request
+                    .definition
+                    .session;
+                let partition = self.choose_partition(kv_store, session_input);
+                self.ingress
+                    .queue_handoff(partition as u16, handoff, context);
+                return;
+            }
+        };
         let (
             arrival_time,
             fresh_prompt_tokens,
@@ -925,7 +1010,7 @@ where
             let mut store = context.requests.borrow_mut();
             let record = &mut store[request];
             let arrival_time = record.request.core.arrival_time;
-            context.stamp_stage(record, arrival_time, UnifiedStage::Pending as u16);
+            context.stamp_stage(record, arrival_time, I::STAGES.pending);
             if let Some(external_decode) = &mut self.external_decode {
                 external_decode.accept(request, &mut record.request.definition);
             }
@@ -961,9 +1046,11 @@ where
         kv_store: &mut K,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
+        events: &mut Vec<Self::Event>,
         now: Time,
     ) -> bool {
         self.reads.land(kv_store, now);
+        self.advance_handoffs(kv_store, context, events, now);
         let num_partitions = kv_store.num_partitions();
         debug_assert_eq!(self.partition_policies.len(), num_partitions);
         // A hit computes only its new tokens: its context is in HBM or the
@@ -1168,6 +1255,7 @@ where
                     partition,
                     context,
                     &mut completed,
+                    I::STAGES.done,
                     now,
                 );
             }
@@ -1256,10 +1344,7 @@ where
                     }
                     None => kv_store.release_retaining_prefix(request, partition, now),
                 }
-                events.push(WorkerEventCommon::RequestComplete {
-                    worker: context.id,
-                    req: request,
-                });
+                events.push(I::request_complete(context.id, request));
             }
             kv_store.sample_submit(partition, now);
             if let Some(external_decode) = &mut self.external_decode {
@@ -1274,6 +1359,7 @@ where
             .map(|(policy, _)| policy.len() as u32)
             .sum::<u32>()
             + self.reads.len() as u32
+            + self.ingress.queued_handoffs()
     }
 
     fn reading_requests(&self) -> u32 {
@@ -1285,6 +1371,9 @@ where
     }
 
     fn cancel_pending(&mut self, request: RequestId) -> bool {
+        if self.ingress.cancel_handoff(request) {
+            return true;
+        }
         for (policy, _) in &mut self.partition_policies {
             if policy.remove(request).is_some() {
                 return true;

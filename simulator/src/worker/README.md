@@ -38,7 +38,8 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `barebone` | `KvCacheStore` | `LocalPrefillDecodeAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `hp_unified` | `KvCacheStore` with N partitions | `LocalPrefillDecodeAdmission<SessionStartOrder>` with prefix affinity then RR misses | `UnifiedIterExecution` | `IterBatchWorker` |
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
-| `speculative` | `KvCacheStore` with N partitions | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| PD speculative decode (no selector yet; `build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
@@ -244,6 +245,20 @@ composition stay with the lifecycle; the query width it publishes is what sizes
 the mixed-iteration token budget and what the execution adapter lowers into the
 L4 input.
 
+`RequestIngress` is the lifecycle's other sub-axis: where its requests come
+from. `LocalIngress` (the default) takes `WorkerMsgCommon` requests and
+prefills them here. `HandoffIngress` speaks the PD decode protocol: a
+`PdDecodeMsg::Handoff` is placed on a rank by the lifecycle's own placement
+(`dp_placement`) when it arrives, waits in that rank's FIFO until its whole
+footprint fits, reserves it (`KvCacheStore::reserve`), and pulls its context
+(`KvAccounting::transfer_bytes`) into that rank's own receive comm group. At
+the first formation at or after the pull lands it is committed resident,
+enters decode with the prefill's first token already emitted, and
+`PdDecodeEvent::PullComplete` lets the prefill release its KV. Queues,
+decode membership, retraction and completion stay the lifecycle's, so a
+colocated `speculative` worker and a PD speculative decode pool decode alike.
+The ingress also supplies the stage vocabulary (`UnifiedStage` or `PdStage`).
+
 Its acceptance draw is keyed by `(seed, request, tokens already emitted, draft
 position)` rather than drawn from one stream, so a request accepts the same
 chain no matter which requests it was batched with. Comparing two schedulers on
@@ -307,7 +322,11 @@ form_batch → build/evaluate iteration → complete_iteration → repeat
 
 Barebone, HP, and PD-prefill differ only in their build recipe. HP changes the
 number of KV partitions and placement; PD-prefill changes admission and adds a
-send comm group.
+send comm group. Formation is a step boundary, so `IterAdmission::form_batch`
+may also emit protocol events (a hand-off ingress lands pulls there and emits
+`PullComplete`). The PD speculative decode recipe is the `speculative` recipe
+(`speculative_parts`) with `HandoffIngress` and one receive comm group per
+attention DP rank.
 
 ### 2. Pull plus decode: `workers/pd_decode/`
 
@@ -398,7 +417,8 @@ Deployments and pool controllers only call those recipes:
 
 - unified → `build_barebone_worker` / `build_hp_worker` /
   `build_chunked_prefill_worker` / `build_speculative_worker`
-- PD → `build_pd_prefill_worker` / `build_pd_decode_worker`
+- PD → `build_pd_prefill_worker` / `build_pd_decode_worker` /
+  `build_pd_speculative_decode_worker` (not yet paired by a deployment)
 - AFD attention → `build_afd_attention_worker`
 - AFD FFN → `build_afd_ffn_worker`
 - PP → `build_pipeline_head_worker` / `build_pipeline_stage_worker`

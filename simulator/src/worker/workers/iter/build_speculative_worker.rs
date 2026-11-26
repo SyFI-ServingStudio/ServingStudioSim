@@ -12,6 +12,12 @@
 //! stop reads this; prefix-hit lengths do not yet drop the block. A layout
 //! without resumable recurrent state gets no alignment, so the hook is inert
 //! there.
+//!
+//! The rest matches `chunked_prefill` too: host tiers behind each rank's HBM
+//! (`with_host_tiers`) and the same per-rank scheduling options
+//! (`with_chunked_scheduling`). Every request is prefilled here; the PD decode
+//! recipe (`build_pd_speculative_decode_worker`) builds the same parts and
+//! only swaps the lifecycle's ingress for hand-offs.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,11 +31,15 @@ use crate::worker::admission::{
 };
 use crate::worker::execution::SpeculativeIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::kv::{KvCacheStore, SharedKvAccounting, TierBytes};
+use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
+use super::build_chunked_prefill_worker::with_chunked_scheduling;
 use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials, resolve_kv_accounting,
+    kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
+    resolve_kv_accounting, with_host_tiers,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +54,54 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> SpeculativeWorker<M> {
+    let parts = speculative_parts(
+        id,
+        pool_tag,
+        model,
+        requests,
+        &config,
+        cost_log_dir,
+        pool,
+        gpu_name,
+        &cluster,
+    );
+    IterBatchWorker::from_components(
+        parts.context,
+        parts.kv_store,
+        parts.admission,
+        parts.execution,
+    )
+}
+
+/// A speculating chunked-prefill worker's axes, its lifecycle still taking
+/// local requests. `build_pd_speculative_decode_worker` swaps in a hand-off
+/// ingress and keeps the rest, so a colocated and a PD decode instance decode
+/// alike.
+pub(super) struct SpeculativeParts<M: SpeculativeUnifiedModel> {
+    pub(super) context: WorkerContext,
+    pub(super) kv_store: KvCacheStore,
+    pub(super) admission: ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>,
+    pub(super) execution: SpeculativeIterExecution<M>,
+    /// The worker's first GPU; attention DP rank `r` spans
+    /// `allocation_base + r * num_attn_shards ..` the next `num_attn_shards`.
+    pub(super) allocation_base: u16,
+    pub(super) num_attn_shards: u16,
+    /// One rank's KV accounting, which also sizes a pulled context.
+    pub(super) kv_accounting: SharedKvAccounting,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
+    id: WorkerId,
+    pool_tag: &'static str,
+    model: Arc<M>,
+    requests: SharedRequests,
+    config: &WorkerConfig,
+    cost_log_dir: Option<PathBuf>,
+    pool: PoolId,
+    gpu_name: &str,
+    cluster: &SharedGpuCluster,
+) -> SpeculativeParts<M> {
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("speculative worker requires max_batch_tokens");
@@ -63,10 +121,11 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     );
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
-    let kv_accounting =
-        resolve_kv_accounting(&model.kv_cache_layout(), model.num_attn_shards(), &config);
+    let num_attn_shards = model.num_attn_shards();
+    let kv_cache_layout = model.kv_cache_layout();
+    let kv_accounting = resolve_kv_accounting(&kv_cache_layout, num_attn_shards, config);
     let chunk_end_alignment =
-        prefill_chunk_end_quantum(&kv_accounting, &config).map(|quantum| ChunkEndAlignment {
+        prefill_chunk_end_quantum(&kv_accounting, config).map(|quantum| ChunkEndAlignment {
             quantum,
             last_checkpoint_one_block_early: model.prunes_last_prefix_block(),
         });
@@ -83,23 +142,32 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         id,
         pool_tag,
         requests,
-        &config,
+        config,
         cost_log_dir,
         pool,
         gpu_name,
-        &cluster,
+        cluster,
         model.gpus_per_replica(),
         model.cost_log_manifest(),
         &kv_accounting,
         num_partitions,
     );
     let kv_store = kv_cache_store(
-        kv_accounting,
+        Arc::clone(&kv_accounting),
         num_partitions,
-        model.num_attn_shards(),
-        &config,
+        num_attn_shards,
+        config,
         essentials.sampler,
         prefix_cache_logger,
+    );
+    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
+    let kv_store = with_host_tiers(
+        kv_store,
+        TierBytes::of_layout(&kv_cache_layout).per_gpu(num_attn_shards),
+        config,
+        essentials.tiers_reports,
+        pool_tag,
+        id,
     );
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
@@ -116,17 +184,22 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         SpeculativeDecodeCompletion::new(draft_tokens, model.max_model_len(), acceptance_seed),
         drafting_slots,
     );
-    let admission = match chunk_end_alignment {
-        Some(alignment) => admission.with_chunk_end_alignment(alignment),
-        None => admission,
-    };
+    let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id);
 
-    IterBatchWorker::from_components(
-        essentials.context,
+    SpeculativeParts {
+        context: essentials.context,
         kv_store,
         admission,
-        SpeculativeIterExecution::new(model, essentials.cost, draft_tokens, acceptance_seed),
-    )
+        execution: SpeculativeIterExecution::new(
+            model,
+            essentials.cost,
+            draft_tokens,
+            acceptance_seed,
+        ),
+        allocation_base: essentials.allocation_base,
+        num_attn_shards,
+        kv_accounting,
+    }
 }
 
 #[cfg(test)]
@@ -663,5 +736,81 @@ mod tests {
                 "alignment={alignment:?} prunes={prunes}"
             );
         }
+    }
+
+    /// Session 7 round 0 (50 tokens), a 100-token prompt that evicts it from
+    /// the 120-token HBM, then round 1 declaring 51 tokens, 50 with KV.
+    /// Returns round 1's prefix-cache hit. The `chunked` worker's tier test,
+    /// on the speculating worker.
+    fn round_one_hit_after_eviction(prefix_tiers: Vec<crate::worker::kv::TierSpec>) -> Option<u32> {
+        use crate::test_helpers::FakeSpeculativeModel;
+        let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, 1)]);
+        {
+            let mut requests = store.borrow_mut();
+            for (id, declared, arrival_ms) in [(0, 0, 0.0), (2, 51, 10.0)] {
+                let request = &mut requests[RequestId(id)].request;
+                request.definition.session = crate::common::SessionInput::Session {
+                    session_id: 7,
+                    session_start_time: Time::ZERO,
+                    declared_prefix_tokens: declared,
+                };
+                request.core.arrival_time = Time::from_ms(arrival_ms);
+            }
+            for id in 0..3 {
+                requests[RequestId(id)].request.definition.decoding =
+                    DecodingStrategy::Speculative {
+                        accept_rate: AcceptanceProfile::Uniform(1.0),
+                    };
+            }
+        }
+        let mut worker = build_speculative_worker(
+            WorkerId(0),
+            "main",
+            Arc::new(FakeSpeculativeModel {
+                ms: 1.0,
+                dp_groups: 1,
+                draft_tokens: DRAFT_TOKENS,
+            }),
+            store.clone(),
+            WorkerConfig {
+                max_batch_tokens: Some(256),
+                attn_kv_bytes: 120,
+                speculative_draft_tokens: DRAFT_TOKENS,
+                prefix_tiers,
+                ..WorkerConfig::default()
+            },
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        let mut events = Vec::new();
+        for (id, from) in [(0, 0.0), (1, 4.0), (2, 10.0)] {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            let mut now = Time::from_ms(from);
+            while now <= Time::from_ms(from + 5.0) {
+                let Some(next) = worker.tick(now, &mut events) else {
+                    break;
+                };
+                now = next.max(now + Time::from_ms(0.1));
+            }
+        }
+        assert_eq!(events.len(), 3);
+        let hit = store.borrow()[RequestId(2)]
+            .telemetry
+            .prefix_cache_hit_tokens;
+        hit
+    }
+
+    #[test]
+    fn a_speculating_worker_reads_an_evicted_session_back_from_its_dram() {
+        let dram = crate::worker::kv::TierSpec {
+            name: "dram",
+            capacity_gb: 1e-6,
+            read_gb_per_s: 1e-4,
+            writes: crate::worker::kv::TierWrites::EveryContext,
+        };
+        assert_eq!(round_one_hit_after_eviction(vec![dram]), Some(50));
+        assert_eq!(round_one_hit_after_eviction(Vec::new()), Some(0));
     }
 }

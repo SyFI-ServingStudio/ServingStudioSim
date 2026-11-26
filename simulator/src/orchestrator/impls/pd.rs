@@ -22,7 +22,6 @@
 //! and the shared `RequestStore` carries the request's prefill state across
 //! pools).
 
-use crate::arch::contract::IterwiseUnifiedModel;
 use crate::common::{PoolId, Request, RequestId, SharedRequests, Time};
 use crate::worker::{
     ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PdPrefillEvent,
@@ -36,14 +35,15 @@ use super::simple_dp::{SimpleDpPoolConfig, SimpleDpPoolController};
 
 /// Prefill + decode pools. Generic over each pool's (model, worker) pair so the
 /// two halves can carry distinct archs/workers (`MP`/`WP` prefill, `MD`/`WD`
-/// decode). The shared cluster aggregates GPUs from both pools with globally-
-/// unique ids (prefill pool first, then decode) and doubles as the transfer
-/// timing oracle.
+/// decode). The models are construction details of each pool's factory, so
+/// neither is bound to a model trait here: a decode pool may run an ordinary
+/// (`IterwiseUnifiedModel`) or a speculating (`SpeculativeUnifiedModel`) model,
+/// as long as its worker speaks the PD decode protocol. The shared cluster
+/// aggregates GPUs from both pools with globally-unique ids (prefill pool first,
+/// then decode) and doubles as the transfer timing oracle.
 pub struct PdFlow<MP, WP, MD, WD>
 where
-    MP: IterwiseUnifiedModel,
     WP: IterWorker<Msg = PdPrefillMsg, Event = PdPrefillEvent>,
-    MD: IterwiseUnifiedModel,
     WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>,
 {
     requests: SharedRequests,
@@ -68,9 +68,7 @@ where
 
 impl<MP, WP, MD, WD> PdFlow<MP, WP, MD, WD>
 where
-    MP: IterwiseUnifiedModel,
     WP: IterWorker<Msg = PdPrefillMsg, Event = PdPrefillEvent>,
-    MD: IterwiseUnifiedModel,
     WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>,
 {
     /// Build the shared `GpuCluster` with the production transfer cost, then
@@ -106,9 +104,7 @@ where
 
 impl<MP, WP, MD, WD> Flow for PdFlow<MP, WP, MD, WD>
 where
-    MP: IterwiseUnifiedModel,
     WP: IterWorker<Msg = PdPrefillMsg, Event = PdPrefillEvent>,
-    MD: IterwiseUnifiedModel,
     WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>,
     WP::Msg: From<RequestId>,
 {
@@ -286,6 +282,105 @@ mod tests {
             }
         }
         assert_eq!(completed, vec![RequestId(0)]);
+    }
+
+    #[test]
+    fn a_speculating_decode_pool_pulls_then_verifies_several_tokens_per_step() {
+        use crate::common::{AcceptanceProfile, DecodingStrategy};
+        use crate::test_helpers::FakeSpeculativeModel;
+        use crate::worker::workers::iter::build_pd_speculative_decode_worker;
+        use crate::worker::PdSpeculativeDecodeWorker;
+
+        const OUTPUT: u32 = 20;
+        let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
+        // The prefill instance holds one prompt's KV at a time, so the second
+        // request prefills only after the decode pool's pull of the first
+        // released it.
+        let prefill_factory = UnifiedWorkerFactory::new(
+            Arc::new(FakeModel::for_ms(1.0)),
+            Rc::clone(&store),
+            WorkerConfig {
+                attn_kv_bytes: 24,
+                ..WorkerConfig::default()
+            },
+            None,
+            "test-gpu".to_string(),
+            "prefill",
+            build_pd_prefill_worker::<FakeModel>,
+        );
+        let decode_factory = UnifiedWorkerFactory::new(
+            Arc::new(FakeSpeculativeModel {
+                ms: 1.0,
+                dp_groups: 2,
+                draft_tokens: 3,
+            }),
+            Rc::clone(&store),
+            WorkerConfig {
+                max_batch_tokens: Some(256),
+                speculative_draft_tokens: 3,
+                speculative_acceptance_seed: Some(1),
+                ..WorkerConfig::default()
+            },
+            None,
+            "test-gpu".to_string(),
+            "decode",
+            build_pd_speculative_decode_worker::<FakeSpeculativeModel>,
+        );
+        let pool = |pool| SimpleDpPoolConfig {
+            pool,
+            num_workers: 1,
+            placement: DpPlacementPolicy::RoundRobin,
+        };
+        let mut flow: PdFlow<
+            FakeModel,
+            PdPrefillWorker<FakeModel>,
+            FakeSpeculativeModel,
+            PdSpeculativeDecodeWorker<FakeSpeculativeModel>,
+        > = PdFlow::new(
+            &pool(PD_PREFILL_POOL),
+            &prefill_factory,
+            &pool(PD_DECODE_POOL),
+            &decode_factory,
+            CostSource::analytic(100.0),
+        );
+        // Two requests: one per decode rank under round robin.
+        for id in 0..2 {
+            let mut request = text_request(RequestId(id), 16, OUTPUT, Time::ZERO);
+            request.definition.decoding = DecodingStrategy::Speculative {
+                accept_rate: AcceptanceProfile::Uniform(1.0),
+            };
+            flow.on_arrival(request);
+        }
+        let mut completed = Vec::new();
+        for step in 0..500u64 {
+            for a in flow.tick(Time::from_ms(step as f64)) {
+                let OrchAction::Complete { req } = a;
+                completed.push(req);
+            }
+        }
+        completed.sort();
+        assert_eq!(completed, vec![RequestId(0), RequestId(1)]);
+        let s = store.borrow();
+        for id in 0..2 {
+            let r = &s[RequestId(id)];
+            assert!(r.lifecycle.completed);
+            assert_eq!(r.progress.output_tokens_emitted, OUTPUT);
+            // Prefill emitted the first token; decode verified the rest at up
+            // to 4 tokens per step.
+            let spec = r
+                .telemetry
+                .speculative
+                .as_ref()
+                .expect("decoded speculatively");
+            assert_eq!(spec.prefill_chunks, 0, "no prefill ran on the decode pool");
+            assert_eq!(spec.emitted_tokens, u64::from(OUTPUT - 1));
+            assert_eq!(spec.decode_rounds, u64::from((OUTPUT - 1).div_ceil(4)));
+        }
+        // The second prompt waited for the first's KV to be released.
+        assert!(
+            s[RequestId(1)].telemetry.first_output_time
+                > s[RequestId(0)].telemetry.first_output_time
+        );
     }
 
     #[test]

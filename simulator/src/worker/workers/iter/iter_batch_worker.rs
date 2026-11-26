@@ -5,8 +5,8 @@
 
 use crate::common::{RequestId, Time, WorkerId};
 use crate::worker::admission::{
-    ChunkedPrefillAdmission, IterAdmission, LocalPrefillDecodeAdmission, PendingOrder,
-    PrefillHandoffAdmission, SpeculativeDecodeCompletion,
+    ChunkedPrefillAdmission, HandoffIngress, IterAdmission, LocalPrefillDecodeAdmission,
+    PendingOrder, PrefillHandoffAdmission, SpeculativeDecodeCompletion,
 };
 use crate::worker::execution::{
     IterModelExecution, SpeculativeIterExecution, UnifiedIterExecution,
@@ -77,6 +77,15 @@ pub type SpeculativeWorker<M> = IterBatchWorker<
     ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>,
     SpeculativeIterExecution<M>,
 >;
+/// `SpeculativeWorker` as a PD decode instance: the same axes, its lifecycle
+/// taking hand-offs (`HandoffIngress`) instead of prefilling every request, so
+/// it speaks the PD decode protocol and decodes exactly as the colocated
+/// worker does.
+pub type PdSpeculativeDecodeWorker<M> = IterBatchWorker<
+    KvCacheStore,
+    ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>,
+    SpeculativeIterExecution<M>,
+>;
 pub type PdPrefillWorker<M> =
     IterBatchWorker<KvCacheStore, PrefillHandoffAdmission<PendingOrder>, UnifiedIterExecution<M>>;
 
@@ -115,7 +124,7 @@ where
         loop {
             match self.iteration_fsm.worker_state {
                 Idle => {
-                    if !self.form_batch(now) {
+                    if !self.form_batch(now, events) {
                         break;
                     }
                     self.iteration_fsm.worker_state = Active;
@@ -150,11 +159,14 @@ where
         self.next_wakeup(now)
     }
 
-    fn form_batch(&mut self, now: Time) -> bool {
-        if !self
-            .admission
-            .form_batch(&mut self.kv_store, &self.context, &mut self.batch_plan, now)
-        {
+    fn form_batch(&mut self, now: Time, events: &mut Vec<A::Event>) -> bool {
+        if !self.admission.form_batch(
+            &mut self.kv_store,
+            &self.context,
+            &mut self.batch_plan,
+            events,
+            now,
+        ) {
             return false;
         }
         self.iteration_fsm.iteration += 1;
@@ -532,7 +544,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO);
+        worker.form_batch(Time::ZERO, &mut Vec::new());
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
         assert_eq!(worker.admission.queued_requests(), 2);
     }
@@ -545,7 +557,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO);
+        worker.form_batch(Time::ZERO, &mut Vec::new());
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 3);
         assert_eq!(worker.admission.queued_requests(), 0);
     }
@@ -558,7 +570,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO);
+        worker.form_batch(Time::ZERO, &mut Vec::new());
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 1);
         assert_eq!(worker.admission.queued_requests(), 1);
     }
@@ -600,7 +612,7 @@ mod tests {
         );
         worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
 
-        assert!(worker.form_batch(Time::ZERO));
+        assert!(worker.form_batch(Time::ZERO, &mut Vec::new()));
         let mut first_input = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
@@ -627,7 +639,7 @@ mod tests {
             .first_output_time
             .is_none());
 
-        assert!(worker.form_batch(Time::from_ms(1.0)));
+        assert!(worker.form_batch(Time::from_ms(1.0), &mut Vec::new()));
         let mut second_input = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
@@ -675,7 +687,7 @@ mod tests {
 
     /// Form one iteration at `now`, then complete it 1 ms later.
     fn run_iteration(worker: &mut ChunkedPrefillWorker<FakeModel>, now: Time) {
-        assert!(worker.form_batch(now));
+        assert!(worker.form_batch(now, &mut Vec::new()));
         worker.admission.complete_iteration(
             &mut worker.kv_store,
             &worker.context,
@@ -690,7 +702,7 @@ mod tests {
         worker: &mut ChunkedPrefillWorker<FakeModel>,
         now: Time,
     ) -> Vec<Vec<(u32, u32)>> {
-        assert!(worker.form_batch(now));
+        assert!(worker.form_batch(now, &mut Vec::new()));
         let mut input: crate::arch::UnifiedArchInput = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
@@ -870,7 +882,7 @@ mod tests {
 
         let mut chunk_pairs = Vec::new();
         for step in 0..2 {
-            assert!(worker.form_batch(Time::from_ms(step as f64)));
+            assert!(worker.form_batch(Time::from_ms(step as f64), &mut Vec::new()));
             let mut input = Default::default();
             worker.execution.build_iteration_input(
                 &worker.kv_store,
@@ -945,7 +957,7 @@ mod tests {
         worker: &mut ChunkedPrefillWorker<FakeModel>,
         now: Time,
     ) -> Vec<(u32, u32)> {
-        assert!(worker.form_batch(now));
+        assert!(worker.form_batch(now, &mut Vec::new()));
         let mut input: crate::arch::UnifiedArchInput = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
@@ -1077,7 +1089,7 @@ mod tests {
         worker: &mut ChunkedPrefillWorker<FakeModel>,
         now: Time,
     ) -> crate::arch::UnifiedArchInput {
-        assert!(worker.form_batch(now));
+        assert!(worker.form_batch(now, &mut Vec::new()));
         let mut input = Default::default();
         worker.execution.build_iteration_input(
             &worker.kv_store,
@@ -1380,7 +1392,7 @@ mod tests {
         assert_eq!(worker.kv_store.decode_members(1).count(), 0);
 
         worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
-        assert!(worker.form_batch(Time::from_ms(20.0)));
+        assert!(worker.form_batch(Time::from_ms(20.0), &mut Vec::new()));
         (
             worker.kv_store.prefill_admits(0).count(),
             worker.kv_store.prefill_admits(1).count(),
@@ -1456,7 +1468,7 @@ mod tests {
             // The cold request advanced RR to partition 1. A cache-unaware
             // placement would therefore send this request away from its prefix.
             worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
-            assert!(worker.form_batch(Time::from_ms(100.0)));
+            assert!(worker.form_batch(Time::from_ms(100.0), &mut Vec::new()));
             assert_eq!(worker.kv_store.prefill_admits(0).count(), 1);
             assert_eq!(worker.kv_store.prefill_admits(1).count(), 0);
             assert_eq!(worker.kv_store.prefill_tokens_to_compute(RequestId(1)), 30);
@@ -1518,7 +1530,7 @@ mod tests {
             worker.enqueue(WorkerMsgCommon::Request(RequestId(request)));
         }
 
-        worker.form_batch(Time::ZERO);
+        worker.form_batch(Time::ZERO, &mut Vec::new());
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
         assert_eq!(worker.kv_store.prefill_admits(1).count(), 2);
         assert_eq!(worker.admission.queued_requests(), 2);

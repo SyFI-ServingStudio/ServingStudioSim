@@ -30,8 +30,8 @@ use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
 use crate::worker::{
     build_pd_decode_worker, build_pd_prefill_worker, resolve_prefix_cache_config, CostSource,
-    IterWorkerSel, PdDecodeWorker, PdPrefillWorker, PrefixCacheMode, PrefixCachePolicy,
-    WorkerConfig,
+    IterWorker, IterWorkerSel, PdDecodeEvent, PdDecodeMsg, PdDecodeWorker, PdPrefillWorker,
+    PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
 use super::Deployment;
@@ -128,6 +128,7 @@ impl Deployment for PdDeployment {
                 Ok(assemble_pd_flow(
                     prefill_model,
                     decode_model,
+                    build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
                     store,
                     prefill_wc,
                     decode_wc,
@@ -176,6 +177,7 @@ impl Deployment for PdDeployment {
                 Ok(assemble_pd_flow(
                     prefill_model,
                     decode_model,
+                    build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
                     store,
                     prefill_wc,
                     decode_wc,
@@ -308,12 +310,16 @@ fn pool_cfg(
 }
 
 /// Assemble a [`PdFlow`] from two built models. Generic over each pool's concrete
-/// model type; the prefill pool stamps `PdPrefillWorker`, the decode pool
-/// `PdDecodeWorker`. The returned `Box<dyn Flow>` is the only `dyn` erasure point.
+/// model type and over the decode pool's worker, stamped by `build_decode`: the
+/// prefill pool stamps `PdPrefillWorker`; the decode pool `PdDecodeWorker`
+/// (`build_pd_decode_worker`) or any other worker speaking the PD decode
+/// protocol, such as `PdSpeculativeDecodeWorker` on a speculating model. The
+/// returned `Box<dyn Flow>` is the only `dyn` erasure point.
 #[allow(clippy::too_many_arguments)]
-fn assemble_pd_flow<MP, MD>(
+pub(crate) fn assemble_pd_flow<MP, MD, WD>(
     prefill_model: Arc<MP>,
     decode_model: Arc<MD>,
+    build_decode: WorkerBuildFn<MD, WD>,
     store: SharedRequests,
     prefill_wc: WorkerConfig,
     decode_wc: WorkerConfig,
@@ -326,7 +332,8 @@ fn assemble_pd_flow<MP, MD>(
 ) -> Box<dyn Flow>
 where
     MP: IterwiseUnifiedModel + 'static,
-    MD: IterwiseUnifiedModel + 'static,
+    MD: 'static,
+    WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent> + 'static,
 {
     // Kept for the post-build `attach_logger` — `log_dir` itself is moved into the
     // two worker factories below (each opens its own per-worker `cost_log`).
@@ -340,14 +347,14 @@ where
         "prefill",
         build_pd_prefill_worker::<MP> as WorkerBuildFn<MP, PdPrefillWorker<MP>>,
     );
-    let decode_factory: UnifiedWorkerFactory<MD, PdDecodeWorker<MD>> = UnifiedWorkerFactory::new(
+    let decode_factory: UnifiedWorkerFactory<MD, WD> = UnifiedWorkerFactory::new(
         decode_model,
         store,
         decode_wc,
         log_dir,
         decode_gpu_name,
         "decode",
-        build_pd_decode_worker::<MD> as WorkerBuildFn<MD, PdDecodeWorker<MD>>,
+        build_decode,
     );
     let flow = PdFlow::new(
         &prefill_cfg,

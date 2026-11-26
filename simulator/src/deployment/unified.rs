@@ -42,7 +42,7 @@ use crate::worker::config::PrefixTierSpec;
 use crate::worker::{
     build_barebone_worker, build_chunked_prefill_worker, build_hp_worker, build_speculative_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
-    KvAdmissionConfig, PendingOrderKind, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
+    KvAdmissionConfig, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
 use super::Deployment;
@@ -145,6 +145,7 @@ impl Deployment for UnifiedDeployment {
                 batch_policy,
                 kv_admission,
                 gpu_time_multiplier,
+                pending_order,
                 // Read by the two helpers below so this arm keeps the same
                 // bindings as its siblings.
                 ..
@@ -152,7 +153,7 @@ impl Deployment for UnifiedDeployment {
                 *attn_gpu_memory_gb,
                 *gpu_time_multiplier,
                 Some(*max_batch_tokens),
-                PendingOrderKind::Fifo,
+                *pending_order,
                 PrefixCacheMode::Opportunistic,
                 PrefixCachePolicy::Lru,
                 None,
@@ -217,13 +218,16 @@ impl Deployment for UnifiedDeployment {
             .apply("unified", &mut worker_config)?;
         g.worker
             .apply_chunked_scheduling("unified", &mut worker_config)?;
-        if let IterWorkerSel::ChunkedPrefill {
-            external_decode,
-            prefix_tiers,
-            ..
-        } = &g.worker
-        {
-            apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?;
+        match &g.worker {
+            IterWorkerSel::ChunkedPrefill {
+                external_decode,
+                prefix_tiers,
+                ..
+            } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
+            IterWorkerSel::Speculative { prefix_tiers, .. } => {
+                apply_rank_tiers(false, prefix_tiers, &mut worker_config)?
+            }
+            _ => {}
         }
 
         let dp_cfg = SimpleDpConfig {
@@ -1706,6 +1710,13 @@ pools:
             kv_accounting: Default::default(),
             prefill_chunk_alignment: None,
             dp_placement: DpPlacement::RoundRobin,
+            pending_order: crate::worker::PendingOrderKind::Fifo,
+            srpt: false,
+            microbatch_budget: Default::default(),
+            force_schedule: Default::default(),
+            state_retention: Default::default(),
+            prefix_tiers: Default::default(),
+            square_cost: Default::default(),
         }
     }
 
@@ -1832,5 +1843,47 @@ pools:
         assert!(error.to_string().contains("full-footprint"), "{error}");
         // Without tiers bounded-future admission stays legal.
         apply_rank_tiers(false, &tiers("{}"), &mut bounded).unwrap();
+    }
+
+    #[test]
+    fn a_speculative_selector_without_the_new_keys_resolves_to_todays_scheduler() {
+        // The deployment path the `speculative` arm takes. With none of the
+        // chunked scheduling or tier keys set, the worker must get the
+        // defaults it was built with before the selector carried them.
+        let worker: IterWorkerSel = serde_yaml::from_str(
+            "type: speculative\nattn_gpu_memory_gb: 80.0\nmax_batch_tokens: 8192\n\
+             draft_tokens: 3\nbatch_policy: mix\n",
+        )
+        .expect("parse speculative worker");
+        let IterWorkerSel::Speculative {
+            pending_order,
+            prefix_tiers,
+            ..
+        } = &worker
+        else {
+            unreachable!()
+        };
+        assert_eq!(*pending_order, crate::worker::PendingOrderKind::Fifo);
+        let mut config = WorkerConfig::default();
+        worker
+            .apply_chunked_scheduling("unified", &mut config)
+            .unwrap();
+        apply_rank_tiers(false, prefix_tiers, &mut config).unwrap();
+        let resolved = |c: &WorkerConfig| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                c.microbatch_budget,
+                c.started_order,
+                c.force_schedule,
+                c.prefill_rank,
+                c.state_retention,
+                c.recurrent_state_anchors_in_place,
+                c.prefix_tiers,
+                c.prefix_tier_read_wait,
+                c.prefix_tier_warm_start,
+                c.external_decode,
+            )
+        };
+        assert_eq!(resolved(&config), resolved(&WorkerConfig::default()));
     }
 }
