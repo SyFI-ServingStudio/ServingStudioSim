@@ -173,6 +173,7 @@ mod tests {
                 kind: "pd_kv_pull",
                 tag: "req=42".to_string(),
                 send_end_ms: 9.0,
+                fabric: "infiniband",
             })
             .unwrap();
         logger.flush_all().unwrap();
@@ -219,5 +220,12 @@ mod tests {
             .downcast_ref::<UInt16Array>()
             .unwrap();
         assert_eq!(recv_count.value(0), 2);
+        let fabric = batch
+            .column_by_name("fabric")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(fabric.value(0), "infiniband");
     }
 }

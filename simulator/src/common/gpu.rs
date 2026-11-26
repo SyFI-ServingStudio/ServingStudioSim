@@ -34,6 +34,29 @@ pub fn sm_count(gpu_name: &str) -> Option<u32> {
         .copied()
 }
 
+/// GPUs per NVLink domain (one node, or one NVL72 rack for GB200), by catalog
+/// name or alias as [`compute_capability`]. `None` when the catalog does not
+/// record it (non-NVIDIA parts, or a GPU the catalog does not list). The catalog
+/// value is the part's standard form factor; a deployment that places GPUs
+/// differently overrides the domains, not this lookup.
+pub fn nvl_domain_size(gpu_name: &str) -> Option<u32> {
+    static BY_NAME: OnceLock<HashMap<String, u32>> = OnceLock::new();
+    BY_NAME
+        .get_or_init(|| {
+            let mut by_name = HashMap::new();
+            for gpu in catalog() {
+                if let Some(size) = gpu.nvl_domain_size {
+                    for name in std::iter::once(gpu.name).chain(gpu.aliases) {
+                        by_name.entry(key(&name)).or_insert(size);
+                    }
+                }
+            }
+            by_name
+        })
+        .get(&key(gpu_name))
+        .copied()
+}
+
 /// The form a GPU name is matched in.
 fn key(name: &str) -> String {
     name.trim().to_ascii_lowercase()
@@ -46,6 +69,7 @@ struct Gpu {
     aliases: Vec<String>,
     compute_capability: Option<String>,
     sm_count: Option<u32>,
+    nvl_domain_size: Option<u32>,
 }
 
 fn catalog() -> Vec<Gpu> {
@@ -82,7 +106,16 @@ fn load() -> HashMap<String, (u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_capability, sm_count};
+    use super::{compute_capability, nvl_domain_size, sm_count};
+
+    #[test]
+    fn nvl_domain_size_resolves_where_the_catalog_records_it() {
+        assert_eq!(nvl_domain_size("NVIDIA B200"), Some(8));
+        assert_eq!(nvl_domain_size("GB200"), Some(72));
+        assert_eq!(nvl_domain_size("A100-PCIe"), Some(2));
+        assert_eq!(nvl_domain_size("AMD MI300X"), None);
+        assert_eq!(nvl_domain_size("No Such GPU"), None);
+    }
 
     #[test]
     fn sm_count_resolves_where_the_catalog_records_it() {

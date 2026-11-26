@@ -25,8 +25,8 @@
 use crate::arch::contract::IterwiseUnifiedModel;
 use crate::common::{PoolId, Request, RequestId, SharedRequests, Time};
 use crate::worker::{
-    CostSource, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PdPrefillEvent, PdPrefillMsg,
-    SharedGpuCluster,
+    ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PdPrefillEvent,
+    PdPrefillMsg, SharedGpuCluster,
 };
 
 use super::super::{Flow, OrchAction, UnifiedWorkerFactory};
@@ -75,14 +75,16 @@ where
 {
     /// Build the shared `GpuCluster` with the production transfer cost, then
     /// both pools (their workers self-register their GPU blocks in the cluster
-    /// at construction). `cost` is the cluster's per-link transfer-cost source
-    /// (the `p2p_inter` kernel in production, an analytic curve in tests).
+    /// at construction). `cost` is the cluster's per-link transfer cost: a bare
+    /// `CostSource` prices every pair alike (the `p2p_inter` kernel in
+    /// production, an analytic curve in tests); a `ClusterNetwork::by_domain`
+    /// prices each pair by NVLink domain.
     pub fn new(
         prefill_cfg: &SimpleDpPoolConfig,
         prefill_factory: &UnifiedWorkerFactory<MP, WP>,
         decode_cfg: &SimpleDpPoolConfig,
         decode_factory: &UnifiedWorkerFactory<MD, WD>,
-        cost: CostSource,
+        cost: impl Into<ClusterNetwork>,
     ) -> Self {
         let requests = std::rc::Rc::clone(&prefill_factory.requests);
         let cluster: SharedGpuCluster =
@@ -199,8 +201,8 @@ mod tests {
     use crate::orchestrator::DpPlacementPolicy;
     use crate::test_helpers::{text_request, FakeModel};
     use crate::worker::{
-        build_pd_decode_worker, build_pd_prefill_worker, PdDecodeWorker, PdPrefillWorker,
-        WorkerConfig,
+        build_pd_decode_worker, build_pd_prefill_worker, CostSource, PdDecodeWorker,
+        PdPrefillWorker, WorkerConfig,
     };
     use std::cell::RefCell;
     use std::rc::Rc;

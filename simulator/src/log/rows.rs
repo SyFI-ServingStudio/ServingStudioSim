@@ -1024,6 +1024,9 @@ pub struct GpuClusterEntry {
     /// this is `net_start + transfer_time` (latency-stripped, ≤ `net_end`); for a
     /// coupled `submit_transfer` the sender is held to `net_end` (so == `net_end`).
     pub send_end_ms: f64,
+    /// Fabric of the per-link cost that priced the transfer (`Fabric::as_str`
+    /// of the profiled kernel, or `analytic`).
+    pub fabric: &'static str,
 }
 
 pub(crate) fn gpu_cluster_to_record_batch(entries: &[GpuClusterEntry]) -> Result<RecordBatch> {
@@ -1041,6 +1044,7 @@ pub(crate) fn gpu_cluster_to_record_batch(entries: &[GpuClusterEntry]) -> Result
     let kind: Vec<&str> = entries.iter().map(|e| e.kind).collect();
     let tag: Vec<&str> = entries.iter().map(|e| e.tag.as_str()).collect();
     let send_end: Vec<f64> = entries.iter().map(|e| e.send_end_ms).collect();
+    let fabric: Vec<&str> = entries.iter().map(|e| e.fabric).collect();
 
     Ok(RecordBatch::try_new(
         gpu_cluster_schema(),
@@ -1059,6 +1063,7 @@ pub(crate) fn gpu_cluster_to_record_batch(entries: &[GpuClusterEntry]) -> Result
             Arc::new(UInt16Array::from(send_count)),
             Arc::new(UInt16Array::from(recv_count)),
             Arc::new(Float64Array::from(send_end)),
+            Arc::new(StringArray::from(fabric)),
         ],
     )?)
 }

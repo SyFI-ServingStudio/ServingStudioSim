@@ -368,8 +368,9 @@ where
 /// Build the PD KV-transfer cost source: the profiled `p2p_inter` curve for the
 /// receiver GPU. v1 assumes a cross-node (Infiniband) handoff over the `nccl`
 /// backend; the curve is size-keyed (comm is modeled by message bytes, not
-/// dtype), so the KV handoff cost rides on the transferred byte count. Fabric
-/// becomes config when PD placement grows fabric awareness.
+/// dtype), so the KV handoff cost rides on the transferred byte count. A
+/// fabric-aware placement passes `ClusterNetwork::profiled` to `PdFlow::new`
+/// instead (NVLink inside a domain, a chosen inter fabric across domains).
 fn build_transfer_cost(gpu_name: &str, bridge: &PerfApiBridge) -> anyhow::Result<CostSource> {
     let kernel = P2pInterKernel::build(
         "pd_kv_transfer".to_string(),
