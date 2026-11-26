@@ -90,13 +90,13 @@ DOC = KernelDoc(
     method=(
         "One torch.distributed.batch_isend_irecv per call (isend/irecv for every peer with "
         "rows, grouped into one NCCL launch on each rank), waited on. Each shape is first "
-        "checked bit for bit against the root's Torch row blocks, then runs 50 warm-up "
-        "calls, a barrier and 100 timed calls back to back; CUDA-event mean per call on "
-        "every GPU, the slowest GPU kept."
+        "checked bit for bit against the root's Torch row blocks, then 20 eager warm-up "
+        "calls, 4 to 100 calls captured in one CUDA graph and replayed 20 times; "
+        "CUDA-event time per call on each GPU, the slowest GPU kept."
     ),
     caveats=(
-        "Eager launches: the host cost of issuing the grouped point-to-point call is inside "
-        "the time at small sizes, as it is in an eager serving step.",
+        "Graph replay excludes the host cost of issuing the grouped call (about 5 us per "
+        "posted op in eager PyTorch); an eager serving step pays it on the CPU.",
     ),
     reference=None,
 )
