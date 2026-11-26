@@ -1747,6 +1747,13 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         draft_conv_residual_norm: bool,
+        /// Compile the DSA context-parallel shape
+        /// ([`crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
+        /// the speculative worker's `dsa_cp` needs it. Off compiles nothing
+        /// new.
+        #[serde(default)]
+        #[param(cache_key)]
+        dsa_context_parallel: bool,
     },
     /// GLM-5.3-Flash NVFP4 + DFlash2 under attention DP with the KDA layers
     /// tensor-parallel in groups of `kda_tp_gpus`, the fixed-pattern expert
@@ -1797,6 +1804,11 @@ pub enum IterArchSel {
         #[serde(default = "default_dflash2_draft_tokens")]
         #[param(default = 7, cache_key)]
         draft_tokens: u32,
+        /// See the same field of
+        /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`].
+        #[serde(default)]
+        #[param(cache_key)]
+        dsa_context_parallel: bool,
     },
     /// GLM-5.3-Flash NVFP4 + DFlash2 as one phase-switched server: prefill
     /// iterations run TP-`prefill_tp_size` (EP = TP) over every rank's chunks,

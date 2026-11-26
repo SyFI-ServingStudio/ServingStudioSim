@@ -402,6 +402,50 @@ pub struct SpeculativeArchInput {
     pub draft_tokens: u32,
     pub groups: Vec<SpeculativeArchGroupInput>,
     pub tokens_per_source_rank: Vec<u32>,
+    /// Prefill chunks whose DSA layers run context-parallel this iteration
+    /// (empty: every chunk's DSA runs on its owner rank). Only a model whose
+    /// [`SpeculativeUnifiedModel::dsa_context_parallel`] is `Some` accepts any.
+    pub dsa_cp: Vec<DsaCpChunk>,
+}
+
+/// One prefill chunk whose DSA layers run context-parallel over the
+/// attention DP ranks. The chunk stays in its owner group's
+/// `prefill_chunk_pairs` (KDA, rows, logits and MoE tokens stay on the
+/// owner); only its DSA attention moves to `segments`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DsaCpChunk {
+    /// The attention DP rank (group) that owns the request.
+    pub owner: u16,
+    /// Index of the chunk in the owner group's `prefill_chunk_pairs`.
+    pub pair_index: u32,
+    /// Contiguous segments in rank order covering the chunk's append exactly;
+    /// each rank's DSA computes its segment's queries at the segment's own
+    /// prefix (the chunk's prefix plus the earlier segments).
+    pub segments: Vec<DsaCpSegment>,
+    /// Prefix KV tokens (every DSA layer) the owner broadcasts to the other
+    /// ranks ahead of this chunk; 0 when they already hold it.
+    pub broadcast_prefix_tokens: u32,
+}
+
+/// One rank's slice of a [`DsaCpChunk`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DsaCpSegment {
+    pub rank: u16,
+    /// Context before the segment's first query.
+    pub prefix: u32,
+    /// Queries (new tokens) the rank computes; positive.
+    pub tokens: u32,
+}
+
+/// What a DSA context-parallel model declares to the worker
+/// ([`SpeculativeUnifiedModel::dsa_context_parallel`]).
+#[derive(Clone, Debug)]
+pub struct DsaCpFacts {
+    /// The KV a non-owner rank keeps as a copy of a CP request's context:
+    /// the DSA parts only (MLA latent, indexer, kpool tail).
+    pub copy_layout: KvCacheLayout,
+    /// Attention DP ranks a CP chunk spans (all of them).
+    pub ranks: u16,
 }
 
 /// What a phase-switched server's KV store charges beyond the owner layout
@@ -514,6 +558,26 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// every model that prefills where it decodes.
     fn phase_switch_kv(&self) -> Option<PhaseSwitchKvLayout> {
         None
+    }
+
+    /// `Some` when the model compiled DSA context parallelism: it accepts
+    /// [`SpeculativeArchInput::dsa_cp`] chunks and prices their
+    /// communication. `None` (every other model) rejects them.
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        None
+    }
+
+    /// One attention DP rank's DSA attention time over every DSA layer, in
+    /// ms, for `prefill_chunk_pairs` and decode requests at
+    /// `decode_kv_lens` (each presenting the verify width), priced by the
+    /// model's own DSA worklet. Only a model with
+    /// [`Self::dsa_context_parallel`] answers; a load-aware CP split reads it.
+    fn dsa_rank_time_ms(
+        &self,
+        _prefill_chunk_pairs: &[(u32, u32)],
+        _decode_kv_lens: &[u32],
+    ) -> f64 {
+        unreachable!("dsa_rank_time_ms needs a DSA context-parallel model")
     }
 
     /// Bytes per GPU the model needs beside its weights and KV that the

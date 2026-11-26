@@ -862,6 +862,7 @@ mod tests {
                 ..Default::default()
             }],
             tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
         };
         let mut mixed = decode.clone();
         mixed.groups[0].prefill_tokens = 512;

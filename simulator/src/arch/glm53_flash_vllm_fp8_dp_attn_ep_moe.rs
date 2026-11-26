@@ -85,7 +85,7 @@
 
 use anyhow::Result;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{DsaCpChunk, DsaCpFacts, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
     self as tp_arch, atomic, attention_inputs, graph_padded_tokens, push, replays_full_graph,
     AttnKind, Boundary, FfnKind, Glm53FlashLayerGroup, Glm53FlashModelCfg, Glm53FlashQuant,
@@ -94,6 +94,7 @@ use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
 };
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::op::comm::{
+    indexer_entries, DsaCpExchangeConfig, DsaCpLayerExchange, DsaCpPrefixBroadcast, DsaCpTraffic,
     FixedExpertExchange, FixedExpertExchangeConfig, GroupGatherScatter, GroupGatherScatterConfig,
 };
 use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
@@ -172,6 +173,12 @@ pub struct Glm53FlashDpAttnEpParallel {
     ///
     /// [`Glm53FlashDflash2Kernels`]: crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels
     pub moe_shared_overlap: f32,
+    /// Compile the DSA context-parallel shape ([`DsaCpChunk`]): each DSA
+    /// layer can run a long chunk's DSA over every rank between a hidden
+    /// scatter and the KV all-gathers and output gather, after the owner's
+    /// prefix broadcast (`op::comm::dsa_cp_exchange`). Off compiles nothing
+    /// new.
+    pub dsa_context_parallel: bool,
 }
 
 impl Glm53FlashDpAttnEpParallel {
@@ -197,6 +204,7 @@ impl Glm53FlashDpAttnEpParallel {
             moe_input_copy: true,
             moe_combine_add_in_mhc_post: false,
             moe_shared_overlap: SHARED_EXPERTS_STREAM_OVERLAP,
+            dsa_context_parallel: false,
         }
     }
 }
@@ -241,6 +249,8 @@ pub struct Glm53FlashDpAttnEpConfigs {
     /// layer (and the last layer's post) with the shared + routed add in the
     /// post kernel.
     pub mhc_post_addend: Option<MhcFusedSumKernelConfig>,
+    /// `Some` under `dsa_context_parallel`.
+    pub dsa_cp: Option<DsaCpExchangeConfig>,
 }
 
 /// The MoE dispatch all-gather for the checkpoint's routed experts.
@@ -370,7 +380,16 @@ pub fn build_configs(
             )
         }
     };
+    let dsa_cp = parallel.dsa_context_parallel.then(|| {
+        DsaCpExchangeConfig::new(
+            &parallel.gpu_name,
+            dp.into(),
+            model.hidden,
+            RANK_TOKEN_BUDGET,
+        )
+    });
     Ok(Glm53FlashDpAttnEpConfigs {
+        dsa_cp,
         dispatch,
         router_select,
         combine: MoeEpReduceScatterKernelConfig {
@@ -552,6 +571,8 @@ struct LayerGroup {
     ffn_boundary: Op<MhcFusedPostPreRmsNormKernel>,
     ffn: Ffn,
     mhc_fused_saving_us: Option<f64>,
+    /// `Some` on a DSA layer under `dsa_context_parallel`.
+    dsa_cp: Option<DsaCpLayerExchange>,
 }
 
 impl LayerGroup {
@@ -562,16 +583,12 @@ impl LayerGroup {
         if let (Attention::Kda(worklet), Some(pair)) = (&self.attn, &self.kda_gather_scatter) {
             return self.compile_kda_tp(worklet, pair, dp, kda_groups, builder);
         }
-        let ranks = (0..dp)
-            .map(|_| {
-                let mut leaves = vec![
-                    self.attn_boundary.compile(builder),
-                    match &self.attn {
-                        Attention::Kda(worklet) => worklet.compile(builder),
-                        Attention::Dsa(worklet) => worklet.compile(builder),
-                    },
-                ];
-                leaves.extend(self.compile_ffn_local(builder));
+        let ranks = self
+            .compile_rank_local(dp, builder)
+            .into_iter()
+            .map(|(boundary, attn, ffn)| {
+                let mut leaves = vec![boundary, attn];
+                leaves.extend(ffn);
                 CostNode::Sum(leaves)
             })
             .collect();
@@ -585,10 +602,78 @@ impl LayerGroup {
                 children: ranks,
             }),
         }];
+        if let Some(exchange) = &self.dsa_cp {
+            body.push(self.compile_dsa_cp(exchange, dp, builder));
+        }
         if let Ffn::Moe(block) = &self.ffn {
             body.extend(block.compile_expert_sections(dp, builder));
         }
         self.scaled(body)
+    }
+
+    /// Every rank's attention boundary, attention and FFN-local leaves, minted
+    /// rank by rank.
+    fn compile_rank_local(
+        &self,
+        dp: usize,
+        builder: &mut CostTreeBuilder,
+    ) -> Vec<(CostNode, CostNode, Vec<CostNode>)> {
+        (0..dp)
+            .map(|_| {
+                let boundary = self.attn_boundary.compile(builder);
+                let attn = match &self.attn {
+                    Attention::Kda(worklet) => worklet.compile(builder),
+                    Attention::Dsa(worklet) => worklet.compile(builder),
+                };
+                (boundary, attn, self.compile_ffn_local(builder))
+            })
+            .collect()
+    }
+
+    /// The context-parallel shape of a DSA layer, beside the rank-local one:
+    /// the same rank leaves (minted in the same order, so eval copies them),
+    /// split at the scatter before DSA and the KV all-gathers and output
+    /// gather after it. Exactly one shape is non-zero per step.
+    fn compile_dsa_cp(
+        &self,
+        exchange: &DsaCpLayerExchange,
+        dp: usize,
+        builder: &mut CostTreeBuilder,
+    ) -> CostNode {
+        let mut boundaries = Vec::with_capacity(dp);
+        let mut attention = Vec::with_capacity(dp);
+        let mut ffn = Vec::with_capacity(dp);
+        for (boundary, attn, ffn_local) in self.compile_rank_local(dp, builder) {
+            boundaries.push(boundary);
+            attention.push(attn);
+            ffn.push(CostNode::Sum(ffn_local));
+        }
+        let max = |children| CostNode::Max {
+            overlap: 1.0,
+            children,
+        };
+        let mut sections = vec![
+            max(boundaries),
+            exchange.compile_scatter(builder),
+            CostNode::Labeled {
+                label: format!(
+                    "{} DSA context parallel [Max over DP ranks: own requests and segments]",
+                    self.label
+                ),
+                child: Box::new(max(attention)),
+            },
+        ];
+        sections.extend(exchange.compile_after(builder));
+        sections.push(max(ffn));
+        CostNode::Labeled {
+            label: format!(
+                "{} [DSA context parallel: rank boundary -> hidden scatter -> DSA -> KV \
+                 all-gathers -> output gather -> rank FFN; zero without a context-parallel \
+                 chunk]",
+                self.label
+            ),
+            child: Box::new(CostNode::Sum(sections)),
+        }
     }
 
     /// KDA-only attention TP: every owner rank runs its boundary, each KDA
@@ -682,6 +767,7 @@ impl LayerGroup {
                 self.eval_ffn_local(rank.rows, ev);
             }
         } else {
+            let rank_local = ev.filled();
             for rank in &batch.ranks {
                 self.eval_attn_boundary(rank.rows, ev);
                 match &self.attn {
@@ -689,6 +775,18 @@ impl LayerGroup {
                     Attention::Dsa(worklet) => worklet.eval(&rank.dsa, ev),
                 }
                 self.eval_ffn_local(rank.rows, ev);
+            }
+            if let Some(exchange) = &self.dsa_cp {
+                let rank_local = rank_local..ev.filled();
+                ev.push_copy(rank_local.clone());
+                exchange.eval_scatter(&batch.dsa_cp, ev);
+                exchange.eval_after(&batch.dsa_cp, ev);
+                let context_parallel = rank_local.end..ev.filled();
+                ev.zero_range(if batch.dsa_cp.is_empty() {
+                    context_parallel
+                } else {
+                    rank_local
+                });
             }
         }
         if let Ffn::Moe(block) = &self.ffn {
@@ -922,8 +1020,40 @@ pub struct Glm53FlashDpAttnEpModel {
     /// A verify graph whose KDA layers store a state per position and so need
     /// no commit.
     pub(crate) kda_commitless_verify: bool,
+    /// `Some` under `dsa_context_parallel`.
+    dsa_cp: Option<DsaCpModel>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
+}
+
+/// What the DSA context-parallel shape needs beyond the layers' exchanges.
+struct DsaCpModel {
+    broadcast: DsaCpPrefixBroadcast,
+    /// One DSA layer's worklet on its own tree, to price a rank's DSA work
+    /// for the water-fill split.
+    probe: Glm53DsaAttnLocalWorklet,
+    probe_flat: Vec<FlatCostNode>,
+    probe_slots: usize,
+    /// The DSA parts of the owner layout: what a peer holds of a request.
+    copy_layout: KvCacheLayout,
+}
+
+/// The KV parts a DSA context-parallel peer copies.
+const DSA_COPY_PARTS: [&str; 3] = ["mla", "indexer", "kpool_tail"];
+
+impl DsaCpModel {
+    /// Bytes of the DSA KV of `tokens` context tokens, every DSA layer: the
+    /// prefix a broadcast moves (the kpool tail with any prefix).
+    fn prefix_bytes(&self, tokens: u32) -> u64 {
+        if tokens == 0 {
+            return 0;
+        }
+        self.copy_layout
+            .parts
+            .iter()
+            .map(|part| part.one_copy_bytes_at(u64::from(tokens)))
+            .sum()
+    }
 }
 
 pub fn build(
@@ -1027,6 +1157,32 @@ pub fn build(
         fixed_exchange: cfg.fixed_exchange.is_some(),
         kda_layers,
         kda_state_pages: tp1.kda.state_pages_per_request,
+        dsa_cp: match &cfg.dsa_cp {
+            None => None,
+            Some(exchange) => {
+                let probe = Glm53DsaAttnLocalWorklet::build(
+                    format!("{n}.dsa_cp_split_probe.dsa"),
+                    resolved.local.dsa.clone(),
+                    bridge,
+                )?;
+                let mut probe_builder = CostTreeBuilder::new();
+                let root = probe.compile(&mut probe_builder);
+                let probe_tree = probe_builder.finish(root);
+                let mut copy_layout = KvCacheLayout::new().with_engine(kv_cache_layout.engine);
+                for part in &kv_cache_layout.parts {
+                    if DSA_COPY_PARTS.contains(&part.name) {
+                        copy_layout = copy_layout.with_part(*part);
+                    }
+                }
+                Some(DsaCpModel {
+                    broadcast: DsaCpPrefixBroadcast::build(n, exchange, bridge)?,
+                    probe,
+                    probe_flat: probe_tree.flatten(),
+                    probe_slots: probe_tree.n_slots(),
+                    copy_layout,
+                })
+            }
+        },
         kv_cache_layout,
         kda_commit: tp_arch::kda_commit_plan(&tp1),
         kda_commitless_verify: tp_arch::commitless_verify(&tp1),
@@ -1112,6 +1268,12 @@ fn build_group(
         )?,
         ffn,
         mhc_fused_saving_us: cfg.parallel.mhc_fused_saving_us,
+        dsa_cp: match (&cfg.dsa_cp, group.attn) {
+            (Some(exchange), AttnKind::Dsa) => {
+                Some(DsaCpLayerExchange::build(p, exchange, bridge)?)
+            }
+            _ => None,
+        },
     })
 }
 
@@ -1263,6 +1425,16 @@ impl Glm53FlashDpAttnEpModel {
                 children: prologue,
             }),
         }];
+        if let Some(dsa_cp) = &self.dsa_cp {
+            children.push(CostNode::Labeled {
+                label: format!(
+                    "{}.dsa_cp_prefix_broadcast [each owner's prefix DSA KV to its peers, every \
+                     DSA layer in one buffer; zero without a context-parallel chunk]",
+                    self.name
+                ),
+                child: Box::new(dsa_cp.broadcast.compile(builder)),
+            });
+        }
         let kda_groups = usize::from(self.dp_size / self.kda_tp_gpus);
         for group in &self.groups {
             children.push(group.compile(dp, kda_groups, builder));
@@ -1310,22 +1482,33 @@ impl Glm53FlashDpAttnEpModel {
         }
     }
 
-    pub(crate) fn eval_into(&self, input: &UnifiedArchInput, ev: &mut Evaluator) {
-        let batch = normalize_input(
-            input,
-            self.dp_size,
-            self.kda_tp_gpus,
-            self.max_model_len,
-            self.verify_width,
-            &self.cudagraph_capture_sizes,
-        )
-        .unwrap_or_else(|reason| panic!("invalid Glm53FlashDpAttnEpModel input: {reason}"));
+    /// Fill [`Self::compile_root`]'s slots; `dsa_cp` are the step's DSA
+    /// context-parallel chunks (empty unless compiled with
+    /// `dsa_context_parallel`).
+    pub(crate) fn eval_into(
+        &self,
+        input: &UnifiedArchInput,
+        dsa_cp: &[DsaCpChunk],
+        ev: &mut Evaluator,
+    ) {
+        let mut batch = self
+            .normalize(input, dsa_cp)
+            .unwrap_or_else(|reason| panic!("invalid Glm53FlashDpAttnEpModel input: {reason}"));
         for rank in &batch.ranks {
             let tokens = ElementwiseKernelInput {
                 num_tokens: rank.rows,
             };
             push(&self.embedding, tokens.clone(), ev);
             push(&self.hc_expand, tokens, ev);
+        }
+        if let Some(model) = &self.dsa_cp {
+            let mut owners = vec![0_u64; usize::from(self.dp_size)];
+            for chunk in dsa_cp {
+                owners[usize::from(chunk.owner)] +=
+                    model.prefix_bytes(chunk.broadcast_prefix_tokens);
+            }
+            batch.dsa_cp.broadcast_bytes = owners;
+            model.broadcast.eval(&batch.dsa_cp, ev);
         }
         for group in &self.groups {
             group.eval(&batch, ev);
@@ -1369,7 +1552,7 @@ impl Glm53FlashDpAttnEpModel {
             Some(inputs) => Evaluator::with_inputs(slots, inputs),
             None => Evaluator::new(slots),
         };
-        self.eval_into(batch, &mut evaluator);
+        self.eval_into(batch, &[], &mut evaluator);
         assert_eq!(
             evaluator.filled(),
             self.n_slots,
@@ -1378,19 +1561,75 @@ impl Glm53FlashDpAttnEpModel {
         drop(evaluator);
         CostTree::aggregate(&self.cost_flat, slots, scratch)
     }
-}
 
-impl IterwiseUnifiedModel for Glm53FlashDpAttnEpModel {
-    fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
+    fn normalize(
+        &self,
+        input: &UnifiedArchInput,
+        dsa_cp: &[DsaCpChunk],
+    ) -> std::result::Result<NormalizedBatch, String> {
+        if !dsa_cp.is_empty() && self.dsa_cp.is_none() {
+            return Err("DSA context-parallel chunks need dsa_context_parallel".into());
+        }
         normalize_input(
-            batch,
+            input,
+            dsa_cp,
             self.dp_size,
             self.kda_tp_gpus,
             self.max_model_len,
             self.verify_width,
             &self.cudagraph_capture_sizes,
         )
-        .map(|_| ())
+    }
+
+    /// Validate `input` with its DSA context-parallel chunks.
+    pub(crate) fn check_input_with(
+        &self,
+        input: &UnifiedArchInput,
+        dsa_cp: &[DsaCpChunk],
+    ) -> std::result::Result<(), String> {
+        self.normalize(input, dsa_cp).map(|_| ())
+    }
+
+    /// The DSA context-parallel facts, `None` unless compiled for it.
+    pub(crate) fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        self.dsa_cp.as_ref().map(|model| DsaCpFacts {
+            copy_layout: model.copy_layout.clone(),
+            ranks: self.dp_size,
+        })
+    }
+
+    /// One DSA layer's time on a rank running `prefill_chunk_pairs` and
+    /// decodes at `decode_kv_lens` (each the verify width of rows): what the
+    /// water-fill split levels. Zero for no work.
+    pub(crate) fn dsa_rank_time_ms(
+        &self,
+        prefill_chunk_pairs: &[(u32, u32)],
+        decode_kv_lens: &[u32],
+    ) -> f64 {
+        let model = self
+            .dsa_cp
+            .as_ref()
+            .expect("dsa_rank_time_ms needs dsa_context_parallel");
+        if prefill_chunk_pairs.is_empty() && decode_kv_lens.is_empty() {
+            return 0.0;
+        }
+        let (_, dsa) = attention_inputs(prefill_chunk_pairs, decode_kv_lens);
+        let mut slots = vec![LeafMetrics::ZERO; model.probe_slots];
+        let mut scratch = Vec::new();
+        let mut evaluator = Evaluator::new(&mut slots);
+        model.probe.eval(&dsa, &mut evaluator);
+        drop(evaluator);
+        f64::from(
+            CostTree::aggregate(&model.probe_flat, &slots, &mut scratch)
+                .m
+                .time_ms,
+        )
+    }
+}
+
+impl IterwiseUnifiedModel for Glm53FlashDpAttnEpModel {
+    fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
+        self.normalize(batch, &[]).map(|_| ())
     }
 
     /// One DP rank's cache for a request (the rank that owns it): the DSA
@@ -1468,10 +1707,13 @@ struct NormalizedBatch {
     kda_groups: Vec<KdaGroupBatch>,
     /// Rows every EP rank's fused MoE reads after the all-gather.
     gathered_tokens: u32,
+    /// The DSA context-parallel chunks' traffic (empty without any).
+    dsa_cp: DsaCpTraffic,
 }
 
 fn normalize_input(
     input: &UnifiedArchInput,
+    dsa_cp: &[DsaCpChunk],
     dp_size: u16,
     kda_tp_gpus: u16,
     max_model_len: u32,
@@ -1543,7 +1785,7 @@ fn normalize_input(
                 group.batch_tokens, input.tokens_per_source_rank[rank]
             ));
         }
-        let (kda, dsa) = if total == 0 {
+        let (kda, mut dsa) = if total == 0 {
             // `execute_dummy_batch`: one decode request on dummy slots.
             (
                 Glm53KdaAttnLocalWorkletInput {
@@ -1559,6 +1801,9 @@ fn normalize_input(
         } else {
             attention_inputs(&group.prefill_chunk_pairs, &group.decode_kv_lens)
         };
+        if !dsa_cp.is_empty() {
+            dsa = context_parallel_dsa(dsa_cp, rank, group, dsa)?;
+        }
         ranks.push(RankBatch {
             rows: total.max(verify_width),
             // vLLM's target logits: one row per prefill request plus every
@@ -1615,7 +1860,124 @@ fn normalize_input(
         ranks,
         kda_groups,
         gathered_tokens,
+        dsa_cp: context_parallel_traffic(dsa_cp, input, dp)?,
     })
+}
+
+/// Rank `rank`'s DSA input with the context-parallel chunks redistributed:
+/// an owner's chunk leaves its DSA, every rank's segments join it. KDA and
+/// every other sublayer keep the rank's own rows.
+fn context_parallel_dsa(
+    dsa_cp: &[DsaCpChunk],
+    rank: usize,
+    group: &crate::arch::contract::ArchGroupInput,
+    own: Glm53DsaAttnLocalWorkletInput,
+) -> std::result::Result<Glm53DsaAttnLocalWorkletInput, String> {
+    let moved: Vec<usize> = dsa_cp
+        .iter()
+        .filter(|chunk| usize::from(chunk.owner) == rank)
+        .map(|chunk| chunk.pair_index as usize)
+        .collect();
+    let mut pairs: Vec<(u32, u32)> = group
+        .prefill_chunk_pairs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !moved.contains(index))
+        .map(|(_, &pair)| pair)
+        .collect();
+    pairs.extend(dsa_cp.iter().flat_map(|chunk| {
+        chunk
+            .segments
+            .iter()
+            .filter(|segment| usize::from(segment.rank) == rank)
+            .map(|segment| (segment.prefix, segment.tokens))
+    }));
+    if moved.is_empty() && pairs.len() == group.prefill_chunk_pairs.len() {
+        return Ok(own);
+    }
+    let total = group.prefill_tokens + group.decode_tokens;
+    Ok(if total == 0 && pairs.is_empty() {
+        own
+    } else {
+        attention_inputs(&pairs, &group.decode_kv_lens).1
+    })
+}
+
+/// Check the chunks against `input` and total their traffic.
+fn context_parallel_traffic(
+    dsa_cp: &[DsaCpChunk],
+    input: &UnifiedArchInput,
+    dp: usize,
+) -> std::result::Result<DsaCpTraffic, String> {
+    if dsa_cp.is_empty() {
+        return Ok(DsaCpTraffic::default());
+    }
+    let mut traffic = DsaCpTraffic {
+        owner_peer_rows: Vec::new(),
+        latent_rows: vec![0; dp],
+        indexer_rows: vec![0; dp],
+        broadcast_bytes: Vec::new(),
+    };
+    for (index, chunk) in dsa_cp.iter().enumerate() {
+        let owner = usize::from(chunk.owner);
+        let &(prefix, append) = input
+            .groups
+            .get(owner)
+            .and_then(|group| group.prefill_chunk_pairs.get(chunk.pair_index as usize))
+            .ok_or_else(|| {
+                format!(
+                    "DSA context-parallel chunk {index} names owner {owner} pair {}, which the \
+                     input does not have",
+                    chunk.pair_index
+                )
+            })?;
+        if dsa_cp[..index]
+            .iter()
+            .any(|earlier| earlier.owner == chunk.owner && earlier.pair_index == chunk.pair_index)
+        {
+            return Err(format!(
+                "DSA context-parallel chunk {index} repeats an earlier one"
+            ));
+        }
+        let mut next = prefix;
+        for segment in &chunk.segments {
+            if usize::from(segment.rank) >= dp || segment.tokens == 0 || segment.prefix != next {
+                return Err(format!(
+                    "DSA context-parallel chunk {index}: segments must be non-empty, on ranks \
+                     below {dp} and contiguous from the chunk's prefix {prefix}"
+                ));
+            }
+            next += segment.tokens;
+            traffic.latent_rows[usize::from(segment.rank)] += segment.tokens;
+            traffic.indexer_rows[usize::from(segment.rank)] +=
+                indexer_entries(segment.prefix, segment.tokens);
+        }
+        if next != prefix + append {
+            return Err(format!(
+                "DSA context-parallel chunk {index}: segments cover {} of {append} tokens",
+                next - prefix
+            ));
+        }
+        let peer_rows = match traffic
+            .owner_peer_rows
+            .iter_mut()
+            .find(|(existing, _)| *existing == chunk.owner)
+        {
+            Some((_, rows)) => rows,
+            None => {
+                traffic.owner_peer_rows.push((chunk.owner, vec![0; dp - 1]));
+                &mut traffic.owner_peer_rows.last_mut().unwrap().1
+            }
+        };
+        for segment in &chunk.segments {
+            let rank = usize::from(segment.rank);
+            if rank != owner {
+                // Peers in rank order without the owner.
+                peer_rows[if rank < owner { rank } else { rank - 1 }] += segment.tokens;
+            }
+        }
+    }
+    Ok(traffic)
 }
 
 fn fit_failed(reason: impl Into<String>) -> BuildError {
@@ -1855,6 +2217,7 @@ mod tests {
                 ArchGroupInput::default(),
                 prefill(0, 100),
             ]),
+            &[],
             4,
             1,
             131072,
@@ -1880,6 +2243,7 @@ mod tests {
                 ArchGroupInput::default(),
                 prefill(0, 1),
             ]),
+            &[],
             4,
             1,
             131072,
@@ -1897,6 +2261,7 @@ mod tests {
                 ArchGroupInput::default(),
                 prefill(0, 1),
             ]),
+            &[],
             4,
             1,
             131072,
@@ -1917,18 +2282,18 @@ mod tests {
             prefill(0, 8),
         ]);
         bad.tokens_per_source_rank[1] = 7;
-        assert!(normalize_input(&bad, 4, 1, 131072, 1, &[]).is_err());
+        assert!(normalize_input(&bad, &[], 4, 1, 131072, 1, &[]).is_err());
         let empty = input(vec![ArchGroupInput::default(); 4]);
-        assert!(normalize_input(&empty, 4, 1, 131072, 1, &[]).is_err());
+        assert!(normalize_input(&empty, &[], 4, 1, 131072, 1, &[]).is_err());
         let three = input(vec![prefill(0, 8); 3]);
-        assert!(normalize_input(&three, 4, 1, 131072, 1, &[]).is_err());
+        assert!(normalize_input(&three, &[], 4, 1, 131072, 1, &[]).is_err());
         let long = input(vec![
             prefill(131000, 100),
             prefill(0, 8),
             prefill(0, 8),
             prefill(0, 8),
         ]);
-        assert!(normalize_input(&long, 4, 1, 131072, 1, &[]).is_err());
+        assert!(normalize_input(&long, &[], 4, 1, 131072, 1, &[]).is_err());
     }
 
     #[test]
@@ -1948,5 +2313,153 @@ mod tests {
             let batch = input(groups);
             model.check_input(&batch).unwrap();
         }
+    }
+
+    fn built_cp(dp_size: u16, context_parallel: bool) -> Glm53FlashDpAttnEpModel {
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
+        let mut parallel = parallel(dp_size);
+        parallel.dsa_context_parallel = context_parallel;
+        let configs = build_configs(&model_cfg(), &parallel, &demand).unwrap();
+        build("unified".into(), resolve_configs(&configs), &bridge).unwrap()
+    }
+
+    fn segment(rank: u16, prefix: u32, tokens: u32) -> crate::arch::contract::DsaCpSegment {
+        crate::arch::contract::DsaCpSegment {
+            rank,
+            prefix,
+            tokens,
+        }
+    }
+
+    #[test]
+    fn the_context_parallel_shape_adds_only_its_copy_and_comm_leaves() {
+        let off = built_cp(8, false);
+        let on = built_cp(8, true);
+        // Off is the plain build.
+        assert_eq!(
+            serde_json::to_string(&off.cost_log_manifest()).unwrap(),
+            serde_json::to_string(&built(8).cost_log_manifest()).unwrap()
+        );
+        assert!(off.dsa_context_parallel().is_none());
+        // Per DSA layer group: a second copy of the rank leaves (2 + 31 + 5
+        // per rank) and the 4 collectives; one broadcast for the model.
+        let dsa_groups = on
+            .groups
+            .iter()
+            .filter(|group| matches!(group.attn, Attention::Dsa(_)))
+            .count();
+        assert!(dsa_groups > 0);
+        assert_eq!(
+            on.n_slots,
+            off.n_slots + dsa_groups * (8 * (2 + 31 + 5) + 4) + 1
+        );
+        let kinds: Vec<String> = on
+            .cost_log_manifest()
+            .slots
+            .into_iter()
+            .filter(|slot| slot.name.contains("dsa_cp_"))
+            .map(|slot| format!("{} {}", slot.name.rsplit('.').next().unwrap(), slot.kind))
+            .collect();
+        assert_eq!(kinds.len(), 4 * dsa_groups + 1);
+        assert_eq!(kinds[0], "dsa_cp_prefix_broadcast nccl_broadcast");
+        assert_eq!(
+            kinds[1..5],
+            [
+                "dsa_cp_hidden_scatter row_scatter_gather",
+                "dsa_cp_kv_latent_all_gather row_all_gather",
+                "dsa_cp_kv_indexer_all_gather row_all_gather",
+                "dsa_cp_output_gather row_scatter_gather",
+            ]
+        );
+        // A peer copies the DSA parts only.
+        let facts = on.dsa_context_parallel().unwrap();
+        assert_eq!(facts.ranks, 8);
+        let parts: Vec<&str> = facts
+            .copy_layout
+            .parts
+            .iter()
+            .map(|part| part.name)
+            .collect();
+        assert_eq!(parts, ["mla", "indexer", "kpool_tail"]);
+        assert_eq!(facts.copy_layout.per_token_bytes(), 11 * (512 + 33));
+    }
+
+    #[test]
+    fn a_context_parallel_chunk_moves_only_its_dsa_and_totals_its_traffic() {
+        let decode = |kv_lens: &[u32]| ArchGroupInput {
+            batch_tokens: kv_lens.len() as u32,
+            prefill_tokens: 0,
+            decode_tokens: kv_lens.len() as u32,
+            prefill_chunk_pairs: Vec::new(),
+            decode_kv_lens: kv_lens.to_vec(),
+            total_kv_len: 0,
+        };
+        let mut groups = vec![ArchGroupInput::default(); 4];
+        groups[1] = ArchGroupInput {
+            batch_tokens: 4096 + 64,
+            prefill_tokens: 4096 + 64,
+            decode_tokens: 0,
+            prefill_chunk_pairs: vec![(8192, 4096), (0, 64)],
+            decode_kv_lens: Vec::new(),
+            total_kv_len: 0,
+        };
+        groups[2] = decode(&[5000]);
+        let batch = input(groups);
+        // Split over ranks 0..3: 1000, 1000, 1000, 1096 tokens.
+        let chunk = DsaCpChunk {
+            owner: 1,
+            pair_index: 0,
+            segments: vec![
+                segment(0, 8192, 1000),
+                segment(1, 9192, 1000),
+                segment(2, 10192, 1000),
+                segment(3, 11192, 1096),
+            ],
+            broadcast_prefix_tokens: 8192,
+        };
+        let plain = normalize_input(&batch, &[], 4, 1, 131072, 1, &[]).unwrap();
+        let cp = normalize_input(&batch, &[chunk.clone()], 4, 1, 131072, 1, &[]).unwrap();
+        for rank in 0..4 {
+            // KDA, rows and logits stay on the owner.
+            assert_eq!(cp.ranks[rank].rows, plain.ranks[rank].rows);
+            assert_eq!(cp.ranks[rank].logits_rows, plain.ranks[rank].logits_rows);
+            assert_eq!(
+                cp.ranks[rank].kda.prefill_sequence_lengths,
+                plain.ranks[rank].kda.prefill_sequence_lengths
+            );
+            assert_eq!(
+                cp.ranks[rank].kda.decode_batch_size,
+                plain.ranks[rank].kda.decode_batch_size
+            );
+        }
+        assert_eq!(cp.gathered_tokens, plain.gathered_tokens);
+        // DSA: the owner keeps its other chunk and gains its own segment;
+        // every rank runs its segment beside its own work.
+        assert_eq!(
+            cp.ranks[1].dsa.prefill_chunk_pairs,
+            vec![(0, 64), (9192, 1000)]
+        );
+        assert_eq!(cp.ranks[0].dsa.prefill_chunk_pairs, vec![(8192, 1000)]);
+        assert_eq!(cp.ranks[2].dsa.prefill_chunk_pairs, vec![(10192, 1000)]);
+        assert_eq!(cp.ranks[2].dsa.decode_kv_lens, vec![5000]);
+        assert_eq!(cp.ranks[3].dsa.prefill_chunk_pairs, vec![(11192, 1096)]);
+        // Traffic: the owner exchanges with ranks 0, 2, 3 (peers in rank order).
+        assert_eq!(cp.dsa_cp.owner_peer_rows, vec![(1, vec![1000, 1000, 1096])]);
+        assert_eq!(cp.dsa_cp.latent_rows, vec![1000, 1000, 1000, 1096]);
+        assert_eq!(cp.dsa_cp.indexer_rows, vec![250, 250, 250, 274]);
+        assert!(plain.dsa_cp.is_empty());
+
+        // Segments must tile the chunk.
+        let mut gap = chunk.clone();
+        gap.segments[1].prefix += 1;
+        assert!(normalize_input(&batch, &[gap], 4, 1, 131072, 1, &[]).is_err());
+        let mut short = chunk.clone();
+        short.segments.pop();
+        assert!(normalize_input(&batch, &[short], 4, 1, 131072, 1, &[]).is_err());
+        let mut missing = chunk;
+        missing.pair_index = 2;
+        assert!(normalize_input(&batch, &[missing], 4, 1, 131072, 1, &[]).is_err());
     }
 }

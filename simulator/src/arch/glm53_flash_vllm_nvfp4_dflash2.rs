@@ -48,8 +48,8 @@
 //! beside the KDA state, not per context token.
 
 use crate::arch::contract::{
-    ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel,
-    UnifiedArchInput,
+    ArchGroupInput, DsaCpFacts, IterwiseUnifiedModel, SpeculativeArchInput,
+    SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
     Glm53FlashDpAttnEpConfigs, Glm53FlashDpAttnEpModel,
@@ -302,7 +302,8 @@ impl Glm53FlashDflash2Model {
     pub(crate) fn eval_into(&self, input: &SpeculativeArchInput, ev: &mut Evaluator) {
         self.check_input(input)
             .unwrap_or_else(|reason| panic!("invalid {ARCH_KIND} input: {reason}"));
-        self.target.eval_into(&verify_batch(input), ev);
+        self.target
+            .eval_into(&verify_batch(input), &input.dsa_cp, ev);
         for group in &input.groups {
             let requests = group.decode_requests.len() as u32;
             let committed: u32 = group.decode_requests.iter().map(|d| d.committed_rows).sum();
@@ -407,7 +408,19 @@ impl SpeculativeUnifiedModel for Glm53FlashDflash2Model {
                 return Err(format!("group {index} token counts are inconsistent"));
             }
         }
-        self.target.check_input(&verify_batch(batch))
+        self.target
+            .check_input_with(&verify_batch(batch), &batch.dsa_cp)
+    }
+
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        // A peer holds the target's DSA parts; the draft window stays with
+        // the owner.
+        self.target.dsa_context_parallel()
+    }
+
+    fn dsa_rank_time_ms(&self, prefill_chunk_pairs: &[(u32, u32)], decode_kv_lens: &[u32]) -> f64 {
+        self.target
+            .dsa_rank_time_ms(prefill_chunk_pairs, decode_kv_lens)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
@@ -569,6 +582,7 @@ mod tests {
                 total_kv_len: 6 + 46,
             }],
             tokens_per_source_rank: vec![24],
+            dsa_cp: Vec::new(),
         };
         let target = verify_batch(&input);
         let group = &target.groups[0];

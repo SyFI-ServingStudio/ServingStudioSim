@@ -1518,6 +1518,7 @@ mod tests {
                 total_kv_len: 0,
             }],
             tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
         }
     }
 

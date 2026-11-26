@@ -1,8 +1,12 @@
 //! `op/comm` — collective boundaries composed from several L1 kernels.
 
+mod dsa_cp_exchange;
 mod fixed_exchange;
 mod tp_all_reduce_rms_norm;
 
+pub use dsa_cp_exchange::{
+    indexer_entries, DsaCpExchangeConfig, DsaCpLayerExchange, DsaCpPrefixBroadcast, DsaCpTraffic,
+};
 pub use fixed_exchange::{
     FixedExpertExchange, FixedExpertExchangeConfig, GroupGatherScatter, GroupGatherScatterConfig,
 };
