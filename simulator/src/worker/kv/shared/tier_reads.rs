@@ -271,6 +271,9 @@ pub(crate) struct InboundWriteback {
     pub(crate) tokens: u64,
     /// What it holds in HBM's loading area; `None` unstaged.
     pub(crate) staged: Option<StagedCharge>,
+    /// Into the shared DRAM pool (`writeback_target: shared-pool`), holding
+    /// nothing in this HBM.
+    pub(crate) pooled: bool,
 }
 
 /// Write-backs from a PD decode in flight, by landing time.

@@ -42,6 +42,7 @@ use crate::worker::kv::shared::prefix_cache::{
 use crate::worker::kv::shared::prefix_cache_journal::PrefixCacheJournal;
 use crate::worker::kv::shared::request_ledger::{CrossCharge, RequestLedger};
 use crate::worker::kv::shared::resident_partition::ResidentPartitionState;
+use crate::worker::kv::shared::shared_pool::SharedDramPool;
 use crate::worker::kv::shared::state_retention::Carried;
 use crate::worker::kv::shared::tier_chain::{
     LeavingContext, LoadingQueue, RoundContext, TierBytes, TierChain, TierHit, TierSpec,
@@ -304,6 +305,29 @@ impl HandoffKv for KvCacheStore {
 
     fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
         KvCacheStore::restore_writeback(self, request, current, now);
+    }
+
+    fn start_pool_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        writer_gid: u16,
+        now: Time,
+    ) -> Option<Time> {
+        KvCacheStore::start_pool_writeback(self, partition, request, round, tokens, writer_gid, now)
+    }
+
+    fn invalidate_older_copies(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        session_id: u32,
+        tokens: u64,
+        now: Time,
+    ) {
+        KvCacheStore::invalidate_older_copies(self, partition, request, session_id, tokens, now);
     }
 }
 
@@ -682,6 +706,7 @@ impl TieredPrefixKv for KvCacheStore {
             chain.seed(
                 session_id,
                 self.accounting.resume_positions(hit.tokens, hit.tokens),
+                now,
             );
             reads.note_stored(partition, session_id, hit.tokens);
             reads.note_warm_start(partition, hit.tokens);
@@ -704,7 +729,7 @@ impl TieredPrefixKv for KvCacheStore {
             },
         );
         for context in evicted {
-            chain.take_hbm_eviction(context);
+            chain.take_hbm_eviction(context, now);
         }
         self.log_tier_events(partition, request, now);
     }
@@ -1059,10 +1084,38 @@ impl KvCacheStore {
     /// A tier read moves the states that survive the round as an HBM take
     /// keeps them ([`Self::with_external_decode`]).
     pub(crate) fn with_prefix_tiers(
+        self,
+        specs: &[TierSpec],
+        bytes: TierBytes,
+        options: TierStateOptions,
+    ) -> Self {
+        self.with_tier_chains(specs, bytes, options, None)
+    }
+
+    /// [`Self::with_prefix_tiers`] with the DRAM tier the shared `pool`
+    /// (`shared_pool.rs`): this store's one partition joins it as a member,
+    /// contributing `specs[0]` as its segment, its SSD behind the pool.
+    pub(crate) fn with_pooled_prefix_tiers(
+        self,
+        specs: &[TierSpec],
+        bytes: TierBytes,
+        options: TierStateOptions,
+        pool: &SharedDramPool,
+    ) -> Self {
+        assert_eq!(
+            self.partitions.len(),
+            1,
+            "a shared DRAM pool member is one partition (a pipeline head)"
+        );
+        self.with_tier_chains(specs, bytes, options, Some(pool))
+    }
+
+    fn with_tier_chains(
         mut self,
         specs: &[TierSpec],
         bytes: TierBytes,
         options: TierStateOptions,
+        pool: Option<&SharedDramPool>,
     ) -> Self {
         if !specs.is_empty() {
             let retention = self.accounting.state_retention();
@@ -1073,8 +1126,17 @@ impl KvCacheStore {
                 .map_or(1, PrefixCache::states_added_per_round);
             self.tier_chains = (0..self.partitions.len())
                 .map(|_| {
-                    let mut chain =
-                        TierChain::new(specs, bytes, retention, added_per_round, options);
+                    let mut chain = match pool {
+                        Some(pool) => TierChain::pooled(
+                            specs,
+                            bytes,
+                            retention,
+                            added_per_round,
+                            options,
+                            pool,
+                        ),
+                        None => TierChain::new(specs, bytes, retention, added_per_round, options),
+                    };
                     if logging {
                         chain.record_events();
                     }
@@ -1202,7 +1264,7 @@ impl KvCacheStore {
                 chain.take_area(LoadingQueue::Hbm, staged);
                 let ready = chain.hop(session_id, hit_tokens, staged, now);
                 for context in evicted {
-                    chain.take_hbm_eviction(context);
+                    chain.take_hbm_eviction(context, now);
                 }
                 self.tier_reads
                     .as_mut()
@@ -1446,6 +1508,7 @@ impl KvCacheStore {
                     prompt_end: round.prompt_end,
                     shared: round.shared,
                 },
+                now,
             );
             self.log_tier_events(partition, request, now);
         }
@@ -1708,7 +1771,7 @@ impl KvCacheStore {
         if let (Some(evicted), Some(chain)) =
             (evicted, self.tier_chains.get_mut(partition as usize))
         {
-            chain.take_hbm_eviction(evicted);
+            chain.take_hbm_eviction(evicted, now);
             self.log_tier_events(partition, request, now);
         }
     }
@@ -1772,7 +1835,7 @@ impl KvCacheStore {
         }
         if let Some(unkept) = insert_result.unkept {
             if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
-                chain.take_hbm_eviction(unkept);
+                chain.take_hbm_eviction(unkept, now);
                 self.log_tier_events(partition, request, now);
             }
         }
@@ -1969,12 +2032,15 @@ mod tests {
             Some((1, 300)),
             "SSD is written through"
         );
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 7,
-            positions: kv_store.accounting.resume_positions(300, 300),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        kv_store.tier_chains[0].take_hbm_eviction(
+            LeavingContext {
+                session_id: 7,
+                positions: kv_store.accounting.resume_positions(300, 300),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            },
+            Time::ZERO,
+        );
         assert_eq!(tier_hit(&kv_store, 7, 300), Some((0, 300)));
         // The next request shares only 200 tokens: DRAM's entry is cut there.
         admit(&mut kv_store, 2, session(7, 200), 50);
@@ -2161,12 +2227,15 @@ mod tests {
         // in DRAM and land in HBM's area; sessions 2 and 3 (5000 each) are
         // only in SSD.
         let mut kv_store = staged_store(&[6_000, 5_000, 5_000], true);
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 1,
-            positions: kv_store.accounting.resume_positions(6_000, 6_000),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        kv_store.tier_chains[0].take_hbm_eviction(
+            LeavingContext {
+                session_id: 1,
+                positions: kv_store.accounting.resume_positions(6_000, 6_000),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            },
+            Time::ZERO,
+        );
         assert!(stage(&mut kv_store, 1, 6_000, Time::ZERO));
         assert!(stage(&mut kv_store, 2, 5_000, Time::ZERO));
         assert!(stage(&mut kv_store, 3, 5_000, Time::ZERO));

@@ -22,6 +22,7 @@ pub use shared::kv_accounting::{KvOverhead, PartCharge, PartPadding, PrefixResum
 pub use shared::kv_cache_report::KvCacheReport;
 pub use shared::phase_switch_kv::PhaseSwitchKvConfig;
 pub use shared::prefix_cache::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
+pub use shared::shared_pool::{SharedDramPool, SharedTierPool};
 pub use shared::state_retention::StateRetention;
 pub use shared::tier_chain::{
     LoadingQueue, StagedCharge, TierBytes, TierSpec, TierStateOptions, TierWrites, DRAM_TIER,
@@ -563,4 +564,37 @@ pub trait HandoffKv: IterWorkerKv {
     /// tiers as the finished round; otherwise (a later round has already
     /// left) it is dropped.
     fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time);
+
+    /// `writeback_target: shared-pool`: put `request`'s finished `round`,
+    /// `tokens` context tokens, into the shared DRAM pool this store's
+    /// partition is a member of, written from the decode rank's comm group
+    /// `writer_gid` at `now` (`TierChain::put_round`): placed and priced by
+    /// the pool, with no hold on this store's HBM. Returns when it lands
+    /// (it is tracked as a write-back, [`Self::take_landed_writebacks`]);
+    /// `None` when it is larger than every segment (nothing is written).
+    fn start_pool_writeback(
+        &mut self,
+        _partition: PartitionId,
+        _request: RequestId,
+        _round: HandBack,
+        _tokens: u64,
+        _writer_gid: u16,
+        _now: Time,
+    ) -> Option<Time> {
+        unreachable!("only a shared DRAM pool member takes a pool write-back")
+    }
+    /// A round of the session of `tokens` context tokens landed in the shared
+    /// pool: drop every shorter copy of the session here (HBM's retained
+    /// prefix) and in the pool and every member's SSD, on behalf of
+    /// `request` at `now`.
+    fn invalidate_older_copies(
+        &mut self,
+        _partition: PartitionId,
+        _request: RequestId,
+        _session_id: u32,
+        _tokens: u64,
+        _now: Time,
+    ) {
+        unreachable!("only a shared DRAM pool member drops copies a pool write-back superseded")
+    }
 }

@@ -1189,12 +1189,15 @@ mod tests {
                 hbm.states_added_per_round(),
                 TierStateOptions::default(),
             );
-            chain.take_hbm_eviction(LeavingContext {
-                session_id: 1,
-                positions: entry.positions,
-                end: entry.end,
-                earlier: entry.earlier.clone(),
-            });
+            chain.take_hbm_eviction(
+                LeavingContext {
+                    session_id: 1,
+                    positions: entry.positions,
+                    end: entry.end,
+                    earlier: entry.earlier.clone(),
+                },
+                Time::ZERO,
+            );
             // The round keeps 2_005 tokens: it resumes from round 1's pass end.
             let hit = chain.lookup(1, 2_005).expect("the tier holds the entry");
             assert_eq!(hit.tokens, 2_000);

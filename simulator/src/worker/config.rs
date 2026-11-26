@@ -177,7 +177,11 @@ pub enum WritebackTarget {
     /// as the session's retained prefix, so the next round there hits its
     /// prompt and outputs.
     StickyPrefill,
-    /// A pool shared by the prefill pipelines. Not implemented (phase 5).
+    /// The prefill pipelines' shared DRAM pool (the deployment's
+    /// `shared_pool`, which must be enabled), through the pipeline that
+    /// prefilled the round; it supersedes the session's shorter copies on
+    /// every pipeline, and the next round reads it from the pool wherever it
+    /// is routed.
     SharedPool,
 }
 
@@ -663,6 +667,31 @@ impl Default for PrefixTierSpec {
 }
 
 impl PrefixTierSpec {
+    /// This spec with its DRAM tier the head's segment of a PD shared DRAM
+    /// pool (`shared_pool`): `segment_gb` per GPU, written as `writes`, at
+    /// this spec's own `dram_tier_gb_per_s` (the host link a private DRAM
+    /// tier would use). Refuses a private DRAM tier: the pool replaces it.
+    pub(crate) fn with_shared_dram(
+        mut self,
+        owner: &str,
+        segment_gb: f64,
+        writes: DramTierWrites,
+    ) -> Result<Self> {
+        ensure!(
+            self.dram_tier_gb == 0.0,
+            "{owner}: shared_pool replaces the prefill worker's DRAM tier; set dram_tier_gb: 0 \
+             (got {})",
+            self.dram_tier_gb
+        );
+        ensure!(
+            segment_gb > 0.0,
+            "{owner}: shared_pool.segment_gb must be positive"
+        );
+        self.dram_tier_gb = segment_gb;
+        self.dram_tier_writes = writes;
+        Ok(self)
+    }
+
     /// Validate the tiers and set them on `config`.
     pub(crate) fn apply(self, owner: &str, config: &mut WorkerConfig) -> Result<()> {
         let (dram_gb, ssd_gb) = (self.dram_tier_gb, self.ssd_tier_gb);
@@ -761,7 +790,7 @@ pub enum DramTierWrites {
     HbmEvictionsExclusive,
 }
 
-const DRAM_TIER_WRITES_CHOICES: [&str; 3] =
+pub(crate) const DRAM_TIER_WRITES_CHOICES: [&str; 3] =
     ["every-context", "hbm-evictions", "hbm-evictions-exclusive"];
 
 /// What the SSD tier is written (`ssd_tier_writes`).
@@ -1757,8 +1786,9 @@ pub enum IterWorkerSel {
         pd_release: Option<PdRelease>,
         /// As the prefill pool of a `pd` deployment, where the decode sends
         /// each finished session round's whole context: `none` (default)
-        /// nowhere, `sticky-prefill` back to this pipeline (see
-        /// [`WritebackTarget`]). Only a `pd` deployment reads it.
+        /// nowhere, `sticky-prefill` back to this pipeline, `shared-pool`
+        /// into the deployment's `shared_pool` (see [`WritebackTarget`]).
+        /// Only a `pd` deployment reads it.
         #[serde(default)]
         #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
         writeback_target: Option<WritebackTarget>,

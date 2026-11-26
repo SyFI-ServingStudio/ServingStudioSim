@@ -36,9 +36,21 @@
 //! follows to that head: it retains the most of the session's prefix, and
 //! failing that the session keeps its replica.
 //!
+//! With a shared DRAM pool ([`PpStagePoolController::with_shared_pool`]) the
+//! heads' DRAM tiers are one cluster-owned tier, so a session's context in
+//! the pool is a hit on every head. The router then scores HBM hits first
+//! (the head retaining the most), then pool hits (the placement policy among
+//! the heads on the node of the segment holding it, all heads on a single
+//! node), then the session's replica, then load. A head's pool write-back
+//! that becomes its session's current context (`WritebackLanded` with
+//! `supersedes`) is sent to every other head as `InvalidateSession`, dropping
+//! their shorter HBM copies; the pool and the SSDs were invalidated at the
+//! landing.
+//!
 //! [`PipelineHeadWorker`]: crate::worker::workers::pipeline::PipelineHeadWorker
 
 use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
+use crate::worker::kv::SharedDramPool;
 use crate::worker::{
     ClusterNetwork, DecodeWriteback, GpuCluster, IterWorker, KvSource, PipelineHeadEvent,
     PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
@@ -126,6 +138,8 @@ where
     stage_events: Vec<PipelineStageEvent>,
     /// PD write-back acknowledgements since the flow last took them.
     writeback_acks: Vec<WritebackAck>,
+    /// The heads' shared DRAM tier, member `r` being replica `r`'s head.
+    shared_pool: Option<SharedDramPool>,
 }
 
 impl<H, S> PpStagePoolController<H, S>
@@ -172,7 +186,22 @@ where
             head_events: Vec::new(),
             stage_events: Vec::new(),
             writeback_acks: Vec::new(),
+            shared_pool: None,
         }
+    }
+
+    /// The heads share `pool` as their DRAM tier, replica `r`'s head being
+    /// its member `r`: attach it to `cluster` with each replica's stage
+    /// groups, for its placement and pricing, and route by its hits.
+    pub fn with_shared_pool(mut self, pool: SharedDramPool, cluster: SharedGpuCluster) -> Self {
+        let groups = self
+            .replicas
+            .iter()
+            .map(|pipeline| Rc::clone(&pipeline.send_groups))
+            .collect();
+        pool.borrow_mut().attach(cluster, groups);
+        self.shared_pool = Some(pool);
+        self
     }
 }
 
@@ -183,8 +212,9 @@ where
 {
     /// Place `request`, whose prompt has `prompt_tokens` tokens to prefill:
     /// on the replica whose head retains the most of the session's prefix,
-    /// else where the session's earlier rounds went, else by the placement
-    /// policy.
+    /// else (with a shared pool holding the session's context) by the
+    /// placement policy among the heads on that context's node, else where
+    /// the session's earlier rounds went, else by the placement policy.
     pub fn admit(&mut self, request: RequestId, prompt_tokens: u64, session_input: SessionInput) {
         let replica = self.choose_replica(prompt_tokens, session_input);
         if let Some(session) = session_input.session_id() {
@@ -202,44 +232,80 @@ where
             .replicas
             .iter()
             .map(|pipeline| pipeline.head.retained_prefix_tokens(session_input));
-        session_affine_worker(retained)
-            .or_else(|| session.and_then(|session| self.session_replica.get(&session).copied()))
+        if let Some(replica) = session_affine_worker(retained) {
+            return replica;
+        }
+        if let Some(replica) = self.pool_hit_replica(prompt_tokens, session_input) {
+            return replica;
+        }
+        session
+            .and_then(|session| self.session_replica.get(&session).copied())
             .unwrap_or_else(|| self.place(prompt_tokens))
     }
 
+    /// With a shared pool holding a context the session's prompt resumes
+    /// from: the placement policy's pick among the heads on its segment's
+    /// node.
+    fn pool_hit_replica(
+        &mut self,
+        prompt_tokens: u64,
+        session_input: SessionInput,
+    ) -> Option<usize> {
+        let pool = self.shared_pool.as_ref()?.borrow();
+        let session = session_input.session_id()?;
+        let node = pool.hit_node(session, u64::from(session_input.declared_prefix_tokens()))?;
+        let on_node: Vec<bool> = (0..self.replicas.len())
+            .map(|member| pool.member_node(member) == node)
+            .collect();
+        drop(pool);
+        Some(self.place_among(prompt_tokens, |replica| on_node[replica]))
+    }
+
     fn place(&mut self, prompt_tokens: u64) -> usize {
+        self.place_among(prompt_tokens, |_| true)
+    }
+
+    /// The placement policy's pick among the replicas `allowed` admits (at
+    /// least one).
+    fn place_among(&mut self, prompt_tokens: u64, allowed: impl Fn(usize) -> bool) -> usize {
+        let replicas = self.replicas.len();
         match self.placement {
-            PpPlacement::LeastQueued => self.least_queued_replica(),
+            PpPlacement::LeastQueued => self.least_queued_replica(allowed),
             PpPlacement::RoundRobin => {
-                let replica = self.rr_next;
-                self.rr_next = (self.rr_next + 1) % self.replicas.len();
+                let replica = (0..replicas)
+                    .map(|step| (self.rr_next + step) % replicas)
+                    .find(|&replica| allowed(replica))
+                    .expect("placement admits a replica");
+                self.rr_next = (replica + 1) % replicas;
                 replica
             }
             PpPlacement::LeastWorkAhead => {
-                let mut ahead = vec![0_u64; self.replicas.len()];
+                let mut ahead = vec![0_u64; replicas];
                 for &(replica, tokens) in self.assigned.values() {
                     ahead[replica] += tokens.min(prompt_tokens);
                 }
                 ahead
                     .iter()
                     .enumerate()
+                    .filter(|&(replica, _)| allowed(replica))
                     .min_by_key(|&(replica, &tokens)| (tokens, replica))
                     .map(|(replica, _)| replica)
-                    .expect("pp has at least one replica")
+                    .expect("placement admits a replica")
             }
         }
     }
 
-    fn least_queued_replica(&self) -> usize {
+    fn least_queued_replica(&self, allowed: impl Fn(usize) -> bool) -> usize {
         self.replicas
             .iter()
             .enumerate()
+            .filter(|&(replica, _)| allowed(replica))
             .min_by_key(|(replica, pipeline)| {
                 let status = pipeline.head.status();
                 (status.queued_requests, status.active_requests, *replica)
             })
             .map(|(replica, _)| replica)
-            .expect("pp has at least one replica")
+            .expect("placement admits a replica")
     }
 
     /// Sweep due workers and route their hand-offs until none emits an event.
@@ -350,15 +416,32 @@ where
                 });
             }
             PipelineHeadEvent::WritebackLanded {
+                worker,
                 req,
                 decode_worker,
                 at,
-                ..
-            } => self.writeback_acks.push(WritebackAck {
-                decode_worker,
-                req,
-                at,
-            }),
+                supersedes,
+            } => {
+                if let Some((session, tokens)) = supersedes {
+                    let (landed_on, _) = self.locate(worker);
+                    for replica in (0..self.replicas.len()).filter(|&r| r != landed_on) {
+                        self.route_to_head(
+                            replica,
+                            PipelineHeadMsg::InvalidateSession {
+                                req,
+                                session,
+                                tokens,
+                                at,
+                            },
+                        );
+                    }
+                }
+                self.writeback_acks.push(WritebackAck {
+                    decode_worker,
+                    req,
+                    at,
+                });
+            }
             PipelineHeadEvent::MicrobatchLaunched { worker, microbatch } => {
                 let (replica, stage) = self.locate(worker);
                 debug_assert_eq!(stage, 0);
@@ -429,6 +512,12 @@ where
                 at,
             }),
         );
+    }
+
+    /// The replica a session's latest round was placed on.
+    #[cfg(test)]
+    pub(crate) fn session_replica(&self, session: u32) -> Option<usize> {
+        self.session_replica.get(&session).copied()
     }
 
     /// Move the write-back acknowledgements since the last call into `acks`.

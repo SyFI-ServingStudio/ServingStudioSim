@@ -143,14 +143,16 @@ pub(crate) fn with_host_tiers(
          state in its host tiers; this one stores none per GPU (full attention)",
         id.0
     );
-    let kv_store = kv_store.with_prefix_tiers(
-        &config.prefix_tiers,
-        tier_bytes,
-        TierStateOptions {
-            compression_ratio: config.tier_state_compression_ratio,
-            anchors_in_place: config.recurrent_state_anchors_in_place,
-        },
-    );
+    let options = TierStateOptions {
+        compression_ratio: config.tier_state_compression_ratio,
+        anchors_in_place: config.recurrent_state_anchors_in_place,
+    };
+    let kv_store = match &config.shared_dram_pool {
+        Some(pool) => {
+            kv_store.with_pooled_prefix_tiers(&config.prefix_tiers, tier_bytes, options, pool)
+        }
+        None => kv_store.with_prefix_tiers(&config.prefix_tiers, tier_bytes, options),
+    };
     let kv_store = if area > 0.0 {
         kv_store.with_loading_area(area)
     } else {
