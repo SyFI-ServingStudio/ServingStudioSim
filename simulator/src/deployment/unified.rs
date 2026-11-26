@@ -1781,6 +1781,7 @@ pools:
             square_cost: Default::default(),
             prefill_delayer: Default::default(),
             phase_switch: Default::default(),
+            dsa_cp: Default::default(),
         }
     }
 

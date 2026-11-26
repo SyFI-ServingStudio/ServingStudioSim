@@ -34,7 +34,7 @@ use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::schema::ParamDef;
 use crate::timing_predict::{PredictGroup, SpeculativePredictGroup};
 use crate::worker::config::{
-    AttnWorkerSel, FfnWorkerSel, ForceScheduleSpec, IterWorkerSel, KvAccountingSpec,
+    AttnWorkerSel, DsaCpSpec, FfnWorkerSel, ForceScheduleSpec, IterWorkerSel, KvAccountingSpec,
     KvAdmissionSpec, MicrobatchBudgetSpec, PhaseSwitchSpec, PrefillDelayerSpec, PrefixTierSpec,
     SquareCostSpec, StateRetentionSpec,
 };
@@ -110,6 +110,7 @@ pub fn list_params() -> Value {
                         ("speculative", SquareCostSpec::PARAMS),
                         ("speculative", PrefillDelayerSpec::PARAMS),
                         ("speculative", PhaseSwitchSpec::PARAMS),
+                        ("speculative", DsaCpSpec::PARAMS),
                         ("pipeline_chunked_prefill", KvAccountingSpec::PARAMS),
                         ("pipeline_chunked_prefill", MicrobatchBudgetSpec::PARAMS),
                         ("pipeline_chunked_prefill", ForceScheduleSpec::PARAMS),

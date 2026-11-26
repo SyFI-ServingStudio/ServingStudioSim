@@ -62,6 +62,7 @@ use crate::worker::shared::back_stash::{BackEntry, BackStash};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
+use super::dsa_placement::{DsaCpConfig, DsaPlacement};
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
@@ -167,6 +168,8 @@ pub struct ChunkedPrefillAdmission<
     /// gathers (a phase-switched store); `None`: each prompt prefills on its
     /// partition.
     tp: Option<TpPrefill>,
+    /// DSA context-parallel placement; `None`: every chunk runs on its owner.
+    dsa_cp: Option<DsaPlacement>,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -278,6 +281,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             phase_switch: PhaseSwitchConfig::default(),
             starvation: DecodeStarvation::default(),
             tp: None,
+            dsa_cp: None,
         }
     }
 
@@ -316,11 +320,23 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             phase_switch: self.phase_switch,
             starvation: self.starvation,
             tp: self.tp,
+            dsa_cp: self.dsa_cp,
         }
     }
 }
 
 impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, I> {
+    /// Run the DSA layers of long prefill chunks context-parallel over every
+    /// partition ([`DsaPlacement`]).
+    pub(crate) fn with_dsa_cp(mut self, config: DsaCpConfig) -> Self {
+        assert!(
+            self.tp.is_none(),
+            "DSA context parallel and TP prefill exclude each other"
+        );
+        self.dsa_cp = Some(DsaPlacement::new(config));
+        self
+    }
+
     /// Batch the back pass of a bounded-replay arch through `stash`.
     pub(crate) fn with_back_stash(mut self, stash: BackStash) -> Self {
         self.back = Some(BackBatching {
@@ -1270,6 +1286,9 @@ where
                 }
             }
             kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
+            if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+                dsa_cp.note_scheduled(chunk_partition, candidate);
+            }
             remaining_budget -= chunk_tokens + drafting_slots;
             admitted_prompts += 1;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
@@ -1327,6 +1346,9 @@ where
             }
         }
         kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.note_scheduled(chunk_partition, candidate);
+        }
         (chunk_tokens, chunk_tokens + self.drafting_slots)
     }
 }
@@ -1537,6 +1559,9 @@ where
         }
         self.started_prefills.resize_with(num_partitions, Vec::new);
         batch_plan.reset_decode_participation(num_partitions, true);
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.begin_formation(batch_plan);
+        }
         let has_live_decode = |kv_store: &K| {
             (0..num_partitions as u16).any(|partition| kv_store.has_live_decode(partition))
         };
@@ -1662,6 +1687,10 @@ where
                     now,
                 );
             }
+        }
+
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.place(kv_store, batch_plan, &mut self.started_prefills, now);
         }
 
         let mut had_prefill = false;
@@ -1820,6 +1849,13 @@ where
                     .resolved_prefill_context(request)
                     .remaining_prefill_tokens()
                     == 0;
+                if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+                    let ran_context_parallel = batch_plan
+                        .dsa_cp
+                        .iter()
+                        .any(|planned| planned.request == request);
+                    dsa_cp.complete_chunk(kv_store, request, ran_context_parallel, finished);
+                }
                 {
                     let mut store = context.requests.borrow_mut();
                     let record = &mut store[request];
@@ -1922,6 +1958,9 @@ where
         }
         if let Some(tp) = self.tp.as_mut() {
             tp.cancel(request);
+        }
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.forget(request);
         }
         for (policy, _) in &mut self.partition_policies {
             if policy.remove(request).is_some() {
