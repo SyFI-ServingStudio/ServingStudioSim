@@ -139,6 +139,7 @@ from profiling.kernels import (
     rms_norm,  # noqa: F401
     rms_norm_mxfp8,  # noqa: F401
     row_all_gather,  # noqa: F401
+    row_scatter_gather,  # noqa: F401
     rs_sconv_ag_residual_rms_norm,  # noqa: F401
     scaled_silu,  # noqa: F401
     sconv_qkvr_prep,  # noqa: F401
