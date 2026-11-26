@@ -36,8 +36,20 @@
 //! Stage-to-stage activations and the KV pulls share the cluster, so one
 //! `ClusterNetwork` prices both: NVLink inside a domain, the inter fabric
 //! across domains.
+//!
+//! N independent single-node PD instances side by side are this flow with
+//! two options: a [`CacheAwareRouter`] in front of the pipelines
+//! ([`PpPdFlow::with_router`], `placement: cache-aware`; a request's load
+//! lasts until its decode completes) and node-local hand-offs
+//! ([`PpPdFlow::with_node_handoff`], `network.handoff_scope: node`: a head
+//! hands off only to the decode workers in its NVLink domain). Without them
+//! the flow is one cluster: the heads' own rule places arrivals and any decode
+//! worker takes any hand-off.
 
 use crate::common::{Request, RequestId, SharedRequests, Time, WorkerId};
+
+use super::router::{CacheAwareConfig, CacheAwareRouter};
+use super::PD_DECODE_POOL;
 use crate::worker::kv::SharedDramPool;
 use crate::worker::{
     ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
@@ -65,6 +77,11 @@ where
     handed_off: Vec<PipelineHandoff>,
     decode_events: Vec<PdDecodeEvent>,
     writeback_acks: Vec<WritebackAck>,
+    /// The router in front of the pipelines (`placement: cache-aware`).
+    router: Option<CacheAwareRouter>,
+    /// With node-local hand-offs: per pipeline replica, which decode workers
+    /// share its head's NVLink domain.
+    node_decodes: Option<Vec<Vec<bool>>>,
 }
 
 impl<H, S, WD> PpPdFlow<H, S, WD>
@@ -113,7 +130,61 @@ where
             handed_off: Vec::new(),
             decode_events: Vec::new(),
             writeback_acks: Vec::new(),
+            router: None,
+            node_decodes: None,
         }
+    }
+
+    /// Put a [`CacheAwareRouter`] in front of the pipelines: it, not the
+    /// heads' own rule, places every arrival.
+    pub fn with_router(mut self, config: CacheAwareConfig) -> Self {
+        self.router = Some(CacheAwareRouter::new(
+            self.prefill_pool.num_replicas(),
+            config,
+        ));
+        self
+    }
+
+    /// Hand each request off only to a decode worker in its head's NVLink
+    /// domain. Every head's domain must hold at least one decode worker whose
+    /// GPUs all sit in it.
+    pub fn with_node_handoff(mut self) -> anyhow::Result<Self> {
+        let cluster = self.cluster.borrow();
+        let decodes = self.decode_pool.num_workers();
+        let mut decode_domain: Vec<Option<u16>> = vec![None; decodes];
+        let mut spans = vec![false; decodes];
+        for gpu in &cluster.gpus {
+            if gpu.pool != PD_DECODE_POOL.0 {
+                continue;
+            }
+            let worker = usize::from(gpu.worker_id);
+            match decode_domain[worker] {
+                None => decode_domain[worker] = Some(gpu.nvl_domain),
+                Some(domain) if domain != gpu.nvl_domain => spans[worker] = true,
+                Some(_) => {}
+            }
+        }
+        anyhow::ensure!(
+            !spans.iter().any(|&s| s),
+            "network.handoff_scope: node needs every decode worker inside one NVLink domain"
+        );
+        let mut node_decodes = Vec::with_capacity(self.prefill_pool.num_replicas());
+        for replica in 0..self.prefill_pool.num_replicas() {
+            let domain = cluster.group_domain(self.prefill_pool.head_send_group(replica));
+            let allowed: Vec<bool> = decode_domain
+                .iter()
+                .map(|&d| d.is_some() && d == domain)
+                .collect();
+            anyhow::ensure!(
+                allowed.iter().any(|&a| a),
+                "network.handoff_scope: node: prefill pipeline {replica}'s node (NVLink domain \
+                 {domain:?}) holds no decode worker"
+            );
+            node_decodes.push(allowed);
+        }
+        drop(cluster);
+        self.node_decodes = Some(node_decodes);
+        Ok(self)
     }
 }
 
@@ -128,7 +199,14 @@ where
         let prompt_tokens = u64::from(req.definition.prompt_tokens);
         let session = req.definition.session;
         self.requests.borrow_mut().insert(req);
-        self.prefill_pool.admit(id, prompt_tokens, session);
+        match self.router.as_mut() {
+            Some(router) => {
+                let replica = router.route(id, prompt_tokens, session);
+                self.prefill_pool
+                    .admit_to(replica, id, prompt_tokens, session);
+            }
+            None => self.prefill_pool.admit(id, prompt_tokens, session),
+        }
     }
 
     fn tick(&mut self, now: Time) -> Vec<OrchAction> {
@@ -137,12 +215,20 @@ where
         self.prefill_pool
             .tick_collect(now, &mut self.completed, &mut self.handed_off);
         for handoff in self.handed_off.drain(..) {
-            self.decode_pool.admit_msg(PdDecodeMsg::Handoff {
+            let head = handoff.head;
+            let msg = PdDecodeMsg::Handoff {
                 req: handoff.req,
                 source: handoff.source,
                 tokens: handoff.kv_tokens,
-                prefill_worker: handoff.head,
-            });
+                prefill_worker: head,
+            };
+            match &self.node_decodes {
+                Some(node_decodes) => {
+                    let allowed = &node_decodes[self.prefill_pool.replica_of(head)];
+                    self.decode_pool.admit_msg_among(msg, allowed);
+                }
+                None => self.decode_pool.admit_msg(msg),
+            }
         }
         // Write-backs the heads took in: the decodes holding them free them
         // in this tick.
@@ -157,6 +243,11 @@ where
                 },
             );
         }
+        if let Some(router) = self.router.as_mut() {
+            for &req in &self.completed {
+                router.complete(req);
+            }
+        }
         let mut actions: Vec<OrchAction> = self
             .completed
             .drain(..)
@@ -167,6 +258,9 @@ where
         for event in self.decode_events.drain(..) {
             match event {
                 PdDecodeEvent::RequestComplete { req, .. } => {
+                    if let Some(router) = self.router.as_mut() {
+                        router.complete(req);
+                    }
                     actions.push(OrchAction::Complete { req });
                 }
                 // The hand-off named its pipeline's head, which holds the
@@ -262,6 +356,25 @@ mod tests {
         replicas: u16,
         pool: Option<TestPool>,
     ) -> (Flow2, SharedRequests) {
+        build_flow_on(
+            release,
+            writeback,
+            replicas,
+            pool,
+            1,
+            CostSource::analytic(100.0).into(),
+        )
+    }
+
+    /// [`build_flow_pooled`] with `decode_workers` decode workers on `network`.
+    fn build_flow_on(
+        release: PdRelease,
+        writeback: bool,
+        replicas: u16,
+        pool: Option<TestPool>,
+        decode_workers: u16,
+        network: ClusterNetwork,
+    ) -> (Flow2, SharedRequests) {
         let shared_pool = pool.map(|_| SharedTierPool::shared());
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let model = Arc::new(FakeModel::for_ms(1.0));
@@ -350,11 +463,11 @@ mod tests {
             },
             &SimpleDpPoolConfig {
                 pool: PoolId(1),
-                num_workers: 1,
+                num_workers: decode_workers,
                 placement: DpPlacementPolicy::RoundRobin,
             },
             &decode_factory,
-            CostSource::analytic(100.0),
+            network,
             shared_pool,
         );
         (flow, store)
@@ -607,5 +720,80 @@ mod tests {
         let (flow, _store) = build_flow(PdRelease::Retain);
         // Two one-GPU stages, then the decode worker's two ranks.
         assert_eq!(flow.cluster().borrow().num_gpus(), 4);
+    }
+    /// Two pipelines and two decode workers, pipeline `i` and decode `i` on
+    /// node `i`, on a cluster with NO inter-node curve: any byte crossing
+    /// nodes panics. Pipeline GPUs 0-3 (two 2-stage pipelines), then the two
+    /// 2-rank decode workers' GPUs 4-7.
+    fn two_node_flow() -> (Flow2, SharedRequests) {
+        let network = ClusterNetwork::within_domain(CostSource::analytic(100.0)).with_placement(
+            crate::worker::NvlPlacement::Explicit(vec![0, 0, 1, 1, 0, 0, 1, 1]),
+        );
+        build_flow_on(PdRelease::Retain, true, 2, None, 2, network)
+    }
+
+    /// Standalone requests 0..n, each arriving once the previous completed:
+    /// every one is placed on the (idle) pipeline 0, while round-robin decode
+    /// placement alternates between the two decode workers.
+    fn run_one_by_one(flow: &mut Flow2, n: u32) {
+        let mut completed = 0;
+        let mut sent = 0;
+        for step in 0..20_000u64 {
+            let now = Time::from_ms(step as f64 * 0.1);
+            if sent < n && completed == sent as usize {
+                let mut request = round(sent, 32, 0, now);
+                request.definition.session = SessionInput::Standalone;
+                flow.on_arrival(request);
+                sent += 1;
+            }
+            completed += flow.tick(now).len();
+        }
+        assert_eq!(completed, n as usize);
+    }
+
+    #[test]
+    fn node_handoff_keeps_every_transfer_inside_its_node() {
+        // Pipeline 0 hands both requests to the decode on its node; each pull
+        // and write-back stays there (a crossing would panic on the
+        // inter-less cluster).
+        let (flow, _store) = two_node_flow();
+        let mut flow = flow.with_node_handoff().expect("each node holds a decode");
+        run_one_by_one(&mut flow, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "inter-domain transfer")]
+    fn without_node_handoff_a_pull_crosses_nodes() {
+        // The control: round-robin decode placement sends pipeline 0's second
+        // hand-off to the decode on node 1.
+        let (mut flow, _store) = two_node_flow();
+        run_one_by_one(&mut flow, 2);
+    }
+
+    #[test]
+    fn the_router_places_sessions_and_balances_load() {
+        // A cache-aware router in front of two pipelines: two standalone
+        // requests go to the least-loaded pipeline in turn, and all complete.
+        let (flow, _store) = two_node_flow();
+        let mut flow = flow
+            .with_router(CacheAwareConfig::default())
+            .with_node_handoff()
+            .expect("each node holds a decode");
+        let mut a = round(0, 32, 0, Time::ZERO);
+        a.definition.session = SessionInput::Standalone;
+        let mut b = round(1, 32, 0, Time::ZERO);
+        b.definition.session = SessionInput::Standalone;
+        flow.on_arrival(a);
+        flow.on_arrival(b);
+        let router = flow.router.as_ref().expect("a router");
+        assert_eq!(router.instance_of(RequestId(0)), Some(0));
+        assert_eq!(router.instance_of(RequestId(1)), Some(1));
+        let mut completed = 0;
+        for step in 0..4_000u64 {
+            completed += flow.tick(Time::from_ms(step as f64 * 0.1)).len();
+        }
+        assert_eq!(completed, 2);
+        let router = flow.router.as_ref().expect("a router");
+        assert_eq!(router.instance_of(RequestId(0)), None, "completion unloads");
     }
 }

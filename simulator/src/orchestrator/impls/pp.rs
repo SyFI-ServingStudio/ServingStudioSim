@@ -217,6 +217,18 @@ where
     /// the session's earlier rounds went, else by the placement policy.
     pub fn admit(&mut self, request: RequestId, prompt_tokens: u64, session_input: SessionInput) {
         let replica = self.choose_replica(prompt_tokens, session_input);
+        self.admit_to(replica, request, prompt_tokens, session_input);
+    }
+
+    /// Admit `request` on `replica`, chosen by a router in front of the
+    /// pipelines instead of [`Self::admit`]'s rule.
+    pub fn admit_to(
+        &mut self,
+        replica: usize,
+        request: RequestId,
+        prompt_tokens: u64,
+        session_input: SessionInput,
+    ) {
         if let Some(session) = session_input.session_id() {
             self.session_replica.insert(session, replica);
         }
@@ -523,6 +535,21 @@ where
     /// Move the write-back acknowledgements since the last call into `acks`.
     pub fn take_writeback_acks(&mut self, acks: &mut Vec<WritebackAck>) {
         acks.append(&mut self.writeback_acks);
+    }
+
+    /// The number of pipelines.
+    pub fn num_replicas(&self) -> usize {
+        self.replicas.len()
+    }
+
+    /// The pipeline replica a head or stage worker belongs to.
+    pub fn replica_of(&self, worker: WorkerId) -> usize {
+        self.locate(worker).0
+    }
+
+    /// Replica `replica`'s head (stage 0) send group.
+    pub fn head_send_group(&self, replica: usize) -> u16 {
+        self.replicas[replica].send_groups[0]
     }
 
     /// `(replica, stage)` of a worker id.

@@ -105,6 +105,10 @@ impl Deployment for PpDeployment {
             PlacementPolicy::LeastQueued => PpPlacement::LeastQueued,
             PlacementPolicy::RoundRobin => PpPlacement::RoundRobin,
             PlacementPolicy::LeastWorkAhead => PpPlacement::LeastWorkAhead,
+            PlacementPolicy::CacheAware => anyhow::bail!(
+                "pp: placement cache-aware is implemented for unified replicas and a pd \
+                 pipeline prefill pool"
+            ),
         };
         let model_spec = g.arch.model();
         let _scope =

@@ -31,9 +31,20 @@ pub enum PlacementPolicy {
     /// this request under shortest-remaining-first: each outstanding prompt
     /// counts up to this request's own size.
     LeastWorkAhead,
+    /// A cache-aware router in front of independent instances (vllm-router /
+    /// sglang-router `cache_aware`, `orchestrator::impls::router`): the
+    /// instance the session's routed history points to when it matches enough
+    /// of the input and loads are balanced, else the least-loaded instance.
+    /// `unified` replicas and a `pd` pipeline prefill pool only.
+    CacheAware,
 }
 
-const PLACEMENT_CHOICES: [&str; 3] = ["least-queued", "round-robin", "least-work-ahead"];
+const PLACEMENT_CHOICES: [&str; 4] = [
+    "least-queued",
+    "round-robin",
+    "least-work-ahead",
+    "cache-aware",
+];
 
 /// One pool: a placement policy plus one-or-more homogeneous groups.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]

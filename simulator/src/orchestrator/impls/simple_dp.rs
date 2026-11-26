@@ -3,6 +3,8 @@
 //! the deployment is tiny, but stay two structs (L6 design.md §「simple DP」).
 
 use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
+
+use super::router::{CacheAwareConfig, CacheAwareRouter};
 use crate::worker::{CostSource, GpuCluster, IterWorker, SharedGpuCluster, WorkerEventCommon};
 
 use super::super::{Flow, OrchAction, WorkerFactory};
@@ -19,6 +21,9 @@ const NO_WAKEUP_TIME: Time = Time::from_ns(u64::MAX);
 pub enum DpPlacementPolicy {
     LeastQueued,
     RoundRobin,
+    /// A [`CacheAwareRouter`] the flow holds in front of the workers (each a
+    /// whole serving instance); the pool itself is then only told where.
+    CacheAware(CacheAwareConfig),
 }
 
 /// Session-affine placement, the pool-level form of the in-worker rule
@@ -26,7 +31,9 @@ pub enum DpPlacementPolicy {
 /// a session whose prefix KV is retained on some worker must go back to the
 /// worker retaining the most of it (ties to the lower index). `None` (a cold,
 /// standalone or fully evicted session) leaves the choice to the load policy.
-pub(crate) fn session_affine_worker(retained_tokens: impl IntoIterator<Item = u32>) -> Option<usize> {
+pub(crate) fn session_affine_worker(
+    retained_tokens: impl IntoIterator<Item = u32>,
+) -> Option<usize> {
     let mut best = None;
     let mut best_tokens = 0;
     for (idx, tokens) in retained_tokens.into_iter().enumerate() {
@@ -108,6 +115,44 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
         }
     }
 
+    /// [`Self::admit_msg`] restricted to the workers `allowed` marks (at least
+    /// one): the placement policy's pick among them. A PD flow whose prefill
+    /// heads hand off only inside their node passes that node's workers.
+    pub fn admit_msg_among(&mut self, msg: W::Msg, allowed: &[bool]) {
+        assert_eq!(allowed.len(), self.workers.len(), "one flag per worker");
+        let idx = match self.placement {
+            DpPlacementPolicy::RoundRobin => {
+                let workers = self.workers.len();
+                let idx = (0..workers)
+                    .map(|step| (self.rr_next + step) % workers)
+                    .find(|&idx| allowed[idx])
+                    .expect("at least one allowed worker");
+                self.rr_next = (idx + 1) % workers;
+                idx
+            }
+            DpPlacementPolicy::LeastQueued | DpPlacementPolicy::CacheAware(_) => self
+                .workers
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| allowed[idx])
+                .min_by_key(|(idx, w)| {
+                    let s = w.status();
+                    (s.queued_requests, s.active_requests, *idx)
+                })
+                .map(|(idx, _)| idx)
+                .expect("at least one allowed worker"),
+        };
+        self.workers[idx].enqueue(msg);
+        if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
+            self.worker_wakeup_times[idx] = Time::ZERO;
+        }
+    }
+
+    /// The number of workers in the pool.
+    pub fn num_workers(&self) -> usize {
+        self.workers.len()
+    }
+
     /// Route `msg` to a *specific* worker (bypasses placement). Used for
     /// targeted acks like PD's `ReleaseKv`, where the message must reach the
     /// exact worker that holds the addressed request's KV. Panics if
@@ -125,6 +170,9 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
         match self.placement {
             DpPlacementPolicy::LeastQueued => self.choose_least_queued_idx(),
             DpPlacementPolicy::RoundRobin => self.choose_round_robin_idx(),
+            DpPlacementPolicy::CacheAware(_) => {
+                unreachable!("a cache-aware pool is placed by its flow's router")
+            }
         }
     }
 
@@ -191,7 +239,10 @@ where
     /// policy. Workers that retain nothing across requests report 0 and keep
     /// the plain load policy.
     pub fn admit_session(&mut self, rid: RequestId, session: SessionInput) {
-        let retained = self.workers.iter().map(|w| w.retained_prefix_tokens(session));
+        let retained = self
+            .workers
+            .iter()
+            .map(|w| w.retained_prefix_tokens(session));
         let idx = session_affine_worker(retained).unwrap_or_else(|| self.choose_worker_idx());
         self.workers[idx].enqueue(W::Msg::from(rid));
         if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
@@ -211,6 +262,8 @@ pub struct SimpleDpFlow<W: IterWorker<Event = WorkerEventCommon>> {
     /// but the ownership shape generalizes to multi-pool (allocate into the
     /// same cluster, ids continue).
     cluster: SharedGpuCluster,
+    /// The router in front of the workers with `placement: cache-aware`.
+    router: Option<CacheAwareRouter>,
     /// Reused per-tick event sink — workers push `WorkerEventCommon`s (a unified
     /// deployment's workers only emit `RequestComplete`) into it during
     /// `tick_collect`, then it is drained here and cleared for the next tick.
@@ -234,10 +287,18 @@ where
             CostSource::analytic(f64::INFINITY),
         )));
         let dp_pool = SimpleDpPoolController::new(&cfg.dp_pool, &factory, &cluster);
+        let router = match cfg.dp_pool.placement {
+            DpPlacementPolicy::CacheAware(config) => Some(CacheAwareRouter::new(
+                usize::from(cfg.dp_pool.num_workers),
+                config,
+            )),
+            DpPlacementPolicy::LeastQueued | DpPlacementPolicy::RoundRobin => None,
+        };
         Self {
             requests,
             dp_pool,
             cluster,
+            router,
             events: Vec::new(),
         }
     }
@@ -250,8 +311,16 @@ where
 {
     fn on_arrival(&mut self, req: Request) {
         let (rid, session) = (req.core.id, req.definition.session);
+        let prompt_tokens = u64::from(req.definition.prompt_tokens);
         self.requests.borrow_mut().insert(req);
-        self.dp_pool.admit_session(rid, session);
+        match self.router.as_mut() {
+            Some(router) => {
+                let worker = router.route(rid, prompt_tokens, session);
+                self.dp_pool
+                    .route_msg_to(WorkerId(worker as u16), W::Msg::from(rid));
+            }
+            None => self.dp_pool.admit_session(rid, session),
+        }
     }
 
     fn tick(&mut self, now: Time) -> Vec<OrchAction> {
@@ -261,6 +330,9 @@ where
         let mut actions = Vec::new();
         for ev in events.drain(..) {
             let WorkerEventCommon::RequestComplete { req, .. } = ev;
+            if let Some(router) = self.router.as_mut() {
+                router.complete(req);
+            }
             actions.push(OrchAction::Complete { req });
         }
         self.events = events;

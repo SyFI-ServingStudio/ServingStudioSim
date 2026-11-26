@@ -50,7 +50,19 @@
 //! was built for, with each side's links capped by the NICs of the domains it
 //! spans. A deployment that fits one domain builds no inter curve
 //! ([`ClusterNetwork::within_domain`]). Each `gpu_cluster` log row records the
-//! chosen source's fabric.
+//! chosen source's fabric. A group keeps separate send/recv free-times for the
+//! two hops: its NVLink ports and its NICs are different engines, so an
+//! inter-node KV pull does not delay the same GPUs' NVLink traffic (a
+//! pipeline's stage activations). With one NIC per GPU (the default; B200 and
+//! H200 nodes carry one 400G CX-7 per GPU) a group's inter links are its own
+//! GPUs' NICs, so per-group NIC state is per-GPU NIC state.
+//!
+//! Inter-node proxy: a GPU type with no measured `p2p_inter` rows can price
+//! its inter-domain link on another GPU's measured curve
+//! ([`ClusterNetwork::profiled`]'s `inter_gpu`, config
+//! `network.inter_profile_gpu`). It is explicit, never a silent rename: the
+//! source is [`CostSource::ProxyKernel`] and its log rows read
+//! `<fabric>@<proxy gpu>`.
 //!
 //! Send/recv coupling: the two legs share a single `start` time =
 //! `max(now, all src.send_free, all dst.recv_free)`. A receiver cannot start
@@ -111,6 +123,16 @@ pub struct GpuInfo {
 /// bridge-free fallback.
 pub enum CostSource {
     Kernel(P2pInterKernel),
+    /// The profiled inter-node p2p curve of ANOTHER GPU type, standing in for
+    /// a GPU whose inter-node link was never measured (`network.inter_profile_gpu`).
+    /// Priced exactly as [`CostSource::Kernel`]; the transfer log's `fabric`
+    /// column reads `<fabric>@<proxy gpu>` (e.g. `infiniband@NVIDIA H200`) so
+    /// every proxied row says where its curve came from.
+    ProxyKernel {
+        kernel: P2pInterKernel,
+        /// `<fabric>@<gpu_name>`, built once (leaked: one per cluster build).
+        label: &'static str,
+    },
     IntraKernel(P2pIntraKernel),
     /// `fabric` only labels the `gpu_cluster` log row (`analytic` when `None`).
     Analytic {
@@ -141,6 +163,7 @@ impl CostSource {
     fn fabric_label(&self) -> &'static str {
         match self {
             CostSource::Kernel(k) => k.config.fabric.as_str(),
+            CostSource::ProxyKernel { label, .. } => label,
             CostSource::IntraKernel(k) => k.config.fabric.as_str(),
             CostSource::Analytic { fabric, .. } => fabric.map_or("analytic", Fabric::as_str),
         }
@@ -149,7 +172,7 @@ impl CostSource {
     /// Time for one link to carry `message_size_bytes`.
     fn link_time(&self, message_size_bytes: u64) -> Time {
         match self {
-            CostSource::Kernel(k) => {
+            CostSource::Kernel(k) | CostSource::ProxyKernel { kernel: k, .. } => {
                 let leaf = k.eval(&P2pInterKernelInput { message_size_bytes });
                 Time::from_ms(leaf.m.time_ms.max(0.0) as f64)
             }
@@ -172,7 +195,7 @@ impl CostSource {
     fn latency(&self) -> Time {
         match self {
             CostSource::Analytic { .. } => Time::ZERO,
-            CostSource::Kernel(_) | CostSource::IntraKernel(_) => {
+            CostSource::Kernel(_) | CostSource::ProxyKernel { .. } | CostSource::IntraKernel(_) => {
                 // 2^10 = the p2p sweep floor (see p2p_inter.rs / p2p_intra.rs
                 // sweep_grid).
                 let b0 = 1024u64;
@@ -290,24 +313,41 @@ impl ClusterNetwork {
     /// The profiled pair for `gpu_name`: the NVLink `p2p_intra` curve and the
     /// `p2p_inter` curve over `inter_fabric` (infiniband for today's PD), both on
     /// the `nccl` backend, under one kernel `name`.
+    ///
+    /// `inter_gpu` names the GPU type whose measured `p2p_inter` rows price the
+    /// inter-domain link. `None` (or `gpu_name` itself) is the deployment's own
+    /// GPU; another name is an explicit proxy (a GPU type whose nodes carry the
+    /// same NICs but whose inter-node link was never measured), priced on that
+    /// GPU's curve and labelled `<fabric>@<inter_gpu>` in the transfer log. The
+    /// NVLink curve is always `gpu_name`'s.
     pub fn profiled(
         name: &str,
         gpu_name: &str,
         inter_fabric: Fabric,
+        inter_gpu: Option<&str>,
         bridge: &PerfApiBridge,
     ) -> anyhow::Result<Self> {
         let intra = Self::profiled_intra(name, gpu_name, bridge)?;
+        let proxy = inter_gpu.filter(|proxy| *proxy != gpu_name);
+        let curve_gpu = proxy.unwrap_or(gpu_name);
         let inter = P2pInterKernel::build(
             name.to_string(),
             P2pInterKernelConfig {
                 backends: vec!["nccl"],
-                gpu_name: gpu_name.to_string(),
+                gpu_name: curve_gpu.to_string(),
                 fabric: inter_fabric,
             },
             bridge,
         )
-        .with_context(|| format!("building p2p_inter kernel {name} on {gpu_name}"))?;
-        Ok(Self::by_domain(intra, CostSource::Kernel(inter)))
+        .with_context(|| format!("building p2p_inter kernel {name} on {curve_gpu}"))?;
+        let inter = match proxy {
+            None => CostSource::Kernel(inter),
+            Some(proxy) => CostSource::ProxyKernel {
+                kernel: inter,
+                label: Box::leak(format!("{}@{proxy}", inter_fabric.as_str()).into_boxed_str()),
+            },
+        };
+        Ok(Self::by_domain(intra, inter))
     }
 
     /// [`Self::within_domain`] on the profiled NVLink `p2p_intra` curve.
@@ -382,10 +422,14 @@ struct CommGroup {
     base: u16,
     /// Number of GPUs = link count for aggregate-bandwidth math.
     count: u16,
-    /// Earliest time this group's send streams are idle.
-    send_free: Time,
-    /// Earliest time this group's recv streams are idle.
-    recv_free: Time,
+    /// Earliest time this group's send streams are idle, per [`Hop`]: the
+    /// NVLink ports (`Intra`) and the NICs (`Inter`) are separate engines, so
+    /// an inter-node pull does not hold the group's NVLink sends (stage
+    /// activations) and vice versa. A uniform or single-domain cluster routes
+    /// every transfer as `Intra`, so only slot 0 is ever used there.
+    send_free: [Time; 2],
+    /// Earliest time this group's recv streams are idle, per [`Hop`].
+    recv_free: [Time; 2],
     /// The worker that owns this group, supplied at registration. Lets
     /// `submit_transfer` resolve *both* endpoints of a transfer (sender = the
     /// `send_gid` group's owner, receiver = the `recv_gid` group's) into the
@@ -657,8 +701,8 @@ impl GpuCluster {
         self.groups.push(CommGroup {
             base,
             count,
-            send_free: Time::ZERO,
-            recv_free: Time::ZERO,
+            send_free: [Time::ZERO; 2],
+            recv_free: [Time::ZERO; 2],
             owner_pool_tag: pool_tag,
             owner_worker_id: worker_id,
             nvl_domain,
@@ -761,10 +805,11 @@ impl GpuCluster {
         // Slower side bounds the collective; faster side is held throttled at
         // the bottleneck pace, so both links stay busy for the same window.
         let transfer_dur = send_dur.max(recv_dur);
-        let start = now.max(s.send_free).max(r.recv_free);
+        let h = hop as usize;
+        let start = now.max(s.send_free[h]).max(r.recv_free[h]);
         let end = start + transfer_dur;
-        self.groups[send_gid as usize].send_free = end;
-        self.groups[recv_gid as usize].recv_free = end;
+        self.groups[send_gid as usize].send_free[h] = end;
+        self.groups[recv_gid as usize].recv_free[h] = end;
         // Record the on-wire window (incl. queueing) with both endpoints resolved
         // from the two groups' owners. A logging failure warns but never aborts
         // the transfer — the timing above is already committed.
@@ -856,20 +901,23 @@ impl GpuCluster {
         // per source. α itself is the precomputed per-hop latency.
         let mut live: Vec<(u16, u64, u16, Time, &'static str)> = Vec::with_capacity(sources.len());
         let mut total_bytes: u64 = 0;
-        let mut start = now.max(r.recv_free);
+        // Each sender's link (its hop's free-time) must be idle; the receiver's
+        // is added once its hop is known.
+        let mut start = now;
         // The receiver drains over the inter hop when any source is off-domain
         // (those bytes arrive through its NICs); otherwise over the intra hop.
         let mut recv_hop = Hop::Intra;
         let mut recv_links = r.count;
         let mut alpha = Time::ZERO;
+        let mut send_hops: Vec<Hop> = Vec::with_capacity(sources.len());
         for &(sg, bytes) in sources {
             let s = self.groups[sg as usize];
             if bytes == 0 || s.count == 0 {
                 continue;
             }
-            start = start.max(s.send_free);
             total_bytes += bytes;
             let (hop, send_links, hop_recv_links) = self.route(&s, &r);
+            start = start.max(s.send_free[hop as usize]);
             if hop == Hop::Inter && recv_hop == Hop::Intra {
                 recv_hop = Hop::Inter;
                 recv_links = hop_recv_links;
@@ -881,10 +929,12 @@ impl GpuCluster {
             let xfer =
                 Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
             live.push((sg, bytes, s.count, xfer, cost.fabric_label()));
+            send_hops.push(hop);
         }
         if live.is_empty() {
             return now;
         }
+        let start = start.max(r.recv_free[recv_hop as usize]);
         // Senders push in parallel: the send-side bound is the slowest single
         // sender's transmission slice (each over its own links), NOT the sum.
         let mut send_xfer_max = Time::ZERO;
@@ -903,10 +953,10 @@ impl GpuCluster {
         // Bookkeeping: each sender frees after its own transmission slice (no
         // latency, no coupling to the collective); the receiver is busy until
         // every byte lands (preserves the "recv_free tracks resident time" rule).
-        for &(sg, _, _, xfer, _) in &live {
-            self.groups[sg as usize].send_free = start + xfer;
+        for (&(sg, _, _, xfer, _), &hop) in live.iter().zip(&send_hops) {
+            self.groups[sg as usize].send_free[hop as usize] = start + xfer;
         }
-        self.groups[recv_gid as usize].recv_free = arrival;
+        self.groups[recv_gid as usize].recv_free[recv_hop as usize] = arrival;
         // One log row per source over the shared window (resolved endpoints).
         if self.logger.is_some() {
             for &(sg, bytes, count, xfer, fabric) in &live {
@@ -973,20 +1023,21 @@ impl GpuCluster {
         let mut live: Vec<(u16, u64, u16, Time, &'static str)> =
             Vec::with_capacity(destinations.len());
         let mut total_bytes: u64 = 0;
-        let mut start = now.max(s.send_free);
+        let mut start = now;
         // The sender drains over the inter hop when any destination is
         // off-domain; otherwise over the intra hop.
         let mut send_hop = Hop::Intra;
         let mut send_links = s.count;
         let mut alpha = Time::ZERO;
+        let mut recv_hops: Vec<Hop> = Vec::with_capacity(destinations.len());
         for &(rg, bytes) in destinations {
             let r = self.groups[rg as usize];
             if bytes == 0 || r.count == 0 {
                 continue;
             }
-            start = start.max(r.recv_free);
             total_bytes += bytes;
             let (hop, hop_send_links, recv_links) = self.route(&s, &r);
+            start = start.max(r.recv_free[hop as usize]);
             if hop == Hop::Inter && send_hop == Hop::Intra {
                 send_hop = Hop::Inter;
                 send_links = hop_send_links;
@@ -998,10 +1049,12 @@ impl GpuCluster {
             let xfer =
                 Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
             live.push((rg, bytes, r.count, xfer, cost.fabric_label()));
+            recv_hops.push(hop);
         }
         if live.is_empty() {
             return now;
         }
+        let start = start.max(s.send_free[send_hop as usize]);
         let recv_xfer_max = live
             .iter()
             .map(|&(_, _, _, xfer, _)| xfer)
@@ -1013,9 +1066,9 @@ impl GpuCluster {
             .max(0.0),
         );
         let arrival = start + alpha + send_xfer.max(recv_xfer_max);
-        self.groups[send_gid as usize].send_free = arrival;
-        for &(rg, _, _, xfer, _) in &live {
-            self.groups[rg as usize].recv_free = start + alpha + xfer;
+        self.groups[send_gid as usize].send_free[send_hop as usize] = arrival;
+        for (&(rg, _, _, xfer, _), &hop) in live.iter().zip(&recv_hops) {
+            self.groups[rg as usize].recv_free[hop as usize] = start + alpha + xfer;
         }
         if self.logger.is_some() {
             for &(rg, bytes, count, _, fabric) in &live {
@@ -1364,10 +1417,11 @@ mod tests {
             "intra {}",
             intra.as_ms()
         );
-        // Cross domain (a is free again from t=0.1): 1 MB / 1 GB/s = 1 ms.
+        // Cross domain on a's NICs, which the NVLink send did not occupy:
+        // 1 MB / 1 GB/s = 1 ms from t=0.
         let inter = xfer(&mut c, Time::ZERO, a, d, bytes);
         assert!(
-            (inter.as_ms() - 1.1).abs() < 1e-9,
+            (inter.as_ms() - 1.0).abs() < 1e-9,
             "inter {}",
             inter.as_ms()
         );
@@ -1484,5 +1538,37 @@ mod tests {
         assert_eq!(fabric.len(), 2);
         assert_eq!(fabric.value(0), "nvlink");
         assert_eq!(fabric.value(1), "roce");
+    }
+    #[test]
+    fn nvlink_and_nic_queues_are_independent() {
+        // A long inter-domain send from `a` must not delay `a`'s NVLink send to
+        // a same-domain peer started at the same time, and vice versa.
+        let mut c = fabric_cluster(by_domain());
+        c.allocate(0, 0, 16, "NVIDIA B200", "x");
+        let a = reg(&mut c, 0, 1); // domain 0
+        let near = reg(&mut c, 1, 1); // domain 0
+        let far = reg(&mut c, 8, 1); // domain 1
+
+        // Inter at 1 GB/s: 10 MB = 10 ms.
+        let inter = xfer(&mut c, Time::ZERO, a, far, 10_000_000);
+        assert!(
+            (inter.as_ms() - 10.0).abs() < 1e-9,
+            "inter {}",
+            inter.as_ms()
+        );
+        // Intra at 10 GB/s: 1 MB = 0.1 ms, starting at 0, not after 10 ms.
+        let intra = xfer(&mut c, Time::ZERO, a, near, 1_000_000);
+        assert!(
+            (intra.as_ms() - 0.1).abs() < 1e-9,
+            "intra {}",
+            intra.as_ms()
+        );
+        // A second inter send from `a` still queues behind the first.
+        let inter2 = xfer(&mut c, Time::ZERO, a, far, 1_000_000);
+        assert!(
+            (inter2.as_ms() - 11.0).abs() < 1e-9,
+            "inter2 {}",
+            inter2.as_ms()
+        );
     }
 }
