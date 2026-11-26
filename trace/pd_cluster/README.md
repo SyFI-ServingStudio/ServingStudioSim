@@ -62,3 +62,15 @@ do not carry over: on colocated DP8 every cap from 500 up is deep overload (stea
 sits where the active sessions' prefixes stop fitting the KV cache and the prefix hit rate collapses (full: c200
 hit 0.96, c300 0.06; prefill-only: c400 0.95, c450 0.16). The preset sweeps bracket that knee and extend above it
 for deployments with more KV.
+
+### Clipped and repeated (`v31pd_wait60_spec.csv`, `v31pd_wait60_r10_spec.csv`)
+
+For saturated closed-loop runs (`arrival_mode: saturated`, `max_concurrency` = live sessions):
+
+- `v31pd_wait60_spec.csv`: `v31pd_preserving.csv` with every tool wait clipped at 60 s (`--max-tool-wait-ms 60000`),
+  so slots do not park in the multi-hour tail of waits.
+- `v31pd_wait60_r10_spec.csv`: the same, x10 (`--repeat 10 --seed 0`): 87,230 sessions, copy k of session s is
+  session k*8723+s, all copies shuffled together with each session's rows contiguous. A saturated run admits session
+  heads in row order, and the source order is not stationary (sessions 0-4999 average 810-924 output tokens/round,
+  5000+ 353-436), so the shuffle keeps the mix flat over the run (each tenth of the file: 577-618 tokens/round). An
+  8-GPU c2048 PD run starts <= ~14k sessions in 3.5 h, so 32 GPUs at the same per-GPU load start <= ~56k.
