@@ -349,8 +349,14 @@ where
                     .commit_resident(request, partition, prompt_kv, remaining);
 
                 let mut store = self.context.requests.borrow_mut();
+                let record = &mut store[request];
                 self.context
-                    .stamp_stage(&mut store[request], now, PdStage::Decode as u16);
+                    .stamp_stage(record, now, PdStage::Decode as u16);
+                // A handed-off request carries the prefill's first token; a
+                // direct admit has emitted nothing yet.
+                if record.telemetry.first_output_time.is_some() {
+                    record.record_decode_takeover(now);
+                }
             }
         }
 
