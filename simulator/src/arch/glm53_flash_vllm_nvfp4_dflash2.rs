@@ -93,6 +93,8 @@ pub struct Glm53FlashDflash2Kernels {
     pub routed_moe: &'static [&'static str],
     /// DSA decode top-k (`dsa.indexer.topk_decode`).
     pub dsa_topk_decode: &'static [&'static str],
+    /// DSA prefill top-k (`dsa.indexer.topk_prefill`).
+    pub dsa_topk_prefill: &'static [&'static str],
     /// The mHC post + pre boundary between sublayers (`*mhc_post_pre`,
     /// `mhc_fused_post_pre_rms_norm`).
     pub mhc_post_pre: &'static [&'static str],
@@ -132,6 +134,8 @@ pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels
     routed_moe: &["flashinfer_trtllm_routed_sm100"],
     // `persistent_topk` (vLLM's "auto" top-k chain).
     dsa_topk_decode: &["vllm_cuda"],
+    // vLLM's `top_k_per_row_prefill` (the TP arch's `TOPK_PREFILL_BACKENDS`).
+    dsa_topk_prefill: &["vllm_cuda"],
     // `glm5next/common/model.py:405-408` `MHCFusedPostPreOp`, vLLM's TileLang
     // mHC kernels. The add into the post is not a fork path; its TileLang
     // addend variant is the nearest.
@@ -164,6 +168,7 @@ impl Glm53FlashDflash2Kernels {
             routed.fused_moe_backends = self.routed_moe.to_vec();
         }
         configs.local.dsa.topk_backends = self.dsa_topk_decode.to_vec();
+        configs.local.dsa.topk_prefill_backends = self.dsa_topk_prefill.to_vec();
         configs.local.dsa.fork_glue_backends = self.dsa_fork_glue.to_vec();
         configs.local.mhc_fused.backends = self.mhc_post_pre.to_vec();
         if let Some(sum) = &mut configs.mhc_post_addend {

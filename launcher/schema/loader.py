@@ -138,7 +138,14 @@ def _merge_backends_file(preset: dict, source: str) -> dict:
     values are left intact for `expand_sweep_params` to substitute per combo. The
     file (the more specific pointer) wins on a key collision with the inline
     block. Mutates + returns the preset (dropping `backends_file`). Raises
-    `PresetError` on a malformed block / missing file / non-`pool/role` key."""
+    `PresetError` on a malformed block / missing file / non-`pool/role` key.
+
+    `backends_file` is a path, or `{path, rename}` to reuse another preset's
+    file for the same arch under a different pool / deployment: `rename` maps
+    a key prefix (e.g. `stage/pp.`) to its replacement (`prefill/pd.`), or to
+    null to drop the keys under it (a role the target deployment does not
+    have, such as PP's `pp_activation_transfer` under PD), and every key must
+    start with one of its prefixes."""
     flat: dict = {}
     inline = preset.get("backends")
     if inline is not None:
@@ -148,6 +155,25 @@ def _merge_backends_file(preset: dict, source: str) -> dict:
 
     file_ref = preset.pop("backends_file", None)
     if file_ref is not None:
+        rename = None
+        if isinstance(file_ref, dict):
+            unknown = set(file_ref) - {"path", "rename"}
+            if unknown or "path" not in file_ref:
+                raise PresetError(
+                    "`backends_file` as a mapping takes `path` and an optional `rename`"
+                )
+            rename = file_ref.get("rename")
+            file_ref = file_ref["path"]
+            if rename is not None and (
+                not isinstance(rename, dict)
+                or not all(
+                    isinstance(k, str) and (v is None or isinstance(v, str))
+                    for k, v in rename.items()
+                )
+            ):
+                raise PresetError(
+                    "`backends_file.rename` must map key prefixes to prefixes (or null)"
+                )
         if not isinstance(file_ref, str):
             raise PresetError("`backends_file` must be a path string")
         path = Path(file_ref)
@@ -162,11 +188,33 @@ def _merge_backends_file(preset: dict, source: str) -> dict:
                 f"backends_file {file_ref!r}: expected a top-level `backends:` "
                 "mapping (the shape `--emit-backends` writes)"
             )
+        if rename:
+            renamed = {}
+            for key, value in file_map.items():
+                new_key = _rename_backend_key(key, rename, file_ref)
+                if new_key is not None:
+                    renamed[new_key] = value
+            file_map = renamed
         flat.update(file_map)
 
     if flat:
         preset["backends"] = _unflatten_backends(flat, "backends")
     return preset
+
+
+def _rename_backend_key(key: str, rename: dict, file_ref: str) -> str | None:
+    """`key` with the longest matching `rename` prefix replaced (None: dropped);
+    a key no prefix matches is an error, so a renamed file cannot leak roles
+    into the wrong pool."""
+    matches = [old for old in rename if key.startswith(old)]
+    if matches:
+        old = max(matches, key=len)
+        new = rename[old]
+        return None if new is None else new + key[len(old) :]
+    raise PresetError(
+        f"backends_file {file_ref!r}: key {key!r} matches no `rename` prefix ({list(rename)})"
+    )
+
 
 # Fixed skeleton key sets for the uniform pool shape (L6/L7 design).
 _POOL_KEYS = frozenset({"placement", "groups"})

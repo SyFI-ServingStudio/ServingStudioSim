@@ -4,7 +4,7 @@
 # Prefill: the stage settings of tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml (KV paging, scheduler,
 # DRAM/SSD tiers), except that decode is no longer external: the pipeline holds a round's context until the decode
 # rank's pull lands, then keeps the prompt's context as the session's retained prefix (`pd_release: retain`). The
-# tuned preset's backends_file is not carried over. Decode: the DFlash2 worker settings of
+# tuned preset's backends_file is carried over (bottom of this file). Decode: the DFlash2 worker settings of
 # public_sim/GLM-5.3-Flash-NVFP4/glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2_speculative.yaml at EP4.
 #
 # Network: all eight GPUs pack into the B200's one NVLink domain, so stage activations and the KV pulls (each
@@ -104,3 +104,27 @@ pools:
           gpu_time_multiplier: 1.0
           attn_gpu_memory_gb: 110.12
           dp_placement: vllm-least-loaded
+
+# The prefill pool runs SSEngine's kernels: the tuned engine's backends_file, its PP stage roles under this
+# deployment's prefill pool. PP's stage-activation transfer is the PD network here, not a pool role. Six of the
+# file's roles name a byte-sized elementwise placeholder (`triton`) that the arch has since replaced by the measured
+# kernel (4283242f KDA gated_norm, fbc0b0ef DSA q_fwht_quant / q_fp8_quant / kpool_decode_update); those roles take
+# the arch's measured kernel below, which is vLLM's default (as the file's other default roles are).
+backends_file:
+  path: tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
+  rename:
+    "stage/pp.": "prefill/pd."
+    "stage/pp_activation_transfer": null
+    "stage/pp.first_kda_dense.kda.gated_norm": null
+    "stage/pp.kda_dense.kda.gated_norm": null
+    "stage/pp.kda_moe.kda.gated_norm": null
+    "stage/pp.dsa_moe.dsa.indexer.q_fwht_quant": null
+    "stage/pp.dsa_moe.dsa.indexer.kpool_decode_update": null
+    "stage/pp.dsa_moe.dsa.q_fp8_quant": null
+backends:
+  prefill/pd.first_kda_dense.kda.gated_norm: [vllm_fla_triton]
+  prefill/pd.kda_dense.kda.gated_norm: [vllm_fla_triton]
+  prefill/pd.kda_moe.kda.gated_norm: [vllm_fla_triton]
+  prefill/pd.dsa_moe.dsa.indexer.q_fwht_quant: [vllm_triton]
+  prefill/pd.dsa_moe.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
+  prefill/pd.dsa_moe.dsa.q_fp8_quant: [vllm_cuda]

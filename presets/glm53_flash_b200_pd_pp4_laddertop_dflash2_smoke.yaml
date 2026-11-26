@@ -97,3 +97,27 @@ pools:
 
 sweep:
   kda_tp_gpus: [1, 2, 4]
+
+# The prefill pool runs SSEngine's kernels: the tuned engine's backends_file, its PP stage roles under this
+# deployment's prefill pool. PP's stage-activation transfer is the PD network here, not a pool role. Six of the
+# file's roles name a byte-sized elementwise placeholder (`triton`) that the arch has since replaced by the measured
+# kernel (4283242f KDA gated_norm, fbc0b0ef DSA q_fwht_quant / q_fp8_quant / kpool_decode_update); those roles take
+# the arch's measured kernel below, which is vLLM's default (as the file's other default roles are).
+backends_file:
+  path: tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
+  rename:
+    "stage/pp.": "prefill/pd."
+    "stage/pp_activation_transfer": null
+    "stage/pp.first_kda_dense.kda.gated_norm": null
+    "stage/pp.kda_dense.kda.gated_norm": null
+    "stage/pp.kda_moe.kda.gated_norm": null
+    "stage/pp.dsa_moe.dsa.indexer.q_fwht_quant": null
+    "stage/pp.dsa_moe.dsa.indexer.kpool_decode_update": null
+    "stage/pp.dsa_moe.dsa.q_fp8_quant": null
+backends:
+  prefill/pd.first_kda_dense.kda.gated_norm: [vllm_fla_triton]
+  prefill/pd.kda_dense.kda.gated_norm: [vllm_fla_triton]
+  prefill/pd.kda_moe.kda.gated_norm: [vllm_fla_triton]
+  prefill/pd.dsa_moe.dsa.indexer.q_fwht_quant: [vllm_triton]
+  prefill/pd.dsa_moe.dsa.indexer.kpool_decode_update: [vllm_fork_triton]
+  prefill/pd.dsa_moe.dsa.q_fp8_quant: [vllm_cuda]
