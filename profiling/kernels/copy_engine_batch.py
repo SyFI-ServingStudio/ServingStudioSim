@@ -15,8 +15,8 @@ the batch:
 - ``peer_push``: device to device over NVLink, issued on the source GPU (the
   mover's read second hop, ring to the peers' KV);
 - ``h2d`` / ``d2h``: pinned host memory on the GPU's NUMA node to / from HBM
-  (the mover's PCIe hops; host memory registered with ``cudaHostRegister`` as
-  ``backends.py`` ``HostTier`` does).
+  (the mover's PCIe hops; host memory bound to the node and registered with
+  ``cudaHostRegister`` as ``backends.py`` ``HostTier`` does).
 
 Time is what the issuer waits: host clock from the batch call until the stream
 has finished it. The simulator prices a batch with any N and P from this curve.
@@ -91,8 +91,13 @@ DOC = KernelDoc(
         "One batch alone on its link: concurrent batches on the same link (several "
         "GPUs reading host memory at once, both peers pulling at once) are not "
         "measured.",
-        "Host memory is bound to the GPU's NUMA node when the worker may set a page "
-        "policy; otherwise it lands where the kernel first touches it.",
+        "Host memory is bound to the GPU's NUMA node (checked); a single GPU's host "
+        "routes measured the same with the pool on the other node.",
+        "The per-piece part of the host routes is CPU time in the driver call (about "
+        "95% of a batch of 1 KiB pieces, 4% of 1 MiB pieces). It depends on the CPU the "
+        "issuing thread runs on and on what else runs on its core and socket: 1,024 "
+        "pieces of 1 KiB took 0.60-1.04 ms on different CPUs of one B200 job, so rows "
+        "of small pieces move between jobs; pieces of 1 MiB and up stay within 2%.",
     ),
     reference=None,
 )
