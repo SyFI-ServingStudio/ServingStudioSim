@@ -531,6 +531,12 @@ admission negotiated once per formation over every attention DP rank, and
 default; the PD decode recipe ignores both. Rules: `doc/detailed_design/L5.md`
 §4.
 
+`batch_policy: separate-prefill-global` runs one phase per iteration across
+every partition, and `speculative` takes a shared prefill budget
+(`prefill_budget_scope: shared`) and an optional decode-starvation bound
+(`admission/phase_switch.rs`). The phase-switched arch
+`glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2` requires the policy.
+
 KV admission is a separate selector component (`kv_admission_policy`), shared
 by `chunked_prefill` and `speculative`:
 

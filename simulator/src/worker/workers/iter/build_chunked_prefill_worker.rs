@@ -73,7 +73,8 @@ pub(super) fn with_chunked_scheduling<D>(
 
 /// The colocated lifecycle's fresh-admission gates: SGLang's prefill delayer
 /// (`config.prefill_delayer`, its per-rank `max_running_requests` defaulting
-/// to `default_max_running`) and `prefill_max_requests`. A PD decode pool
+/// to `default_max_running`), `prefill_max_requests`, and the phase-switch
+/// knobs (shared prefill budget, decode-starvation bound). A PD decode pool
 /// prefills nothing and takes neither.
 pub(super) fn with_prefill_gates<D>(
     admission: ChunkedPrefillAdmission<PendingOrder, D>,
@@ -107,6 +108,9 @@ pub(super) fn with_prefill_gates<D>(
     }
     if let Some(cap) = config.prefill_max_requests {
         admission = admission.with_prefill_max_requests(cap);
+    }
+    if config.phase_switch != Default::default() {
+        admission = admission.with_phase_switch(config.phase_switch);
     }
     admission
 }

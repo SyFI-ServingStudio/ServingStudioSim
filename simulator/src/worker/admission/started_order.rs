@@ -55,6 +55,9 @@ pub(super) struct FreshGate {
     pub(super) no_longer_than: Option<u32>,
     /// Ranked mode; see [`RankedGate`].
     pub(super) ranked: Option<RankedGate>,
+    /// The pass admits at most this many prompts (a shared budget's merge
+    /// takes one head at a time).
+    pub(super) max_prompts: Option<u32>,
 }
 
 /// Ranked mode's gate: queued prompts with a key of at most `bound`. With
@@ -87,6 +90,15 @@ impl FreshGate {
             queues,
             no_longer_than: None,
             ranked: None,
+            max_prompts: None,
+        }
+    }
+
+    /// `self`, admitting at most `prompts` prompts.
+    pub(super) const fn at_most(self, prompts: u32) -> Self {
+        Self {
+            max_prompts: Some(prompts),
+            ..self
         }
     }
 

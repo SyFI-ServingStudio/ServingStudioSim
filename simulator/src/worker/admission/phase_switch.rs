@@ -1,0 +1,100 @@
+//! Phase-switched scheduling: one prefill budget shared by every attention DP
+//! partition, and a bound on how long prefill-only iterations may starve live
+//! decode.
+//!
+//! A phase-switched engine prices a prefill iteration as one tensor-parallel
+//! pass over every partition's chunks, so its budget is one number, not one
+//! per partition ([`PhaseSwitchConfig::shared_prefill_tokens`]). Under a
+//! non-mixed batch policy prefill wins every pass it has work; the optional
+//! bound turns the next pass decode-only once decode has waited through
+//! `max_consecutive_prefill_iterations` prefill iterations or
+//! `decode_starvation` of simulated time. Without either knob prefill always
+//! wins, as SGLang's non-mixed scheduler does.
+
+use crate::common::Time;
+
+/// Resolved knobs; the default changes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhaseSwitchConfig {
+    /// Prefill tokens all partitions share per iteration; `None` gives every
+    /// partition its own `max_batch_tokens`.
+    pub shared_prefill_tokens: Option<u32>,
+    pub max_consecutive_prefill_iterations: Option<u32>,
+    pub decode_starvation: Option<Time>,
+}
+
+impl PhaseSwitchConfig {
+    pub(crate) fn bounds_starvation(&self) -> bool {
+        self.max_consecutive_prefill_iterations.is_some() || self.decode_starvation.is_some()
+    }
+}
+
+/// Prefill iterations live decode has waited through.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct DecodeStarvation {
+    /// Consecutive iterations in which some partition with live decode did
+    /// not decode.
+    iterations: u32,
+    /// When the first of them formed.
+    since: Option<Time>,
+}
+
+impl DecodeStarvation {
+    /// Whether the pass at `now` must be decode-only.
+    pub(super) fn due(&self, config: &PhaseSwitchConfig, now: Time) -> bool {
+        config
+            .max_consecutive_prefill_iterations
+            .is_some_and(|limit| self.iterations >= limit)
+            || config
+                .decode_starvation
+                .zip(self.since)
+                .is_some_and(|(limit, since)| {
+                    Time::from_ns(now.as_ns().saturating_sub(since.as_ns())) >= limit
+                })
+    }
+
+    /// Record a formed pass: `starved` when live decode sat out on some
+    /// partition.
+    pub(super) fn record(&mut self, starved: bool, now: Time) {
+        if starved {
+            self.iterations += 1;
+            self.since.get_or_insert(now);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_iteration_bound_trips_after_the_limit_and_resets_on_a_decode() {
+        let config = PhaseSwitchConfig {
+            max_consecutive_prefill_iterations: Some(2),
+            ..Default::default()
+        };
+        let mut starvation = DecodeStarvation::default();
+        assert!(!starvation.due(&config, Time::ZERO));
+        starvation.record(true, Time::from_ms_u64(1));
+        assert!(!starvation.due(&config, Time::from_ms_u64(2)));
+        starvation.record(true, Time::from_ms_u64(2));
+        assert!(starvation.due(&config, Time::from_ms_u64(3)));
+        starvation.record(false, Time::from_ms_u64(3));
+        assert!(!starvation.due(&config, Time::from_ms_u64(4)));
+    }
+
+    #[test]
+    fn the_time_bound_counts_from_the_first_starved_iteration() {
+        let config = PhaseSwitchConfig {
+            decode_starvation: Some(Time::from_ms_u64(10)),
+            ..Default::default()
+        };
+        let mut starvation = DecodeStarvation::default();
+        starvation.record(true, Time::from_ms_u64(5));
+        starvation.record(true, Time::from_ms_u64(9));
+        assert!(!starvation.due(&config, Time::from_ms_u64(14)));
+        assert!(starvation.due(&config, Time::from_ms_u64(15)));
+    }
+}

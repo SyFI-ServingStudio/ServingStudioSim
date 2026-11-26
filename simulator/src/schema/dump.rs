@@ -35,8 +35,8 @@ use crate::schema::ParamDef;
 use crate::timing_predict::{PredictGroup, SpeculativePredictGroup};
 use crate::worker::config::{
     AttnWorkerSel, FfnWorkerSel, ForceScheduleSpec, IterWorkerSel, KvAccountingSpec,
-    KvAdmissionSpec, MicrobatchBudgetSpec, PrefillDelayerSpec, PrefixTierSpec, SquareCostSpec,
-    StateRetentionSpec,
+    KvAdmissionSpec, MicrobatchBudgetSpec, PhaseSwitchSpec, PrefillDelayerSpec, PrefixTierSpec,
+    SquareCostSpec, StateRetentionSpec,
 };
 
 /// Serialize a `const PARAMS` slice to a JSON array of ParamDef objects.
@@ -109,6 +109,7 @@ pub fn list_params() -> Value {
                         ("speculative", PrefixTierSpec::PARAMS),
                         ("speculative", SquareCostSpec::PARAMS),
                         ("speculative", PrefillDelayerSpec::PARAMS),
+                        ("speculative", PhaseSwitchSpec::PARAMS),
                         ("pipeline_chunked_prefill", KvAccountingSpec::PARAMS),
                         ("pipeline_chunked_prefill", MicrobatchBudgetSpec::PARAMS),
                         ("pipeline_chunked_prefill", ForceScheduleSpec::PARAMS),

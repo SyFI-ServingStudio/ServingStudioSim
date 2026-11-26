@@ -486,6 +486,14 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
         0
     }
 
+    /// Bytes per GPU the model needs beside its weights and KV that the
+    /// worker's `attn_gpu_memory_gb` does not already leave out, deducted from
+    /// the KV budget (a phase-switched server's TP prefill workspace). Zero
+    /// for every model whose budget is already net.
+    fn kv_budget_reserved_bytes(&self) -> u64 {
+        0
+    }
+
     /// Whether the drafter's prefix lookup prunes the last matching block
     /// (`SpeculativeConfig.use_eagle_block_drop`). Every drafter modelled here
     /// reads target hidden states (vLLM `use_eagle()`: EAGLE, MTP, DFlash);

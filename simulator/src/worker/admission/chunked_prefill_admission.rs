@@ -65,6 +65,7 @@ use crate::worker::types::IterBatchPlan;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
+use super::phase_switch::{DecodeStarvation, PhaseSwitchConfig};
 use super::policy::{ForceSchedule, QueueAccess, Queued};
 use super::prefill_delayer::{PrefillDelayer, RankFacts, RankOutcome};
 use super::prefill_rank::{PrefillRank, Rank};
@@ -158,6 +159,10 @@ pub struct ChunkedPrefillAdmission<
     fresh_admits: Vec<u32>,
     /// Iterations formed so far (the delayer log's `iteration`).
     formed_iterations: u64,
+    /// Shared prefill budget and decode-starvation bound.
+    phase_switch: PhaseSwitchConfig,
+    /// Prefill iterations live decode has waited through.
+    starvation: DecodeStarvation,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -266,6 +271,8 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             prefill_max_requests: None,
             fresh_admits: Vec::new(),
             formed_iterations: 0,
+            phase_switch: PhaseSwitchConfig::default(),
+            starvation: DecodeStarvation::default(),
         }
     }
 
@@ -301,6 +308,8 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             prefill_max_requests: self.prefill_max_requests,
             fresh_admits: self.fresh_admits,
             formed_iterations: self.formed_iterations,
+            phase_switch: self.phase_switch,
+            starvation: self.starvation,
         }
     }
 }
@@ -423,6 +432,21 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     /// Gate fresh admission with SGLang's prefill delayer.
     pub(crate) fn with_prefill_delayer(mut self, delayer: PrefillDelayer) -> Self {
         self.delayer = Some(delayer);
+        self
+    }
+
+    /// Share one prefill budget over the partitions and/or bound decode
+    /// starvation; see `phase_switch.rs`. A shared budget fills started
+    /// prompts in global start order, so it needs the start-order policy and
+    /// a fixed per-rank budget.
+    pub(crate) fn with_phase_switch(mut self, config: PhaseSwitchConfig) -> Self {
+        if config.shared_prefill_tokens.is_some() {
+            assert!(
+                self.started_order == StartedOrder::StartOrder && !self.budget.varies(),
+                "a shared prefill budget needs started_order start-order and a fixed budget"
+            );
+        }
+        self.phase_switch = config;
         self
     }
 
@@ -557,7 +581,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 ),
                 config.max_future_tokens,
                 self.current_new_token_ratio,
-                if self.batch_policy == BatchPolicy::Mix {
+                if self.batch_policy.mixes() {
                     self.decode_completion.query_tokens_per_request()
                 } else {
                     0
@@ -971,7 +995,7 @@ where
     ) -> Admitted {
         let mut finished = 0;
         let bounded_config = self.bounded_config();
-        let mixes_prefill_with_decode = self.batch_policy == BatchPolicy::Mix;
+        let mixes_prefill_with_decode = self.batch_policy.mixes();
         let query_width = self.decode_completion.query_tokens_per_request();
         let drafting_slots = self.drafting_slots;
         let partition_index = usize::from(partition);
@@ -986,7 +1010,14 @@ where
             self.reads
                 .start_staged_reads(partition, policy, policy_context, kv_store, now);
         }
+        let mut admitted_prompts = 0;
         while step.admits && remaining_budget > drafting_slots {
+            if gate
+                .max_prompts
+                .is_some_and(|prompts| admitted_prompts >= prompts)
+            {
+                break;
+            }
             if self
                 .prefill_max_requests
                 .is_some_and(|cap| self.fresh_admits[partition_index] >= cap)
@@ -1127,6 +1158,7 @@ where
             );
             kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
             remaining_budget -= chunk_tokens + drafting_slots;
+            admitted_prompts += 1;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
                 self.started_prefills[partition_index].push(candidate);
             } else {
@@ -1159,6 +1191,93 @@ where
         }
         kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
         (chunk_tokens, chunk_tokens + self.drafting_slots)
+    }
+}
+
+impl<P, D, I> ChunkedPrefillAdmission<P, D, I>
+where
+    P: PendingOrderPolicy,
+    I: RequestIngress,
+{
+    /// One prefill budget over every partition: started prompts first in
+    /// global start order, then fresh prompts one at a time from the partition
+    /// whose queue head arrived first, until the budget or every queue stops.
+    fn fill_prefill_shared<K: TieredPrefixKv>(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        steps: &mut [FreshAdmissionStep],
+        mut budget: u32,
+        now: Time,
+    ) where
+        D: DecodeCompletion<K>,
+    {
+        let mut started: Vec<(u64, u16, AdmissionCandidate)> = Vec::new();
+        for (partition, prompts) in self.started_prefills.iter_mut().enumerate() {
+            for candidate in std::mem::take(prompts) {
+                let order = self
+                    .admission_order
+                    .get(&candidate.request_id)
+                    .copied()
+                    .unwrap_or(u64::MAX);
+                started.push((order, partition as u16, candidate));
+            }
+        }
+        started.sort_by_key(|&(order, partition, _)| (order, partition));
+        for (_, partition, candidate) in started {
+            let remaining = kv_store
+                .resolved_prefill_context(candidate.request_id)
+                .remaining_prefill_tokens();
+            let (chunk_tokens, charged) =
+                self.schedule_started_chunk(kv_store, partition, candidate, budget);
+            budget -= charged;
+            if chunk_tokens < remaining {
+                self.started_prefills[usize::from(partition)].push(candidate);
+            }
+        }
+        let mut open: Vec<bool> = steps.iter().map(|step| step.admits).collect();
+        while budget > self.drafting_slots {
+            let head = {
+                let store = context.requests.borrow();
+                (0..steps.len())
+                    .filter(|&partition| open[partition])
+                    .filter_map(|partition| {
+                        let (policy, policy_context) = &mut self.partition_policies[partition];
+                        self.reads
+                            .peek(
+                                partition as u16,
+                                policy,
+                                policy_context,
+                                kv_store,
+                                QueueAccess::All,
+                            )
+                            .map(|(_, candidate)| {
+                                (
+                                    store[candidate.request_id].request.core.arrival_time,
+                                    partition,
+                                )
+                            })
+                    })
+                    .min()
+            };
+            let Some((_, partition)) = head else {
+                break;
+            };
+            let admitted = self.admit_fresh_prompts(
+                kv_store,
+                context,
+                partition as u16,
+                &mut steps[partition],
+                budget,
+                now,
+                FreshGate::ANY.at_most(1),
+            );
+            if admitted.taken == 0 {
+                open[partition] = false;
+            } else {
+                budget -= admitted.taken;
+            }
+        }
     }
 }
 
@@ -1280,7 +1399,7 @@ where
         let has_live_decode = |kv_store: &K| {
             (0..num_partitions as u16).any(|partition| kv_store.has_live_decode(partition))
         };
-        let mixes_prefill_with_decode = self.batch_policy == BatchPolicy::Mix;
+        let mixes_prefill_with_decode = self.batch_policy.mixes();
         let bounded_config = self.bounded_config();
         let query_width = self.decode_completion.query_tokens_per_request();
         // A mixed engine (vLLM) schedules its running decodes first, each
@@ -1358,7 +1477,14 @@ where
         // rank admits.
         self.fresh_admits.clear();
         self.fresh_admits.resize(num_partitions, 0);
-        let delayer_allows = if self.delayer.is_some() {
+        // A starvation bound that tripped makes this pass decode-only:
+        // neither started chunks nor fresh prompts run.
+        let prefill_held = self.phase_switch.bounds_starvation()
+            && has_live_decode(kv_store)
+            && self.starvation.due(&self.phase_switch, now);
+        let delayer_allows = if prefill_held {
+            false
+        } else if self.delayer.is_some() {
             let facts = self.delayer_facts(
                 kv_store,
                 &remaining_budgets,
@@ -1372,20 +1498,29 @@ where
         // Started prompts keep partition-local priority, in start order, until
         // their prompt is complete unless the started order is shortest-remaining,
         // matching one EngineCore scheduler queue per DP partition.
-        for (partition, budget) in remaining_budgets.into_iter().enumerate() {
-            let mut step = FreshAdmissionStep {
+        let mut steps: Vec<FreshAdmissionStep> = (0..num_partitions)
+            .map(|partition| FreshAdmissionStep {
                 admits: !retracted_before_admission && delayer_allows,
                 future_decode_slots: future_decode_slots.as_ref().map(|slots| slots[partition]),
-            };
-            self.fill_prefill(
-                self.started_order,
-                kv_store,
-                context,
-                partition as u16,
-                &mut step,
-                budget,
-                now,
-            );
+            })
+            .collect();
+        if prefill_held {
+        } else if let Some(shared) = self.phase_switch.shared_prefill_tokens {
+            self.fill_prefill_shared(kv_store, context, &mut steps, shared, now);
+        } else {
+            for (partition, (budget, step)) in
+                remaining_budgets.into_iter().zip(&mut steps).enumerate()
+            {
+                self.fill_prefill(
+                    self.started_order,
+                    kv_store,
+                    context,
+                    partition as u16,
+                    step,
+                    budget,
+                    now,
+                );
+            }
         }
 
         let mut had_prefill = false;
@@ -1396,6 +1531,15 @@ where
                 batch_plan.set_partition_runs_decode(partition, false);
             }
         }
+        if had_prefill && self.batch_policy == BatchPolicy::SeparatePrefillGlobal {
+            // One phase per iteration: no partition decodes beside a prefill.
+            for partition in 0..num_partitions as u16 {
+                batch_plan.set_partition_runs_decode(partition, false);
+            }
+        }
+        let decode_starved = (0..num_partitions as u16).any(|partition| {
+            kv_store.has_live_decode(partition) && !batch_plan.partition_runs_decode(partition)
+        });
 
         let had_decode = match bounded_config {
             Some(config) if !mixes_prefill_with_decode && !had_prefill && had_decode => {
@@ -1430,7 +1574,10 @@ where
         } else {
             has_batch
         };
-        if self.delayer.is_some() {
+        if has_batch && self.phase_switch.bounds_starvation() {
+            self.starvation.record(decode_starved, now);
+        }
+        if self.delayer.is_some() && !prefill_held {
             let outcomes: Vec<RankOutcome> = (0..num_partitions as u16)
                 .map(|partition| {
                     let mut prefill_requests = 0;

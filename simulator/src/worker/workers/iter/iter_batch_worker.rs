@@ -276,7 +276,8 @@ mod tests {
     use super::*;
     use crate::arch::contract::IterwiseUnifiedModel;
     use crate::common::{PoolId, SessionInput, SharedRequests, UnifiedStage};
-    use crate::test_helpers::{shared_with, test_cluster, FakeModel};
+    use crate::test_helpers::{shared_with, test_cluster, text_request, FakeModel};
+    use crate::worker::admission::PhaseSwitchConfig;
     use crate::worker::admission::{
         FifoOrder, ForceSchedule, HitsFirst, LoadBudget, MicrobatchBudget, PendingOrderKind,
         ReadWait, ReadWaitPolicy, ShortestJobFirst, StartedOrder,
@@ -2045,5 +2046,97 @@ mod tests {
         }
         assert!(worker.form_batch(Time::ZERO, &mut Vec::new()));
         assert_eq!(worker.kv_store.prefill_admits(0).count(), 2);
+    }
+
+    fn two_rank_config(batch_policy: BatchPolicy) -> WorkerConfig {
+        WorkerConfig {
+            max_batch_tokens: Some(16),
+            batch_policy,
+            ..WorkerConfig::default()
+        }
+    }
+
+    /// Requests 0 and 1 decode on ranks 0 and 1, request 2 then queues on
+    /// rank 0. Returns the worker after forming the pass that admits it.
+    fn decode_on_both_ranks_then_queue_one(
+        batch_policy: BatchPolicy,
+    ) -> ChunkedPrefillWorker<FakeModel> {
+        let store = shared_with(&[(0, 4, 50), (1, 4, 50), (2, 4, 3)]);
+        let mut worker = two_rank_worker(Rc::clone(&store), two_rank_config(batch_policy));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        run_iteration(&mut worker, Time::ZERO);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert!(worker.form_batch(Time::from_ms(1.0), &mut Vec::new()));
+        assert_eq!(admits(&worker), (1, 0));
+        worker
+    }
+
+    #[test]
+    fn separate_prefill_global_stops_decode_on_every_partition() {
+        let worker = decode_on_both_ranks_then_queue_one(BatchPolicy::SeparatePrefillGlobal);
+        assert!(
+            !worker.batch_plan.partition_runs_decode(0)
+                && !worker.batch_plan.partition_runs_decode(1),
+            "no partition decodes beside a prefill"
+        );
+        let worker = decode_on_both_ranks_then_queue_one(BatchPolicy::SeparatePrefillPriority);
+        assert!(
+            !worker.batch_plan.partition_runs_decode(0)
+                && worker.batch_plan.partition_runs_decode(1),
+            "per-partition: the prefill-free rank decodes"
+        );
+    }
+
+    #[test]
+    fn the_starvation_bound_makes_the_next_pass_decode_only() {
+        let store = shared_with(&[(0, 4, 50), (1, 4, 50), (2, 4, 3), (3, 4, 3)]);
+        let mut config = two_rank_config(BatchPolicy::SeparatePrefillGlobal);
+        config.phase_switch = PhaseSwitchConfig {
+            max_consecutive_prefill_iterations: Some(1),
+            ..Default::default()
+        };
+        let mut worker = two_rank_worker(Rc::clone(&store), config);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        // Nothing decodes yet: not a starved iteration.
+        run_iteration(&mut worker, Time::ZERO);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        run_iteration(&mut worker, Time::from_ms(1.0));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(3)));
+        assert!(worker.form_batch(Time::from_ms(2.0), &mut Vec::new()));
+        assert_eq!(admits(&worker), (0, 0), "the bound holds prefill");
+        assert!(
+            worker.batch_plan.partition_runs_decode(0)
+                && worker.batch_plan.partition_runs_decode(1)
+        );
+    }
+
+    #[test]
+    fn a_shared_budget_admits_fresh_prompts_in_arrival_order_across_ranks() {
+        let store: SharedRequests =
+            Rc::new(std::cell::RefCell::new(crate::common::RequestStore::new()));
+        for id in 0..4 {
+            store.borrow_mut().insert(text_request(
+                RequestId(id),
+                4,
+                3,
+                Time::from_ms(f64::from(id)),
+            ));
+        }
+        let mut config = two_rank_config(BatchPolicy::SeparatePrefillGlobal);
+        config.phase_switch = PhaseSwitchConfig {
+            shared_prefill_tokens: Some(12),
+            ..Default::default()
+        };
+        let mut worker = two_rank_worker(Rc::clone(&store), config);
+        for id in 0..4 {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        assert!(worker.form_batch(Time::from_ms(4.0), &mut Vec::new()));
+        // Round-robin placement: 0, 2 on rank 0 and 1, 3 on rank 1. Twelve
+        // shared tokens take the three earliest arrivals.
+        assert_eq!(admits(&worker), (2, 1));
+        assert_eq!(worker.kv_store.prefill_admits(1).next(), Some(RequestId(1)));
     }
 }

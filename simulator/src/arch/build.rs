@@ -2329,6 +2329,95 @@ pub fn glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
     glm53_flash_nvfp4_dflash2_on(&target_selector(sel)?, &DESIGN_KERNELS, gpu, name, bridge)
 }
 
+/// The `glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2` server: the
+/// TP-`prefill_tp_size` prefill target and the KDA-TP design's decode graph on
+/// the same GPUs (`arch::glm53_flash_nvfp4_phase_switched_dflash2`).
+pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::glm53_flash_nvfp4_phase_switched_dflash2::Glm53FlashPhaseSwitchedModel> {
+    use crate::arch::glm53_flash_nvfp4_phase_switched_dflash2::{build, ARCH_TAG};
+    let IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 {
+        model,
+        ep_size,
+        kda_tp_gpus,
+        prefill_tp_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        prefill_cudagraph_capture_sizes,
+        indexer_max_logits_mb,
+        draft_tokens,
+        prefill_activation_workspace_gb,
+    } = sel
+    else {
+        bail!("{sel:?} is not {ARCH_TAG}");
+    };
+    anyhow::ensure!(
+        prefill_tp_size == ep_size,
+        "{ARCH_TAG}: prefill_tp_size {prefill_tp_size} must equal ep_size {ep_size} (the TP \
+         prefill spans the decode graph's GPUs)"
+    );
+    let workspace_gb = prefill_activation_workspace_gb.with_context(|| {
+        format!(
+            "{ARCH_TAG}: prefill_activation_workspace_gb is required and must be measured (vLLM's \
+             startup memory profile of the TP{prefill_tp_size} prefill at the chunk size); no \
+             measurement is wired in"
+        )
+    })?;
+    anyhow::ensure!(
+        workspace_gb.is_finite() && workspace_gb >= 0.0,
+        "{ARCH_TAG}: prefill_activation_workspace_gb must be >= 0, got {workspace_gb}"
+    );
+    let decode_sel = IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 {
+        model: model.clone(),
+        ep_size: *ep_size,
+        kda_tp_gpus: *kda_tp_gpus,
+        max_model_len: *max_model_len,
+        routing: *routing,
+        routing_seed: *routing_seed,
+        expert_popularity_file: expert_popularity_file.clone(),
+        token_corpus_file: token_corpus_file.clone(),
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        indexer_max_logits_mb: *indexer_max_logits_mb,
+        draft_tokens: *draft_tokens,
+    };
+    let decode =
+        glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(&decode_sel, gpu, name, bridge)
+            .context("building the phase-switched server's decode graph")?;
+    if *indexer_max_logits_mb == 0 {
+        bail!("indexer_max_logits_mb must be positive");
+    }
+    let prefill = glm53_flash_vllm_fp8_kda_dsa_moe(
+        model,
+        Glm53FlashQuant::Nvfp4,
+        *prefill_tp_size,
+        true,
+        *max_model_len,
+        *routing,
+        *routing_seed,
+        expert_popularity_file.as_deref(),
+        token_corpus_file.as_deref(),
+        prefill_cudagraph_capture_sizes,
+        // The decode design's vLLM (04730e8+): no sparse-MLA layout copies.
+        Glm53FlashKernelPath {
+            mla_layout_copies: false,
+            indexer_max_logits_mb: *indexer_max_logits_mb,
+        },
+        gpu,
+        &format!("{name}.prefill_tp{prefill_tp_size}"),
+        bridge,
+    )
+    .context("building the phase-switched server's TP prefill target")?;
+    build(prefill, decode, (workspace_gb * 1e9).round() as u64)
+        .context("pairing the TP prefill with the decode graph")
+}
+
 /// Build the GLM target graph driven by a DFlash2 block-parallel proposer.
 ///
 /// The draft is a separate dense checkpoint, so its dimensions come from that
@@ -3260,6 +3349,7 @@ pub fn build_iter_model(
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
+        | IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { .. }
         | IterArchSel::DeepseekV41VllmDspark { .. }
         | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. } => {
@@ -3342,6 +3432,12 @@ pub fn build_speculative_iter_model(
         )),
         IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => Ok((
             Box::new(glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
+                selector, gpu, name, bridge,
+            )?),
+            *draft_tokens,
+        )),
+        IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { draft_tokens, .. } => Ok((
+            Box::new(glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
                 selector, gpu, name, bridge,
             )?),
             *draft_tokens,
@@ -3741,6 +3837,7 @@ fn build_arch(
                     | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
                     | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
                     | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
+                    | IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { .. }
                     | IterArchSel::DeepseekV41VllmDspark { .. }
                     | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
                     | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. } => {

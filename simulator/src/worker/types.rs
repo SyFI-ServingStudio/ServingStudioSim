@@ -758,6 +758,8 @@ pub struct WorkerConfig {
     /// Per attention DP rank, at most this many fresh prompts admitted per
     /// iteration; `None`: no cap. Only the chunked recipes read it.
     pub prefill_max_requests: Option<u32>,
+    /// Shared prefill budget and decode-starvation bound (speculative only).
+    pub phase_switch: crate::worker::admission::PhaseSwitchConfig,
 }
 
 impl Default for WorkerConfig {
@@ -810,6 +812,7 @@ impl Default for WorkerConfig {
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
             prefill_delayer: None,
             prefill_max_requests: None,
+            phase_switch: Default::default(),
         }
     }
 }

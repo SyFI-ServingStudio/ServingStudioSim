@@ -11,7 +11,7 @@
 //! `#[derive(ProviderSchema)]` emits each selector's `SCHEMA` of `(tag, params)`
 //! rows for the launcher; `schema::dump::list_params` aggregates them.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
 use schema_derive::{ParamStruct, ProviderSchema};
@@ -35,9 +35,24 @@ use super::types::WorkerConfig;
 pub enum BatchPolicy {
     Mix,
     SeparatePrefillPriority,
+    /// Any prefill admit on any attention DP partition stops decode on every
+    /// partition: one iteration is all prefill or all decode, as a
+    /// phase-switched engine (TP-N prefill, DP decode) runs.
+    SeparatePrefillGlobal,
 }
 
-const BATCH_POLICY_CHOICES: [&str; 2] = ["mix", "separate-prefill-priority"];
+impl BatchPolicy {
+    /// Whether prefill and decode share an iteration.
+    pub(crate) fn mixes(self) -> bool {
+        self == Self::Mix
+    }
+}
+
+const BATCH_POLICY_CHOICES: [&str; 3] = [
+    "mix",
+    "separate-prefill-priority",
+    "separate-prefill-global",
+];
 
 /// How a multi-partition worker places a fresh request on an attention DP
 /// partition. See [`crate::worker::admission::LoadBalance`].
@@ -990,6 +1005,104 @@ impl ForceScheduleSpec {
     }
 }
 
+/// Phase-switched scheduling knobs of the `speculative` selector: one prefill
+/// budget shared by every attention DP partition and a bound on how long
+/// prefill may starve decode. All absent keeps per-partition budgets and lets
+/// prefill always win.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, ParamStruct)]
+pub struct PhaseSwitchSpec {
+    /// `per-partition` (default): each partition spends `max_batch_tokens`.
+    /// `shared`: all partitions together spend `shared_prefill_max_batch_tokens`
+    /// on prefill, started prompts first in global start order, then fresh
+    /// prompts merged by arrival over the partitions' queue heads.
+    #[serde(default)]
+    #[param(string, default = "per-partition", choices = PREFILL_BUDGET_SCOPE_CHOICES)]
+    prefill_budget_scope: PrefillBudgetScopeKind,
+    /// The shared prefill budget in tokens; required by and only read under
+    /// `prefill_budget_scope: shared`.
+    #[serde(default)]
+    shared_prefill_max_batch_tokens: Option<u32>,
+    /// After this many consecutive prefill iterations with live decode, the
+    /// next iteration is decode-only. Absent: no bound.
+    #[serde(default)]
+    max_consecutive_prefill_iterations: Option<u32>,
+    /// Once live decode has waited this many simulated ms through prefill
+    /// iterations, the next iteration is decode-only. Absent: no bound.
+    #[serde(default)]
+    decode_starvation_ms: Option<f64>,
+}
+
+/// See [`PhaseSwitchSpec::prefill_budget_scope`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrefillBudgetScopeKind {
+    #[default]
+    PerPartition,
+    Shared,
+}
+
+const PREFILL_BUDGET_SCOPE_CHOICES: [&str; 2] = ["per-partition", "shared"];
+
+impl PhaseSwitchSpec {
+    pub(crate) fn resolve(
+        self,
+        owner: &str,
+        batch_policy: BatchPolicy,
+    ) -> Result<crate::worker::admission::PhaseSwitchConfig> {
+        let shared_prefill_tokens = match self.prefill_budget_scope {
+            PrefillBudgetScopeKind::PerPartition => {
+                ensure!(
+                    self.shared_prefill_max_batch_tokens.is_none(),
+                    "{owner}: shared_prefill_max_batch_tokens needs prefill_budget_scope: shared"
+                );
+                None
+            }
+            PrefillBudgetScopeKind::Shared => {
+                let tokens = self.shared_prefill_max_batch_tokens.with_context(|| {
+                    format!(
+                        "{owner}: prefill_budget_scope: shared needs \
+                         shared_prefill_max_batch_tokens"
+                    )
+                })?;
+                ensure!(
+                    tokens > 0,
+                    "{owner}: shared_prefill_max_batch_tokens must be positive"
+                );
+                ensure!(
+                    !batch_policy.mixes(),
+                    "{owner}: a shared prefill budget spans prefill-only iterations; \
+                     batch_policy mix gives each partition its own mixed budget"
+                );
+                Some(tokens)
+            }
+        };
+        let bounded = self.max_consecutive_prefill_iterations.is_some()
+            || self.decode_starvation_ms.is_some();
+        ensure!(
+            !bounded || !batch_policy.mixes(),
+            "{owner}: max_consecutive_prefill_iterations / decode_starvation_ms bound \
+             prefill-only iterations; batch_policy mix never starves decode"
+        );
+        ensure!(
+            self.max_consecutive_prefill_iterations
+                .is_none_or(|n| n > 0),
+            "{owner}: max_consecutive_prefill_iterations must be positive"
+        );
+        ensure!(
+            self.decode_starvation_ms
+                .is_none_or(|ms| ms.is_finite() && ms > 0.0),
+            "{owner}: decode_starvation_ms must be a positive number"
+        );
+        Ok(crate::worker::admission::PhaseSwitchConfig {
+            shared_prefill_tokens,
+            max_consecutive_prefill_iterations: self.max_consecutive_prefill_iterations,
+            decode_starvation: self
+                .decode_starvation_ms
+                .map(|ms| crate::common::Time::from_ns((ms * 1e6).round() as u64)),
+        })
+    }
+}
+
 /// SGLang's prefill delayer and `prefill_max_requests`, flattened into both
 /// colocated chunked selectors (`chunked_prefill`, `speculative`); see
 /// `admission/prefill_delayer.rs`. Off by default.
@@ -1514,6 +1627,10 @@ pub enum IterWorkerSel {
         /// [`PrefillDelayerSpec`].
         #[serde(flatten)]
         prefill_delayer: PrefillDelayerSpec,
+        /// Shared prefill budget and decode-starvation bound; see
+        /// [`PhaseSwitchSpec`].
+        #[serde(flatten)]
+        phase_switch: PhaseSwitchSpec,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1822,10 +1939,14 @@ impl IterWorkerSel {
                     prefill_delayer.resolve(owner, false)?;
             }
             Self::Speculative {
-                prefill_delayer, ..
+                prefill_delayer,
+                phase_switch,
+                batch_policy,
+                ..
             } => {
                 (config.prefill_delayer, config.prefill_max_requests) =
                     prefill_delayer.resolve(owner, true)?;
+                config.phase_switch = phase_switch.resolve(owner, *batch_policy)?;
             }
             _ => {}
         }
@@ -1854,6 +1975,14 @@ impl IterWorkerSel {
             );
             config.started_order = StartedOrder::Ranked;
         }
+        ensure!(
+            config.phase_switch.shared_prefill_tokens.is_none()
+                || (config.started_order == StartedOrder::StartOrder
+                    && !config.microbatch_budget.varies()),
+            "{owner}: prefill_budget_scope: shared fills started prompts in global start \
+             order with a fixed budget; it does not combine with srpt, square_lambda_per_s \
+             or a varying microbatch budget"
+        );
         Ok(())
     }
 

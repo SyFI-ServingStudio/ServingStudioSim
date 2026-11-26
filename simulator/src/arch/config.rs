@@ -1812,6 +1812,59 @@ pub enum IterArchSel {
         #[param(default = 7, cache_key)]
         draft_tokens: u32,
     },
+    /// GLM-5.3-Flash NVFP4 + DFlash2 as one phase-switched server: prefill
+    /// iterations run TP-`prefill_tp_size` (EP = TP) over every rank's chunks,
+    /// decode iterations run the
+    /// [`Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2`] graph
+    /// (`arch::glm53_flash_nvfp4_phase_switched_dflash2`). Needs the
+    /// `speculative` worker with `batch_policy: separate-prefill-global`.
+    Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// Attention DP ranks of the decode graph, also its EP group.
+        #[serde(default = "default_kda_tp_fused_ep_size")]
+        #[param(default = 8, cache_key)]
+        ep_size: u16,
+        /// GPUs per KDA tensor-parallel group of the decode graph.
+        #[param(cache_key)]
+        kda_tp_gpus: u16,
+        /// The prefill phase's TP width; must equal `ep_size` (one NVLink
+        /// domain runs both phases).
+        #[param(cache_key)]
+        prefill_tp_size: u16,
+        #[serde(default = "default_glm53_flash_max_model_len")]
+        #[param(default = 8192, cache_key)]
+        max_model_len: u32,
+        #[param(string, choices = ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        #[serde(default)]
+        #[param(cache_key)]
+        token_corpus_file: Option<String>,
+        /// The decode graph's `--cudagraph-capture-sizes`.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+        /// The TP prefill's capture sizes; empty runs prefill eager.
+        #[serde(default)]
+        prefill_cudagraph_capture_sizes: Vec<u32>,
+        #[serde(default = "default_glm53_flash_indexer_max_logits_mb")]
+        #[param(default = 512, cache_key)]
+        indexer_max_logits_mb: u32,
+        #[serde(default = "default_dflash2_draft_tokens")]
+        #[param(default = 7, cache_key)]
+        draft_tokens: u32,
+        /// GB per GPU the TP prefill's activations take at the chunk size,
+        /// deducted from the KV budget. Must come from a measurement (vLLM's
+        /// startup memory profile of the TP prefill); no default, the build
+        /// fails without it.
+        #[serde(default)]
+        prefill_activation_workspace_gb: Option<f64>,
+    },
     /// SGLang's B200 NVFP4 launch graph under pure tensor parallelism. Every
     /// rank owns all experts (EP1) and shards the routed intermediate axis by
     /// TP, so there is no expert-parallel or NVLink-domain selector.
@@ -2045,6 +2098,7 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { model, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { model, .. }
+            | Self::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { model, .. }
             | Self::Glm52SglangNvfp4TpDsaMoe { model, .. }
             | Self::InklingVllmNvfp4RelAttnMoe { model, .. }
             | Self::MimoV2VllmFp8SwaMoe { model, .. }
@@ -2072,6 +2126,7 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoe { max_model_len, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { max_model_len, .. }
+            | Self::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { max_model_len, .. }
             | Self::Glm52SglangNvfp4TpDsaMoe { max_model_len, .. }
             | Self::InklingVllmNvfp4RelAttnMoe { max_model_len, .. }
             | Self::MimoV2VllmFp8SwaMoe { max_model_len, .. }

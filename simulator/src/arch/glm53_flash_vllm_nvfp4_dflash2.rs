@@ -183,7 +183,55 @@ pub struct Glm53FlashDflash2Model {
 impl Glm53FlashDflash2Model {
     fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
-        let target = self.target.compile_root(&mut builder);
+        let root = self.compile_root(&mut builder);
+        builder.finish(root)
+    }
+
+    /// The DFlash2 proposers, one per attention DP group, as one Max node.
+    pub(crate) fn compile_drafts(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        let mut drafts: Vec<CostNode> = self
+            .drafts
+            .iter()
+            .map(|draft| draft.compile(builder))
+            .collect();
+        if drafts.len() == 1 {
+            drafts.pop().expect("one draft stage")
+        } else {
+            CostNode::Max {
+                overlap: 1.0,
+                children: drafts,
+            }
+        }
+    }
+
+    /// Fill [`Self::compile_drafts`]'s slots: each group's proposer over the
+    /// rows it scheduled (prefill chunks and verify windows).
+    pub(crate) fn eval_drafts(&self, input: &SpeculativeArchInput, ev: &mut Evaluator) {
+        for (draft, group) in self.drafts.iter().zip(&input.groups) {
+            // Each request's context at the end of its scheduled rows.
+            let endpoints: Vec<u32> = group
+                .prefill_chunk_pairs
+                .iter()
+                .map(|&(prefix, append)| prefix + append)
+                .chain(group.decode_requests.iter().map(|decode| decode.kv_len))
+                .collect();
+            draft.eval_group(
+                group.request_count(),
+                group.batch_tokens,
+                &endpoints,
+                self.draft_tokens,
+                ev,
+            );
+        }
+    }
+
+    pub(crate) fn draft_tokens(&self) -> u32 {
+        self.draft_tokens
+    }
+
+    /// The whole model's root node, minting its slots in `builder`.
+    pub(crate) fn compile_root(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        let target = self.target.compile_root(builder);
         // Slots are filled in compile order: target, commit, then the drafts,
         // as `eval_into` pushes them.
         let commit_ranks: Vec<CostNode> = if self.commit.is_empty() {
@@ -191,29 +239,10 @@ impl Glm53FlashDflash2Model {
         } else {
             self.drafts
                 .iter()
-                .map(|_| {
-                    CostNode::Sum(
-                        self.commit
-                            .iter()
-                            .map(|op| op.compile(&mut builder))
-                            .collect(),
-                    )
-                })
+                .map(|_| CostNode::Sum(self.commit.iter().map(|op| op.compile(builder)).collect()))
                 .collect()
         };
-        let mut drafts: Vec<CostNode> = self
-            .drafts
-            .iter()
-            .map(|draft| draft.compile(&mut builder))
-            .collect();
-        let draft = if drafts.len() == 1 {
-            drafts.pop().expect("one draft stage")
-        } else {
-            CostNode::Max {
-                overlap: 1.0,
-                children: drafts,
-            }
-        };
+        let draft = self.compile_drafts(builder);
         let width = self.draft_tokens + 1;
         let mut stages = vec![CostNode::Labeled {
             label: format!("target verify [{width} query rows per resident request]"),
@@ -236,7 +265,7 @@ impl Glm53FlashDflash2Model {
             label: "dflash2 proposer [Max over attention DP ranks]".to_string(),
             child: Box::new(draft),
         });
-        builder.finish(CostNode::Labeled {
+        CostNode::Labeled {
             label: format!(
                 "GLM-5.3-Flash NVFP4 + DFlash2 [draft_tokens={}; verify width={width}; {} draft \
                  rank(s)]",
@@ -244,10 +273,10 @@ impl Glm53FlashDflash2Model {
                 self.drafts.len()
             ),
             child: Box::new(CostNode::Sum(stages)),
-        })
+        }
     }
 
-    fn eval_into(&self, input: &SpeculativeArchInput, ev: &mut Evaluator) {
+    pub(crate) fn eval_into(&self, input: &SpeculativeArchInput, ev: &mut Evaluator) {
         self.check_input(input)
             .unwrap_or_else(|reason| panic!("invalid {ARCH_KIND} input: {reason}"));
         self.target.eval_into(&verify_batch(input), ev);
@@ -270,22 +299,7 @@ impl Glm53FlashDflash2Model {
                 }
             }
         }
-        for (draft, group) in self.drafts.iter().zip(&input.groups) {
-            // Each request's context at the end of its scheduled rows.
-            let endpoints: Vec<u32> = group
-                .prefill_chunk_pairs
-                .iter()
-                .map(|&(prefix, append)| prefix + append)
-                .chain(group.decode_requests.iter().map(|decode| decode.kv_len))
-                .collect();
-            draft.eval_group(
-                group.request_count(),
-                group.batch_tokens,
-                &endpoints,
-                self.draft_tokens,
-                ev,
-            );
-        }
+        self.eval_drafts(input, ev);
     }
 
     fn eval_checked(

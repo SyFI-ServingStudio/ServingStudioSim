@@ -846,6 +846,42 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
+            IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { draft_tokens, .. } => {
+                ensure_speculative(&g.worker, *draft_tokens)?;
+                let mut worker_config = worker_config;
+                ensure!(
+                    worker_config.batch_policy == BatchPolicy::SeparatePrefillGlobal,
+                    "unified: a phase-switched arch runs one phase per iteration; its worker needs \
+                     batch_policy: separate-prefill-global"
+                );
+                // A prefix hit lives on its previous owner, but TP prefill
+                // reads it on every rank: the copy-engine pull that would put
+                // it there is not modelled, so this server reuses nothing.
+                ensure!(
+                    worker_config.prefix_tiers.is_empty(),
+                    "unified: a phase-switched arch does not model the balanced tier read plus \
+                     peer pull a host-tier hit needs; remove the prefix tiers"
+                );
+                tracing::warn!(
+                    "phase-switched arch: prefix cache disabled (the hit's copy to every TP \
+                     prefill rank is not modelled)"
+                );
+                worker_config.prefix_cache = crate::worker::kv::PrefixCacheConfig::Disabled;
+                let model = Arc::new(
+                    arch_build::glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
+                        &g.arch, &gpu_name, MODEL_NAME, bridge,
+                    )?,
+                );
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_speculative_worker,
+                ))
+            }
             IterArchSel::DeepseekV41VllmDspark {
                 routing,
                 routing_seed,
@@ -1730,6 +1766,7 @@ pools:
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
             prefill_delayer: Default::default(),
+            phase_switch: Default::default(),
         }
     }
 

@@ -62,6 +62,19 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     });
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let delayer_log_dir = cost_log_dir.clone();
+    // A phase-switched server's TP prefill workspace comes out of the KV
+    // budget (zero for every other model).
+    let mut config = config;
+    let reserved = model.kv_budget_reserved_bytes();
+    config.attn_kv_bytes = config
+        .attn_kv_bytes
+        .checked_sub(reserved)
+        .unwrap_or_else(|| {
+            panic!(
+                "the model reserves {reserved} B per GPU, more than the worker's {} B budget",
+                config.attn_kv_bytes
+            )
+        });
     let parts = speculative_parts(
         id,
         pool_tag,

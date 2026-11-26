@@ -16,6 +16,7 @@ mod pd_handoff;
 mod pipelined_chunked_prefill_admission;
 mod placement;
 mod policy;
+mod phase_switch;
 mod prefill_delayer;
 mod prefill_handoff_admission;
 mod prefill_rank;
@@ -43,6 +44,7 @@ pub use policy::{
     PendingOrder, PendingOrderKind, PendingOrderPolicy, SessionStartOrder, ShortestJobFirst,
 };
 pub(crate) use prefill_delayer::PrefillDelayer;
+pub use phase_switch::PhaseSwitchConfig;
 pub use prefill_delayer::PrefillDelayerConfig;
 pub use prefill_handoff_admission::PrefillHandoffAdmission;
 pub use prefill_rank::{PrefillRank, SquareCost};
