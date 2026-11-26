@@ -188,7 +188,13 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
             "a PD prefill head needs every stage's KV layout"
         );
         admission = admission.with_pd_handoff(release, stage_bytes);
-        if config.pd_writeback {
+        if config.pd_writeback_pool {
+            assert!(
+                config.pd_writeback && config.shared_dram_pool.is_some(),
+                "a shared-pool write-back needs a write-back and a shared DRAM pool"
+            );
+            admission = admission.with_pd_pool_writeback(cluster.clone());
+        } else if config.pd_writeback {
             admission = admission.with_pd_writeback(cluster.clone());
         }
     } else {

@@ -11,7 +11,7 @@
 //!   - `group_common`: the flat fields every group carries (gpu / replicas);
 //!   - `pool_common`: the flat fields every pool carries (placement);
 //!   - `common`: run-global workload / io params, and each optional block's
-//!     (`network`);
+//!     (`network`, `shared_pool`);
 //!   - `predict_cases`: per `timing-predict` arch selector, the fields of one
 //!     case. `groups`: a case is `{groups: [...]}`, each group these fields;
 //!     `case`: a case is an object of these fields. How many groups a model
@@ -29,7 +29,7 @@ use serde_json::{json, Map, Value};
 
 use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec};
 use crate::arch::contract::FfnArchInput;
-use crate::deployment::config::{IoSpec, NetworkSpec, WorkloadSpec};
+use crate::deployment::config::{IoSpec, NetworkSpec, SharedPoolSpec, WorkloadSpec};
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::schema::ParamDef;
 use crate::timing_predict::{PredictGroup, SpeculativePredictGroup};
@@ -75,7 +75,7 @@ pub fn list_params() -> Value {
             "unified": { "pools": { "main": "iter_wise" } },
             "pd":      {
                 "pools": { "prefill": "iter_wise", "decode": "iter_wise" },
-                "blocks": ["network"],
+                "blocks": ["network", "shared_pool"],
             },
             "afd":     { "pools": { "attn": "layer_wise_attn", "ffn": "layer_wise_ffn" } },
             "pp":      { "pools": { "stage": "iter_wise" } },
@@ -130,6 +130,7 @@ pub fn list_params() -> Value {
             "workload": params(WorkloadSpec::PARAMS),
             "io":       params(IoSpec::PARAMS),
             "network":  params(NetworkSpec::PARAMS),
+            "shared_pool": params(SharedPoolSpec::PARAMS),
         },
         "predict_cases": {
             "iter":             {"groups": params(PredictGroup::PARAMS)},

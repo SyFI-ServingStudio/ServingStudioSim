@@ -25,6 +25,8 @@
 //!   cache: writes, victim merges, cuts and read channels.
 //! - [`tier_reads`] — reads from those tiers in flight, and what admissions
 //!   found where.
+//! - [`shared_pool`] — a DRAM tier shared by a PD deployment's prefill
+//!   instances (Mooncake-like): segments, placement, and its read/write cost.
 
 pub(crate) mod balanced_retention;
 pub(crate) mod handoff_bytes;
@@ -34,6 +36,7 @@ pub(crate) mod prefix_cache;
 pub(crate) mod prefix_cache_journal;
 pub(crate) mod request_ledger;
 pub(crate) mod resident_partition;
+pub(crate) mod shared_pool;
 pub(crate) mod state_retention;
 pub(crate) mod tier_chain;
 pub(crate) mod tier_reads;

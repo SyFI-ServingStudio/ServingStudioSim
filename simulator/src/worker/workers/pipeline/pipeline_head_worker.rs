@@ -43,7 +43,9 @@
 //! store has room for, before any formation, so a write-back starts ahead of
 //! the tier reads that formation would start. The head emits
 //! `WritebackLanded` for each landed (or never-fitting) one, for L6 to free
-//! the decode's copy, and wakes at the next landing.
+//! the decode's copy, and wakes at the next landing. In a shared DRAM pool
+//! (`with_pd_pool_writeback`) the landing carries the superseded session, and
+//! L6 sends the other heads `InvalidateSession`, applied as it arrives.
 //!
 //! Reading order: state types → struct → construction → `IterWorker` → message
 //! handlers → tick (exits, stage-0 completion, formation) → wakeup → tests.
@@ -208,6 +210,12 @@ where
             }
             PipelineHeadMsg::ReleaseKv { req, at } => self.on_msg_release_kv(req, at),
             PipelineHeadMsg::Writeback(writeback) => self.on_msg_writeback(writeback),
+            PipelineHeadMsg::InvalidateSession {
+                req,
+                session,
+                tokens,
+                at,
+            } => self.on_msg_invalidate_session(req, session, tokens, at),
         }
     }
 
@@ -250,6 +258,19 @@ where
     fn on_msg_writeback(&mut self, writeback: DecodeWriteback) {
         self.admission.accept_writeback(writeback);
         self.writeback_arrived = true;
+    }
+
+    /// Another head's pool write-back superseded the session's shorter
+    /// copies; dropping them here frees nothing a formation waits on.
+    fn on_msg_invalidate_session(
+        &mut self,
+        request: RequestId,
+        session: u32,
+        tokens: u64,
+        at: Time,
+    ) {
+        self.admission
+            .invalidate_session(&mut self.kv_store, request, session, tokens, at);
     }
 
     fn tick_inner(&mut self, now: Time, events: &mut Vec<PipelineHeadEvent>) -> Option<Time> {
@@ -370,6 +391,7 @@ where
                 req: landed.request,
                 decode_worker: landed.decode_worker,
                 at: landed.at,
+                supersedes: landed.supersedes,
             });
         }
     }

@@ -38,6 +38,7 @@ use crate::orchestrator::{
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
 use crate::worker::config::WritebackTarget;
+use crate::worker::kv::SharedTierPool;
 use crate::worker::kv::{check_handoff_layouts, TierBytes};
 use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
@@ -72,6 +73,10 @@ impl Deployment for PdDeployment {
         ensure!(
             cfg.network.is_none(),
             "pd: `network` is wired for a pipeline prefill pool (pipeline_chunked_prefill) only"
+        );
+        ensure!(
+            cfg.shared_pool.is_none(),
+            "pd: `shared_pool` is wired for a pipeline prefill pool (pipeline_chunked_prefill) only"
         );
         ensure_pd_prefill(&pg.worker)?;
         ensure_pd_decode(&dg.worker)?;
@@ -240,7 +245,17 @@ const DECODE_POOL_TAG: &str = "decode";
 /// both the stage activations and the pulls. With `writeback_target:
 /// sticky-prefill` the decode sends each finished session round's whole
 /// context back to the pipeline that prefilled it (a scatter from the decode
-/// rank to the stages on the same network); `shared-pool` is not implemented.
+/// rank to the stages on the same network).
+///
+/// With an enabled `shared_pool` the heads' DRAM tiers are one shared pool
+/// (`SharedTierPool`): each head's DRAM tier spec becomes its segment
+/// (`shared_pool.segment_gb` per GPU; the worker's `dram_tier_gb` must be 0)
+/// and joins the pool as the head is built, in replica order; the flow
+/// attaches it to the cluster. A remote segment is reached over the cluster
+/// network's inter-domain curve, so a pool spanning NVLink domains needs the
+/// GPU type's `p2p_inter` rows (built by `cluster_network`; the launcher's
+/// cache build lists missing ones and aborts). `writeback_target: shared-pool` writes each finished round
+/// into the pool and needs it enabled.
 fn build_pipeline_prefill(
     cfg: &PdConfig,
     pg: &GroupSpec<IterArchSel, IterWorkerSel>,
@@ -272,16 +287,30 @@ fn build_pipeline_prefill(
     else {
         unreachable!("routed here on the prefill worker");
     };
-    let writeback = match writeback_target.unwrap_or_default() {
-        WritebackTarget::None => false,
-        WritebackTarget::StickyPrefill => true,
-        WritebackTarget::SharedPool => bail!(
-            "pd: writeback_target: shared-pool is not implemented (phase 5); use none or \
-             sticky-prefill"
-        ),
+    let pool = cfg.shared_pool.filter(|pool| pool.enable);
+    let (writeback, pool_writeback) = match writeback_target.unwrap_or_default() {
+        WritebackTarget::None => (false, false),
+        WritebackTarget::StickyPrefill => (true, false),
+        WritebackTarget::SharedPool => {
+            ensure!(
+                pool.is_some(),
+                "pd: writeback_target: shared-pool writes into the shared DRAM pool; enable \
+                 `shared_pool`"
+            );
+            (true, true)
+        }
     };
+    let mut prefill_worker = pg.worker.clone();
+    if let (Some(pool), IterWorkerSel::PipelineChunkedPrefill { prefix_tiers, .. }) =
+        (pool, &mut prefill_worker)
+    {
+        *prefix_tiers = prefix_tiers.with_shared_dram("pd", pool.segment_gb, pool.writes)?;
+    }
     let mut prefill_wc =
-        super::pp::worker_config(&cfg.io, &pg.worker, pg.arch.max_model_len().ok())?;
+        super::pp::worker_config(&cfg.io, &prefill_worker, pg.arch.max_model_len().ok())?;
+    let shared_pool = pool.map(|_| SharedTierPool::shared());
+    prefill_wc.shared_dram_pool = shared_pool.clone();
+    prefill_wc.pd_writeback_pool = pool_writeback;
     ensure!(
         !prefill_wc.external_decode,
         "pd: a prefill pipeline hands its requests to the decode pool; external_decode \
@@ -475,6 +504,7 @@ fn build_pipeline_prefill(
         &decode_cfg,
         &decode_factory,
         network,
+        shared_pool,
     );
     // Stage activations and KV pulls both go to `raw/gpu_cluster.parquet`.
     if let Some(dir) = log_dir.as_deref() {

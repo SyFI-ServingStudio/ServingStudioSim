@@ -1,0 +1,135 @@
+# GLM-5.3-Flash NVFP4 prefill/decode disaggregation on one 8x B200 NVLink domain with two prefill instances: two
+# PP2 prefill pipelines (GPUs 0-3) hand each round off to a DFlash2 speculative decode at attention DP4 / MoE EP4
+# (GPUs 4-7). Compares, on the same trace, each pipeline's private host tiers against a Mooncake-like DRAM pool the
+# two pipelines share (`shared_pool`).
+#
+# - private: each pipeline's own 150 GB/GPU DRAM tier (victim, exclusive) and SSD; the decode writes each finished
+#   session round back to the pipeline that prefilled it (`writeback_target: sticky-prefill`), so a session stays
+#   on its pipeline.
+# - pool: the DRAM tiers are one pool of two 150 GB/GPU segments (one per pipeline; one ledger, one LRU); each
+#   pipeline keeps its own SSD. The decode writes each finished round into the pool (`writeback_target:
+#   shared-pool`), superseding the session's older copies on both pipelines, and the router sends the next round
+#   to an HBM hit, else a pool hit on the least queued pipeline, else load: a session's rounds move between the
+#   pipelines and read each other's contexts from the pool.
+#
+# Prefill and decode settings: glm53_flash_b200_pd_pp4_dflash2_smoke.yaml, with the pipeline at PP2, each stage two
+# PP4 stages' layers ([12, 11] + [11, 11] = [23, 22]); each stage is one GPU at EP1 running the same per-layer kernels
+# as PP4. Mechanics only: no PP2 server was measured.
+#
+# attn_gpu_memory_gb 38.49: estimated from the measured PP4 stages, the way SSEngine sizes a stage's pool
+# (pp-impl ssengine/model/stage.py `_profile_blocks`: KV = free HBM after weights - peak beyond KV - 1 GiB margin -
+# one 2 GiB indexer logits call). PP4 NVFP4 run ssengine_pp4_c8_smoke_17933 (pp-impl/lanes/kept-multi) logged per
+# stage free 131.26 / 121.54 / 121.30 / 120.13 GiB and peak beyond KV 22.35 / 22.95 / 23.52 / 22.70 GiB; a B200
+# holds 183,359 MiB = 179.06 GiB (nvidia-smi). A PP2 stage holding PP4 stages i and j keeps free_i + free_j - 179.06
+# (its weights and context are the two stages' non-free memory): 73.74 GiB for [23] and 62.37 GiB for [22]. Less the
+# larger peak, the margin and the logits call: 47.79 and 35.85 GiB; the head sizes KV by the binding stage, 35.85
+# GiB = 38.49 GB. Not measured: the CUDA context counted twice and a PP2 stage's own peak are not known.
+# kv_part_padding keeps the PP4 binding stage's 320-page state (66,969,600 B); a PP2 stage's page is larger, so the
+# padding is not re-derived for PP2.
+#
+# Network: all eight GPUs pack into the B200's one NVLink domain, so both pool segments are on the same node: every
+# pool read and write is the host PCIe path at the worker's dram_tier_gb_per_s (50 GB/s, the private tier's value),
+# and no p2p_inter row is needed.
+#
+# Workload: trace/glm53_flash_pd_pp_smoke.csv, 28 rounds of six TraceLab v3 sessions (trace/README.md).
+deployment: pd
+
+workload:
+  trace_files:
+    - trace/glm53_flash_pd_pp_smoke.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  run_to_end: true
+
+io:
+  log_dir: logs/glm53_flash_b200_pd_2pp2_shared_pool_smoke/{host_tiers}
+
+network:
+  inter_fabric: infiniband
+
+shared_pool:
+  enable: ${pool_on}
+  segment_gb: 150.0
+  writes: hbm-evictions-exclusive
+
+pools:
+  prefill:
+    groups:
+      - gpu: NVIDIA B200
+        replicas: 2
+        arch:
+          type: glm53_flash_vllm_nvfp4_pp_kda_dsa_moe
+          model_config: model/config/glm53_flash_nvfp4.json
+          fp8: false
+          pp_size: 2
+          layer_partition: [23, 22]
+          max_model_len: 1048576
+          mla_layout_copies: false
+          indexer_max_logits_mb: 512
+          routing: corpus
+          token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json
+        worker:
+          type: pipeline_chunked_prefill
+          pd_release: retain
+          writeback_target: ${writeback}
+          gpu_time_multiplier: 1.0
+          prefill_chunk_alignment: plain
+          attn_gpu_memory_gb: 38.49  # estimated from PP4 measurements, not measured on PP2 (see header)
+          kv_block_tokens: 128
+          kv_part_padding: [kda=66969600, kpool_tail=0]
+          prefix_resume_points: context_end
+          recurrent_state_checkpoints: 1
+          max_batch_tokens: 32768
+          microbatch_split: even
+          min_microbatch_tokens: 512
+          long_prefill_token_threshold: 0
+          pending_order: shortest-prefill-first
+          srpt: true
+          load_budget_low_tokens: 4096
+          load_budget_backlog_lo_tokens: 1000000
+          load_budget_backlog_hi_tokens: 3000000
+          force_schedule_after_ms: 60000.0
+          dram_tier_gb: ${private_dram_gb}
+          dram_tier_gb_per_s: 50.0
+          dram_tier_writes: ${private_dram_writes}
+          ssd_tier_gb: 8000.0
+          ssd_tier_gb_per_s: 10.0
+          ssd_tier_writes: dram-evictions
+          prefix_tier_balanced_load: true
+          prefix_tier_loading_area: 0.1
+  decode:
+    groups:
+      - gpu: NVIDIA B200
+        replicas: 1
+        arch:
+          type: glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2
+          model_config: model/config/glm53_flash_nvfp4.json
+          fp8: false
+          ep_size: 4
+          max_model_len: 1048576
+          draft_tokens: 7
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176,
+            184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400,
+            416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704,
+            720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008,
+            1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264,
+            1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520,
+            1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776,
+            1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032,
+            2048]
+          routing: corpus
+          token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json
+        worker:
+          type: speculative
+          max_batch_tokens: 8192
+          batch_policy: mix
+          draft_tokens: 7
+          gpu_time_multiplier: 1.0
+          attn_gpu_memory_gb: 110.12
+          dp_placement: vllm-least-loaded
+
+compound:
+  host_tiers:
+    private: { pool_on: false, writeback: sticky-prefill, private_dram_gb: 150.0, private_dram_writes: hbm-evictions-exclusive }
+    pool: { pool_on: true, writeback: shared-pool, private_dram_gb: 0.0, private_dram_writes: every-context }

@@ -25,11 +25,20 @@
 //! session's next round is placed on that head, where it hits its prompt and
 //! outputs.
 //!
+//! With a shared DRAM pool (`shared_pool`) the heads' DRAM tiers are one
+//! cluster-owned tier, attached here to the cluster with each pipeline's
+//! stage groups ([`PpStagePoolController::with_shared_pool`]): the router
+//! scores HBM hits, then pool hits, then load, and with `writeback_target:
+//! shared-pool` a finished round goes into the pool through the head that
+//! prefilled it, which then supersedes the session's shorter copies on every
+//! head.
+//!
 //! Stage-to-stage activations and the KV pulls share the cluster, so one
 //! `ClusterNetwork` prices both: NVLink inside a domain, the inter fabric
 //! across domains.
 
 use crate::common::{Request, RequestId, SharedRequests, Time, WorkerId};
+use crate::worker::kv::SharedDramPool;
 use crate::worker::{
     ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
     PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
@@ -67,7 +76,9 @@ where
     /// Build the shared cluster on `network`, then the prefill pipelines
     /// (their GPUs first) and the decode pool. `build_head(id, cluster)`
     /// builds a pipeline's stage 0 and `build_follower(id, stage, cluster)`
-    /// its stage `stage >= 1`, as for [`PpFlow`](super::pp::PpFlow).
+    /// its stage `stage >= 1`, as for [`PpFlow`](super::pp::PpFlow). The
+    /// heads built joined `shared_pool`, if any, in replica order.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<F>(
         requests: SharedRequests,
         prefill_cfg: &PpStagePoolConfig,
@@ -76,6 +87,7 @@ where
         decode_cfg: &SimpleDpPoolConfig,
         decode_factory: &F,
         network: impl Into<ClusterNetwork>,
+        shared_pool: Option<SharedDramPool>,
     ) -> Self
     where
         F: WorkerFactory<WD>,
@@ -87,6 +99,10 @@ where
             |id| build_head(id, &cluster),
             |id, stage| build_follower(id, stage, &cluster),
         );
+        let prefill_pool = match shared_pool {
+            Some(pool) => prefill_pool.with_shared_pool(pool, std::rc::Rc::clone(&cluster)),
+            None => prefill_pool,
+        };
         let decode_pool = SimpleDpPoolController::new(decode_cfg, decode_factory, &cluster);
         Self {
             requests,
@@ -197,6 +213,7 @@ mod tests {
     use crate::orchestrator::{DpPlacementPolicy, UnifiedWorkerFactory};
     use crate::test_helpers::{text_request, FakeModel, FakeSpeculativeModel};
     use crate::worker::config::PdRelease;
+    use crate::worker::kv::{SharedTierPool, TierSpec, TierWrites};
     use crate::worker::workers::iter::build_pd_speculative_decode_worker;
     use crate::worker::{
         build_pipeline_head_worker, build_pipeline_stage_worker, CostSource,
@@ -226,6 +243,26 @@ mod tests {
         writeback: bool,
         replicas: u16,
     ) -> (Flow2, SharedRequests) {
+        build_flow_pooled(release, writeback, replicas, None)
+    }
+
+    /// The heads' shared DRAM pool in [`build_flow_pooled`]: how it is
+    /// written, and whether the decode writes each round into it.
+    #[derive(Clone, Copy)]
+    struct TestPool {
+        writes: TierWrites,
+        pool_writeback: bool,
+    }
+
+    /// [`build_flow_with`] with the heads sharing a DRAM pool of 1000-token
+    /// segments (1 B per token per GPU, read at 1 GB/s), when `pool`.
+    fn build_flow_pooled(
+        release: PdRelease,
+        writeback: bool,
+        replicas: u16,
+        pool: Option<TestPool>,
+    ) -> (Flow2, SharedRequests) {
+        let shared_pool = pool.map(|_| SharedTierPool::shared());
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let model = Arc::new(FakeModel::for_ms(1.0));
         let stage_layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1));
@@ -233,13 +270,27 @@ mod tests {
         let layout = PipelineLayout {
             depth: 2,
             activation_bytes_per_token: 0,
-            tier_bytes: crate::worker::kv::TierBytes::default(),
+            tier_bytes: crate::worker::kv::TierBytes {
+                per_token: 1,
+                state: 0,
+            },
         };
         let prefill_config = WorkerConfig {
             max_batch_tokens: Some(64),
             attn_kv_bytes: 1_000,
             pd_handoff: Some(release),
             pd_writeback: writeback,
+            pd_writeback_pool: pool.is_some_and(|pool| pool.pool_writeback),
+            shared_dram_pool: shared_pool.clone(),
+            prefix_tiers: pool
+                .map(|pool| TierSpec {
+                    name: crate::worker::kv::DRAM_TIER,
+                    capacity_gb: 1e-6,
+                    read_gb_per_s: 1.0,
+                    writes: pool.writes,
+                })
+                .into_iter()
+                .collect(),
             ..WorkerConfig::default()
         };
         let decode_factory = UnifiedWorkerFactory::new(
@@ -304,6 +355,7 @@ mod tests {
             },
             &decode_factory,
             CostSource::analytic(100.0),
+            shared_pool,
         );
         (flow, store)
     }
@@ -468,6 +520,86 @@ mod tests {
             Some(32 + OUTPUT - 1),
             "round 1 ran on the pipeline holding round 0's write-back"
         );
+    }
+
+    /// Session 7's round 0 on pipeline 1 (a standalone request takes
+    /// pipeline 0 first), then round 1 2 ms after it completes; returns the
+    /// replica round 1 was placed on.
+    fn run_session_on_two(flow: &mut Flow2, declared: u32) -> usize {
+        let mut standalone = round(0, 32, 0, Time::ZERO);
+        standalone.definition.session = SessionInput::Standalone;
+        flow.on_arrival(standalone);
+        flow.on_arrival(round(1, 32, 0, Time::ZERO));
+        let mut completed = Vec::new();
+        let mut second_sent = false;
+        let mut first_done = None;
+        for step in 0..2_000u64 {
+            let now = Time::from_ms(step as f64 * 0.1);
+            if first_done.is_none() && completed.contains(&RequestId(1)) {
+                first_done = Some(now);
+                assert_eq!(flow.prefill_pool.session_replica(7), Some(1));
+            }
+            if !second_sent && first_done.is_some_and(|done| now >= done + Time::from_ms(2.0)) {
+                flow.on_arrival(round(2, 8, declared, now));
+                second_sent = true;
+            }
+            for OrchAction::Complete { req } in flow.tick(now) {
+                completed.push(req);
+            }
+        }
+        completed.sort();
+        assert_eq!(completed, vec![RequestId(0), RequestId(1), RequestId(2)]);
+        flow.prefill_pool
+            .session_replica(7)
+            .expect("session 7 was placed")
+    }
+
+    #[test]
+    fn a_round_written_into_the_shared_pool_is_hit_on_the_other_pipeline() {
+        let pool = TestPool {
+            writes: TierWrites::EvictionsExclusive,
+            pool_writeback: true,
+        };
+        let (mut flow, store) = build_flow_pooled(PdRelease::Retain, true, 2, Some(pool));
+        // The landing superseded pipeline 1's retained prompt: no head holds
+        // the session in HBM, the pool does, and both heads are on its node,
+        // so least queued (tied) picks pipeline 0.
+        let replica = run_session_on_two(&mut flow, 32 + OUTPUT);
+        assert_eq!(replica, 0, "round 1 went to the other pipeline");
+        let s = store.borrow();
+        assert_eq!(
+            s[RequestId(2)].telemetry.prefix_cache_hit_tokens,
+            Some(32 + OUTPUT - 1),
+            "pipeline 0 read round 0's prompt and outputs from the pool"
+        );
+        assert_eq!(s[RequestId(2)].progress.prefill_tokens_processed, 1 + 8);
+    }
+
+    #[test]
+    fn the_router_prefers_a_heads_hbm_hit_over_a_pool_hit() {
+        // Write-through: pipeline 1 retains round 0's prompt in HBM and the
+        // pool holds a copy, which both heads would hit.
+        let pool = TestPool {
+            writes: TierWrites::EveryContext,
+            pool_writeback: false,
+        };
+        let (mut flow, store) = build_flow_pooled(PdRelease::Retain, false, 2, Some(pool));
+        let replica = run_session_on_two(&mut flow, 32);
+        assert_eq!(replica, 1, "the head retaining the prompt in HBM");
+        assert_eq!(
+            store.borrow()[RequestId(2)]
+                .telemetry
+                .prefix_cache_hit_tokens,
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn without_a_pool_the_session_keeps_its_pipeline() {
+        // The control: private tiers, no write-back; round 0's prompt is in
+        // pipeline 1's HBM, and round 1 goes there.
+        let (mut flow, _store) = build_flow_pooled(PdRelease::Drop, false, 2, None);
+        assert_eq!(run_session_on_two(&mut flow, 32), 1);
     }
 
     #[test]

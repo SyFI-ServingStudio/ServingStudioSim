@@ -375,6 +375,18 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self
     }
 
+    /// Take each finished session round's context into the shared DRAM pool
+    /// (`writeback_target: shared-pool`), priced from the decode rank to the
+    /// segment over `cluster` (`pd_handoff.rs`).
+    pub(crate) fn with_pd_pool_writeback(mut self, cluster: SharedGpuCluster) -> Self {
+        let pd_handoff = self
+            .pd_handoff
+            .take()
+            .expect("a pool write-back returns a context this head handed off");
+        self.pd_handoff = Some(pd_handoff.with_pool_writeback(cluster));
+        self
+    }
+
     /// Start a host-tier read only within `read_wait` of its tier's channel.
     /// Not vLLM.
     pub(crate) fn with_read_wait(mut self, read_wait: ReadWait) -> Self {
@@ -1024,6 +1036,17 @@ where
 
     fn next_writeback_landing(&self, kv_store: &K) -> Option<Time> {
         self.pd_handoff.as_ref()?.next_writeback_landing(kv_store)
+    }
+
+    fn invalidate_session(
+        &mut self,
+        kv_store: &mut K,
+        request: RequestId,
+        session_id: u32,
+        tokens: u64,
+        now: Time,
+    ) {
+        kv_store.invalidate_older_copies(PARTITION, request, session_id, tokens, now);
     }
 
     fn queued_requests(&self) -> u32 {

@@ -32,6 +32,20 @@
 //! head then acknowledges it (`PipelineHeadEvent::WritebackLanded`) so the
 //! decode frees its copy. `pd_release: retain` still keeps the prompt at the
 //! pull: a next round arriving before the write-back lands hits the prompt.
+//!
+//! With a shared DRAM pool ([`PdHandoff::with_pool_writeback`],
+//! `writeback_target: shared-pool`) the round goes to the pool instead, still
+//! through the head that prefilled it, which keeps the session's latest
+//! request. Nothing waits: the pool makes room by its own LRU, so the decode
+//! never waits on a head's HBM area (the phase-4 circular wait, a decode
+//! holding its copy until a head's loading area frees while the head waits on
+//! that decode, cannot form). A stale round (a later one of the session was
+//! handed off) and one larger than any segment are acknowledged at once.
+//! Otherwise the store prices the write from the decode rank to the segment
+//! (`HandoffKv::start_pool_writeback`) and, at the landing, the round
+//! supersedes the session's shorter copies here and pool-wide
+//! (`HandoffKv::invalidate_older_copies`); the landing carries the session
+//! and tokens so L6 invalidates the other heads' HBM copies too.
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -59,6 +73,9 @@ pub struct LandedWriteback {
     pub request: RequestId,
     pub decode_worker: WorkerId,
     pub at: Time,
+    /// A pool write-back that became the session's current context: its
+    /// session and tokens, superseding shorter copies on every head.
+    pub supersedes: Option<(u32, u64)>,
 }
 
 #[derive(Debug)]
@@ -82,8 +99,11 @@ struct PdWriteback {
     /// Write-backs waiting for room, in arrival order, each with whether it
     /// has waited (it then starts when room appears, not at its arrival).
     waiting: VecDeque<(DecodeWriteback, bool)>,
-    /// Started write-backs: the decode worker to acknowledge, and the session.
-    in_flight: HashMap<RequestId, (WorkerId, u32)>,
+    /// Started write-backs: the decode worker to acknowledge, the session,
+    /// and the context's tokens.
+    in_flight: HashMap<RequestId, (WorkerId, u32, u64)>,
+    /// Into the shared DRAM pool rather than this head's HBM.
+    pooled: bool,
 }
 
 impl std::fmt::Debug for PdWriteback {
@@ -115,8 +135,17 @@ impl PdHandoff {
             latest: HashMap::new(),
             waiting: VecDeque::new(),
             in_flight: HashMap::new(),
+            pooled: false,
         });
         self
+    }
+
+    /// Take each finished session round's context into the shared DRAM pool,
+    /// priced from the decode rank to the segment over `cluster`.
+    pub(crate) fn with_pool_writeback(self, cluster: SharedGpuCluster) -> Self {
+        let mut this = self.with_writeback(cluster);
+        this.writeback.as_mut().unwrap().pooled = true;
+        this
     }
 
     /// Hold `request`'s `kv_tokens` of context for the decode side's pull.
@@ -176,7 +205,7 @@ impl PdHandoff {
             return;
         };
         for (request, at) in kv_store.take_landed_writebacks(now) {
-            let (decode_worker, session) = writeback
+            let (decode_worker, session, tokens) = writeback
                 .in_flight
                 .remove(&request)
                 .expect("a landed write-back was started here");
@@ -184,12 +213,48 @@ impl PdHandoff {
             if current {
                 writeback.latest.remove(&session);
             }
+            let supersedes = (writeback.pooled && current).then_some((session, tokens));
             kv_store.restore_writeback(request, current, at);
             done.push(LandedWriteback {
                 request,
                 decode_worker,
                 at,
+                supersedes,
             });
+        }
+        if writeback.pooled {
+            while let Some((front, _)) = writeback.waiting.pop_front() {
+                let round = writeback.rounds.remove(&front.req);
+                let current = round.is_some_and(|round| {
+                    writeback.latest.get(&round.session_id()) == Some(&front.req)
+                });
+                let ready = match round {
+                    Some(round) if current => kv_store.start_pool_writeback(
+                        partition,
+                        front.req,
+                        round,
+                        front.kv_tokens,
+                        front.source_gid,
+                        front.at,
+                    ),
+                    _ => None,
+                };
+                match (ready, round) {
+                    (Some(_), Some(round)) => {
+                        writeback.in_flight.insert(
+                            front.req,
+                            (front.decode_worker, round.session_id(), front.kv_tokens),
+                        );
+                    }
+                    _ => done.push(LandedWriteback {
+                        request: front.req,
+                        decode_worker: front.decode_worker,
+                        at: front.at,
+                        supersedes: None,
+                    }),
+                }
+            }
+            return;
         }
         while let Some((front, waited)) = writeback.waiting.front() {
             let round = writeback.rounds.get(&front.req).copied();
@@ -212,6 +277,7 @@ impl PdHandoff {
                         request: front.req,
                         decode_worker: front.decode_worker,
                         at: if waited { now } else { front.at },
+                        supersedes: None,
                     });
                 }
                 WritebackRoom::Start => {
@@ -246,9 +312,10 @@ impl PdHandoff {
                         ready,
                         start,
                     );
-                    writeback
-                        .in_flight
-                        .insert(front.req, (front.decode_worker, round.session_id()));
+                    writeback.in_flight.insert(
+                        front.req,
+                        (front.decode_worker, round.session_id(), front.kv_tokens),
+                    );
                 }
             }
         }

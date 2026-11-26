@@ -534,6 +534,16 @@ pub enum PipelineHeadMsg {
     /// prefilled and sends its whole context back to the stages. Routed by
     /// L6 from `PdDecodeEvent::WritebackReady`.
     Writeback(DecodeWriteback),
+    /// PD prefill head in a shared DRAM pool: another head's pool write-back
+    /// of `req` made `tokens` context tokens `session`'s current context at
+    /// `at`; drop the shorter copies here. Routed by L6 from a
+    /// `WritebackLanded` whose `supersedes` is set, to every other head.
+    InvalidateSession {
+        req: RequestId,
+        session: u32,
+        tokens: u64,
+        at: Time,
+    },
 }
 
 /// Pipeline head event set.
@@ -567,6 +577,10 @@ pub enum PipelineHeadEvent {
         req: RequestId,
         decode_worker: WorkerId,
         at: Time,
+        /// A shared-pool write-back that became its session's current
+        /// context: the session and its tokens, for L6 to invalidate the
+        /// shorter copies on the other heads.
+        supersedes: Option<(u32, u64)>,
     },
 }
 
@@ -709,6 +723,14 @@ pub struct WorkerConfig {
     /// Read by the PD speculative decode recipe and, with `pd_handoff`, the
     /// pipeline recipe.
     pub pd_writeback: bool,
+    /// With `pd_writeback` on a PD prefill head: the round goes into the
+    /// shared DRAM pool (`writeback_target: shared-pool`), not this head's
+    /// HBM. Only the pipeline recipe reads it.
+    pub pd_writeback_pool: bool,
+    /// The PD prefill heads' shared DRAM pool (`shared_pool`): this head's
+    /// DRAM tier (`prefix_tiers[0]`, its segment) joins it. Only the
+    /// pipeline recipe reads it.
+    pub shared_dram_pool: Option<crate::worker::kv::SharedDramPool>,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -788,6 +810,8 @@ impl Default for WorkerConfig {
             external_decode: false,
             pd_handoff: None,
             pd_writeback: false,
+            pd_writeback_pool: false,
+            shared_dram_pool: None,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,

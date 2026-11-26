@@ -60,6 +60,9 @@ impl PrefixCacheJournal {
             TierEventKind::Invalidate => {
                 PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::Invalidated)
             }
+            TierEventKind::Writeback => {
+                PrefixCacheEventKind::Retain(PrefixCacheRetentionReason::Writeback)
+            }
             TierEventKind::Read => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierRead),
             TierEventKind::Hop => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierHop),
         };

@@ -154,6 +154,19 @@ pub trait MicrobatchAdmission<K: KvStore> {
     fn next_writeback_landing(&self, _kv_store: &K) -> Option<Time> {
         None
     }
+    /// PD prefill sharing a DRAM pool: another head's pool write-back made
+    /// `tokens` context tokens the session's current context; drop the
+    /// shorter copies of it here (`HandoffKv::invalidate_older_copies`).
+    fn invalidate_session(
+        &mut self,
+        _kv_store: &mut K,
+        _request: RequestId,
+        _session_id: u32,
+        _tokens: u64,
+        _now: Time,
+    ) {
+        unreachable!("only a PD prefill head in a shared DRAM pool drops superseded copies")
+    }
     fn queued_requests(&self) -> u32;
     /// Take in the host-tier reads landed by `now`; returns the latest
     /// landing, if any landed.
