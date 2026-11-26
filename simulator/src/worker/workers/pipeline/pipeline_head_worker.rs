@@ -36,6 +36,15 @@
 //! the time the pull landed, so the KV they free is sampled in time order and
 //! the next formation may start from that time.
 //!
+//! With a write-back (the admission's `with_pd_writeback`) L6 routes a
+//! decode's `Writeback` of a finished round here. Each tick, after releases,
+//! exits and tier reads (which free HBM and its loading area), the admission
+//! puts back the write-backs landed by now and starts the waiting ones the
+//! store has room for, before any formation, so a write-back starts ahead of
+//! the tier reads that formation would start. The head emits
+//! `WritebackLanded` for each landed (or never-fitting) one, for L6 to free
+//! the decode's copy, and wakes at the next landing.
+//!
 //! Reading order: state types → struct → construction → `IterWorker` → message
 //! handlers → tick (exits, stage-0 completion, formation) → wakeup → tests.
 
@@ -44,13 +53,14 @@ use std::rc::Rc;
 
 use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
-use crate::worker::admission::{MicrobatchAdmission, PrefillHandoff};
+use crate::worker::admission::{LandedWriteback, MicrobatchAdmission, PrefillHandoff};
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{IterWorkerKv, TierBytes};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
-    IterBatchPlan, PipelineHeadEvent, PipelineHeadMsg, PipelineMicrobatch, WorkerStatus,
+    DecodeWriteback, IterBatchPlan, PipelineHeadEvent, PipelineHeadMsg, PipelineMicrobatch,
+    WorkerStatus,
 };
 
 /// Activation size and depth of the pipeline this head feeds.
@@ -109,6 +119,9 @@ where
     state_changed_at: Time,
     completed: Vec<RequestId>,
     handed_off: Vec<PrefillHandoff>,
+    /// PD write-back: whether a decode's write-back arrived since the last tick.
+    writeback_arrived: bool,
+    landed_writebacks: Vec<LandedWriteback>,
 }
 
 impl<K, A, E> PipelineHeadWorker<K, A, E>
@@ -152,6 +165,8 @@ where
             state_changed_at: Time::ZERO,
             completed: Vec::new(),
             handed_off: Vec::new(),
+            writeback_arrived: false,
+            landed_writebacks: Vec::new(),
         }
     }
 
@@ -192,6 +207,7 @@ where
                 self.on_msg_microbatch_exit(microbatch, at)
             }
             PipelineHeadMsg::ReleaseKv { req, at } => self.on_msg_release_kv(req, at),
+            PipelineHeadMsg::Writeback(writeback) => self.on_msg_writeback(writeback),
         }
     }
 
@@ -231,6 +247,11 @@ where
         self.releases.push((request, at));
     }
 
+    fn on_msg_writeback(&mut self, writeback: DecodeWriteback) {
+        self.admission.accept_writeback(writeback);
+        self.writeback_arrived = true;
+    }
+
     fn tick_inner(&mut self, now: Time, events: &mut Vec<PipelineHeadEvent>) -> Option<Time> {
         if std::mem::take(&mut self.request_arrived) {
             self.state_changed_at = self.state_changed_at.max(now);
@@ -248,6 +269,7 @@ where
         if let Some(landed) = self.admission.land_reads(&mut self.kv_store, now) {
             self.state_changed_at = self.state_changed_at.max(landed);
         }
+        self.advance_writebacks(now, events);
         loop {
             let mut progressed = false;
             if self
@@ -330,6 +352,28 @@ where
         }
     }
 
+    /// PD write-back: take in the write-backs landed by `now` (each a
+    /// retained context the next formation may hit) and start the waiting
+    /// ones there is room for.
+    fn advance_writebacks(&mut self, now: Time, events: &mut Vec<PipelineHeadEvent>) {
+        let arrived = std::mem::take(&mut self.writeback_arrived);
+        self.admission
+            .advance_writebacks(&mut self.kv_store, now, &mut self.landed_writebacks);
+        if arrived {
+            // Starting one changes the store (its hold, the victim chain).
+            self.state_changed_at = self.state_changed_at.max(now);
+        }
+        for landed in self.landed_writebacks.drain(..) {
+            self.state_changed_at = self.state_changed_at.max(landed.at);
+            events.push(PipelineHeadEvent::WritebackLanded {
+                worker: self.context.id,
+                req: landed.request,
+                decode_worker: landed.decode_worker,
+                at: landed.at,
+            });
+        }
+    }
+
     /// PD prefill: release the contexts whose decode pull has landed.
     fn release_pulled_contexts(&mut self) {
         for (request, at) in std::mem::take(&mut self.releases) {
@@ -380,7 +424,12 @@ where
     }
 
     /// Start one unit (a whole microbatch, or its front or back) on stage 0.
-    fn launch_unit(&mut self, id: u64, input: UnifiedArchInput, start: Time) -> ComputingMicrobatch {
+    fn launch_unit(
+        &mut self,
+        id: u64,
+        input: UnifiedArchInput,
+        start: Time,
+    ) -> ComputingMicrobatch {
         let tokens: u64 = input
             .groups
             .iter()
@@ -408,11 +457,14 @@ where
             Some(computing) => Some(computing.compute_end),
             None => self.admission.next_landing_after(now),
         };
-        let landing = self.admission.next_read_landing(&self.kv_store);
-        match (compute, landing) {
-            (Some(compute), Some(landing)) => Some(compute.min(landing)),
-            (compute, landing) => compute.or(landing),
-        }
+        [
+            compute,
+            self.admission.next_read_landing(&self.kv_store),
+            self.admission.next_writeback_landing(&self.kv_store),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -570,7 +622,9 @@ mod tests {
         let store = shared_with(&[(0, 4, 1), (1, 4, 1), (2, 4, 1), (3, 4, 1), (4, 4, 1)]);
         let layout = crate::arch::kv_layout::KvCacheLayout::new()
             .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 2))
-            .with_part(crate::arch::kv_layout::KvCachePart::sliding_window("swa", 2, 1));
+            .with_part(crate::arch::kv_layout::KvCachePart::sliding_window(
+                "swa", 2, 1,
+            ));
         let mut worker = build_pipeline_head_worker_with_back(
             WorkerId(0),
             "stage",
@@ -2239,5 +2293,249 @@ mod tests {
         };
         assert_eq!(hit(PdRelease::Retain), Some(50));
         assert_eq!(hit(PdRelease::Drop).unwrap_or(0), 0);
+    }
+
+    // ── PD write-back ────────────────────────────────────────────────────────
+
+    /// A PD prefill head taking write-backs, on a cluster moving 100 B per
+    /// ms, with stage 1's and a decode rank's groups beside it: returns the
+    /// head and `(stage groups, decode group)`.
+    fn writeback_head(
+        store: SharedRequests,
+        config: WorkerConfig,
+        staged: bool,
+    ) -> (PipelineHead<FakeModel>, Rc<[u16]>, u16) {
+        let cluster: crate::worker::gpu_cluster::SharedGpuCluster =
+            Rc::new(std::cell::RefCell::new(crate::worker::GpuCluster::new(
+                crate::worker::CostSource::analytic(1e-4),
+            )));
+        let config = WorkerConfig {
+            pd_handoff: Some(PdRelease::Retain),
+            pd_writeback: true,
+            ..config
+        };
+        let layout = PipelineLayout {
+            tier_bytes: TierBytes {
+                per_token: 2,
+                state: if staged { 2 } else { 0 },
+            },
+            ..LAYOUT
+        };
+        let head = build_pipeline_head_worker(
+            WorkerId(0),
+            "stage",
+            Arc::new(FakeModel::for_ms(1.0)),
+            layout,
+            &kv_layout(),
+            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
+            store,
+            config,
+            None,
+            PoolId(0),
+            "test-gpu",
+            Rc::clone(&cluster),
+        );
+        let mut cluster = cluster.borrow_mut();
+        let stage1 = cluster.allocate(0, 1, 1, "test-gpu", "stage");
+        let stage1 = cluster.register_comm_group(stage1, 1, "stage", 1);
+        let decode = cluster.allocate(1, 0, 1, "test-gpu", "decode");
+        let decode = cluster.register_comm_group(decode, 1, "decode", 0);
+        let groups: Rc<[u16]> = Rc::from(vec![head.send_gid(), stage1]);
+        (head, groups, decode)
+    }
+
+    fn writeback(
+        req: u32,
+        kv_tokens: u64,
+        groups: &Rc<[u16]>,
+        decode: u16,
+        at_ms: f64,
+    ) -> PipelineHeadMsg {
+        PipelineHeadMsg::Writeback(crate::worker::types::DecodeWriteback {
+            req: RequestId(req),
+            kv_tokens,
+            source_gid: decode,
+            stage_groups: Rc::clone(groups),
+            decode_worker: WorkerId(9),
+            at: Time::from_ms(at_ms),
+        })
+    }
+
+    fn writebacks_landed(events: &[PipelineHeadEvent]) -> Vec<(RequestId, Time)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PipelineHeadEvent::WritebackLanded {
+                    req,
+                    decode_worker,
+                    at,
+                    ..
+                } => {
+                    assert_eq!(*decode_worker, WorkerId(9));
+                    Some((*req, *at))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Session 7's round 0 (a 50-token prompt, 5 outputs) is handed off at
+    /// about 2 ms and pulled at 30 ms.
+    fn first_round_pulled(
+        worker: &mut PipelineHead<FakeModel>,
+        events: &mut Vec<PipelineHeadEvent>,
+    ) {
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+        run_until(worker, Time::ZERO, Time::from_ms(20.0), events);
+        assert_eq!(handed_off(events), vec![(RequestId(0), 50, vec![100, 100])]);
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(0),
+            at: Time::from_ms(30.0),
+        });
+        run_until(worker, Time::from_ms(30.0), Time::from_ms(31.0), events);
+    }
+
+    #[test]
+    fn a_written_back_round_is_the_next_rounds_prefix() {
+        // Round 1 declares round 0's 55 tokens. Without a write-back the
+        // head retained only the 50-token prompt
+        // (`a_released_context_is_retained_under_retain_and_freed_under_drop`);
+        // the decode's write-back of the prompt and 4 outputs makes it 54.
+        let store = shared_with(&[(0, 50, 5), (1, 4, 5)]);
+        as_session(&store, 0, 7, 0, 0.0);
+        as_session(&store, 1, 7, 55, 60.0);
+        let (mut worker, groups, decode) =
+            writeback_head(Rc::clone(&store), pd_head_config(), false);
+        let mut events = Vec::new();
+        first_round_pulled(&mut worker, &mut events);
+        worker.enqueue(writeback(0, 54, &groups, decode, 40.0));
+        // The head wakes at the landing by itself.
+        run_until(
+            &mut worker,
+            Time::from_ms(40.0),
+            Time::from_ms(59.0),
+            &mut events,
+        );
+        let landed = writebacks_landed(&events);
+        assert_eq!(landed.len(), 1);
+        assert!(landed[0].1 > Time::from_ms(40.0), "{landed:?}");
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        run_until(
+            &mut worker,
+            Time::from_ms(60.0),
+            Time::from_ms(90.0),
+            &mut events,
+        );
+        assert_eq!(handed_off(&events).len(), 2);
+        assert_eq!(hit_tokens(&store, 1), Some(54));
+    }
+
+    #[test]
+    fn a_writeback_waits_while_held_hand_offs_leave_no_room() {
+        // Round 0 retained, then a 100-token prompt pushes it out and stays
+        // held: the 54-token write-back (100 + 54 > 120) waits, and the
+        // decode keeps its copy, until that pull releases the hold at 70 ms.
+        let store = shared_with(&[(0, 50, 5), (1, 100, 5), (2, 4, 5)]);
+        as_session(&store, 0, 7, 0, 0.0);
+        as_session(&store, 2, 7, 55, 100.0);
+        let (mut worker, groups, decode) =
+            writeback_head(Rc::clone(&store), pd_head_config(), false);
+        let mut events = Vec::new();
+        first_round_pulled(&mut worker, &mut events);
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        run_until(
+            &mut worker,
+            Time::from_ms(31.0),
+            Time::from_ms(39.0),
+            &mut events,
+        );
+        assert_eq!(handed_off(&events).len(), 2);
+        worker.enqueue(writeback(0, 54, &groups, decode, 40.0));
+        run_until(
+            &mut worker,
+            Time::from_ms(40.0),
+            Time::from_ms(69.0),
+            &mut events,
+        );
+        assert!(writebacks_landed(&events).is_empty());
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(1),
+            at: Time::from_ms(70.0),
+        });
+        run_until(
+            &mut worker,
+            Time::from_ms(70.0),
+            Time::from_ms(99.0),
+            &mut events,
+        );
+        let landed = writebacks_landed(&events);
+        assert_eq!(landed.len(), 1);
+        assert!(
+            landed[0].1 > Time::from_ms(70.0),
+            "started at the release: {landed:?}"
+        );
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(2)));
+        run_until(
+            &mut worker,
+            Time::from_ms(100.0),
+            Time::from_ms(130.0),
+            &mut events,
+        );
+        assert_eq!(hit_tokens(&store, 2), Some(54));
+    }
+
+    #[test]
+    fn staged_writebacks_share_the_loading_area_in_arrival_order() {
+        // A 48-token loading area: a 30-token write-back (and its state's
+        // tier token) takes 31, so a second waits for the first's landing.
+        let store = shared_with(&[(0, 30, 5), (1, 30, 5)]);
+        as_session(&store, 0, 7, 0, 0.0);
+        as_session(&store, 1, 8, 0, 0.0);
+        let (mut worker, groups, decode) = writeback_head(
+            Rc::clone(&store),
+            WorkerConfig {
+                prefix_tier_warm_start: false,
+                ..staged_config(tiered_config().prefix_tiers)
+            },
+            true,
+        );
+        let mut events = Vec::new();
+        for id in 0..2 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(&mut worker, Time::ZERO, Time::from_ms(20.0), &mut events);
+        assert_eq!(handed_off(&events).len(), 2);
+        for id in 0..2 {
+            worker.enqueue(PipelineHeadMsg::ReleaseKv {
+                req: RequestId(id),
+                at: Time::from_ms(21.0),
+            });
+        }
+        worker.enqueue(writeback(0, 30, &groups, decode, 22.0));
+        worker.enqueue(writeback(1, 30, &groups, decode, 22.0));
+        run_until(
+            &mut worker,
+            Time::from_ms(22.0),
+            Time::from_ms(200.0),
+            &mut events,
+        );
+        let landed = writebacks_landed(&events);
+        assert_eq!(
+            landed.iter().map(|&(req, _)| req).collect::<Vec<_>>(),
+            vec![RequestId(0), RequestId(1)]
+        );
+        // The second started only at the first's landing, so it took a whole
+        // transfer longer.
+        let first = landed[0].1 - Time::from_ms(22.0);
+        let second = landed[1].1 - landed[0].1;
+        assert_eq!(first, second, "{landed:?}");
+    }
+
+    fn pd_head_config() -> WorkerConfig {
+        WorkerConfig {
+            max_batch_tokens: Some(64),
+            attn_kv_bytes: 240,
+            ..WorkerConfig::default()
+        }
     }
 }

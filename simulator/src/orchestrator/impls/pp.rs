@@ -27,14 +27,21 @@
 //! once per stage at construction, [`PipelineSendGroup`]) and passes the
 //! [`PipelineHandoff`] up; [`PpStagePoolController::release_kv`] routes the
 //! decode side's acknowledgement back to the head. A `pp` deployment's heads
-//! complete every request and hand nothing off.
+//! complete every request and hand nothing off. With a PD write-back
+//! ([`PpStagePoolController::write_back`]) a decode's finished round goes back
+//! to the head that prefilled it, with every stage's send group as the
+//! stage's receive group, and each landing the head acknowledges
+//! (`WritebackLanded`) is collected for the flow to route back to the decode
+//! ([`PpStagePoolController::take_writeback_acks`]). A session's next round
+//! follows to that head: it retains the most of the session's prefix, and
+//! failing that the session keeps its replica.
 //!
 //! [`PipelineHeadWorker`]: crate::worker::workers::pipeline::PipelineHeadWorker
 
 use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
 use crate::worker::{
-    ClusterNetwork, GpuCluster, IterWorker, KvSource, PipelineHeadEvent, PipelineHeadMsg,
-    PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
+    ClusterNetwork, DecodeWriteback, GpuCluster, IterWorker, KvSource, PipelineHeadEvent,
+    PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
 };
 
 use std::collections::HashMap;
@@ -75,7 +82,7 @@ struct PpReplica<H, S> {
     followers: Vec<S>,
     follower_wakeups: Vec<Time>,
     /// Each stage's send group, stage 0 first.
-    send_groups: Vec<u16>,
+    send_groups: Rc<[u16]>,
 }
 
 /// A request a PD prefill pipeline handed off: its context, held on the
@@ -88,6 +95,15 @@ pub struct PipelineHandoff {
     pub req: RequestId,
     pub kv_tokens: u64,
     pub source: KvSource,
+}
+
+/// A PD prefill head took a decode's write-back in (or found it could never
+/// fit): the decode worker holding the context may free it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WritebackAck {
+    pub decode_worker: WorkerId,
+    pub req: RequestId,
+    pub at: Time,
 }
 
 // ── L6a: the stage pool ──────────────────────────────────────────────────────
@@ -108,6 +124,8 @@ where
     session_replica: HashMap<u32, usize>,
     head_events: Vec<PipelineHeadEvent>,
     stage_events: Vec<PipelineStageEvent>,
+    /// PD write-back acknowledgements since the flow last took them.
+    writeback_acks: Vec<WritebackAck>,
 }
 
 impl<H, S> PpStagePoolController<H, S>
@@ -153,6 +171,7 @@ where
             session_replica: HashMap::new(),
             head_events: Vec::new(),
             stage_events: Vec::new(),
+            writeback_acks: Vec::new(),
         }
     }
 }
@@ -330,6 +349,16 @@ where
                     source: KvSource::Slices(slices),
                 });
             }
+            PipelineHeadEvent::WritebackLanded {
+                req,
+                decode_worker,
+                at,
+                ..
+            } => self.writeback_acks.push(WritebackAck {
+                decode_worker,
+                req,
+                at,
+            }),
             PipelineHeadEvent::MicrobatchLaunched { worker, microbatch } => {
                 let (replica, stage) = self.locate(worker);
                 debug_assert_eq!(stage, 0);
@@ -369,6 +398,42 @@ where
         let (replica, stage) = self.locate(head);
         debug_assert_eq!(stage, 0, "only a head holds a handed-off context");
         self.route_to_head(replica, PipelineHeadMsg::ReleaseKv { req, at });
+    }
+
+    /// A decode finished `req`, which `head` prefilled, at `at` and holds its
+    /// `kv_tokens` of context on its rank's group `source_gid`: send it back
+    /// to the head's stages, each into its own send group.
+    pub fn write_back(
+        &mut self,
+        head: WorkerId,
+        req: RequestId,
+        kv_tokens: u64,
+        source_gid: u16,
+        decode_worker: WorkerId,
+        at: Time,
+    ) {
+        let (replica, stage) = self.locate(head);
+        debug_assert_eq!(
+            stage, 0,
+            "a write-back returns to the head that prefilled it"
+        );
+        let stage_groups = Rc::clone(&self.replicas[replica].send_groups);
+        self.route_to_head(
+            replica,
+            PipelineHeadMsg::Writeback(DecodeWriteback {
+                req,
+                kv_tokens,
+                source_gid,
+                stage_groups,
+                decode_worker,
+                at,
+            }),
+        );
+    }
+
+    /// Move the write-back acknowledgements since the last call into `acks`.
+    pub fn take_writeback_acks(&mut self, acks: &mut Vec<WritebackAck>) {
+        acks.append(&mut self.writeback_acks);
     }
 
     /// `(replica, stage)` of a worker id.

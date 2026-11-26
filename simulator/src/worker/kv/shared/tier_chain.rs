@@ -381,6 +381,9 @@ pub(crate) enum TierEventKind {
     TooLarge,
     /// The session's next request shares less than the entry holds.
     Cut,
+    /// A stale copy dropped for a newer context of the session (a PD decode's
+    /// write-back, [`TierChain::invalidate`]).
+    Invalidate,
     /// A read of the entry's first `hit_tokens`.
     Read,
     /// A staged SSD read of `hit_tokens` moving on from DRAM's loading area
@@ -1380,6 +1383,27 @@ impl TierChain {
             positions,
             end,
             earlier,
+        }
+    }
+
+    /// A newer context of the session superseded every copy the tiers hold:
+    /// drop the session's entry in each tier, passing nothing down.
+    pub(crate) fn invalidate(&mut self, session_id: u32) {
+        let state_tokens = self.state_tokens;
+        for tier in 0..self.tiers.len() {
+            let before = self.used(tier);
+            let Some(entry) = self.tiers[tier].remove(session_id, state_tokens) else {
+                continue;
+            };
+            self.log(
+                tier,
+                TierEventKind::Invalidate,
+                session_id,
+                (entry.tokens(), 0),
+                before,
+                0,
+                None,
+            );
         }
     }
 

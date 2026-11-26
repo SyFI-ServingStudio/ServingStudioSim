@@ -33,7 +33,8 @@ use super::PipelineHead;
 /// `pd_handoff` (the prefill pool of a `pd` deployment) a request is handed
 /// off at its first token, each stage sending its own layers' slice of the
 /// context (`kv_shares.stages`), and the head holds the context until the
-/// decode side's pull lands.
+/// decode side's pull lands; with `pd_writeback` the decode then sends each
+/// finished session round's whole context back here over `cluster`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     id: WorkerId,
@@ -187,6 +188,14 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
             "a PD prefill head needs every stage's KV layout"
         );
         admission = admission.with_pd_handoff(release, stage_bytes);
+        if config.pd_writeback {
+            admission = admission.with_pd_writeback(cluster.clone());
+        }
+    } else {
+        assert!(
+            !config.pd_writeback,
+            "a PD write-back returns a context to the prefill head that handed it off"
+        );
     }
     if let Some(spec) = config.back_batching {
         let probe = back_probe.expect("back batching on a pipeline needs the pipeline's probe");

@@ -196,6 +196,10 @@ pub enum PdDecodeMsg {
         /// (`PdPrefillMsg::ReleaseKv`) and let it free its held capacity.
         prefill_worker: WorkerId,
     },
+    /// Write-back (`writeback_target: sticky-prefill`): the prefill side took
+    /// in `req`'s write-back at `at`, so the decode may free the context it
+    /// held for it. Routed by L6 from `PipelineHeadEvent::WritebackLanded`.
+    WritebackLanded { req: RequestId, at: Time },
 }
 
 /// PD decode worker's full event set: the universal `RequestComplete` (inlined)
@@ -214,6 +218,20 @@ pub enum PdDecodeEvent {
         worker: WorkerId,
         req: RequestId,
         prefill_worker: WorkerId,
+    },
+    /// Write-back (`writeback_target: sticky-prefill`): `req` finished
+    /// decoding and the decode holds its whole context, `kv_tokens` (its
+    /// prompt and every output but the last) with the round-end state, until
+    /// `prefill_worker`, which prefilled it, has taken it back from the
+    /// decode rank's group `source_gid` (`PdDecodeMsg::WritebackLanded`).
+    /// `at`: when the decode finished it.
+    WritebackReady {
+        worker: WorkerId,
+        req: RequestId,
+        prefill_worker: WorkerId,
+        kv_tokens: u64,
+        source_gid: u16,
+        at: Time,
     },
 }
 
@@ -478,8 +496,26 @@ pub struct PipelineMicrobatch {
     pub ready_at: Time,
 }
 
+/// A PD decode's write-back of one finished round, as L6 routes it to the
+/// pipeline head that prefilled the round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeWriteback {
+    pub req: RequestId,
+    /// Context tokens written back: the prompt and every output but the last.
+    pub kv_tokens: u64,
+    /// The decode rank's comm group the context is sent from.
+    pub source_gid: u16,
+    /// Each stage's comm group, stage 0 first: stage `s` receives its own
+    /// layers' slice.
+    pub stage_groups: Rc<[u16]>,
+    /// The decode worker holding the context until the write-back lands.
+    pub decode_worker: WorkerId,
+    /// When the decode finished the round.
+    pub at: Time,
+}
+
 /// Pipeline head (stage 0) message set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineHeadMsg {
     Request(RequestId),
     /// Microbatch `microbatch` left the last stage at `at`.
@@ -494,6 +530,10 @@ pub enum PipelineHeadMsg {
         req: RequestId,
         at: Time,
     },
+    /// PD prefill head with a write-back: the decode finished a round it
+    /// prefilled and sends its whole context back to the stages. Routed by
+    /// L6 from `PdDecodeEvent::WritebackReady`.
+    Writeback(DecodeWriteback),
 }
 
 /// Pipeline head event set.
@@ -518,6 +558,15 @@ pub enum PipelineHeadEvent {
         req: RequestId,
         kv_tokens: u64,
         stage_bytes: Rc<[u64]>,
+    },
+    /// PD prefill head with a write-back: `req`'s write-back landed at `at`
+    /// and the decode worker holding its context may free it
+    /// (`PdDecodeMsg::WritebackLanded`).
+    WritebackLanded {
+        worker: WorkerId,
+        req: RequestId,
+        decode_worker: WorkerId,
+        at: Time,
     },
 }
 
@@ -654,6 +703,12 @@ pub struct WorkerConfig {
     /// first token until the decode side's pull lands, then retains or drops
     /// it. `None`: not a PD prefill. Only the pipeline recipe reads it.
     pub pd_handoff: Option<crate::worker::config::PdRelease>,
+    /// PD write-back (`writeback_target: sticky-prefill`): a PD decode sends
+    /// each finished session round's whole context back to the prefill head
+    /// that prefilled it, which takes it in as the session's retained prefix.
+    /// Read by the PD speculative decode recipe and, with `pd_handoff`, the
+    /// pipeline recipe.
+    pub pd_writeback: bool,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -732,6 +787,7 @@ impl Default for WorkerConfig {
             recurrent_state_anchors_in_place: false,
             external_decode: false,
             pd_handoff: None,
+            pd_writeback: false,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,

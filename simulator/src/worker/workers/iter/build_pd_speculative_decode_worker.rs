@@ -15,7 +15,9 @@
 //! Each attention DP rank receives on its own comm group, over its own
 //! `num_attn_shards` GPUs (rank `r` holds GPUs `r * num_attn_shards ..` of the
 //! worker's block, the layout `num_attn_shards` derives from), so pulls to
-//! different ranks do not share a receive link.
+//! different ranks do not share a receive link. With `pd_writeback` the same
+//! group sends each finished session round's context back to its prefill
+//! (`HandoffIngress::with_writeback`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,11 +64,11 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
             )
         })
         .collect();
-    let admission = parts.admission.with_ingress(HandoffIngress::new(
-        cluster,
-        receive_group_ids,
-        parts.kv_accounting,
-    ));
+    let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting);
+    let admission = parts.admission.with_ingress(match config.pd_writeback {
+        true => ingress.with_writeback(),
+        false => ingress,
+    });
     IterBatchWorker::from_components(parts.context, parts.kv_store, admission, parts.execution)
 }
 

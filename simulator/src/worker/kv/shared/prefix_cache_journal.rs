@@ -57,6 +57,9 @@ impl PrefixCacheJournal {
                 PrefixCacheEventKind::Retain(PrefixCacheRetentionReason::NoCacheCapacity)
             }
             TierEventKind::Cut => PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::TierCut),
+            TierEventKind::Invalidate => {
+                PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::Invalidated)
+            }
             TierEventKind::Read => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierRead),
             TierEventKind::Hop => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierHop),
         };
@@ -141,6 +144,9 @@ impl PrefixCacheJournal {
             }
             PrefixCacheMutationKind::ReplacementPolicyEviction => {
                 PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::ReplacementPolicy)
+            }
+            PrefixCacheMutationKind::Invalidated => {
+                PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::Invalidated)
             }
             PrefixCacheMutationKind::Retain => PrefixCacheEventKind::Retain(retain_reason),
         }

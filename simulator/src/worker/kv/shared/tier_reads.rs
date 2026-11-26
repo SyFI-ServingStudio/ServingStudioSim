@@ -7,6 +7,13 @@
 //! request is admitted is read again. A staged SSD read with a DRAM loading
 //! area lands in DRAM first, waits there for room in HBM's area, in landing
 //! order, and then hops on to HBM.
+//!
+//! The inbound sibling of a read is a PD decode's write-back
+//! ([`InboundWritebacks`]): the session's whole round arriving from the decode
+//! rank instead of a host tier. It takes HBM's loading area (or, unstaged, its
+//! hold) when it starts, so it competes with tier reads under the same quota,
+//! and is put back as the session's retained context when it lands, with no
+//! admission in between.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -16,6 +23,7 @@ use std::rc::Rc;
 use serde::Serialize;
 
 use crate::common::{RequestId, Time};
+use crate::worker::kv::HandBack;
 use crate::worker::shared::advance_scope::PartitionId;
 
 use super::tier_chain::{LoadingReport, StagedCharge, TierBytes, TierHit, TierRead, TierReport};
@@ -249,5 +257,58 @@ impl TierReads {
 
     pub(crate) fn stats(&self, partition: PartitionId) -> &AdmissionStats {
         &self.stats[partition as usize]
+    }
+}
+
+/// One PD decode write-back on its way into HBM.
+#[derive(Clone, Debug)]
+pub(crate) struct InboundWriteback {
+    pub(crate) partition: PartitionId,
+    /// The round it returns: the session, where its prompt ended, and what it
+    /// shared with the session's previous context.
+    pub(crate) round: HandBack,
+    /// Context tokens it carries: the prompt and every output but the last.
+    pub(crate) tokens: u64,
+    /// What it holds in HBM's loading area; `None` unstaged.
+    pub(crate) staged: Option<StagedCharge>,
+}
+
+/// Write-backs from a PD decode in flight, by landing time.
+#[derive(Default)]
+pub(crate) struct InboundWritebacks {
+    records: HashMap<RequestId, InboundWriteback>,
+    landing: BinaryHeap<Reverse<(Time, RequestId)>>,
+}
+
+impl InboundWritebacks {
+    /// Track a write-back of `request`'s round that lands at `ready`.
+    pub(crate) fn start(&mut self, request: RequestId, ready: Time, writeback: InboundWriteback) {
+        let previous = self.records.insert(request, writeback);
+        debug_assert!(previous.is_none(), "one write-back per round");
+        self.landing.push(Reverse((ready, request)));
+    }
+
+    pub(crate) fn next_landing(&self) -> Option<Time> {
+        self.landing.peek().map(|Reverse((ready, _))| *ready)
+    }
+
+    /// The write-backs landed by `now`, in landing order, each with its
+    /// landing time; their records stay until [`Self::take`].
+    pub(crate) fn land(&mut self, now: Time) -> Vec<(RequestId, Time)> {
+        let mut landed = Vec::new();
+        while let Some(&Reverse((ready, request))) = self.landing.peek() {
+            if ready > now {
+                break;
+            }
+            self.landing.pop();
+            landed.push((request, ready));
+        }
+        landed
+    }
+
+    pub(crate) fn take(&mut self, request: RequestId) -> InboundWriteback {
+        self.records
+            .remove(&request)
+            .expect("a landed write-back has a record")
     }
 }

@@ -115,7 +115,11 @@ pub(crate) fn kv_cache_store_with_retained_scale(
         sampler,
         prefix_cache_logger,
     )
-    .with_external_decode(config.external_decode)
+    // A PD write-back hands each round's whole context back as an external
+    // decode does: two round-end states per round.
+    .with_external_decode(
+        config.external_decode || (config.pd_writeback && config.pd_handoff.is_some()),
+    )
 }
 
 /// `kv_store` with the config's host tiers behind each partition's prefix

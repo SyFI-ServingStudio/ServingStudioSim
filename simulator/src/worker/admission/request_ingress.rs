@@ -29,13 +29,26 @@
 //! forms a batch at each step boundary, and only then does this run. Several
 //! pulls may be in flight; the cluster serializes those sharing a link.
 //!
+//! With a write-back (`writeback_target: sticky-prefill`,
+//! [`HandoffIngress::with_writeback`]) the hand-off ingress also owns the
+//! reverse transfer. A session request that came through a pull and finishes
+//! decoding is not freed: its whole context (the prompt and every output but
+//! the last, with the round-end state) moves into the held ledger
+//! (`HandoffKv::hold`, still counted in the rank's capacity) and
+//! `PdDecodeEvent::WritebackReady` asks the prefill that prefilled it to take
+//! it back. The prefill pulls it from the rank's group when it has room; until
+//! its `PdDecodeMsg::WritebackLanded` the context stays charged here, which is
+//! the write-back's back-pressure on the decode. The request itself completes
+//! at its last token, as without a write-back.
+//!
 //! Reading order: stage vocabulary → trait → local ingress → hand-off ingress.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::common::{PdStage, RequestId, Time, UnifiedStage, WorkerId};
 use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster};
-use crate::worker::kv::{KvStore, SharedKvAccounting};
+use crate::worker::kv::{HandoffKv, KvStore, PrefixKv, SharedKvAccounting};
+use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{PdDecodeEvent, PdDecodeMsg, WorkerEventCommon, WorkerMsgCommon};
 
@@ -54,6 +67,8 @@ pub enum Inbound<H> {
     Request(RequestId),
     /// A request whose prompt KV a prefill instance holds.
     Handoff(H),
+    /// The prefill took in a finished request's write-back at the given time.
+    WritebackLanded(RequestId, Time),
 }
 
 /// Where a chunked-prefill lifecycle's requests come from.
@@ -85,6 +100,27 @@ pub trait RequestIngress {
         now: Time,
     );
     fn request_complete(worker: WorkerId, request: RequestId) -> Self::Event;
+    /// Release a request that finished decoding on `partition`: retain its
+    /// context here as its session's prefix, or, with a write-back, hold it
+    /// for the prefill to take back.
+    fn release_completed<K: PrefixKv + HandoffKv>(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        request: RequestId,
+        partition: PartitionId,
+        events: &mut Vec<Self::Event>,
+        now: Time,
+    ) {
+        let _ = (context, events);
+        kv_store.release_retaining_prefix(request, partition, now);
+    }
+    /// The prefill took `request`'s write-back in at `at`: free the context
+    /// held for it.
+    fn writeback_landed<K: HandoffKv>(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
+        let _ = (kv_store, request, at);
+        unreachable!("only a hand-off ingress with a write-back holds a context for one")
+    }
 }
 
 /// Every request is prefilled here.
@@ -177,6 +213,10 @@ pub struct HandoffIngress {
     kv_accounting: SharedKvAccounting,
     /// Scratch for the pulls landing at one formation.
     landed: Vec<InFlightPull>,
+    /// With a write-back: each request that entered decode through a pull,
+    /// with the prefill worker that prefilled it and the context it pulled,
+    /// until it finishes decoding.
+    pulled: Option<HashMap<RequestId, (WorkerId, u64)>>,
 }
 
 impl HandoffIngress {
@@ -196,7 +236,15 @@ impl HandoffIngress {
             receive_group_ids,
             kv_accounting,
             landed: Vec::new(),
+            pulled: None,
         }
+    }
+
+    /// Write each finished session round's whole context back to the
+    /// prefill that prefilled it (`writeback_target: sticky-prefill`).
+    pub(crate) fn with_writeback(mut self) -> Self {
+        self.pulled = Some(HashMap::new());
+        self
     }
 
     fn land_pulls<K: KvStore>(
@@ -242,6 +290,12 @@ impl HandoffIngress {
                 req: request,
                 prefill_worker: pull.handoff.prefill_worker,
             });
+            if let Some(pulled) = &mut self.pulled {
+                pulled.insert(
+                    request,
+                    (pull.handoff.prefill_worker, pull.handoff.context_tokens),
+                );
+            }
             entered_decode.push(request);
         }
     }
@@ -315,6 +369,7 @@ impl RequestIngress for HandoffIngress {
                 context_tokens: tokens,
                 prefill_worker,
             }),
+            PdDecodeMsg::WritebackLanded { req, at } => Inbound::WritebackLanded(req, at),
         }
     }
 
@@ -374,5 +429,51 @@ impl RequestIngress for HandoffIngress {
             worker,
             req: request,
         }
+    }
+
+    /// With a write-back, a session request that came through a pull keeps
+    /// its context held (the prompt and every output but the last, whose KV
+    /// was never computed) and asks its prefill to take it back; any other
+    /// request is released as without one.
+    fn release_completed<K: PrefixKv + HandoffKv>(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        request: RequestId,
+        partition: PartitionId,
+        events: &mut Vec<Self::Event>,
+        now: Time,
+    ) {
+        let pulled = self
+            .pulled
+            .as_mut()
+            .and_then(|pulled| pulled.remove(&request));
+        let (session, emitted) = {
+            let store = context.requests.borrow();
+            let record = &store[request];
+            (
+                record.request.definition.session.session_id(),
+                record.progress.output_tokens_emitted,
+            )
+        };
+        let Some((prefill_worker, pulled_tokens)) = pulled.filter(|_| session.is_some()) else {
+            kv_store.release_retaining_prefix(request, partition, now);
+            return;
+        };
+        let kv_tokens = pulled_tokens + u64::from(emitted.saturating_sub(1));
+        kv_store.release(request, partition);
+        kv_store.hold(partition, request, kv_tokens);
+        events.push(PdDecodeEvent::WritebackReady {
+            worker: context.id,
+            req: request,
+            prefill_worker,
+            kv_tokens,
+            source_gid: self.receive_group_ids[usize::from(partition)],
+            at: now,
+        });
+    }
+
+    fn writeback_landed<K: HandoffKv>(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
+        kv_store.drop_handoff(request, at);
     }
 }

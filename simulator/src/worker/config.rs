@@ -149,6 +149,25 @@ pub enum PdRelease {
 
 const PD_RELEASE_CHOICES: [&str; 2] = ["retain", "drop"];
 
+/// Where a `pd` deployment's decode sends each finished session round's
+/// whole context (prompt and output KV, with the round-end state).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritebackTarget {
+    /// Nowhere: the decode frees it (the prefill keeps the prompt by
+    /// `pd_release`).
+    #[default]
+    None,
+    /// Back to the prefill pipeline that prefilled the round, which keeps it
+    /// as the session's retained prefix, so the next round there hits its
+    /// prompt and outputs.
+    StickyPrefill,
+    /// A pool shared by the prefill pipelines. Not implemented (phase 5).
+    SharedPool,
+}
+
+const WRITEBACK_TARGET_CHOICES: [&str; 3] = ["none", "sticky-prefill", "shared-pool"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -1437,6 +1456,13 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = PD_RELEASE_CHOICES)]
         pd_release: Option<PdRelease>,
+        /// As the prefill pool of a `pd` deployment, where the decode sends
+        /// each finished session round's whole context: `none` (default)
+        /// nowhere, `sticky-prefill` back to this pipeline (see
+        /// [`WritebackTarget`]). Only a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
+        writeback_target: Option<WritebackTarget>,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]

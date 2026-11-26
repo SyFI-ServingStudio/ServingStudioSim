@@ -932,6 +932,111 @@ impl GpuCluster {
     }
 }
 
+impl GpuCluster {
+    /// Submit a **fan-out scatter**, the reverse of [`Self::submit_gather`]:
+    /// `send_gid` delivers each `(recv_gid, bytes)` slice in `destinations` as
+    /// ONE concurrent collective (a PD decode rank writing a session's context
+    /// back to a prefill pipeline, each stage receiving its own layers' slice).
+    /// Each slice routes on its own (sender, receiver) hop. The collective
+    /// starts once the sender and every receiver are idle, pays the per-link
+    /// latency once, and lasts `α + max(sender aggregate drain, slowest
+    /// receiver's slice)`; returns when every slice is resident. The sender is
+    /// busy until then; each receiver only until its own slice has arrived.
+    ///
+    /// `kind`/`tag` are logged per destination over the shared `[start,
+    /// arrival]` window (only when a [`NetworkLogger`] is attached).
+    pub fn submit_scatter(
+        &mut self,
+        now: Time,
+        send_gid: u16,
+        destinations: &[(u16, u64)],
+        kind: &'static str,
+        tag: &str,
+    ) -> Time {
+        let s = self.groups[send_gid as usize];
+        if s.count == 0 {
+            return now;
+        }
+        // Live destinations: (recv_gid, bytes, recv_count, xfer, fabric),
+        // `xfer` each receiver's latency-stripped ingest of its slice.
+        let mut live: Vec<(u16, u64, u16, Time, &'static str)> =
+            Vec::with_capacity(destinations.len());
+        let mut total_bytes: u64 = 0;
+        let mut start = now.max(s.send_free);
+        // The sender drains over the inter hop when any destination is
+        // off-domain; otherwise over the intra hop.
+        let mut send_hop = Hop::Intra;
+        let mut send_links = s.count;
+        let mut alpha = Time::ZERO;
+        for &(rg, bytes) in destinations {
+            let r = self.groups[rg as usize];
+            if bytes == 0 || r.count == 0 {
+                continue;
+            }
+            start = start.max(r.recv_free);
+            total_bytes += bytes;
+            let (hop, hop_send_links, recv_links) = self.route(&s, &r);
+            if hop == Hop::Inter && send_hop == Hop::Intra {
+                send_hop = Hop::Inter;
+                send_links = hop_send_links;
+            }
+            let cost = self.cost.source(hop);
+            let hop_alpha = self.hop_latency(hop);
+            alpha = alpha.max(hop_alpha);
+            let per_link = (bytes as f64 / recv_links as f64).round() as u64;
+            let xfer =
+                Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
+            live.push((rg, bytes, r.count, xfer, cost.fabric_label()));
+        }
+        if live.is_empty() {
+            return now;
+        }
+        let recv_xfer_max = live
+            .iter()
+            .map(|&(_, _, _, xfer, _)| xfer)
+            .fold(Time::ZERO, Time::max);
+        let send_per_link = (total_bytes as f64 / send_links as f64).round() as u64;
+        let send_xfer = Time::from_ms(
+            (self.cost.source(send_hop).link_time(send_per_link).as_ms()
+                - self.hop_latency(send_hop).as_ms())
+            .max(0.0),
+        );
+        let arrival = start + alpha + send_xfer.max(recv_xfer_max);
+        self.groups[send_gid as usize].send_free = arrival;
+        for &(rg, _, _, xfer, _) in &live {
+            self.groups[rg as usize].recv_free = start + alpha + xfer;
+        }
+        if self.logger.is_some() {
+            for &(rg, bytes, count, _, fabric) in &live {
+                let r = self.groups[rg as usize];
+                let entry = GpuClusterEntry {
+                    net_start_ms: start.as_ms(),
+                    net_end_ms: arrival.as_ms(),
+                    src_pool_tag: s.owner_pool_tag,
+                    src_worker_id: s.owner_worker_id,
+                    dst_pool_tag: r.owner_pool_tag,
+                    dst_worker_id: r.owner_worker_id,
+                    send_gid,
+                    recv_gid: rg,
+                    send_count: s.count,
+                    recv_count: count,
+                    bytes,
+                    kind,
+                    tag: tag.to_string(),
+                    send_end_ms: arrival.as_ms(),
+                    fabric,
+                };
+                if let Some(logger) = self.logger.as_mut() {
+                    if let Err(e) = logger.record(entry) {
+                        tracing::warn!("gpu_cluster scatter log record failed: {e:#}");
+                    }
+                }
+            }
+        }
+        arrival
+    }
+}
+
 /// Where a handed-off request's KV sits on the prefill side, as a PD hand-off
 /// carries it ([`GpuCluster::submit_kv_pull`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1150,6 +1255,40 @@ mod tests {
         let d = reg(&mut c, 4, 2);
         let g = gather(&mut c, Time::ZERO, &[(s, 8_000_000)], d);
         assert!((g.as_ms() - 4.0).abs() < 1e-6, "got {}", g.as_ms());
+    }
+
+    #[test]
+    fn scatter_drains_the_sender_and_frees_each_receiver_after_its_slice() {
+        // A 2-link sender scatters 2MB and 6MB to two 1-link receivers. Each
+        // receiver ingests its slice in parallel (2ms, 6ms); the sender drains
+        // the 8MB aggregate over 2 links = 4ms → arrival = max(4, 6) = 6ms.
+        // Receiver A frees at 2ms: a follow-up 1MB transfer into it from an idle
+        // sender ends at 3ms; the sender stays busy until 6ms.
+        let mut c = cluster();
+        let s = reg(&mut c, 0, 2);
+        let ra = reg(&mut c, 2, 1);
+        let rb = reg(&mut c, 3, 1);
+        let other = reg(&mut c, 4, 1);
+        let end = c.submit_scatter(
+            Time::ZERO,
+            s,
+            &[(ra, 2_000_000), (rb, 6_000_000)],
+            "test",
+            "",
+        );
+        assert!((end.as_ms() - 6.0).abs() < 1e-6, "got {}", end.as_ms());
+        let into_a = xfer(&mut c, Time::ZERO, other, ra, 1_000_000);
+        assert!(
+            (into_a.as_ms() - 3.0).abs() < 1e-6,
+            "got {}",
+            into_a.as_ms()
+        );
+        let from_s = xfer(&mut c, Time::ZERO, s, other, 2_000_000);
+        assert!(
+            (from_s.as_ms() - 8.0).abs() < 1e-6,
+            "got {}",
+            from_s.as_ms()
+        );
     }
 
     // ── NVLink domains and per-pair cost selection ──────────────────────────

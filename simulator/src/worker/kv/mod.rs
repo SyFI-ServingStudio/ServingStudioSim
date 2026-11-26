@@ -173,7 +173,8 @@ pub trait KvStore {
 }
 
 /// A session request whose decode runs elsewhere, from its release until its
-/// context comes back ([`PrefixKv::hand_back_context`]).
+/// context comes back ([`PrefixKv::hand_back_context`], or a PD decode's
+/// write-back, [`HandoffKv::start_writeback`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandBack {
     request: RequestId,
@@ -182,6 +183,12 @@ pub struct HandBack {
     prompt_end: u64,
     /// Tokens it shared with the session's previous context.
     shared: u64,
+}
+
+impl HandBack {
+    pub(crate) fn session_id(&self) -> u32 {
+        self.session_id
+    }
 }
 
 /// Prefix-aware refinement of the same KV owner.
@@ -445,13 +452,62 @@ pub trait TieredPrefixKv: ChunkedPrefillKv {
     fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool;
 }
 
-/// Additional KV lifecycle required by a PD prefill worker.
+/// Whether a PD decode's write-back may start on a prefill
+/// ([`HandoffKv::has_writeback_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritebackRoom {
+    Start,
+    /// Not now: the decode keeps the context until there is room.
+    Wait,
+    /// Its hold exceeds the partition: it can never land.
+    Never,
+}
+
+/// Additional KV lifecycle of a PD worker that holds a context for a
+/// transfer: the prefill for the decode side's pull, and, with a write-back
+/// (`writeback_target: sticky-prefill`), the decode for its write-back, which
+/// the prefill takes in.
 pub trait HandoffKv: IterWorkerKv {
-    /// Move a prefilled request's context into the held ledger: counted in
-    /// capacity, no longer placed, until the decode side's pull lands.
+    /// Move a request's context into the held ledger: counted in capacity, no
+    /// longer placed, until the other side's transfer lands.
     fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64);
     /// Release the hold and retain the context as the session's prefix.
     fn complete_handoff(&mut self, request: RequestId, now: Time);
     /// Release the hold and retain nothing.
     fn drop_handoff(&mut self, request: RequestId, now: Time);
+
+    /// The round a held session request's decode will write back: where its
+    /// prompt ended and what it shared with the session's previous context.
+    /// Read at the hand-off, while the store still knows its prefill; `None`
+    /// for a standalone request.
+    fn writeback_round(&self, request: RequestId) -> Option<HandBack>;
+    /// Whether a write-back of `tokens` context tokens may start now: staged,
+    /// when HBM's loading area has room for it or is empty (as a staged tier
+    /// read); unstaged, when its hold fits, never when it exceeds the
+    /// partition.
+    fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom;
+    /// Start `request`'s write-back of `round`, `tokens` context tokens
+    /// landing at `ready`: take its share of HBM's loading area and hold its
+    /// footprint, evicting retained prefixes through the victim chain.
+    fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+        now: Time,
+    );
+    /// When the next write-back lands.
+    fn next_writeback_landing(&self) -> Option<Time>;
+    /// The write-backs landed by `now`, in landing order, with their landing
+    /// times; each still holds HBM until [`Self::restore_writeback`].
+    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)>;
+    /// End a landed write-back's hold and loading-area share. If it is the
+    /// session's `current` round, its context supersedes every older copy of
+    /// the session (HBM's retained prefix and each host tier's entry are
+    /// invalidated) and becomes the retained prefix, written through to the
+    /// tiers as the finished round; otherwise (a later round has already
+    /// left) it is dropped.
+    fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time);
 }

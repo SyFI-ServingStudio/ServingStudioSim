@@ -507,9 +507,15 @@ slices into its receive group (`GpuCluster::submit_kv_pull`,
 `KvSource::Slices`); its `PullComplete` returns as `PipelineHeadMsg::ReleaseKv`,
 which `pd_release: retain` (default) turns into the session's retained prefix
 and `drop` frees. The stages carry `PdStage`. A one-output request completes
-at the head. The release is the seam for a decode write-back (not modeled): a
-decode returning its output KV and round-end state would extend the retained
-context there instead of keeping the prompt's.
+at the head. With `writeback_target: sticky-prefill` (`pd_writeback`) the
+decode holds each finished session round's whole context (prompt plus every
+output but the last) until the head that prefilled it takes it back: the head
+queues the `Writeback` until HBM's loading area (or, unstaged, the hold) has
+room, the decode rank scatters each stage its slice (`submit_scatter`, kind
+`pd_kv_writeback`), and at the landing the context supersedes every older copy
+of the session (`KvCacheStore::invalidate`: HBM and each tier) and becomes the
+retained prefix (`kv/kv_cache_store/writeback.rs`). The head's
+`WritebackLanded` frees the decode's hold.
 
 With several attention partitions (an attention-DP arch), `dp_placement`
 chooses where a cold request lands. `round-robin` (default) rotates blindly;

@@ -72,6 +72,16 @@ impl Deployment for PpDeployment {
                  pipeline decodes its own requests"
             );
         }
+        if let IterWorkerSel::PipelineChunkedPrefill {
+            writeback_target: Some(_),
+            ..
+        } = &g.worker
+        {
+            bail!(
+                "pp: writeback_target applies to a pd deployment's pipeline prefill pool; a pp \
+                 pipeline decodes its own requests"
+            );
+        }
         let worker_config = worker_config(&cfg.io, &g.worker, g.arch.max_model_len().ok())?;
         let gpu_name = g.gpu.clone();
         let log_dir = Some(cfg.io.log_dir.clone());

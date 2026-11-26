@@ -13,17 +13,35 @@
 //! the host tiers as a finished round) or frees it ([`PdRelease::Drop`]). A
 //! request with one output token completes here.
 //!
-//! The release is the seam for the decode's write-back (not modeled): a
-//! decode that returns its output KV and its round-end state would extend the
-//! retained context at release, as `PrefixKv::hand_back_context` does for an
-//! external decode, instead of keeping only the prompt's.
+//! With a write-back ([`PdHandoff::with_writeback`], `writeback_target:
+//! sticky-prefill`) the decode returns each finished session round's whole
+//! context (prompt and output KV, with the round-end state) to this head,
+//! which prefilled it; the next round of the session comes back here (L6
+//! keeps sessions on their pipeline), so it hits prompt and outputs instead of
+//! the prompt alone. The rule remembers each handed-off session request's
+//! round (`HandoffKv::writeback_round`) and which request is each session's
+//! latest. A decode's `DecodeWriteback` waits, in arrival order, until the
+//! store has room for it (`HandoffKv::has_writeback_room`: HBM's loading area,
+//! shared with tier reads, or the hold fitting); the decode keeps the context
+//! charged meanwhile. It then starts: each stage's slice, from the same layout
+//! helper as the hand-off, is scattered from the decode rank to the stages'
+//! groups (`GpuCluster::submit_scatter`, kind `pd_kv_writeback`), and the
+//! store holds it until it lands. At the landing the store puts the context
+//! back as the session's retained prefix, superseding every older copy, or
+//! drops it if a later round of the session has already been handed off; the
+//! head then acknowledges it (`PipelineHeadEvent::WritebackLanded`) so the
+//! decode frees its copy. `pd_release: retain` still keeps the prompt at the
+//! pull: a next round arriving before the write-back lands hits the prompt.
 
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::common::{RequestId, Time};
+use crate::common::{RequestId, Time, WorkerId};
 use crate::worker::config::PdRelease;
-use crate::worker::kv::{HandoffKv, StageHandoffBytes};
+use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::kv::{HandBack, HandoffKv, StageHandoffBytes, WritebackRoom};
 use crate::worker::shared::advance_scope::PartitionId;
+use crate::worker::types::DecodeWriteback;
 
 /// One request handed off to a PD decode pool, until the shell emits it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,12 +52,48 @@ pub struct PrefillHandoff {
     pub stage_bytes: Rc<[u64]>,
 }
 
+/// A decode's write-back that is done here: landed, or dropped because it
+/// could never fit. The decode holding the context may free it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LandedWriteback {
+    pub request: RequestId,
+    pub decode_worker: WorkerId,
+    pub at: Time,
+}
+
 #[derive(Debug)]
 pub(crate) struct PdHandoff {
     release: PdRelease,
     stage_bytes: StageHandoffBytes,
     /// Handed off in the microbatch being completed, not yet emitted.
     handed_off: Vec<PrefillHandoff>,
+    /// Taking the decode's write-backs back in; `None` without.
+    writeback: Option<PdWriteback>,
+}
+
+/// The write-back side of [`PdHandoff`].
+struct PdWriteback {
+    cluster: SharedGpuCluster,
+    /// Each handed-off session request's round, until its write-back starts.
+    rounds: HashMap<RequestId, HandBack>,
+    /// Each session's latest handed-off request: only its write-back is the
+    /// session's current context.
+    latest: HashMap<u32, RequestId>,
+    /// Write-backs waiting for room, in arrival order, each with whether it
+    /// has waited (it then starts when room appears, not at its arrival).
+    waiting: VecDeque<(DecodeWriteback, bool)>,
+    /// Started write-backs: the decode worker to acknowledge, and the session.
+    in_flight: HashMap<RequestId, (WorkerId, u32)>,
+}
+
+impl std::fmt::Debug for PdWriteback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdWriteback")
+            .field("rounds", &self.rounds.len())
+            .field("waiting", &self.waiting.len())
+            .field("in_flight", &self.in_flight.len())
+            .finish()
+    }
 }
 
 impl PdHandoff {
@@ -48,7 +102,21 @@ impl PdHandoff {
             release,
             stage_bytes,
             handed_off: Vec::new(),
+            writeback: None,
         }
+    }
+
+    /// Take each finished session round's context back from the decode,
+    /// scattered over `cluster` to the stages.
+    pub(crate) fn with_writeback(mut self, cluster: SharedGpuCluster) -> Self {
+        self.writeback = Some(PdWriteback {
+            cluster,
+            rounds: HashMap::new(),
+            latest: HashMap::new(),
+            waiting: VecDeque::new(),
+            in_flight: HashMap::new(),
+        });
+        self
     }
 
     /// Hold `request`'s `kv_tokens` of context for the decode side's pull.
@@ -59,6 +127,12 @@ impl PdHandoff {
         partition: PartitionId,
         kv_tokens: u64,
     ) {
+        if let Some(writeback) = &mut self.writeback {
+            if let Some(round) = kv_store.writeback_round(request) {
+                writeback.rounds.insert(request, round);
+                writeback.latest.insert(round.session_id(), request);
+            }
+        }
         kv_store.hold(partition, request, kv_tokens);
         self.handed_off.push(PrefillHandoff {
             request,
@@ -78,5 +152,111 @@ impl PdHandoff {
             PdRelease::Retain => kv_store.complete_handoff(request, at),
             PdRelease::Drop => kv_store.drop_handoff(request, at),
         }
+    }
+
+    /// Queue a decode's write-back of a round handed off here.
+    pub(crate) fn accept_writeback(&mut self, writeback: DecodeWriteback) {
+        self.writeback
+            .as_mut()
+            .expect("only a PD prefill head with a write-back takes a decode's context back")
+            .waiting
+            .push_back((writeback, false));
+    }
+
+    /// Put back the write-backs landed by `now`, pushing each to `done`,
+    /// then start the waiting ones, in order, while the store has room.
+    pub(crate) fn advance_writebacks<K: HandoffKv>(
+        &mut self,
+        kv_store: &mut K,
+        partition: PartitionId,
+        now: Time,
+        done: &mut Vec<LandedWriteback>,
+    ) {
+        let Some(writeback) = &mut self.writeback else {
+            return;
+        };
+        for (request, at) in kv_store.take_landed_writebacks(now) {
+            let (decode_worker, session) = writeback
+                .in_flight
+                .remove(&request)
+                .expect("a landed write-back was started here");
+            let current = writeback.latest.get(&session) == Some(&request);
+            if current {
+                writeback.latest.remove(&session);
+            }
+            kv_store.restore_writeback(request, current, at);
+            done.push(LandedWriteback {
+                request,
+                decode_worker,
+                at,
+            });
+        }
+        while let Some((front, waited)) = writeback.waiting.front() {
+            let round = writeback.rounds.get(&front.req).copied();
+            let room = match round {
+                Some(_) => kv_store.has_writeback_room(partition, front.kv_tokens),
+                // Not a session round handed off here: nothing to take back.
+                None => WritebackRoom::Never,
+            };
+            match room {
+                WritebackRoom::Wait => {
+                    for (_, waited) in &mut writeback.waiting {
+                        *waited = true;
+                    }
+                    break;
+                }
+                WritebackRoom::Never => {
+                    let (front, waited) = writeback.waiting.pop_front().unwrap();
+                    writeback.rounds.remove(&front.req);
+                    done.push(LandedWriteback {
+                        request: front.req,
+                        decode_worker: front.decode_worker,
+                        at: if waited { now } else { front.at },
+                    });
+                }
+                WritebackRoom::Start => {
+                    let start = if *waited { now } else { front.at };
+                    let (front, _) = writeback.waiting.pop_front().unwrap();
+                    let round = round.expect("a write-back with room has a round");
+                    writeback.rounds.remove(&front.req);
+                    let stage_bytes = self.stage_bytes.bytes_at(front.kv_tokens);
+                    assert_eq!(
+                        stage_bytes.len(),
+                        front.stage_groups.len(),
+                        "a write-back sends one slice to each stage"
+                    );
+                    let destinations: Vec<(u16, u64)> = front
+                        .stage_groups
+                        .iter()
+                        .copied()
+                        .zip(stage_bytes.iter().copied())
+                        .collect();
+                    let ready = writeback.cluster.borrow_mut().submit_scatter(
+                        start,
+                        front.source_gid,
+                        &destinations,
+                        "pd_kv_writeback",
+                        "",
+                    );
+                    kv_store.start_writeback(
+                        partition,
+                        front.req,
+                        round,
+                        front.kv_tokens,
+                        ready,
+                        start,
+                    );
+                    writeback
+                        .in_flight
+                        .insert(front.req, (front.decode_worker, round.session_id()));
+                }
+            }
+        }
+    }
+
+    /// When the next write-back lands; `None` without a write-back.
+    pub(crate) fn next_writeback_landing<K: HandoffKv>(&self, kv_store: &K) -> Option<Time> {
+        self.writeback.as_ref()?;
+        kv_store.next_writeback_landing()
     }
 }

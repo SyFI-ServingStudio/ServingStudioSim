@@ -47,13 +47,15 @@ use crate::worker::kv::shared::tier_chain::{
     TierStateOptions,
 };
 use crate::worker::kv::shared::tier_reads::{
-    ReadPhase, ReadRecord, SharedTiersReports, TierReads, TiersReport,
+    InboundWritebacks, ReadPhase, ReadRecord, SharedTiersReports, TierReads, TiersReport,
 };
 use crate::worker::kv::{
     ChunkedPrefillKv, HandBack, HandoffKv, IterWorkerKv, KvStore, PrefixKv, ResolvedPrefillContext,
-    SlotPipelineKv, TierReadPlan, TieredPrefixKv,
+    SlotPipelineKv, TierReadPlan, TieredPrefixKv, WritebackRoom,
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
+
+mod writeback;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservationBasis {
@@ -85,6 +87,8 @@ pub struct KvCacheStore {
     tier_chains: Vec<TierChain>,
     /// Reads from those tiers; `None` without tiers.
     tier_reads: Option<TierReads>,
+    /// A PD prefill's inbound decode write-backs (`kv_cache_store/writeback.rs`).
+    writebacks: InboundWritebacks,
     /// Whether a declared prefix longer than anything the run stored for the
     /// session is a pre-run context, read from the slowest tier.
     tier_warm_start: bool,
@@ -262,6 +266,38 @@ impl HandoffKv for KvCacheStore {
 
     fn drop_handoff(&mut self, request: RequestId, now: Time) {
         KvCacheStore::drop_handoff(self, request, now);
+    }
+
+    fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
+        KvCacheStore::writeback_round(self, request)
+    }
+
+    fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom {
+        KvCacheStore::has_writeback_room(self, partition, tokens)
+    }
+
+    fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+        now: Time,
+    ) {
+        KvCacheStore::start_writeback(self, partition, request, round, tokens, ready, now);
+    }
+
+    fn next_writeback_landing(&self) -> Option<Time> {
+        self.writebacks.next_landing()
+    }
+
+    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)> {
+        self.writebacks.land(now)
+    }
+
+    fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
+        KvCacheStore::restore_writeback(self, request, current, now);
     }
 }
 
@@ -866,6 +902,7 @@ impl KvCacheStore {
                 .collect(),
             tier_chains: Vec::new(),
             tier_reads: None,
+            writebacks: InboundWritebacks::default(),
             tier_warm_start: false,
             tiers_reports: None,
             journal: PrefixCacheJournal::new(prefix_cache_logger),
@@ -875,10 +912,10 @@ impl KvCacheStore {
     }
 
     /// A decode run elsewhere hands each round's output back
-    /// (`external_decode`): a round then adds two round-end states, its pass's
-    /// end and the decode's, to one otherwise. Every partition's prefix cache
-    /// takes, and its host tiers (built after this) read, the states that
-    /// survive that many.
+    /// (`external_decode`, or a PD decode's write-back): a round then adds two
+    /// round-end states, its pass's end and the decode's, to one otherwise.
+    /// Every partition's prefix cache takes, and its host tiers (built after
+    /// this) read, the states that survive that many.
     pub(crate) fn with_external_decode(mut self, external_decode: bool) -> Self {
         assert!(
             self.tier_chains.is_empty(),

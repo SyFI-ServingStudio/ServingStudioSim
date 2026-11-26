@@ -57,7 +57,9 @@
 //! As the prefill side of a PD deployment (`with_pd_handoff`) a request runs
 //! to its first token and is handed off: the pipeline holds its context until
 //! the decode side's pull lands, then retains or drops it (`pd_handoff.rs`).
-//! Its stages are logged in the PD vocabulary.
+//! Its stages are logged in the PD vocabulary. With a write-back
+//! (`with_pd_writeback`) the decode returns each finished session round's
+//! whole context, which lands here as the session's retained prefix.
 //!
 //! Under balanced retention (`with_balanced_retention`, not vLLM) a retained
 //! context lies once over the stages, and a hit first pulls each stage's
@@ -73,18 +75,19 @@ use crate::worker::shared::back_stash::{BackEntry, BackStash};
 
 use crate::common::{PdStage, RequestId, Time};
 use crate::worker::config::PdRelease;
+use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{
     BalancedRetention, ChunkedPrefillKv, HandoffKv, StageHandoffBytes, TieredPrefixKv,
 };
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::IterBatchPlan;
+use crate::worker::types::{DecodeWriteback, IterBatchPlan};
 
 use super::chunked_prefill_admission::ChunkEndAlignment;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
-use super::pd_handoff::{PdHandoff, PrefillHandoff};
+use super::pd_handoff::{LandedWriteback, PdHandoff, PrefillHandoff};
 use super::policy::{ForceSchedule, Queued};
 use super::read_wait::ReadWait;
 use super::prefill_rank::{PrefillRank, Rank};
@@ -357,6 +360,18 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self.pd_handoff = Some(PdHandoff::new(release, stage_bytes));
         // The vocabulary a PD decode pool's lifecycle stamps too.
         self.stages = HandoffIngress::STAGES;
+        self
+    }
+
+    /// Take each finished session round's context back from the PD decode
+    /// (`writeback_target: sticky-prefill`), scattered over `cluster` to the
+    /// stages (`pd_handoff.rs`).
+    pub(crate) fn with_pd_writeback(mut self, cluster: SharedGpuCluster) -> Self {
+        let pd_handoff = self
+            .pd_handoff
+            .take()
+            .expect("a write-back returns a context this head handed off");
+        self.pd_handoff = Some(pd_handoff.with_writeback(cluster));
         self
     }
 
@@ -992,6 +1007,23 @@ where
             .as_ref()
             .expect("only a PD prefill head holds a context for a decode pull")
             .release(kv_store, request, at);
+    }
+
+    fn accept_writeback(&mut self, writeback: DecodeWriteback) {
+        self.pd_handoff
+            .as_mut()
+            .expect("only a PD prefill head takes a decode's context back")
+            .accept_writeback(writeback);
+    }
+
+    fn advance_writebacks(&mut self, kv_store: &mut K, now: Time, done: &mut Vec<LandedWriteback>) {
+        if let Some(pd_handoff) = &mut self.pd_handoff {
+            pd_handoff.advance_writebacks(kv_store, PARTITION, now, done);
+        }
+    }
+
+    fn next_writeback_landing(&self, kv_store: &K) -> Option<Time> {
+        self.pd_handoff.as_ref()?.next_writeback_landing(kv_store)
     }
 
     fn queued_requests(&self) -> u32 {

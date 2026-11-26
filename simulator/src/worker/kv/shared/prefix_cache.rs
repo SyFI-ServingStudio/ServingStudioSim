@@ -223,6 +223,9 @@ pub(crate) enum PrefixCacheMutationKind {
     SameSessionReplacement,
     CapacityEviction,
     ReplacementPolicyEviction,
+    /// A stale copy dropped for a newer context of the session
+    /// ([`PrefixCache::invalidate`]).
+    Invalidated,
     Retain,
 }
 
@@ -509,6 +512,26 @@ impl PrefixCache {
             physical_limit,
             None,
         )
+    }
+
+    /// The entry's states at positions in `1..=limit`, ascending: the lineage
+    /// a newer context of the session sharing `limit` tokens with it keeps.
+    pub(crate) fn states_within(&self, session_id: u32, limit: u64) -> Vec<RoundState> {
+        self.entries
+            .get(&session_id)
+            .into_iter()
+            .flat_map(PrefixEntry::states)
+            .filter(|state| state.at > 0 && state.at <= limit)
+            .collect()
+    }
+
+    /// Drop the session's entry, a stale copy a newer context supersedes;
+    /// the receipt carries no leaving context, as nothing should keep it.
+    pub(crate) fn invalidate(&mut self, session_id: u32) -> Option<PrefixCacheMutation> {
+        let mut mutation =
+            self.remove_with_receipt(session_id, PrefixCacheMutationKind::Invalidated)?;
+        mutation.removed = None;
+        Some(mutation)
     }
 
     /// Insert a `context_tokens` context resumable at `own`, sharing

@@ -143,6 +143,9 @@ where
                 tokens,
                 prefill_worker,
             } => self.on_msg_handoff(req, source, tokens, prefill_worker),
+            PdDecodeMsg::WritebackLanded { .. } => {
+                unreachable!("a pd_decode worker writes no context back")
+            }
         }
     }
 

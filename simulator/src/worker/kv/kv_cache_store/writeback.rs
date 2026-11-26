@@ -1,0 +1,332 @@
+//! A PD prefill's side of a decode write-back (`writeback_target:
+//! sticky-prefill`): the session's whole round coming back from the decode
+//! rank into this store's HBM.
+//!
+//! The write-back is the inbound sibling of a host-tier read
+//! (`shared/tier_reads.rs`, [`InboundWritebacks`]). It starts when HBM's
+//! loading area has room for it, or is empty (staged, as a staged read), or
+//! when its hold fits (unstaged); it then takes its share of the area and
+//! holds its footprint in HBM, evicting retained prefixes through the victim
+//! chain as a read's hold does. When it lands, its hold ends and, if it is
+//! still the session's latest round, its context supersedes every older copy
+//! of the session ([`KvCacheStore::invalidate`]: HBM's retained prefix, such
+//! as the prompt the hand-off retained, and each host tier's entry) and
+//! becomes the session's retained prefix, with the decode's end state as a
+//! hand-back state, written through to the tiers as the finished round. So
+//! one current copy of the session's context exists.
+//!
+//! Its context is the prompt plus every output but the last, whose KV the
+//! next round computes, as an external decode's hand-back
+//! (`PrefixKv::hand_back_context`).
+
+use crate::common::{RequestId, Time};
+use crate::log::{PrefixCacheEventKind, PrefixCacheEvictionReason, PrefixCacheRetentionReason};
+use crate::worker::kv::shared::state_retention::StateTag;
+use crate::worker::kv::shared::tier_chain::{LoadingQueue, StagedCharge};
+use crate::worker::kv::shared::tier_reads::InboundWriteback;
+use crate::worker::kv::{HandBack, WritebackRoom};
+use crate::worker::shared::advance_scope::PartitionId;
+
+use super::{FinishedRound, KvCacheStore, KvFootprint, ReservationBasis};
+
+impl KvCacheStore {
+    pub(crate) fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
+        let resolved = self.ledger.prefill_context(request)?;
+        Some(HandBack {
+            request,
+            session_id: resolved.session_id()?,
+            prompt_end: u64::from(resolved.post_prefill_context_tokens()),
+            shared: u64::from(resolved.declared_prefix_tokens()),
+        })
+    }
+
+    pub(crate) fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom {
+        let room = match self.writeback_staged_charge(partition, tokens) {
+            Some(staged) => {
+                self.tier_chains[partition as usize].area_fits(LoadingQueue::Hbm, staged)
+            }
+            None => {
+                let hold = self.writeback_hold(tokens);
+                if hold.reserved_units() > self.partitions[partition as usize].capacity_units() {
+                    return WritebackRoom::Never;
+                }
+                self.fits(partition, &hold)
+            }
+        };
+        if room {
+            WritebackRoom::Start
+        } else {
+            WritebackRoom::Wait
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+        now: Time,
+    ) {
+        let hold_units = self.writeback_hold(tokens).reserved_units();
+        let staged = self.writeback_staged_charge(partition, tokens);
+        if let Some(staged) = staged {
+            self.tier_chains[partition as usize].take_area(LoadingQueue::Hbm, staged);
+        }
+        let evicted = self.hold_for_read(request, partition, hold_units, tokens, now);
+        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
+            for context in evicted {
+                chain.take_hbm_eviction(context);
+            }
+        }
+        self.log_tier_events(partition, request, now);
+        self.writebacks.start(
+            request,
+            ready,
+            InboundWriteback {
+                partition,
+                round,
+                tokens,
+                staged,
+            },
+        );
+    }
+
+    pub(crate) fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
+        let writeback = self.writebacks.take(request);
+        let partition = writeback.partition;
+        self.ledger.take_held(request);
+        if let Some(staged) = writeback.staged {
+            self.tier_chains[partition as usize].release_area(LoadingQueue::Hbm, staged);
+        }
+        if !current {
+            return;
+        }
+        let HandBack {
+            session_id,
+            prompt_end,
+            shared,
+            ..
+        } = writeback.round;
+        let tokens = writeback.tokens;
+        // The states of the session's older copy up to the prompt's end (the
+        // prompt the pull retained, or an earlier round's prefix of it) are
+        // this context's lineage, as a hand-back keeps them.
+        let lineage = self.prefix_caches[partition as usize]
+            .states_within(session_id, prompt_end.min(tokens.saturating_sub(1)));
+        let end = StateTag::handed_back(lineage.iter().copied().max());
+        self.invalidate(partition, request, session_id, now);
+        let positions = self.accounting.resume_positions(prompt_end, tokens);
+        let physical_limit = self.prefix_cache_physical_limit(partition);
+        let insert_result = self.prefix_caches[partition as usize].restore(
+            session_id,
+            positions,
+            end,
+            lineage,
+            physical_limit,
+        );
+        self.record_retention(
+            request,
+            partition,
+            session_id,
+            tokens,
+            insert_result,
+            now,
+            PrefixCacheRetentionReason::Writeback,
+        );
+        self.store_round(
+            partition,
+            request,
+            FinishedRound {
+                session_id,
+                prompt_end,
+                tokens,
+                shared,
+            },
+            now,
+        );
+    }
+
+    /// Drop every copy of the session's context `partition` keeps: HBM's
+    /// retained prefix and each host tier's entry, nothing passed down. Each
+    /// removal is an `evict`/`invalidated` row on behalf of `request`.
+    pub(crate) fn invalidate(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        session_id: u32,
+        now: Time,
+    ) {
+        if let Some(mutation) = self.prefix_caches[partition as usize].invalidate(session_id) {
+            self.journal_mutation(
+                request,
+                partition,
+                now,
+                mutation,
+                PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::Invalidated),
+                0,
+            );
+        }
+        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
+            chain.invalidate(session_id);
+            self.log_tier_events(partition, request, now);
+        }
+    }
+
+    /// What a write-back of `tokens` context tokens holds in HBM until it is
+    /// put back: the context and its end state, no outputs.
+    fn writeback_hold(&self, tokens: u64) -> KvFootprint {
+        KvFootprint {
+            reserved_units: self.accounting.footprint(tokens, 0),
+            basis: ReservationBasis::FullFootprint,
+        }
+    }
+
+    /// Staged loading: a write-back's share of HBM's loading area, the
+    /// context and its end state as they land; `None` unstaged.
+    fn writeback_staged_charge(&self, partition: PartitionId, tokens: u64) -> Option<StagedCharge> {
+        self.tier_chains
+            .get(partition as usize)?
+            .staged_charge(0, tokens, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::SessionInput;
+    use crate::worker::kv::shared::balanced_retention::RetainedScale;
+    use crate::worker::kv::shared::kv_accounting::KvAccounting;
+    use crate::worker::kv::shared::prefix_cache::PrefixCacheBudget;
+    use crate::worker::kv::shared::tier_chain::{TierStateOptions, TierWrites};
+    use crate::worker::kv::{
+        ChunkedPrefillKv, HandoffKv, PrefixCachePolicy, PrefixKv, TierBytes, TierSpec,
+    };
+
+    fn t(ms: f64) -> Time {
+        Time::from_ms(ms)
+    }
+
+    /// A plain-token store of `capacity` tokens with write-through DRAM and
+    /// SSD behind it (1000 B per token).
+    fn store(capacity: u64) -> KvCacheStore {
+        let tier = |name| TierSpec {
+            name,
+            capacity_gb: 1.0,
+            read_gb_per_s: 1.0,
+            writes: TierWrites::EveryContext,
+        };
+        KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(capacity),
+            PrefixCacheBudget {
+                max_retained_units: capacity,
+                policy: PrefixCachePolicy::Lru,
+                retained_scale: RetainedScale::ONE,
+            },
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &[tier("dram"), tier("ssd")],
+            TierBytes {
+                per_token: 1000,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        )
+    }
+
+    fn session(declared_prefix_tokens: u32) -> SessionInput {
+        SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens,
+        }
+    }
+
+    /// Prefill request `id` of session 7 (`declared` tokens shared, `fresh`
+    /// new) and hand it off, as a PD prefill head does; returns its round.
+    fn hand_off(kv_store: &mut KvCacheStore, id: u32, declared: u32, fresh: u32) -> HandBack {
+        let request = RequestId(id);
+        let resolved = kv_store.preview_prefill_context(0, fresh, session(declared));
+        let tokens = resolved.post_prefill_context_tokens();
+        let footprint = kv_store.footprint(request, tokens, 1);
+        kv_store.reserve_chunked_prefill_context(request, 0, resolved, footprint, Time::ZERO);
+        kv_store.schedule_prefill_chunk(request, 0, fresh);
+        kv_store.complete_prefill_chunk(request);
+        kv_store.clear_prefill_admits(0);
+        let round = kv_store.writeback_round(request).expect("a session round");
+        kv_store.hold(0, request, u64::from(tokens));
+        round
+    }
+
+    /// Tokens the session's next round, declaring `declared`, finds in HBM
+    /// and in the fastest tier copy, and the copies each tier keeps.
+    fn copies(kv_store: &KvCacheStore, declared: u64) -> (u32, Option<u64>, [u64; 2]) {
+        let chain = &kv_store.tier_chains[0];
+        (
+            kv_store.prefix_caches[0].peek(7, declared as u32),
+            chain.lookup(7, declared).map(|hit| hit.tokens),
+            [chain.used_units(0), chain.used_units(1)],
+        )
+    }
+
+    #[test]
+    fn a_landed_writeback_supersedes_the_retained_prompt_everywhere() {
+        let mut kv_store = store(100);
+        // A 40-token prompt, retained at the pull in HBM, DRAM and SSD.
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        assert_eq!(copies(&kv_store, 45), (40, Some(40), [40, 40]));
+        // The decode writes back the prompt and 4 of its 5 outputs.
+        assert_eq!(kv_store.has_writeback_room(0, 44), WritebackRoom::Start);
+        kv_store.start_writeback(0, RequestId(0), round, 44, t(3.0), t(2.0));
+        assert_eq!(kv_store.next_writeback_landing(), Some(t(3.0)));
+        assert!(kv_store.take_landed_writebacks(t(2.5)).is_empty());
+        assert_eq!(
+            kv_store.take_landed_writebacks(t(3.0)),
+            vec![(RequestId(0), t(3.0))]
+        );
+        kv_store.restore_writeback(RequestId(0), true, t(3.0));
+        // One copy of the 44 tokens in each place; the hold is gone.
+        assert_eq!(copies(&kv_store, 45), (44, Some(44), [44, 44]));
+        assert_eq!(kv_store.ledger.take_held(RequestId(0)), None);
+        assert_eq!(kv_store.next_writeback_landing(), None);
+    }
+
+    #[test]
+    fn a_stale_writeback_frees_its_hold_and_keeps_nothing() {
+        let mut kv_store = store(100);
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        kv_store.start_writeback(0, RequestId(0), round, 44, t(3.0), t(2.0));
+        kv_store.take_landed_writebacks(t(3.0));
+        kv_store.restore_writeback(RequestId(0), false, t(3.0));
+        assert_eq!(copies(&kv_store, 45), (40, Some(40), [40, 40]));
+        assert_eq!(kv_store.ledger.take_held(RequestId(0)), None);
+    }
+
+    #[test]
+    fn invalidate_drops_the_session_from_hbm_and_every_tier() {
+        let mut kv_store = store(100);
+        hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        kv_store.invalidate(0, RequestId(0), 7, t(2.0));
+        assert_eq!(copies(&kv_store, 45), (0, None, [0, 0]));
+    }
+
+    #[test]
+    fn an_unstaged_writeback_waits_for_its_hold_to_fit_and_never_exceeds_hbm() {
+        let mut kv_store = store(100);
+        // A held 80-token hand-off leaves 20 tokens: a 44-token write-back
+        // waits; one larger than HBM never starts.
+        hand_off(&mut kv_store, 0, 0, 80);
+        assert_eq!(kv_store.has_writeback_room(0, 44), WritebackRoom::Wait);
+        assert_eq!(kv_store.has_writeback_room(0, 101), WritebackRoom::Never);
+        kv_store.drop_handoff(RequestId(0), t(1.0));
+        assert_eq!(kv_store.has_writeback_room(0, 44), WritebackRoom::Start);
+    }
+}

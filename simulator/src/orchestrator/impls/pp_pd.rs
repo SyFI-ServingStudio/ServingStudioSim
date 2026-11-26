@@ -15,6 +15,16 @@
 //! `PipelineHeadMsg::ReleaseKv`, which drops the hold (and, by the head's
 //! `pd_release`, keeps the prompt's context as the session's retained prefix).
 //!
+//! With a write-back (`writeback_target: sticky-prefill`) a decode that
+//! finishes a session round holds its whole context and emits
+//! `WritebackReady`; this flow sends it to the head that prefilled the round
+//! ([`PpStagePoolController::write_back`]), whose stages take their slices
+//! back (a scatter from the decode rank, kind `pd_kv_writeback`). Each landing
+//! the head acknowledges returns to the decode as
+//! `PdDecodeMsg::WritebackLanded`, which frees the decode's copy. The
+//! session's next round is placed on that head, where it hits its prompt and
+//! outputs.
+//!
 //! Stage-to-stage activations and the KV pulls share the cluster, so one
 //! `ClusterNetwork` prices both: NVLink inside a domain, the inter fabric
 //! across domains.
@@ -26,7 +36,7 @@ use crate::worker::{
 };
 
 use super::super::{Flow, OrchAction, WorkerFactory};
-use super::pp::{PipelineHandoff, PpStagePoolConfig, PpStagePoolController};
+use super::pp::{PipelineHandoff, PpStagePoolConfig, PpStagePoolController, WritebackAck};
 use super::simple_dp::{SimpleDpPoolConfig, SimpleDpPoolController};
 
 /// Prefill pipelines (`H` heads, `S` later stages) feeding a decode pool of
@@ -45,6 +55,7 @@ where
     completed: Vec<RequestId>,
     handed_off: Vec<PipelineHandoff>,
     decode_events: Vec<PdDecodeEvent>,
+    writeback_acks: Vec<WritebackAck>,
 }
 
 impl<H, S, WD> PpPdFlow<H, S, WD>
@@ -85,6 +96,7 @@ where
             completed: Vec::new(),
             handed_off: Vec::new(),
             decode_events: Vec::new(),
+            writeback_acks: Vec::new(),
         }
     }
 }
@@ -116,6 +128,19 @@ where
                 prefill_worker: handoff.head,
             });
         }
+        // Write-backs the heads took in: the decodes holding them free them
+        // in this tick.
+        self.prefill_pool
+            .take_writeback_acks(&mut self.writeback_acks);
+        for ack in self.writeback_acks.drain(..) {
+            self.decode_pool.route_msg_to(
+                ack.decode_worker,
+                PdDecodeMsg::WritebackLanded {
+                    req: ack.req,
+                    at: ack.at,
+                },
+            );
+        }
         let mut actions: Vec<OrchAction> = self
             .completed
             .drain(..)
@@ -135,6 +160,21 @@ where
                     prefill_worker,
                     ..
                 } => self.prefill_pool.release_kv(prefill_worker, req, now),
+                PdDecodeEvent::WritebackReady {
+                    worker,
+                    req,
+                    prefill_worker,
+                    kv_tokens,
+                    source_gid,
+                    at,
+                } => self.prefill_pool.write_back(
+                    prefill_worker,
+                    req,
+                    kv_tokens,
+                    source_gid,
+                    worker,
+                    at,
+                ),
             }
         }
         actions
@@ -176,6 +216,16 @@ mod tests {
     /// One two-stage prefill pipeline (1 ms per stage, 1 B/token per stage)
     /// and one speculative decode worker of two ranks drafting 3 tokens.
     fn build_flow(release: PdRelease) -> (Flow2, SharedRequests) {
+        build_flow_with(release, false, 1)
+    }
+
+    /// [`build_flow`] with `replicas` pipelines, and the decode writing each
+    /// finished session round back to its prefill when `writeback`.
+    fn build_flow_with(
+        release: PdRelease,
+        writeback: bool,
+        replicas: u16,
+    ) -> (Flow2, SharedRequests) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let model = Arc::new(FakeModel::for_ms(1.0));
         let stage_layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1));
@@ -189,6 +239,7 @@ mod tests {
             max_batch_tokens: Some(64),
             attn_kv_bytes: 1_000,
             pd_handoff: Some(release),
+            pd_writeback: writeback,
             ..WorkerConfig::default()
         };
         let decode_factory = UnifiedWorkerFactory::new(
@@ -202,6 +253,7 @@ mod tests {
                 max_batch_tokens: Some(256),
                 speculative_draft_tokens: 3,
                 speculative_acceptance_seed: Some(1),
+                pd_writeback: writeback,
                 ..WorkerConfig::default()
             },
             None,
@@ -212,7 +264,7 @@ mod tests {
         let flow = PpPdFlow::new(
             Rc::clone(&store),
             &PpStagePoolConfig {
-                replicas: 1,
+                replicas,
                 depth: 2,
                 placement: PpPlacement::LeastQueued,
             },
@@ -273,13 +325,30 @@ mod tests {
 
     /// Run session 7's two rounds; the second arrives once the first is done.
     fn run_session(release: PdRelease) -> SharedRequests {
-        let (mut flow, store) = build_flow(release);
+        run_session_on(build_flow(release))
+    }
+
+    fn run_session_on(built: (Flow2, SharedRequests)) -> SharedRequests {
+        run_session_after(built, 0.0)
+    }
+
+    /// [`run_session_on`] with round 1 arriving `think_ms` after round 0
+    /// completes.
+    fn run_session_after(
+        (mut flow, store): (Flow2, SharedRequests),
+        think_ms: f64,
+    ) -> SharedRequests {
         flow.on_arrival(round(0, 32, 0, Time::ZERO));
         let mut completed = Vec::new();
         let mut second_sent = false;
+        let mut first_done = None;
         for step in 0..2_000u64 {
             let now = Time::from_ms(step as f64 * 0.1);
-            if !second_sent && completed.contains(&RequestId(0)) {
+            if first_done.is_none() && completed.contains(&RequestId(0)) {
+                first_done = Some(now);
+            }
+            if !second_sent && first_done.is_some_and(|done| now >= done + Time::from_ms(think_ms))
+            {
                 // The second round's context is the first's prompt and outputs.
                 flow.on_arrival(round(1, 8, 32 + OUTPUT, now));
                 second_sent = true;
@@ -332,6 +401,72 @@ mod tests {
                 .prefix_cache_hit_tokens
                 .unwrap_or(0),
             0
+        );
+    }
+
+    #[test]
+    fn a_written_back_round_lets_the_next_round_hit_its_prompt_and_outputs() {
+        // Round 1 arrives 2 ms after round 0, once the write-back has landed.
+        let store = run_session_after(build_flow_with(PdRelease::Retain, true, 1), 2.0);
+        let s = store.borrow();
+        // Round 0's prompt and every output but the last came back from the
+        // decode: round 1 computes only that last output and its own input.
+        assert_eq!(
+            s[RequestId(1)].telemetry.prefix_cache_hit_tokens,
+            Some(32 + OUTPUT - 1)
+        );
+        assert_eq!(s[RequestId(1)].progress.prefill_tokens_processed, 1 + 8);
+        assert_eq!(s[RequestId(1)].progress.output_tokens_emitted, OUTPUT);
+    }
+
+    #[test]
+    fn a_dropped_prompt_is_still_replaced_by_the_written_back_round() {
+        // `pd_release: drop` frees the prompt at the pull; the write-back
+        // still returns the whole round.
+        let store = run_session_after(build_flow_with(PdRelease::Drop, true, 1), 2.0);
+        assert_eq!(
+            store.borrow()[RequestId(1)]
+                .telemetry
+                .prefix_cache_hit_tokens,
+            Some(32 + OUTPUT - 1)
+        );
+    }
+
+    #[test]
+    fn a_sessions_next_round_returns_to_the_pipeline_it_wrote_back_to() {
+        let (mut flow, store) = build_flow_with(PdRelease::Retain, true, 2);
+        // A standalone request takes pipeline 0, so session 7's round 0 goes
+        // to pipeline 1 (least queued). By round 1 both are idle; only the
+        // pipeline holding the write-back can give it the whole round.
+        let mut standalone = round(0, 32, 0, Time::ZERO);
+        standalone.definition.session = SessionInput::Standalone;
+        flow.on_arrival(standalone);
+        flow.on_arrival(round(1, 32, 0, Time::ZERO));
+        let mut completed = Vec::new();
+        let mut second_sent = false;
+        let mut first_done = None;
+        for step in 0..2_000u64 {
+            let now = Time::from_ms(step as f64 * 0.1);
+            if first_done.is_none() && completed.contains(&RequestId(1)) {
+                first_done = Some(now);
+            }
+            // 2 ms after round 0, once its write-back has landed.
+            if !second_sent && first_done.is_some_and(|done| now >= done + Time::from_ms(2.0)) {
+                flow.on_arrival(round(2, 8, 32 + OUTPUT, now));
+                second_sent = true;
+            }
+            for OrchAction::Complete { req } in flow.tick(now) {
+                completed.push(req);
+            }
+        }
+        completed.sort();
+        assert_eq!(completed, vec![RequestId(0), RequestId(1), RequestId(2)]);
+        assert_eq!(
+            store.borrow()[RequestId(2)]
+                .telemetry
+                .prefix_cache_hit_tokens,
+            Some(32 + OUTPUT - 1),
+            "round 1 ran on the pipeline holding round 0's write-back"
         );
     }
 

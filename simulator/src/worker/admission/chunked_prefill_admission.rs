@@ -50,7 +50,7 @@ use crate::common::{RequestId, SessionInput, Time};
 use crate::worker::config::{
     BatchPolicy, BoundedFutureKvAdmissionConfig, DecodeRetractionPolicy, KvAdmissionConfig,
 };
-use crate::worker::kv::{ChunkedPrefillKv, ResolvedPrefillContext, TieredPrefixKv};
+use crate::worker::kv::{ChunkedPrefillKv, HandoffKv, ResolvedPrefillContext, TieredPrefixKv};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
@@ -978,7 +978,7 @@ where
     P: PendingOrderPolicy,
     D: DecodeCompletion<K>,
     I: RequestIngress,
-    K: TieredPrefixKv,
+    K: TieredPrefixKv + HandoffKv,
 {
     type Msg = I::Msg;
     type Event = I::Event;
@@ -997,6 +997,10 @@ where
                 let partition = self.choose_partition(kv_store, session_input);
                 self.ingress
                     .queue_handoff(partition as u16, handoff, context);
+                return;
+            }
+            Inbound::WritebackLanded(request, at) => {
+                self.ingress.writeback_landed(kv_store, request, at);
                 return;
             }
         };
@@ -1342,7 +1346,9 @@ where
                     Some(external_decode) => {
                         external_decode.release(kv_store, request, partition, now);
                     }
-                    None => kv_store.release_retaining_prefix(request, partition, now),
+                    None => self
+                        .ingress
+                        .release_completed(kv_store, context, request, partition, events, now),
                 }
                 events.push(I::request_complete(context.id, request));
             }
