@@ -524,6 +524,10 @@ impl ChunkedPrefillKv for KvCacheStore {
         KvCacheStore::next_tp_landing(self)
     }
 
+    fn session_context_scattering(&self, session_input: SessionInput) -> bool {
+        KvCacheStore::session_context_scattering(self, session_input)
+    }
+
     fn finish_chunked_prefill(
         &mut self,
         request: RequestId,
