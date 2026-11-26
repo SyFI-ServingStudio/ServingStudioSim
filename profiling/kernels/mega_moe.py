@@ -40,7 +40,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -63,7 +63,10 @@ class MegaMoeArgs(KernelArgs):
     )
     num_tokens: int = arg(
         unit="tokens",
-        doc="Tokens entering the MoE layer on each GPU (every GPU has the same count).",
+        doc=(
+            "Tokens entering the MoE layer on GPU 0, the busiest GPU; every GPU has "
+            "this count unless per_rank_tokens says otherwise."
+        ),
     )
     hidden_size: int = arg(unit="elements", doc="Width of each token's hidden state.")
     intermediate_size: int = arg(
@@ -81,19 +84,42 @@ class MegaMoeArgs(KernelArgs):
     )
     top_k: int = arg(unit="experts", doc="Distinct expert slots selected for each token.")
     activation_dtype: DType = arg(
-        doc="Tensor-core precision of the activations: mxfp8_e4m3 (one UE8M0 scale per 32)."
+        doc=(
+            "Dispatched activation format: mxfp8_e4m3 (one UE8M0 scale per 32) or "
+            "nvfp4_e2m1 (one E4M3 scale per 16 and one FP32 scale per token)."
+        )
     )
     weight_dtype: DType = arg(
         doc=(
-            "Routed expert weight format: mxfp4_e2m1 (one UE8M0 scale per 32). The "
-            "shared expert's weights are mxfp8_e4m3."
+            "Routed expert weight format: mxfp4_e2m1 (one UE8M0 scale per 32) or "
+            "nvfp4_e2m1 (one E4M3 scale per 16 and one FP32 scale per expert)."
         )
     )
     per_slot_rows: tuple[int, ...] = arg(
         unit="rows",
         doc=(
             "Rows each physical slot receives over the whole group, rank-major "
-            "(num_experts entries summing to ep_size * num_tokens * top_k)."
+            "(num_experts entries summing to the group's tokens times top_k)."
+        ),
+    )
+    shared_dtype: DType | None = optional_arg(
+        absent=DType.MXFP8_E4M3,
+        doc="Shared expert weight format, mxfp8_e4m3 or bf16. Absent means mxfp8_e4m3.",
+    )
+    per_rank_tokens: tuple[int, ...] | None = optional_arg(
+        absent=(),
+        unit="tokens",
+        doc=(
+            "Tokens entering the layer on each GPU, GPU 0 first with num_tokens, the "
+            "most of any GPU. Absent means every GPU has num_tokens."
+        ),
+    )
+    token_layout: str | None = optional_arg(
+        absent="ragged",
+        doc=(
+            "How GPUs with fewer than num_tokens tokens enter the kernel: ragged (their "
+            "own count) or padded (num_tokens rows, the extra ones routed nowhere). "
+            "Absent means ragged."
         ),
     )
 
@@ -111,7 +137,10 @@ DOC = KernelDoc(
         "from every GPU over NVLink, runs the gate/up GEMM, a clamped SwiGLU and the "
         "down GEMM, sends each result row back to its source GPU and sums the top-k "
         "rows there. The shared expert runs on the GPU's own tokens inside the same "
-        "launch. Activations are MXFP8, routed weights MXFP4, the output bf16. "
+        "launch. Activations are MXFP8 with MXFP4 routed weights and an MXFP8 shared "
+        "expert, or NVFP4 with NVFP4 routed weights and a bf16 shared expert; the "
+        "output is bf16. GPUs may enter with different token counts, as a "
+        "data-parallel step with one prefilling GPU does; the kernel waits for all. "
         "The rows each slot receives are an input, drawn from the deployment's "
         "routing and expert placement, so a skewed router or an unbalanced "
         "placement loads the busiest GPU as it does in serving."
@@ -121,7 +150,7 @@ DOC = KernelDoc(
     formula=(
         "routed rows of GPU r = sum(per_slot_rows[r·L:(r+1)·L]), L = num_experts / ep_size",
         "FLOPs per GPU = 6 · hidden_size · intermediate_size · "
-        "(routed rows + num_tokens · num_shared_experts)",
+        "(routed rows + own tokens · num_shared_experts)",
         "bytes per GPU = touched local expert weights + shared weights + routed "
         "activations (fp8 in, fp8 intermediate, bf16 out) + bf16 output",
     ),
@@ -135,11 +164,13 @@ DOC = KernelDoc(
     caveats=(
         "Which source GPU a routed row comes from is not an input: the runner "
         "spreads each slot's rows over the source GPUs round-robin.",
-        "Every GPU runs the same token count; unequal per-GPU counts are not measured.",
+        "With unequal per-GPU counts each source GPU's share of a slot's rows "
+        "follows its token count.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_reference",
 )
+
 
 
 register(
@@ -169,6 +200,40 @@ register(
             summary=(
                 "DeepGEMM fp8_fp4_mega_moe as DeepInfer calls it: shared expert fused, "
                 "SwiGLU clamp 10, fast math, MXFP8 x MXFP4 MMA."
+            ),
+            url="https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/mega/__init__.py",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_nvfp4_sm100",
+        # deep_gemm/csrc/apis/mega_moe.hpp `nvfp4_mega_moe` dispatches only
+        # `arch_major == 10` (sm100_nvfp4_mega_moe.cuh), else DG_HOST_UNREACHABLE.
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.mega_moe_nvfp4_deepgemm",
+            function_name="profile_mega_moe_nvfp4_batch",
+        ),
+        table_name=KIND,
+        args_schema=MegaMoeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        gpu_count_fn=lambda spec: int(spec["ep_size"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "vLLM's DeepGEMM nvfp4_mega_moe (vllm.third_party.deep_gemm, vLLM 5629b26) "
+                "as vLLM's MEGA_MOE_NVFP4 experts call it: NVFP4 routed weights with "
+                "per-expert global scales, per-token NVFP4 dispatch, bf16 shared expert "
+                "fused, SwiGLU clamp 10."
             ),
             url="https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/mega/__init__.py",
         ),
