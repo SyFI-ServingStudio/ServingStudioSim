@@ -132,6 +132,7 @@ pub mod residual_rms_norm;
 pub mod rms_norm;
 pub mod rms_norm_mxfp8;
 pub mod row_all_gather;
+pub mod row_scatter_gather;
 pub mod rs_sconv_ag_residual_rms_norm;
 pub mod scaled_silu;
 pub mod sconv_qkvr_prep;
@@ -585,6 +586,10 @@ pub use rms_norm_mxfp8::{
     RmsNormMxfp8Kernel, RmsNormMxfp8KernelConfig, RmsNormMxfp8KernelInput, RmsNormMxfp8Spec,
 };
 pub use row_all_gather::{RowAllGatherKernel, RowAllGatherKernelConfig, RowAllGatherSpec};
+pub use row_scatter_gather::{
+    RowScatterGatherDirection, RowScatterGatherKernel, RowScatterGatherKernelConfig,
+    RowScatterGatherKernelInput, RowScatterGatherSpec,
+};
 pub use rs_sconv_ag_residual_rms_norm::{
     RsSconvAgResidualRmsNormKernel, RsSconvAgResidualRmsNormKernelConfig,
     RsSconvAgResidualRmsNormKernelInput, RsSconvAgResidualRmsNormSpec,
