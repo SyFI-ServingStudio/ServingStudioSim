@@ -134,6 +134,13 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   label (see `pipeline.rs`); a pipelined pool's floor, and the cluster over it, are the
   sum of its stages' floors and are never labelled as one pooled workload. Equal
   locked compositions within a pool (every stage of one pipeline) are sent once.
+- `phase.rs` — the separate `phase-breakdown` subject: the R0/R1/R2 rungs of this
+  ladder restricted to a sim-time window (`--window-start-min/--window-end-min`)
+  and split by iteration class (prefill / decode / mixed from `groups`), with the
+  R2 fold's per-leaf attribution rolled up to kernel groups and leaf phases.
+  Every window row is folded (no sampling), so idle + Σ class (imbalance + Σ
+  kernel groups) closes to Real exactly. `analyzer/python/optimality/phase_compare.py`
+  runs it over several runs and one window and writes one table and figure.
 - `pipeline.rs` — PP stage identity. Reads each stage worker's index and `[start,
   end)` decoder layers from its manifest root label (`"... pipeline stage <i> of <N>
   ... [layers <start>..<end>..."`, the label `tools/pp-layer-balance` also reads) and

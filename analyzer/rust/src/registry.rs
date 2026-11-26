@@ -263,6 +263,18 @@ pub const SUBJECTS: &[Subject] = &[
         scope: Scope::Run,
     },
     Subject {
+        name: "phase-breakdown",
+        category: Category::Optimality,
+        description: "GPU·s inside a sim-time window (`--window-start-min/--window-end-min`, default the \
+                      whole run) per pool and worker: idle, then per iteration class (prefill / decode / \
+                      mixed) imbalance and balanced time by kernel group and by leaf phase, plus GPU·s \
+                      per 1M output / prefill tokens.",
+        report_name: "phase_breakdown_report.json",
+        payload_name: "phase_breakdown.json",
+        applies: Applies::All,
+        scope: Scope::Run,
+    },
+    Subject {
         name: "concurrency",
         category: Category::Concurrency,
         description: "Run-level in-flight request concurrency over time from request_slo arrival and terminal events.",
@@ -372,6 +384,9 @@ pub fn help() -> String {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunOptions {
     pub lock_batch_size: bool,
+    /// Sim-time window `[t0, t1)` in ms. Only `phase-breakdown` reads it; every
+    /// other subject stays run-wide.
+    pub window_ms: Option<(f64, f64)>,
 }
 
 /// Resolve the output pair for one subject invocation. Optimality is the only
@@ -440,6 +455,7 @@ async fn dispatch(
         "kernel-input-distribution" => backend::kernel_input_distribution::run(ctx, dir).await,
         "kernel-time-share" => breakdown::kernel_time_share::run(ctx, dir).await,
         "optimality" => optimality::run_optimality(ctx, dir, options.lock_batch_size).await,
+        "phase-breakdown" => optimality::run_phase_breakdown(ctx, dir, options.window_ms).await,
         "concurrency" => concurrency::series::run_concurrency(ctx, dir).await,
         "request-state" => concurrency::request_state::run_request_state(ctx, dir).await,
         "workload-conservation" => conservation::workload::run_workload(ctx, dir).await,
@@ -536,6 +552,7 @@ mod tests {
                 subject,
                 RunOptions {
                     lock_batch_size: true,
+                    ..RunOptions::default()
                 },
             ),
             (
