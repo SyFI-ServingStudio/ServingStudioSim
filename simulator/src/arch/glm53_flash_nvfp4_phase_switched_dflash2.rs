@@ -40,8 +40,10 @@
 //!   each rank's own (Max over ranks) and the replica carries no draft window;
 //! - a KDA-TP group is `kda_tp_gpus` consecutive ranks.
 //!
-//! Not modelled: prefix reuse (balanced `1/N` retention and the hit's
-//! all-gather); the deployment disables the prefix cache.
+//! Prefix reuse: a retained context is balanced over the `N` ranks, each
+//! holding `1/N` of the whole decode layout ([`PhaseSwitchKvLayout::retained`]);
+//! a hit all-gathers its per-token KV before the first chunk, and the owner
+//! scatters a finished context at decode end (`kv/shared/phase_switch_kv.rs`).
 
 use crate::arch::contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput,
@@ -329,6 +331,7 @@ impl SpeculativeUnifiedModel for Glm53FlashPhaseSwitchedModel {
             // whole and one head slice of the KDA state; the draft window
             // stays with the owner (assumption).
             replica: with_kda_sliced(&layout, self.prefill.tp_size, true),
+            retained: layout.clone(),
             kda_state: KvCacheLayout::new()
                 .with_engine(layout.engine)
                 .with_part(kda),

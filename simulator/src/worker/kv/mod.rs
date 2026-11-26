@@ -20,7 +20,7 @@ pub use shared::handoff_bytes::{check_handoff_layouts, StageHandoffBytes};
 pub(crate) use shared::kv_accounting::{KvAccounting, KvAccountingOptions, SharedKvAccounting};
 pub use shared::kv_accounting::{KvOverhead, PartCharge, PartPadding, PrefixResumePoints};
 pub use shared::kv_cache_report::KvCacheReport;
-pub use shared::phase_switch_kv::PhaseSwitchKvConfig;
+pub use shared::phase_switch_kv::{PhaseSwitchKvConfig, RetainRebalance, RETAIN_REBALANCE_CHOICES};
 pub use shared::prefix_cache::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use shared::shared_pool::{SharedDramPool, SharedTierPool};
 pub use shared::state_retention::StateRetention;
@@ -354,8 +354,9 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
         unreachable!("tp_admit_fits needs a phase-switched store")
     }
     /// Turn a just-reserved prompt's lane charge into a replica on every
-    /// partition.
-    fn begin_tp_prefill(&mut self, _request: RequestId) {
+    /// partition; when it hit a retained prefix, the landing time of the
+    /// hit's all-gather, which its first chunk waits for.
+    fn begin_tp_prefill(&mut self, _request: RequestId, _now: Time) -> Option<Time> {
         unreachable!("begin_tp_prefill needs a phase-switched store")
     }
     /// Whether `owner` takes `footprint` once the prompt's replica there goes.
@@ -373,18 +374,30 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
         _request: RequestId,
         _owner: PartitionId,
         _footprint: Self::Footprint,
+        _now: Time,
     ) {
         unreachable!("bind_tp_owner needs a phase-switched store")
     }
-    /// Prefill ended: drop the replicas but the KDA slices the owner's group
-    /// still gathers, and charge the group's peers their decode slices. The
-    /// gather's copy time; `None` when nothing moves.
-    fn finish_tp_prefill(&mut self, _request: RequestId, _owner: PartitionId) -> Option<Time> {
+    /// Prefill ended on `owner`: drop the replicas but what the owner's group
+    /// gathers and what retention keeps. `true` when the request (which
+    /// `decodes`) waits for its KDA gather: the store commits it resident
+    /// for decode when the gather lands, in [`Self::land_tp_copies`];
+    /// otherwise the caller finishes the prefill now.
+    fn finish_tp_prefill(
+        &mut self,
+        _request: RequestId,
+        _owner: PartitionId,
+        _remaining_output_tokens: u32,
+        _decodes: bool,
+        _now: Time,
+    ) -> bool {
         unreachable!("finish_tp_prefill needs a phase-switched store")
     }
-    /// The KDA gather landed: its sources free their slices.
-    fn land_tp_gather(&mut self, _request: RequestId) {
-        unreachable!("land_tp_gather needs a phase-switched store")
+    /// Apply the copy engine's moves landed by `now`.
+    fn land_tp_copies(&mut self, _now: Time) {}
+    /// When the copy engine's next move lands.
+    fn next_tp_landing(&self) -> Option<Time> {
+        None
     }
 }
 

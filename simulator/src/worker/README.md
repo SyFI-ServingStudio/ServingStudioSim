@@ -547,7 +547,10 @@ every partition, and `speculative` takes a shared prefill budget
 full-footprint admission and the copy-engine keys; its store charges each
 prefilling prompt's TP replica on every partition, binds the decode owner at
 the final chunk, and holds decode until the KDA gather lands
-(`kv/shared/phase_switch_kv.rs`; L5.md §4).
+(`kv/shared/phase_switch_kv.rs`; L5.md §4). Its prefix cache is one
+group-level cache balanced `1/N` over the ranks; hits all-gather and finished
+contexts scatter at decode end (`retain_rebalance`) on the same copy engine,
+logged to `raw/tp_copy` (`kv/kv_cache_store/tp_prefill.rs`).
 
 KV admission is a separate selector component (`kv_admission_policy`), shared
 by `chunked_prefill` and `speculative`:

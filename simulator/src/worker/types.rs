@@ -785,6 +785,9 @@ pub struct WorkerConfig {
     /// The measured copy engine a phase-switched server gathers KDA state
     /// with (speculative only); `None` when the selector sets none.
     pub copy_engine: Option<crate::worker::kv::BalancedRetentionSpec>,
+    /// How a phase-switched server balances a retained context (speculative
+    /// only).
+    pub retain_rebalance: crate::worker::kv::RetainRebalance,
     /// A phase-switched server's KV facts (TP-prefill replica, KDA gather,
     /// copy engine), set by the speculative recipe from its model; `None`
     /// for every other worker.
@@ -846,6 +849,7 @@ impl Default for WorkerConfig {
             phase_switch: Default::default(),
             phase_switch_kv: None,
             copy_engine: None,
+            retain_rebalance: Default::default(),
         }
     }
 }

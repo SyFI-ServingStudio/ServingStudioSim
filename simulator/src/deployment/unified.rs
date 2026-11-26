@@ -848,7 +848,6 @@ impl Deployment for UnifiedDeployment {
             }
             IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { draft_tokens, .. } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
-                let mut worker_config = worker_config;
                 ensure!(
                     worker_config.batch_policy == BatchPolicy::SeparatePrefillGlobal,
                     "unified: a phase-switched arch runs one phase per iteration; its worker needs \
@@ -866,18 +865,15 @@ impl Deployment for UnifiedDeployment {
                      retained_copy_latency_us, retained_copy_us_per_piece and \
                      retained_copy_gb_per_s"
                 );
-                // Balanced 1/N retention and a hit's all-gather to every TP
-                // rank are not modelled yet, so this server reuses nothing.
+                // Retained contexts are balanced over the ranks behind one
+                // group prefix cache; its host tiers read each GPU's share
+                // straight into HBM.
                 ensure!(
-                    worker_config.prefix_tiers.is_empty(),
-                    "unified: a phase-switched arch does not model the balanced tier read plus \
-                     peer pull a host-tier hit needs; remove the prefix tiers"
+                    worker_config.prefix_tier_loading_area == 0.0
+                        && worker_config.shared_dram_pool.is_none(),
+                    "unified: a phase-switched arch reads balanced tier hits without a loading \
+                     area or a shared DRAM pool"
                 );
-                tracing::warn!(
-                    "phase-switched arch: prefix cache disabled (balanced retention and the \
-                     hit's all-gather are not modelled)"
-                );
-                worker_config.prefix_cache = crate::worker::kv::PrefixCacheConfig::Disabled;
                 let model = Arc::new(
                     arch_build::glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
                         &g.arch, &gpu_name, MODEL_NAME, bridge,

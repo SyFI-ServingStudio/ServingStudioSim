@@ -414,6 +414,9 @@ pub struct PhaseSwitchKvLayout {
     pub replica: KvCacheLayout,
     /// One request's whole KDA state (all heads), as its own layout.
     pub kda_state: KvCacheLayout,
+    /// A retained context's whole decode layout (every KDA head, the draft
+    /// window); balanced retention keeps `1/N` of it on each rank.
+    pub retained: KvCacheLayout,
     /// Contiguous pieces of the whole KDA state one source rank sends: one
     /// per KDA layer and state page (a head slice of a page is contiguous).
     pub kda_state_pieces: u64,
