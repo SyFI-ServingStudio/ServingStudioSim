@@ -18,7 +18,8 @@ use req_frontend::schema::format::{
 use req_frontend::schema::{RequestPriority, RequestSession, RequestSlo, RequestSpeculative};
 
 use super::arrival::{
-    ReleaseMetadata, ScheduledRequest, SchedulingDeclaration, SessionReleaseMetadata,
+    DeclaredDependency, ReleaseMetadata, ScheduledRequest, SchedulingDeclaration,
+    SessionReleaseMetadata,
 };
 use super::pinned_prefix::{self, TextGenerationIndependentRow};
 use crate::common::{
@@ -171,6 +172,7 @@ where
             slo: metadata.slo,
             scheduling: metadata.scheduling,
             definition,
+            dependency: None,
         });
     }
     Ok(())
@@ -222,6 +224,17 @@ impl TraceDefinition for TextGenerationDefinition {
                         .entry(session_id)
                         .or_insert(declared_session_start_time);
                     for round in rounds {
+                        let dependency = (!round.dependency.is_empty()).then(|| {
+                            Box::new(DeclaredDependency {
+                                spawned_by: round.dependency.spawn_parent().map(str::to_string),
+                                spawn_wait: Time::from_ms(round.dependency.spawn_wait_ms_or_zero()),
+                                depends_on: round
+                                    .dependency
+                                    .depends_on_ids()
+                                    .map(str::to_string)
+                                    .collect(),
+                            })
+                        });
                         let request_id = source_identities.intern_request(round.request_id);
                         let declared_prefix_tokens = usize_to_u32(round.prefix_len, "prefix_len")?;
                         output.push(ScheduledRequest {
@@ -248,6 +261,7 @@ impl TraceDefinition for TextGenerationDefinition {
                                 },
                                 decoding: round.speculative.strategy(),
                             },
+                            dependency,
                         });
                     }
                 }
