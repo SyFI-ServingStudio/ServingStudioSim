@@ -108,6 +108,7 @@ pub mod moe_topk_softplus_sqrt;
 pub mod mqa_logits_prefill_chunk;
 pub mod multi_add_rms_norm;
 pub mod mxfp4_marlin_moe_gemm;
+pub mod nccl_broadcast;
 pub mod nvfp4_fused_moe;
 pub mod nvfp4_quant;
 pub mod p2p_inter;
@@ -513,6 +514,9 @@ pub use multi_add_rms_norm::{
 pub use mxfp4_marlin_moe_gemm::{
     Mxfp4MarlinMoeFcRole, Mxfp4MarlinMoeGemmKernel, Mxfp4MarlinMoeGemmKernelConfig,
     Mxfp4MarlinMoeGemmKernelInput, Mxfp4MarlinMoeGemmSpec,
+};
+pub use nccl_broadcast::{
+    NcclBroadcastKernel, NcclBroadcastKernelConfig, NcclBroadcastKernelInput, NcclBroadcastSpec,
 };
 pub use nvfp4_fused_moe::{
     Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput, Nvfp4FusedMoeSpec,
