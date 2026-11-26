@@ -11,7 +11,8 @@ file; it never declares param data.
 × worker):
 
     {
-      "deployments": { "unified": {"pools": {"main": "iter_wise"}}, ... },
+      "deployments": { "unified": {"pools": {"main": "iter_wise"}},
+                       "pd": {"pools": {...}, "blocks": ["network"]}, ... },
       "providers": {
         "arch":   {"iter_wise": {"llama3_dense": {"params": [...]}, ...}, ...},
         "worker": {"iter_wise": {"barebone": {"params": [...]}, ...}, ...}
@@ -19,7 +20,8 @@ file; it never declares param data.
       "arch_common": [ ...ParamDef... ],   # fields every arch tag carries
       "group_common": [ ...ParamDef... ],  # flat fields every group carries (gpu/replicas)
       "pool_common": [ ...ParamDef... ],   # flat fields every pool carries (placement)
-      "common": {"workload": [...], "io": [...]}   # run-global params
+      "common": {"workload": [...], "io": [...],   # run-global params
+                 "network": [...]}                 # optional blocks a deployment lists
     }
 
 `Registry` parses that document; the structural walk (`iter_slots`,
@@ -212,7 +214,8 @@ class Registry:
 
     # deployment name -> {"pools": {role -> contract class}}
     # (e.g. {"pools": {"main": "iter_wise"}}).
-    deployments: dict[str, dict[str, dict[str, str]]]
+    # deployment -> {"pools": {role: contract}, "blocks": [optional block name]}
+    deployments: dict[str, dict[str, Any]]
     # contract -> arch tag -> {"params": [ParamDef]}; same for workers.
     arch_providers: dict[str, dict[str, dict[str, list[dict]]]]
     worker_providers: dict[str, dict[str, dict[str, list[dict]]]]
@@ -222,10 +225,17 @@ class Registry:
     pool_common: list[dict]
     workload_common: list[dict]
     io_common: list[dict]
+    # Optional run-global blocks (e.g. `network`) -> their ParamDefs; a
+    # deployment lists the ones it takes under `blocks`.
+    block_common: dict[str, list[dict]]
 
     def roles(self, deployment: str) -> dict[str, str]:
         """role -> contract for one deployment (e.g. {"main": "iter_wise"})."""
         return self.deployments[deployment]["pools"]
+
+    def blocks(self, deployment: str) -> list[str]:
+        """The optional run-global blocks one deployment takes (e.g. `network`)."""
+        return list(self.deployments[deployment].get("blocks", []))
 
     def arch_params(self, contract: str, arch_type: str | None) -> list[dict]:
         return self.arch_providers.get(contract, {}).get(arch_type or "", {}).get("params", [])
@@ -258,6 +268,7 @@ def schema_from_dict(raw: dict[str, Any]) -> Registry:
         pool_common=raw.get("pool_common", []),
         workload_common=common.get("workload", []),
         io_common=common.get("io", []),
+        block_common={k: v for k, v in common.items() if k not in ("workload", "io")},
     )
 
 
@@ -312,6 +323,14 @@ def iter_slots(registry: Registry, config: dict, *, create: bool = False) -> Ite
     if io is not None:
         for pdef in registry.io_common:
             yield Slot(io, pdef["name"], pdef, ("io", pdef["name"]))
+
+    # An optional block is walked only when the preset has it: absent means the
+    # deployment's default behavior, not the block's defaults.
+    for block in registry.blocks(deployment):
+        node = config.get(block)
+        if isinstance(node, dict):
+            for pdef in registry.block_common.get(block, []):
+                yield Slot(node, pdef["name"], pdef, (block, pdef["name"]))
 
     pools = _child(config, "pools")
     if pools is None:
@@ -374,8 +393,13 @@ def unknown_keys(registry: Registry, config: dict) -> list[str]:
                 where = f"{path}.{key}" if path else key
                 errors.append(where)
 
-    root_allowed = {"deployment", "workload", "io", "pools"} | CONTROL_KEYS
+    blocks = registry.blocks(deployment)
+    root_allowed = {"deployment", "workload", "io", "pools", *blocks} | CONTROL_KEYS
     _check(config, root_allowed, "")
+    for block in blocks:
+        node = config.get(block)
+        if isinstance(node, dict):
+            _check(node, {p["name"] for p in registry.block_common.get(block, [])}, block)
 
     workload = config.get("workload")
     if isinstance(workload, dict):

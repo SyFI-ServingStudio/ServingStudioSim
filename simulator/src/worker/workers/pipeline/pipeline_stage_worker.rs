@@ -66,6 +66,11 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
             last_compute_end: Time::ZERO,
         }
     }
+
+    /// The comm group this stage sends its output from.
+    pub fn send_gid(&self) -> u16 {
+        self.communication_group_id
+    }
 }
 
 impl<E: PipelineStageExecution> IterWorker for PipelineStageWorker<E> {

@@ -16,6 +16,7 @@ mod shared;
 pub use kv_cache_store::KvCacheStore;
 pub(crate) use shared::balanced_retention::RetainedScale;
 pub use shared::balanced_retention::{BalancedRetention, BalancedRetentionSpec};
+pub use shared::handoff_bytes::{check_handoff_layouts, StageHandoffBytes};
 pub(crate) use shared::kv_accounting::{KvAccounting, KvAccountingOptions, SharedKvAccounting};
 pub use shared::kv_accounting::{KvOverhead, PartCharge, PartPadding, PrefixResumePoints};
 pub use shared::kv_cache_report::KvCacheReport;
@@ -446,6 +447,11 @@ pub trait TieredPrefixKv: ChunkedPrefillKv {
 
 /// Additional KV lifecycle required by a PD prefill worker.
 pub trait HandoffKv: IterWorkerKv {
+    /// Move a prefilled request's context into the held ledger: counted in
+    /// capacity, no longer placed, until the decode side's pull lands.
     fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64);
+    /// Release the hold and retain the context as the session's prefix.
     fn complete_handoff(&mut self, request: RequestId, now: Time);
+    /// Release the hold and retain nothing.
+    fn drop_handoff(&mut self, request: RequestId, now: Time);
 }

@@ -28,7 +28,8 @@ pub use config::{
 };
 pub use cost_buffers::CostBuffers;
 pub use gpu_cluster::{
-    ClusterNetwork, CostSource, GpuCluster, GpuInfo, NvlPlacement, SharedGpuCluster, TransferCost,
+    ClusterNetwork, CostSource, GpuCluster, GpuInfo, KvSource, NvlPlacement, SharedGpuCluster,
+    TransferCost,
 };
 pub use iter_worker::{AfdAttnWorker, AfdFfnWorker, IterWorker};
 pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
@@ -56,4 +57,4 @@ pub use workers::pd_decode::PdDecodeWorker;
 pub(crate) use workers::pipeline::{
     build_pipeline_head_worker, build_pipeline_head_worker_with_back, build_pipeline_stage_worker,
 };
-pub use workers::pipeline::{PipelineHead, PipelineLayout, PipelineStage};
+pub use workers::pipeline::{PipelineHead, PipelineLayout, PipelineSendGroup, PipelineStage};

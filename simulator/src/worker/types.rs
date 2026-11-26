@@ -12,6 +12,7 @@ use std::rc::Rc;
 use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
 use crate::worker::admission::LoadBalance;
+use crate::worker::gpu_cluster::KvSource;
 
 // ── FSM types ────────────────────────────────────────────────────────────────
 
@@ -166,7 +167,7 @@ pub enum PdPrefillEvent {
 /// PD decode worker's full message set: the universal `Request` (inlined) plus
 /// the prefill-side handoff that admits an already-prefilled request and
 /// triggers the KV pull from the sender's comm group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdDecodeMsg {
     /// Admit a new request — same shape as the universal `Request` (kept
     /// flat so call sites are single-level).
@@ -178,11 +179,16 @@ pub enum PdDecodeMsg {
     /// `recv_gid` in when assembling the internal `TransferPlan`.
     Handoff {
         req: RequestId,
-        /// Sender's comm-group id (registered at prefill worker construction).
-        send_gid: u16,
+        /// Where the prefill side holds the KV: one sender comm group
+        /// (registered at prefill worker construction), or a pipeline's
+        /// per-stage slices with their bytes.
+        source: KvSource,
         /// Total KV **tokens** produced by prefill and transferred for this
-        /// request. The decode side converts them to wire bytes with its KV
-        /// accounting's `transfer_bytes` when calling `cluster.submit_transfer`.
+        /// request. From a single sender group the decode side converts them
+        /// to wire bytes with its KV accounting's `transfer_bytes`; slices
+        /// carry the sender's bytes ([`GpuCluster::submit_kv_pull`]).
+        ///
+        /// [`GpuCluster::submit_kv_pull`]: crate::worker::GpuCluster::submit_kv_pull
         tokens: u64,
         /// The prefill worker that holds this request's KV until the pull
         /// completes. Carried through the decode worker's pending-pull → in-
@@ -238,14 +244,13 @@ impl From<RequestId> for PdDecodeMsg {
 /// Fully-resolved transfer plan used inside a decode worker's pending-pull
 /// queue. Sender side comes off the incoming `Handoff` message; destination
 /// side is the receiving decode worker's own comm-group id (pre-resolved at
-/// construction). Both are cluster-internal `u16` indices, so the whole plan
-/// is `Copy` and no allocation is needed per handoff. `prefill_worker` is the
-/// owner of the held KV at the source side, threaded through so the decode
-/// worker can ack the prefill side once the pull lands. `tokens` is the wire
-/// KV count; `cluster.submit_transfer` is called with its `transfer_bytes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// construction). `prefill_worker` is the owner of the held KV at the source
+/// side, threaded through so the decode worker can ack the prefill side once
+/// the pull lands. `tokens` is the wire KV count; from a single sender group
+/// `cluster.submit_kv_pull` sends its `transfer_bytes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferPlan {
-    pub send_gid: u16,
+    pub source: KvSource,
     pub recv_gid: u16,
     pub tokens: u64,
     pub prefill_worker: WorkerId,
@@ -482,6 +487,13 @@ pub enum PipelineHeadMsg {
         microbatch: u64,
         at: Time,
     },
+    /// PD prefill head: the decode side's pull of `req` landed at `at`, so the
+    /// pipeline may release the context it held for it. Routed by L6 from a
+    /// `PdDecodeEvent::PullComplete` to the head that emitted `PrefillDone`.
+    ReleaseKv {
+        req: RequestId,
+        at: Time,
+    },
 }
 
 /// Pipeline head event set.
@@ -495,6 +507,17 @@ pub enum PipelineHeadEvent {
     RequestComplete {
         worker: WorkerId,
         req: RequestId,
+    },
+    /// PD prefill head: `req`'s prompt left the last stage with its first
+    /// token, and the pipeline holds its `kv_tokens` of context until the
+    /// decode side acknowledges the pull (`PipelineHeadMsg::ReleaseKv`). Each
+    /// stage holds only its own layers: `stage_bytes[s]` is what stage `s`
+    /// sends, so L6 pairs it with that stage's send group.
+    PrefillDone {
+        worker: WorkerId,
+        req: RequestId,
+        kv_tokens: u64,
+        stage_bytes: Rc<[u64]>,
     },
 }
 
@@ -627,6 +650,10 @@ pub struct WorkerConfig {
     /// Decode runs elsewhere: the pipeline head completes a request at its
     /// first token and takes its context back from the decode.
     pub external_decode: bool,
+    /// PD prefill: the pipeline head holds each request's context after its
+    /// first token until the decode side's pull lands, then retains or drops
+    /// it. `None`: not a PD prefill. Only the pipeline recipe reads it.
+    pub pd_handoff: Option<crate::worker::config::PdRelease>,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -704,6 +731,7 @@ impl Default for WorkerConfig {
             state_retention: crate::worker::kv::StateRetention::Latest { k: 1 },
             recurrent_state_anchors_in_place: false,
             external_decode: false,
+            pd_handoff: None,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,

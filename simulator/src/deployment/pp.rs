@@ -24,7 +24,7 @@ use crate::arch::contract::IterwiseUnifiedModel;
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
-use crate::deployment::config::PpConfig;
+use crate::deployment::config::{IoSpec, PpConfig};
 use crate::orchestrator::{
     Flow, PlacementPolicy, PpFlow, PpPlacement, PpStagePoolConfig, PP_STAGE_POOL,
 };
@@ -62,7 +62,17 @@ impl Deployment for PpDeployment {
             pool.groups.len()
         );
         let g = &pool.groups[0];
-        let worker_config = worker_config(cfg, &g.worker, g.arch.max_model_len().ok())?;
+        if let IterWorkerSel::PipelineChunkedPrefill {
+            pd_release: Some(_),
+            ..
+        } = &g.worker
+        {
+            bail!(
+                "pp: pd_release applies to a pd deployment's pipeline prefill pool; a pp \
+                 pipeline decodes its own requests"
+            );
+        }
+        let worker_config = worker_config(&cfg.io, &g.worker, g.arch.max_model_len().ok())?;
         let gpu_name = g.gpu.clone();
         let log_dir = Some(cfg.io.log_dir.clone());
         let placement = match pool.placement {
@@ -346,7 +356,7 @@ impl Deployment for PpDeployment {
 /// `prefix_tier_balanced_load` the stages' means, or with
 /// `prefix_tier_unique_bytes` the model's unique per-token bytes (`unique`,
 /// each source once) over the stages.
-fn tier_bytes(
+pub(super) fn tier_bytes(
     stages: Vec<TierBytes>,
     unique: &KvCacheLayout,
     config: &WorkerConfig,
@@ -362,8 +372,10 @@ fn tier_bytes(
     }
     Ok(bytes)
 }
-fn worker_config(
-    cfg: &PpConfig,
+/// The stage workers' config of a `pipeline_chunked_prefill` selector: a pp
+/// deployment's pipelines, or a pd deployment's prefill pipelines.
+pub(super) fn worker_config(
+    io: &IoSpec,
     worker: &IterWorkerSel,
     max_model_len: Option<u32>,
 ) -> anyhow::Result<WorkerConfig> {
@@ -397,10 +409,10 @@ fn worker_config(
     )?;
     let mut config = WorkerConfig {
         attn_kv_bytes: (*attn_gpu_memory_gb * 1e9) as u64,
-        log_output_token_times: cfg.io.log_output_token_times,
-        log_stage_transitions: cfg.io.log_stage_transitions,
-        kv_log_stride: cfg.io.kv_log_stride,
-        cost_log: cfg.io.cost_log_policy()?,
+        log_output_token_times: io.log_output_token_times,
+        log_stage_transitions: io.log_stage_transitions,
+        kv_log_stride: io.kv_log_stride,
+        cost_log: io.cost_log_policy()?,
         gpu_time_multiplier: *gpu_time_multiplier,
         max_batch_tokens: Some(*max_batch_tokens),
         pending_order: *pending_order,
@@ -458,7 +470,9 @@ fn assemble_pp_flow<M, H>(
 ) -> Box<dyn Flow>
 where
     M: IterwiseUnifiedModel + 'static,
-    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent> + 'static,
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent>
+        + crate::worker::PipelineSendGroup
+        + 'static,
 {
     assert_eq!(stages.len(), usize::from(pool_config.depth));
     let net_log_dir = log_dir.clone();

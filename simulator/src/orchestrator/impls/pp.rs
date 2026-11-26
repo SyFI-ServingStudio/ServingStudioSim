@@ -21,15 +21,24 @@
 //! Activation pulls use the shared [`GpuCluster`] with the NVLink `p2p_intra`
 //! curve, since a replica's stages share one NVLink domain.
 //!
+//! As the prefill pool of a PD deployment ([`super::pp_pd::PpPdFlow`]) a head
+//! hands a request off at its first token (`PrefillDone`). The controller
+//! pairs each stage's slice of the context with that stage's send group (read
+//! once per stage at construction, [`PipelineSendGroup`]) and passes the
+//! [`PipelineHandoff`] up; [`PpStagePoolController::release_kv`] routes the
+//! decode side's acknowledgement back to the head. A `pp` deployment's heads
+//! complete every request and hand nothing off.
+//!
 //! [`PipelineHeadWorker`]: crate::worker::workers::pipeline::PipelineHeadWorker
 
 use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
 use crate::worker::{
-    ClusterNetwork, GpuCluster, IterWorker, PipelineHeadEvent, PipelineHeadMsg, PipelineStageEvent,
-    PipelineStageMsg, SharedGpuCluster,
+    ClusterNetwork, GpuCluster, IterWorker, KvSource, PipelineHeadEvent, PipelineHeadMsg,
+    PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
 };
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::super::{Flow, OrchAction};
 use super::simple_dp::session_affine_worker;
@@ -65,6 +74,20 @@ struct PpReplica<H, S> {
     /// Stage `s` (1-based) is `followers[s - 1]`.
     followers: Vec<S>,
     follower_wakeups: Vec<Time>,
+    /// Each stage's send group, stage 0 first.
+    send_groups: Vec<u16>,
+}
+
+/// A request a PD prefill pipeline handed off: its context, held on the
+/// pipeline's stages until the decode side pulls it, and where each stage's
+/// slice of it is sent from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineHandoff {
+    /// The head holding the context, which the pull acknowledgement returns to.
+    pub head: WorkerId,
+    pub req: RequestId,
+    pub kv_tokens: u64,
+    pub source: KvSource,
 }
 
 // ── L6a: the stage pool ──────────────────────────────────────────────────────
@@ -89,8 +112,8 @@ where
 
 impl<H, S> PpStagePoolController<H, S>
 where
-    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent>,
-    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent>,
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent> + PipelineSendGroup,
+    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent> + PipelineSendGroup,
 {
     /// Build each replica's stages in order, so a replica's GPUs are contiguous.
     /// `build_head(id)` builds stage 0; `build_follower(id, stage)` builds
@@ -109,11 +132,15 @@ where
                 let followers: Vec<S> = (1..cfg.depth)
                     .map(|stage| build_follower(WorkerId(base + stage), stage))
                     .collect();
+                let send_groups = std::iter::once(head.send_group())
+                    .chain(followers.iter().map(PipelineSendGroup::send_group))
+                    .collect();
                 PpReplica {
                     head,
                     head_wakeup: NO_WAKEUP_TIME,
                     follower_wakeups: vec![NO_WAKEUP_TIME; followers.len()],
                     followers,
+                    send_groups,
                 }
             })
             .collect();
@@ -128,7 +155,13 @@ where
             stage_events: Vec::new(),
         }
     }
+}
 
+impl<H, S> PpStagePoolController<H, S>
+where
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent>,
+    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent>,
+{
     /// Place `request`, whose prompt has `prompt_tokens` tokens to prefill:
     /// on the replica whose head retains the most of the session's prefix,
     /// else where the session's earlier rounds went, else by the placement
@@ -191,13 +224,19 @@ where
     }
 
     /// Sweep due workers and route their hand-offs until none emits an event.
-    /// Completed requests are appended to `completed`.
+    /// Completed requests are appended to `completed`, and requests a PD
+    /// prefill head handed off to `handed_off`.
     ///
     /// Followers run to their own fixpoint before any head ticks, so every
     /// microbatch that has left its last stage by `now` reaches its head before
     /// the head forms the next one: a returning decode joins that formation,
     /// and the exit's KV release is sampled before it.
-    pub fn tick_collect(&mut self, now: Time, completed: &mut Vec<RequestId>) {
+    pub fn tick_collect(
+        &mut self,
+        now: Time,
+        completed: &mut Vec<RequestId>,
+        handed_off: &mut Vec<PipelineHandoff>,
+    ) {
         loop {
             self.settle_followers(now);
             let mut head_events = std::mem::take(&mut self.head_events);
@@ -211,7 +250,7 @@ where
             }
             let quiescent = head_events.is_empty();
             for event in head_events.drain(..) {
-                self.on_head_event(event, completed);
+                self.on_head_event(event, completed, handed_off);
             }
             self.head_events = head_events;
             if quiescent {
@@ -248,13 +287,48 @@ where
         }
     }
 
-    fn on_head_event(&mut self, event: PipelineHeadEvent, completed: &mut Vec<RequestId>) {
+    fn on_head_event(
+        &mut self,
+        event: PipelineHeadEvent,
+        completed: &mut Vec<RequestId>,
+        handed_off: &mut Vec<PipelineHandoff>,
+    ) {
         match event {
             PipelineHeadEvent::RequestComplete { req, .. } => {
                 self.assigned
                     .remove(&req)
                     .expect("a completed request was admitted");
                 completed.push(req);
+            }
+            // The prompt is done here: its work no longer counts ahead of
+            // later arrivals.
+            PipelineHeadEvent::PrefillDone {
+                worker,
+                req,
+                kv_tokens,
+                stage_bytes,
+            } => {
+                self.assigned
+                    .remove(&req)
+                    .expect("a handed-off request was admitted");
+                let (replica, _) = self.locate(worker);
+                let send_groups = &self.replicas[replica].send_groups;
+                assert_eq!(
+                    stage_bytes.len(),
+                    send_groups.len(),
+                    "a hand-off has one slice per stage"
+                );
+                let slices: Rc<[(u16, u64)]> = send_groups
+                    .iter()
+                    .copied()
+                    .zip(stage_bytes.iter().copied())
+                    .collect();
+                handed_off.push(PipelineHandoff {
+                    head: worker,
+                    req,
+                    kv_tokens,
+                    source: KvSource::Slices(slices),
+                });
             }
             PipelineHeadEvent::MicrobatchLaunched { worker, microbatch } => {
                 let (replica, stage) = self.locate(worker);
@@ -290,6 +364,13 @@ where
         }
     }
 
+    /// The decode side pulled `req`'s context at `at`: let `head` release it.
+    pub fn release_kv(&mut self, head: WorkerId, req: RequestId, at: Time) {
+        let (replica, stage) = self.locate(head);
+        debug_assert_eq!(stage, 0, "only a head holds a handed-off context");
+        self.route_to_head(replica, PipelineHeadMsg::ReleaseKv { req, at });
+    }
+
     /// `(replica, stage)` of a worker id.
     fn locate(&self, worker: WorkerId) -> (usize, u16) {
         (usize::from(worker.0 / self.depth), worker.0 % self.depth)
@@ -320,12 +401,14 @@ where
     stage_pool: PpStagePoolController<H, S>,
     cluster: SharedGpuCluster,
     completed: Vec<RequestId>,
+    /// Always empty: a `pp` deployment's heads complete every request.
+    handed_off: Vec<PipelineHandoff>,
 }
 
 impl<H, S> PpFlow<H, S>
 where
-    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent>,
-    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent>,
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent> + PipelineSendGroup,
+    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent> + PipelineSendGroup,
 {
     /// Build the shared cluster with the activation-transfer `cost`, then the
     /// stage pool. The builders receive the cluster so each worker allocates its
@@ -350,6 +433,7 @@ where
             stage_pool,
             cluster,
             completed: Vec::new(),
+            handed_off: Vec::new(),
         }
     }
 }
@@ -368,7 +452,13 @@ where
     }
 
     fn tick(&mut self, now: Time) -> Vec<OrchAction> {
-        self.stage_pool.tick_collect(now, &mut self.completed);
+        self.stage_pool
+            .tick_collect(now, &mut self.completed, &mut self.handed_off);
+        assert!(
+            self.handed_off.is_empty(),
+            "a pp deployment's pipeline heads complete their requests; only a pd \
+             deployment's prefill pipeline hands them off"
+        );
         self.completed
             .drain(..)
             .map(|req| OrchAction::Complete { req })

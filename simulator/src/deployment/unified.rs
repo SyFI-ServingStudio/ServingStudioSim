@@ -73,162 +73,8 @@ impl Deployment for UnifiedDeployment {
         // archs read `ModelCfg`, the MoE arch reads `MoeModelCfg`.
         let model_spec = g.arch.model();
 
-        // L5 worker env: `attn_kv_bytes` sizes the worker's KV partitions, and
-        // `log_output_token_times` controls request_slo detail logging. The
-        // worker *type* is matched against the arch in the arms below.
-        let (
-            attn_gpu_memory_gb,
-            gpu_time_multiplier,
-            max_batch_tokens,
-            pending_order,
-            prefix_cache_mode,
-            prefix_cache_policy,
-            prefix_cache_max_gpu_memory_gb,
-            batch_policy,
-            kv_admission,
-        ) = match &g.worker {
-            IterWorkerSel::Barebone {
-                attn_gpu_memory_gb,
-                gpu_time_multiplier,
-                max_batch_tokens,
-                pending_order,
-                prefix_cache_mode,
-                prefix_cache_policy,
-                prefix_cache_max_gpu_memory_gb,
-                // Read by `prefill_gpu_time_multiplier` below, so the two arms
-                // keep the same bindings.
-                ..
-            }
-            | IterWorkerSel::HpUnified {
-                attn_gpu_memory_gb,
-                gpu_time_multiplier,
-                max_batch_tokens,
-                pending_order,
-                prefix_cache_mode,
-                prefix_cache_policy,
-                prefix_cache_max_gpu_memory_gb,
-                ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                *max_batch_tokens,
-                *pending_order,
-                *prefix_cache_mode,
-                *prefix_cache_policy,
-                *prefix_cache_max_gpu_memory_gb,
-                BatchPolicy::Mix,
-                KvAdmissionConfig::FullFootprint,
-            ),
-            IterWorkerSel::ChunkedPrefill {
-                attn_gpu_memory_gb,
-                max_batch_tokens,
-                batch_policy,
-                kv_admission,
-                gpu_time_multiplier,
-                pending_order,
-                // Read by `prefill_gpu_time_multiplier` below.
-                ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                Some(*max_batch_tokens),
-                *pending_order,
-                PrefixCacheMode::Opportunistic,
-                PrefixCachePolicy::Lru,
-                None,
-                *batch_policy,
-                kv_admission.resolve()?,
-            ),
-            IterWorkerSel::Speculative {
-                attn_gpu_memory_gb,
-                max_batch_tokens,
-                batch_policy,
-                kv_admission,
-                gpu_time_multiplier,
-                pending_order,
-                // Read by the two helpers below so this arm keeps the same
-                // bindings as its siblings.
-                ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                Some(*max_batch_tokens),
-                *pending_order,
-                PrefixCacheMode::Opportunistic,
-                PrefixCachePolicy::Lru,
-                None,
-                *batch_policy,
-                kv_admission.resolve()?,
-            ),
-            IterWorkerSel::PdPrefill { .. } | IterWorkerSel::PdDecode { .. } => {
-                bail!("unified: pd_prefill / pd_decode workers belong to the `pd` deployment")
-            }
-            IterWorkerSel::PipelineChunkedPrefill { .. } => {
-                bail!("unified: the pipeline_chunked_prefill worker belongs to the `pp` deployment")
-            }
-        };
-        let prefix_cache = resolve_prefix_cache_config(
-            "unified",
-            prefix_cache_mode,
-            prefix_cache_policy,
-            prefix_cache_max_gpu_memory_gb,
-            attn_gpu_memory_gb,
-        )?;
-        let mut worker_config = WorkerConfig {
-            attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
-            log_output_token_times: cfg.io.log_output_token_times,
-            log_stage_transitions: cfg.io.log_stage_transitions,
-            kv_log_stride: cfg.io.kv_log_stride,
-            cost_log: cfg.io.cost_log_policy()?,
-            gpu_time_multiplier,
-            prefill_gpu_time_multiplier: prefill_gpu_time_multiplier(&g.worker)?,
-            max_batch_tokens,
-            pending_order,
-            batch_policy,
-            kv_admission,
-            prefix_cache,
-            prefill_chunk_alignment: g.worker.prefill_chunk_alignment(),
-            max_model_len: g.arch.max_model_len().ok(),
-            speculative_draft_tokens: speculative_draft_tokens(&g.worker),
-            speculative_acceptance_seed: speculative_acceptance_seed(&g.worker),
-            dp_placement: match &g.worker {
-                IterWorkerSel::ChunkedPrefill { dp_placement, .. }
-                | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
-                _ => DpPlacement::RoundRobin,
-            },
-            back_batching: match &g.worker {
-                IterWorkerSel::ChunkedPrefill {
-                    back_flush,
-                    back_flush_k,
-                    back_rows,
-                    back_cap,
-                    ..
-                } => crate::worker::config::back_batching_spec(
-                    *back_flush,
-                    *back_flush_k,
-                    *back_rows,
-                    *back_cap,
-                ),
-                _ => None,
-            },
-            ..WorkerConfig::default()
-        };
-        g.worker
-            .kv_accounting()
-            .apply("unified", &mut worker_config)?;
-        g.worker
-            .apply_chunked_scheduling("unified", &mut worker_config)?;
-        match &g.worker {
-            IterWorkerSel::ChunkedPrefill {
-                external_decode,
-                prefix_tiers,
-                ..
-            } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
-            IterWorkerSel::Speculative { prefix_tiers, .. } => {
-                apply_rank_tiers(false, prefix_tiers, &mut worker_config)?
-            }
-            _ => {}
-        }
+        let worker_config =
+            colocated_worker_config("unified", &g.worker, g.arch.max_model_len().ok(), &cfg.io)?;
 
         let dp_cfg = SimpleDpConfig {
             dp_pool: SimpleDpPoolConfig {
@@ -1268,6 +1114,171 @@ where
 /// reserve every request's whole footprint, a loading area needs a resumable
 /// recurrent state (checked against the layout at build), and the stages'
 /// balanced load is a pipeline what-if.
+/// The worker config of a co-located selector (`barebone`, `hp_unified`,
+/// `chunked_prefill`, `speculative`) under `owner`'s name: the unified
+/// deployment's pool, or a PD decode pool running the speculative worker.
+pub(super) fn colocated_worker_config(
+    owner: &str,
+    worker: &IterWorkerSel,
+    max_model_len: Option<u32>,
+    io: &crate::deployment::config::IoSpec,
+) -> anyhow::Result<WorkerConfig> {
+    // L5 worker env: `attn_kv_bytes` sizes the worker's KV partitions, and
+    // `log_output_token_times` controls request_slo detail logging. The
+    // worker *type* is matched against the arch in the arms below.
+    let (
+        attn_gpu_memory_gb,
+        gpu_time_multiplier,
+        max_batch_tokens,
+        pending_order,
+        prefix_cache_mode,
+        prefix_cache_policy,
+        prefix_cache_max_gpu_memory_gb,
+        batch_policy,
+        kv_admission,
+    ) = match worker {
+        IterWorkerSel::Barebone {
+            attn_gpu_memory_gb,
+            gpu_time_multiplier,
+            max_batch_tokens,
+            pending_order,
+            prefix_cache_mode,
+            prefix_cache_policy,
+            prefix_cache_max_gpu_memory_gb,
+            // Read by `prefill_gpu_time_multiplier` below, so the two arms
+            // keep the same bindings.
+            ..
+        }
+        | IterWorkerSel::HpUnified {
+            attn_gpu_memory_gb,
+            gpu_time_multiplier,
+            max_batch_tokens,
+            pending_order,
+            prefix_cache_mode,
+            prefix_cache_policy,
+            prefix_cache_max_gpu_memory_gb,
+            ..
+        } => (
+            *attn_gpu_memory_gb,
+            *gpu_time_multiplier,
+            *max_batch_tokens,
+            *pending_order,
+            *prefix_cache_mode,
+            *prefix_cache_policy,
+            *prefix_cache_max_gpu_memory_gb,
+            BatchPolicy::Mix,
+            KvAdmissionConfig::FullFootprint,
+        ),
+        IterWorkerSel::ChunkedPrefill {
+            attn_gpu_memory_gb,
+            max_batch_tokens,
+            batch_policy,
+            kv_admission,
+            gpu_time_multiplier,
+            pending_order,
+            // Read by `prefill_gpu_time_multiplier` below.
+            ..
+        } => (
+            *attn_gpu_memory_gb,
+            *gpu_time_multiplier,
+            Some(*max_batch_tokens),
+            *pending_order,
+            PrefixCacheMode::Opportunistic,
+            PrefixCachePolicy::Lru,
+            None,
+            *batch_policy,
+            kv_admission.resolve()?,
+        ),
+        IterWorkerSel::Speculative {
+            attn_gpu_memory_gb,
+            max_batch_tokens,
+            batch_policy,
+            kv_admission,
+            gpu_time_multiplier,
+            pending_order,
+            // Read by the two helpers below so this arm keeps the same
+            // bindings as its siblings.
+            ..
+        } => (
+            *attn_gpu_memory_gb,
+            *gpu_time_multiplier,
+            Some(*max_batch_tokens),
+            *pending_order,
+            PrefixCacheMode::Opportunistic,
+            PrefixCachePolicy::Lru,
+            None,
+            *batch_policy,
+            kv_admission.resolve()?,
+        ),
+        IterWorkerSel::PdPrefill { .. } | IterWorkerSel::PdDecode { .. } => {
+            bail!("unified: pd_prefill / pd_decode workers belong to the `pd` deployment")
+        }
+        IterWorkerSel::PipelineChunkedPrefill { .. } => {
+            bail!("unified: the pipeline_chunked_prefill worker belongs to the `pp` deployment")
+        }
+    };
+    let prefix_cache = resolve_prefix_cache_config(
+        owner,
+        prefix_cache_mode,
+        prefix_cache_policy,
+        prefix_cache_max_gpu_memory_gb,
+        attn_gpu_memory_gb,
+    )?;
+    let mut worker_config = WorkerConfig {
+        attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
+        log_output_token_times: io.log_output_token_times,
+        log_stage_transitions: io.log_stage_transitions,
+        kv_log_stride: io.kv_log_stride,
+        cost_log: io.cost_log_policy()?,
+        gpu_time_multiplier,
+        prefill_gpu_time_multiplier: prefill_gpu_time_multiplier(worker)?,
+        max_batch_tokens,
+        pending_order,
+        batch_policy,
+        kv_admission,
+        prefix_cache,
+        prefill_chunk_alignment: worker.prefill_chunk_alignment(),
+        max_model_len,
+        speculative_draft_tokens: speculative_draft_tokens(worker),
+        speculative_acceptance_seed: speculative_acceptance_seed(worker),
+        dp_placement: match worker {
+            IterWorkerSel::ChunkedPrefill { dp_placement, .. }
+            | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
+            _ => DpPlacement::RoundRobin,
+        },
+        back_batching: match worker {
+            IterWorkerSel::ChunkedPrefill {
+                back_flush,
+                back_flush_k,
+                back_rows,
+                back_cap,
+                ..
+            } => crate::worker::config::back_batching_spec(
+                *back_flush,
+                *back_flush_k,
+                *back_rows,
+                *back_cap,
+            ),
+            _ => None,
+        },
+        ..WorkerConfig::default()
+    };
+    worker.kv_accounting().apply(owner, &mut worker_config)?;
+    worker.apply_chunked_scheduling(owner, &mut worker_config)?;
+    match worker {
+        IterWorkerSel::ChunkedPrefill {
+            external_decode,
+            prefix_tiers,
+            ..
+        } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
+        IterWorkerSel::Speculative { prefix_tiers, .. } => {
+            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?
+        }
+        _ => {}
+    }
+    Ok(worker_config)
+}
+
 fn apply_rank_tiers(
     external_decode: bool,
     prefix_tiers: &PrefixTierSpec,

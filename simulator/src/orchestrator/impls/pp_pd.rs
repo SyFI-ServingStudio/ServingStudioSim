@@ -1,0 +1,344 @@
+//! `pd` with a pipeline-parallel prefill: a [`PpStagePoolController`] pool of
+//! prefill pipelines and a [`SimpleDpPoolController`] pool of decode workers
+//! (a speculative decode in production) on one shared [`GpuCluster`].
+//!
+//! A pipeline head prefills a request's prompt, emits its first token, and
+//! hands the request off with its context held on every stage
+//! (`PipelineHeadEvent::PrefillDone`). The stage pool turns that into a
+//! [`PipelineHandoff`] whose source is each stage's slice of the context and
+//! the stage's send group (`KvSource::Slices`); this flow forwards it to a
+//! placement-chosen decode worker as `PdDecodeMsg::Handoff`, exactly as
+//! [`PdFlow`](super::pd::PdFlow) forwards a single-group hand-off. The decode
+//! worker pulls every slice at once (`GpuCluster::submit_kv_pull`, a gather
+//! into its receive group), decodes, and completes the request; its
+//! `PullComplete` routes back to the holding head as
+//! `PipelineHeadMsg::ReleaseKv`, which drops the hold (and, by the head's
+//! `pd_release`, keeps the prompt's context as the session's retained prefix).
+//!
+//! Stage-to-stage activations and the KV pulls share the cluster, so one
+//! `ClusterNetwork` prices both: NVLink inside a domain, the inter fabric
+//! across domains.
+
+use crate::common::{Request, RequestId, SharedRequests, Time, WorkerId};
+use crate::worker::{
+    ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
+    PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
+};
+
+use super::super::{Flow, OrchAction, WorkerFactory};
+use super::pp::{PipelineHandoff, PpStagePoolConfig, PpStagePoolController};
+use super::simple_dp::{SimpleDpPoolConfig, SimpleDpPoolController};
+
+/// Prefill pipelines (`H` heads, `S` later stages) feeding a decode pool of
+/// `WD` workers.
+pub struct PpPdFlow<H, S, WD>
+where
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent>,
+    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent>,
+    WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>,
+{
+    requests: SharedRequests,
+    prefill_pool: PpStagePoolController<H, S>,
+    decode_pool: SimpleDpPoolController<WD>,
+    cluster: SharedGpuCluster,
+    /// Per-tick sinks, drained each tick.
+    completed: Vec<RequestId>,
+    handed_off: Vec<PipelineHandoff>,
+    decode_events: Vec<PdDecodeEvent>,
+}
+
+impl<H, S, WD> PpPdFlow<H, S, WD>
+where
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent> + PipelineSendGroup,
+    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent> + PipelineSendGroup,
+    WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>,
+{
+    /// Build the shared cluster on `network`, then the prefill pipelines
+    /// (their GPUs first) and the decode pool. `build_head(id, cluster)`
+    /// builds a pipeline's stage 0 and `build_follower(id, stage, cluster)`
+    /// its stage `stage >= 1`, as for [`PpFlow`](super::pp::PpFlow).
+    pub fn new<F>(
+        requests: SharedRequests,
+        prefill_cfg: &PpStagePoolConfig,
+        mut build_head: impl FnMut(WorkerId, &SharedGpuCluster) -> H,
+        mut build_follower: impl FnMut(WorkerId, u16, &SharedGpuCluster) -> S,
+        decode_cfg: &SimpleDpPoolConfig,
+        decode_factory: &F,
+        network: impl Into<ClusterNetwork>,
+    ) -> Self
+    where
+        F: WorkerFactory<WD>,
+    {
+        let cluster: SharedGpuCluster =
+            std::rc::Rc::new(std::cell::RefCell::new(GpuCluster::new(network)));
+        let prefill_pool = PpStagePoolController::new(
+            prefill_cfg,
+            |id| build_head(id, &cluster),
+            |id, stage| build_follower(id, stage, &cluster),
+        );
+        let decode_pool = SimpleDpPoolController::new(decode_cfg, decode_factory, &cluster);
+        Self {
+            requests,
+            prefill_pool,
+            decode_pool,
+            cluster,
+            completed: Vec::new(),
+            handed_off: Vec::new(),
+            decode_events: Vec::new(),
+        }
+    }
+}
+
+impl<H, S, WD> Flow for PpPdFlow<H, S, WD>
+where
+    H: IterWorker<Msg = PipelineHeadMsg, Event = PipelineHeadEvent>,
+    S: IterWorker<Msg = PipelineStageMsg, Event = PipelineStageEvent>,
+    WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent>,
+{
+    fn on_arrival(&mut self, req: Request) {
+        let id = req.core.id;
+        let prompt_tokens = u64::from(req.definition.prompt_tokens);
+        let session = req.definition.session;
+        self.requests.borrow_mut().insert(req);
+        self.prefill_pool.admit(id, prompt_tokens, session);
+    }
+
+    fn tick(&mut self, now: Time) -> Vec<OrchAction> {
+        // Producer first (L6 INV-11): a request handed off this tick reaches
+        // the decode pool in the same tick.
+        self.prefill_pool
+            .tick_collect(now, &mut self.completed, &mut self.handed_off);
+        for handoff in self.handed_off.drain(..) {
+            self.decode_pool.admit_msg(PdDecodeMsg::Handoff {
+                req: handoff.req,
+                source: handoff.source,
+                tokens: handoff.kv_tokens,
+                prefill_worker: handoff.head,
+            });
+        }
+        let mut actions: Vec<OrchAction> = self
+            .completed
+            .drain(..)
+            .map(|req| OrchAction::Complete { req })
+            .collect();
+
+        self.decode_pool.tick_collect(now, &mut self.decode_events);
+        for event in self.decode_events.drain(..) {
+            match event {
+                PdDecodeEvent::RequestComplete { req, .. } => {
+                    actions.push(OrchAction::Complete { req });
+                }
+                // The hand-off named its pipeline's head, which holds the
+                // context on every stage.
+                PdDecodeEvent::PullComplete {
+                    req,
+                    prefill_worker,
+                    ..
+                } => self.prefill_pool.release_kv(prefill_worker, req, now),
+            }
+        }
+        actions
+    }
+
+    fn cluster(&self) -> &SharedGpuCluster {
+        &self.cluster
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, PipelineKvShares};
+    use crate::common::{AcceptanceProfile, DecodingStrategy, PoolId, RequestStore, SessionInput};
+    use crate::orchestrator::{DpPlacementPolicy, UnifiedWorkerFactory};
+    use crate::test_helpers::{text_request, FakeModel, FakeSpeculativeModel};
+    use crate::worker::config::PdRelease;
+    use crate::worker::workers::iter::build_pd_speculative_decode_worker;
+    use crate::worker::{
+        build_pipeline_head_worker, build_pipeline_stage_worker, CostSource,
+        PdSpeculativeDecodeWorker, PipelineHead, PipelineLayout, PipelineStage, WorkerConfig,
+    };
+
+    use super::super::pp::PpPlacement;
+
+    type Flow2 = PpPdFlow<
+        PipelineHead<FakeModel>,
+        PipelineStage<FakeModel>,
+        PdSpeculativeDecodeWorker<FakeSpeculativeModel>,
+    >;
+
+    const OUTPUT: u32 = 9;
+
+    /// One two-stage prefill pipeline (1 ms per stage, 1 B/token per stage)
+    /// and one speculative decode worker of two ranks drafting 3 tokens.
+    fn build_flow(release: PdRelease) -> (Flow2, SharedRequests) {
+        let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
+        let model = Arc::new(FakeModel::for_ms(1.0));
+        let stage_layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1));
+        let shares = PipelineKvShares::without_copies(vec![stage_layout.clone(); 2]);
+        let layout = PipelineLayout {
+            depth: 2,
+            activation_bytes_per_token: 0,
+            tier_bytes: crate::worker::kv::TierBytes::default(),
+        };
+        let prefill_config = WorkerConfig {
+            max_batch_tokens: Some(64),
+            attn_kv_bytes: 1_000,
+            pd_handoff: Some(release),
+            ..WorkerConfig::default()
+        };
+        let decode_factory = UnifiedWorkerFactory::new(
+            Arc::new(FakeSpeculativeModel {
+                ms: 1.0,
+                dp_groups: 2,
+                draft_tokens: 3,
+            }),
+            Rc::clone(&store),
+            WorkerConfig {
+                max_batch_tokens: Some(256),
+                speculative_draft_tokens: 3,
+                speculative_acceptance_seed: Some(1),
+                ..WorkerConfig::default()
+            },
+            None,
+            "test-gpu".to_string(),
+            "decode",
+            build_pd_speculative_decode_worker::<FakeSpeculativeModel>,
+        );
+        let flow = PpPdFlow::new(
+            Rc::clone(&store),
+            &PpStagePoolConfig {
+                replicas: 1,
+                depth: 2,
+                placement: PpPlacement::LeastQueued,
+            },
+            |id, cluster| {
+                build_pipeline_head_worker(
+                    id,
+                    "prefill",
+                    Arc::clone(&model),
+                    layout,
+                    &stage_layout,
+                    &shares,
+                    Rc::clone(&store),
+                    prefill_config.clone(),
+                    None,
+                    PoolId(0),
+                    "test-gpu",
+                    Rc::clone(cluster),
+                )
+            },
+            |id, _stage, cluster| {
+                build_pipeline_stage_worker(
+                    id,
+                    "prefill",
+                    Arc::clone(&model),
+                    Rc::clone(&store),
+                    prefill_config.clone(),
+                    None,
+                    PoolId(0),
+                    "test-gpu",
+                    Rc::clone(cluster),
+                )
+            },
+            &SimpleDpPoolConfig {
+                pool: PoolId(1),
+                num_workers: 1,
+                placement: DpPlacementPolicy::RoundRobin,
+            },
+            &decode_factory,
+            CostSource::analytic(100.0),
+        );
+        (flow, store)
+    }
+
+    /// Round `round` of session 7: a `prompt`-token input after `declared`
+    /// tokens of context, decoded speculatively.
+    fn round(id: u32, prompt: u32, declared: u32, at: Time) -> Request {
+        let mut request = text_request(RequestId(id), prompt, OUTPUT, at);
+        request.definition.session = SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: declared,
+        };
+        request.definition.decoding = DecodingStrategy::Speculative {
+            accept_rate: AcceptanceProfile::Uniform(1.0),
+        };
+        request
+    }
+
+    /// Run session 7's two rounds; the second arrives once the first is done.
+    fn run_session(release: PdRelease) -> SharedRequests {
+        let (mut flow, store) = build_flow(release);
+        flow.on_arrival(round(0, 32, 0, Time::ZERO));
+        let mut completed = Vec::new();
+        let mut second_sent = false;
+        for step in 0..2_000u64 {
+            let now = Time::from_ms(step as f64 * 0.1);
+            if !second_sent && completed.contains(&RequestId(0)) {
+                // The second round's context is the first's prompt and outputs.
+                flow.on_arrival(round(1, 8, 32 + OUTPUT, now));
+                second_sent = true;
+            }
+            for OrchAction::Complete { req } in flow.tick(now) {
+                completed.push(req);
+            }
+        }
+        assert_eq!(completed, vec![RequestId(0), RequestId(1)]);
+        store
+    }
+
+    #[test]
+    fn a_session_prefills_on_the_pipeline_decodes_speculatively_and_hits_its_prompt() {
+        let store = run_session(PdRelease::Retain);
+        let s = store.borrow();
+        for id in 0..2 {
+            let r = &s[RequestId(id)];
+            assert!(r.lifecycle.completed);
+            assert_eq!(r.progress.output_tokens_emitted, OUTPUT);
+            let spec = r
+                .telemetry
+                .speculative
+                .as_ref()
+                .expect("decoded speculatively");
+            // The pipeline emitted the first token; the decode the rest, at up
+            // to 4 per step.
+            assert_eq!(spec.prefill_chunks, 0, "no prefill ran on the decode pool");
+            assert_eq!(spec.emitted_tokens, u64::from(OUTPUT - 1));
+            assert_eq!(spec.decode_rounds, u64::from((OUTPUT - 1).div_ceil(4)));
+        }
+        // The pipeline kept round 0's prompt: round 1 reads it from the cache
+        // and prefills only the outputs decoded elsewhere and its own input.
+        assert_eq!(s[RequestId(1)].telemetry.prefix_cache_hit_tokens, Some(32));
+        assert_eq!(
+            s[RequestId(1)].progress.prefill_tokens_processed,
+            OUTPUT + 8,
+            "computed: round 0's outputs and round 1's input"
+        );
+    }
+
+    #[test]
+    fn a_dropped_context_leaves_the_next_round_nothing_to_hit() {
+        let store = run_session(PdRelease::Drop);
+        let s = store.borrow();
+        assert!(s[RequestId(1)].lifecycle.completed);
+        assert_eq!(
+            s[RequestId(1)]
+                .telemetry
+                .prefix_cache_hit_tokens
+                .unwrap_or(0),
+            0
+        );
+    }
+
+    #[test]
+    fn the_cluster_holds_the_stages_first_then_the_decode_ranks() {
+        let (flow, _store) = build_flow(PdRelease::Retain);
+        // Two one-GPU stages, then the decode worker's two ranks.
+        assert_eq!(flow.cluster().borrow().num_gpus(), 4);
+    }
+}

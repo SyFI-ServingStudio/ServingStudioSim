@@ -259,6 +259,10 @@ impl HandoffKv for KvCacheStore {
     fn complete_handoff(&mut self, request: RequestId, now: Time) {
         KvCacheStore::complete_handoff(self, request, now);
     }
+
+    fn drop_handoff(&mut self, request: RequestId, now: Time) {
+        KvCacheStore::drop_handoff(self, request, now);
+    }
 }
 
 impl ChunkedPrefillKv for KvCacheStore {
@@ -1311,11 +1315,19 @@ impl KvCacheStore {
         Some(partition)
     }
 
+    /// Hold `request`'s `kv_tokens` of prefilled context for a decode pull.
+    /// A chunked prefill's reservation, still open at its last chunk, becomes
+    /// the hold; a whole-prompt prefill drained its promise at admission.
     pub(crate) fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64) {
+        self.ledger.forget_chunked_prefill(request);
         let units = self.accounting.held_while_running(kv_tokens, 1);
         self.ledger.hold(request, partition, units, kv_tokens);
     }
 
+    /// The decode side has pulled `request`'s held context: release the hold
+    /// and keep the context as the session's retained prefix, written through
+    /// to the host tiers as a finished round (a store without tiers writes
+    /// nothing).
     pub(crate) fn complete_handoff(&mut self, request: RequestId, now: Time) {
         let Some((partition, kv_tokens)) = self.ledger.take_held(request) else {
             return;
@@ -1343,10 +1355,32 @@ impl KvCacheStore {
                 now,
                 PrefixCacheRetentionReason::HandoffComplete,
             );
+            self.store_round(
+                partition,
+                request,
+                FinishedRound {
+                    session_id,
+                    prompt_end: prompt_tokens,
+                    tokens: kv_tokens,
+                    shared: shared_tokens,
+                },
+                now,
+            );
         }
         // A pull acknowledgement can be the prefill worker's final activity.
         // Submit here so `kv_snapshot` observes both the held-KV release and any
         // retained-prefix insertion instead of ending at the pre-ack state.
+        self.sample_submit(partition, now);
+    }
+
+    /// The decode side has pulled `request`'s held context: release the hold
+    /// without retaining anything, and with it the states the request carried
+    /// from its session's entry.
+    pub(crate) fn drop_handoff(&mut self, request: RequestId, now: Time) {
+        let Some((partition, _)) = self.ledger.take_held(request) else {
+            return;
+        };
+        self.drop_carried_states(request, partition);
         self.sample_submit(partition, now);
     }
 

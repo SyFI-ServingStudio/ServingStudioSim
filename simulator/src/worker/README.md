@@ -39,12 +39,12 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `hp_unified` | `KvCacheStore` with N partitions | `LocalPrefillDecodeAdmission<SessionStartOrder>` with prefix affinity then RR misses | `UnifiedIterExecution` | `IterBatchWorker` |
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>` | `SpeculativeIterExecution` | `IterBatchWorker` |
-| PD speculative decode (no selector yet; `build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
 | `disagg_ffn` | none | none; L6 sends complete tasks | `FfnSectionExecutionAdapter` | `BufferedFfnWorker` |
-| `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers | `PipelinedChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `PipelineHeadWorker` |
+| `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers; as a `pd` prefill pool, the held-KV ledger | `PipelinedChunkedPrefillAdmission<PendingOrder>` (as a `pd` prefill pool, with a `PdHandoff` completion rule) | `UnifiedIterExecution` | `PipelineHeadWorker` |
 | `pipeline_chunked_prefill`, stages 1..N-1 | none | none; L6 hands over microbatches | `UnifiedIterExecution` (as `PipelineStageExecution`) | `PipelineStageWorker` |
 
 Hybrid archs (sliding-window, recurrent, or compressed state: Inkling,
@@ -107,7 +107,11 @@ Family capabilities expose only the views their cadence needs:
 - `PrefixKv` — resolved resident/recomputed prefix work and retained-session release.
 - `SlotPipelineKv` — per-request current KV, reservation membership, and
   projected peak.
-- `HandoffKv` — hold/complete semantics for PD prefill.
+- `HandoffKv` — hold/complete/drop semantics for a PD prefill (a `pd_prefill`
+  worker or a pipeline head): `hold` moves a finished prompt's context from
+  running to held, still counted in capacity; `complete_handoff` releases it
+  into the retained prefix (and, for a tiered store, writes it as a finished
+  round); `drop_handoff` frees it.
 
 Iteration and slot input builders consume borrowed membership visitors/slices,
 so composition does not require cloning the live batch on the hot path.
@@ -418,7 +422,9 @@ Deployments and pool controllers only call those recipes:
 - unified → `build_barebone_worker` / `build_hp_worker` /
   `build_chunked_prefill_worker` / `build_speculative_worker`
 - PD → `build_pd_prefill_worker` / `build_pd_decode_worker` /
-  `build_pd_speculative_decode_worker` (not yet paired by a deployment)
+  `build_pd_speculative_decode_worker` (decode of a pipeline prefill pool);
+  a pipeline prefill pool builds `build_pipeline_head_worker` /
+  `build_pipeline_stage_worker` with `pd_handoff` set
 - AFD attention → `build_afd_attention_worker`
 - AFD FFN → `build_afd_ffn_worker`
 - PP → `build_pipeline_head_worker` / `build_pipeline_stage_worker`
@@ -488,6 +494,22 @@ read lands. The areas and their arithmetic stay in the KV store. With
 `external_decode` either lifecycle owns an `ExternalDecode` completion rule
 (`admission/external_decode.rs`): a request runs to its first token, and its
 context is handed back after every release of the microbatch.
+
+As the prefill pool of a `pd` deployment (`WorkerConfig::pd_handoff`, from
+`pd_release`) the pipeline head owns a `PdHandoff` rule instead
+(`admission/pd_handoff.rs`), the sibling whose decode runs in the simulation: a
+request whose prompt leaves the last stage with its first token and has outputs
+left is held (`HandoffKv::hold`, still counted in capacity) and emitted as
+`PipelineHeadEvent::PrefillDone` with its context tokens and each stage's
+slice of them (`StageHandoffBytes`, `kv/shared/handoff_bytes.rs`: every stage
+layout's one-copy model bytes at the context). The decode rank gathers the
+slices into its receive group (`GpuCluster::submit_kv_pull`,
+`KvSource::Slices`); its `PullComplete` returns as `PipelineHeadMsg::ReleaseKv`,
+which `pd_release: retain` (default) turns into the session's retained prefix
+and `drop` frees. The stages carry `PdStage`. A one-output request completes
+at the head. The release is the seam for a decode write-back (not modeled): a
+decode returning its output KV and round-end state would extend the retained
+context there instead of keeping the prompt's.
 
 With several attention partitions (an attention-DP arch), `dp_placement`
 chooses where a cold request lands. `round-robin` (default) rotates blindly;

@@ -54,6 +54,11 @@
 //! which does not change under PP), via the same rule as unified chunked
 //! prefill. One attention partition only.
 //!
+//! As the prefill side of a PD deployment (`with_pd_handoff`) a request runs
+//! to its first token and is handed off: the pipeline holds its context until
+//! the decode side's pull lands, then retains or drops it (`pd_handoff.rs`).
+//! Its stages are logged in the PD vocabulary.
+//!
 //! Under balanced retention (`with_balanced_retention`, not vLLM) a retained
 //! context lies once over the stages, and a hit first pulls each stage's
 //! copies back with the copy engine (`worker::kv::BalancedRetention`). The
@@ -66,8 +71,11 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 
-use crate::common::{RequestId, Time, UnifiedStage};
-use crate::worker::kv::{BalancedRetention, ChunkedPrefillKv, TieredPrefixKv};
+use crate::common::{PdStage, RequestId, Time};
+use crate::worker::config::PdRelease;
+use crate::worker::kv::{
+    BalancedRetention, ChunkedPrefillKv, HandoffKv, StageHandoffBytes, TieredPrefixKv,
+};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
@@ -76,9 +84,11 @@ use super::chunked_prefill_admission::ChunkEndAlignment;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
+use super::pd_handoff::{PdHandoff, PrefillHandoff};
 use super::policy::{ForceSchedule, Queued};
 use super::read_wait::ReadWait;
 use super::prefill_rank::{PrefillRank, Rank};
+use super::request_ingress::{HandoffIngress, LifecycleStages, LocalIngress, RequestIngress};
 use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
 use super::{
     AdmissionCandidate, Deadline, EnqueueSequence, MicrobatchAdmission, PendingOrderPolicy,
@@ -119,6 +129,12 @@ pub struct PipelinedChunkedPrefillAdmission<P: PendingOrderPolicy> {
     reads: FreshReads,
     /// The decode runs elsewhere: a request completes at its first token.
     external_decode: Option<ExternalDecode>,
+    /// The prefill side of a PD deployment: a request is handed off at its
+    /// first token and its context held until the decode side's pull lands.
+    pd_handoff: Option<PdHandoff>,
+    /// The stage codes stamped: the unified vocabulary, or PD's as a PD
+    /// prefill.
+    stages: LifecycleStages,
     /// Back-pass batching (see [`crate::worker::shared::back_stash`]): a
     /// microbatch's tails enter the stash when it exits, and a later
     /// microbatch's back pass carries them; the request's first token is
@@ -266,6 +282,8 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
             in_flight_prefill_tokens: 0,
             reads: FreshReads::new(1),
             external_decode: None,
+            pd_handoff: None,
+            stages: LocalIngress::STAGES,
             back: None,
             copies: None,
         }
@@ -313,7 +331,32 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
     /// Run each request to its first token and take its context back from a
     /// decode elsewhere. Not vLLM.
     pub(crate) fn with_external_decode(mut self) -> Self {
+        assert!(
+            self.pd_handoff.is_none(),
+            "a PD prefill hands its requests off; it cannot also take an external decode's \
+             context back"
+        );
         self.external_decode = Some(ExternalDecode::default());
+        self
+    }
+
+    /// Hand each request off to a PD decode pool at its first token, each
+    /// stage sending its slice of the context (`stage_bytes`), and once the
+    /// pull lands keep (`release`) the prompt's context or free it. Stages
+    /// are stamped in the PD vocabulary.
+    pub(crate) fn with_pd_handoff(
+        mut self,
+        release: PdRelease,
+        stage_bytes: StageHandoffBytes,
+    ) -> Self {
+        assert!(
+            self.external_decode.is_none(),
+            "a PD prefill hands its requests off; it cannot also take an external decode's \
+             context back"
+        );
+        self.pd_handoff = Some(PdHandoff::new(release, stage_bytes));
+        // The vocabulary a PD decode pool's lifecycle stamps too.
+        self.stages = HandoffIngress::STAGES;
         self
     }
 
@@ -418,7 +461,7 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
 impl<P, K> FillPrefillBudget<K> for PipelinedChunkedPrefillAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: TieredPrefixKv,
+    K: TieredPrefixKv + HandoffKv,
 {
     type Step = ();
 
@@ -542,7 +585,7 @@ where
                 store.mark_admitted(candidate.request_id);
                 let record = &mut store[candidate.request_id];
                 record.record_prefix_cache_hit_tokens(resolved_prefill.resident_prefix_tokens());
-                context.stamp_stage(record, now, UnifiedStage::Prefill as u16);
+                context.stamp_stage(record, now, self.stages.prefill);
             }
             // A retained hit's copies come back first; it takes no budget.
             let pull = self.copies.as_ref().and_then(|copies| {
@@ -597,7 +640,7 @@ where
 impl<P, K> MicrobatchAdmission<K> for PipelinedChunkedPrefillAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: TieredPrefixKv,
+    K: TieredPrefixKv + HandoffKv,
 {
     type Ticket = MicrobatchTicket;
 
@@ -613,14 +656,20 @@ where
             let mut store = context.requests.borrow_mut();
             let record = &mut store[request];
             let arrival_time = record.request.core.arrival_time;
-            context.stamp_stage(record, arrival_time, UnifiedStage::Pending as u16);
+            context.stamp_stage(record, arrival_time, self.stages.pending);
             if let Some(external_decode) = &mut self.external_decode {
                 external_decode.accept(request, &mut record.request.definition);
             }
+            let target_output_tokens = record.request.definition.target_output_tokens;
             (
                 arrival_time,
                 record.request.definition.prompt_tokens,
-                record.request.definition.target_output_tokens,
+                // A handed-off request computes its first token here; the
+                // decode side reserves the rest.
+                match self.pd_handoff {
+                    Some(_) => target_output_tokens.min(1),
+                    None => target_output_tokens,
+                },
                 record.request.definition.session,
                 record
                     .request
@@ -820,6 +869,7 @@ where
             back_requests,
         } = ticket;
         let deferred = self.back.is_some();
+        let stages = self.stages;
         let mut finished_decodes = Vec::new();
         {
             let mut store = context.requests.borrow_mut();
@@ -827,7 +877,7 @@ where
                 let record = &mut store[request];
                 record.record_token(at, context.log_tokens());
                 if record.is_complete() {
-                    context.stamp_stage(record, at, UnifiedStage::Done as u16);
+                    context.stamp_stage(record, at, stages.done);
                     finished_decodes.push(request);
                 }
             }
@@ -863,17 +913,28 @@ where
                 }
                 record.record_first_token(at, context.log_tokens());
                 let stage = if record.is_complete() {
-                    UnifiedStage::Done
+                    stages.done
+                } else if self.pd_handoff.is_some() {
+                    PdStage::PrefillDoneAwaitPull as u16
                 } else {
-                    UnifiedStage::Decode
+                    stages.decode
                 };
-                context.stamp_stage(record, at, stage as u16);
+                context.stamp_stage(record, at, stage);
                 record
                     .request
                     .definition
                     .target_output_tokens
                     .saturating_sub(record.progress.output_tokens_emitted)
             };
+            if let (Some(pd_handoff), true) = (&mut self.pd_handoff, remaining_output_tokens > 0) {
+                let kv_tokens = u64::from(
+                    kv_store
+                        .resolved_prefill_context(chunk.request)
+                        .post_prefill_context_tokens(),
+                );
+                pd_handoff.hand_off(kv_store, chunk.request, PARTITION, kv_tokens);
+                continue;
+            }
             kv_store.finish_chunked_prefill(chunk.request, PARTITION, remaining_output_tokens);
             if remaining_output_tokens == 0 {
                 match &mut self.external_decode {
@@ -897,11 +958,11 @@ where
                 let record = &mut store[request];
                 record.record_first_token(at, context.log_tokens());
                 let stage = if record.is_complete() {
-                    UnifiedStage::Done
+                    stages.done
                 } else {
-                    UnifiedStage::Decode
+                    stages.decode
                 };
-                context.stamp_stage(record, at, stage as u16);
+                context.stamp_stage(record, at, stage);
                 record
                     .request
                     .definition
@@ -918,6 +979,19 @@ where
         if let Some(external_decode) = &mut self.external_decode {
             external_decode.hand_back(kv_store, PARTITION, at);
         }
+    }
+
+    fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>) {
+        if let Some(pd_handoff) = &mut self.pd_handoff {
+            handed_off.extend(pd_handoff.take_handed_off());
+        }
+    }
+
+    fn release_handoff(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
+        self.pd_handoff
+            .as_ref()
+            .expect("only a PD prefill head holds a context for a decode pull")
+            .release(kv_store, request, at);
     }
 
     fn queued_requests(&self) -> u32 {

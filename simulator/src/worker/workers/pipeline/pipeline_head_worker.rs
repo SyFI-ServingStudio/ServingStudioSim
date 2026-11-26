@@ -24,8 +24,17 @@
 //!   advance, the Done stage, and KV release happen at exit, stamped with the
 //!   exact exit time. A request has at most one microbatch in flight once its
 //!   prompt is fully scheduled.
-//! - A head blocked on the in-flight window or on KV has no wakeup: only an exit
-//!   or a new request can unblock it, and L6 ticks it on every message.
+//! - A head blocked on the in-flight window or on KV has no wakeup: only an exit,
+//!   a new request or a PD release can unblock it, and L6 ticks it on every
+//!   message.
+//!
+//! As a PD prefill (the admission's `with_pd_handoff`), a request whose prompt
+//! exits with outputs left is handed off rather than completed: the head emits
+//! `PrefillDone` with each stage's slice of the context after the exit's
+//! completions, and holds the context until L6 routes the decode side's pull
+//! acknowledgement back as `ReleaseKv`. Releases are applied before exits, at
+//! the time the pull landed, so the KV they free is sampled in time order and
+//! the next formation may start from that time.
 //!
 //! Reading order: state types → struct → construction → `IterWorker` → message
 //! handlers → tick (exits, stage-0 completion, formation) → wakeup → tests.
@@ -35,7 +44,7 @@ use std::rc::Rc;
 
 use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
-use crate::worker::admission::MicrobatchAdmission;
+use crate::worker::admission::{MicrobatchAdmission, PrefillHandoff};
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{IterWorkerKv, TierBytes};
@@ -89,6 +98,8 @@ where
     in_flight: VecDeque<(u64, A::Ticket)>,
     /// Exits received since the last tick.
     exits: Vec<(u64, Time)>,
+    /// PD prefill: pulls acknowledged since the last tick, with when each landed.
+    releases: Vec<(RequestId, Time)>,
     /// Whether a request arrived since the last tick.
     request_arrived: bool,
     /// Latest time anything the next formation depends on changed: stage 0
@@ -97,6 +108,7 @@ where
     /// microbatch forms and starts here, not on the tick grid.
     state_changed_at: Time,
     completed: Vec<RequestId>,
+    handed_off: Vec<PrefillHandoff>,
 }
 
 impl<K, A, E> PipelineHeadWorker<K, A, E>
@@ -135,9 +147,11 @@ where
             split_back: false,
             in_flight: VecDeque::new(),
             exits: Vec::new(),
+            releases: Vec::new(),
             request_arrived: false,
             state_changed_at: Time::ZERO,
             completed: Vec::new(),
+            handed_off: Vec::new(),
         }
     }
 
@@ -177,6 +191,7 @@ where
             PipelineHeadMsg::MicrobatchExit { microbatch, at } => {
                 self.on_msg_microbatch_exit(microbatch, at)
             }
+            PipelineHeadMsg::ReleaseKv { req, at } => self.on_msg_release_kv(req, at),
         }
     }
 
@@ -212,6 +227,10 @@ where
         self.exits.push((microbatch, at));
     }
 
+    fn on_msg_release_kv(&mut self, request: RequestId, at: Time) {
+        self.releases.push((request, at));
+    }
+
     fn tick_inner(&mut self, now: Time, events: &mut Vec<PipelineHeadEvent>) -> Option<Time> {
         if std::mem::take(&mut self.request_arrived) {
             self.state_changed_at = self.state_changed_at.max(now);
@@ -220,8 +239,10 @@ where
         if let Some(landing) = self.admission.next_landing().filter(|&at| at <= now) {
             self.state_changed_at = self.state_changed_at.max(landing);
         }
-        // Exits first: they release KV the next formation may need, and their
-        // times precede the formation's, so KV samples stay in time order.
+        // Releases, then exits: both free KV the next formation may need, and
+        // a release landed at an earlier tick than any exit not yet taken in,
+        // so KV samples stay in time order.
+        self.release_pulled_contexts();
         self.complete_exited_microbatches(events);
         // A landed read can be admitted from its landing on.
         if let Some(landed) = self.admission.land_reads(&mut self.kv_store, now) {
@@ -297,6 +318,24 @@ where
                         req,
                     }),
             );
+            self.admission.take_handoffs(&mut self.handed_off);
+            events.extend(self.handed_off.drain(..).map(|handoff| {
+                PipelineHeadEvent::PrefillDone {
+                    worker: self.context.id,
+                    req: handoff.request,
+                    kv_tokens: handoff.kv_tokens,
+                    stage_bytes: handoff.stage_bytes,
+                }
+            }));
+        }
+    }
+
+    /// PD prefill: release the contexts whose decode pull has landed.
+    fn release_pulled_contexts(&mut self) {
+        for (request, at) in std::mem::take(&mut self.releases) {
+            self.admission
+                .release_handoff(&mut self.kv_store, request, at);
+            self.state_changed_at = self.state_changed_at.max(at);
         }
     }
 
@@ -389,6 +428,7 @@ mod tests {
         FifoOrder, ForceSchedule, HitsFirst, LoadBudget, MicrobatchBudget, PendingOrderKind,
         PipelinedChunkedPrefillAdmission, PrefillSplit, ReadWait, ReadWaitPolicy, StartedOrder,
     };
+    use crate::worker::config::PdRelease;
     use crate::worker::execution::UnifiedIterExecution;
     use crate::worker::kv::{KvCacheStore, PrefixKv, TieredPrefixKv};
     use crate::worker::types::WorkerConfig;
@@ -463,7 +503,7 @@ mod tests {
                     microbatch.input.groups[0].prefill_tokens as u64,
                     microbatch.ready_at,
                 )),
-                PipelineHeadEvent::RequestComplete { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -473,7 +513,7 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 PipelineHeadEvent::RequestComplete { req, .. } => Some(*req),
-                PipelineHeadEvent::MicrobatchLaunched { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -914,7 +954,7 @@ mod tests {
                     microbatch.id,
                     microbatch.input.groups[0].decode_kv_lens.clone(),
                 )),
-                PipelineHeadEvent::RequestComplete { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -1138,7 +1178,7 @@ mod tests {
                     lengths.sort_unstable();
                     Some(lengths)
                 }
-                PipelineHeadEvent::RequestComplete { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -1507,7 +1547,7 @@ mod tests {
                 PipelineHeadEvent::MicrobatchLaunched { microbatch, .. } => {
                     Some(microbatch.input.groups[0].prefill_chunk_pairs.clone())
                 }
-                PipelineHeadEvent::RequestComplete { .. } => None,
+                _ => None,
             })
             .flatten()
             .collect();
@@ -2083,5 +2123,121 @@ mod tests {
         let (ready, hit, wake) = second_round(true);
         assert_eq!((ready, hit), (Time::from_ms(5.0), 8));
         assert_eq!(wake, Some(Time::from_ms(4.0)));
+    }
+
+    // ── PD hand-off ──────────────────────────────────────────────────────────
+
+    fn handed_off(events: &[PipelineHeadEvent]) -> Vec<(RequestId, u64, Vec<u64>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PipelineHeadEvent::PrefillDone {
+                    req,
+                    kv_tokens,
+                    stage_bytes,
+                    ..
+                } => Some((*req, *kv_tokens, stage_bytes.to_vec())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A PD prefill head with 120 tokens of HBM (2 B/token), 64-token
+    /// microbatches and `release`.
+    fn pd_head(store: SharedRequests, release: PdRelease) -> PipelineHead<FakeModel> {
+        head_with(
+            store,
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                attn_kv_bytes: 240,
+                pd_handoff: Some(release),
+                ..WorkerConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_handed_off_context_blocks_capacity_until_its_pull_releases_it() {
+        for release in [PdRelease::Retain, PdRelease::Drop] {
+            // A 100-token prompt, then a 50-token one: 150 tokens do not fit
+            // 120 while the first is held.
+            let store = shared_with(&[(0, 100, 5), (1, 50, 5)]);
+            let mut worker = pd_head(Rc::clone(&store), release);
+            let mut events = Vec::new();
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+            run_until(&mut worker, Time::ZERO, Time::from_ms(30.0), &mut events);
+            // Request 0 leaves with its first token and its whole prompt,
+            // each stage's 2 B/token slice; it does not complete here.
+            assert_eq!(
+                handed_off(&events),
+                vec![(RequestId(0), 100, vec![200, 200])]
+            );
+            assert!(completed(&events).is_empty());
+            assert_eq!(
+                store.borrow()[RequestId(0)].progress.output_tokens_emitted,
+                1
+            );
+            // Request 1 never starts while request 0 is held.
+            let prompts_launched = launched(&events).len();
+            assert_eq!(prompts_launched, 2, "only request 0's two chunks ran");
+
+            worker.enqueue(PipelineHeadMsg::ReleaseKv {
+                req: RequestId(0),
+                at: Time::from_ms(40.0),
+            });
+            run_until(
+                &mut worker,
+                Time::from_ms(40.0),
+                Time::from_ms(80.0),
+                &mut events,
+            );
+            assert_eq!(
+                handed_off(&events).last().map(|(req, ..)| *req),
+                Some(RequestId(1)),
+                "{release:?}: the release made room for request 1"
+            );
+        }
+    }
+
+    #[test]
+    fn a_released_context_is_retained_under_retain_and_freed_under_drop() {
+        let hit = |release| {
+            // Session 7: a 50-token prompt with 5 outputs, then a round
+            // declaring its 55 tokens. Only the prompt's KV lives here: the
+            // outputs were decoded elsewhere.
+            let store = shared_with(&[(0, 50, 5), (1, 4, 5)]);
+            as_session(&store, 0, 7, 0, 0.0);
+            as_session(&store, 1, 7, 55, 50.0);
+            let mut worker = pd_head(Rc::clone(&store), release);
+            let mut events = Vec::new();
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+            run_until(&mut worker, Time::ZERO, Time::from_ms(20.0), &mut events);
+            assert_eq!(
+                handed_off(&events),
+                vec![(RequestId(0), 50, vec![100, 100])]
+            );
+            worker.enqueue(PipelineHeadMsg::ReleaseKv {
+                req: RequestId(0),
+                at: Time::from_ms(30.0),
+            });
+            run_until(
+                &mut worker,
+                Time::from_ms(30.0),
+                Time::from_ms(40.0),
+                &mut events,
+            );
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+            run_until(
+                &mut worker,
+                Time::from_ms(50.0),
+                Time::from_ms(80.0),
+                &mut events,
+            );
+            assert_eq!(handed_off(&events).len(), 2);
+            hit_tokens(&store, 1)
+        };
+        assert_eq!(hit(PdRelease::Retain), Some(50));
+        assert_eq!(hit(PdRelease::Drop).unwrap_or(0), 0);
     }
 }

@@ -4,12 +4,14 @@
 //! to `target/<profile>/deployment_schema.json` and walks a concrete config
 //! against it (L7 design). It is NOT a cartesian product of
 //! (deployment × arch × worker) — it publishes the structure:
-//!   - `deployments`: each deployment's pool roles → contract class;
+//!   - `deployments`: each deployment's pool roles → contract class, and the
+//!     optional run-global `blocks` it takes beyond workload / io;
 //!   - `providers`: per contract class, each arch/worker tag's params;
 //!   - `arch_common`: the model fields every arch tag carries;
 //!   - `group_common`: the flat fields every group carries (gpu / replicas);
 //!   - `pool_common`: the flat fields every pool carries (placement);
-//!   - `common`: run-global workload / io params;
+//!   - `common`: run-global workload / io params, and each optional block's
+//!     (`network`);
 //!   - `predict_cases`: per `timing-predict` arch selector, the fields of one
 //!     case. `groups`: a case is `{groups: [...]}`, each group these fields;
 //!     `case`: a case is an object of these fields. How many groups a model
@@ -27,7 +29,7 @@ use serde_json::{json, Map, Value};
 
 use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec};
 use crate::arch::contract::FfnArchInput;
-use crate::deployment::config::{IoSpec, WorkloadSpec};
+use crate::deployment::config::{IoSpec, NetworkSpec, WorkloadSpec};
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::schema::ParamDef;
 use crate::timing_predict::{PredictGroup, SpeculativePredictGroup};
@@ -71,7 +73,10 @@ pub fn list_params() -> Value {
     json!({
         "deployments": {
             "unified": { "pools": { "main": "iter_wise" } },
-            "pd":      { "pools": { "prefill": "iter_wise", "decode": "iter_wise" } },
+            "pd":      {
+                "pools": { "prefill": "iter_wise", "decode": "iter_wise" },
+                "blocks": ["network"],
+            },
             "afd":     { "pools": { "attn": "layer_wise_attn", "ffn": "layer_wise_ffn" } },
             "pp":      { "pools": { "stage": "iter_wise" } },
         },
@@ -124,6 +129,7 @@ pub fn list_params() -> Value {
         "common": {
             "workload": params(WorkloadSpec::PARAMS),
             "io":       params(IoSpec::PARAMS),
+            "network":  params(NetworkSpec::PARAMS),
         },
         "predict_cases": {
             "iter":             {"groups": params(PredictGroup::PARAMS)},

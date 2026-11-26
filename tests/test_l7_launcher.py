@@ -1990,6 +1990,38 @@ def test_backends_block_is_control_not_unknown(schema):
     assert errs == []
 
 
+def test_an_optional_block_is_walked_only_where_its_deployment_takes_it():
+    # `network` is a block `pd` lists; its params are walked (and defaulted)
+    # only when the preset has the block, and other deployments reject it.
+    import copy
+
+    raw = copy.deepcopy(_FIXTURE)
+    raw["deployments"]["pd"]["blocks"] = ["network"]
+    raw["common"]["network"] = [
+        {
+            "name": "inter_fabric",
+            "type": "string",
+            "default": "infiniband",
+            "choices": ["infiniband", "roce"],
+            "description": "",
+        },
+        {"name": "nvl_domains", "type": "int_list", "required": False, "description": ""},
+    ]
+    registry = schema_from_dict(raw)
+    pd = _base(network={"inter_fabric": "ethernet", "nic": 1})
+    pd["deployment"] = "pd"
+    pool = pd["pools"].pop("main")
+    pd["pools"] = {"prefill": pool, "decode": copy.deepcopy(pool)}
+    errs = validate_params(pd, registry)
+    assert "unknown key 'network.nic' for deployment 'pd'" in errs
+    assert any(e.startswith("network.inter_fabric='ethernet' is not one of") for e in errs)
+    assert validate_params(_base(network={}), registry) == [
+        "unknown key 'network' for deployment 'unified'"
+    ]
+    del pd["network"]
+    assert not any(e.startswith("network") for e in validate_params(pd, registry))
+
+
 def test_backends_unflatten_and_substitute(schema):
     from launcher.__main__ import _merge_backends_file
 
