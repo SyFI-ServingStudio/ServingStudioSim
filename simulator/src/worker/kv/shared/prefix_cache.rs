@@ -509,6 +509,32 @@ impl PrefixCache {
         )
     }
 
+    /// [`Self::restore`] of a read that landed for a waiting request. The
+    /// context already occupies HBM: its read held those units (inside the
+    /// loading area) until now, and the admission that follows takes the
+    /// entry over. Other entries still leave to keep the tier within
+    /// `physical_limit`, but this one is kept whole: when it alone exceeds
+    /// the limit, the limit grows to it (capped only by the retention budget).
+    pub(crate) fn restore_landed(
+        &mut self,
+        session_id: u32,
+        positions: ResumePositions,
+        end: StateTag,
+        earlier: Vec<RoundState>,
+        physical_limit: u64,
+    ) -> PrefixCacheInsertResult {
+        let replaced_states = self
+            .entries
+            .get(&session_id)
+            .map_or(0, |entry| entry.states().count());
+        let landed_units = self
+            .retained_scale
+            .charge(self.accounting.entry_charge(&positions))
+            + self.state_units(replaced_states + earlier.len());
+        let limit = physical_limit.max(landed_units);
+        self.restore(session_id, positions, end, earlier, limit)
+    }
+
     /// Put back a session's context that a decode run elsewhere extended past
     /// the prompt's end, `shared` (the end of the entry the prompt left):
     /// `positions`, with the handed-back decode's end at its end, a state of
@@ -1239,6 +1265,26 @@ mod tests {
             assert_eq!(positions(&from_hbm), expected, "k {k}");
             assert_eq!(from_hbm.resume, from_tier.resume, "k {k}");
         }
+    }
+
+    #[test]
+    fn a_landed_read_is_kept_whole_while_other_entries_yield_to_the_limit() {
+        let landed = |cache: &PrefixCache| cache.accounting.resume_positions(2_000, 2_000);
+        // A plain restore into a tier with no physical room keeps nothing.
+        let mut plain = end_state_cache(10_000);
+        let positions = landed(&plain);
+        let result = plain.restore(1, positions, StateTag::default(), Vec::new(), 0);
+        assert_eq!(result.retained_tokens, 0);
+        // Its landed twin is kept whole (2_000 tokens + one 500-unit state)...
+        let mut cache = end_state_cache(10_000);
+        cache.insert(2, 1_000, 1_000, 10_000, None); // 1_000 + 500
+        let result = cache.restore_landed(1, positions, StateTag::default(), Vec::new(), 2_600);
+        assert_eq!(result.retained_tokens, 2_000);
+        assert!(result.unkept.is_none());
+        assert_eq!(cache.peek(1, 2_001), 2_000);
+        // ...and the other entry left to keep the tier within 2_600 units.
+        assert_eq!(cache.entry_tokens(2), 0);
+        assert_eq!(cache.used_units(), 2_500);
     }
 
     #[test]

@@ -766,13 +766,14 @@ impl TieredPrefixKv for KvCacheStore {
                 .release_area(LoadingQueue::Hbm, staged);
         }
         let physical_limit = self.prefix_cache_physical_limit(partition);
-        let insert_result = self.prefix_caches[slot_of(self.group_cache, partition)].restore(
-            record.session_id,
-            record.read.positions,
-            record.read.end,
-            record.read.earlier,
-            physical_limit,
-        );
+        let insert_result = self.prefix_caches[slot_of(self.group_cache, partition)]
+            .restore_landed(
+                record.session_id,
+                record.read.positions,
+                record.read.end,
+                record.read.earlier,
+                physical_limit,
+            );
         self.record_retention(
             request,
             partition,
