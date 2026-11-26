@@ -25,6 +25,7 @@ from profiling.kernels import (
     compressed_sparse_mla_decode,  # noqa: F401
     compressed_sparse_mla_prefill,  # noqa: F401
     compressed_sparse_mla_rope_cast,  # noqa: F401
+    copy_engine_batch,  # noqa: F401
     deep_select_logits_topk,  # noqa: F401
     deep_select_topk,  # noqa: F401
     dsa_compressed_mqa_logits_prefill,  # noqa: F401

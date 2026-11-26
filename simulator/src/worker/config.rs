@@ -1755,19 +1755,22 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(default = false)]
         balanced_retained_kv: bool,
-        /// Balanced retention's pull, measured: submit and sync of one batch (us).
+        /// Retired: balanced retention's pull is priced by the measured
+        /// `copy_engine_batch` L1 kernel (route `peer_pull`). Setting it is an
+        /// error that says so.
         #[serde(default)]
-        #[param(default = 0.0)]
-        retained_copy_latency_us: f64,
-        /// Copy-engine time per contiguous piece (us).
+        retained_copy_latency_us: Option<f64>,
+        /// Retired with `retained_copy_latency_us`.
         #[serde(default)]
-        #[param(default = 0.0)]
-        retained_copy_us_per_piece: f64,
-        /// Contiguous peer-copy line rate (GB/s, 1e9 B/s); required when on.
+        retained_copy_us_per_piece: Option<f64>,
+        /// Retired with `retained_copy_latency_us`.
         #[serde(default)]
-        #[param(default = 0.0)]
-        retained_copy_gb_per_s: f64,
-        /// Contiguous pieces a stage pulls per engine block.
+        retained_copy_gb_per_s: Option<f64>,
+        /// Contiguous pieces a stage pulls per engine block: how a stage's
+        /// missing bytes of one block lie in its peers' memory, a layout fact of
+        /// the (hypothetical) balanced store, not a measured constant. `1`: one
+        /// contiguous run per block; the number of per-layer views a vLLM-style
+        /// store would split it into otherwise.
         #[serde(default = "default_retained_copy_pieces_per_block")]
         #[param(default = 1)]
         retained_copy_pieces_per_block: u32,
@@ -1828,14 +1831,17 @@ impl IterWorkerSel {
         }
     }
 
-    /// A pipeline selector's balanced retention, validated; `None` when off
-    /// or for any other selector.
+    /// A pipeline selector's balanced retention, its pull priced by the
+    /// measured copy engine on `gpu_name`; `None` when off or for any other
+    /// selector.
     pub(crate) fn balanced_retention(
         &self,
         owner: &str,
+        gpu_name: &str,
+        bridge: &crate::timing::PerfApiBridge,
     ) -> Result<Option<crate::worker::kv::BalancedRetentionSpec>> {
         let Self::PipelineChunkedPrefill {
-            balanced_retained_kv: true,
+            balanced_retained_kv,
             retained_copy_latency_us,
             retained_copy_us_per_piece,
             retained_copy_gb_per_s,
@@ -1845,25 +1851,34 @@ impl IterWorkerSel {
         else {
             return Ok(None);
         };
+        let retired: Vec<&str> = [
+            ("retained_copy_latency_us", retained_copy_latency_us),
+            ("retained_copy_us_per_piece", retained_copy_us_per_piece),
+            ("retained_copy_gb_per_s", retained_copy_gb_per_s),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_some().then_some(name))
+        .collect();
         ensure!(
-            retained_copy_gb_per_s.is_finite() && *retained_copy_gb_per_s > 0.0,
-            "{owner}: balanced_retained_kv needs a measured retained_copy_gb_per_s > 0"
+            retired.is_empty(),
+            "{owner}: {} retired: balanced retention's pull is priced by the measured \
+             copy_engine_batch kernel (route peer_pull, profiled per GPU in profile.db); \
+             remove the key(s)",
+            retired.join(", ")
         );
+        if !*balanced_retained_kv {
+            return Ok(None);
+        }
         ensure!(
-            retained_copy_latency_us.is_finite()
-                && *retained_copy_latency_us >= 0.0
-                && retained_copy_us_per_piece.is_finite()
-                && *retained_copy_us_per_piece >= 0.0
-                && *retained_copy_pieces_per_block > 0,
-            "{owner}: retained_copy_latency_us and retained_copy_us_per_piece must be >= 0, \
-             retained_copy_pieces_per_block > 0"
+            *retained_copy_pieces_per_block > 0,
+            "{owner}: retained_copy_pieces_per_block must be > 0"
         );
         Ok(Some(crate::worker::kv::BalancedRetentionSpec {
-            copy_latency: crate::common::Time::from_ns(
-                (retained_copy_latency_us * 1e3).round() as u64
-            ),
-            copy_us_per_piece: *retained_copy_us_per_piece,
-            copy_bytes_per_us: retained_copy_gb_per_s * 1e3,
+            copy: crate::worker::shared::copy_engine::CopyEngine::profiled(
+                crate::timing::kernels::CopyRoute::PeerPull,
+                gpu_name,
+                bridge,
+            )?,
             pieces_per_block: *retained_copy_pieces_per_block,
         }))
     }
@@ -2642,5 +2657,37 @@ mod tests {
         assert_eq!(ratio("tier_state_compression_ratio: 1.86\n").unwrap(), 1.86);
         assert!(ratio("tier_state_compression_ratio: 0.5\n").is_err());
         assert!(ratio("tier_state_compression_ratio: .inf\n").is_err());
+    }
+
+    /// The three copy constants are retired: setting any of them is an error
+    /// that names them, also with balanced retention off; with it off and none
+    /// set, there is no retention (the copy kernel is not built).
+    #[test]
+    fn retired_copy_constants_are_rejected() {
+        let bridge = crate::timing::PerfApiBridge::new_uninit_for_test();
+        let retention = |keys: &str| {
+            let worker: IterWorkerSel = serde_yaml::from_str(&format!(
+                "type: pipeline_chunked_prefill\nattn_gpu_memory_gb: 80.0\n\
+                 max_batch_tokens: 8192\n{keys}"
+            ))
+            .expect("parse pipeline worker");
+            worker.balanced_retention("t", "NVIDIA B200", &bridge)
+        };
+        assert_eq!(retention("").unwrap(), None);
+        for keys in [
+            "balanced_retained_kv: true\nretained_copy_latency_us: 29.0\n",
+            "retained_copy_us_per_piece: 0.8\nretained_copy_gb_per_s: 577.8\n",
+        ] {
+            let err = retention(keys).unwrap_err().to_string();
+            assert!(err.contains("retired"), "{err}");
+            assert!(err.contains("copy_engine_batch"), "{err}");
+        }
+        let err = retention("retained_copy_us_per_piece: 0.8\nretained_copy_gb_per_s: 577.8\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("retained_copy_us_per_piece, retained_copy_gb_per_s"),
+            "{err}"
+        );
     }
 }

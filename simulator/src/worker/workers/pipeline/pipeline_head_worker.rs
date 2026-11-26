@@ -2127,10 +2127,12 @@ mod tests {
             WorkerConfig {
                 max_batch_tokens: Some(16),
                 attn_kv_bytes: 1_000,
-                balanced_retention: balanced.then_some(BalancedRetentionSpec {
-                    copy_latency: Time::from_ms(1.0),
-                    copy_us_per_piece: 0.0,
-                    copy_bytes_per_us: 1e12,
+                balanced_retention: balanced.then(|| BalancedRetentionSpec {
+                    copy: crate::worker::shared::copy_engine::CopyEngine::linear(
+                        Time::from_ms(1.0),
+                        0.0,
+                        1e12,
+                    ),
                     pieces_per_block: 1,
                 }),
                 ..WorkerConfig::default()

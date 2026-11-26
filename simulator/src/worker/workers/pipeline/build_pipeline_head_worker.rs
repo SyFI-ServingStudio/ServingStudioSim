@@ -124,7 +124,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         cluster
             .borrow_mut()
             .register_comm_group(essentials.allocation_base, 1, pool_tag, id.0);
-    let balanced = config.balanced_retention.map(|spec| {
+    let balanced = config.balanced_retention.clone().map(|spec| {
         let balanced =
             BalancedRetention::resolve(kv_cache_layout, kv_shares, kv_accounting.options(), spec)
                 .unwrap_or_else(|error| panic!("balanced retention: {error:#}"));
@@ -138,7 +138,9 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         &config,
         essentials.sampler,
         prefix_cache_logger,
-        balanced.map_or(RetainedScale::ONE, |balanced| balanced.scale()),
+        balanced
+            .as_ref()
+            .map_or(RetainedScale::ONE, |balanced| balanced.scale()),
     );
     let kv_store = with_host_tiers(
         kv_store,

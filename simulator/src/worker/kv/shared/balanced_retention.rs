@@ -18,10 +18,11 @@
 //! slowest sets the time ([`BalancedRetention::copy`]). Copies run one session
 //! after another (FIFO), as one copy queue per pipeline.
 //!
-//! The pull's time is measured, not derived: a batch of page copies costs a
-//! fixed submit-and-sync time, a time per piece (the copy engine's descriptor
-//! rate dominates pages of tens of KB), and its bytes at the contiguous line
-//! rate ([`BalancedRetentionSpec`]).
+//! The pull's time is measured, not derived: each stage's pull is one batch of
+//! page copies on the copy engine, priced by the `copy_engine_batch` L1 kernel
+//! (route `peer_pull`: a fixed submit-and-complete time, a time per piece, the
+//! copy engine's descriptor rate, which dominates pages of tens of KB, and a
+//! time per byte; [`CopyEngine`]).
 //!
 //! Not modeled: the copy's HBM traffic slowing the stage's kernels; the
 //! rebalancing when a request's context returns to the cache (a stage whose
@@ -32,6 +33,7 @@
 
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth, PipelineKvShares};
 use crate::common::Time;
+use crate::worker::shared::copy_engine::CopyEngine;
 
 use super::kv_accounting::{charged_bytes_per_entry, KvAccountingOptions};
 
@@ -41,16 +43,13 @@ const SPAN_TOKENS: u64 = 1024;
 /// Allocation block when the layout models none (vLLM's default block size).
 const DEFAULT_BLOCK_TOKENS: u64 = 16;
 
-/// The measured cost of a stage's peer pull, from the preset.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How a stage's peer pull is priced.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BalancedRetentionSpec {
-    /// Submit and sync of one batch.
-    pub copy_latency: Time,
-    /// Copy-engine time per contiguous piece.
-    pub copy_us_per_piece: f64,
-    /// Contiguous line rate, bytes per microsecond.
-    pub copy_bytes_per_us: f64,
-    /// Contiguous pieces a stage pulls per engine block.
+    /// The copy engine's batch price (route `peer_pull`).
+    pub copy: CopyEngine,
+    /// Contiguous pieces a stage pulls per engine block (a layout fact of
+    /// the balanced store, from the preset).
     pub pieces_per_block: u32,
 }
 
@@ -91,7 +90,7 @@ pub struct PrefixCopy {
 }
 
 /// Balanced retention resolved for one pipeline head.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BalancedRetention {
     scale: RetainedScale,
     /// Bytes per [`SPAN_TOKENS`] the most-pulling stage pulls on a hit.
@@ -128,10 +127,8 @@ impl BalancedRetention {
         let n = shares.stages.len() as u64;
         anyhow::ensure!(n > 0, "balanced retention needs a pipeline with stages");
         anyhow::ensure!(
-            spec.copy_bytes_per_us > 0.0
-                && spec.copy_us_per_piece >= 0.0
-                && spec.pieces_per_block > 0,
-            "balanced retention needs a positive copy rate and pieces per block"
+            spec.pieces_per_block > 0,
+            "balanced retention needs pieces per block > 0"
         );
         let pool_span = charged_bytes_per_span(pool, options);
         let unique_span = charged_bytes_per_span(&shares.unique, options);
@@ -173,11 +170,9 @@ impl BalancedRetention {
         }
         let bytes = (tokens * self.pull_bytes_per_span).div_ceil(SPAN_TOKENS);
         let pieces = tokens.div_ceil(self.block_tokens) * u64::from(self.spec.pieces_per_block);
-        let us = pieces as f64 * self.spec.copy_us_per_piece
-            + bytes as f64 / self.spec.copy_bytes_per_us;
         Some(PrefixCopy {
             bytes,
-            duration: self.spec.copy_latency + Time::from_ns((us * 1e3).round() as u64),
+            duration: self.spec.copy.batch(pieces, bytes),
         })
     }
 }
@@ -193,9 +188,7 @@ mod tests {
 
     fn spec() -> BalancedRetentionSpec {
         BalancedRetentionSpec {
-            copy_latency: Time::from_us(29),
-            copy_us_per_piece: 0.8,
-            copy_bytes_per_us: 577_800.0,
+            copy: CopyEngine::linear(Time::from_us(29), 0.8, 577_800.0),
             pieces_per_block: 1,
         }
     }

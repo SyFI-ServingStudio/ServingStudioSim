@@ -280,8 +280,13 @@ fn build_pipeline_prefill(
              sticky-prefill"
         ),
     };
-    let mut prefill_wc =
-        super::pp::worker_config(&cfg.io, &pg.worker, pg.arch.max_model_len().ok())?;
+    let mut prefill_wc = super::pp::worker_config(
+        &cfg.io,
+        &pg.worker,
+        pg.arch.max_model_len().ok(),
+        &pg.gpu,
+        bridge,
+    )?;
     ensure!(
         !prefill_wc.external_decode,
         "pd: a prefill pipeline hands its requests to the decode pool; external_decode \

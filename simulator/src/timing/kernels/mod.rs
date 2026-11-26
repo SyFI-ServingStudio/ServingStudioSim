@@ -15,6 +15,7 @@ pub mod compress_state_prefill;
 pub mod compressed_sparse_mla_decode;
 pub mod compressed_sparse_mla_prefill;
 pub mod compressed_sparse_mla_rope_cast;
+pub mod copy_engine_batch;
 pub mod deep_select_logits_topk;
 pub mod deep_select_topk;
 pub mod dsa_compressed_mqa_logits_prefill;
@@ -196,6 +197,10 @@ pub use compressed_sparse_mla_decode::{
 pub use compressed_sparse_mla_prefill::{
     CompressedSparseMlaPrefillKernel, CompressedSparseMlaPrefillKernelConfig,
     CompressedSparseMlaPrefillKernelInput, CompressedSparseMlaPrefillSpec,
+};
+pub use copy_engine_batch::{
+    CopyEngineBatchKernel, CopyEngineBatchKernelConfig, CopyEngineBatchKernelInput,
+    CopyEngineBatchSpec, CopyRoute,
 };
 pub use compressed_sparse_mla_rope_cast::{
     CompressedSparseMlaRopeCastKernel, CompressedSparseMlaRopeCastKernelConfig,
