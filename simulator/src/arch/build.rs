@@ -2123,7 +2123,6 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashDflash2Model> {
     use crate::arch::config::{DsaGluePricing, DsaHiddenGemmMode, DsaQLoraGemmMode};
-    use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{MoeSharedOverlap, MoeSharedPair};
     use crate::timing::bridge::intern_backend;
     use crate::worklet::{DsaDecodeIndexer, DsaGlue, Glm53DsaFront};
     let IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
@@ -2191,25 +2190,14 @@ pub fn glm53_flash_nvfp4_dflash2_on(
              where it is 0"
         );
     }
-    let moe_shared_exposed = match (
-        moe_shared_overlap,
-        moe_shared_pair_file,
-        moe_shared_pair_column,
-    ) {
-        (MoeSharedOverlap::Exposed, Some(path), Some(column)) => {
-            Some(MoeSharedPair::load_exposed(path, column)?)
-        }
-        (MoeSharedOverlap::Exposed, None, column) => Some(MoeSharedPair::measured_b200_ep8(
-            column.as_deref().unwrap_or(MoeSharedPair::VLLM_FORK),
-        )?),
-        (MoeSharedOverlap::Exposed, Some(_), None) => {
-            bail!("moe_shared_pair_file needs moe_shared_pair_column")
-        }
-        (MoeSharedOverlap::Chain, None, None) => None,
-        (MoeSharedOverlap::Chain, _, _) => {
-            bail!("moe_shared_pair_file / moe_shared_pair_column need moe_shared_overlap: exposed")
-        }
-    };
+    anyhow::ensure!(
+        moe_shared_overlap.is_none()
+            && moe_shared_pair_file.is_none()
+            && moe_shared_pair_column.is_none(),
+        "moe_shared_overlap / moe_shared_pair_file / moe_shared_pair_column are retired: the \
+         aux-stream shared expert now runs beside the routed chain at the kernel set's fitted \
+         overlap (model/fit_glm53_flash_moe_shared_overlap.py); drop these keys"
+    );
     let backend = |param: &str, backend: &Option<String>| match backend.as_deref() {
         Some("") => bail!("{param}: empty backend name"),
         other => Ok(other.map(intern_backend)),
@@ -2273,7 +2261,6 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     parallel.router_gate_once = *router_gate_once;
     parallel.moe_input_copy = *moe_input_copy;
     parallel.moe_combine_add_in_mhc_post = *moe_combine_add_in_mhc_post;
-    parallel.moe_shared_exposed = moe_shared_exposed;
     let mut configs =
         glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &demand)
             .context("expanding GLM-5.3-Flash DP-attention/EP architecture configs")?;

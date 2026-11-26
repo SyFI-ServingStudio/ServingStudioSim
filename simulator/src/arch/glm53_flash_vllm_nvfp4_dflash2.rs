@@ -32,9 +32,10 @@
 //! verify on an fp32 state pool, the router gate once per layer on GateLinear,
 //! no routed-input copy, the DSA glue as the fork's launch list, FA4 over the
 //! fp8 draft cache at 32 splits, no sparse-MLA layout copies, and the shared
-//! expert's measured exposure (the `production` column of
-//! `model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json`). Where a
-//! worklet takes a kernel choice, [`VLLM_FORK_KERNELS`] names the fork's call.
+//! expert on vLLM's aux stream beside the routed chain at the overlap fitted
+//! to the fork's MoE block ([`Glm53FlashDflash2Kernels::moe_shared_overlap`]).
+//! Where a worklet takes a kernel choice, [`VLLM_FORK_KERNELS`] names the
+//! fork's call.
 //! The DSA glue launches are priced as the fork runs them, eager torch ops
 //! (`torch_vllm`).
 //!
@@ -101,6 +102,11 @@ pub struct Glm53FlashDflash2Kernels {
     pub mhc_sum_post_pre: &'static [&'static str],
     /// The DSA glue launches of the fork's launch list (`dsa.glue.*`).
     pub dsa_fork_glue: &'static [&'static str],
+    /// `Parallel{overlap}` of the aux-stream shared expert against the routed
+    /// chain (`Glm53FlashDpAttnEpParallel::moe_shared_overlap`): one scalar
+    /// per kernel set, fitted by `model/fit_glm53_flash_moe_shared_overlap.py`
+    /// to the time the shared expert adds to that set's measured MoE block.
+    pub moe_shared_overlap: f32,
 }
 
 /// What the vLLM fork (79838a5a, the DFlash2 serving fork) calls; the source
@@ -134,6 +140,13 @@ pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels
     // Eager torch ops: `common/attention.py:318`, `nvidia/sparse_indexer.py:291,
     // 563, 719, 746`, `common/sparse_indexer.py:114`.
     dsa_fork_glue: &["torch_vllm"],
+    // The fork's MoE block on 8x B200 (EP8, NCCL all-gatherv / reduce-scatterv,
+    // shared expert uncapped): block with the aux-stream shared expert minus
+    // block without it, 8.3 / 8.1 / 9.6 / 17.3 us at 8 / 32 / 128 / 256 rows
+    // per rank (Slurm 21674). Fitted in
+    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
+    // and shared expert; residual -0.7 / +1.9 / +2.2 / -2.8 us.
+    moe_shared_overlap: 0.9457,
 };
 
 impl Glm53FlashDflash2Kernels {
@@ -156,6 +169,7 @@ impl Glm53FlashDflash2Kernels {
         if let Some(sum) = &mut configs.mhc_post_addend {
             sum.backends = self.mhc_sum_post_pre.to_vec();
         }
+        configs.parallel.moe_shared_overlap = self.moe_shared_overlap;
     }
 }
 

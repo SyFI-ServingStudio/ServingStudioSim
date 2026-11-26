@@ -43,8 +43,23 @@
 //! The combine is the same bf16 reduce-scatterv.
 //!
 //! At or below 256 local tokens vLLM runs the shared expert on an aux stream,
-//! launched before the gate and joined after the combine; that copy overlaps
-//! the dispatch, routed experts and combine (`Max{overlap}` as in the TP arch).
+//! launched before the gate and joined after the combine. An MoE layer is
+//! priced as
+//!
+//! ```text
+//! Max_ranks[attention, FFN boundary, main-stream shared (T_r > 256)]
+//! Parallel{moe_shared_overlap}[
+//!     Max_ranks[gate, top-k select, dispatch quant] + dispatch + Max_EP[experts] + combine,
+//!     Max_ranks[aux-stream shared (T_r <= 256)]]
+//! Max_ranks[gate, top-k select, dispatch quant] + dispatch + Max_EP[experts] + combine
+//! Max_ranks[shared + routed add]
+//! ```
+//!
+//! The routed chain is compiled twice: the copy inside the `Parallel` when any
+//! rank runs the aux stream this step, the bare copy otherwise, the other
+//! zeroed. The gate, select and quant sit in their own `Max` over ranks
+//! between the attention `Max` and the dispatch, the same over-estimate as
+//! above on an unevenly loaded step.
 //!
 //! # Options for the DFlash2 ladder ([`Glm53FlashDpAttnEpParallel`])
 //!
@@ -61,7 +76,7 @@
 //!   ([`GroupGatherScatter`], two launches on the fixed-pattern rows measured
 //!   at `b` GPUs). Each owner keeps its requests' whole KDA state.
 //! - `mhc_fused_saving_us`, `moe_combine_add_in_mhc_post`, `moe_input_copy`,
-//!   `router_gate_once`, `moe_shared_exposed`: see their field docs.
+//!   `router_gate_once`, `moe_shared_overlap`: see their field docs.
 //!
 //! A speculative target ([`Glm53FlashVllmConfigs`] KDA `decode_query_len` and
 //! DSA `decode_next_n` = `k + 1`) presents `k + 1` query rows per decode
@@ -148,14 +163,15 @@ pub struct Glm53FlashDpAttnEpParallel {
     /// (`MHC_POST_ADDEND_BACKENDS`): the boundary after each MoE layer and the
     /// last layer's post take the sum kind, and `combine_glue` is not billed.
     pub moe_combine_add_in_mhc_post: bool,
-    /// `None`: the aux-stream shared expert (local rows <= 256) overlaps the
-    /// whole dispatch + routed + combine chain by
-    /// `SHARED_EXPERTS_STREAM_OVERLAP`. `Some`: no overlap factor; the
-    /// measured time it adds to the MoE block (block with it minus block
-    /// without it, by rows per rank) is added to the routed call at the
-    /// busiest such rank's rows. When every rank's rows are > 256 the shared
-    /// expert runs on the main stream and nothing is added.
-    pub moe_shared_exposed: Option<MoeSharedPair>,
+    /// `Parallel{overlap}` of the aux-stream shared expert (local rows <=
+    /// 256) against the main-stream chain it runs beside: router, dispatch
+    /// quant, dispatch, routed experts and combine. A step on which no rank
+    /// runs the aux stream prices that chain alone, with no overlap factor.
+    /// Each kernel set states its own ([`Glm53FlashDflash2Kernels`]);
+    /// `SHARED_EXPERTS_STREAM_OVERLAP` (the TP arch's) by default.
+    ///
+    /// [`Glm53FlashDflash2Kernels`]: crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels
+    pub moe_shared_overlap: f32,
 }
 
 impl Glm53FlashDpAttnEpParallel {
@@ -180,7 +196,7 @@ impl Glm53FlashDpAttnEpParallel {
             router_gate_once: false,
             moe_input_copy: true,
             moe_combine_add_in_mhc_post: false,
-            moe_shared_exposed: None,
+            moe_shared_overlap: SHARED_EXPERTS_STREAM_OVERLAP,
         }
     }
 }
@@ -198,125 +214,6 @@ pub enum ExpertExchange {
 
 /// The `expert_exchange` choices the launcher schema advertises.
 pub const EXPERT_EXCHANGES: [&str; 2] = ["measured_allgather", "fixed_pattern"];
-
-/// How the aux-stream shared expert (local rows <= 256) overlaps the MoE
-/// chain (`moe_shared_overlap`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MoeSharedOverlap {
-    /// The overlap factor over the dispatch + routed + combine chain.
-    #[default]
-    Chain,
-    /// [`MoeSharedPair`]: the measured time it adds to the MoE block.
-    Exposed,
-}
-
-/// The `moe_shared_overlap` choices the launcher schema advertises.
-pub const MOE_SHARED_OVERLAPS: [&str; 2] = ["chain", "exposed"];
-
-/// Measured time the aux-stream shared expert adds to an MoE block, by rows
-/// per rank. Linear between points, the nearest point outside them; the
-/// routed leaves it touches are flagged extrapolated.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MoeSharedPair {
-    pub points: Vec<MoeSharedPairPoint>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MoeSharedPairPoint {
-    pub rows: u32,
-    pub added_us: f64,
-}
-
-impl MoeSharedPair {
-    /// The measured 8x B200 EP8 table shipped with the repo
-    /// (`model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json`; its
-    /// `source` says how each column was measured).
-    const MEASURED_B200_EP8: &'static str =
-        include_str!("../../../model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json");
-    /// Column of [`Self::measured_b200_ep8`]: the vLLM fork's MoE block.
-    pub const VLLM_FORK: &'static str = "production";
-    /// Column of [`Self::measured_b200_ep8`]: the fused routed MoE behind the
-    /// triggered fixed-pattern exchange, shared expert capped at 64 SMs.
-    pub const FUSED_CAP64_TRIGGER: &'static str = "fused_cap64_trig";
-
-    /// Column `<column>_us` of the shipped 8x B200 EP8 table.
-    pub fn measured_b200_ep8(column: &str) -> Result<Self> {
-        Self::parse_exposed(
-            "model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json",
-            Self::MEASURED_B200_EP8,
-            column,
-        )
-    }
-
-    /// Reads column `<column>_us` of an exposure table
-    /// `{"source"?, "points": [{"rows", "<column>_us", ...}, ...]}`.
-    pub fn load_exposed(path: &str, column: &str) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("moe_shared_pair_file {path}: {e}"))?;
-        Self::parse_exposed(path, &text, column)
-    }
-
-    fn parse_exposed(path: &str, text: &str, column: &str) -> Result<Self> {
-        let err = |e: String| anyhow::anyhow!("moe_shared_pair_file {path}: {e}");
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Table {
-            /// How the table was measured; not read.
-            #[serde(default, rename = "source")]
-            _source: Option<String>,
-            points: Vec<std::collections::BTreeMap<String, f64>>,
-        }
-        let table: Table = serde_json::from_str(text).map_err(|e| err(e.to_string()))?;
-        let key = format!("{column}_us");
-        let points = table
-            .points
-            .iter()
-            .map(|p| {
-                let rows = p
-                    .get("rows")
-                    .ok_or_else(|| err("a point has no rows".into()))?;
-                anyhow::ensure!(
-                    rows.fract() == 0.0 && *rows >= 1.0 && *rows <= f64::from(u32::MAX),
-                    err(format!("rows {rows} is not a positive integer"))
-                );
-                let us = p
-                    .get(&key)
-                    .ok_or_else(|| err(format!("no {key} at {rows} rows")))?;
-                anyhow::ensure!(
-                    *us >= 0.0,
-                    err(format!("{key} must be >= 0 at {rows} rows"))
-                );
-                Ok(MoeSharedPairPoint {
-                    rows: *rows as u32,
-                    added_us: *us,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        anyhow::ensure!(!points.is_empty(), err("no points".into()));
-        anyhow::ensure!(
-            points.windows(2).all(|w| w[0].rows < w[1].rows),
-            err("points must be sorted by rows, strictly".into())
-        );
-        Ok(Self { points })
-    }
-
-    /// The added time in ms at `rows`.
-    pub fn added_ms(&self, rows: u32) -> f64 {
-        let i = self.points.partition_point(|p| p.rows < rows);
-        let us = match (i.checked_sub(1).map(|j| self.points[j]), self.points.get(i)) {
-            (_, Some(hi)) if hi.rows == rows => hi.added_us,
-            (Some(lo), Some(hi)) => {
-                let f = f64::from(rows - lo.rows) / f64::from(hi.rows - lo.rows);
-                lo.added_us + f * (hi.added_us - lo.added_us)
-            }
-            (None, Some(hi)) => hi.added_us,
-            (Some(lo), None) => lo.added_us,
-            (None, None) => 0.0,
-        };
-        us / 1e3
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Glm53FlashDpAttnEpConfigs {
@@ -571,8 +468,8 @@ struct MoeBlock {
     exchange: Exchange,
     /// One per EP rank, ranked by routed workload.
     fused_moe: Vec<Op<Nvfp4FusedMoeKernel>>,
-    /// `Glm53FlashDpAttnEpParallel::moe_shared_exposed`.
-    shared_exposed: Option<MoeSharedPair>,
+    /// `Glm53FlashDpAttnEpParallel::moe_shared_overlap`.
+    shared_overlap: f32,
     /// The shared + routed add; `None` when the next mHC post does it.
     combine_glue: Option<Op<ElementwiseKernel>>,
 }
@@ -661,9 +558,9 @@ struct LayerGroup {
 }
 
 impl LayerGroup {
-    /// Per rank: everything up to the dispatch (the whole layer for a dense
-    /// FFN). Then, for an MoE layer, the group-wide expert section and the
-    /// per-rank combine add.
+    /// Per rank: attention and the FFN boundary, then the dense FFN or the
+    /// main-stream shared expert. Then, for an MoE layer, the expert sections
+    /// ([`MoeBlock::compile_expert_sections`]).
     fn compile(&self, dp: usize, kda_groups: usize, builder: &mut CostTreeBuilder) -> CostNode {
         if let (Attention::Kda(worklet), Some(pair)) = (&self.attn, &self.kda_gather_scatter) {
             return self.compile_kda_tp(worklet, pair, dp, kda_groups, builder);
@@ -683,7 +580,7 @@ impl LayerGroup {
             .collect();
         let mut body = vec![CostNode::Labeled {
             label: format!(
-                "{} [Max over DP ranks: rank-local attention and FFN up to the dispatch]",
+                "{} [Max over DP ranks: rank-local attention and FFN (an MoE layer's main-stream shared expert)]",
                 self.label
             ),
             child: Box::new(CostNode::Max {
@@ -738,7 +635,7 @@ impl LayerGroup {
             },
             CostNode::Labeled {
                 label: format!(
-                    "{} [Max over owner ranks: FFN up to the dispatch]",
+                    "{} [Max over owner ranks: FFN (an MoE layer's main-stream shared expert)]",
                     self.label
                 ),
                 child: Box::new(CostNode::Max {
@@ -763,22 +660,16 @@ impl LayerGroup {
         }
     }
 
-    /// One rank's FFN boundary and FFN up to the dispatch.
+    /// One rank's FFN boundary, then its dense FFN or, for an MoE layer, its
+    /// main-stream shared expert (T_r > 256).
     fn compile_ffn_local(&self, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
-        let mut leaves = vec![self.ffn_boundary.compile(builder)];
-        match &self.ffn {
-            Ffn::Dense(worklet) => leaves.push(worklet.compile(builder)),
-            Ffn::Moe(block) => {
-                leaves.push(block.router.compile(builder));
-                leaves.extend(block.router_select.as_ref().map(|op| op.compile(builder)));
-                leaves.extend(block.input_glue.as_ref().map(|op| op.compile(builder)));
-                leaves.extend([
-                    block.shared_expert.compile(builder),
-                    block.dispatch_quant.compile(builder),
-                ]);
-            }
-        }
-        leaves
+        vec![
+            self.ffn_boundary.compile(builder),
+            match &self.ffn {
+                Ffn::Dense(worklet) => worklet.compile(builder),
+                Ffn::Moe(block) => block.shared_expert.compile(builder),
+            },
+        ]
     }
 
     fn eval(&self, batch: &NormalizedBatch, ev: &mut Evaluator) {
@@ -826,16 +717,94 @@ impl LayerGroup {
             Ffn::Dense(worklet) => {
                 worklet.eval(&Glm53MlpLocalWorkletInput { num_tokens: rows }, ev)
             }
-            Ffn::Moe(block) => block.eval_local(rows, ev),
+            Ffn::Moe(block) => block.shared_expert.eval_or_zero(
+                &Glm53MlpLocalWorkletInput { num_tokens: rows },
+                rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+                ev,
+            ),
         }
     }
 }
 
 impl MoeBlock {
-    /// The dispatch / routed experts / combine chain, which the aux-stream
-    /// shared expert (T_r <= 256) runs beside, then the per-rank shared +
-    /// routed add.
+    /// The MoE sections after the rank-local ones: the routed chain beside the
+    /// aux-stream shared expert (T_r <= 256), the routed chain alone (no rank
+    /// on the aux stream), then the per-rank shared + routed add. Exactly one
+    /// chain copy is non-zero per step.
     fn compile_expert_sections(&self, dp: usize, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
+        let path = match &self.exchange {
+            Exchange::Measured { .. } => format!(
+                "all_gatherv -> EP{} routed experts -> reduce_scatterv",
+                self.fused_moe.len()
+            ),
+            Exchange::Fixed(_) => format!(
+                "{} around EP{} routed experts",
+                FixedExpertExchange::LABEL,
+                self.fused_moe.len()
+            ),
+        };
+        let beside_shared = self.compile_routed_chain(dp, builder);
+        let concurrent_shared = CostNode::Labeled {
+            label: format!("{}.aux_stream_shared_expert [Max over DP ranks]", self.name),
+            child: Box::new(CostNode::Max {
+                overlap: 1.0,
+                children: (0..dp)
+                    .map(|_| self.shared_expert.compile(builder))
+                    .collect(),
+            }),
+        };
+        let mut sections = vec![
+            CostNode::Labeled {
+                label: format!(
+                    "{} (MoE) [{path}; beside the aux-stream shared expert at T_r<={}, \
+                     Parallel overlap {}]",
+                    self.name, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD, self.shared_overlap
+                ),
+                child: Box::new(CostNode::Parallel {
+                    overlap: self.shared_overlap,
+                    children: vec![beside_shared, concurrent_shared],
+                }),
+            },
+            CostNode::Labeled {
+                label: format!("{} (MoE) [{path}; no rank on the aux stream]", self.name),
+                child: Box::new(self.compile_routed_chain(dp, builder)),
+            },
+        ];
+        if let Some(glue) = &self.combine_glue {
+            sections.push(CostNode::Labeled {
+                label: format!("{}.combine_glue [Max over DP ranks]", self.name),
+                child: Box::new(CostNode::Max {
+                    overlap: 1.0,
+                    children: (0..dp).map(|_| glue.compile(builder)).collect(),
+                }),
+            });
+        }
+        sections
+    }
+
+    /// The main-stream chain: each rank's gate, top-k select, routed-input
+    /// copy and dispatch quant, then the dispatch, the routed experts (max
+    /// over EP ranks) and the combine.
+    fn compile_routed_chain(&self, dp: usize, builder: &mut CostTreeBuilder) -> CostNode {
+        let ranks = (0..dp)
+            .map(|_| {
+                let mut leaves = vec![self.router.compile(builder)];
+                leaves.extend(self.router_select.as_ref().map(|op| op.compile(builder)));
+                leaves.extend(self.input_glue.as_ref().map(|op| op.compile(builder)));
+                leaves.push(self.dispatch_quant.compile(builder));
+                CostNode::Sum(leaves)
+            })
+            .collect();
+        let pre_dispatch = CostNode::Labeled {
+            label: format!(
+                "{}.pre_dispatch [Max over DP ranks: gate, select, quant]",
+                self.name
+            ),
+            child: Box::new(CostNode::Max {
+                overlap: 1.0,
+                children: ranks,
+            }),
+        };
         let dispatch = match &self.exchange {
             Exchange::Measured { dispatch, .. } => dispatch.compile(builder),
             Exchange::Fixed(exchange) => exchange.compile_dispatch(builder),
@@ -851,129 +820,21 @@ impl MoeBlock {
                     .collect(),
             }),
         };
-        let (combine, path) = match &self.exchange {
-            Exchange::Measured { combine, .. } => (
-                combine.compile(builder),
-                format!(
-                    "all_gatherv -> EP{} routed experts -> reduce_scatterv",
-                    self.fused_moe.len()
-                ),
-            ),
-            Exchange::Fixed(exchange) => (
-                exchange.compile_combine(builder),
-                format!(
-                    "{} around EP{} routed experts",
-                    FixedExpertExchange::LABEL,
-                    self.fused_moe.len()
-                ),
-            ),
+        let combine = match &self.exchange {
+            Exchange::Measured { combine, .. } => combine.compile(builder),
+            Exchange::Fixed(exchange) => exchange.compile_combine(builder),
         };
-        let concurrent_shared = CostNode::Max {
-            overlap: 1.0,
-            children: (0..dp)
-                .map(|_| self.shared_expert.compile(builder))
-                .collect(),
-        };
-        let exposed = self.shared_exposed.is_some();
-        let mut sections = vec![CostNode::Labeled {
-            label: format!(
-                "{} (MoE) [{path}; aux-stream shared expert at T_r<={} {}]",
-                self.name,
-                SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
-                if exposed {
-                    "adds its measured exposed time on the routed call"
-                } else {
-                    "overlaps"
-                }
-            ),
-            child: Box::new(CostNode::Parallel {
-                // The measured exposed time already sits on the routed leaves.
-                overlap: if exposed {
-                    1.0
-                } else {
-                    SHARED_EXPERTS_STREAM_OVERLAP
-                },
-                children: vec![
-                    CostNode::Sum(vec![dispatch, experts, combine]),
-                    concurrent_shared,
-                ],
-            }),
-        }];
-        if let Some(glue) = &self.combine_glue {
-            sections.push(CostNode::Labeled {
-                label: format!("{}.combine_glue [Max over DP ranks]", self.name),
-                child: Box::new(CostNode::Max {
-                    overlap: 1.0,
-                    children: (0..dp).map(|_| glue.compile(builder)).collect(),
-                }),
-            });
-        }
-        sections
-    }
-
-    /// Router, the routed-input copy, the main-stream shared expert for
-    /// T_r > 256, and the quant of the local tokens ahead of the dispatch.
-    fn eval_local(&self, rows: u32, ev: &mut Evaluator) {
-        self.router
-            .eval(&Glm53MoeRouterLocalWorkletInput { num_tokens: rows }, ev);
-        if let Some(select) = &self.router_select {
-            push(select, ElementwiseKernelInput { num_tokens: rows }, ev);
-        }
-        if let Some(glue) = &self.input_glue {
-            push(glue, ElementwiseKernelInput { num_tokens: rows }, ev);
-        }
-        self.shared_expert.eval_or_zero(
-            &Glm53MlpLocalWorkletInput { num_tokens: rows },
-            rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
-            ev,
-        );
-        self.dispatch_quant.eval_or_zero(rows, false, ev);
+        CostNode::Sum(vec![pre_dispatch, dispatch, experts, combine])
     }
 
     fn eval_expert_sections(&self, batch: &NormalizedBatch, ev: &mut Evaluator) {
         let tokens: Vec<u32> = batch.ranks.iter().map(|rank| rank.rows).collect();
-        match &self.exchange {
-            Exchange::Measured { dispatch, .. } => dispatch.eval(
-                MoeEpCollectiveKernelInput {
-                    per_rank_tokens: tokens.clone(),
-                },
-                ev,
-            ),
-            Exchange::Fixed(exchange) => exchange.eval_dispatch(&tokens, ev),
-        }
-        // The busiest aux-stream rank's measured exposed time.
-        let exposed_ms = self.shared_exposed.as_ref().and_then(|table| {
-            tokens
-                .iter()
-                .copied()
-                .filter(|&rows| rows > 0 && rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD)
-                .max()
-                .map(|rows| table.added_ms(rows))
-        });
-        let input = Nvfp4FusedMoeKernelInput {
-            num_tokens: batch.gathered_tokens,
-        };
-        for op in &self.fused_moe {
-            match exposed_ms {
-                None => push(op, input.clone(), ev),
-                Some(added) => {
-                    let mut metrics = op.kernel.eval(&input);
-                    metrics.m.time_ms = (f64::from(metrics.m.time_ms) + added) as f32;
-                    metrics.coverage = metrics.coverage | CoverageFlags::EXTRAPOLATED;
-                    ev.push(metrics, || input.clone().into());
-                }
-            }
-        }
-        match &self.exchange {
-            Exchange::Measured { combine, .. } => push(
-                combine,
-                MoeEpCollectiveKernelInput {
-                    per_rank_tokens: tokens.clone(),
-                },
-                ev,
-            ),
-            Exchange::Fixed(exchange) => exchange.eval_combine(&tokens, ev),
-        }
+        let aux_stream = tokens
+            .iter()
+            .any(|&rows| rows > 0 && rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
+        let beside_shared = ev.filled();
+        self.eval_routed_chain(batch, &tokens, ev);
+        let beside_shared = beside_shared..ev.filled();
         for &rows in &tokens {
             self.shared_expert.eval_or_zero(
                 &Glm53MlpLocalWorkletInput { num_tokens: rows },
@@ -981,10 +842,56 @@ impl MoeBlock {
                 ev,
             );
         }
+        let alone = ev.filled();
+        ev.push_copy(beside_shared.clone());
+        ev.zero_range(if aux_stream {
+            alone..ev.filled()
+        } else {
+            beside_shared
+        });
         if let Some(glue) = &self.combine_glue {
             for &rows in &tokens {
                 push(glue, ElementwiseKernelInput { num_tokens: rows }, ev);
             }
+        }
+    }
+
+    fn eval_routed_chain(&self, batch: &NormalizedBatch, tokens: &[u32], ev: &mut Evaluator) {
+        for &rows in tokens {
+            self.router
+                .eval(&Glm53MoeRouterLocalWorkletInput { num_tokens: rows }, ev);
+            if let Some(select) = &self.router_select {
+                push(select, ElementwiseKernelInput { num_tokens: rows }, ev);
+            }
+            if let Some(glue) = &self.input_glue {
+                push(glue, ElementwiseKernelInput { num_tokens: rows }, ev);
+            }
+            self.dispatch_quant.eval_or_zero(rows, false, ev);
+        }
+        match &self.exchange {
+            Exchange::Measured { dispatch, .. } => dispatch.eval(
+                MoeEpCollectiveKernelInput {
+                    per_rank_tokens: tokens.to_vec(),
+                },
+                ev,
+            ),
+            Exchange::Fixed(exchange) => exchange.eval_dispatch(tokens, ev),
+        }
+        let input = Nvfp4FusedMoeKernelInput {
+            num_tokens: batch.gathered_tokens,
+        };
+        for op in &self.fused_moe {
+            push(op, input.clone(), ev);
+        }
+        match &self.exchange {
+            Exchange::Measured { combine, .. } => push(
+                combine,
+                MoeEpCollectiveKernelInput {
+                    per_rank_tokens: tokens.to_vec(),
+                },
+                ev,
+            ),
+            Exchange::Fixed(exchange) => exchange.eval_combine(tokens, ev),
         }
     }
 }
@@ -1321,7 +1228,7 @@ fn build_moe(
         dispatch_quant,
         exchange,
         fused_moe,
-        shared_exposed: cfg.parallel.moe_shared_exposed.clone(),
+        shared_overlap: cfg.parallel.moe_shared_overlap,
         combine_glue,
         name: moe,
     })
@@ -1821,13 +1728,15 @@ mod tests {
         for dp in [4_usize, 8] {
             let model = built(dp as u16);
             // Per rank: boundaries 2 + attention (KDA 12 / DSA 31) + FFN-local
-            // (dense 5; MoE router 2 + glue 1 + serial shared 5 + quant 1).
-            // MoE group-wide: dispatch + dp fused + combine + dp x 5 concurrent
-            // shared + dp combine glue. Prologue 2/rank, epilogue 4/rank.
-            let moe_global = 1 + dp + 1 + 5 * dp + dp;
+            // (dense 5; MoE main-stream shared 5). MoE expert sections: two
+            // copies of the routed chain (per rank router 2 + glue 1 + quant
+            // 1, then dispatch + dp fused + combine), dp x 5 aux-stream shared
+            // and dp combine glue. Prologue 2/rank, epilogue 4/rank.
+            let chain = 4 * dp + 1 + dp + 1;
+            let moe_global = 2 * chain + 5 * dp + dp;
             let kda_dense = dp * (2 + 12 + 5);
-            let dsa_moe = dp * (2 + 31 + 9) + moe_global;
-            let kda_moe = dp * (2 + 12 + 9) + moe_global;
+            let dsa_moe = dp * (2 + 31 + 5) + moe_global;
+            let kda_moe = dp * (2 + 12 + 5) + moe_global;
             assert_eq!(
                 model.n_slots,
                 2 * dp + 2 * kda_dense + dsa_moe + kda_moe + 4 * dp

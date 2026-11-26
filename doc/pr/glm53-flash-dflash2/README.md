@@ -31,7 +31,7 @@ corpus of the FP8 capture (the NVFP4 export keeps the router in BF16).
   - Indexer: Hadamard FP8 quant (with and without head-weight scaling), pooled index-cache update, pooled top-k and logits page tables.
   - The fork's eager glue launch list is priced through `fork_glue_backends` (empty means `elementwise_backends`, so other archs are unchanged).
   - A one-token append after a cached prefix runs the decode kernels; an eager mixed step whose longest request is at most `index_topk` bills the short causal fill instead of the decode MQA logits and top-k.
-- **MoE.** The vLLM tag uses FlashInfer TRT-LLM routed NVFP4 MoE with a BF16 GateLinear router gate. The design tag uses the fused routed MoE behind the triggered fixed-pattern MNNVL exchange (`op/comm/fixed_exchange.rs`). Shared-expert exposure comes from a shipped measurement table (`model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json`).
+- **MoE.** The vLLM tag uses FlashInfer TRT-LLM routed NVFP4 MoE with a BF16 GateLinear router gate. The design tag uses the fused routed MoE behind the triggered fixed-pattern MNNVL exchange (`op/comm/fixed_exchange.rs`). The aux-stream shared expert runs beside the routed chain as a `Parallel` node with one overlap per kernel set, fitted to the measured MoE block (`model/fit_glm53_flash_moe_shared_overlap.py`).
 - **mHC.**
   - The vLLM tag calls TileLang at every boundary (fork `glm5next/common/model.py:405-408`).
   - The design tag lists `vllm_tilelang(_post_addend)` and `cuda_one_launch` at every boundary. The faster measured row at the boundary's rows per rank wins; there is no saving constant. The after-MoE boundary is one kernel either way, with the shared + routed add inside it.
@@ -188,8 +188,10 @@ decode batches from the routed MoE re-measure (d128x2k down to −3.74%).
   149.84 GB is vLLM's measured device budget at `gpu_memory_utilization` 0.85
   (a TP4 FP8 run: 81.00 GB weights + 68.84 GB KV); 39.72 GB is the NVFP4
   DP8/EP8 per-GPU weight footprint, computed, not measured.
-- Shared-expert exposure is a measured table, not a constant: column
-  `production` for the fork's MoE block, `fused_cap64_trig` for the design.
+- The aux-stream shared expert overlaps the routed chain by one scalar per
+  kernel set (`Glm53FlashDflash2Kernels::moe_shared_overlap`), fitted to the
+  measured time it adds to the fork's MoE block (Slurm 21674) and to the
+  design's capped, triggered block (21728 minus 21710).
 - No calibration multiplier: `gpu_time_multiplier` is 1.0 in both sim presets.
 
 ## Known gaps
