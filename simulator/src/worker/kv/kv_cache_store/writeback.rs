@@ -27,7 +27,7 @@ use crate::worker::kv::shared::tier_reads::InboundWriteback;
 use crate::worker::kv::{HandBack, WritebackRoom};
 use crate::worker::shared::advance_scope::PartitionId;
 
-use super::{FinishedRound, KvCacheStore, KvFootprint, ReservationBasis};
+use super::{slot_of, FinishedRound, KvCacheStore, KvFootprint, ReservationBasis};
 
 impl KvCacheStore {
     pub(crate) fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
@@ -42,9 +42,8 @@ impl KvCacheStore {
 
     pub(crate) fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom {
         let room = match self.writeback_staged_charge(partition, tokens) {
-            Some(staged) => {
-                self.tier_chains[partition as usize].area_fits(LoadingQueue::Hbm, staged)
-            }
+            Some(staged) => self.tier_chains[slot_of(self.group_cache, partition)]
+                .area_fits(LoadingQueue::Hbm, staged),
             None => {
                 let hold = self.writeback_hold(tokens);
                 if hold.reserved_units() > self.partitions[partition as usize].capacity_units() {
@@ -73,10 +72,14 @@ impl KvCacheStore {
         let hold_units = self.writeback_hold(tokens).reserved_units();
         let staged = self.writeback_staged_charge(partition, tokens);
         if let Some(staged) = staged {
-            self.tier_chains[partition as usize].take_area(LoadingQueue::Hbm, staged);
+            self.tier_chains[slot_of(self.group_cache, partition)]
+                .take_area(LoadingQueue::Hbm, staged);
         }
         let evicted = self.hold_for_read(request, partition, hold_units, tokens, now);
-        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
+        if let Some(chain) = self
+            .tier_chains
+            .get_mut(slot_of(self.group_cache, partition))
+        {
             for context in evicted {
                 chain.take_hbm_eviction(context, now);
             }
@@ -119,12 +122,16 @@ impl KvCacheStore {
             prompt_end,
             shared,
         };
-        let ready =
-            self.tier_chains[partition as usize].put_round(session_id, context, writer_gid, now);
+        let ready = self.tier_chains[slot_of(self.group_cache, partition)]
+            .put_round(session_id, context, writer_gid, now);
         self.log_tier_events(partition, request, now);
         let ready = ready?;
         if let Some(reads) = self.tier_reads.as_mut() {
-            reads.note_stored(partition, session_id, tokens);
+            reads.note_stored(
+                slot_of(self.group_cache, partition) as PartitionId,
+                session_id,
+                tokens,
+            );
         }
         self.writebacks.start(
             request,
@@ -149,8 +156,12 @@ impl KvCacheStore {
         tokens: u64,
         now: Time,
     ) {
-        if self.prefix_caches[partition as usize].entry_tokens(session_id) < tokens {
-            if let Some(mutation) = self.prefix_caches[partition as usize].invalidate(session_id) {
+        if self.prefix_caches[slot_of(self.group_cache, partition)].entry_tokens(session_id)
+            < tokens
+        {
+            if let Some(mutation) =
+                self.prefix_caches[slot_of(self.group_cache, partition)].invalidate(session_id)
+            {
                 self.journal_mutation(
                     request,
                     partition,
@@ -161,7 +172,10 @@ impl KvCacheStore {
                 );
             }
         }
-        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
+        if let Some(chain) = self
+            .tier_chains
+            .get_mut(slot_of(self.group_cache, partition))
+        {
             chain.invalidate_older(session_id, tokens);
             self.log_tier_events(partition, request, now);
         }
@@ -181,7 +195,8 @@ impl KvCacheStore {
         }
         self.ledger.take_held(request);
         if let Some(staged) = writeback.staged {
-            self.tier_chains[partition as usize].release_area(LoadingQueue::Hbm, staged);
+            self.tier_chains[slot_of(self.group_cache, partition)]
+                .release_area(LoadingQueue::Hbm, staged);
         }
         if !current {
             return;
@@ -196,13 +211,13 @@ impl KvCacheStore {
         // The states of the session's older copy up to the prompt's end (the
         // prompt the pull retained, or an earlier round's prefix of it) are
         // this context's lineage, as a hand-back keeps them.
-        let lineage = self.prefix_caches[partition as usize]
+        let lineage = self.prefix_caches[slot_of(self.group_cache, partition)]
             .states_within(session_id, prompt_end.min(tokens.saturating_sub(1)));
         let end = StateTag::handed_back(lineage.iter().copied().max());
         self.invalidate(partition, request, session_id, now);
         let positions = self.accounting.resume_positions(prompt_end, tokens);
         let physical_limit = self.prefix_cache_physical_limit(partition);
-        let insert_result = self.prefix_caches[partition as usize].restore(
+        let insert_result = self.prefix_caches[slot_of(self.group_cache, partition)].restore(
             session_id,
             positions,
             end,
@@ -241,7 +256,9 @@ impl KvCacheStore {
         session_id: u32,
         now: Time,
     ) {
-        if let Some(mutation) = self.prefix_caches[partition as usize].invalidate(session_id) {
+        if let Some(mutation) =
+            self.prefix_caches[slot_of(self.group_cache, partition)].invalidate(session_id)
+        {
             self.journal_mutation(
                 request,
                 partition,
@@ -251,7 +268,10 @@ impl KvCacheStore {
                 0,
             );
         }
-        if let Some(chain) = self.tier_chains.get_mut(partition as usize) {
+        if let Some(chain) = self
+            .tier_chains
+            .get_mut(slot_of(self.group_cache, partition))
+        {
             chain.invalidate(session_id);
             self.log_tier_events(partition, request, now);
         }

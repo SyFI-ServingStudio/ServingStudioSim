@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use crate::arch::contract::SpeculativeUnifiedModel;
 use crate::common::{PoolId, SharedRequests, WorkerId};
-use crate::log::PrefixCacheLogger;
+use crate::log::{PrefixCacheLogger, TpCopyLogger};
 use crate::worker::admission::{
     ChunkEndAlignment, ChunkedPrefillAdmission, LoadBalance, PendingOrder,
     SpeculativeDecodeCompletion,
@@ -89,6 +89,7 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
                      retained_copy_gb_per_s"
                     )
                 }),
+                retain_rebalance: config.retain_rebalance,
             });
     let parts = speculative_parts(
         id,
@@ -158,6 +159,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         "speculative verify width must fit max_batch_tokens"
     );
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
+    let tp_copy_log_dir = cost_log_dir.clone();
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
     let num_attn_shards = model.num_attn_shards();
     let kv_cache_layout = model.kv_cache_layout();
@@ -198,19 +200,34 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
+    // A phase-switched server: TP-prefill replicas and one group prefix
+    // cache of contexts balanced over the ranks, its host tiers storing and
+    // reading each GPU's 1/N share.
+    let (kv_store, tier_bytes) = match &config.phase_switch_kv {
+        Some(phase_switch_kv) => (
+            kv_store
+                .with_phase_switch_kv(phase_switch_kv)
+                .with_tp_copy_logger(TpCopyLogger::open_opt(
+                    tp_copy_log_dir.as_deref(),
+                    pool_tag,
+                    id,
+                )),
+            TierBytes::of_layout(&phase_switch_kv.layout.retained).per_gpu(num_partitions as u16),
+        ),
+        None => (
+            kv_store,
+            TierBytes::of_layout(&kv_cache_layout).per_gpu(num_attn_shards),
+        ),
+    };
     // Host tiers behind each rank's HBM, as on `chunked_prefill`.
     let kv_store = with_host_tiers(
         kv_store,
-        TierBytes::of_layout(&kv_cache_layout).per_gpu(num_attn_shards),
+        tier_bytes,
         config,
         essentials.tiers_reports,
         pool_tag,
         id,
     );
-    let kv_store = match &config.phase_switch_kv {
-        Some(phase_switch_kv) => kv_store.with_phase_switch_kv(phase_switch_kv),
-        None => kv_store,
-    };
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.

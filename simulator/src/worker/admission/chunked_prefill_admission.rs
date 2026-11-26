@@ -399,7 +399,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         partition: u16,
         reprocessed: bool,
         completed: &mut Vec<RequestId>,
-        tp: Option<&mut TpPrefill>,
+        tp: Option<&TpPrefill>,
         now: Time,
     ) {
         {
@@ -431,15 +431,18 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 .saturating_sub(record.progress.output_tokens_emitted)
         };
         let complete = context.requests.borrow()[request].is_complete();
-        if let Some(tp) = tp {
-            // A TP prefill's replicas go; a decoding request waits for its
-            // KDA gather before it joins decode.
-            if let Some(copy) = kv_store.finish_tp_prefill(request, partition) {
-                if !complete {
-                    tp.start_gather(request, partition, remaining_output_tokens, copy, now);
-                    return;
-                }
-            }
+        // A TP prefill's replicas go; a decoding request waits for its KDA
+        // gather, and the store commits it for decode when that lands.
+        if tp.is_some()
+            && kv_store.finish_tp_prefill(
+                request,
+                partition,
+                remaining_output_tokens,
+                !complete,
+                now,
+            )
+        {
+            return;
         }
         kv_store.finish_chunked_prefill(request, partition, remaining_output_tokens);
         if complete {
@@ -469,6 +472,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         request: RequestId,
         post_prefill_context_tokens: u32,
         remaining_output_tokens: u32,
+        now: Time,
     ) -> Option<u16> {
         let footprint = kv_store.footprint(
             request,
@@ -487,7 +491,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             })
             .collect();
         let owner = tp.choose_owner(&loads, &fits)?;
-        kv_store.bind_tp_owner(request, owner, footprint);
+        kv_store.bind_tp_owner(request, owner, footprint, now);
         Some(owner)
     }
 
@@ -1235,11 +1239,17 @@ where
                     .is_none(),
                 "request entered two simultaneous prefill episodes"
             );
-            // Under TP prefill the replica replaces the lane's charge, and a
+            // Under TP prefill the replica replaces the lane's charge. A
+            // prefix hit's all-gather holds the first chunk until it lands; a
             // final first chunk binds the owner now.
             let mut chunk_partition = partition;
             if let Some(tp) = self.tp.as_mut() {
-                kv_store.begin_tp_prefill(candidate.request_id);
+                if let Some(lands) = kv_store.begin_tp_prefill(candidate.request_id, now) {
+                    tp.wait_for_pull(candidate.request_id, lands);
+                    admitted_prompts += 1;
+                    self.started_prefills[partition_index].push(candidate);
+                    continue;
+                }
                 if chunk_tokens >= resolved_prefill.remaining_prefill_tokens() {
                     chunk_partition = Self::bind_tp_owner(
                         tp,
@@ -1247,6 +1257,7 @@ where
                         candidate.request_id,
                         resolved_prefill.post_prefill_context_tokens(),
                         candidate.remaining_output_tokens,
+                        now,
                     )
                     .expect("tp_admit_fits found an owner for the footprint");
                 }
@@ -1265,6 +1276,7 @@ where
         Admitted {
             taken: budget - remaining_budget,
             finished,
+            prompts: admitted_prompts,
         }
     }
 
@@ -1286,6 +1298,11 @@ where
         }
         let mut chunk_partition = partition;
         if let Some(tp) = self.tp.as_mut() {
+            if !tp.pulled(candidate.request_id) {
+                // Its prefix hit's all-gather has not landed.
+                return (0, 0);
+            }
+            let now = tp.now();
             let resolved = kv_store.resolved_prefill_context(candidate.request_id);
             if chunk_tokens >= resolved.remaining_prefill_tokens() {
                 // The final chunk waits for a rank that fits its decode.
@@ -1295,6 +1312,7 @@ where
                     candidate.request_id,
                     resolved.post_prefill_context_tokens(),
                     candidate.remaining_output_tokens,
+                    now,
                 ) else {
                     return (0, 0);
                 };
@@ -1384,7 +1402,7 @@ where
                 now,
                 FreshGate::ANY.at_most(1),
             );
-            if admitted.taken == 0 {
+            if admitted.taken == 0 && admitted.prompts == 0 {
                 open[partition] = false;
             } else {
                 budget -= admitted.taken;
@@ -1487,14 +1505,8 @@ where
         }
         self.reads.land(kv_store, now);
         if let Some(tp) = self.tp.as_mut() {
-            for gather in tp.take_landed(now) {
-                kv_store.land_tp_gather(gather.request);
-                kv_store.finish_chunked_prefill(
-                    gather.request,
-                    gather.owner,
-                    gather.remaining_output_tokens,
-                );
-            }
+            tp.start_pass(now);
+            kv_store.land_tp_copies(now);
         }
         self.advance_handoffs(kv_store, context, events, now);
         let num_partitions = kv_store.num_partitions();
@@ -1700,7 +1712,7 @@ where
             self.starvation.record(decode_starved, now);
         }
         if let Some(tp) = self.tp.as_mut().filter(|_| !has_batch) {
-            tp.idle_on_gathers();
+            tp.idle_until_landing(kv_store.next_tp_landing());
         }
         if self.delayer.is_some() && !prefill_held {
             let outcomes: Vec<RankOutcome> = (0..num_partitions as u16)
@@ -1783,7 +1795,7 @@ where
                         partition,
                         reprocessed,
                         &mut completed,
-                        self.tp.as_mut(),
+                        self.tp.as_ref(),
                         now,
                     );
                 }
@@ -1837,7 +1849,7 @@ where
                             partition,
                             reprocessed,
                             &mut completed,
-                            self.tp.as_mut(),
+                            self.tp.as_ref(),
                             now,
                         ),
                     }
@@ -1878,7 +1890,7 @@ where
     }
 
     fn next_read_landing(&self, kv_store: &K) -> Option<Time> {
-        let gather = self.tp.as_ref().and_then(TpPrefill::next_landing);
+        let gather = kv_store.next_tp_landing();
         match (kv_store.next_tier_landing(), gather) {
             (Some(read), Some(gather)) => Some(read.min(gather)),
             (read, gather) => read.or(gather),

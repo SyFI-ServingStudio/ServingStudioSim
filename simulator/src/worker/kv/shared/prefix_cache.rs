@@ -296,6 +296,32 @@ impl PrefixCache {
         }
     }
 
+    /// This empty cache charging its entries by `accounting` at `scale`
+    /// instead, its policy, ceiling and round-state count kept: a
+    /// phase-switched server's group cache, whose entries are balanced over
+    /// the ranks (`phase_switch_kv.rs`). `accounting` must count in this
+    /// cache's units.
+    pub(crate) fn rebalanced(self, accounting: SharedKvAccounting, scale: RetainedScale) -> Self {
+        assert!(
+            self.entries.is_empty() && self.used_units == 0,
+            "rebalance a prefix cache before it holds anything"
+        );
+        assert_eq!(
+            accounting.bytes_per_unit(),
+            self.accounting.bytes_per_unit(),
+            "a rebalanced cache keeps its unit"
+        );
+        Self {
+            max_retained_units: self.max_retained_units,
+            retention: accounting.state_retention(),
+            added_per_round: self.added_per_round,
+            retained_scale: scale,
+            accounting,
+            policy: self.policy,
+            ..self
+        }
+    }
+
     /// Round-end states a round adds to its context: its pass's end, and
     /// with a decode run elsewhere the handed-back decode's end; 1 unless
     /// [`Self::set_states_added_per_round`]. A take carries the states that

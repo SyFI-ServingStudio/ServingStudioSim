@@ -1071,6 +1071,18 @@ pub struct PhaseSwitchSpec {
     /// Contiguous peer-copy line rate (GB/s, 1e9 B/s).
     #[serde(default)]
     retained_copy_gb_per_s: Option<f64>,
+    /// How a phase-switched server balances a finished context over its
+    /// ranks for retention: `scatter-at-decode-end` (the owner scatters
+    /// `(N - 1)/N` of the context when decode ends) or `keep-prefill-slices`
+    /// (the other ranks keep their prompt slice from TP prefill through
+    /// decode; the owner scatters only the outputs').
+    #[serde(default)]
+    #[param(
+        string,
+        default = "scatter-at-decode-end",
+        choices = crate::worker::kv::RETAIN_REBALANCE_CHOICES
+    )]
+    retain_rebalance: crate::worker::kv::RetainRebalance,
 }
 
 /// See [`PhaseSwitchSpec::prefill_budget_scope`].
@@ -2026,6 +2038,7 @@ impl IterWorkerSel {
                     prefill_delayer.resolve(owner, true)?;
                 config.phase_switch = phase_switch.resolve(owner, *batch_policy)?;
                 config.copy_engine = phase_switch.copy_engine(owner)?;
+                config.retain_rebalance = phase_switch.retain_rebalance;
             }
             _ => {}
         }
