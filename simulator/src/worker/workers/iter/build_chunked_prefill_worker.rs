@@ -59,7 +59,7 @@ pub(super) fn with_chunked_scheduling<D>(
     if let Some(rank) = config.prefill_rank {
         admission = admission.with_prefill_rank(rank);
     }
-    if !config.prefix_tiers.is_empty() || config.external_decode {
+    if config.sticky_sessions() {
         admission = admission.with_sticky_sessions();
     }
     if let Some(read_wait) = config.prefix_tier_read_wait {

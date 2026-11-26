@@ -799,6 +799,18 @@ pub struct WorkerConfig {
     pub phase_switch_kv: Option<crate::worker::kv::PhaseSwitchKvConfig>,
 }
 
+impl WorkerConfig {
+    /// Whether a session's later requests follow its last placement when no
+    /// HBM prefix pins them: its context may sit in this worker's host tiers
+    /// (`prefix_tiers`), which no other worker or partition can read, or come
+    /// back from an external decode to where it was prefilled
+    /// (`external_decode`). Read by the chunked recipe's
+    /// in-worker partition rule and by the unified DP pool's replica rule.
+    pub fn sticky_sessions(&self) -> bool {
+        !self.prefix_tiers.is_empty() || self.external_decode
+    }
+}
+
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {

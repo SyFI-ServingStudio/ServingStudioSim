@@ -634,6 +634,7 @@ fn pool_cfg(
         pool,
         num_workers: replicas,
         placement: placement_into(placement)?,
+        sticky_sessions: false,
     })
 }
 

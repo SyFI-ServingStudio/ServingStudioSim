@@ -354,6 +354,7 @@ mod tests {
                 pool: PoolId(1),
                 num_workers: 1,
                 placement: DpPlacementPolicy::RoundRobin,
+                sticky_sessions: false,
             },
             &decode_factory,
             CostSource::analytic(100.0),

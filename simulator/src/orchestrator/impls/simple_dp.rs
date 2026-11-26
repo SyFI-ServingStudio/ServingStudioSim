@@ -2,6 +2,8 @@
 //! L6a (`SimpleDpPoolController`) + L6b (`SimpleDpFlow`) live in one file because
 //! the deployment is tiny, but stay two structs (L6 design.md §「simple DP」).
 
+use std::collections::HashMap;
+
 use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
 use crate::worker::{CostSource, GpuCluster, IterWorker, SharedGpuCluster, WorkerEventCommon};
 
@@ -21,12 +23,19 @@ pub enum DpPlacementPolicy {
     RoundRobin,
 }
 
-/// Session-affine placement, the pool-level form of the in-worker rule
-/// (`ChunkedPrefillAdmission::choose_partition` -> `retained_prefix_partition`):
-/// a session whose prefix KV is retained on some worker must go back to the
-/// worker retaining the most of it (ties to the lower index). `None` (a cold,
-/// standalone or fully evicted session) leaves the choice to the load policy.
-pub(crate) fn session_affine_worker(retained_tokens: impl IntoIterator<Item = u32>) -> Option<usize> {
+/// Session-affine placement over HBM-retained prefixes, the first step of the
+/// pool-level form of the in-worker rule (`ChunkedPrefillAdmission::
+/// affine_partition`: `retained_prefix_partition`, then a sticky session's
+/// last partition): a session whose prefix KV is retained in some worker's HBM
+/// prefix cache goes back to the worker retaining the most of it (ties to the
+/// lower index). `retained_prefix_tokens` peeks HBM only, so `None` covers a
+/// cold or standalone session and one whose context left HBM (dropped, or
+/// evicted to that worker's own host tiers); the caller's second step — the
+/// session's last worker ([`SimpleDpPoolController::admit_session`], PP's
+/// `session_replica`) — or the load policy decides then.
+pub(crate) fn session_affine_worker(
+    retained_tokens: impl IntoIterator<Item = u32>,
+) -> Option<usize> {
     let mut best = None;
     let mut best_tokens = 0;
     for (idx, tokens) in retained_tokens.into_iter().enumerate() {
@@ -45,6 +54,12 @@ pub struct SimpleDpPoolConfig {
     pub pool: PoolId,
     pub num_workers: u16,
     pub placement: DpPlacementPolicy,
+    /// A session's request with no HBM-retained prefix anywhere goes to the
+    /// worker of its last request before the load policy
+    /// ([`SimpleDpPoolController::admit_session`]). Set when the workers keep
+    /// per-worker host tiers ([`crate::worker::WorkerConfig::sticky_sessions`],
+    /// the in-worker rule's condition); `false` keeps the plain load policy.
+    pub sticky_sessions: bool,
 }
 
 /// Config for the whole simple_dp deployment.
@@ -64,6 +79,9 @@ pub struct SimpleDpPoolController<W: IterWorker> {
     worker_wakeup_times: Vec<Time>,
     placement: DpPlacementPolicy,
     rr_next: usize,
+    /// Each session's last worker (`SimpleDpPoolConfig::sticky_sessions`);
+    /// `None`: not sticky.
+    session_workers: Option<HashMap<u32, usize>>,
 }
 
 impl<W: IterWorker> SimpleDpPoolController<W> {
@@ -87,6 +105,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
             workers,
             placement: cfg.placement,
             rr_next: 0,
+            session_workers: cfg.sticky_sessions.then(HashMap::new),
         }
     }
 
@@ -187,16 +206,34 @@ where
     }
 
     /// [`Self::admit`] with session affinity first: the worker retaining the
-    /// most of the session's prefix ([`session_affine_worker`]), else the load
-    /// policy. Workers that retain nothing across requests report 0 and keep
-    /// the plain load policy.
+    /// most of the session's prefix in HBM ([`session_affine_worker`]), else,
+    /// with `sticky_sessions`, the worker of the session's last request (whose
+    /// host tiers may hold the context no other worker can read), else the
+    /// load policy. Workers that retain nothing across requests report 0; a
+    /// non-sticky pool then keeps the plain load policy.
     pub fn admit_session(&mut self, rid: RequestId, session: SessionInput) {
-        let retained = self.workers.iter().map(|w| w.retained_prefix_tokens(session));
-        let idx = session_affine_worker(retained).unwrap_or_else(|| self.choose_worker_idx());
+        let retained = self
+            .workers
+            .iter()
+            .map(|w| w.retained_prefix_tokens(session));
+        let idx = session_affine_worker(retained)
+            .or_else(|| self.session_last_worker(session))
+            .unwrap_or_else(|| self.choose_worker_idx());
+        if let (Some(workers), Some(session_id)) = (&mut self.session_workers, session.session_id())
+        {
+            workers.insert(session_id, idx);
+        }
         self.workers[idx].enqueue(W::Msg::from(rid));
         if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
             self.worker_wakeup_times[idx] = Time::ZERO;
         }
+    }
+
+    /// A sticky pool's last worker for `session`; `None` when not sticky,
+    /// standalone, or the session's first request.
+    fn session_last_worker(&self, session: SessionInput) -> Option<usize> {
+        let session_id = session.session_id()?;
+        self.session_workers.as_ref()?.get(&session_id).copied()
     }
 }
 
@@ -302,9 +339,102 @@ mod tests {
                 pool: PoolId(0),
                 num_workers,
                 placement,
+                sticky_sessions: false,
             },
         };
         (SimpleDpFlow::new(cfg, factory), store)
+    }
+
+    fn session_round(id: u32, session_id: u32) -> Request {
+        let mut req = text_request(RequestId(id), 8, 2, Time::ZERO);
+        req.definition.session = SessionInput::Session {
+            session_id,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 0,
+        };
+        req
+    }
+
+    fn queued_per_worker(flow: &SimpleDpFlow<BareboneWorker<FakeModel>>) -> Vec<usize> {
+        flow.dp_pool
+            .workers
+            .iter()
+            .map(|w| w.status().queued_requests as usize)
+            .collect()
+    }
+
+    /// No worker reports the session's prefix in HBM (a barebone worker
+    /// retains none, as a worker whose copy went to its host tiers): a sticky
+    /// pool sends the session's next round to its last worker although the
+    /// other is idle; a non-sticky pool takes the load policy's pick.
+    #[test]
+    fn sticky_session_returns_to_its_last_worker_over_a_less_loaded_one() {
+        for (sticky, expected) in [(true, vec![2, 0]), (false, vec![1, 1])] {
+            let (mut flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
+            flow.dp_pool.session_workers = sticky.then(HashMap::new);
+            flow.on_arrival(session_round(0, 7));
+            assert_eq!(queued_per_worker(&flow), vec![1, 0]);
+            flow.on_arrival(session_round(1, 7));
+            assert_eq!(queued_per_worker(&flow), expected, "sticky={sticky}");
+        }
+    }
+
+    /// Stickiness is per session and leaves standalone requests and new
+    /// sessions to the load policy.
+    #[test]
+    fn sticky_pool_places_new_sessions_and_standalone_by_load() {
+        let (mut flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
+        flow.dp_pool.session_workers = Some(HashMap::new());
+        flow.on_arrival(session_round(0, 7));
+        flow.on_arrival(session_round(1, 8));
+        assert_eq!(queued_per_worker(&flow), vec![1, 1]);
+        flow.on_arrival(text_request(RequestId(2), 8, 2, Time::ZERO));
+        assert_eq!(queued_per_worker(&flow), vec![2, 1]);
+        flow.on_arrival(session_round(3, 8));
+        assert_eq!(queued_per_worker(&flow), vec![2, 2]);
+        assert_eq!(flow.dp_pool.session_workers.as_ref().unwrap().len(), 2);
+    }
+
+    /// One worker (a single DP8 replica): stickiness cannot change a
+    /// placement, so the completion stream is identical with and without it.
+    #[test]
+    fn single_worker_pool_is_unaffected_by_stickiness() {
+        let run = |sticky: bool| {
+            let (mut flow, _store) = build_flow(1, DpPlacementPolicy::LeastQueued);
+            flow.dp_pool.session_workers = sticky.then(HashMap::new);
+            let mut completed = Vec::new();
+            for step in 0..400u64 {
+                if step < 12 {
+                    let id = step as u32;
+                    flow.on_arrival(session_round(id, id % 3));
+                }
+                for a in flow.tick(Time::from_ms(step as f64)) {
+                    let OrchAction::Complete { req } = a;
+                    completed.push((step, req));
+                }
+            }
+            completed
+        };
+        let sticky = run(true);
+        assert_eq!(sticky.len(), 12);
+        assert_eq!(sticky, run(false));
+    }
+
+    /// The pool config's flag is what turns stickiness on; without it no
+    /// session is recorded (the pre-sticky behavior).
+    #[test]
+    fn sticky_sessions_follow_the_pool_config() {
+        let (flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
+        assert!(flow.dp_pool.session_workers.is_none());
+        let mut config = WorkerConfig::default();
+        assert!(!config.sticky_sessions());
+        config.prefix_tiers.push(crate::worker::kv::TierSpec {
+            name: crate::worker::kv::DRAM_TIER,
+            capacity_gb: 1.0,
+            read_gb_per_s: 1.0,
+            writes: crate::worker::kv::TierWrites::EveryContext,
+        });
+        assert!(config.sticky_sessions());
     }
 
     #[test]
