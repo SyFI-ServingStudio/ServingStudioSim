@@ -1,30 +1,45 @@
-//! DeepGEMM's fused expert-parallel MoE layer (`deep_gemm.fp8_fp4_mega_moe`).
+//! DeepGEMM's fused expert-parallel MoE layer (`deep_gemm.fp8_fp4_mega_moe`,
+//! `deep_gemm.nvfp4_mega_moe`).
 //!
-//! One `sm100_fp8_fp4_mega_moe_impl` launch per GPU runs the whole routed MoE
-//! of one EP rank: dispatch over NVLink from every peer's symmetric buffer,
-//! gate/up GEMM, clamped SwiGLU, down GEMM, combine back to the source ranks,
-//! and the fused shared expert. DeepInfer calls it once per MoE layer
-//! (`v4_modules/mlp.py` `mega_moe_forward`).
+//! One mega MoE launch per GPU runs the whole routed MoE of one EP rank:
+//! dispatch over NVLink from every peer's symmetric buffer, gate/up GEMM,
+//! clamped SwiGLU, down GEMM, combine back to the source ranks, and the fused
+//! shared expert. DeepInfer calls the fp8xfp4 kernel once per MoE layer
+//! (`v4_modules/mlp.py` `mega_moe_forward`); vLLM's `MEGA_MOE_NVFP4` experts
+//! call the NVFP4 one (NVFP4 routed weights and dispatch, bf16 shared expert).
 //!
-//! The query is the per-rank token count. The key also carries the rows every
-//! physical slot of the group receives (`per_slot_rows`), drawn from the
-//! deployment's expert demand and placed by its [`SlotPlacement`]: a rank's
-//! work is its slots' M blocks (`ceil(rows / block_m)` per slot, DeepGEMM
-//! `scheduler/mega_moe.cuh`) plus the shared expert on its own tokens, and
-//! the combine waits for every peer, so the slowest rank sets the layer's
-//! time. The tile (`get_block_m_for_mega_moe`) follows from `ep_size`,
-//! `num_experts`, `top_k` and the token count only, all in the key.
+//! The query is the busiest rank's token count `n_max` and the group's total
+//! `T`. The ranks need not carry equal counts: a data-parallel step with one
+//! prefilling rank and seven decoding ones is the common case. Under skew the
+//! dispatch is every receiver pulling its rows from the heavy rank (that
+//! rank's egress grows with `n_max`), the combine pushes them back (its
+//! ingress grows with `n_max`) and reduces locally, the shared expert runs on
+//! each rank's own tokens, the expert GEMMs follow the group total `T`, and
+//! every rank waits inside the kernel for the slowest. The cache is therefore
+//! 2D over `n_max` and the fill of the other ranks,
+//! `s = (T - n_max) / ((ep_size - 1) * n_max)` in `[0, 1]`: `s = 1` is the
+//! equal split (every rank at `n_max`), `s = 0` one busy rank and idle peers.
+//! A grid cell `(n_max, s)` is profiled at rank 0 = `n_max` and the remaining
+//! `T - n_max` tokens spread as evenly as `n_max` allows
+//! ([`canonical_tokens`], the naive DP/EP collectives' split).
+//!
+//! The key also carries the rows every physical slot of the group receives
+//! (`per_slot_rows`), drawn at the group total `T` from the deployment's
+//! expert demand and placed by its [`SlotPlacement`]: a rank's work is its
+//! slots' M blocks (`ceil(rows / block_m)` per slot, DeepGEMM
+//! `scheduler/mega_moe.cuh`) plus the shared expert on its own tokens.
 //!
 //! `max_tokens_per_rank` (the symmetric buffer's capacity, a kernel template
 //! argument) only bounds the token axis; it is not a profiler key because an
 //! A/B at fixed token count showed no timing effect.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::timing::cache::CacheKind;
+use crate::timing::cache::{CacheKind, Extrapolation};
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::engine::{register_kernel, KernelSpec};
-use crate::timing::sweep::{Axis, SweepGrid};
+use crate::timing::kernels::moe_ep_all_gather::canonical_tokens;
+use crate::timing::sweep::{Axis, Coords, SweepGrid};
 use crate::timing::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -43,11 +58,15 @@ pub struct MegaMoeKernelConfig {
     pub num_experts: u32,
     pub num_shared_experts: u32,
     pub top_k: u32,
-    /// MXFP8 activations (UE8M0 scale per 32).
+    /// Dispatched activations: MXFP8 (UE8M0 scale per 32) or NVFP4 (E4M3
+    /// scale per 16, FP32 scale per token).
     pub activation_dtype: DType,
-    /// MXFP4 routed weights; the tensor-core format the backend gates on.
+    /// Routed weights, MXFP4 or NVFP4; the tensor-core format the backend
+    /// gates on.
     #[compute_dtype]
     pub weight_dtype: DType,
+    /// Shared expert weights: MXFP8 (DeepInfer) or bf16 (vLLM NVFP4).
+    pub shared_dtype: DType,
     /// Largest per-rank token count the deployment runs (the symmetric
     /// buffer's capacity). Bounds the token axis only.
     pub max_tokens_per_rank: u32,
@@ -55,12 +74,89 @@ pub struct MegaMoeKernelConfig {
     pub expert_demand: ExpertDemand,
     /// How the logical experts sit on the `num_experts` physical slots.
     pub placement: SlotPlacement,
+    /// Where the skewed cells' (fill < 1) routed rows come from; `None` is
+    /// `expert_demand`. A config standing for one layer passes the model's
+    /// layer fold here: its equal-split line stays the layer's own, and the
+    /// skewed cells are one row set every layer shares.
+    #[serde(default)]
+    pub skew_demand: Option<ExpertDemand>,
 }
 
-#[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MegaMoeKernelInput {
-    /// Tokens entering the layer on each rank (the busiest rank when they differ).
+    /// Tokens entering the layer on the busiest rank.
     pub num_tokens: u32,
+    /// Tokens entering the layer over the whole EP group. 0 means every rank
+    /// has `num_tokens`.
+    #[serde(default)]
+    pub group_tokens: u32,
+}
+
+impl MegaMoeKernelInput {
+    /// Every rank at `num_tokens`.
+    pub fn uniform(num_tokens: u32) -> Self {
+        Self {
+            num_tokens,
+            group_tokens: 0,
+        }
+    }
+
+    /// The busiest rank and the group total of per-rank counts.
+    pub fn from_ranks(per_rank_tokens: impl IntoIterator<Item = u32>) -> Self {
+        let (num_tokens, group_tokens) = per_rank_tokens
+            .into_iter()
+            .fold((0, 0), |(max, sum), tokens| (max.max(tokens), sum + tokens));
+        Self {
+            num_tokens,
+            group_tokens,
+        }
+    }
+}
+
+/// The config-free view reports the busiest rank and the group total;
+/// `MegaMoeSpec::cache_coords` projects them onto `(n_max, s)` with the
+/// group size.
+impl SweepCoords for MegaMoeKernelInput {
+    fn coords(&self) -> Coords {
+        Coords::new([f64::from(self.num_tokens), f64::from(self.group_tokens)])
+    }
+
+    fn coord_field_names() -> &'static [&'static str] {
+        &["num_tokens", "skew_fill"]
+    }
+}
+
+/// The other ranks' fill `s = (T - n_max) / ((ep_size - 1) * n_max)`,
+/// clamped to `[0, 1]`; 1 (the equal split) when the group has one rank, the
+/// busiest rank is idle, or `group_tokens` is 0 (unset).
+pub fn skew_fill(ep_size: u32, num_tokens: u32, group_tokens: u32) -> f64 {
+    if ep_size <= 1 || num_tokens == 0 || group_tokens == 0 {
+        return 1.0;
+    }
+    let others = f64::from(group_tokens.saturating_sub(num_tokens));
+    (others / (f64::from(ep_size - 1) * f64::from(num_tokens))).clamp(0.0, 1.0)
+}
+
+/// The fill axis: one busy rank (0) to the equal split (1), dense near 0
+/// where a prefilling rank meets decoding ones.
+pub const SKEW_FILLS: [f64; 7] = [0.0, 1.0 / 128.0, 1.0 / 32.0, 1.0 / 8.0, 0.25, 0.5, 1.0];
+
+/// The per-rank counts profiled at grid cell `(num_tokens, fill)`: rank 0 at
+/// `num_tokens`, the rest of `T = num_tokens + round(fill * (ep - 1) *
+/// num_tokens)` spread as evenly as `num_tokens` allows. `None` is the equal
+/// split.
+pub fn rank_split(ep_size: u32, num_tokens: u32, fill: f64) -> Option<Vec<u32>> {
+    let total = group_total(ep_size, num_tokens, fill);
+    if total >= num_tokens * ep_size {
+        return None;
+    }
+    canonical_tokens(ep_size, total, num_tokens)
+}
+
+/// The group total of grid cell `(num_tokens, fill)`.
+fn group_total(ep_size: u32, num_tokens: u32, fill: f64) -> u32 {
+    let others = (fill * f64::from(ep_size.saturating_sub(1)) * f64::from(num_tokens)).round();
+    num_tokens + others as u32
 }
 
 pub struct MegaMoeSpec;
@@ -93,13 +189,33 @@ impl KernelSpec for MegaMoeSpec {
     const KIND: KernelKind = "mega_moe";
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        SweepGrid::new(vec![config
-            .expert_demand
-            .token_axis(token_points(config.max_tokens_per_rank))])
+        SweepGrid::new(vec![
+            config
+                .expert_demand
+                .token_axis(token_points(config.max_tokens_per_rank)),
+            SKEW_FILLS.to_vec(),
+        ])
     }
 
+    /// Past the token axis the two loads add (the busiest rank's own rows and
+    /// the group's GEMM rows), so the slopes are fitted per axis.
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache1DLinear
+        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+    }
+
+    fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
+        Coords::new([
+            f64::from(input.num_tokens),
+            skew_fill(config.ep_size, input.num_tokens, input.group_tokens),
+        ])
+    }
+
+    /// One rank has no peers to fill: only the equal-split line exists.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        if config.ep_size > 1 {
+            return Vec::new();
+        }
+        grid.expand_2d(|_, fill| fill < 1.0)
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
@@ -117,6 +233,11 @@ impl KernelSpec for MegaMoeSpec {
             config.top_k
         );
         anyhow::ensure!(
+            matches!(config.shared_dtype, DType::Mxfp8E4m3 | DType::Bf16),
+            "mega_moe fuses an mxfp8_e4m3 or bf16 shared expert, not {}",
+            config.shared_dtype.as_str()
+        );
+        anyhow::ensure!(
             config.max_tokens_per_rank >= 1,
             "max_tokens_per_rank must be positive"
         );
@@ -130,6 +251,15 @@ impl KernelSpec for MegaMoeSpec {
             config.expert_demand.num_experts(),
             config.num_experts
         );
+        if let Some(skew) = &config.skew_demand {
+            anyhow::ensure!(
+                skew.num_experts() == config.expert_demand.num_experts(),
+                "skew_demand covers {} experts, expert_demand {}",
+                skew.num_experts(),
+                config.expert_demand.num_experts()
+            );
+            skew.prepare()?;
+        }
         config.expert_demand.prepare().map(|_| ())
     }
 
@@ -138,36 +268,63 @@ impl KernelSpec for MegaMoeSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        // The group's histogram at the group's token count; drawn for the
-        // whole axis at once (see `ExpertDemand::per_slot_batches`).
-        let global: Vec<u32> = grid.expand_1d(|num_tokens| num_tokens as u32 * config.ep_size);
-        let mut slots = config
-            .expert_demand
-            .per_slot_batches(
-                config.top_k,
-                &global,
-                config.placement,
-                config.ep_size as usize,
-            )
-            .expect("validate_config proved this source readable")
-            .into_iter();
-        grid.expand_1d(|num_tokens| {
-            ArgsPayload::new()
-                .with("backend", backend)
-                .with("ep_size", config.ep_size)
-                .with("num_tokens", num_tokens as u32)
-                .with("hidden_size", config.hidden_size.get())
-                .with("intermediate_size", config.intermediate_size.get())
-                .with("num_experts", config.num_experts)
-                .with("num_shared_experts", config.num_shared_experts)
-                .with("top_k", config.top_k)
-                .with("activation_dtype", config.activation_dtype.as_str())
-                .with("weight_dtype", config.weight_dtype.as_str())
-                .with(
-                    "per_slot_rows",
-                    slots.next().expect("one histogram per grid point"),
-                )
-        })
+        // Each cell's histogram at its group total; drawn for the whole grid
+        // at once (see `ExpertDemand::per_slot_batches`).
+        let ep = config.ep_size;
+        let cells: Vec<(u32, Option<Vec<u32>>, u32)> = grid.expand_2d(|num_tokens, fill| {
+            let num_tokens = num_tokens as u32;
+            let split = rank_split(ep, num_tokens, fill);
+            let total = split
+                .as_ref()
+                .map_or(num_tokens * ep, |ranks| ranks.iter().sum());
+            (num_tokens, split, total)
+        });
+        // The equal-split cells draw from `expert_demand`, the skewed ones from
+        // `skew_demand` when set; each source folds its cells' totals at once.
+        let skew = config.skew_demand.as_ref().unwrap_or(&config.expert_demand);
+        let draw = |demand: &ExpertDemand, skewed: bool| {
+            let totals: Vec<u32> = cells
+                .iter()
+                .filter(|(_, split, _)| split.is_some() == skewed)
+                .map(|&(_, _, total)| total)
+                .collect();
+            demand
+                .per_slot_batches(config.top_k, &totals, config.placement, ep as usize)
+                .expect("validate_config proved this source readable")
+                .into_iter()
+        };
+        let (mut equal, mut skewed) = (draw(&config.expert_demand, false), draw(skew, true));
+        let slots: Vec<Vec<u32>> = cells
+            .iter()
+            .map(|(_, split, _)| {
+                if split.is_some() { skewed.next() } else { equal.next() }
+                    .expect("one histogram per cell")
+            })
+            .collect();
+        cells
+            .into_iter()
+            .zip(slots)
+            .map(|((num_tokens, split, _), rows)| {
+                let payload = ArgsPayload::new()
+                    .with("backend", backend)
+                    .with("ep_size", ep)
+                    .with("num_tokens", num_tokens)
+                    .with("hidden_size", config.hidden_size.get())
+                    .with("intermediate_size", config.intermediate_size.get())
+                    .with("num_experts", config.num_experts)
+                    .with("num_shared_experts", config.num_shared_experts)
+                    .with("top_k", config.top_k)
+                    .with("activation_dtype", config.activation_dtype.as_str())
+                    .with("weight_dtype", config.weight_dtype.as_str())
+                    .with("per_slot_rows", rows)
+                    .with("shared_dtype", config.shared_dtype.as_str());
+                // The equal split leaves the per-rank list out (one call, one key).
+                match split {
+                    Some(ranks) => payload.with("per_rank_tokens", ranks),
+                    None => payload,
+                }
+            })
+            .collect()
     }
 }
 
@@ -190,12 +347,14 @@ mod tests {
             top_k: 6,
             activation_dtype: DType::Mxfp8E4m3,
             weight_dtype: DType::Mxfp4E2m1,
+            shared_dtype: DType::Mxfp8E4m3,
             max_tokens_per_rank,
             expert_demand: ExpertDemand::popularity(
                 &crate::timing::routing::RoutingDistribution::uniform(384),
                 2,
             ),
             placement: SlotPlacement::Eplb { num_redundant: 32 },
+            skew_demand: None,
         }
     }
 
@@ -206,7 +365,7 @@ mod tests {
         let config = dsv41_flash_ep4(5760);
         let payloads = MegaMoeSpec::enumerate(
             &config,
-            &SweepGrid::new(vec![Axis::values([140])]),
+            &SweepGrid::new(vec![Axis::values([140]), Axis::values([1])]),
             "deepgemm_sm100",
         );
         let fields = payloads[0].fields();
@@ -224,6 +383,7 @@ mod tests {
                 "num_shared_experts",
                 "num_tokens",
                 "per_slot_rows",
+                "shared_dtype",
                 "top_k",
                 "weight_dtype",
             ]
@@ -251,6 +411,95 @@ mod tests {
         assert_eq!(token_points(65536).last(), Some(&65536.0));
         assert_eq!(token_points(1_000_000).last(), Some(&131072.0));
         assert!(token_points(1_000_000).len() <= 500);
+    }
+
+    /// The equal split must keep the key the 1D cache profiled (no
+    /// per-rank list), and a skewed cell must route exactly its own group
+    /// total from rank 0 at `n_max`.
+    #[test]
+    fn skewed_cells_carry_their_split_and_group_histogram() {
+        let config = dsv41_flash_ep4(5760);
+        let payloads = MegaMoeSpec::enumerate(
+            &config,
+            &SweepGrid::new(vec![Axis::values([1024]), vec![0.0, 0.25, 1.0]]),
+            "deepgemm_sm100",
+        );
+        let rows_sum = |p: &ArgsPayload| -> u64 {
+            p.fields()["per_slot_rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .sum()
+        };
+        assert_eq!(payloads[0].fields()["per_rank_tokens"], serde_json::json!([1024, 0, 0, 0]));
+        assert_eq!(rows_sum(&payloads[0]), 1024 * 6);
+        // 0.25 * 3 * 1024 = 768 tokens over the three peers.
+        assert_eq!(
+            payloads[1].fields()["per_rank_tokens"],
+            serde_json::json!([1024, 256, 256, 256])
+        );
+        assert_eq!(rows_sum(&payloads[1]), 1792 * 6);
+        assert!(!payloads[2].fields().contains_key("per_rank_tokens"));
+        assert_eq!(rows_sum(&payloads[2]), 4096 * 6);
+    }
+
+    /// A layer config's skewed cells draw from `skew_demand` (the layer
+    /// fold); its equal-split cells keep the layer's own demand.
+    #[test]
+    fn skewed_cells_draw_from_the_skew_demand() {
+        let grid = SweepGrid::new(vec![Axis::values([1024]), vec![0.0, 0.25, 1.0]]);
+        let own = dsv41_flash_ep4(5760);
+        let mut hot = vec![1.0f32; 384];
+        hot[..8].iter_mut().for_each(|ratio| *ratio = 50.0);
+        let mut folded = own.clone();
+        folded.skew_demand = Some(ExpertDemand::popularity(
+            &crate::timing::routing::RoutingDistribution::from_profile(&hot),
+            2,
+        ));
+        let rows = |config: &MegaMoeKernelConfig| -> Vec<Value> {
+            MegaMoeSpec::enumerate(config, &grid, "deepgemm_sm100")
+                .iter()
+                .map(|p| p.fields()["per_slot_rows"].clone())
+                .collect()
+        };
+        let (own_rows, folded_rows) = (rows(&own), rows(&folded));
+        assert_eq!(own_rows[2], folded_rows[2]);
+        assert_ne!(own_rows[0], folded_rows[0]);
+        assert_ne!(own_rows[1], folded_rows[1]);
+    }
+
+    /// The query's fill is the cell's: uniform counts read the equal-split
+    /// line, one busy rank reads 0, and an unset total reads the equal split.
+    #[test]
+    fn rank_counts_project_onto_the_fill_axis() {
+        let config = dsv41_flash_ep4(5760);
+        let coords = |input: MegaMoeKernelInput| MegaMoeSpec::cache_coords(&config, &input).to_vec();
+        assert_eq!(coords(MegaMoeKernelInput::from_ranks([64; 4])), [64.0, 1.0]);
+        assert_eq!(coords(MegaMoeKernelInput::uniform(64)), [64.0, 1.0]);
+        assert_eq!(coords(MegaMoeKernelInput::from_ranks([8192, 0, 0, 0])), [8192.0, 0.0]);
+        assert_eq!(
+            coords(MegaMoeKernelInput::from_ranks([8, 8192, 8, 8])),
+            [8192.0, 24.0 / (3.0 * 8192.0)]
+        );
+        for fill in SKEW_FILLS {
+            let ranks = rank_split(4, 1024, fill).unwrap_or_else(|| vec![1024; 4]);
+            let input = MegaMoeKernelInput::from_ranks(ranks);
+            assert!((coords(input)[1] - fill).abs() < 1e-12, "fill {fill}");
+        }
+    }
+
+    /// A one-GPU group has no peers: only its equal-split line is profiled.
+    #[test]
+    fn single_rank_groups_profile_only_the_equal_split() {
+        let mut config = dsv41_flash_ep4(4096);
+        config.ep_size = 1;
+        config.num_experts = 416;
+        let grid = MegaMoeSpec::sweep_grid(&config);
+        let mask = MegaMoeSpec::infeasible_mask(&config, &grid);
+        let feasible = mask.iter().filter(|&&m| !m).count();
+        assert_eq!(feasible, grid.axes()[0].len());
+        assert!(mask.len() <= 500 * SKEW_FILLS.len());
     }
 
     #[test]
