@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Regenerate every workload of presets/pd_cluster_compare/ into trace/pd_cluster/ (the CSVs are ignored; the
+# .manifest.json beside each is tracked and pins its inputs and output hash). Run from the repo root after
+# `source <workspace>/.env`. See trace/pd_cluster/README.md.
+set -euo pipefail
+OUT=trace/pd_cluster
+AGENTX_PY=${AGENTX_PY:-/raid/kanzhu/ServingStudio/pp-impl/third_party/agentx-venv/bin/python}   # agentx-harness 1.0.7
+WEKA=${WEKA:-/raid/hf/hub/datasets--semianalysisai--cc-traces-weka-062126-256k/snapshots/8fecd2fc56694469f758f0afbbb6335ad3043740/traces.jsonl}
+V31=${V31:-/raid/kanzhu/ServingStudio/data/tracelab-v3.1-pd}
+# GLM-5.3 DFlash2 per-position acceptance chain (presets/glm53_dflash2_smoke.csv)
+ACCEPT='[0.753741, 0.689062, 0.702976, 0.761511, 0.822258, 0.863517, 0.909175]'
+
+# AgentX: AIPerf's replay graph (agentx-venv python), then one closed-loop trace per (mode, concurrency).
+"$AGENTX_PY" -I trace/agentx/aiperf_graph.py "$WEKA" "$OUT/agentx_graph_062126_256k.json.gz"
+for c in 128 256 512; do
+  w=$([ "$c" -le 128 ] && echo 10 || echo 1)   # release runs: --warmup-per-lane 10 at c<=128, 1 above
+  for mode in prefill-only full; do
+    uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_256k.json.gz" "$WEKA" \
+      "$OUT/agentx_${mode}_c${c}.csv" --concurrency "$c" --mode "$mode" --warmup-per-lane "$w" \
+      --accept-rate "$ACCEPT"
+  done
+done
+
+# TraceLab v3.1: the two user-verified files with the accept_rate column (and the prefill-only transform for d150).
+uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_preserving_spec.csv" \
+  --accept-rate "$ACCEPT"
+uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_d150.csv" "$OUT/v31pd_d150_prefill_spec.csv" \
+  --accept-rate "$ACCEPT" --prefill-only
