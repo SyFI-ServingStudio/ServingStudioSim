@@ -1,8 +1,8 @@
 # glm53_flash_b200_pd_pp4_dflash2_smoke.yaml with our design as the decode pool: the same PP4 prefill pipeline
 # (GPUs 0-3) hands each round off to glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2 at attention DP4 / MoE EP4
 # (GPUs 4-7), the KDA layers tensor-parallel over groups of kda_tp_gpus of the pool's four GPUs. Every other
-# setting, the trace and the network are the vLLM-decode preset's. Temporary: the shared-expert exposure is still the
-# shipped EP8 table (not measured at EP4) until it is replaced by the cost-tree Parallel overlap.
+# setting, the trace and the network are the vLLM-decode preset's. The shared expert runs beside the routed chain as
+# one Parallel overlap fitted at EP8 (not measured at EP4).
 deployment: pd
 
 workload:
