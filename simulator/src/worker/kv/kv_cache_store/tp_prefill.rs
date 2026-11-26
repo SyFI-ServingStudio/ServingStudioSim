@@ -9,14 +9,16 @@
 //! chunk, which admission waits for. A scatter keeps the finished context
 //! whole on its owner (and its KDA peers' and kept prompt slices where they
 //! are) until it lands; only then does the context enter the group cache,
-//! balanced.
+//! balanced. The session's next request waits for that landing in admission
+//! ([`KvCacheStore::session_context_scattering`]) rather than missing a
+//! context its owner still holds.
 //!
 //! Every rank's capacity counts the group cache, so it is trimmed to the
 //! tightest rank's slack ([`KvCacheStore::prefix_cache_physical_limit`]).
 
 use std::collections::VecDeque;
 
-use crate::common::{RequestId, Time};
+use crate::common::{RequestId, SessionInput, Time};
 use crate::log::{PrefixCacheRetentionReason, TpCopyEntry, TpCopyLogger};
 use crate::worker::kv::shared::phase_switch_kv::{
     CopyCost, PhaseSwitchKv, PhaseSwitchKvConfig, RetainRebalance,
@@ -343,6 +345,17 @@ impl KvCacheStore {
 
     pub(super) fn next_tp_landing(&self) -> Option<Time> {
         self.tp_copies.jobs.front().map(|job| job.lands)
+    }
+
+    /// Whether a scatter of `session_input`'s finished context is still on
+    /// the copy engine: the context enters the group cache only when it lands.
+    pub(super) fn session_context_scattering(&self, session_input: SessionInput) -> bool {
+        let SessionInput::Session { session_id, .. } = session_input else {
+            return false;
+        };
+        self.tp_copies.jobs.iter().any(|job| {
+            matches!(&job.kind, TpCopyKind::Scatter(retain) if retain.session_id == session_id)
+        })
     }
 
     /// Retain a finished context balanced: release `request` from its owner

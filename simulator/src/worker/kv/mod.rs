@@ -399,6 +399,13 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
     fn next_tp_landing(&self) -> Option<Time> {
         None
     }
+    /// Whether `session_input`'s latest context is still on the copy engine:
+    /// its round finished, but the scatter that retains it in the group
+    /// prefix cache has not landed, so a take now would miss what its owner
+    /// still holds. Admission waits for that landing.
+    fn session_context_scattering(&self, _session_input: SessionInput) -> bool {
+        false
+    }
 }
 
 pub trait IterWorkerKv: KvStore {
