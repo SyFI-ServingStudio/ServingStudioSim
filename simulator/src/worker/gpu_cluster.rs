@@ -64,7 +64,7 @@
 //! shared (`Rc<RefCell<>>`, like `SharedRequests`) across the PD pools because a
 //! transfer touches GPUs owned by two different workers/pools.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -408,10 +408,11 @@ pub struct GpuCluster {
     #[serde(skip)]
     cost: TransferCost,
     /// One-time per-link latency α of the intra / inter source (equal for a
-    /// uniform cost), evaluated once at construction: α is a pure function of
-    /// the fixed curve, and every gather needs it.
+    /// uniform cost), evaluated on a hop's first gather and kept: α is a pure
+    /// function of the fixed curve. Lazy because a dry-run build constructs the
+    /// cluster before any kernel cache exists.
     #[serde(skip)]
-    latency: [Time; 2],
+    latency: [OnceCell<Time>; 2],
     /// How GPU ids map to NVLink domains, and the packed placement's cursor.
     #[serde(skip)]
     placement: NvlPlacement,
@@ -447,20 +448,21 @@ impl GpuCluster {
     /// [`ClusterNetwork::by_domain`] prices per pair by NVLink domain.
     pub fn new(network: impl Into<ClusterNetwork>) -> Self {
         let ClusterNetwork { cost, placement } = network.into();
-        let latency = [
-            cost.source(Hop::Intra).latency(),
-            cost.source(Hop::Inter).latency(),
-        ];
         Self {
             gpus: Vec::new(),
             groups: Vec::new(),
             cost,
-            latency,
+            latency: [OnceCell::new(), OnceCell::new()],
             placement,
             pack: PackCursor::default(),
             logger: None,
             kv_caps: Vec::new(),
         }
+    }
+
+    /// Per-link latency α of `hop`'s cost source, evaluated once.
+    fn hop_latency(&self, hop: Hop) -> Time {
+        *self.latency[hop as usize].get_or_init(|| self.cost.source(hop).latency())
     }
 
     /// The NVLink domain of the next GPU, `id`, of type `name`.
@@ -803,7 +805,7 @@ impl GpuCluster {
                 recv_links = hop_recv_links;
             }
             let cost = self.cost.source(hop);
-            let hop_alpha = self.latency[hop as usize];
+            let hop_alpha = self.hop_latency(hop);
             alpha = alpha.max(hop_alpha);
             let per_link = (bytes as f64 / send_links as f64).round() as u64;
             let xfer =
@@ -823,7 +825,7 @@ impl GpuCluster {
         let recv_per_link = (total_bytes as f64 / recv_links as f64).round() as u64;
         let recv_xfer = Time::from_ms(
             (self.cost.source(recv_hop).link_time(recv_per_link).as_ms()
-                - self.latency[recv_hop as usize].as_ms())
+                - self.hop_latency(recv_hop).as_ms())
             .max(0.0),
         );
         // Latency paid ONCE for the whole gather (overlapped across sources).
