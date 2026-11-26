@@ -62,8 +62,10 @@ pub struct DsaCpExchangeConfig {
 }
 
 impl DsaCpExchangeConfig {
-    /// `max_chunk_tokens` bounds one step's context-parallel rows (a rank's
-    /// token budget); the measured grids stop there.
+    /// `max_chunk_tokens` bounds one owner's context-parallel rows (a rank's
+    /// token budget): the scatter and gather grids stop there. The
+    /// all-gathers carry every owner's segments in one call, so their grids
+    /// run to `ranks * max_chunk_tokens` rows.
     pub fn new(gpu_name: &str, ranks: u32, hidden: u32, max_chunk_tokens: u32) -> Self {
         let rows = |direction| RowScatterGatherKernelConfig {
             backends: NCCL_BACKENDS.to_vec(),
@@ -87,10 +89,10 @@ impl DsaCpExchangeConfig {
         Self {
             scatter: rows(RowScatterGatherDirection::Scatter),
             gather: rows(RowScatterGatherDirection::Gather),
-            latent: all_gather(LATENT_ROW_VALUES, max_chunk_tokens),
+            latent: all_gather(LATENT_ROW_VALUES, ranks * max_chunk_tokens),
             indexer: all_gather(
                 INDEXER_ROW_VALUES,
-                max_chunk_tokens / INDEXER_TOKENS_PER_ENTRY,
+                ranks * max_chunk_tokens / INDEXER_TOKENS_PER_ENTRY,
             ),
             broadcast: NcclBroadcastKernelConfig {
                 backends: NCCL_BACKENDS.to_vec(),
