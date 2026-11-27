@@ -2208,6 +2208,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
         draft_qk_norm_rope_kv_write,
         draft_conv_residual_norm,
         dsa_context_parallel,
+        layer_context_parallel,
     } = sel
     else {
         bail!("{sel:?} is not glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2");
@@ -2309,6 +2310,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     parallel.moe_input_copy = *moe_input_copy;
     parallel.moe_combine_add_in_mhc_post = *moe_combine_add_in_mhc_post;
     parallel.dsa_context_parallel = *dsa_context_parallel;
+    parallel.layer_context_parallel = *layer_context_parallel;
     let mut configs =
         glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &demand)
             .context("expanding GLM-5.3-Flash DP-attention/EP architecture configs")?;
@@ -2423,6 +2425,7 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         indexer_max_logits_mb: *indexer_max_logits_mb,
         draft_tokens: *draft_tokens,
         dsa_context_parallel: false,
+        layer_context_parallel: false,
     };
     let decode =
         glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(&decode_sel, gpu, name, bridge)

@@ -278,7 +278,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
             (
                 kv_store.with_dsa_cp_copy(&facts.copy_layout),
                 admission.with_dsa_cp(dsa_cp),
-                execution.with_dsa_cp_split(dsa_cp.split),
+                execution.with_dsa_cp_split(dsa_cp.split, dsa_cp.scope),
             )
         }
     };

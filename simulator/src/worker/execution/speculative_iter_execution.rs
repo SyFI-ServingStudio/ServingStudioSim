@@ -24,8 +24,8 @@
 use std::sync::Arc;
 
 use crate::arch::contract::{
-    DsaCpChunk, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
-    SpeculativeUnifiedModel,
+    DsaCpChunk, DsaCpScope, SpeculativeArchGroupInput, SpeculativeArchInput,
+    SpeculativeDecodeInput, SpeculativeUnifiedModel,
 };
 use crate::common::{DecodingStrategy, SharedRequests, Time};
 use crate::worker::admission::speculative_accepted_length;
@@ -51,6 +51,8 @@ pub struct SpeculativeIterExecution<M: SpeculativeUnifiedModel> {
     /// How a DSA context-parallel chunk splits over the ranks; `None` when
     /// the worker runs none.
     dsa_cp_split: Option<DsaCpSplit>,
+    /// What of such a chunk runs on the segments' ranks.
+    dsa_cp_scope: DsaCpScope,
 }
 
 impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
@@ -71,17 +73,24 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
             draft_tokens,
             acceptance_seed,
             dsa_cp_split: None,
+            dsa_cp_scope: DsaCpScope::Dsa,
         }
     }
 
-    /// Split the plan's DSA context-parallel chunks with `split`; the model
-    /// must run DSA context parallel.
-    pub(crate) fn with_dsa_cp_split(mut self, split: DsaCpSplit) -> Self {
+    /// Split the plan's DSA context-parallel chunks with `split` and run
+    /// `scope` of each on its segments' ranks; the model must run DSA context
+    /// parallel, and price `scope`.
+    pub(crate) fn with_dsa_cp_split(mut self, split: DsaCpSplit, scope: DsaCpScope) -> Self {
+        let facts = self
+            .model
+            .dsa_context_parallel()
+            .expect("DSA context parallel needs an arch compiled with dsa_context_parallel");
         assert!(
-            self.model.dsa_context_parallel().is_some(),
-            "DSA context parallel needs an arch compiled with dsa_context_parallel"
+            scope != DsaCpScope::Layer || facts.layer_scope,
+            "dsa_cp_scope: layer needs an arch compiled with layer_context_parallel: true"
         );
         self.dsa_cp_split = Some(split);
+        self.dsa_cp_scope = scope;
         self
     }
 
@@ -297,6 +306,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                 pair_index,
                 segments,
                 broadcast_prefix_tokens,
+                scope: self.dsa_cp_scope,
             });
         }
     }

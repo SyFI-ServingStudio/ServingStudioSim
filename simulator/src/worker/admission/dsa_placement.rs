@@ -92,6 +92,8 @@ pub struct DsaCpConfig {
     pub broadcast: DsaCpBroadcast,
     /// Charge (and fit-check) the other ranks' DSA copies.
     pub charge_copies: bool,
+    /// What of a context-parallel chunk runs on the segments' ranks.
+    pub scope: crate::arch::DsaCpScope,
 }
 
 pub(crate) struct DsaPlacement {
@@ -272,6 +274,7 @@ mod tests {
             small_max_iterations: 0,
             broadcast: DsaCpBroadcast::PerRequest,
             charge_copies: true,
+            scope: crate::arch::DsaCpScope::Dsa,
         }
     }
 

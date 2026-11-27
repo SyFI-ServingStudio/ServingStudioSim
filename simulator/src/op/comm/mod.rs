@@ -2,6 +2,7 @@
 
 mod dsa_cp_exchange;
 mod fixed_exchange;
+mod kda_cp_exchange;
 mod tp_all_reduce_rms_norm;
 
 pub use dsa_cp_exchange::{
@@ -10,4 +11,5 @@ pub use dsa_cp_exchange::{
 pub use fixed_exchange::{
     FixedExpertExchange, FixedExpertExchangeConfig, GroupGatherScatter, GroupGatherScatterConfig,
 };
+pub use kda_cp_exchange::{KdaCpExchangeConfig, KdaCpLayerExchange, KdaCpTraffic};
 pub use tp_all_reduce_rms_norm::{TpAllReduceRmsNormConfig, TpAllReduceRmsNormOp};

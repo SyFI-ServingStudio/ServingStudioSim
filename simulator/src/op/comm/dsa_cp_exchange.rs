@@ -119,8 +119,10 @@ pub struct DsaCpTraffic {
 }
 
 impl DsaCpTraffic {
+    /// No context-parallel chunk this step (every chunk's segments write
+    /// new latent rows; only a DSA-scope chunk has `owner_peer_rows`).
     pub fn is_empty(&self) -> bool {
-        self.owner_peer_rows.is_empty()
+        self.latent_rows.iter().all(|&rows| rows == 0)
     }
 }
 

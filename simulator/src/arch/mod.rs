@@ -53,8 +53,8 @@ pub mod qwen3_vllm_moe_dp_attn_ep_ffn;
 
 pub use config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 pub use contract::{
-    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, DsaCpChunk, DsaCpFacts, DsaCpSegment,
-    FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel, PhaseSwitchKvLayout,
+    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, DsaCpChunk, DsaCpFacts, DsaCpScope,
+    DsaCpSegment, FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel, PhaseSwitchKvLayout,
     SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };

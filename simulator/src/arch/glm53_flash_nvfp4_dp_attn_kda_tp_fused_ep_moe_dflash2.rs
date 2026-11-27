@@ -154,6 +154,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         indexer_max_logits_mb,
         draft_tokens,
         dsa_context_parallel,
+        layer_context_parallel,
     } = sel
     else {
         bail!("{sel:?} is not {ARCH_TAG}");
@@ -199,6 +200,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         draft_qk_norm_rope_kv_write: true,
         draft_conv_residual_norm: true,
         dsa_context_parallel: *dsa_context_parallel,
+        layer_context_parallel: *layer_context_parallel,
     })
 }
 

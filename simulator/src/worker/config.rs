@@ -1122,6 +1122,13 @@ pub struct DsaCpSpec {
     /// Charge the other ranks' DSA copies (default `true`).
     #[serde(default)]
     dsa_cp_charge_copies: Option<bool>,
+    /// `dsa` (default): only a chunk's DSA attention runs on the segments'
+    /// ranks; `layer`: every sublayer does (rows, KDA with a state exchange,
+    /// MoE tokens), the logits row staying with the owner. `layer` needs an
+    /// arch compiled with `layer_context_parallel: true`.
+    #[serde(default)]
+    #[param(string, default = "dsa", choices = DSA_CP_SCOPE_CHOICES)]
+    dsa_cp_scope: crate::arch::DsaCpScope,
 }
 
 /// See [`DsaCpSpec::dsa_cp`].
@@ -1138,6 +1145,7 @@ const DSA_CP_CHOICES: [&str; 3] = ["off", "cp8_even", "cp8_waterfill"];
 const DSA_CP_DECODE_CHOICES: [&str; 2] = ["mixed", "dedicated"];
 const DSA_CP_SMALL_CHOICES: [&str; 2] = ["immediate", "delay_to_cp"];
 const DSA_CP_BROADCAST_CHOICES: [&str; 2] = ["per_request", "per_chunk"];
+const DSA_CP_SCOPE_CHOICES: [&str; 2] = ["dsa", "layer"];
 
 impl DsaCpSpec {
     /// The resolved knobs, `None` when off; `owner` names the worker in errors.
@@ -1172,6 +1180,7 @@ impl DsaCpSpec {
             small_max_iterations,
             broadcast: self.dsa_cp_broadcast,
             charge_copies: self.dsa_cp_charge_copies.unwrap_or(true),
+            scope: self.dsa_cp_scope,
         }))
     }
 }
@@ -2914,6 +2923,13 @@ mod tests {
         assert_eq!(config.small_max_iterations, 4);
         assert_eq!(config.broadcast, DsaCpBroadcast::PerChunk);
         assert!(!config.charge_copies);
+        // The scope defaults to DSA only (existing presets keep their shape).
+        assert_eq!(config.scope, crate::arch::DsaCpScope::Dsa);
+        let layer = spec("dsa_cp: cp8_even\ndsa_cp_threshold_append: 1\ndsa_cp_scope: layer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(layer.scope, crate::arch::DsaCpScope::Layer);
+        assert!(serde_yaml::from_str::<DsaCpSpec>("dsa_cp_scope: ffn").is_err());
         assert!(
             spec("dsa_cp: cp8_even\ndsa_cp_threshold_append: 1\ndsa_cp_small: delay_to_cp")
                 .is_err()

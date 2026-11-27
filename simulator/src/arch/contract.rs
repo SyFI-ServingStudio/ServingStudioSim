@@ -410,8 +410,7 @@ pub struct SpeculativeArchInput {
 
 /// One prefill chunk whose DSA layers run context-parallel over the
 /// attention DP ranks. The chunk stays in its owner group's
-/// `prefill_chunk_pairs` (KDA, rows, logits and MoE tokens stay on the
-/// owner); only its DSA attention moves to `segments`.
+/// `prefill_chunk_pairs`; `scope` says what moves to `segments`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DsaCpChunk {
     /// The attention DP rank (group) that owns the request.
@@ -425,6 +424,23 @@ pub struct DsaCpChunk {
     /// Prefix KV tokens (every DSA layer) the owner broadcasts to the other
     /// ranks ahead of this chunk; 0 when they already hold it.
     pub broadcast_prefix_tokens: u32,
+    pub scope: DsaCpScope,
+}
+
+/// What of a [`DsaCpChunk`] runs on its segments' ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsaCpScope {
+    /// Only the DSA attention: KDA, rows (mHC, FFN), logits and MoE tokens
+    /// stay on the owner, which scatters the hidden rows to the segments and
+    /// gathers the attention output back in each DSA layer.
+    #[default]
+    Dsa,
+    /// Every sublayer: each segment's tokens are rows of its rank (mHC, FFN,
+    /// MoE dispatch), its KDA layers run the segment and exchange the
+    /// segments' states, and only the request's logits row stays with the
+    /// owner. Needs [`DsaCpFacts::layer_scope`].
+    Layer,
 }
 
 /// One rank's slice of a [`DsaCpChunk`].
@@ -446,6 +462,8 @@ pub struct DsaCpFacts {
     pub copy_layout: KvCacheLayout,
     /// Attention DP ranks a CP chunk spans (all of them).
     pub ranks: u16,
+    /// The model also prices [`DsaCpScope::Layer`] chunks.
+    pub layer_scope: bool,
 }
 
 /// What a phase-switched server's KV store charges beyond the owner layout
