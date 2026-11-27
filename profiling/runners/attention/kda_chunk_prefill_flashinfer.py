@@ -4,14 +4,21 @@ This runner only allocates tensors, times one public call, and returns
 metrics. DB writes, subprocess selection and registry routing live in L1b.
 
 It times ``flashinfer.kda.recurrent_kda`` with an explicit ``backend=``, made
-the way vLLM's ``_flashinfer_kda_prefill`` makes it
-(``vllm/models/kimi_k3/nvidia/kda.py``, vLLM PR #55364), on the same operands
-as the ``vllm_triton`` runner:
+on the operands the served engines produce on B200. The persistent kernel is
+the one SSEngine runs (``pp-impl/ssengine/model/pp_patch.py``, which calls its
+``fwd`` with a host-built plan). vLLM's GLM-5.3-Flash KDA prefill
+(``vllm/models/glm5next/common/kda.py``, upstream db7b1a98) produces the same
+q/k/v layout but defaults to FlashKDA; its opt-in FlashInfer path calls
+``backend="cute-dsl"``, a different kernel (it passes ``ssm_state_indices``,
+which the persistent backend rejects). These rows do not price vLLM's kernel.
 
-- q/k/v are row-strided ``[1,T,H,K]`` views into one ``[T, 3*H*K]`` buffer.
-  Both selected backends require dense q/k/v, so the call's own
-  ``.contiguous()`` copies are three real launches inside the time, as they
-  are for ``vllm_triton``.
+- q/k/v are dense ``[1,T,H,K]`` planes of one ``[3, T, H*K]`` buffer, as the
+  short conv writes them (vLLM ``causal_conv1d_planar``, the SM10x default;
+  SSEngine ``kda_conv.conv_qkv``). The call's ``.contiguous()`` is then a
+  no-op, so no q/k/v copy launch is in the time. (The older vLLM path sliced
+  q/k/v out of one ``[T, 3*H*K]`` buffer and paid three strided copies, about
+  half of the call at H=64; vLLM still takes it only when the planar conv
+  does not pay off, i.e. few prefill tokens.)
 - ``g`` is the raw bf16 gate projection ``[1,T,H,K]``; the gate
   ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`` is computed in-kernel
   (``use_gate_in_kernel=True``).
@@ -32,7 +39,7 @@ backends here reject ``seq_order`` and schedule sequences themselves, so it is
 not passed.
 
 Timing is the CUPTI sum over every launch of one call (``kernel_name=None``):
-the three copies plus the backend's own kernels. Each eager call also reads
+the backend's own kernels. Each eager call also reads
 ``cu_seqlens`` back to the host to build or check its work plan; that sync is
 host time and not in the row. See ``profiling/kernels/kda_chunk_prefill.py``
 for the per-backend launch lists.
@@ -150,6 +157,12 @@ def validate_args(
 def build_operands(torch: Any, shape: KdaChunkPrefillShape, *, device: Any) -> _Operands:
     """The vllm_triton operands, with beta as raw bf16 logits and a fixed output."""
     base = _layout.build_operands(torch, shape, device=device)
+    # Dense q/k/v planes [3, T, H*K] (the served short conv's output), same values.
+    projection = shape.num_heads * shape.head_dim
+    planes = base.qkv.view(shape.num_tokens, 3, projection).transpose(0, 1).contiguous()
+    q, k, v = (
+        planes[i].view(1, shape.num_tokens, shape.num_heads, shape.head_dim) for i in range(3)
+    )
     generator = torch.Generator(device=device).manual_seed(43)
     beta_logit = torch.randn(
         1, shape.num_tokens, shape.num_heads, generator=generator, device=device
@@ -158,10 +171,10 @@ def build_operands(torch: Any, shape: KdaChunkPrefillShape, *, device: Any) -> _
         1, shape.num_tokens, shape.num_heads, shape.head_dim, dtype=torch.bfloat16, device=device
     )
     return _Operands(
-        qkv=base.qkv,
-        q=base.q,
-        k=base.k,
-        v=base.v,
+        qkv=planes,
+        q=q,
+        k=k,
+        v=v,
         g=base.raw_g,
         beta_logit=beta_logit,
         a_log=base.a_log.reshape(shape.num_heads),
