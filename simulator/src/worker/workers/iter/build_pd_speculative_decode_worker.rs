@@ -51,6 +51,10 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
             "ignoring prefill_delayer / prefill_max_requests on a PD decode pool (no prefill)"
         );
     }
+    assert!(
+        config.dsa_cp.is_none(),
+        "dsa_cp places prefill chunks; a PD decode pool runs no prefill"
+    );
     let parts = speculative_parts(
         id,
         pool_tag,

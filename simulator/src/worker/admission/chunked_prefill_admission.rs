@@ -62,12 +62,15 @@ use crate::worker::shared::back_stash::{BackEntry, BackStash};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
+use super::dsa_placement::{DsaCpConfig, DsaPlacement};
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
 use super::phase_switch::{DecodeStarvation, PhaseSwitchConfig, TpPrefill};
 use super::policy::{ForceSchedule, QueueAccess, Queued};
-use super::prefill_delayer::{PrefillDelayer, RankFacts, RankOutcome};
+use super::prefill_delayer::{
+    FreshStop, PrefillDelayer, PrefillableWhy, RankDiag, RankFacts, RankOutcome,
+};
 use super::prefill_rank::{PrefillRank, Rank};
 use super::read_wait::ReadWait;
 use super::request_ingress::{Inbound, LocalIngress, RequestIngress};
@@ -159,6 +162,10 @@ pub struct ChunkedPrefillAdmission<
     fresh_admits: Vec<u32>,
     /// Iterations formed so far (the delayer log's `iteration`).
     formed_iterations: u64,
+    /// Per partition: the delayer's per-rank diagnostics for the formation
+    /// in progress; empty unless the delayer logs. Written only, never read
+    /// back into a decision.
+    rank_diag: Vec<RankDiag>,
     /// Shared prefill budget and decode-starvation bound.
     phase_switch: PhaseSwitchConfig,
     /// Prefill iterations live decode has waited through.
@@ -167,6 +174,8 @@ pub struct ChunkedPrefillAdmission<
     /// gathers (a phase-switched store); `None`: each prompt prefills on its
     /// partition.
     tp: Option<TpPrefill>,
+    /// DSA context-parallel placement; `None`: every chunk runs on its owner.
+    dsa_cp: Option<DsaPlacement>,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -275,9 +284,11 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             prefill_max_requests: None,
             fresh_admits: Vec::new(),
             formed_iterations: 0,
+            rank_diag: Vec::new(),
             phase_switch: PhaseSwitchConfig::default(),
             starvation: DecodeStarvation::default(),
             tp: None,
+            dsa_cp: None,
         }
     }
 
@@ -313,14 +324,27 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             prefill_max_requests: self.prefill_max_requests,
             fresh_admits: self.fresh_admits,
             formed_iterations: self.formed_iterations,
+            rank_diag: self.rank_diag,
             phase_switch: self.phase_switch,
             starvation: self.starvation,
             tp: self.tp,
+            dsa_cp: self.dsa_cp,
         }
     }
 }
 
 impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, I> {
+    /// Run the DSA layers of long prefill chunks context-parallel over every
+    /// partition ([`DsaPlacement`]).
+    pub(crate) fn with_dsa_cp(mut self, config: DsaCpConfig) -> Self {
+        assert!(
+            self.tp.is_none(),
+            "DSA context parallel and TP prefill exclude each other"
+        );
+        self.dsa_cp = Some(DsaPlacement::new(config));
+        self
+    }
+
     /// Batch the back pass of a bounded-replay arch through `stash`.
     pub(crate) fn with_back_stash(mut self, stash: BackStash) -> Self {
         self.back = Some(BackBatching {
@@ -523,8 +547,10 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     }
 
     /// The delayer's per-rank facts for this formation. A partition is
-    /// prefillable with a started prompt (its chunk runs whatever the
-    /// verdict) or when [`Self::fresh_head_admissible`].
+    /// prefillable only when it will get prefill tokens this formation
+    /// ([`Self::prefillable_now`]): a started prompt whose next chunk runs
+    /// (whatever the verdict), or a fresh head admission would take. A head
+    /// only pending behind a tier read, or still loading, does not count.
     fn delayer_facts<K: TieredPrefixKv>(
         &mut self,
         kv_store: &K,
@@ -537,19 +563,18 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     {
         (0..budgets.len())
             .map(|partition| {
-                let prefillable = !self.started_prefills[partition].is_empty()
-                    || self.fresh_head_admissible(
-                        kv_store,
-                        partition as u16,
-                        budgets[partition],
-                        admits,
-                        future_decode_slots.map(|slots| slots[partition]),
-                    );
+                let why = self.prefillable_now(
+                    kv_store,
+                    partition as u16,
+                    budgets[partition],
+                    admits,
+                    future_decode_slots.map(|slots| slots[partition]),
+                );
                 let waiting = u32::try_from(self.partition_policies[partition].0.len())
                     .expect("pending queue exceeds u32")
                     + self.reads.landed_len(partition as u16) as u32;
-                RankFacts {
-                    prefillable,
+                let facts = RankFacts {
+                    prefillable: why.is_some(),
                     token_usage: kv_store.kv_usage(partition as u16),
                     running: kv_store.live_decode_count(partition as u16),
                     max_prefill_bs: self
@@ -558,16 +583,73 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                         .expect("facts for a delayer")
                         .max_prefill_bs(partition),
                     waiting,
+                };
+                if let Some(diag) = self.rank_diag.get_mut(partition) {
+                    diag.why = why;
+                    diag.waiting = facts.waiting;
+                    diag.running = facts.running;
                 }
+                facts
             })
             .collect()
     }
 
-    /// Whether `partition`'s fresh-admission pass would admit its head now:
-    /// a read-only probe of `admit_fresh_prompts`' checks, in order. A head
-    /// whose read has landed counts (its footprint is held); one that needs
-    /// a tier read counts when its hold fits (or, staged, its loading area
-    /// has room); the read-wait bound is not probed.
+    /// Whether `partition` gets prefill tokens this formation, and by which
+    /// check (`None`: it gets none): a read-only probe of what
+    /// `fill_prefill` will do. A started prompt counts when its next chunk
+    /// is non-empty within the budget (`schedule_started_chunk`); otherwise
+    /// the fresh head counts when `admit_fresh_prompts` would admit it.
+    fn prefillable_now<K: TieredPrefixKv>(
+        &mut self,
+        kv_store: &K,
+        partition: u16,
+        budget: u32,
+        admits: bool,
+        future_decode_slots: Option<u32>,
+    ) -> Option<PrefillableWhy>
+    where
+        D: DecodeCompletion<K>,
+    {
+        let started_runs = self.started_prefills[usize::from(partition)]
+            .iter()
+            .any(|candidate| {
+                self.tp
+                    .as_ref()
+                    .is_none_or(|tp| tp.has_pulled(candidate.request_id))
+                    && self.started_chunk_tokens(kv_store, candidate, budget) > 0
+            });
+        if started_runs {
+            return Some(PrefillableWhy::Started);
+        }
+        self.fresh_head_admissible(kv_store, partition, budget, admits, future_decode_slots)
+    }
+
+    /// Test hook: [`Self::prefillable_now`] on an admitting step with no
+    /// verify-window limit, as the delayer log names its reason.
+    #[cfg(test)]
+    pub(crate) fn probe_prefillable<K: TieredPrefixKv>(
+        &mut self,
+        kv_store: &K,
+        partition: u16,
+        budget: u32,
+    ) -> Option<&'static str>
+    where
+        D: DecodeCompletion<K>,
+    {
+        self.prefillable_now(kv_store, partition, budget, true, None)
+            .map(PrefillableWhy::as_str)
+    }
+
+    /// Whether `partition`'s fresh-admission pass would admit its head now,
+    /// and by which check (`None`: it would not): a read-only probe of
+    /// `admit_fresh_prompts`' checks, in order, through the same footprint
+    /// and fit helpers. A landed read not yet put back is judged as
+    /// `restore_landed_read` would leave it: its read hold released, its
+    /// whole footprint to fit (a staged read holds only what it lands). A
+    /// head that needs a tier read, or whose session is still scattering,
+    /// gets no token this pass however soon its read could start, and the
+    /// probe does not look past it. The read-wait bound and a TP prompt's
+    /// final-chunk owner binding are not probed.
     fn fresh_head_admissible<K: TieredPrefixKv>(
         &mut self,
         kv_store: &K,
@@ -575,42 +657,42 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         budget: u32,
         admits: bool,
         future_decode_slots: Option<u32>,
-    ) -> bool
+    ) -> Option<PrefillableWhy>
     where
         D: DecodeCompletion<K>,
     {
         if !admits || budget <= self.drafting_slots {
-            return false;
+            return None;
         }
         let (policy, policy_context) = &mut self.partition_policies[usize::from(partition)];
-        let Some((source, candidate)) = self.reads.peek(
+        let (source, candidate) = self.reads.peek(
             partition,
             policy,
             policy_context,
             kv_store,
             QueueAccess::All,
-        ) else {
-            return false;
-        };
-        if source == FreshSource::Landed {
-            return true;
-        }
-        if let Some(read) = kv_store.plan_tier_read(
-            partition,
-            candidate.request_id,
-            candidate.fresh_prompt_tokens,
-            candidate.remaining_output_tokens,
-            candidate.session_input,
-            Time::ZERO,
-        ) {
-            return if kv_store.stages_tier_reads() {
-                kv_store.has_loading_room(partition, &read)
-            } else {
-                kv_store.fits(partition, &read.hold)
-            };
+        )?;
+        // `at_head`: a landed read not yet restored is admitted after its
+        // restore; any other head goes on only if its context is in HBM.
+        let release_read =
+            source == FreshSource::Landed && !self.reads.landed_head_restored(partition);
+        if !release_read
+            && (kv_store.session_context_scattering(candidate.session_input)
+                || kv_store
+                    .plan_tier_read(
+                        partition,
+                        candidate.request_id,
+                        candidate.fresh_prompt_tokens,
+                        candidate.remaining_output_tokens,
+                        candidate.session_input,
+                        Time::ZERO,
+                    )
+                    .is_some())
+        {
+            return None;
         }
         if candidate.remaining_output_tokens > 1 && future_decode_slots == Some(0) {
-            return false;
+            return None;
         }
         let resolved_prefill = kv_store.preview_prefill_context(
             partition,
@@ -624,35 +706,112 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             self.max_batch_tokens,
         ) == 0
         {
-            return false;
+            return None;
         }
+        let footprint = self.admission_footprint(kv_store, &candidate, resolved_prefill);
+        if !self.admission_fits(
+            kv_store,
+            partition,
+            &candidate,
+            resolved_prefill,
+            &footprint,
+            release_read,
+        ) {
+            return None;
+        }
+        Some(match source {
+            FreshSource::Landed => PrefillableWhy::Landed,
+            FreshSource::Queued(_) => PrefillableWhy::FreshFits,
+        })
+    }
+
+    /// The KV footprint fresh admission reserves for `candidate`.
+    fn admission_footprint<K: TieredPrefixKv>(
+        &self,
+        kv_store: &K,
+        candidate: &AdmissionCandidate,
+        resolved_prefill: ResolvedPrefillContext,
+    ) -> K::Footprint {
         match self.bounded_config() {
-            None => kv_store.fits(
-                partition,
-                &kv_store.footprint(
-                    candidate.request_id,
-                    resolved_prefill.post_prefill_context_tokens(),
-                    candidate.remaining_output_tokens,
-                ),
+            None => kv_store.footprint(
+                candidate.request_id,
+                resolved_prefill.post_prefill_context_tokens(),
+                candidate.remaining_output_tokens,
             ),
-            Some(config) => kv_store.fits_bounded_future(
-                partition,
-                &kv_store.bounded_future_footprint(
-                    candidate.request_id,
-                    resolved_prefill.post_prefill_context_tokens(),
-                    candidate.remaining_output_tokens,
-                    config.max_future_tokens,
-                    config.page_size,
-                ),
+            Some(config) => kv_store.bounded_future_footprint(
+                candidate.request_id,
+                resolved_prefill.post_prefill_context_tokens(),
+                candidate.remaining_output_tokens,
                 config.max_future_tokens,
-                self.current_new_token_ratio,
-                if self.batch_policy.mixes() {
+                config.page_size,
+            ),
+        }
+    }
+
+    /// Fresh admission's KV check of `footprint` on `partition`.
+    /// `release_read`: judge it as if `candidate`'s landed read hold were
+    /// already released (the delayer's probe, before `restore_landed_read`).
+    fn admission_fits<K: TieredPrefixKv>(
+        &self,
+        kv_store: &K,
+        partition: u16,
+        candidate: &AdmissionCandidate,
+        resolved_prefill: ResolvedPrefillContext,
+        footprint: &K::Footprint,
+        release_read: bool,
+    ) -> bool
+    where
+        D: DecodeCompletion<K>,
+    {
+        let request = candidate.request_id;
+        match self.bounded_config() {
+            None if self.tp.is_some() => {
+                kv_store.tp_admit_fits(resolved_prefill.post_prefill_context_tokens(), footprint)
+            }
+            None if release_read => kv_store.fits_releasing_read(partition, request, footprint),
+            None => kv_store.fits(partition, footprint),
+            Some(config) => {
+                let decode_step_tokens = if self.batch_policy.mixes() {
                     self.decode_completion.query_tokens_per_request()
                 } else {
                     0
-                },
-            ),
+                };
+                if release_read {
+                    kv_store.fits_bounded_future_releasing_read(
+                        partition,
+                        request,
+                        footprint,
+                        config.max_future_tokens,
+                        self.current_new_token_ratio,
+                        decode_step_tokens,
+                    )
+                } else {
+                    kv_store.fits_bounded_future(
+                        partition,
+                        footprint,
+                        config.max_future_tokens,
+                        self.current_new_token_ratio,
+                        decode_step_tokens,
+                    )
+                }
+            }
         }
+    }
+
+    /// The tokens of `candidate`'s next chunk within `budget`, a started
+    /// prompt's chunk as `schedule_started_chunk` sizes it.
+    fn started_chunk_tokens<K: ChunkedPrefillKv>(
+        &self,
+        kv_store: &K,
+        candidate: &AdmissionCandidate,
+        budget: u32,
+    ) -> u32 {
+        self.budget.chunk_tokens(
+            kv_store.resolved_prefill_context(candidate.request_id),
+            budget.saturating_sub(self.drafting_slots),
+            self.chunk_end_alignment,
+            self.max_batch_tokens,
+        )
     }
 
     /// Keep each session on the partition of its last request, as a router
@@ -1075,13 +1234,14 @@ where
         gate: FreshGate,
     ) -> Admitted {
         let mut finished = 0;
-        let bounded_config = self.bounded_config();
-        let mixes_prefill_with_decode = self.batch_policy.mixes();
-        let query_width = self.decode_completion.query_tokens_per_request();
         let drafting_slots = self.drafting_slots;
         let partition_index = usize::from(partition);
         let mut remaining_budget = budget;
         let mut passed_over = Vec::new();
+        // Diagnostics only (the delayer's per-rank log): reads started, heads
+        // passed over, and the check that ends the loop.
+        let reading_before = self.reads.reading();
+        let mut stop = None;
         // A delayed pass starts no staged read either.
         if kv_store.stages_tier_reads()
             && gate.queues.takes_pending()
@@ -1103,12 +1263,14 @@ where
                 .max_prompts
                 .is_some_and(|prompts| admitted_prompts >= prompts)
             {
+                stop = Some(FreshStop::MaxPrompts);
                 break;
             }
             if self
                 .prefill_max_requests
                 .is_some_and(|cap| self.fresh_admits[partition_index] >= cap)
             {
+                stop = Some(FreshStop::MaxPrompts);
                 break;
             }
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
@@ -1116,6 +1278,7 @@ where
                 self.reads
                     .peek(partition, policy, policy_context, kv_store, gate.queues)
             else {
+                stop = Some(FreshStop::QueueEmpty);
                 break;
             };
             match self.reads.at_head(
@@ -1131,9 +1294,13 @@ where
             ) {
                 AtHead::Admit => {}
                 AtHead::Moved => continue,
-                AtHead::Stop => break,
+                AtHead::Stop => {
+                    stop = Some(FreshStop::ReadBlocked);
+                    break;
+                }
             }
             if candidate.remaining_output_tokens > 1 && step.future_decode_slots == Some(0) {
+                stop = Some(FreshStop::DecodeSlots);
                 break;
             }
             let resolved_prefill = kv_store.preview_prefill_context(
@@ -1151,6 +1318,7 @@ where
                 resolved_prefill.remaining_prefill_tokens(),
                 head_rank,
             ) {
+                stop = Some(FreshStop::OrderGate);
                 break;
             }
             // A fresh prompt whose first chunk cannot end on a checkpoint
@@ -1170,41 +1338,23 @@ where
                     head_rank,
                 )
             {
+                stop = Some(FreshStop::ChunkZero);
                 break;
             }
-            let footprint = match bounded_config {
-                None => kv_store.footprint(
-                    candidate.request_id,
-                    resolved_prefill.post_prefill_context_tokens(),
-                    candidate.remaining_output_tokens,
-                ),
-                Some(config) => kv_store.bounded_future_footprint(
-                    candidate.request_id,
-                    resolved_prefill.post_prefill_context_tokens(),
-                    candidate.remaining_output_tokens,
-                    config.max_future_tokens,
-                    config.page_size,
-                ),
-            };
-            let fits = match bounded_config {
-                None if self.tp.is_some() => kv_store
-                    .tp_admit_fits(resolved_prefill.post_prefill_context_tokens(), &footprint),
-                None => kv_store.fits(partition, &footprint),
-                Some(config) => kv_store.fits_bounded_future(
-                    partition,
-                    &footprint,
-                    config.max_future_tokens,
-                    self.current_new_token_ratio,
-                    if mixes_prefill_with_decode {
-                        query_width
-                    } else {
-                        0
-                    },
-                ),
-            };
+            let footprint = self.admission_footprint(kv_store, &candidate, resolved_prefill);
+            let fits = self.admission_fits(
+                kv_store,
+                partition,
+                &candidate,
+                resolved_prefill,
+                &footprint,
+                false,
+            );
             if !fits {
+                stop = Some(FreshStop::KvFit);
                 break;
             }
+            let (policy, policy_context) = &mut self.partition_policies[partition_index];
             self.reads
                 .take(partition, policy, policy_context, source, candidate);
             if let Some(count) = self.fresh_admits.get_mut(partition_index) {
@@ -1270,6 +1420,9 @@ where
                 }
             }
             kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
+            if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+                dsa_cp.note_scheduled(chunk_partition, candidate);
+            }
             remaining_budget -= chunk_tokens + drafting_slots;
             admitted_prompts += 1;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
@@ -1277,6 +1430,20 @@ where
             } else {
                 finished += 1;
             }
+        }
+        if let Some(diag) = self.rank_diag.get_mut(partition_index) {
+            // The reads in flight only grow within one pass (landing happens
+            // before formation), so the growth is the reads started.
+            let started_reads = self.reads.reading().saturating_sub(reading_before);
+            diag.fresh_passes += 1;
+            diag.fresh_stop = Some(stop.unwrap_or(if step.admits {
+                FreshStop::Budget
+            } else {
+                FreshStop::Gated
+            }));
+            diag.reads_started += started_reads as u32;
+            diag.passed_over += passed_over.len() as u32;
+            diag.admitted += admitted_prompts;
         }
         let (policy, policy_context) = &mut self.partition_policies[partition_index];
         FreshReads::return_passed_over(policy, policy_context, passed_over);
@@ -1294,13 +1461,11 @@ where
         candidate: AdmissionCandidate,
         budget: u32,
     ) -> (u32, u32) {
-        let chunk_tokens = self.budget.chunk_tokens(
-            kv_store.resolved_prefill_context(candidate.request_id),
-            budget.saturating_sub(self.drafting_slots),
-            self.chunk_end_alignment,
-            self.max_batch_tokens,
-        );
+        let chunk_tokens = self.started_chunk_tokens(kv_store, &candidate, budget);
         if chunk_tokens == 0 {
+            if let Some(diag) = self.rank_diag.get_mut(usize::from(partition)) {
+                diag.started_unscheduled += 1;
+            }
             return (0, 0);
         }
         let mut chunk_partition = partition;
@@ -1327,6 +1492,9 @@ where
             }
         }
         kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.note_scheduled(chunk_partition, candidate);
+        }
         (chunk_tokens, chunk_tokens + self.drafting_slots)
     }
 }
@@ -1537,6 +1705,9 @@ where
         }
         self.started_prefills.resize_with(num_partitions, Vec::new);
         batch_plan.reset_decode_participation(num_partitions, true);
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.begin_formation(batch_plan);
+        }
         let has_live_decode = |kv_store: &K| {
             (0..num_partitions as u16).any(|partition| kv_store.has_live_decode(partition))
         };
@@ -1618,6 +1789,16 @@ where
         // rank admits.
         self.fresh_admits.clear();
         self.fresh_admits.resize(num_partitions, 0);
+        self.rank_diag.clear();
+        if self.delayer.as_ref().is_some_and(PrefillDelayer::logs) {
+            self.rank_diag = (0..num_partitions)
+                .map(|partition| RankDiag {
+                    started: self.started_prefills[partition].len() as u32,
+                    budget: remaining_budgets[partition],
+                    ..RankDiag::default()
+                })
+                .collect();
+        }
         // A starvation bound that tripped makes this pass decode-only:
         // neither started chunks nor fresh prompts run.
         let prefill_held = self.phase_switch.bounds_starvation()
@@ -1662,6 +1843,10 @@ where
                     now,
                 );
             }
+        }
+
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.place(kv_store, batch_plan, &mut self.started_prefills, now);
         }
 
         let mut had_prefill = false;
@@ -1725,8 +1910,31 @@ where
             let outcomes: Vec<RankOutcome> = (0..num_partitions as u16)
                 .map(|partition| {
                     let mut prefill_requests = 0;
-                    kv_store.visit_prefill_admits(partition, |_| prefill_requests += 1);
-                    RankOutcome { prefill_requests }
+                    let mut prefill_tokens = 0;
+                    let mut diag = RankDiag::default();
+                    if let Some(logged) = self.rank_diag.get(usize::from(partition)) {
+                        kv_store.visit_prefill_admits(partition, |request| {
+                            prefill_requests += 1;
+                            prefill_tokens +=
+                                kv_store.resolved_prefill_context(request).active_chunk().1;
+                        });
+                        diag = RankDiag {
+                            reading: self
+                                .reads
+                                .candidates(partition)
+                                .count()
+                                .saturating_sub(self.reads.landed_len(partition))
+                                as u32,
+                            ..*logged
+                        };
+                    } else {
+                        kv_store.visit_prefill_admits(partition, |_| prefill_requests += 1);
+                    }
+                    RankOutcome {
+                        prefill_requests,
+                        prefill_tokens,
+                        diag,
+                    }
                 })
                 .collect();
             let iteration = self.formed_iterations + u64::from(has_batch);
@@ -1820,6 +2028,13 @@ where
                     .resolved_prefill_context(request)
                     .remaining_prefill_tokens()
                     == 0;
+                if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+                    let ran_context_parallel = batch_plan
+                        .dsa_cp
+                        .iter()
+                        .any(|planned| planned.request == request);
+                    dsa_cp.complete_chunk(kv_store, request, ran_context_parallel, finished);
+                }
                 {
                     let mut store = context.requests.borrow_mut();
                     let record = &mut store[request];
@@ -1922,6 +2137,9 @@ where
         }
         if let Some(tp) = self.tp.as_mut() {
             tp.cancel(request);
+        }
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.forget(request);
         }
         for (policy, _) in &mut self.partition_policies {
             if policy.remove(request).is_some() {

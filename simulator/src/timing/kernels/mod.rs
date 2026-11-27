@@ -72,6 +72,7 @@ pub mod hc_gate_mix;
 pub mod indexed_row_copy;
 pub mod inv_rope_fp8_quant;
 pub mod kda_chunk_prefill;
+pub mod kda_cp_state_exchange;
 pub mod kda_recoverssm_commit;
 pub mod kda_recoverssm_conv_verify;
 pub mod kda_recoverssm_verify;
@@ -108,6 +109,7 @@ pub mod moe_topk_softplus_sqrt;
 pub mod mqa_logits_prefill_chunk;
 pub mod multi_add_rms_norm;
 pub mod mxfp4_marlin_moe_gemm;
+pub mod nccl_broadcast;
 pub mod nvfp4_fused_moe;
 pub mod nvfp4_quant;
 pub mod p2p_inter;
@@ -131,6 +133,7 @@ pub mod residual_rms_norm;
 pub mod rms_norm;
 pub mod rms_norm_mxfp8;
 pub mod row_all_gather;
+pub mod row_scatter_gather;
 pub mod rs_sconv_ag_residual_rms_norm;
 pub mod scaled_silu;
 pub mod sconv_qkvr_prep;
@@ -407,6 +410,10 @@ pub use kda_chunk_prefill::{
     KdaChunkPrefillKernel, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput,
     KdaChunkPrefillSpec,
 };
+pub use kda_cp_state_exchange::{
+    KdaCpStateExchangeKernel, KdaCpStateExchangeKernelConfig, KdaCpStateExchangeKernelInput,
+    KdaCpStateExchangeSpec,
+};
 pub use kda_recoverssm_commit::{
     KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput,
     KdaRecoverSSMCommitSpec,
@@ -514,6 +521,9 @@ pub use mxfp4_marlin_moe_gemm::{
     Mxfp4MarlinMoeFcRole, Mxfp4MarlinMoeGemmKernel, Mxfp4MarlinMoeGemmKernelConfig,
     Mxfp4MarlinMoeGemmKernelInput, Mxfp4MarlinMoeGemmSpec,
 };
+pub use nccl_broadcast::{
+    NcclBroadcastKernel, NcclBroadcastKernelConfig, NcclBroadcastKernelInput, NcclBroadcastSpec,
+};
 pub use nvfp4_fused_moe::{
     Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput, Nvfp4FusedMoeSpec,
 };
@@ -581,6 +591,10 @@ pub use rms_norm_mxfp8::{
     RmsNormMxfp8Kernel, RmsNormMxfp8KernelConfig, RmsNormMxfp8KernelInput, RmsNormMxfp8Spec,
 };
 pub use row_all_gather::{RowAllGatherKernel, RowAllGatherKernelConfig, RowAllGatherSpec};
+pub use row_scatter_gather::{
+    RowScatterGatherDirection, RowScatterGatherKernel, RowScatterGatherKernelConfig,
+    RowScatterGatherKernelInput, RowScatterGatherSpec,
+};
 pub use rs_sconv_ag_residual_rms_norm::{
     RsSconvAgResidualRmsNormKernel, RsSconvAgResidualRmsNormKernelConfig,
     RsSconvAgResidualRmsNormKernelInput, RsSconvAgResidualRmsNormSpec,

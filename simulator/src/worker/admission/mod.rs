@@ -7,16 +7,17 @@ use crate::worker::types::{DecodeWriteback, IterBatchPlan};
 
 mod chunked_prefill_admission;
 mod decode_completion;
+mod dsa_placement;
 mod external_decode;
 mod fresh_reads;
 mod fresh_request_slot_admission;
 mod local_prefill_decode_admission;
 mod microbatch_budget;
 mod pd_handoff;
+mod phase_switch;
 mod pipelined_chunked_prefill_admission;
 mod placement;
 mod policy;
-mod phase_switch;
 mod prefill_delayer;
 mod prefill_handoff_admission;
 mod prefill_rank;
@@ -31,10 +32,12 @@ pub(crate) use decode_completion::speculative_accepted_length;
 pub use decode_completion::{
     DecodeCompletion, SingleTokenDecodeCompletion, SpeculativeDecodeCompletion,
 };
+pub use dsa_placement::{DsaCpBroadcast, DsaCpConfig, DsaCpDecode, DsaCpSmall, DsaCpSplit};
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
 pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSplit};
 pub use pd_handoff::{LandedWriteback, PrefillHandoff};
+pub use phase_switch::PhaseSwitchConfig;
 pub use pipelined_chunked_prefill_admission::PipelinedChunkedPrefillAdmission;
 pub use placement::LoadBalance;
 pub(crate) use placement::PartitionLoad;
@@ -44,7 +47,6 @@ pub use policy::{
     PendingOrder, PendingOrderKind, PendingOrderPolicy, SessionStartOrder, ShortestJobFirst,
 };
 pub(crate) use prefill_delayer::PrefillDelayer;
-pub use phase_switch::PhaseSwitchConfig;
 pub use prefill_delayer::PrefillDelayerConfig;
 pub use prefill_handoff_admission::PrefillHandoffAdmission;
 pub use prefill_rank::{PrefillRank, SquareCost};

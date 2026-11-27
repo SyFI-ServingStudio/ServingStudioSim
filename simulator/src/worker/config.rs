@@ -1084,6 +1084,107 @@ pub struct PhaseSwitchSpec {
     retain_rebalance: crate::worker::kv::RetainRebalance,
 }
 
+/// DSA context-parallel prefill knobs of the `speculative` selector
+/// (`worker::admission::dsa_placement`). `dsa_cp: off` (the default)
+/// leaves every chunk on its owner and reads none of the others (so one sweep
+/// can hold the off point); `dsa_cp_small_max_iterations` is read only under
+/// `delay_to_cp`. Needs an
+/// arch compiled with `dsa_context_parallel: true`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, ParamStruct)]
+pub struct DsaCpSpec {
+    /// `off`, `cp8_even` (equal contiguous segments over the 8 attention DP
+    /// ranks) or `cp8_waterfill` (segments that level the ranks' DSA work).
+    #[serde(default)]
+    #[param(string, default = "off", choices = DSA_CP_CHOICES)]
+    dsa_cp: DsaCpKind,
+    /// A chunk runs context-parallel only when its append exceeds this many
+    /// tokens.
+    #[serde(default)]
+    dsa_cp_threshold_append: Option<u32>,
+    /// `mixed` (default): decode runs beside a context-parallel chunk;
+    /// `dedicated`: a step with one runs no decode.
+    #[serde(default)]
+    #[param(string, default = "mixed", choices = DSA_CP_DECODE_CHOICES)]
+    dsa_cp_decode: crate::worker::admission::DsaCpDecode,
+    /// `immediate` (default) or `delay_to_cp`: a step with no
+    /// context-parallel chunk takes back its small chunks.
+    #[serde(default)]
+    #[param(string, default = "immediate", choices = DSA_CP_SMALL_CHOICES)]
+    dsa_cp_small: crate::worker::admission::DsaCpSmall,
+    /// Under `delay_to_cp`: consecutive steps a small chunk may wait.
+    #[serde(default)]
+    dsa_cp_small_max_iterations: Option<u32>,
+    /// `per_request` (default): broadcast the prefix the ranks do not hold
+    /// yet; `per_chunk`: the whole prefix every chunk.
+    #[serde(default)]
+    #[param(string, default = "per_request", choices = DSA_CP_BROADCAST_CHOICES)]
+    dsa_cp_broadcast: crate::worker::admission::DsaCpBroadcast,
+    /// Charge the other ranks' DSA copies (default `true`).
+    #[serde(default)]
+    dsa_cp_charge_copies: Option<bool>,
+    /// `dsa` (default): only a chunk's DSA attention runs on the segments'
+    /// ranks; `layer`: every sublayer does (rows, KDA with a state exchange,
+    /// MoE tokens), the logits row staying with the owner. `layer` needs an
+    /// arch compiled with `layer_context_parallel: true`.
+    #[serde(default)]
+    #[param(string, default = "dsa", choices = DSA_CP_SCOPE_CHOICES)]
+    dsa_cp_scope: crate::arch::DsaCpScope,
+}
+
+/// See [`DsaCpSpec::dsa_cp`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsaCpKind {
+    #[default]
+    Off,
+    Cp8Even,
+    Cp8Waterfill,
+}
+
+const DSA_CP_CHOICES: [&str; 3] = ["off", "cp8_even", "cp8_waterfill"];
+const DSA_CP_DECODE_CHOICES: [&str; 2] = ["mixed", "dedicated"];
+const DSA_CP_SMALL_CHOICES: [&str; 2] = ["immediate", "delay_to_cp"];
+const DSA_CP_BROADCAST_CHOICES: [&str; 2] = ["per_request", "per_chunk"];
+const DSA_CP_SCOPE_CHOICES: [&str; 2] = ["dsa", "layer"];
+
+impl DsaCpSpec {
+    /// The resolved knobs, `None` when off; `owner` names the worker in errors.
+    pub(crate) fn resolve(
+        &self,
+        owner: &str,
+    ) -> Result<Option<crate::worker::admission::DsaCpConfig>> {
+        use crate::worker::admission::{DsaCpConfig, DsaCpSmall, DsaCpSplit};
+        let split = match self.dsa_cp {
+            DsaCpKind::Off => return Ok(None),
+            DsaCpKind::Cp8Even => DsaCpSplit::Even,
+            DsaCpKind::Cp8Waterfill => DsaCpSplit::WaterFill,
+        };
+        let threshold_append = self
+            .dsa_cp_threshold_append
+            .with_context(|| format!("{owner}: dsa_cp needs dsa_cp_threshold_append (tokens)"))?;
+        let small_max_iterations = match self.dsa_cp_small {
+            DsaCpSmall::Immediate => 0,
+            DsaCpSmall::DelayToCp => {
+                let n = self.dsa_cp_small_max_iterations.with_context(|| {
+                    format!("{owner}: dsa_cp_small: delay_to_cp needs dsa_cp_small_max_iterations")
+                })?;
+                ensure!(n > 0, "{owner}: dsa_cp_small_max_iterations must be > 0");
+                n
+            }
+        };
+        Ok(Some(DsaCpConfig {
+            split,
+            threshold_append,
+            decode: self.dsa_cp_decode,
+            small: self.dsa_cp_small,
+            small_max_iterations,
+            broadcast: self.dsa_cp_broadcast,
+            charge_copies: self.dsa_cp_charge_copies.unwrap_or(true),
+            scope: self.dsa_cp_scope,
+        }))
+    }
+}
+
 /// See [`PhaseSwitchSpec::prefill_budget_scope`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1721,6 +1822,9 @@ pub enum IterWorkerSel {
         /// [`PhaseSwitchSpec`].
         #[serde(flatten)]
         phase_switch: PhaseSwitchSpec,
+        /// DSA context-parallel prefill; see [`DsaCpSpec`].
+        #[serde(flatten)]
+        dsa_cp: DsaCpSpec,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -2052,6 +2156,7 @@ impl IterWorkerSel {
                 prefill_delayer,
                 phase_switch,
                 batch_policy,
+                dsa_cp,
                 ..
             } => {
                 (config.prefill_delayer, config.prefill_max_requests) =
@@ -2059,6 +2164,7 @@ impl IterWorkerSel {
                 config.phase_switch = phase_switch.resolve(owner, *batch_policy)?;
                 phase_switch.reject_retired_copy_keys(owner)?;
                 config.retain_rebalance = phase_switch.retain_rebalance;
+                config.dsa_cp = dsa_cp.resolve(owner)?;
             }
             _ => {}
         }
@@ -2785,6 +2891,48 @@ mod tests {
         assert!(
             err.contains("retained_copy_us_per_piece, retained_copy_gb_per_s"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn dsa_cp_resolves_only_when_on_and_needs_its_threshold() {
+        use crate::worker::admission::{DsaCpBroadcast, DsaCpDecode, DsaCpSmall, DsaCpSplit};
+        let spec = |yaml: &str| {
+            serde_yaml::from_str::<DsaCpSpec>(yaml)
+                .unwrap()
+                .resolve("w")
+        };
+        // Off ignores the other knobs, so a sweep can hold the off point.
+        assert_eq!(
+            spec("dsa_cp: off\ndsa_cp_threshold_append: 512").unwrap(),
+            None
+        );
+        assert_eq!(spec("{}").unwrap(), None);
+        assert!(spec("dsa_cp: cp8_even").is_err());
+        let config = spec(
+            "dsa_cp: cp8_waterfill\ndsa_cp_threshold_append: 1024\ndsa_cp_decode: dedicated\n\
+             dsa_cp_small: delay_to_cp\ndsa_cp_small_max_iterations: 4\n\
+             dsa_cp_broadcast: per_chunk\ndsa_cp_charge_copies: false",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.split, DsaCpSplit::WaterFill);
+        assert_eq!(config.threshold_append, 1024);
+        assert_eq!(config.decode, DsaCpDecode::Dedicated);
+        assert_eq!(config.small, DsaCpSmall::DelayToCp);
+        assert_eq!(config.small_max_iterations, 4);
+        assert_eq!(config.broadcast, DsaCpBroadcast::PerChunk);
+        assert!(!config.charge_copies);
+        // The scope defaults to DSA only (existing presets keep their shape).
+        assert_eq!(config.scope, crate::arch::DsaCpScope::Dsa);
+        let layer = spec("dsa_cp: cp8_even\ndsa_cp_threshold_append: 1\ndsa_cp_scope: layer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(layer.scope, crate::arch::DsaCpScope::Layer);
+        assert!(serde_yaml::from_str::<DsaCpSpec>("dsa_cp_scope: ffn").is_err());
+        assert!(
+            spec("dsa_cp: cp8_even\ndsa_cp_threshold_append: 1\ndsa_cp_small: delay_to_cp")
+                .is_err()
         );
     }
 

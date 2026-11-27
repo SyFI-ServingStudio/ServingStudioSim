@@ -41,9 +41,10 @@ layout, ``safe_gate=True`` and ``lower_bound=-5.0`` are fixed by the
 production path. They are not args.
 
 The ``flashinfer_*`` backends time ``flashinfer.kda.recurrent_kda`` with an
-explicit Blackwell backend, called as vLLM's ``--kda-prefill-backend
-flashinfer`` path calls it, on the same operand layout: the q/k/v copies, then
-one fused kernel that also does the L2 norms, the gate and the beta sigmoid.
+explicit Blackwell backend, on the operands the served engines produce on B200
+(vLLM glm5next with the planar short conv, SSEngine): dense q/k/v planes, so
+no q/k/v copy, then one fused kernel that also does the L2 norms, the gate and the beta sigmoid.
+The persistent backend is SSEngine's kernel; vLLM db7b1a98 defaults to FlashKDA, and its opt-in FlashInfer path calls ``backend="cute-dsl"``.
 That call takes the raw bf16 beta logit, so the beta sigmoid that the
 ``vllm_triton`` row leaves outside is inside these rows.
 """
@@ -211,7 +212,7 @@ register(
         doc=BackendDoc(
             summary=(
                 "FlashInfer recurrent_kda(backend='tirx'), the NVlabs KDA-for-KDA TIRx "
-                "kernel: three q/k/v copies, a host-built work plan that uploads its "
+                "kernel on dense q/k/v planes (no copy): a host-built work plan that uploads its "
                 "work list and clears handoff flags (two small fills) on every call, "
                 "then one persistent BT64 kernel that does the L2 norms, gate, beta "
                 "sigmoid and recurrence, handing FP32 state between CTAs."
@@ -242,7 +243,7 @@ register(
         doc=BackendDoc(
             summary=(
                 "FlashInfer recurrent_kda(backend='cute-dsl-persistent'), the CuTe DSL "
-                "persistent prefill kernel: three q/k/v copies, then one kernel that "
+                "persistent prefill kernel on dense q/k/v planes (no copy): one kernel that "
                 "does the L2 norms, gate, beta sigmoid and recurrence. Its work plan "
                 "is cached per sequence layout and adds no launch."
             ),

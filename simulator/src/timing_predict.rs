@@ -658,6 +658,7 @@ fn speculative_iter_inputs(
                 draft_tokens,
                 groups,
                 tokens_per_source_rank,
+                dsa_cp: Vec::new(),
             };
             model
                 .check_input(&input)

@@ -58,6 +58,7 @@ use crate::worker::kv::{
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
+mod dsa_cp;
 mod tp_prefill;
 mod writeback;
 
@@ -114,6 +115,9 @@ pub struct KvCacheStore {
     /// The copy engine's moves in flight (phase-switched only).
     tp_copies: TpCopies,
     tp_copy_logger: Option<TpCopyLogger>,
+    /// What a DSA context-parallel copy charges (`kv_cache_store/dsa_cp.rs`);
+    /// `None` unless the worker runs DSA context parallel.
+    dsa_cp_copy: Option<dsa_cp::DsaCpCopyCharge>,
 }
 
 impl KvStore for KvCacheStore {
@@ -384,20 +388,14 @@ impl ChunkedPrefillKv for KvCacheStore {
         new_token_ratio: f64,
         decode_step_tokens: u32,
     ) -> bool {
-        debug_assert_eq!(footprint.basis, ReservationBasis::BoundedFuture);
-        let partition_state = &self.partitions[partition as usize];
-        let protected_units = partition_state.resident_units()
-            + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held_and_cross(partition)
-            + footprint.reserved_units();
-        let mut running_future =
-            partition_state.bounded_future_decode_units(max_future_tokens, new_token_ratio);
-        if decode_step_tokens > 0 {
-            // Bounded-future admission runs on one-token pages only.
-            let next_step = partition_state.next_decode_allocation_units(1, decode_step_tokens);
-            running_future = running_future.max(next_step as f64);
-        }
-        protected_units as f64 + running_future < partition_state.capacity_units() as f64
+        self.fits_bounded_future_with_credit(
+            partition,
+            footprint,
+            max_future_tokens,
+            new_token_ratio,
+            decode_step_tokens,
+            0,
+        )
     }
 
     fn prepare_next_decode(
@@ -474,6 +472,34 @@ impl ChunkedPrefillKv for KvCacheStore {
         self.ledger.complete_prefill_chunk(request);
     }
 
+    fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId) {
+        self.ledger.unschedule_prefill_chunk(request);
+        self.partitions[partition as usize].unschedule_prefill_admit(request);
+    }
+
+    fn dsa_cp_copy_fits(
+        &self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+    ) -> bool {
+        KvCacheStore::dsa_cp_copy_fits(self, request, owner, context_tokens)
+    }
+
+    fn set_dsa_cp_copy(
+        &mut self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+        now: Time,
+    ) {
+        KvCacheStore::set_dsa_cp_copy(self, request, owner, context_tokens, now);
+    }
+
+    fn clear_dsa_cp_copy(&mut self, request: RequestId) {
+        self.ledger.clear_cross(request, CrossCharge::CpPrefixCopy);
+    }
+
     fn tp_prefill(&self) -> bool {
         self.phase_switch.is_some()
     }
@@ -524,6 +550,10 @@ impl ChunkedPrefillKv for KvCacheStore {
         KvCacheStore::next_tp_landing(self)
     }
 
+    fn session_context_scattering(&self, session_input: SessionInput) -> bool {
+        KvCacheStore::session_context_scattering(self, session_input)
+    }
+
     fn finish_chunked_prefill(
         &mut self,
         request: RequestId,
@@ -546,6 +576,44 @@ impl ChunkedPrefillKv for KvCacheStore {
 }
 
 impl TieredPrefixKv for KvCacheStore {
+    fn fits_releasing_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        footprint: &KvFootprint,
+    ) -> bool {
+        let fits_on = |partition: PartitionId| {
+            self.fits_units(
+                partition,
+                footprint.reserved_units(),
+                self.read_hold_credit(partition, request),
+            )
+        };
+        if footprint.basis == ReservationBasis::EveryPartition {
+            return (0..self.num_partitions() as PartitionId).all(fits_on);
+        }
+        fits_on(partition)
+    }
+
+    fn fits_bounded_future_releasing_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        footprint: &KvFootprint,
+        max_future_tokens: u32,
+        new_token_ratio: f64,
+        decode_step_tokens: u32,
+    ) -> bool {
+        self.fits_bounded_future_with_credit(
+            partition,
+            footprint,
+            max_future_tokens,
+            new_token_ratio,
+            decode_step_tokens,
+            self.read_hold_credit(partition, request),
+        )
+    }
+
     fn reusable_prefix_tokens(
         &self,
         partition: PartitionId,
@@ -1038,6 +1106,7 @@ impl KvCacheStore {
             group_cache: false,
             tp_copies: TpCopies::default(),
             tp_copy_logger: None,
+            dsa_cp_copy: None,
             accounting,
         }
     }
@@ -1329,6 +1398,53 @@ impl KvCacheStore {
             ),
             basis: ReservationBasis::FullFootprint,
         }
+    }
+
+    /// [`ChunkedPrefillKv::fits_bounded_future`] once `credit` of what
+    /// `partition` holds beside its residents and promises is released.
+    fn fits_bounded_future_with_credit(
+        &self,
+        partition: PartitionId,
+        footprint: &KvFootprint,
+        max_future_tokens: u32,
+        new_token_ratio: f64,
+        decode_step_tokens: u32,
+        credit: u64,
+    ) -> bool {
+        debug_assert_eq!(footprint.basis, ReservationBasis::BoundedFuture);
+        let partition_state = &self.partitions[partition as usize];
+        let protected_units = (partition_state.resident_units()
+            + self.ledger.partition_promised(partition)
+            + self.ledger.partition_held_and_cross(partition)
+            + footprint.reserved_units())
+        .saturating_sub(credit);
+        let mut running_future =
+            partition_state.bounded_future_decode_units(max_future_tokens, new_token_ratio);
+        if decode_step_tokens > 0 {
+            // Bounded-future admission runs on one-token pages only.
+            let next_step = partition_state.next_decode_allocation_units(1, decode_step_tokens);
+            running_future = running_future.max(next_step as f64);
+        }
+        protected_units as f64 + running_future < partition_state.capacity_units() as f64
+    }
+
+    /// What releasing `request`'s tier-read hold frees on `partition`, as
+    /// [`TieredPrefixKv::restore_landed_read`] releases it: its held units
+    /// (above the loading-area floor the held total never drops under) and
+    /// its balanced read charge.
+    fn read_hold_credit(&self, partition: PartitionId, request: RequestId) -> u64 {
+        let held_without = self
+            .ledger
+            .partition_held_where(partition, |held| held != request)
+            .max(self.ledger.loading_area(partition));
+        let cross = match self.ledger.cross_charge(request, CrossCharge::ReadHold) {
+            Some((mask, units)) if mask >> partition & 1 == 1 => units,
+            _ => 0,
+        };
+        self.ledger
+            .partition_held(partition)
+            .saturating_sub(held_without)
+            + cross
     }
 
     #[inline]

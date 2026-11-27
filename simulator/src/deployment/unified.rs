@@ -81,6 +81,7 @@ impl Deployment for UnifiedDeployment {
                 pool: PoolId(0),
                 num_workers: g.replicas,
                 placement: placement_into(pool.placement)?,
+                sticky_sessions: worker_config.sticky_sessions(),
             },
         };
         let log_dir: Option<PathBuf> = Some(cfg.io.log_dir.clone());
@@ -1780,6 +1781,7 @@ pools:
             square_cost: Default::default(),
             prefill_delayer: Default::default(),
             phase_switch: Default::default(),
+            dsa_cp: Default::default(),
         }
     }
 

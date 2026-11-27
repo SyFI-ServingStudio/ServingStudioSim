@@ -31,7 +31,8 @@ pub use kv_sampler::{KvSampler, KvSubmit};
 pub use network_logger::NetworkLogger;
 pub use parquet_writer::StreamingParquetWriter;
 pub use prefill_delayer_logger::{
-    PrefillDelayerLogger, PrefillDelayerPassEntry, PrefillDelayerRequestEntry,
+    PrefillDelayerLogger, PrefillDelayerPassEntry, PrefillDelayerRankEntry,
+    PrefillDelayerRequestEntry,
 };
 pub use prefix_cache_logger::{
     PrefixCacheActivation, PrefixCacheEvent, PrefixCacheEventKind, PrefixCacheEvictionReason,

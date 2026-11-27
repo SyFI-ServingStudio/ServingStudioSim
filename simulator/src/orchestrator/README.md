@@ -77,9 +77,14 @@ same controller without teaching L6 a new L5 composition.
 
 `SimpleDpPoolController` owns one pool's workers. `admit` selects by
 `DpPlacementPolicy` (`LeastQueued` or `RoundRobin`), while `tick_collect` enters
-only workers whose stored wakeup is due.
+only workers whose stored wakeup is due. `admit_session` places a session's
+request on the worker whose HBM retains the most of its prefix, else — when the
+workers have host tiers or `external_decode` (`WorkerConfig::sticky_sessions`,
+`SimpleDpPoolConfig::sticky_sessions`) — on the worker its last request went to,
+since each worker's tiers are its own; else by the placement policy. It is the
+pool-level form of the in-worker rank rule.
 
-`SimpleDpFlow` inserts arrivals, admits them to the controller, and maps worker
+`SimpleDpFlow` inserts arrivals, admits session-aware to the controller, and maps worker
 completion to `OrchAction::Complete`.
 
 ## PD (`pd.rs`)

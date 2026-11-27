@@ -328,12 +328,44 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
         chunk_tokens: u32,
     );
     fn complete_prefill_chunk(&mut self, request: RequestId);
+    /// Take back a chunk scheduled this formation: the request keeps its
+    /// reservation and runs no tokens this iteration.
+    fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId);
     fn finish_chunked_prefill(
         &mut self,
         request: RequestId,
         partition: PartitionId,
         remaining_output_tokens: u32,
     );
+
+    // ── DSA context-parallel prefix copies (`kv_cache_store/dsa_cp.rs`) ──────
+    // A chunk run context-parallel over every rank leaves a copy of the
+    // request's DSA KV on each rank but its owner. Inert by default.
+
+    /// Whether every rank but `owner` takes a DSA copy of `context_tokens`
+    /// for `request`, counting the copy it already holds.
+    fn dsa_cp_copy_fits(
+        &self,
+        _request: RequestId,
+        _owner: PartitionId,
+        _context_tokens: u32,
+    ) -> bool {
+        unreachable!("dsa_cp_copy_fits needs a store with DSA copy accounting")
+    }
+    /// Charge every rank but `owner` a DSA copy of `context_tokens` for
+    /// `request` (replacing its earlier copy), trimming what the copy pushes
+    /// out of each rank's prefix cache.
+    fn set_dsa_cp_copy(
+        &mut self,
+        _request: RequestId,
+        _owner: PartitionId,
+        _context_tokens: u32,
+        _now: Time,
+    ) {
+        unreachable!("set_dsa_cp_copy needs a store with DSA copy accounting")
+    }
+    /// Drop `request`'s DSA copies.
+    fn clear_dsa_cp_copy(&mut self, _request: RequestId) {}
 
     // ── phase-switched TP prefill (`shared::phase_switch_kv`) ────────────────
     // Every prompt prefills under TP over all partitions: it holds a replica
@@ -399,6 +431,13 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
     fn next_tp_landing(&self) -> Option<Time> {
         None
     }
+    /// Whether `session_input`'s latest context is still on the copy engine:
+    /// its round finished, but the scatter that retains it in the group
+    /// prefix cache has not landed, so a take now would miss what its owner
+    /// still holds. Admission waits for that landing.
+    fn session_context_scattering(&self, _session_input: SessionInput) -> bool {
+        false
+    }
 }
 
 pub trait IterWorkerKv: KvStore {
@@ -458,6 +497,27 @@ pub struct TierReadPlan<F> {
 /// go through loading areas the store keeps free, each landing queue in
 /// order: admission starts a read only while its area has room.
 pub trait TieredPrefixKv: ChunkedPrefillKv {
+    /// Whether `footprint` fits on `partition` once `request`'s tier-read
+    /// hold is released, as [`Self::restore_landed_read`] releases it: a
+    /// read-only probe of the [`KvStore::fits`] admission runs after
+    /// putting a landed read back.
+    fn fits_releasing_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        footprint: &Self::Footprint,
+    ) -> bool;
+    /// [`ChunkedPrefillKv::fits_bounded_future`] once `request`'s tier-read
+    /// hold is released (see [`Self::fits_releasing_read`]).
+    fn fits_bounded_future_releasing_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        footprint: &Self::Footprint,
+        max_future_tokens: u32,
+        new_token_ratio: f64,
+        decode_step_tokens: u32,
+    ) -> bool;
     /// The longer of HBM's resident prefix and what `partition`'s tiers would
     /// read back: what a cache-aware order of that partition ranks a request
     /// by.
