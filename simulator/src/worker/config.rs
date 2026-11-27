@@ -1835,6 +1835,29 @@ pub enum IterWorkerSel {
         /// DSA context-parallel prefill; see [`DsaCpSpec`].
         #[serde(flatten)]
         dsa_cp: DsaCpSpec,
+        /// As the prefill pool of a `pd` deployment (an attention-DP prefill
+        /// instance), what the worker does with a request's context once the
+        /// decode side's pull lands: `retain` (default) keeps it as the
+        /// session's retained prefix on its rank, `drop` frees it. Only a
+        /// `pd` deployment's prefill pool reads it.
+        #[serde(default)]
+        #[param(string, choices = PD_RELEASE_CHOICES)]
+        pd_release: Option<PdRelease>,
+        /// As the prefill pool of a `pd` deployment, where the decode sends
+        /// each finished session round's whole context: `none` (default)
+        /// nowhere, `sticky-prefill` back to the rank that prefilled it (see
+        /// [`WritebackTarget`]; `shared-pool` is not wired here). Only a `pd`
+        /// deployment's prefill pool reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
+        writeback_target: Option<WritebackTarget>,
+        /// With `writeback_target: sticky-prefill`, where the write-back lands
+        /// on the rank: only `dram` (its DRAM tier, at once) is wired for an
+        /// attention-DP prefill (see [`WritebackLanding`]). Only a `pd`
+        /// deployment's prefill pool reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_LANDING_CHOICES)]
+        writeback_landing: Option<WritebackLanding>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and

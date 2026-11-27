@@ -1240,6 +1240,17 @@ pub(super) fn colocated_worker_config(
             kv_admission.resolve()?,
         ),
         IterWorkerSel::Speculative {
+            pd_release,
+            writeback_target,
+            writeback_landing,
+            ..
+        } if pd_release.is_some() || writeback_target.is_some() || writeback_landing.is_some() => {
+            bail!(
+                "{owner}: pd_release / writeback_target / writeback_landing apply to a pd \
+                 deployment's prefill pool"
+            )
+        }
+        IterWorkerSel::Speculative {
             attn_gpu_memory_gb,
             max_batch_tokens,
             batch_policy,
@@ -1786,6 +1797,9 @@ pools:
             prefill_delayer: Default::default(),
             phase_switch: Default::default(),
             dsa_cp: Default::default(),
+            pd_release: None,
+            writeback_target: None,
+            writeback_landing: None,
         }
     }
 
