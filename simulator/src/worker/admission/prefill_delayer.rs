@@ -36,7 +36,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::common::{RequestId, Time};
-use crate::log::{PrefillDelayerLogger, PrefillDelayerPassEntry, PrefillDelayerRequestEntry};
+use crate::log::{
+    PrefillDelayerLogger, PrefillDelayerPassEntry, PrefillDelayerRankEntry,
+    PrefillDelayerRequestEntry,
+};
 
 /// The delayer's options, as SGLang's server arguments name them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -314,6 +317,131 @@ impl RecentPrefillBatchSizes {
 pub(crate) struct RankOutcome {
     /// Prefill requests the pass scheduled on the rank.
     pub(crate) prefill_requests: u32,
+    /// Prefill tokens the pass scheduled on the rank (the per-rank log only).
+    pub(crate) prefill_tokens: u32,
+    /// What the admission pass saw on the rank (the per-rank log only).
+    pub(crate) diag: RankDiag,
+}
+
+/// Why a rank reported prefillable: the check of the facts probe that passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefillableWhy {
+    /// It has a started prompt.
+    Started,
+    /// Its fresh head's tier read has landed.
+    Landed,
+    /// Its fresh head needs a tier read whose hold fits (staged: whose
+    /// loading area has room).
+    TierRead,
+    /// Its fresh head's context is in HBM and its first chunk and KV fit.
+    FreshFits,
+}
+
+impl PrefillableWhy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Landed => "landed",
+            Self::TierRead => "tier_read",
+            Self::FreshFits => "fresh_fits",
+        }
+    }
+}
+
+/// Where a rank's last fresh-admission pass of a formation stopped: the
+/// check of `admit_fresh_prompts` that ended its loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreshStop {
+    /// The step admits nothing (a denied verdict or a retracting step).
+    Gated,
+    /// The budget left is at most the drafting slots.
+    Budget,
+    /// `prefill_max_requests` or the gate's prompt cap.
+    MaxPrompts,
+    /// No candidate left in the queues the pass reads.
+    QueueEmpty,
+    /// The head needs a tier read that cannot start (its hold does not fit,
+    /// or the read-wait bound blocks).
+    ReadBlocked,
+    /// No future verify-window slot for a decoding prompt.
+    DecodeSlots,
+    /// The started order's gate refuses the head (longer than a started
+    /// prompt, or ranked out).
+    OrderGate,
+    /// The head's first chunk is empty within the budget, or the pad rule.
+    ChunkZero,
+    /// The head's KV footprint does not fit.
+    KvFit,
+}
+
+impl FreshStop {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Gated => "gated",
+            Self::Budget => "budget",
+            Self::MaxPrompts => "max_prompts",
+            Self::QueueEmpty => "queue_empty",
+            Self::ReadBlocked => "read_blocked",
+            Self::DecodeSlots => "decode_slots",
+            Self::OrderGate => "order_gate",
+            Self::ChunkZero => "chunk_zero",
+            Self::KvFit => "kv_fit",
+        }
+    }
+}
+
+/// One rank's admission diagnostics for a formation (the per-rank log only;
+/// nothing reads it back into a decision).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RankDiag {
+    /// The facts probe's reason; `None`: not prefillable.
+    pub(crate) why: Option<PrefillableWhy>,
+    /// Started prompts at the start of the fill.
+    pub(crate) started: u32,
+    /// Started prompts whose chunk could not run this formation.
+    pub(crate) started_unscheduled: u32,
+    /// Prefill budget the fill began with.
+    pub(crate) budget: u32,
+    /// Fresh-admission passes run on the rank.
+    pub(crate) fresh_passes: u32,
+    /// Where the last fresh-admission pass stopped.
+    pub(crate) fresh_stop: Option<FreshStop>,
+    /// Tier reads started (staged loading pass or at the head).
+    pub(crate) reads_started: u32,
+    /// Heads passed over holding nothing (staged and not landed, past the
+    /// read-wait bound, or their session still scattering).
+    pub(crate) passed_over: u32,
+    /// Fresh prompts admitted.
+    pub(crate) admitted: u32,
+    /// Queued requests (pending plus landed reads) at the facts probe.
+    pub(crate) waiting: u32,
+    /// Tier reads in flight on the rank after the fill.
+    pub(crate) reading: u32,
+    /// Live decodes at the facts probe.
+    pub(crate) running: u32,
+}
+
+/// Why a prefillable rank got no prefill token on a pass, from the
+/// admission path it took (see [`RankDiag`]); `""` when it got some or was
+/// not prefillable.
+pub(crate) fn zero_token_reason(diag: &RankDiag, allow: bool, prefill_tokens: u32) -> &'static str {
+    if prefill_tokens > 0 || diag.why.is_none() {
+        return "";
+    }
+    if diag.started > 0 && diag.started_unscheduled > 0 {
+        return "started_unscheduled";
+    }
+    if !allow {
+        return "delayed";
+    }
+    match diag.fresh_stop {
+        None if diag.started > 0 => "started_other",
+        None => "no_fresh_pass",
+        Some(FreshStop::Gated) => "retracted",
+        Some(FreshStop::QueueEmpty) if diag.reads_started > 0 => "tier_read_started",
+        Some(FreshStop::QueueEmpty) if diag.passed_over > 0 => "tier_read_not_landed",
+        Some(stop) => stop.as_str(),
+    }
 }
 
 /// The delayer a lifecycle owns across passes.
@@ -382,6 +510,12 @@ impl PrefillDelayer {
             worker,
             logger,
         }
+    }
+
+    /// Whether the passes are logged (the per-rank diagnostics are gathered
+    /// only then).
+    pub(crate) fn logs(&self) -> bool {
+        self.logger.is_some()
     }
 
     /// `partition`'s largest recent prefill attempt.
@@ -486,6 +620,34 @@ impl PrefillDelayer {
                 actual_execution,
                 max_prefill_bs_max: verdict.max_prefill_bs_max,
             });
+            for (partition, (outcome, facts)) in outcomes.iter().zip(&self.facts).enumerate() {
+                let diag = &outcome.diag;
+                logger.record_rank(PrefillDelayerRankEntry {
+                    worker_id: self.worker,
+                    pass: self.passes,
+                    iteration,
+                    time_ms: now.as_ms(),
+                    partition_id: partition as u16,
+                    allow: verdict.allow,
+                    prefillable: facts.prefillable,
+                    why: diag.why.map_or("", PrefillableWhy::as_str),
+                    prefill_tokens: outcome.prefill_tokens,
+                    prefill_requests: outcome.prefill_requests,
+                    zero_reason: zero_token_reason(diag, verdict.allow, outcome.prefill_tokens),
+                    fresh_stop: diag.fresh_stop.map_or("", FreshStop::as_str),
+                    fresh_passes: diag.fresh_passes,
+                    started: diag.started,
+                    started_unscheduled: diag.started_unscheduled,
+                    budget: diag.budget,
+                    reads_started: diag.reads_started,
+                    passed_over: diag.passed_over,
+                    admitted: diag.admitted,
+                    waiting: diag.waiting,
+                    reading: diag.reading,
+                    running: diag.running,
+                    token_usage: facts.token_usage,
+                });
+            }
         }
     }
 }
@@ -551,6 +713,48 @@ mod tests {
     }
 
     const T0: Time = Time::ZERO;
+
+    fn outcome(prefill_requests: u32) -> RankOutcome {
+        RankOutcome {
+            prefill_requests,
+            prefill_tokens: 0,
+            diag: RankDiag::default(),
+        }
+    }
+
+    #[test]
+    fn a_zero_token_reason_follows_the_admission_path() {
+        let fresh = RankDiag {
+            why: Some(PrefillableWhy::TierRead),
+            fresh_passes: 1,
+            fresh_stop: Some(FreshStop::QueueEmpty),
+            reads_started: 1,
+            ..RankDiag::default()
+        };
+        assert_eq!(zero_token_reason(&fresh, true, 0), "tier_read_started");
+        assert_eq!(zero_token_reason(&fresh, true, 512), "");
+        assert_eq!(zero_token_reason(&fresh, false, 0), "delayed");
+        let pending = RankDiag {
+            reads_started: 0,
+            passed_over: 2,
+            ..fresh
+        };
+        assert_eq!(zero_token_reason(&pending, true, 0), "tier_read_not_landed");
+        let kv = RankDiag {
+            fresh_stop: Some(FreshStop::KvFit),
+            ..fresh
+        };
+        assert_eq!(zero_token_reason(&kv, true, 0), "kv_fit");
+        let started = RankDiag {
+            why: Some(PrefillableWhy::Started),
+            started: 1,
+            started_unscheduled: 1,
+            ..RankDiag::default()
+        };
+        // A started chunk runs whatever the verdict.
+        assert_eq!(zero_token_reason(&started, false, 0), "started_unscheduled");
+        assert_eq!(zero_token_reason(&RankDiag::default(), true, 0), "");
+    }
 
     #[test]
     fn prefillable_status_is_all_none_or_mixed() {
@@ -729,9 +933,7 @@ mod tests {
             rank(false),
         ];
         assert!(!delayer.negotiate(facts, T0));
-        let idle = [RankOutcome {
-            prefill_requests: 0,
-        }; 2];
+        let idle = [outcome(0); 2];
         delayer.finish_pass(&idle, false, 0, T0);
         // Denied, prefillable: min(max(5, 1), max(10 - 8, 1)) = 2; idle rank: nothing.
         assert_eq!(
@@ -741,19 +943,7 @@ mod tests {
         assert_eq!(delayer.idle_until(), Some(Time::from_ms(1.0)));
         // Actual prefill admits win over the estimate.
         delayer.negotiate(vec![rank(true), rank(true)], Time::from_ms(1.0));
-        delayer.finish_pass(
-            &[
-                RankOutcome {
-                    prefill_requests: 4,
-                },
-                RankOutcome {
-                    prefill_requests: 1,
-                },
-            ],
-            true,
-            1,
-            Time::from_ms(1.0),
-        );
+        delayer.finish_pass(&[outcome(4), outcome(1)], true, 1, Time::from_ms(1.0));
         assert_eq!(
             (delayer.max_prefill_bs(0), delayer.max_prefill_bs(1)),
             (4, 1)
@@ -776,14 +966,7 @@ mod tests {
         delayer.on_queued(RequestId(1));
         for _ in 0..3 {
             delayer.negotiate(vec![rank(true), rank(false)], T0);
-            delayer.finish_pass(
-                &[RankOutcome {
-                    prefill_requests: 0,
-                }; 2],
-                false,
-                0,
-                T0,
-            );
+            delayer.finish_pass(&[outcome(0); 2], false, 0, T0);
         }
         assert_eq!(delayer.denied_passes - delayer.queued_at[&RequestId(1)], 3);
         assert_eq!(delayer.idle_until(), None);

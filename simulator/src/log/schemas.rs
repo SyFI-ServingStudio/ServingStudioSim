@@ -420,6 +420,7 @@ pub const ALL_STREAMS: &[&str] = &[
     "kv_snapshot",
     "network_event",
     "prefill_delayer",
+    "prefill_delayer_rank",
     "prefill_delayer_request",
     "prefix_cache_event",
     "request_state",

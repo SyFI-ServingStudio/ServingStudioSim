@@ -1,7 +1,11 @@
 //! Per-worker streams of the SGLang prefill delayer (opt-in; no file without
 //! it): `raw/prefill_delayer/<stem>.parquet`, one row per negotiated pass,
-//! and `raw/prefill_delayer_request/<stem>.parquet`, one row per admitted
-//! request with the denied passes it waited through. Threading follows
+//! `raw/prefill_delayer_request/<stem>.parquet`, one row per admitted
+//! request with the denied passes it waited through, and
+//! `raw/prefill_delayer_rank/<stem>.parquet`, one row per pass and rank: why
+//! the rank reported prefillable, the prefill it got, and, when a
+//! prefillable rank got none, the admission check that stopped it
+//! (diagnostic only; nothing reads it back). Threading follows
 //! `PrefixCacheLogger`: the sim thread buffers rows, a writer thread encodes.
 
 use std::path::Path;
@@ -47,6 +51,42 @@ pub struct PrefillDelayerPassEntry {
     pub max_prefill_bs_max: u32,
 }
 
+/// One rank on one negotiated pass (diagnostics; see
+/// `worker::admission::prefill_delayer::RankDiag`).
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillDelayerRankEntry {
+    pub worker_id: u16,
+    /// The pass row's `pass`, `iteration` and `time_ms`.
+    pub pass: u64,
+    pub iteration: u64,
+    pub time_ms: f64,
+    pub partition_id: u16,
+    /// The pass's verdict.
+    pub allow: bool,
+    pub prefillable: bool,
+    /// `started`, `landed`, `tier_read`, `fresh_fits`; empty when not
+    /// prefillable.
+    pub why: &'static str,
+    /// Prefill tokens and requests scheduled on the rank this pass.
+    pub prefill_tokens: u32,
+    pub prefill_requests: u32,
+    /// Why a prefillable rank got no prefill token; empty otherwise.
+    pub zero_reason: &'static str,
+    /// Where the rank's last fresh-admission pass stopped; empty when none ran.
+    pub fresh_stop: &'static str,
+    pub fresh_passes: u32,
+    pub started: u32,
+    pub started_unscheduled: u32,
+    pub budget: u32,
+    pub reads_started: u32,
+    pub passed_over: u32,
+    pub admitted: u32,
+    pub waiting: u32,
+    pub reading: u32,
+    pub running: u32,
+    pub token_usage: f64,
+}
+
 /// One admitted request.
 #[derive(Clone, Copy, Debug)]
 pub struct PrefillDelayerRequestEntry {
@@ -86,6 +126,36 @@ pub fn prefill_delayer_request_schema() -> Arc<Schema> {
         Field::new("request_id", DataType::UInt32, false),
         Field::new("time_ms", DataType::Float64, false),
         Field::new("prefill_delay_passes", DataType::UInt64, false),
+    ]))
+}
+
+pub fn prefill_delayer_rank_schema() -> Arc<Schema> {
+    let u32_field = |name: &str| Field::new(name, DataType::UInt32, false);
+    Arc::new(Schema::new(vec![
+        Field::new("pool_tag", DataType::Utf8, false),
+        Field::new("worker_id", DataType::UInt16, false),
+        Field::new("pass", DataType::UInt64, false),
+        Field::new("iteration", DataType::UInt64, false),
+        Field::new("time_ms", DataType::Float64, false),
+        Field::new("partition_id", DataType::UInt16, false),
+        Field::new("allow", DataType::Boolean, false),
+        Field::new("prefillable", DataType::Boolean, false),
+        Field::new("why", DataType::Utf8, false),
+        u32_field("prefill_tokens"),
+        u32_field("prefill_requests"),
+        Field::new("zero_reason", DataType::Utf8, false),
+        Field::new("fresh_stop", DataType::Utf8, false),
+        u32_field("fresh_passes"),
+        u32_field("started"),
+        u32_field("started_unscheduled"),
+        u32_field("budget"),
+        u32_field("reads_started"),
+        u32_field("passed_over"),
+        u32_field("admitted"),
+        u32_field("waiting"),
+        u32_field("reading"),
+        u32_field("running"),
+        Field::new("token_usage", DataType::Float64, false),
     ]))
 }
 
@@ -142,9 +212,49 @@ fn requests_to_record_batch(
     )?)
 }
 
+fn ranks_to_record_batch(pool_tag: &str, rows: &[PrefillDelayerRankEntry]) -> Result<RecordBatch> {
+    macro_rules! col {
+        ($array:ident, $field:ident) => {
+            Arc::new($array::from(
+                rows.iter().map(|row| row.$field).collect::<Vec<_>>(),
+            ))
+        };
+    }
+    Ok(RecordBatch::try_new(
+        prefill_delayer_rank_schema(),
+        vec![
+            Arc::new(StringArray::from(vec![pool_tag; rows.len()])),
+            col!(UInt16Array, worker_id),
+            col!(UInt64Array, pass),
+            col!(UInt64Array, iteration),
+            col!(Float64Array, time_ms),
+            col!(UInt16Array, partition_id),
+            col!(BooleanArray, allow),
+            col!(BooleanArray, prefillable),
+            col!(StringArray, why),
+            col!(UInt32Array, prefill_tokens),
+            col!(UInt32Array, prefill_requests),
+            col!(StringArray, zero_reason),
+            col!(StringArray, fresh_stop),
+            col!(UInt32Array, fresh_passes),
+            col!(UInt32Array, started),
+            col!(UInt32Array, started_unscheduled),
+            col!(UInt32Array, budget),
+            col!(UInt32Array, reads_started),
+            col!(UInt32Array, passed_over),
+            col!(UInt32Array, admitted),
+            col!(UInt32Array, waiting),
+            col!(UInt32Array, reading),
+            col!(UInt32Array, running),
+            col!(Float64Array, token_usage),
+        ],
+    )?)
+}
+
 enum Chunk {
     Passes(Vec<PrefillDelayerPassEntry>),
     Requests(Vec<PrefillDelayerRequestEntry>),
+    Ranks(Vec<PrefillDelayerRankEntry>),
 }
 
 /// Sim-thread handle of one worker's delayer streams. Failures warn and stop
@@ -154,6 +264,7 @@ pub struct PrefillDelayerLogger {
     handle: Option<JoinHandle<Result<()>>>,
     passes: Vec<PrefillDelayerPassEntry>,
     requests: Vec<PrefillDelayerRequestEntry>,
+    ranks: Vec<PrefillDelayerRankEntry>,
     closed: bool,
 }
 
@@ -188,6 +299,10 @@ impl PrefillDelayerLogger {
             path("prefill_delayer_request")?,
             prefill_delayer_request_schema(),
         );
+        let mut rank_writer = StreamingParquetWriter::new(
+            path("prefill_delayer_rank")?,
+            prefill_delayer_rank_schema(),
+        );
         let (tx, rx) = sync_channel::<Chunk>(CHANNEL_CAP);
         let handle = std::thread::Builder::new()
             .name("vibesim-prefill-delayer-logger".to_string())
@@ -200,10 +315,14 @@ impl PrefillDelayerLogger {
                         Chunk::Requests(rows) => {
                             request_writer.write(&requests_to_record_batch(pool_tag, &rows)?)?;
                         }
+                        Chunk::Ranks(rows) => {
+                            rank_writer.write(&ranks_to_record_batch(pool_tag, &rows)?)?;
+                        }
                     }
                 }
                 pass_writer.close()?;
                 request_writer.close()?;
+                rank_writer.close()?;
                 Ok(())
             })?;
         Ok(Self {
@@ -211,6 +330,7 @@ impl PrefillDelayerLogger {
             handle: Some(handle),
             passes: Vec::with_capacity(STREAM_FLUSH_ROWS),
             requests: Vec::new(),
+            ranks: Vec::with_capacity(STREAM_FLUSH_ROWS),
             closed: false,
         })
     }
@@ -234,6 +354,17 @@ impl PrefillDelayerLogger {
         if self.requests.len() >= STREAM_FLUSH_ROWS {
             let rows = std::mem::take(&mut self.requests);
             self.send(Chunk::Requests(rows));
+        }
+    }
+
+    pub fn record_rank(&mut self, entry: PrefillDelayerRankEntry) {
+        if self.closed {
+            return;
+        }
+        self.ranks.push(entry);
+        if self.ranks.len() >= STREAM_FLUSH_ROWS {
+            let rows = std::mem::take(&mut self.ranks);
+            self.send(Chunk::Ranks(rows));
         }
     }
 
@@ -267,6 +398,10 @@ impl PrefillDelayerLogger {
         if !self.requests.is_empty() {
             let rows = std::mem::take(&mut self.requests);
             self.send(Chunk::Requests(rows));
+        }
+        if !self.ranks.is_empty() {
+            let rows = std::mem::take(&mut self.ranks);
+            self.send(Chunk::Ranks(rows));
         }
         self.closed = true;
         self.join_writer()
@@ -312,8 +447,39 @@ mod tests {
             time_ms: 2.0,
             prefill_delay_passes: 1,
         });
+        for partition_id in 0..2 {
+            logger.record_rank(PrefillDelayerRankEntry {
+                worker_id: 2,
+                pass: 1,
+                iteration: 0,
+                time_ms: 1.5,
+                partition_id,
+                allow: false,
+                prefillable: partition_id == 0,
+                why: if partition_id == 0 { "tier_read" } else { "" },
+                prefill_tokens: 0,
+                prefill_requests: 0,
+                zero_reason: if partition_id == 0 { "delayed" } else { "" },
+                fresh_stop: "gated",
+                fresh_passes: 1,
+                started: 0,
+                started_unscheduled: 0,
+                budget: 4096,
+                reads_started: 0,
+                passed_over: 0,
+                admitted: 0,
+                waiting: 3,
+                reading: 1,
+                running: 8,
+                token_usage: 0.9,
+            });
+        }
         logger.flush_all().unwrap();
-        for (stream, rows) in [("prefill_delayer", 1), ("prefill_delayer_request", 1)] {
+        for (stream, rows) in [
+            ("prefill_delayer", 1),
+            ("prefill_delayer_request", 1),
+            ("prefill_delayer_rank", 2),
+        ] {
             let path = directory
                 .path()
                 .join(format!("raw/{stream}/worker_main_2.parquet"));
