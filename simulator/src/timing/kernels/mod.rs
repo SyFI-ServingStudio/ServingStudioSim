@@ -72,6 +72,7 @@ pub mod hc_gate_mix;
 pub mod indexed_row_copy;
 pub mod inv_rope_fp8_quant;
 pub mod kda_chunk_prefill;
+pub mod kda_cp_state_exchange;
 pub mod kda_recoverssm_commit;
 pub mod kda_recoverssm_conv_verify;
 pub mod kda_recoverssm_verify;
@@ -408,6 +409,10 @@ pub use inv_rope_fp8_quant::{
 pub use kda_chunk_prefill::{
     KdaChunkPrefillKernel, KdaChunkPrefillKernelConfig, KdaChunkPrefillKernelInput,
     KdaChunkPrefillSpec,
+};
+pub use kda_cp_state_exchange::{
+    KdaCpStateExchangeKernel, KdaCpStateExchangeKernelConfig, KdaCpStateExchangeKernelInput,
+    KdaCpStateExchangeSpec,
 };
 pub use kda_recoverssm_commit::{
     KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput,
