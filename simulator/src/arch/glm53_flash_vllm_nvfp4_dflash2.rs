@@ -418,9 +418,14 @@ impl SpeculativeUnifiedModel for Glm53FlashDflash2Model {
         self.target.dsa_context_parallel()
     }
 
-    fn dsa_rank_time_ms(&self, prefill_chunk_pairs: &[(u32, u32)], decode_kv_lens: &[u32]) -> f64 {
+    fn dsa_rank_time_ms(
+        &self,
+        prefill_chunk_pairs: &[(u32, u32)],
+        segments: &[(u32, u32)],
+        decode_kv_lens: &[u32],
+    ) -> f64 {
         self.target
-            .dsa_rank_time_ms(prefill_chunk_pairs, decode_kv_lens)
+            .dsa_rank_time_ms(prefill_chunk_pairs, segments, decode_kv_lens)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {

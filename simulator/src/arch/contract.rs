@@ -568,13 +568,15 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     }
 
     /// One attention DP rank's DSA attention time over every DSA layer, in
-    /// ms, for `prefill_chunk_pairs` and decode requests at
-    /// `decode_kv_lens` (each presenting the verify width), priced by the
-    /// model's own DSA worklet. Only a model with
+    /// ms, for its own `prefill_chunk_pairs`, the context-parallel
+    /// `segments` it runs (always prefills, never short-append decodes) and
+    /// decode requests at `decode_kv_lens` (each presenting the verify
+    /// width), priced by the model's own DSA worklet. Only a model with
     /// [`Self::dsa_context_parallel`] answers; a load-aware CP split reads it.
     fn dsa_rank_time_ms(
         &self,
         _prefill_chunk_pairs: &[(u32, u32)],
+        _segments: &[(u32, u32)],
         _decode_kv_lens: &[u32],
     ) -> f64 {
         unreachable!("dsa_rank_time_ms needs a DSA context-parallel model")

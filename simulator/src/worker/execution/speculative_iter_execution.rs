@@ -233,6 +233,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         // chunks (their owners lose them), grown by each chunk's segments.
         let mut rank_pairs: Vec<Vec<(u32, u32)>> = Vec::new();
         let mut rank_decodes: Vec<Vec<u32>> = Vec::new();
+        let mut rank_segments: Vec<Vec<(u32, u32)>> = Vec::new();
         let mut bases: Vec<f64> = Vec::new();
         if split == DsaCpSplit::WaterFill {
             for (rank, group) in out.groups.iter().enumerate() {
@@ -252,7 +253,8 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                     .iter()
                     .map(|decode| decode.kv_len)
                     .collect::<Vec<_>>();
-                bases.push(self.model.dsa_rank_time_ms(&pairs, &decodes));
+                bases.push(self.model.dsa_rank_time_ms(&pairs, &[], &decodes));
+                rank_segments.push(Vec::new());
                 rank_pairs.push(pairs);
                 rank_decodes.push(decodes);
             }
@@ -265,11 +267,13 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                 DsaCpSplit::WaterFill => {
                     let slopes: Vec<f64> = (0..ranks)
                         .map(|rank| {
-                            let mut with_chunk = rank_pairs[rank].clone();
+                            let mut with_chunk = rank_segments[rank].clone();
                             with_chunk.push((prefix, append));
-                            let grown = self
-                                .model
-                                .dsa_rank_time_ms(&with_chunk, &rank_decodes[rank]);
+                            let grown = self.model.dsa_rank_time_ms(
+                                &rank_pairs[rank],
+                                &with_chunk,
+                                &rank_decodes[rank],
+                            );
                             ((grown - bases[rank]) / f64::from(append)).max(f64::MIN_POSITIVE)
                         })
                         .collect();
@@ -280,10 +284,12 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
             if split == DsaCpSplit::WaterFill {
                 for segment in &segments {
                     let rank = usize::from(segment.rank);
-                    rank_pairs[rank].push((segment.prefix, segment.tokens));
-                    bases[rank] = self
-                        .model
-                        .dsa_rank_time_ms(&rank_pairs[rank], &rank_decodes[rank]);
+                    rank_segments[rank].push((segment.prefix, segment.tokens));
+                    bases[rank] = self.model.dsa_rank_time_ms(
+                        &rank_pairs[rank],
+                        &rank_segments[rank],
+                        &rank_decodes[rank],
+                    );
                 }
             }
             out.dsa_cp.push(DsaCpChunk {

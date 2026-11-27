@@ -1598,22 +1598,24 @@ impl Glm53FlashDpAttnEpModel {
         })
     }
 
-    /// One DSA layer's time on a rank running `prefill_chunk_pairs` and
-    /// decodes at `decode_kv_lens` (each the verify width of rows): what the
-    /// water-fill split levels. Zero for no work.
+    /// One DSA layer's time on a rank running its own `prefill_chunk_pairs`,
+    /// the context-parallel `segments` and decodes at `decode_kv_lens` (each
+    /// the verify width of rows): what the water-fill split levels. Zero for
+    /// no work.
     pub(crate) fn dsa_rank_time_ms(
         &self,
         prefill_chunk_pairs: &[(u32, u32)],
+        segments: &[(u32, u32)],
         decode_kv_lens: &[u32],
     ) -> f64 {
         let model = self
             .dsa_cp
             .as_ref()
             .expect("dsa_rank_time_ms needs dsa_context_parallel");
-        if prefill_chunk_pairs.is_empty() && decode_kv_lens.is_empty() {
+        if prefill_chunk_pairs.is_empty() && segments.is_empty() && decode_kv_lens.is_empty() {
             return 0.0;
         }
-        let (_, dsa) = attention_inputs(prefill_chunk_pairs, decode_kv_lens);
+        let dsa = dsa_with_segments(prefill_chunk_pairs, segments, decode_kv_lens);
         let mut slots = vec![LeafMetrics::ZERO; model.probe_slots];
         let mut scratch = Vec::new();
         let mut evaluator = Evaluator::new(&mut slots);
@@ -1878,29 +1880,42 @@ fn context_parallel_dsa(
         .filter(|chunk| usize::from(chunk.owner) == rank)
         .map(|chunk| chunk.pair_index as usize)
         .collect();
-    let mut pairs: Vec<(u32, u32)> = group
+    let pairs: Vec<(u32, u32)> = group
         .prefill_chunk_pairs
         .iter()
         .enumerate()
         .filter(|(index, _)| !moved.contains(index))
         .map(|(_, &pair)| pair)
         .collect();
-    pairs.extend(dsa_cp.iter().flat_map(|chunk| {
-        chunk
-            .segments
-            .iter()
-            .filter(|segment| usize::from(segment.rank) == rank)
-            .map(|segment| (segment.prefix, segment.tokens))
-    }));
-    if moved.is_empty() && pairs.len() == group.prefill_chunk_pairs.len() {
+    let segments: Vec<(u32, u32)> = dsa_cp
+        .iter()
+        .flat_map(|chunk| {
+            chunk
+                .segments
+                .iter()
+                .filter(|segment| usize::from(segment.rank) == rank)
+                .map(|segment| (segment.prefix, segment.tokens))
+        })
+        .collect();
+    if moved.is_empty() && segments.is_empty() {
         return Ok(own);
     }
-    let total = group.prefill_tokens + group.decode_tokens;
-    Ok(if total == 0 && pairs.is_empty() {
-        own
-    } else {
-        attention_inputs(&pairs, &group.decode_kv_lens).1
-    })
+    Ok(dsa_with_segments(&pairs, &segments, &group.decode_kv_lens))
+}
+
+/// A rank's DSA input: its own chunks split the way vLLM's metadata does
+/// ([`attention_inputs`]: a one-token extend runs as a decode), then the
+/// context-parallel segments it runs, which stay prefill rows whatever their
+/// length (a one-token segment is a slice of a prefill chunk, not a request
+/// extending by one token).
+fn dsa_with_segments(
+    prefill_chunk_pairs: &[(u32, u32)],
+    segments: &[(u32, u32)],
+    decode_kv_lens: &[u32],
+) -> Glm53DsaAttnLocalWorkletInput {
+    let (_, mut dsa) = attention_inputs(prefill_chunk_pairs, decode_kv_lens);
+    dsa.prefill_chunk_pairs.extend_from_slice(segments);
+    dsa
 }
 
 /// Check the chunks against `input` and total their traffic.
@@ -2461,5 +2476,50 @@ mod tests {
         let mut missing = chunk;
         missing.pair_index = 2;
         assert!(normalize_input(&batch, &[missing], 4, 1, 131072, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn a_one_token_segment_stays_a_prefill_row() {
+        // A water-filled split can hand a rank one token near the start of a
+        // fresh prompt; vLLM's one-token-extend-as-decode rule must not turn
+        // that slice into a decode (here context 4, short of the 8 verify
+        // rows a decode presents).
+        let mut groups = vec![ArchGroupInput::default(); 2];
+        groups[0] = ArchGroupInput {
+            batch_tokens: 300,
+            prefill_tokens: 300,
+            decode_tokens: 0,
+            prefill_chunk_pairs: vec![(0, 300)],
+            decode_kv_lens: Vec::new(),
+            total_kv_len: 0,
+        };
+        let batch = input(groups);
+        let chunk = DsaCpChunk {
+            owner: 0,
+            pair_index: 0,
+            segments: vec![segment(0, 0, 3), segment(1, 3, 297)],
+            broadcast_prefix_tokens: 0,
+        };
+        let one = DsaCpChunk {
+            segments: vec![segment(0, 0, 3), segment(1, 3, 1)],
+            ..chunk.clone()
+        };
+        let cp = normalize_input(&batch, &[chunk], 2, 1, 131072, 1, &[]).unwrap();
+        assert_eq!(cp.ranks[1].dsa.prefill_chunk_pairs, vec![(3, 297)]);
+        let mut groups = vec![ArchGroupInput::default(); 2];
+        groups[0] = ArchGroupInput {
+            batch_tokens: 4,
+            prefill_tokens: 4,
+            decode_tokens: 0,
+            prefill_chunk_pairs: vec![(0, 4)],
+            decode_kv_lens: Vec::new(),
+            total_kv_len: 0,
+        };
+        let cp = normalize_input(&input(groups), &[one], 2, 1, 131072, 1, &[]).unwrap();
+        assert_eq!(cp.ranks[1].dsa.prefill_chunk_pairs, vec![(3, 1)]);
+        assert!(cp.ranks[1].dsa.decode_kv_lens.is_empty());
+        // The worklet accepts the one-token prefill (the enumerating test
+        // bridge prices nothing; this checks the input is valid).
+        built_cp(2, true).dsa_rank_time_ms(&[], &[(3, 1)], &[]);
     }
 }
