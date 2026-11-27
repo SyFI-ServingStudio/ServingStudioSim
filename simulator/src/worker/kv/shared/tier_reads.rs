@@ -260,7 +260,7 @@ impl TierReads {
     }
 }
 
-/// One PD decode write-back on its way into HBM.
+/// One PD decode write-back on its way into this store.
 #[derive(Clone, Debug)]
 pub(crate) struct InboundWriteback {
     pub(crate) partition: PartitionId,
@@ -269,11 +269,21 @@ pub(crate) struct InboundWriteback {
     pub(crate) round: HandBack,
     /// Context tokens it carries: the prompt and every output but the last.
     pub(crate) tokens: u64,
-    /// What it holds in HBM's loading area; `None` unstaged.
-    pub(crate) staged: Option<StagedCharge>,
-    /// Into the shared DRAM pool (`writeback_target: shared-pool`), holding
-    /// nothing in this HBM.
-    pub(crate) pooled: bool,
+    pub(crate) into: WritebackInto,
+}
+
+/// Where a PD decode write-back lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WritebackInto {
+    /// This store's HBM, holding its footprint until it lands, and its share
+    /// of HBM's loading area (`staged`; `None` unstaged).
+    Hbm { staged: Option<StagedCharge> },
+    /// This store's DRAM tier at the landing (`writeback_landing: dram`),
+    /// holding nothing meanwhile.
+    Dram,
+    /// The shared DRAM pool (`writeback_target: shared-pool`), written at
+    /// the start, holding nothing in this HBM.
+    Pool,
 }
 
 /// Write-backs from a PD decode in flight, by landing time.

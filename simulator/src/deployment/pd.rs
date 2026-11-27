@@ -37,9 +37,9 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
-use crate::worker::config::WritebackTarget;
-use crate::worker::kv::SharedTierPool;
+use crate::worker::config::{WritebackLanding, WritebackTarget};
 use crate::worker::kv::{check_handoff_layouts, TierBytes};
+use crate::worker::kv::{SharedTierPool, DRAM_TIER};
 use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
     build_pd_decode_worker, build_pd_prefill_worker, build_pipeline_head_worker,
@@ -282,6 +282,7 @@ fn build_pipeline_prefill(
     let IterWorkerSel::PipelineChunkedPrefill {
         pd_release,
         writeback_target,
+        writeback_landing,
         pd_max_pending_kv_fraction,
         ..
     } = &pg.worker
@@ -300,6 +301,21 @@ fn build_pipeline_prefill(
             );
             (true, true)
         }
+    };
+    let dram_landing = match (writeback_target.unwrap_or_default(), writeback_landing) {
+        (_, None) | (WritebackTarget::StickyPrefill, Some(WritebackLanding::Hbm)) => false,
+        (WritebackTarget::StickyPrefill, Some(WritebackLanding::Dram)) => {
+            ensure!(
+                pool.is_none(),
+                "pd: writeback_landing: dram lands in the head's own DRAM tier; with a shared \
+                 DRAM pool use writeback_target: shared-pool"
+            );
+            true
+        }
+        (target, Some(landing)) => bail!(
+            "pd: writeback_landing ({landing:?}) places a writeback_target: sticky-prefill \
+             write-back; got writeback_target {target:?}"
+        ),
     };
     let mut prefill_worker = pg.worker.clone();
     if let (Some(pool), IterWorkerSel::PipelineChunkedPrefill { prefix_tiers, .. }) =
@@ -324,6 +340,16 @@ fn build_pipeline_prefill(
     );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
     prefill_wc.pd_writeback = writeback;
+    if dram_landing {
+        ensure!(
+            prefill_wc
+                .prefix_tiers
+                .first()
+                .is_some_and(|tier| tier.name == DRAM_TIER),
+            "pd: writeback_landing: dram lands in the prefill's DRAM tier; set dram_tier_gb"
+        );
+    }
+    prefill_wc.pd_writeback_dram = dram_landing;
     if let Some(fraction) = *pd_max_pending_kv_fraction {
         ensure!(
             fraction > 0.0 && fraction <= 1.0,

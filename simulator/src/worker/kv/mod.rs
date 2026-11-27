@@ -615,6 +615,19 @@ pub trait HandoffKv: IterWorkerKv {
         ready: Time,
         now: Time,
     );
+    /// `writeback_landing: dram`: start `request`'s write-back of `round`,
+    /// `tokens` context tokens landing at `ready` in the DRAM tier. It holds
+    /// nothing meanwhile (no HBM, no loading area), so it never waits; at
+    /// [`Self::restore_writeback`] DRAM makes room by evicting down the tier
+    /// chain.
+    fn start_dram_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+    );
     /// When the next write-back lands.
     fn next_writeback_landing(&self) -> Option<Time>;
     /// The write-backs landed by `now`, in landing order, with their landing
@@ -624,8 +637,9 @@ pub trait HandoffKv: IterWorkerKv {
     /// session's `current` round, its context supersedes every older copy of
     /// the session (HBM's retained prefix and each host tier's entry are
     /// invalidated) and becomes the retained prefix, written through to the
-    /// tiers as the finished round; otherwise (a later round has already
-    /// left) it is dropped.
+    /// tiers as the finished round; landing in DRAM, it becomes the DRAM
+    /// tier's entry instead, superseding the shorter copies once a tier
+    /// keeps it. Otherwise (a later round has already left) it is dropped.
     fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time);
 
     /// `writeback_target: shared-pool`: put `request`'s finished `round`,

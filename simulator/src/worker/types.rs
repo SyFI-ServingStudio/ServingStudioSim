@@ -746,6 +746,10 @@ pub struct WorkerConfig {
     /// shared DRAM pool (`writeback_target: shared-pool`), not this head's
     /// HBM. Only the pipeline recipe reads it.
     pub pd_writeback_pool: bool,
+    /// With `pd_writeback` on a PD prefill head, not into the pool: the
+    /// round lands in this head's DRAM tier at once (`writeback_landing:
+    /// dram`), not in its HBM. Only the pipeline recipe reads it.
+    pub pd_writeback_dram: bool,
     /// The PD prefill heads' shared DRAM pool (`shared_pool`): this head's
     /// DRAM tier (`prefix_tiers[0]`, its segment) joins it. Only the
     /// pipeline recipe reads it.
@@ -865,6 +869,7 @@ impl Default for WorkerConfig {
             pd_writeback: false,
             pd_max_pending_kv_fraction: None,
             pd_writeback_pool: false,
+            pd_writeback_dram: false,
             shared_dram_pool: None,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
