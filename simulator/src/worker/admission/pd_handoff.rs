@@ -1,6 +1,12 @@
-//! Completion rule for a pipeline head that is the prefill side of a PD
-//! deployment: a sibling of [`ExternalDecode`](super::external_decode), whose
-//! decode also runs elsewhere but hands its context back at once.
+//! Completion rule for the prefill side of a PD deployment: a pipeline head,
+//! or an attention-DP chunked-prefill worker through its PD prefill ingress
+//! (`pd_prefill_ingress.rs`). A sibling of
+//! [`ExternalDecode`](super::external_decode), whose decode also runs
+//! elsewhere but hands its context back at once.
+//!
+//! Each hand-off is held on the partition that prefilled it (a pipeline
+//! head's one partition, or an attention DP rank), and the rule remembers that
+//! partition: a session round's write-back lands back on it.
 //!
 //! Here the decode side pulls the context first. A request whose prompt left
 //! the last stage with its first token, and has outputs left, is handed off:
@@ -132,6 +138,8 @@ impl PendingCap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefillHandoff {
     pub request: RequestId,
+    /// The partition holding the context.
+    pub partition: PartitionId,
     pub kv_tokens: u64,
     /// Each stage's slice of the context, in stage order.
     pub stage_bytes: Rc<[u64]>,
@@ -164,8 +172,9 @@ pub(crate) struct PdHandoff {
 /// The write-back side of [`PdHandoff`].
 struct PdWriteback {
     cluster: SharedGpuCluster,
-    /// Each handed-off session request's round, until its write-back starts.
-    rounds: HashMap<RequestId, HandBack>,
+    /// Each handed-off session request's round and the partition that
+    /// prefilled it, until its write-back starts.
+    rounds: HashMap<RequestId, (HandBack, PartitionId)>,
     /// Each session's latest handed-off request: only its write-back is the
     /// session's current context.
     latest: HashMap<u32, RequestId>,
@@ -279,13 +288,14 @@ impl PdHandoff {
     ) {
         if let Some(writeback) = &mut self.writeback {
             if let Some(round) = kv_store.writeback_round(request) {
-                writeback.rounds.insert(request, round);
+                writeback.rounds.insert(request, (round, partition));
                 writeback.latest.insert(round.session_id(), request);
             }
         }
         kv_store.hold(partition, request, kv_tokens);
         self.handed_off.push(PrefillHandoff {
             request,
+            partition,
             kv_tokens,
             stage_bytes: self.stage_bytes.bytes_at(kv_tokens),
         });
@@ -304,6 +314,16 @@ impl PdHandoff {
         }
     }
 
+    /// The partition a write-back of `request` would land on: the one that
+    /// prefilled it, while its round waits to be taken back.
+    pub(crate) fn round_partition(&self, request: RequestId) -> Option<PartitionId> {
+        let writeback = self.writeback.as_ref()?;
+        writeback
+            .rounds
+            .get(&request)
+            .map(|&(_, partition)| partition)
+    }
+
     /// Queue a decode's write-back of a round handed off here.
     pub(crate) fn accept_writeback(&mut self, writeback: DecodeWriteback) {
         self.writeback
@@ -314,11 +334,11 @@ impl PdHandoff {
     }
 
     /// Put back the write-backs landed by `now`, pushing each to `done`,
-    /// then start the waiting ones, in order, while the store has room.
+    /// then start the waiting ones, in order, while the store has room on the
+    /// partition that prefilled each.
     pub(crate) fn advance_writebacks<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
-        partition: PartitionId,
         now: Time,
         done: &mut Vec<LandedWriteback>,
     ) {
@@ -347,11 +367,11 @@ impl PdHandoff {
         if writeback.landing == Landing::Pool {
             while let Some((front, _)) = writeback.waiting.pop_front() {
                 let round = writeback.rounds.remove(&front.req);
-                let current = round.is_some_and(|round| {
+                let current = round.is_some_and(|(round, _)| {
                     writeback.latest.get(&round.session_id()) == Some(&front.req)
                 });
                 let ready = match round {
-                    Some(round) if current => kv_store.start_pool_writeback(
+                    Some((round, partition)) if current => kv_store.start_pool_writeback(
                         partition,
                         front.req,
                         round,
@@ -362,7 +382,7 @@ impl PdHandoff {
                     _ => None,
                 };
                 match (ready, round) {
-                    (Some(_), Some(round)) => {
+                    (Some(_), Some((round, _))) => {
                         writeback.in_flight.insert(
                             front.req,
                             (front.decode_worker, round.session_id(), front.kv_tokens),
@@ -383,7 +403,7 @@ impl PdHandoff {
             let room = match round {
                 // DRAM takes it as it lands, holding nothing meanwhile.
                 Some(_) if writeback.landing == Landing::Dram => WritebackRoom::Start,
-                Some(_) => kv_store.has_writeback_room(partition, front.kv_tokens),
+                Some((_, partition)) => kv_store.has_writeback_room(partition, front.kv_tokens),
                 // Not a session round handed off here: nothing to take back.
                 None => WritebackRoom::Never,
             };
@@ -407,7 +427,7 @@ impl PdHandoff {
                 WritebackRoom::Start => {
                     let start = if *waited { now } else { front.at };
                     let (front, _) = writeback.waiting.pop_front().unwrap();
-                    let round = round.expect("a write-back with room has a round");
+                    let (round, partition) = round.expect("a write-back with room has a round");
                     writeback.rounds.remove(&front.req);
                     let stage_bytes = self.stage_bytes.bytes_at(front.kv_tokens);
                     assert_eq!(

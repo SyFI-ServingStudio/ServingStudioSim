@@ -109,6 +109,11 @@ prefill PrefillDone
 The producer is ticked first so same-time handoffs can be consumed without an
 extra global tick. Pool tags are preserved in cost logs and cluster metadata.
 
+With a write-back (the attention-DP prefill pairing) `WritebackReady` routes to
+the source prefill worker as `PdPrefillMsg::Writeback` and its
+`WritebackLanded` back to the decode; `with_session_affinity` places session
+requests with `admit_session`.
+
 ## AFD (`afd_*.rs`)
 
 AFD has a different L6 protocol and therefore dedicated controllers.

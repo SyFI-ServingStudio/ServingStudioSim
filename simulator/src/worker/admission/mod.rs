@@ -14,6 +14,7 @@ mod fresh_request_slot_admission;
 mod local_prefill_decode_admission;
 mod microbatch_budget;
 mod pd_handoff;
+mod pd_prefill_ingress;
 mod phase_switch;
 mod pipelined_chunked_prefill_admission;
 mod placement;
@@ -36,7 +37,9 @@ pub use dsa_placement::{DsaCpBroadcast, DsaCpConfig, DsaCpDecode, DsaCpSmall, Ds
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
 pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSplit};
+pub(crate) use pd_handoff::PdHandoff;
 pub use pd_handoff::{LandedWriteback, PrefillHandoff};
+pub use pd_prefill_ingress::PdPrefillIngress;
 pub use phase_switch::PhaseSwitchConfig;
 pub use pipelined_chunked_prefill_admission::PipelinedChunkedPrefillAdmission;
 pub use placement::LoadBalance;

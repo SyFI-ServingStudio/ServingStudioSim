@@ -83,6 +83,7 @@ mod tests {
     use super::*;
     use crate::common::{RequestId, SessionInput, Time};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
+    use crate::worker::gpu_cluster::KvSource;
     use crate::worker::types::{PdPrefillEvent, PdPrefillMsg};
 
     #[test]
@@ -109,7 +110,7 @@ mod tests {
             vec![PdPrefillEvent::PrefillDone {
                 worker: WorkerId(0),
                 req: RequestId(0),
-                send_gid: 0,
+                source: KvSource::Group(0),
                 kv_tokens: 16,
             }]
         );
@@ -149,7 +150,7 @@ mod tests {
             vec![PdPrefillEvent::PrefillDone {
                 worker: WorkerId(0),
                 req: RequestId(0),
-                send_gid: 0,
+                source: KvSource::Group(0),
                 kv_tokens: 116,
             }]
         );
@@ -188,7 +189,7 @@ mod tests {
             vec![PdPrefillEvent::PrefillDone {
                 worker: WorkerId(0),
                 req: RequestId(0),
-                send_gid: 0,
+                source: KvSource::Group(0),
                 kv_tokens: 116,
             }]
         );
@@ -250,13 +251,13 @@ mod tests {
                 PdPrefillEvent::PrefillDone {
                     worker: WorkerId(0),
                     req: RequestId(0),
-                    send_gid: 0,
+                    source: KvSource::Group(0),
                     kv_tokens: 116,
                 },
                 PdPrefillEvent::PrefillDone {
                     worker: WorkerId(0),
                     req: RequestId(1),
-                    send_gid: 0,
+                    source: KvSource::Group(0),
                     kv_tokens: 120,
                 },
             ]

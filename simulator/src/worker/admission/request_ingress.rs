@@ -42,6 +42,13 @@
 //! the write-back's back-pressure on the decode. The request itself completes
 //! at its last token, as without a write-back.
 //!
+//! [`PdPrefillIngress`](super::pd_prefill_ingress::PdPrefillIngress) — the
+//! prefill side of PD. Requests arrive fresh, as with [`LocalIngress`], but
+//! leave at their first token: the ingress holds a finished prompt's
+//! context on its rank for the decode side's pull
+//! ([`RequestIngress::HANDS_OFF_PREFILLS`]), and with a write-back takes the
+//! decode's finished rounds back into that rank (`pd_prefill_ingress.rs`).
+//!
 //! Reading order: stage vocabulary → trait → local ingress → hand-off ingress.
 
 use std::collections::{HashMap, VecDeque};
@@ -51,7 +58,9 @@ use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster};
 use crate::worker::kv::{HandoffKv, KvStore, PrefixKv, SharedKvAccounting};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::{PdDecodeEvent, PdDecodeMsg, WorkerEventCommon, WorkerMsgCommon};
+use crate::worker::types::{
+    DecodeWriteback, PdDecodeEvent, PdDecodeMsg, WorkerEventCommon, WorkerMsgCommon,
+};
 
 /// The stage codes a lifecycle stamps, in its deployment's vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +79,11 @@ pub enum Inbound<H> {
     Handoff(H),
     /// The prefill took in a finished request's write-back at the given time.
     WritebackLanded(RequestId, Time),
+    /// PD prefill: the decode side's pull of the request's held context
+    /// landed at the given time.
+    ReleaseKv(RequestId, Time),
+    /// PD prefill: a decode sends a finished round's context back.
+    Writeback(DecodeWriteback),
 }
 
 /// Where a chunked-prefill lifecycle's requests come from.
@@ -80,8 +94,56 @@ pub trait RequestIngress {
     type Handoff;
     const STAGES: LifecycleStages;
 
+    /// Whether a request that finishes its prefill here with outputs left
+    /// leaves for a decode elsewhere ([`Self::hand_off_prefilled`]) instead
+    /// of decoding here. Such a lifecycle stamps `STAGES.decode` at the
+    /// hand-off: its requests' decode here is the wait for the pull.
+    const HANDS_OFF_PREFILLS: bool = false;
+
     fn route(msg: Self::Msg) -> Inbound<Self::Handoff>;
     fn handoff_request(handoff: &Self::Handoff) -> RequestId;
+    /// Output tokens a fresh request reserves KV for here: every one, or,
+    /// when prefills are handed off, only the first, which the prefill
+    /// computes (the decode side reserves the rest).
+    fn reserved_output_tokens(target_output_tokens: u32) -> u32 {
+        match Self::HANDS_OFF_PREFILLS {
+            true => target_output_tokens.min(1),
+            false => target_output_tokens,
+        }
+    }
+    /// Hold a finished prompt's `kv_tokens` of context on `partition` for the
+    /// decode side's pull; the hand-off is emitted by
+    /// [`Self::emit_handed_off`]. Only when [`Self::HANDS_OFF_PREFILLS`].
+    fn hand_off_prefilled<K: HandoffKv>(
+        &mut self,
+        kv_store: &mut K,
+        request: RequestId,
+        partition: PartitionId,
+        kv_tokens: u64,
+    ) {
+        let _ = (kv_store, request, partition, kv_tokens);
+        unreachable!("only a PD prefill ingress hands a prefilled request off")
+    }
+    /// Emit the hand-offs since the last call, in hand-off order.
+    fn emit_handed_off(&mut self, worker: WorkerId, events: &mut Vec<Self::Event>) {
+        let _ = (worker, events);
+    }
+    /// The decode side pulled `request`'s held context at `at`.
+    fn release_handoff<K: HandoffKv>(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
+        let _ = (kv_store, request, at);
+        unreachable!("only a PD prefill ingress holds a context for a decode pull")
+    }
+    /// Queue a decode's write-back of a round prefilled here.
+    fn accept_writeback(&mut self, writeback: DecodeWriteback) {
+        let _ = writeback;
+        unreachable!("only a PD prefill ingress takes a decode's context back")
+    }
+    /// When the ingress next needs a formation without new work: the next
+    /// write-back landing; `None` for none.
+    fn next_landing<K: HandoffKv>(&self, kv_store: &K) -> Option<Time> {
+        let _ = kv_store;
+        None
+    }
     /// Queue `handoff` on the rank the lifecycle placed it on.
     fn queue_handoff(&mut self, partition: u16, handoff: Self::Handoff, context: &WorkerContext);
     /// Hand-offs placed on `partition` whose pull has not started: they wait,
@@ -91,8 +153,9 @@ pub trait RequestIngress {
     fn queued_handoffs(&self) -> u32;
     fn cancel_handoff(&mut self, request: RequestId) -> bool;
     /// At a formation: put the landed pulls' requests into decode (pushed to
-    /// `entered_decode`), then start the pulls whose footprint fits.
-    fn advance_handoffs<K: KvStore>(
+    /// `entered_decode`), then start the pulls whose footprint fits. A PD
+    /// prefill ingress lands and starts its write-backs here instead.
+    fn advance_handoffs<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -164,7 +227,7 @@ impl RequestIngress for LocalIngress {
         false
     }
 
-    fn advance_handoffs<K: KvStore>(
+    fn advance_handoffs<K: HandoffKv>(
         &mut self,
         _kv_store: &mut K,
         _context: &WorkerContext,
@@ -414,7 +477,7 @@ impl RequestIngress for HandoffIngress {
         false
     }
 
-    fn advance_handoffs<K: KvStore>(
+    fn advance_handoffs<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,

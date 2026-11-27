@@ -50,7 +50,7 @@ pub(crate) use workers::iter::{
 };
 pub use workers::iter::{
     BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, PdPrefillWorker,
-    PdSpeculativeDecodeWorker, SpeculativeWorker,
+    PdSpeculativeDecodeWorker, PdSpeculativePrefillWorker, SpeculativeWorker,
 };
 pub(crate) use workers::pd_decode::build_pd_decode_worker;
 pub use workers::pd_decode::PdDecodeWorker;

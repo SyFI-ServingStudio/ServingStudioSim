@@ -1115,7 +1115,7 @@ where
 
     fn advance_writebacks(&mut self, kv_store: &mut K, now: Time, done: &mut Vec<LandedWriteback>) {
         if let Some(pd_handoff) = &mut self.pd_handoff {
-            pd_handoff.advance_writebacks(kv_store, PARTITION, now, done);
+            pd_handoff.advance_writebacks(kv_store, now, done);
         }
     }
 

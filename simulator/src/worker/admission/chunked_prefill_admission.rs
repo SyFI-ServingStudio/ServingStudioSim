@@ -42,6 +42,12 @@
 //! decode. Placement, decode, retraction and completion are this lifecycle's
 //! either way, so a request decodes the same whichever way it arrived; the
 //! ingress also fixes the message protocol and the stage vocabulary.
+//! `PdPrefillIngress` makes the worker a PD prefill instance: requests
+//! reserve KV for their prompt and first token, and a prompt that finishes
+//! with outputs left is held on its rank and handed off instead of entering
+//! decode (`RequestIngress::HANDS_OFF_PREFILLS`), so every batch is prefill
+//! only; the ingress lands the decode's write-backs on the rank that
+//! prefilled each round.
 //!
 //! An optional SGLang prefill delayer (`prefill_delayer.rs`) negotiates, once
 //! per formation, whether fresh prompts may be admitted on any rank this
@@ -406,15 +412,19 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     }
 
     /// Emit a finished prompt's first token and hand it to decode (or
-    /// complete it).
+    /// complete it). With an ingress that hands prefills off, a request with
+    /// outputs left is held for the decode side's pull instead and pushed to
+    /// `handed_off`.
     #[allow(clippy::too_many_arguments)]
-    fn finish_prefill<K: ChunkedPrefillKv>(
+    fn finish_prefill<K: ChunkedPrefillKv + HandoffKv>(
         kv_store: &mut K,
         context: &WorkerContext,
+        ingress: &mut I,
         request: RequestId,
         partition: u16,
         reprocessed: bool,
         completed: &mut Vec<RequestId>,
+        handed_off: &mut Vec<RequestId>,
         tp: Option<&TpPrefill>,
         now: Time,
     ) {
@@ -447,6 +457,16 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 .saturating_sub(record.progress.output_tokens_emitted)
         };
         let complete = context.requests.borrow()[request].is_complete();
+        if I::HANDS_OFF_PREFILLS && !complete {
+            let kv_tokens = u64::from(
+                kv_store
+                    .resolved_prefill_context(request)
+                    .post_prefill_context_tokens(),
+            );
+            ingress.hand_off_prefilled(kv_store, request, partition, kv_tokens);
+            handed_off.push(request);
+            return;
+        }
         // A TP prefill's replicas go; a decoding request waits for its KDA
         // gather, and the store commits it for decode when that lands.
         if tp.is_some()
@@ -823,7 +843,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     /// Put the hand-offs whose pulls landed into decode, where they join the
     /// running set in the order FCFS retraction reads, then start the pulls
     /// that fit. Nothing for a local ingress.
-    fn advance_handoffs<K: ChunkedPrefillKv>(
+    fn advance_handoffs<K: ChunkedPrefillKv + HandoffKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -1470,6 +1490,14 @@ where
                 self.ingress.writeback_landed(kv_store, request, at);
                 return;
             }
+            Inbound::ReleaseKv(request, at) => {
+                self.ingress.release_handoff(kv_store, request, at);
+                return;
+            }
+            Inbound::Writeback(writeback) => {
+                self.ingress.accept_writeback(writeback);
+                return;
+            }
         };
         let (
             arrival_time,
@@ -1488,7 +1516,7 @@ where
             (
                 arrival_time,
                 record.request.definition.prompt_tokens,
-                record.request.definition.target_output_tokens,
+                I::reserved_output_tokens(record.request.definition.target_output_tokens),
                 record.request.definition.session,
                 record
                     .request
@@ -1804,6 +1832,7 @@ where
     ) {
         for partition in 0..kv_store.num_partitions() as u16 {
             let mut completed = Vec::new();
+            let mut handed_off = Vec::new();
             if batch_plan.partition_runs_decode(partition) {
                 self.decode_completion.complete_decodes(
                     kv_store,
@@ -1827,10 +1856,12 @@ where
                     Self::finish_prefill(
                         kv_store,
                         context,
+                        &mut self.ingress,
                         request,
                         partition,
                         reprocessed,
                         &mut completed,
+                        &mut handed_off,
                         self.tp.as_ref(),
                         now,
                     );
@@ -1888,10 +1919,12 @@ where
                         _ => Self::finish_prefill(
                             kv_store,
                             context,
+                            &mut self.ingress,
                             request,
                             partition,
                             reprocessed,
                             &mut completed,
+                            &mut handed_off,
                             self.tp.as_ref(),
                             now,
                         ),
@@ -1900,6 +1933,10 @@ where
             }
             kv_store.clear_prefill_admits(partition);
 
+            for request in handed_off {
+                self.admission_order.remove(&request);
+            }
+            self.ingress.emit_handed_off(context.id, events);
             for request in completed {
                 self.admission_order.remove(&request);
                 match &mut self.external_decode {
@@ -1934,9 +1971,13 @@ where
 
     fn next_read_landing(&self, kv_store: &K) -> Option<Time> {
         let gather = kv_store.next_tp_landing();
-        match (kv_store.next_tier_landing(), gather) {
+        let landing = match (kv_store.next_tier_landing(), gather) {
             (Some(read), Some(gather)) => Some(read.min(gather)),
             (read, gather) => read.or(gather),
+        };
+        match (landing, self.ingress.next_landing(kv_store)) {
+            (Some(landing), Some(writeback)) => Some(landing.min(writeback)),
+            (landing, writeback) => landing.or(writeback),
         }
     }
 

@@ -6,7 +6,7 @@
 use crate::common::{RequestId, Time, WorkerId};
 use crate::worker::admission::{
     ChunkedPrefillAdmission, HandoffIngress, IterAdmission, LocalPrefillDecodeAdmission,
-    PendingOrder, PrefillHandoffAdmission, SpeculativeDecodeCompletion,
+    PdPrefillIngress, PendingOrder, PrefillHandoffAdmission, SpeculativeDecodeCompletion,
 };
 use crate::worker::execution::{
     IterModelExecution, SpeculativeIterExecution, UnifiedIterExecution,
@@ -84,6 +84,15 @@ pub type SpeculativeWorker<M> = IterBatchWorker<
 pub type PdSpeculativeDecodeWorker<M> = IterBatchWorker<
     KvCacheStore,
     ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>,
+    SpeculativeIterExecution<M>,
+>;
+/// `SpeculativeWorker` as a PD prefill instance: the same axes, its lifecycle
+/// handing each finished prompt off (`PdPrefillIngress`) instead of decoding
+/// it, so it speaks the PD prefill protocol and prefills exactly as the
+/// colocated worker does, over the same attention DP ranks.
+pub type PdSpeculativePrefillWorker<M> = IterBatchWorker<
+    KvCacheStore,
+    ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, PdPrefillIngress>,
     SpeculativeIterExecution<M>,
 >;
 pub type PdPrefillWorker<M> =

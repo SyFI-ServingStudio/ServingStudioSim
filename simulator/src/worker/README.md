@@ -40,6 +40,7 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `speculative` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>` | `SpeculativeIterExecution` | `IterBatchWorker` |
 | `speculative` as a `pd` decode pool (`build_pd_speculative_decode_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
+| `speculative` as a `pd` prefill pool (`build_pd_speculative_prefill_worker`) | as `speculative` | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, PdPrefillIngress>` | `SpeculativeIterExecution` | `IterBatchWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
@@ -251,7 +252,12 @@ L4 input.
 
 `RequestIngress` is the lifecycle's other sub-axis: where its requests come
 from. `LocalIngress` (the default) takes `WorkerMsgCommon` requests and
-prefills them here. `HandoffIngress` speaks the PD decode protocol: a
+prefills them here. `PdPrefillIngress` speaks the PD prefill protocol: requests
+arrive fresh and reserve KV for their prompt and first token only; a prompt
+that finishes with outputs left is held on its rank (`RequestIngress::HANDS_OFF_PREFILLS`,
+through `admission/pd_handoff.rs`) and handed off as `PrefillDone` with its rank's one
+slice, so the worker runs prefill-only batches; `ReleaseKv` releases the hold and
+a sticky write-back lands in that rank's DRAM tier. `HandoffIngress` speaks the PD decode protocol: a
 `PdDecodeMsg::Handoff` is placed on a rank by the lifecycle's own placement
 (`dp_placement`) when it arrives, waits in that rank's FIFO until its whole
 footprint fits, reserves it (`KvCacheStore::reserve`), and pulls its context
@@ -334,7 +340,8 @@ send comm group. Formation is a step boundary, so `IterAdmission::form_batch`
 may also emit protocol events (a hand-off ingress lands pulls there and emits
 `PullComplete`). The PD speculative decode recipe is the `speculative` recipe
 (`speculative_parts`) with `HandoffIngress` and one receive comm group per
-attention DP rank.
+attention DP rank. The PD speculative prefill recipe is the same with
+`PdPrefillIngress` and one send comm group per rank.
 
 ### 2. Pull plus decode: `workers/pd_decode/`
 
@@ -426,7 +433,8 @@ Deployments and pool controllers only call those recipes:
 - unified → `build_barebone_worker` / `build_hp_worker` /
   `build_chunked_prefill_worker` / `build_speculative_worker`
 - PD → `build_pd_prefill_worker` / `build_pd_decode_worker` /
-  `build_pd_speculative_decode_worker` (decode of a pipeline prefill pool);
+  `build_pd_speculative_decode_worker` (decode of a pipeline or attention-DP prefill
+  pool) / `build_pd_speculative_prefill_worker` (an attention-DP prefill pool);
   a pipeline prefill pool builds `build_pipeline_head_worker` /
   `build_pipeline_stage_worker` with `pd_handoff` set
 - AFD attention → `build_afd_attention_worker`

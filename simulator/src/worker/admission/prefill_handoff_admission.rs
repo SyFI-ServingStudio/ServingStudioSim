@@ -4,6 +4,7 @@ use crate::common::{PdStage, RequestId, Time};
 use crate::worker::admission::{
     AdmissionCandidate, EnqueueSequence, IterAdmission, PendingOrderPolicy,
 };
+use crate::worker::gpu_cluster::KvSource;
 use crate::worker::kv::{HandoffKv, PrefixKv, ResolvedPrefillContext};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{IterBatchPlan, PdPrefillEvent, PdPrefillMsg};
@@ -100,6 +101,10 @@ where
                 self.policy.push(candidate, &mut self.policy_context);
             }
             PdPrefillMsg::ReleaseKv { req, at } => kv_store.complete_handoff(req, at),
+            PdPrefillMsg::Writeback(writeback) => panic!(
+                "a pd_prefill worker takes no write-back (request {:?})",
+                writeback.req
+            ),
         }
     }
 
@@ -185,7 +190,7 @@ where
                 events.push(PdPrefillEvent::PrefillDone {
                     worker: context.id,
                     req: request,
-                    send_gid: self.send_group_id,
+                    source: KvSource::Group(self.send_group_id),
                     kv_tokens,
                 });
             }
