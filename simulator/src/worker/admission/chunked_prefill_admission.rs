@@ -69,7 +69,7 @@ use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
 use super::phase_switch::{DecodeStarvation, PhaseSwitchConfig, TpPrefill};
 use super::policy::{ForceSchedule, QueueAccess, Queued};
 use super::prefill_delayer::{
-    FreshStop, PrefillDelayer, PrefillableWhy, RankDiag, RankFacts, RankOutcome,
+    FreshStop, PrefillDelayer, PrefillableWhy, RankDiag, RankFacts, RankOutcome, Unprefillable,
 };
 use super::prefill_rank::{PrefillRank, Rank};
 use super::read_wait::ReadWait;
@@ -550,7 +550,8 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     /// prefillable only when it will get prefill tokens this formation
     /// ([`Self::prefillable_now`]): a started prompt whose next chunk runs
     /// (whatever the verdict), or a fresh head admission would take. A head
-    /// only pending behind a tier read, or still loading, does not count.
+    /// only pending behind a tier read, or still loading, does not count; a
+    /// rank whose fresh head is refused only for KV is neutral.
     fn delayer_facts<K: TieredPrefixKv>(
         &mut self,
         kv_store: &K,
@@ -563,7 +564,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     {
         (0..budgets.len())
             .map(|partition| {
-                let why = self.prefillable_now(
+                let probe = self.prefillable_now(
                     kv_store,
                     partition as u16,
                     budgets[partition],
@@ -573,8 +574,11 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 let waiting = u32::try_from(self.partition_policies[partition].0.len())
                     .expect("pending queue exceeds u32")
                     + self.reads.landed_len(partition as u16) as u32;
+                let why = probe.ok();
+                let kv_blocked = probe == Err(Unprefillable::KvBlocked);
                 let facts = RankFacts {
                     prefillable: why.is_some(),
+                    neutral: kv_blocked,
                     token_usage: kv_store.kv_usage(partition as u16),
                     running: kv_store.live_decode_count(partition as u16),
                     max_prefill_bs: self
@@ -586,6 +590,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 };
                 if let Some(diag) = self.rank_diag.get_mut(partition) {
                     diag.why = why;
+                    diag.kv_blocked = kv_blocked;
                     diag.waiting = facts.waiting;
                     diag.running = facts.running;
                 }
@@ -595,10 +600,11 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     }
 
     /// Whether `partition` gets prefill tokens this formation, and by which
-    /// check (`None`: it gets none): a read-only probe of what
+    /// check (`Err`: it gets none, and why): a read-only probe of what
     /// `fill_prefill` will do. A started prompt counts when its next chunk
     /// is non-empty within the budget (`schedule_started_chunk`); otherwise
-    /// the fresh head counts when `admit_fresh_prompts` would admit it.
+    /// the fresh head counts when `admit_fresh_prompts` would admit it. A
+    /// rank with a started prompt that cannot run is never `KvBlocked`.
     fn prefillable_now<K: TieredPrefixKv>(
         &mut self,
         kv_store: &K,
@@ -606,7 +612,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         budget: u32,
         admits: bool,
         future_decode_slots: Option<u32>,
-    ) -> Option<PrefillableWhy>
+    ) -> Result<PrefillableWhy, Unprefillable>
     where
         D: DecodeCompletion<K>,
     {
@@ -619,13 +625,19 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                     && self.started_chunk_tokens(kv_store, candidate, budget) > 0
             });
         if started_runs {
-            return Some(PrefillableWhy::Started);
+            return Ok(PrefillableWhy::Started);
         }
-        self.fresh_head_admissible(kv_store, partition, budget, admits, future_decode_slots)
+        let fresh =
+            self.fresh_head_admissible(kv_store, partition, budget, admits, future_decode_slots);
+        if fresh.is_err() && !self.started_prefills[usize::from(partition)].is_empty() {
+            return Err(Unprefillable::NotReady);
+        }
+        fresh
     }
 
     /// Test hook: [`Self::prefillable_now`] on an admitting step with no
-    /// verify-window limit, as the delayer log names its reason.
+    /// verify-window limit, as the delayer log names its reason (`kv_blocked`
+    /// for a neutral rank).
     #[cfg(test)]
     pub(crate) fn probe_prefillable<K: TieredPrefixKv>(
         &mut self,
@@ -636,12 +648,16 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     where
         D: DecodeCompletion<K>,
     {
-        self.prefillable_now(kv_store, partition, budget, true, None)
-            .map(PrefillableWhy::as_str)
+        match self.prefillable_now(kv_store, partition, budget, true, None) {
+            Ok(why) => Some(why.as_str()),
+            Err(Unprefillable::KvBlocked) => Some("kv_blocked"),
+            Err(Unprefillable::NotReady) => None,
+        }
     }
 
     /// Whether `partition`'s fresh-admission pass would admit its head now,
-    /// and by which check (`None`: it would not): a read-only probe of
+    /// and by which check (`Err`: it would not; `KvBlocked` when only its
+    /// KV check refuses it): a read-only probe of
     /// `admit_fresh_prompts`' checks, in order, through the same footprint
     /// and fit helpers. A landed read not yet put back is judged as
     /// `restore_landed_read` would leave it: its read hold released, its
@@ -657,21 +673,25 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         budget: u32,
         admits: bool,
         future_decode_slots: Option<u32>,
-    ) -> Option<PrefillableWhy>
+    ) -> Result<PrefillableWhy, Unprefillable>
     where
         D: DecodeCompletion<K>,
     {
+        use Unprefillable::NotReady;
         if !admits || budget <= self.drafting_slots {
-            return None;
+            return Err(NotReady);
         }
         let (policy, policy_context) = &mut self.partition_policies[usize::from(partition)];
-        let (source, candidate) = self.reads.peek(
-            partition,
-            policy,
-            policy_context,
-            kv_store,
-            QueueAccess::All,
-        )?;
+        let (source, candidate) = self
+            .reads
+            .peek(
+                partition,
+                policy,
+                policy_context,
+                kv_store,
+                QueueAccess::All,
+            )
+            .ok_or(NotReady)?;
         // `at_head`: a landed read not yet restored is admitted after its
         // restore; any other head goes on only if its context is in HBM.
         let release_read =
@@ -689,10 +709,10 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                     )
                     .is_some())
         {
-            return None;
+            return Err(NotReady);
         }
         if candidate.remaining_output_tokens > 1 && future_decode_slots == Some(0) {
-            return None;
+            return Err(NotReady);
         }
         let resolved_prefill = kv_store.preview_prefill_context(
             partition,
@@ -706,7 +726,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             self.max_batch_tokens,
         ) == 0
         {
-            return None;
+            return Err(NotReady);
         }
         let footprint = self.admission_footprint(kv_store, &candidate, resolved_prefill);
         if !self.admission_fits(
@@ -717,9 +737,9 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             &footprint,
             release_read,
         ) {
-            return None;
+            return Err(Unprefillable::KvBlocked);
         }
-        Some(match source {
+        Ok(match source {
             FreshSource::Landed => PrefillableWhy::Landed,
             FreshSource::Queued(_) => PrefillableWhy::FreshFits,
         })

@@ -24,6 +24,14 @@
 //!   its whole footprint must fit; a head that is only pending behind a tier
 //!   read, or still loading, does not count however soon its read could
 //!   start.
+//! - A rank whose queue head admission would refuse only for KV (a landed
+//!   read or a fresh head whose whole footprint does not fit) is `neutral`:
+//!   it takes no part in the all/mixed status, which reads the other ranks
+//!   only (all: every non-neutral rank is prefillable). Waiting for KV to
+//!   free gains nothing a delay could buy, whereas a pending read, a
+//!   scattering session or a started chunk with no budget is soon ready
+//!   and still makes the pass `mixed`. Not SGLang (its ranks report a
+//!   KV-blocked head as not prefillable).
 //! - The verdict gates only fresh admission (`FreshAdmissionStep.admits`) and
 //!   staged tier-read starts; started chunks and decodes run regardless.
 //! - Every pass that reaches formation negotiates; a pass whose verdict
@@ -88,6 +96,8 @@ pub(crate) struct NegotiateParams {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RankFacts {
     pub(crate) prefillable: bool,
+    /// Its head is refused only for KV: out of the all/mixed status.
+    pub(crate) neutral: bool,
     pub(crate) token_usage: f64,
     pub(crate) running: u32,
     pub(crate) max_prefill_bs: u32,
@@ -168,6 +178,8 @@ pub(crate) struct Negotiation {
     pub(crate) allow: bool,
     pub(crate) reason: DelayReason,
     pub(crate) num_prefillable: u32,
+    /// Ranks out of the all/mixed status ([`RankFacts::neutral`]).
+    pub(crate) num_neutral: u32,
     pub(crate) num_watermark: u32,
     /// The released wait's passes and time; zero on a delaying pass.
     pub(crate) wait_passes: u32,
@@ -193,11 +205,15 @@ pub(crate) fn negotiate(
                 .is_some_and(|low| rank.token_usage < low)
     };
     let num_prefillable = facts.iter().filter(|rank| rank.prefillable).count() as u32;
+    let num_neutral = facts
+        .iter()
+        .filter(|rank| rank.neutral && !rank.prefillable)
+        .count() as u32;
     let num_watermark = facts.iter().filter(|rank| watermark(rank)).count() as u32;
-    let status = if num_prefillable as usize == facts.len() {
-        Prefillable::All
-    } else if num_prefillable == 0 {
+    let status = if num_prefillable == 0 {
         Prefillable::None
+    } else if (num_prefillable + num_neutral) as usize == facts.len() {
+        Prefillable::All
     } else {
         Prefillable::Mixed
     };
@@ -218,6 +234,7 @@ pub(crate) fn negotiate(
         allow: true,
         reason: DelayReason::NoPrefill,
         num_prefillable,
+        num_neutral,
         num_watermark,
         wait_passes: prev.map_or(0, |state| state.delayed_count),
         wait: waited(prev),
@@ -351,6 +368,18 @@ impl PrefillableWhy {
     }
 }
 
+/// Why the facts probe found a rank not prefillable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unprefillable {
+    /// No started prompt exists and the fresh head passes every admission
+    /// check but KV: the rank is neutral in the all/mixed status.
+    KvBlocked,
+    /// Anything else: nothing waiting, a gated step, a started chunk with no
+    /// budget, a head pending behind a tier read or a scattering session, no
+    /// decode slot, or an empty first chunk.
+    NotReady,
+}
+
 /// Where a rank's last fresh-admission pass of a formation stopped: the
 /// check of `admit_fresh_prompts` that ended its loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +428,8 @@ impl FreshStop {
 pub(crate) struct RankDiag {
     /// The facts probe's reason; `None`: not prefillable.
     pub(crate) why: Option<PrefillableWhy>,
+    /// Not prefillable only for KV: neutral in the status.
+    pub(crate) kv_blocked: bool,
     /// Started prompts at the start of the fill.
     pub(crate) started: u32,
     /// Started prompts whose chunk could not run this formation.
@@ -428,6 +459,9 @@ pub(crate) struct RankDiag {
 /// admission path it took (see [`RankDiag`]); `""` when it got some or was
 /// not prefillable.
 pub(crate) fn zero_token_reason(diag: &RankDiag, allow: bool, prefill_tokens: u32) -> &'static str {
+    if prefill_tokens == 0 && diag.kv_blocked {
+        return "kv_blocked";
+    }
     if prefill_tokens > 0 || diag.why.is_none() {
         return "";
     }
@@ -617,6 +651,7 @@ impl PrefillDelayer {
                 allow: verdict.allow,
                 reason: verdict.reason.as_str(),
                 num_prefillable: verdict.num_prefillable,
+                num_neutral: verdict.num_neutral,
                 num_watermark: verdict.num_watermark,
                 wait_passes: verdict.wait_passes,
                 wait_ms: verdict.wait.as_ms(),
@@ -633,7 +668,11 @@ impl PrefillDelayer {
                     partition_id: partition as u16,
                     allow: verdict.allow,
                     prefillable: facts.prefillable,
-                    why: diag.why.map_or("", PrefillableWhy::as_str),
+                    why: match diag.why {
+                        Some(why) => why.as_str(),
+                        None if diag.kv_blocked => "kv_blocked",
+                        None => "",
+                    },
                     prefill_tokens: outcome.prefill_tokens,
                     prefill_requests: outcome.prefill_requests,
                     zero_reason: zero_token_reason(diag, verdict.allow, outcome.prefill_tokens),
@@ -695,6 +734,7 @@ mod tests {
     fn rank(prefillable: bool) -> RankFacts {
         RankFacts {
             prefillable,
+            neutral: false,
             token_usage: 0.9,
             running: 0,
             max_prefill_bs: 0,
@@ -723,6 +763,28 @@ mod tests {
             prefill_tokens: 0,
             diag: RankDiag::default(),
         }
+    }
+
+    #[test]
+    fn a_kv_blocked_rank_is_neutral_but_a_rank_not_ready_makes_the_pass_mixed() {
+        let p = params();
+        let blocked = RankFacts {
+            neutral: true,
+            ..rank(false)
+        };
+        let all = negotiate(None, false, &[rank(true), blocked], &p, T0);
+        assert_eq!(
+            (all.status, all.allow, all.num_neutral),
+            (Prefillable::All, true, 1)
+        );
+        // A rank whose read is still landing is not neutral: the pass waits.
+        let mixed = negotiate(None, false, &[rank(true), blocked, rank(false)], &p, T0);
+        assert_eq!((mixed.status, mixed.allow), (Prefillable::Mixed, false));
+        let none = negotiate(None, false, &[blocked, blocked], &p, T0);
+        assert_eq!(
+            (none.status, none.allow, none.reason),
+            (Prefillable::None, true, DelayReason::NoPrefill)
+        );
     }
 
     #[test]
@@ -757,6 +819,11 @@ mod tests {
         // A started chunk runs whatever the verdict.
         assert_eq!(zero_token_reason(&started, false, 0), "started_unscheduled");
         assert_eq!(zero_token_reason(&RankDiag::default(), true, 0), "");
+        let blocked = RankDiag {
+            kv_blocked: true,
+            ..RankDiag::default()
+        };
+        assert_eq!(zero_token_reason(&blocked, true, 0), "kv_blocked");
     }
 
     #[test]

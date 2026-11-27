@@ -42,6 +42,8 @@ pub struct PrefillDelayerPassEntry {
     /// SGLang's `output_reason` (empty when no rank could prefill).
     pub reason: &'static str,
     pub num_prefillable: u32,
+    /// Ranks out of the all/mixed status: their head is refused only for KV.
+    pub num_neutral: u32,
     pub num_watermark: u32,
     /// The wait this pass released: its delayed passes and simulated time.
     pub wait_passes: u32,
@@ -64,7 +66,8 @@ pub struct PrefillDelayerRankEntry {
     /// The pass's verdict.
     pub allow: bool,
     pub prefillable: bool,
-    /// `started`, `landed`, `fresh_fits`; empty when not
+    /// `started`, `landed`, `fresh_fits`, or `kv_blocked` for a neutral
+    /// rank (not prefillable only for KV); empty when not
     /// prefillable.
     pub why: &'static str,
     /// Prefill tokens and requests scheduled on the rank this pass.
@@ -110,6 +113,7 @@ pub fn prefill_delayer_schema() -> Arc<Schema> {
         Field::new("allow", DataType::Boolean, false),
         Field::new("reason", DataType::Utf8, false),
         Field::new("num_prefillable", DataType::UInt32, false),
+        Field::new("num_neutral", DataType::UInt32, false),
         Field::new("num_watermark", DataType::UInt32, false),
         Field::new("wait_passes", DataType::UInt32, false),
         Field::new("wait_ms", DataType::Float64, false),
@@ -179,6 +183,7 @@ fn passes_to_record_batch(pool_tag: &str, rows: &[PrefillDelayerPassEntry]) -> R
             col!(BooleanArray, allow),
             col!(StringArray, reason),
             col!(UInt32Array, num_prefillable),
+            col!(UInt32Array, num_neutral),
             col!(UInt32Array, num_watermark),
             col!(UInt32Array, wait_passes),
             col!(Float64Array, wait_ms),
@@ -434,6 +439,7 @@ mod tests {
             allow: false,
             reason: "delay",
             num_prefillable: 1,
+            num_neutral: 0,
             num_watermark: 0,
             wait_passes: 0,
             wait_ms: 0.0,

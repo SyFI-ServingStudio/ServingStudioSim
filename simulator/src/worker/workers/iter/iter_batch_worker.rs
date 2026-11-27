@@ -1979,7 +1979,8 @@ mod tests {
     fn a_head_that_needs_a_tier_read_is_not_prefillable() {
         // Session 7's round 1 needs its 50 tokens read back from DRAM: its
         // rank gets no prefill token until the read lands, however soon the
-        // read can start.
+        // read can start. It is not neutral either: the read in flight keeps
+        // the delayer's status `mixed`.
         let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, 1)]);
         as_session(&store, 0, 7, 0, 0.0);
         as_session(&store, 2, 7, 51, 10.0);
@@ -2006,10 +2007,12 @@ mod tests {
     }
 
     #[test]
-    fn a_landed_read_whose_footprint_does_not_fit_is_not_prefillable() {
+    fn a_landed_read_whose_footprint_does_not_fit_is_kv_blocked() {
         // Session 7's round 1 reads its context back through the loading
         // area while a long decode (request 3) fills HBM: the read lands, but
-        // its whole footprint fits only once that decode is gone.
+        // its whole footprint fits only once that decode is gone. The rank is
+        // not prefillable, only for KV: neutral, it does not keep the
+        // delayer's status from `all`.
         let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, 1), (3, 4, 60)]);
         as_session(&store, 0, 7, 0, 0.0);
         as_session(&store, 2, 7, 51, 10.0);
@@ -2037,7 +2040,7 @@ mod tests {
         assert!(hit(&store, 2).is_none(), "round 1 is not admitted yet");
         assert_eq!(
             worker.admission.probe_prefillable(&worker.kv_store, 0, 256),
-            None
+            Some("kv_blocked")
         );
         run_ticks(
             &mut worker,
