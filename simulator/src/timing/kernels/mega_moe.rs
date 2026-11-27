@@ -46,8 +46,8 @@
 //!   ranks spread the rest ([`cell_split`]).
 //!
 //! Cells no split reaches (a light rank at or above the share it would
-//! undercut, anything but the equal split at `s = 1`) are masked, and the
-//! equal split leaves the per-rank list out.
+//! undercut, a light rank at `s = 1`) are masked; `u = 2` at `s = 1` is the
+//! equal split itself. The equal split leaves the per-rank list out.
 //!
 //! The key also carries the rows every physical slot of the group receives
 //! (`per_slot_rows`), drawn at the group total `T` from the deployment's
@@ -239,15 +239,17 @@ pub struct CellSplit {
 }
 
 /// The per-rank counts profiled at grid cell `(num_tokens, fill,
-/// light_fill)`, or `None` for a cell no split reaches (it would repeat
-/// another cell): off the spread split at the equal split, a light rank below
-/// a share it cannot undercut, and `u` strictly between 1 and 2.
+/// light_fill)`, or `None` for a cell no split reaches: a light rank at the
+/// equal split or below a share it cannot undercut, and `u` strictly between
+/// 1 and 2. At the equal split `u = 2` repeats the equal-split key.
 pub fn cell_split(ep_size: u32, num_tokens: u32, fill: f64, light_fill: f64) -> Option<CellSplit> {
     let total = group_total(ep_size, num_tokens, fill);
     let Some(spread) =
         canonical_tokens(ep_size, total, num_tokens).filter(|_| total < num_tokens * ep_size)
     else {
-        return (light_fill == 1.0).then_some(CellSplit {
+        // The equal split is also the padded plane's edge (every rank enters
+        // and routes `n_max`): the same launch, so the same key.
+        return (light_fill == 1.0 || light_fill == 2.0).then_some(CellSplit {
             routed: None,
             padded: false,
         });
@@ -307,9 +309,9 @@ pub(crate) fn token_points(max_tokens_per_rank: u32) -> Vec<f64> {
 /// The mega MoE's busiest-rank axis: about two points per octave, so the
 /// 3D grid stays under 500 feasible cells with a corpus demand's verify-width
 /// multiples added.
-const MEGA_TOKENS: [u32; 26] = [
-    1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
-    12288, 16384, 24576, 32768, 65536, 98304, 131072,
+const MEGA_TOKENS: [u32; 25] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 12288,
+    16384, 24576, 32768, 65536, 98304, 131072,
 ];
 
 fn mega_token_points(max_tokens_per_rank: u32) -> Vec<f64> {
@@ -664,6 +666,10 @@ mod tests {
                 let Some(split) = cell_split(4, 1024, fill, light) else {
                     continue;
                 };
+                // The equal split stands for its own padded edge.
+                if split.routed.is_none() && light == 2.0 {
+                    continue;
+                }
                 let input = match split.routed {
                     None => MegaMoeKernelInput::uniform(1024),
                     Some(ranks) if split.padded => {
@@ -698,7 +704,10 @@ mod tests {
             Some(CellSplit { routed: None, padded: false })
         );
         assert_eq!(cell_split(8, 4096, 1.0, 0.0), None);
-        assert_eq!(cell_split(8, 4096, 1.0, 2.0), None);
+        assert_eq!(
+            cell_split(8, 4096, 1.0, 2.0),
+            Some(CellSplit { routed: None, padded: false })
+        );
         // One busy rank: its peers are already idle.
         assert_eq!(cell_split(8, 4096, 0.0, 0.5), None);
         assert!(cell_split(8, 4096, 0.0, 2.0).unwrap().padded);
