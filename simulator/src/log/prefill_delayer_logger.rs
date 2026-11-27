@@ -64,7 +64,7 @@ pub struct PrefillDelayerRankEntry {
     /// The pass's verdict.
     pub allow: bool,
     pub prefillable: bool,
-    /// `started`, `landed`, `tier_read`, `fresh_fits`; empty when not
+    /// `started`, `landed`, `fresh_fits`; empty when not
     /// prefillable.
     pub why: &'static str,
     /// Prefill tokens and requests scheduled on the rank this pass.
@@ -456,7 +456,7 @@ mod tests {
                 partition_id,
                 allow: false,
                 prefillable: partition_id == 0,
-                why: if partition_id == 0 { "tier_read" } else { "" },
+                why: if partition_id == 0 { "landed" } else { "" },
                 prefill_tokens: 0,
                 prefill_requests: 0,
                 zero_reason: if partition_id == 0 { "delayed" } else { "" },

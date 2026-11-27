@@ -118,6 +118,14 @@ impl FreshReads {
         self.landed[usize::from(partition)].len()
     }
 
+    /// Whether `partition`'s first landed read has been put back into HBM
+    /// (`false` when none has landed).
+    pub(super) fn landed_head_restored(&self, partition: PartitionId) -> bool {
+        self.landed[usize::from(partition)]
+            .front()
+            .is_some_and(|landed| landed.restored)
+    }
+
     /// `partition`'s requests reading or landed and not yet admitted.
     pub(super) fn candidates(
         &self,

@@ -1928,6 +1928,126 @@ mod tests {
         assert_eq!(hit(&store, 2), Some(50));
     }
 
+    /// The staged hybrid rank of
+    /// `a_hybrid_rank_stages_its_read_through_the_loading_area`, with
+    /// `extra` requests beside session 7's round-1 read.
+    fn staged_hybrid_worker(store: &SharedRequests) -> ChunkedPrefillWorker<FakeModel> {
+        let layout = crate::arch::kv_layout::KvCacheLayout::new()
+            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1))
+            .with_part(crate::arch::kv_layout::KvCachePart::per_request("gdn", 10));
+        chunked_worker_with(
+            Rc::clone(store),
+            FakeModel {
+                kv_layout: Some(layout),
+                ..FakeModel::for_ms(1.0)
+            },
+            WorkerConfig {
+                attn_kv_bytes: 200,
+                prefix_resume_points: Some(crate::worker::kv::PrefixResumePoints::ContextEnd),
+                prefill_chunk_alignment: Some(crate::worker::config::PrefillChunkAlignment::Plain),
+                prefix_tier_loading_area: 0.4,
+                ..rank_tiers_config()
+            },
+        )
+    }
+
+    #[test]
+    fn a_started_prompt_is_prefillable_only_when_its_next_chunk_runs() {
+        // A 24-token prompt starts under a 16-token budget; its next chunk
+        // runs in a 16-token budget, not in an empty one.
+        let store = shared_with(&[(0, 24, 3)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(16),
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        run_iteration(&mut worker, Time::ZERO);
+        let probe = |worker: &mut ChunkedPrefillWorker<FakeModel>, budget| {
+            worker
+                .admission
+                .probe_prefillable(&worker.kv_store, 0, budget)
+        };
+        assert_eq!(probe(&mut worker, 16), Some("started"));
+        assert_eq!(probe(&mut worker, 0), None);
+    }
+
+    #[test]
+    fn a_head_that_needs_a_tier_read_is_not_prefillable() {
+        // Session 7's round 1 needs its 50 tokens read back from DRAM: its
+        // rank gets no prefill token until the read lands, however soon the
+        // read can start.
+        let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, 1)]);
+        as_session(&store, 0, 7, 0, 0.0);
+        as_session(&store, 2, 7, 51, 10.0);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            rank_tiers_config(),
+        );
+        let mut events = Vec::new();
+        for (id, from) in [(0, 0.0), (1, 4.0)] {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            run_ticks(
+                &mut worker,
+                Time::from_ms(from),
+                Time::from_ms(from + 5.0),
+                &mut events,
+            );
+        }
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert_eq!(
+            worker.admission.probe_prefillable(&worker.kv_store, 0, 256),
+            None
+        );
+    }
+
+    #[test]
+    fn a_landed_read_whose_footprint_does_not_fit_is_not_prefillable() {
+        // Session 7's round 1 reads its context back through the loading
+        // area while a long decode (request 3) fills HBM: the read lands, but
+        // its whole footprint fits only once that decode is gone.
+        let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, 1), (3, 4, 60)]);
+        as_session(&store, 0, 7, 0, 0.0);
+        as_session(&store, 2, 7, 51, 10.0);
+        let mut worker = staged_hybrid_worker(&store);
+        let mut events = Vec::new();
+        for (id, from) in [(0, 0.0), (1, 4.0)] {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            run_ticks(
+                &mut worker,
+                Time::from_ms(from),
+                Time::from_ms(from + 5.0),
+                &mut events,
+            );
+        }
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(3)));
+        run_iteration(&mut worker, Time::from_ms(10.0));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        run_ticks(
+            &mut worker,
+            Time::from_ms(11.0),
+            Time::from_ms(14.0),
+            &mut events,
+        );
+        assert_eq!(worker.kv_store.next_tier_landing(), None, "the read landed");
+        assert!(hit(&store, 2).is_none(), "round 1 is not admitted yet");
+        assert_eq!(
+            worker.admission.probe_prefillable(&worker.kv_store, 0, 256),
+            None
+        );
+        run_ticks(
+            &mut worker,
+            Time::from_ms(14.0),
+            Time::from_ms(120.0),
+            &mut events,
+        );
+        assert_eq!(hit(&store, 2), Some(50), "admitted once the decode is gone");
+    }
+
     fn delayer_config(max_delay_passes: u32, idle_pass_ms: f64) -> WorkerConfig {
         WorkerConfig {
             max_batch_tokens: Some(16),

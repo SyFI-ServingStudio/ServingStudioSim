@@ -497,6 +497,27 @@ pub struct TierReadPlan<F> {
 /// go through loading areas the store keeps free, each landing queue in
 /// order: admission starts a read only while its area has room.
 pub trait TieredPrefixKv: ChunkedPrefillKv {
+    /// Whether `footprint` fits on `partition` once `request`'s tier-read
+    /// hold is released, as [`Self::restore_landed_read`] releases it: a
+    /// read-only probe of the [`KvStore::fits`] admission runs after
+    /// putting a landed read back.
+    fn fits_releasing_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        footprint: &Self::Footprint,
+    ) -> bool;
+    /// [`ChunkedPrefillKv::fits_bounded_future`] once `request`'s tier-read
+    /// hold is released (see [`Self::fits_releasing_read`]).
+    fn fits_bounded_future_releasing_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        footprint: &Self::Footprint,
+        max_future_tokens: u32,
+        new_token_ratio: f64,
+        decode_step_tokens: u32,
+    ) -> bool;
     /// The longer of HBM's resident prefix and what `partition`'s tiers would
     /// read back: what a cache-aware order of that partition ranks a request
     /// by.

@@ -108,6 +108,13 @@ impl TpPrefill {
         self.pulls.insert(request, lands);
     }
 
+    /// [`Self::pulled`] without forgetting a landed pull (read-only).
+    pub(crate) fn has_pulled(&self, request: RequestId) -> bool {
+        self.pulls
+            .get(&request)
+            .is_none_or(|&lands| lands <= self.now)
+    }
+
     /// Whether `request`'s chunks may run in this pass: no all-gather
     /// pending.
     pub(crate) fn pulled(&mut self, request: RequestId) -> bool {

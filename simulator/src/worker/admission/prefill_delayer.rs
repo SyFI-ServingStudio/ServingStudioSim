@@ -14,10 +14,16 @@
 //! Mapping onto the simulator (one rank = one attention DP partition, one pass
 //! = one `form_batch`):
 //!
-//! - `prefillable` is true for a partition with a started prompt (its chunk
-//!   runs whatever the verdict, as SGLang's mid-chunk rank reports `True` and
-//!   ignores the result) or whose fresh head the admission pass would admit
-//!   now (a read-only probe of the admission checks).
+//! - `prefillable` is true only for a partition that will get prefill tokens
+//!   on this pass: a started prompt whose next chunk is non-empty within the
+//!   budget (its chunk runs whatever the verdict, as SGLang's mid-chunk rank
+//!   reports `True` and ignores the result), or a fresh head the admission
+//!   pass would admit now, judged by a read-only probe through the
+//!   admission's own chunk, footprint and fit checks. A landed tier read is
+//!   judged with its read hold released, as admission puts it back first, so
+//!   its whole footprint must fit; a head that is only pending behind a tier
+//!   read, or still loading, does not count however soon its read could
+//!   start.
 //! - The verdict gates only fresh admission (`FreshAdmissionStep.admits`) and
 //!   staged tier-read starts; started chunks and decodes run regardless.
 //! - Every pass that reaches formation negotiates; a pass whose verdict
@@ -328,21 +334,18 @@ pub(crate) struct RankOutcome {
 pub(crate) enum PrefillableWhy {
     /// It has a started prompt.
     Started,
-    /// Its fresh head's tier read has landed.
+    /// Its fresh head's tier read has landed and its whole footprint fits
+    /// once the read hold is released.
     Landed,
-    /// Its fresh head needs a tier read whose hold fits (staged: whose
-    /// loading area has room).
-    TierRead,
     /// Its fresh head's context is in HBM and its first chunk and KV fit.
     FreshFits,
 }
 
 impl PrefillableWhy {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Started => "started",
             Self::Landed => "landed",
-            Self::TierRead => "tier_read",
             Self::FreshFits => "fresh_fits",
         }
     }
@@ -725,7 +728,7 @@ mod tests {
     #[test]
     fn a_zero_token_reason_follows_the_admission_path() {
         let fresh = RankDiag {
-            why: Some(PrefillableWhy::TierRead),
+            why: Some(PrefillableWhy::Landed),
             fresh_passes: 1,
             fresh_stop: Some(FreshStop::QueueEmpty),
             reads_started: 1,
