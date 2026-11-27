@@ -1530,6 +1530,10 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
         PlacementPolicy::LeastWorkAhead => {
             bail!("unified: placement least-work-ahead is implemented only for the pp deployment")
         }
+        // A router in front of the replicas, each a whole serving instance.
+        PlacementPolicy::CacheAware => {
+            DpPlacementPolicy::CacheAware(crate::orchestrator::CacheAwareConfig::default())
+        }
     })
 }
 

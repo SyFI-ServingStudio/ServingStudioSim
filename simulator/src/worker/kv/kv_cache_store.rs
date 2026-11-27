@@ -324,6 +324,17 @@ impl HandoffKv for KvCacheStore {
         KvCacheStore::start_writeback(self, partition, request, round, tokens, ready, now);
     }
 
+    fn start_dram_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+    ) {
+        KvCacheStore::start_dram_writeback(self, partition, request, round, tokens, ready);
+    }
+
     fn next_writeback_landing(&self) -> Option<Time> {
         self.writebacks.next_landing()
     }

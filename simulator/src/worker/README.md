@@ -526,7 +526,13 @@ sticky write-back: capacity less the loading area): running prefills, held
 hand-offs (`HandoffKv::committed_kv_units`) and started tier reads at their
 whole footprint; a fresh request is admitted, or its read started, only within
 it, so landed reads can always be admitted and the area drains for the
-write-backs (`admission/pd_handoff.rs`). With a `pd` deployment's
+write-backs (`admission/pd_handoff.rs`). With `writeback_landing: dram`
+(`pd_writeback_dram`, `with_pd_dram_writeback`) the write-back lands in the
+head's DRAM tier instead: it starts at once, holds no HBM
+(`start_dram_writeback`), and at the landing becomes DRAM's entry for the
+session (`TierChain::land_round`, DRAM evicting down the chain), superseding
+the shorter copies; the next round reads it back as any DRAM hit, and no
+default pending cap applies. With a `pd` deployment's
 `shared_pool` the heads' DRAM tiers are one shared pool
 (`kv/shared/shared_pool.rs`, `WorkerConfig::shared_dram_pool`,
 `with_host_tiers` → `KvCacheStore::with_pooled_prefix_tiers`), and with

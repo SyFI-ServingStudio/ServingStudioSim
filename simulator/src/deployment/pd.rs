@@ -28,7 +28,7 @@ use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
-use crate::deployment::config::PdConfig;
+use crate::deployment::config::{HandoffScope, PdConfig};
 use crate::orchestrator::common::WorkerBuildFn;
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::orchestrator::{
@@ -37,9 +37,9 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
-use crate::worker::config::WritebackTarget;
-use crate::worker::kv::SharedTierPool;
+use crate::worker::config::{WritebackLanding, WritebackTarget};
 use crate::worker::kv::{check_handoff_layouts, TierBytes};
+use crate::worker::kv::{SharedTierPool, DRAM_TIER};
 use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
     build_pd_decode_worker, build_pd_prefill_worker, build_pipeline_head_worker,
@@ -282,6 +282,7 @@ fn build_pipeline_prefill(
     let IterWorkerSel::PipelineChunkedPrefill {
         pd_release,
         writeback_target,
+        writeback_landing,
         pd_max_pending_kv_fraction,
         ..
     } = &pg.worker
@@ -300,6 +301,21 @@ fn build_pipeline_prefill(
             );
             (true, true)
         }
+    };
+    let dram_landing = match (writeback_target.unwrap_or_default(), writeback_landing) {
+        (_, None) | (WritebackTarget::StickyPrefill, Some(WritebackLanding::Hbm)) => false,
+        (WritebackTarget::StickyPrefill, Some(WritebackLanding::Dram)) => {
+            ensure!(
+                pool.is_none(),
+                "pd: writeback_landing: dram lands in the head's own DRAM tier; with a shared \
+                 DRAM pool use writeback_target: shared-pool"
+            );
+            true
+        }
+        (target, Some(landing)) => bail!(
+            "pd: writeback_landing ({landing:?}) places a writeback_target: sticky-prefill \
+             write-back; got writeback_target {target:?}"
+        ),
     };
     let mut prefill_worker = pg.worker.clone();
     if let (Some(pool), IterWorkerSel::PipelineChunkedPrefill { prefix_tiers, .. }) =
@@ -324,6 +340,16 @@ fn build_pipeline_prefill(
     );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
     prefill_wc.pd_writeback = writeback;
+    if dram_landing {
+        ensure!(
+            prefill_wc
+                .prefix_tiers
+                .first()
+                .is_some_and(|tier| tier.name == DRAM_TIER),
+            "pd: writeback_landing: dram lands in the prefill's DRAM tier; set dram_tier_gb"
+        );
+    }
+    prefill_wc.pd_writeback_dram = dram_landing;
     if let Some(fraction) = *pd_max_pending_kv_fraction {
         ensure!(
             fraction > 0.0 && fraction <= 1.0,
@@ -454,17 +480,16 @@ fn build_pipeline_prefill(
     // Each stage is one GPU; the prefill pipelines' GPUs come first.
     let gpus = usize::from(pg.replicas) * usize::from(layout.depth)
         + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
-    let network = cfg.network.clone().unwrap_or_default().cluster_network(
-        "pd_kv_transfer",
-        &dg.gpu,
-        gpus,
-        bridge,
-    )?;
+    let network_spec = cfg.network.clone().unwrap_or_default();
+    let network = network_spec.cluster_network("pd_kv_transfer", &dg.gpu, gpus, bridge)?;
+    // `cache-aware`: a router in front of the pipelines places every arrival
+    // (the heads' own rule is then unused; least-queued stands in).
+    let router = cfg.pools.prefill.placement == PlacementPolicy::CacheAware;
     let prefill_cfg = PpStagePoolConfig {
         replicas: pg.replicas,
         depth: layout.depth,
         placement: match cfg.pools.prefill.placement {
-            PlacementPolicy::LeastQueued => PpPlacement::LeastQueued,
+            PlacementPolicy::LeastQueued | PlacementPolicy::CacheAware => PpPlacement::LeastQueued,
             PlacementPolicy::RoundRobin => PpPlacement::RoundRobin,
             PlacementPolicy::LeastWorkAhead => PpPlacement::LeastWorkAhead,
         },
@@ -519,6 +544,14 @@ fn build_pipeline_prefill(
         network,
         shared_pool,
     );
+    let flow = match router {
+        true => flow.with_router(crate::orchestrator::CacheAwareConfig::default()),
+        false => flow,
+    };
+    let flow = match network_spec.handoff_scope {
+        HandoffScope::Cluster => flow,
+        HandoffScope::Node => flow.with_node_handoff()?,
+    };
     // Stage activations and KV pulls both go to `raw/gpu_cluster.parquet`.
     if let Some(dir) = log_dir.as_deref() {
         flow.cluster().borrow_mut().attach_logger(dir);
@@ -727,6 +760,9 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
         PlacementPolicy::RoundRobin => DpPlacementPolicy::RoundRobin,
         PlacementPolicy::LeastWorkAhead => {
             bail!("pd: placement least-work-ahead is implemented only for the pp deployment")
+        }
+        PlacementPolicy::CacheAware => {
+            bail!("pd: placement cache-aware routes arrivals; it is implemented for a pipeline prefill pool")
         }
     })
 }

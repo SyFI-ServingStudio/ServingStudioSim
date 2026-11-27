@@ -1,6 +1,7 @@
 //! A PD prefill's side of a decode write-back (`writeback_target:
 //! sticky-prefill`): the session's whole round coming back from the decode
-//! rank into this store's HBM.
+//! rank into this store's HBM or, with `writeback_landing: dram`, its DRAM
+//! tier.
 //!
 //! The write-back is the inbound sibling of a host-tier read
 //! (`shared/tier_reads.rs`, [`InboundWritebacks`]). It starts when HBM's
@@ -15,6 +16,15 @@
 //! hand-back state, written through to the tiers as the finished round. So
 //! one current copy of the session's context exists.
 //!
+//! Landing in DRAM (`writeback_landing: dram`,
+//! [`KvCacheStore::start_dram_writeback`]) it holds nothing in HBM: at the
+//! landing a current round becomes the DRAM tier's entry for the session
+//! (`TierChain::land_round`, DRAM evicting down the chain; a round larger
+//! than DRAM goes behind it, to a victim SSD), keeping the earlier round-end
+//! states HBM's copy holds within what it shares, and then supersedes every
+//! shorter copy ([`KvCacheStore::invalidate_older_copies`]). If no tier can
+//! hold it, the older copies stay.
+//!
 //! Its context is the prompt plus every output but the last, whose KV the
 //! next round computes, as an external decode's hand-back
 //! (`PrefixKv::hand_back_context`).
@@ -23,7 +33,7 @@ use crate::common::{RequestId, Time};
 use crate::log::{PrefixCacheEventKind, PrefixCacheEvictionReason, PrefixCacheRetentionReason};
 use crate::worker::kv::shared::state_retention::StateTag;
 use crate::worker::kv::shared::tier_chain::{LoadingQueue, RoundContext, StagedCharge};
-use crate::worker::kv::shared::tier_reads::InboundWriteback;
+use crate::worker::kv::shared::tier_reads::{InboundWriteback, WritebackInto};
 use crate::worker::kv::{HandBack, WritebackRoom};
 use crate::worker::shared::advance_scope::PartitionId;
 
@@ -115,8 +125,28 @@ impl KvCacheStore {
                 partition,
                 round,
                 tokens,
-                staged,
-                pooled: false,
+                into: WritebackInto::Hbm { staged },
+            },
+        );
+    }
+
+    /// See `HandoffKv::start_dram_writeback`.
+    pub(crate) fn start_dram_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+    ) {
+        self.writebacks.start(
+            request,
+            ready,
+            InboundWriteback {
+                partition,
+                round,
+                tokens,
+                into: WritebackInto::Dram,
             },
         );
     }
@@ -163,8 +193,7 @@ impl KvCacheStore {
                 partition,
                 round,
                 tokens,
-                staged: None,
-                pooled: true,
+                into: WritebackInto::Pool,
             },
         );
         Some(ready)
@@ -207,19 +236,35 @@ impl KvCacheStore {
     pub(crate) fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
         let writeback = self.writebacks.take(request);
         let partition = writeback.partition;
-        if writeback.pooled {
-            // The round is in the pool already; it supersedes the shorter
-            // copies of its session, unless a later round has left since.
-            if current {
-                let session_id = writeback.round.session_id;
-                self.invalidate_older_copies(partition, request, session_id, writeback.tokens, now);
+        match writeback.into {
+            WritebackInto::Pool => {
+                // The round is in the pool already; it supersedes the shorter
+                // copies of its session, unless a later round has left since.
+                if current {
+                    let session_id = writeback.round.session_id;
+                    self.invalidate_older_copies(
+                        partition,
+                        request,
+                        session_id,
+                        writeback.tokens,
+                        now,
+                    );
+                }
+                return;
             }
-            return;
-        }
-        self.ledger.take_held(request);
-        if let Some(staged) = writeback.staged {
-            self.tier_chains[slot_of(self.group_cache, partition)]
-                .release_area(LoadingQueue::Hbm, staged);
+            WritebackInto::Dram => {
+                if current {
+                    self.land_in_dram(partition, request, writeback.round, writeback.tokens, now);
+                }
+                return;
+            }
+            WritebackInto::Hbm { staged } => {
+                self.ledger.take_held(request);
+                if let Some(staged) = staged {
+                    self.tier_chains[slot_of(self.group_cache, partition)]
+                        .release_area(LoadingQueue::Hbm, staged);
+                }
+            }
         }
         if !current {
             return;
@@ -267,6 +312,48 @@ impl KvCacheStore {
             },
             now,
         );
+    }
+
+    /// A current DRAM write-back landed: write the round into the DRAM tier
+    /// (`TierChain::land_round`: DRAM evicts down the chain, a round larger
+    /// than DRAM goes behind it), keeping the earlier round-end states the
+    /// session's HBM copy holds within what the round shares; then, if a
+    /// tier kept the whole round, it supersedes every shorter copy of the
+    /// session (HBM's retained prefix, each tier's). If none could, the
+    /// older copies stay: they are still prefixes of the session's context.
+    fn land_in_dram(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        now: Time,
+    ) {
+        let HandBack {
+            session_id,
+            prompt_end,
+            shared,
+            ..
+        } = round;
+        let slot = slot_of(self.group_cache, partition);
+        let lineage = self.prefix_caches[slot].states_within(session_id, shared);
+        let context = RoundContext {
+            positions: self.accounting.resume_positions(prompt_end, tokens),
+            prompt_end,
+            shared,
+        };
+        let Some(chain) = self.tier_chains.get_mut(slot) else {
+            return;
+        };
+        let kept = chain.land_round(session_id, context, &lineage, now);
+        self.log_tier_events(partition, request, now);
+        if !kept {
+            return;
+        }
+        if let Some(reads) = self.tier_reads.as_mut() {
+            reads.note_stored(slot as PartitionId, session_id, tokens);
+        }
+        self.invalidate_older_copies(partition, request, session_id, tokens, now);
     }
 
     /// Drop every copy of the session's context `partition` keeps: HBM's
@@ -337,11 +424,37 @@ mod tests {
     /// A plain-token store of `capacity` tokens with write-through DRAM and
     /// SSD behind it (1000 B per token).
     fn store(capacity: u64) -> KvCacheStore {
-        let tier = |name| TierSpec {
+        store_with(
+            capacity,
+            [
+                (1_000_000, TierWrites::EveryContext),
+                (1_000_000, TierWrites::EveryContext),
+            ],
+        )
+    }
+
+    /// The victim chain a DRAM-landing write-back runs with:
+    /// `hbm-evictions-exclusive` DRAM of `dram` tokens, `dram-evictions` SSD
+    /// of `ssd`.
+    fn victim_store(capacity: u64, dram: u64, ssd: u64) -> KvCacheStore {
+        store_with(
+            capacity,
+            [
+                (dram, TierWrites::EvictionsExclusive),
+                (ssd, TierWrites::Evictions),
+            ],
+        )
+    }
+
+    /// A plain-token store of `capacity` tokens with DRAM and SSD of the
+    /// given tokens and writes behind it (1000 B per token).
+    fn store_with(capacity: u64, tiers: [(u64, TierWrites); 2]) -> KvCacheStore {
+        let [dram, ssd] = tiers;
+        let tier = |name, (tokens, writes): (u64, TierWrites)| TierSpec {
             name,
-            capacity_gb: 1.0,
+            capacity_gb: tokens as f64 * 1000.0 / 1e9,
             read_gb_per_s: 1.0,
-            writes: TierWrites::EveryContext,
+            writes,
         };
         KvCacheStore::new(
             1,
@@ -355,7 +468,7 @@ mod tests {
             None,
         )
         .with_prefix_tiers(
-            &[tier("dram"), tier("ssd")],
+            &[tier("dram", dram), tier("ssd", ssd)],
             TierBytes {
                 per_token: 1000,
                 state: 0,
@@ -364,9 +477,9 @@ mod tests {
         )
     }
 
-    fn session(declared_prefix_tokens: u32) -> SessionInput {
+    fn session(session_id: u32, declared_prefix_tokens: u32) -> SessionInput {
         SessionInput::Session {
-            session_id: 7,
+            session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens,
         }
@@ -375,8 +488,19 @@ mod tests {
     /// Prefill request `id` of session 7 (`declared` tokens shared, `fresh`
     /// new) and hand it off, as a PD prefill head does; returns its round.
     fn hand_off(kv_store: &mut KvCacheStore, id: u32, declared: u32, fresh: u32) -> HandBack {
+        hand_off_in(kv_store, id, 7, declared, fresh)
+    }
+
+    /// [`hand_off`] for session `session_id`.
+    fn hand_off_in(
+        kv_store: &mut KvCacheStore,
+        id: u32,
+        session_id: u32,
+        declared: u32,
+        fresh: u32,
+    ) -> HandBack {
         let request = RequestId(id);
-        let resolved = kv_store.preview_prefill_context(0, fresh, session(declared));
+        let resolved = kv_store.preview_prefill_context(0, fresh, session(session_id, declared));
         let tokens = resolved.post_prefill_context_tokens();
         let footprint = kv_store.footprint(request, tokens, 1);
         kv_store.reserve_chunked_prefill_context(request, 0, resolved, footprint, Time::ZERO);
@@ -453,5 +577,108 @@ mod tests {
         assert_eq!(kv_store.has_writeback_room(0, 101), WritebackRoom::Never);
         kv_store.drop_handoff(RequestId(0), t(1.0));
         assert_eq!(kv_store.has_writeback_room(0, 44), WritebackRoom::Start);
+    }
+
+    // ── Landing in DRAM (`writeback_landing: dram`) ─────────────────────────
+
+    /// Land request `id`'s round (`tokens`) in DRAM, started at 2 ms, landed
+    /// at 3 ms, as the session's current round or not.
+    fn land_in_dram(
+        kv_store: &mut KvCacheStore,
+        id: u32,
+        round: HandBack,
+        tokens: u64,
+        current: bool,
+    ) {
+        kv_store.start_dram_writeback(0, RequestId(id), round, tokens, t(3.0));
+        assert_eq!(
+            kv_store.take_landed_writebacks(t(3.0)),
+            vec![(RequestId(id), t(3.0))]
+        );
+        kv_store.restore_writeback(RequestId(id), current, t(3.0));
+    }
+
+    #[test]
+    fn a_dram_writeback_starts_with_the_loading_area_full_and_holds_no_hbm() {
+        // A 20-token loading area: an HBM write-back of session 8 takes 15 of
+        // it, so a 44-token one would wait; the DRAM landing starts anyway.
+        let mut kv_store = victim_store(100, 1000, 1000).with_loading_area(0.2);
+        let other = hand_off_in(&mut kv_store, 1, 8, 0, 15);
+        kv_store.complete_handoff(RequestId(1), t(1.0));
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        kv_store.start_writeback(0, RequestId(1), other, 15, t(9.0), t(2.0));
+        assert_eq!(kv_store.has_writeback_room(0, 44), WritebackRoom::Wait);
+        let committed = kv_store.committed_kv_units(0);
+        kv_store.start_dram_writeback(0, RequestId(0), round, 44, t(3.0));
+        assert_eq!(kv_store.held_units(RequestId(0)), 0);
+        assert_eq!(kv_store.committed_kv_units(0), committed);
+        assert_eq!(kv_store.next_writeback_landing(), Some(t(3.0)));
+        assert_eq!(
+            kv_store.take_landed_writebacks(t(3.0)),
+            vec![(RequestId(0), t(3.0))]
+        );
+        kv_store.restore_writeback(RequestId(0), true, t(3.0));
+        // The round is DRAM's entry; the retained 40-token prompt is gone.
+        assert_eq!(copies(&kv_store, 45), (0, Some(44), [44, 0]));
+        assert_eq!(
+            kv_store.tier_chains[0].lookup(7, 45).map(|hit| hit.tier),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_dram_landing_evicts_least_recent_entries_to_ssd_exactly() {
+        // 100 DRAM tokens: session 8's 60-token round lands first; session
+        // 7's 50 then push it to SSD whole.
+        let mut kv_store = victim_store(200, 100, 1000);
+        let first = hand_off_in(&mut kv_store, 1, 8, 0, 55);
+        kv_store.drop_handoff(RequestId(1), t(1.0));
+        let second = hand_off(&mut kv_store, 0, 0, 45);
+        kv_store.drop_handoff(RequestId(0), t(1.0));
+        land_in_dram(&mut kv_store, 1, first, 60, true);
+        let chain = &kv_store.tier_chains[0];
+        assert_eq!([chain.used_units(0), chain.used_units(1)], [60, 0]);
+        land_in_dram(&mut kv_store, 0, second, 50, true);
+        let chain = &kv_store.tier_chains[0];
+        assert_eq!([chain.used_units(0), chain.used_units(1)], [50, 60]);
+        assert_eq!(
+            chain.lookup(7, 51).map(|hit| (hit.tier, hit.tokens)),
+            Some((0, 50))
+        );
+        assert_eq!(
+            chain.lookup(8, 61).map(|hit| (hit.tier, hit.tokens)),
+            Some((1, 60))
+        );
+        assert_eq!(chain.counters(0).evicted_entries, 1);
+        assert_eq!(chain.counters(0).evicted_tokens, 60);
+    }
+
+    #[test]
+    fn a_stale_dram_writeback_writes_nothing() {
+        let mut kv_store = victim_store(100, 1000, 1000);
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        land_in_dram(&mut kv_store, 0, round, 44, false);
+        assert_eq!(copies(&kv_store, 45), (40, None, [0, 0]));
+        assert_eq!(kv_store.next_writeback_landing(), None);
+    }
+
+    #[test]
+    fn a_round_larger_than_dram_lands_in_ssd_or_nowhere() {
+        // 30 DRAM tokens: the 44-token round goes behind DRAM to SSD and
+        // supersedes the retained prompt.
+        let mut kv_store = victim_store(100, 30, 1000);
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        land_in_dram(&mut kv_store, 0, round, 44, true);
+        assert_eq!(copies(&kv_store, 45), (0, Some(44), [0, 44]));
+        // With SSD too small as well nothing keeps it: the retained prompt
+        // stays, still a prefix of the session's context.
+        let mut kv_store = victim_store(100, 30, 30);
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        land_in_dram(&mut kv_store, 0, round, 44, true);
+        assert_eq!(copies(&kv_store, 45), (40, None, [0, 0]));
     }
 }

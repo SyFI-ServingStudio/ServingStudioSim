@@ -2509,6 +2509,68 @@ mod tests {
     }
 
     #[test]
+    fn a_dram_writeback_lands_at_once_and_the_next_round_reads_it_from_dram() {
+        // `a_writeback_waits_while_held_hand_offs_leave_no_room`, landing in
+        // a victim DRAM tier: the write-back takes no HBM, so it starts at
+        // its arrival and the decode is released at its landing, long before
+        // the held hand-off's pull at 70 ms. Round 2 then misses HBM and
+        // reads the prompt and 4 outputs back from DRAM.
+        let store = shared_with(&[(0, 50, 5), (1, 100, 5), (2, 4, 5)]);
+        as_session(&store, 0, 7, 0, 0.0);
+        as_session(&store, 2, 7, 55, 100.0);
+        let config = WorkerConfig {
+            pd_writeback_dram: true,
+            prefix_tiers: vec![crate::worker::kv::TierSpec {
+                writes: crate::worker::kv::TierWrites::EvictionsExclusive,
+                ..tiered_config().prefix_tiers[0]
+            }],
+            ..pd_head_config()
+        };
+        let (mut worker, groups, decode) = writeback_head(Rc::clone(&store), config, false);
+        let mut events = Vec::new();
+        first_round_pulled(&mut worker, &mut events);
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        run_until(
+            &mut worker,
+            Time::from_ms(31.0),
+            Time::from_ms(39.0),
+            &mut events,
+        );
+        assert_eq!(handed_off(&events).len(), 2);
+        worker.enqueue(writeback(0, 54, &groups, decode, 40.0));
+        run_until(
+            &mut worker,
+            Time::from_ms(40.0),
+            Time::from_ms(69.0),
+            &mut events,
+        );
+        let landed = writebacks_landed(&events);
+        assert_eq!(landed.len(), 1);
+        assert!(landed[0].1 > Time::from_ms(40.0), "{landed:?}");
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(1),
+            at: Time::from_ms(70.0),
+        });
+        run_until(
+            &mut worker,
+            Time::from_ms(70.0),
+            Time::from_ms(99.0),
+            &mut events,
+        );
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(2)));
+        run_until(
+            &mut worker,
+            Time::from_ms(100.0),
+            Time::from_ms(400.0),
+            &mut events,
+        );
+        assert_eq!(handed_off(&events).len(), 3);
+        // Only DRAM holds 54 tokens of the session: HBM kept no more than
+        // the 50-token prompt.
+        assert_eq!(hit_tokens(&store, 2), Some(54));
+    }
+
+    #[test]
     fn staged_writebacks_share_the_loading_area_in_arrival_order() {
         // A 48-token loading area: a 30-token write-back (and its state's
         // tier token) takes 31, so a second waits for the first's landing.

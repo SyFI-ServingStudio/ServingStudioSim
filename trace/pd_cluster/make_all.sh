@@ -24,5 +24,10 @@ done
 # TraceLab v3.1: the two user-verified files with the accept_rate column (and the prefill-only transform for d150).
 uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_preserving_spec.csv" \
   --accept-rate "$ACCEPT"
+uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_wait60_spec.csv" \
+  --accept-rate "$ACCEPT" --max-tool-wait-ms 60000
+# wait60 x10 sessions (87,230), interleaved: an 8-GPU c2048 PD run starts <= 14k sessions in 3.5 h, so 32 GPUs <= ~56k.
+uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_wait60_r10_spec.csv" \
+  --accept-rate "$ACCEPT" --max-tool-wait-ms 60000 --repeat 10 --seed 0
 uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_d150.csv" "$OUT/v31pd_d150_prefill_spec.csv" \
   --accept-rate "$ACCEPT" --prefill-only
