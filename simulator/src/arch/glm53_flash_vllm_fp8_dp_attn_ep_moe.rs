@@ -1190,9 +1190,12 @@ impl MoeBlock {
         let tokens: Vec<u32> = batch.ranks.iter().map(|rank| rank.rows).collect();
         if let Exchange::Mega(op) = &self.exchange {
             self.eval_pre_dispatch(&tokens, ev);
-            // Every rank enters with its own rows (an idle rank's dummy token
-            // included); the kernel waits for the busiest.
-            push(op, MegaMoeKernelInput::from_ranks(tokens.iter().copied()), ev);
+            // Every rank enters with its rows (the common graph size under a
+            // CUDA graph, an idle rank's dummy batch eager) and routes only its
+            // real tokens; each picks its tile from its own entered rows.
+            let routed: Vec<u32> = batch.ranks.iter().map(|rank| rank.routed_rows).collect();
+            let input = MegaMoeKernelInput::from_rank_rows(&tokens, &routed);
+            push(op, input, ev);
             return;
         }
         let shared_expert = self
@@ -2011,6 +2014,12 @@ struct RankBatch {
     /// whole-layer chunk's on its segments' ranks, not its owner's), the
     /// dummy batch of an idle rank, or the common graph size.
     rows: u32,
+    /// The rank's scheduled tokens, the rows it routes to the experts: vLLM
+    /// marks CUDA-graph padding and an idle rank's whole dummy batch
+    /// `is_padding` (`gpu_model_runner.py` `_prepare_padding_mask`, the dummy
+    /// run passes 0 unpadded tokens) and MegaMoE routes those rows nowhere
+    /// (`VLLM_MOE_SKIP_PADDING`, on by default).
+    routed_rows: u32,
     /// lm_head rows: one per prefill request plus every verify row of a
     /// decode request (none for a dummy batch). A whole-layer chunk's row
     /// stays with its owner.
@@ -2185,6 +2194,7 @@ fn normalize_input(
         }
         ranks.push(RankBatch {
             rows: scheduled.max(verify_width),
+            routed_rows: scheduled,
             // vLLM's target logits: one row per prefill request plus every
             // verify row of a decode request (`num_reqs + num_draft_tokens`).
             logits_rows: group.prefill_chunk_pairs.len() as u32 + decode_tokens,
