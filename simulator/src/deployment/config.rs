@@ -387,6 +387,14 @@ pub struct NetworkSpec {
     #[serde(default)]
     #[param(string, default = "cluster", choices = HANDOFF_SCOPE_CHOICES)]
     pub handoff_scope: HandoffScope,
+    /// How a PD pull / write-back between a pipeline's stages and a decode
+    /// rank in another NVLink domain crosses it: `rail-balanced` (default;
+    /// stage `i` on the decode replica's rank `i mod D`'s own NIC, plus an
+    /// NVLink hop to the owner rank) or `owner` (every stage on the owner
+    /// rank's NIC). Same-domain transfers are unaffected.
+    #[serde(default)]
+    #[param(string, default = "rail-balanced", choices = crate::worker::gpu_cluster::PD_TRANSFER_CHOICES)]
+    pub pd_transfer: crate::worker::PdTransfer,
 }
 
 /// Where a PD prefill head's hand-offs may go ([`NetworkSpec::handoff_scope`]).
@@ -414,6 +422,7 @@ impl Default for NetworkSpec {
             nvl_domains: Vec::new(),
             inter_profile_gpu: None,
             handoff_scope: HandoffScope::Cluster,
+            pd_transfer: crate::worker::PdTransfer::default(),
         }
     }
 }
@@ -479,6 +488,7 @@ impl NetworkSpec {
         if let Some(nics) = self.nics_per_domain {
             network = network.with_nics_per_domain(nics);
         }
+        network = network.with_pd_transfer(self.pd_transfer);
         if !self.nvl_domains.is_empty() {
             network = network.with_placement(crate::worker::NvlPlacement::Explicit(
                 self.nvl_domains.clone(),

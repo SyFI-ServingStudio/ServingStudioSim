@@ -25,7 +25,7 @@
 //! shared with tier reads, or the hold fitting); the decode keeps the context
 //! charged meanwhile. It then starts: each stage's slice, from the same layout
 //! helper as the hand-off, is scattered from the decode rank to the stages'
-//! groups (`GpuCluster::submit_scatter`, kind `pd_kv_writeback`), and the
+//! groups (`GpuCluster::submit_kv_writeback`, kind `pd_kv_writeback`), and the
 //! store holds it until it lands. At the landing the store puts the context
 //! back as the session's retained prefix, superseding every older copy, or
 //! drops it if a later round of the session has already been handed off; the
@@ -380,7 +380,7 @@ impl PdHandoff {
                         .copied()
                         .zip(stage_bytes.iter().copied())
                         .collect();
-                    let ready = writeback.cluster.borrow_mut().submit_scatter(
+                    let ready = writeback.cluster.borrow_mut().submit_kv_writeback(
                         start,
                         front.source_gid,
                         &destinations,

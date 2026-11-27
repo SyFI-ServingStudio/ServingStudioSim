@@ -28,8 +28,8 @@ pub use config::{
 };
 pub use cost_buffers::CostBuffers;
 pub use gpu_cluster::{
-    ClusterNetwork, CostSource, GpuCluster, GpuInfo, KvSource, NvlPlacement, SharedGpuCluster,
-    TransferCost,
+    ClusterNetwork, CostSource, GpuCluster, GpuInfo, KvSource, NvlPlacement, PdTransfer,
+    SharedGpuCluster, TransferCost,
 };
 pub use iter_worker::{AfdAttnWorker, AfdFfnWorker, IterWorker};
 pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
