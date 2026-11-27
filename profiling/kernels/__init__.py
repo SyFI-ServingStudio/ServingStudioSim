@@ -115,6 +115,7 @@ from profiling.kernels import (
     mqa_logits_prefill_chunk,  # noqa: F401
     multi_add_rms_norm,  # noqa: F401
     mxfp4_marlin_moe_gemm,  # noqa: F401
+    nccl_broadcast,  # noqa: F401
     nvfp4_fused_moe,  # noqa: F401
     nvfp4_quant,  # noqa: F401
     p2p_inter,  # noqa: F401
@@ -138,6 +139,7 @@ from profiling.kernels import (
     rms_norm,  # noqa: F401
     rms_norm_mxfp8,  # noqa: F401
     row_all_gather,  # noqa: F401
+    row_scatter_gather,  # noqa: F401
     rs_sconv_ag_residual_rms_norm,  # noqa: F401
     scaled_silu,  # noqa: F401
     sconv_qkvr_prep,  # noqa: F401

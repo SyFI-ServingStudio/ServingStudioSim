@@ -23,7 +23,7 @@ from concurrency import request_state_plot
 from concurrency import series_plot as concurrency_plot
 from conservation import workload_plot
 from kv import kv_occupancy_plot
-from optimality import optimality_plot
+from optimality import optimality_plot, phase_breakdown_plot
 from request import slo_plot
 from sweep import grid_plot as sweep_plot
 from throughput import segment_plot
@@ -42,6 +42,7 @@ RENDERERS = {
     "kernel-input-distribution": kernel_input_distribution_plot.render,
     "kernel-time-share": kernel_time_share_plot.render,
     "optimality": optimality_plot.render,
+    "phase-breakdown": phase_breakdown_plot.render,
     "concurrency": concurrency_plot.render,
     "request-state": request_state_plot.render,
     "workload-conservation": workload_plot.render,

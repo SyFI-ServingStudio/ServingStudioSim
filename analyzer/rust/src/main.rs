@@ -66,6 +66,13 @@ enum Command {
         /// both unlocked and locked optimality automatically.
         #[arg(long)]
         lock_batch_size: bool,
+        /// Start of the sim-time window in minutes (inclusive, by row start). Only
+        /// `phase-breakdown` reads the window; other subjects stay run-wide.
+        #[arg(long, requires = "window_end_min")]
+        window_start_min: Option<f64>,
+        /// End of the sim-time window in minutes (exclusive, by row start).
+        #[arg(long, requires = "window_start_min")]
+        window_end_min: Option<f64>,
         /// Subject names to run (e.g. `slo`); empty = all applicable.
         subjects: Vec<String>,
     },
@@ -180,8 +187,23 @@ async fn main() -> Result<()> {
         Command::Run {
             log_dir,
             lock_batch_size,
+            window_start_min,
+            window_end_min,
             subjects,
-        } => run(log_dir, subjects, lock_batch_size).await,
+        } => {
+            let window_ms = window_start_min
+                .zip(window_end_min)
+                .map(|(start, end)| (start * 60_000.0, end * 60_000.0));
+            run(
+                log_dir,
+                subjects,
+                registry::RunOptions {
+                    lock_batch_size,
+                    window_ms,
+                },
+            )
+            .await
+        }
         Command::Alignment {
             analysis_log_dir,
             subjects,
@@ -247,7 +269,7 @@ async fn alignment(analysis_log_dir: PathBuf, subjects: Vec<String>) -> Result<(
     .await
 }
 
-async fn run(log_dir: PathBuf, subjects: Vec<String>, lock_batch_size: bool) -> Result<()> {
+async fn run(log_dir: PathBuf, subjects: Vec<String>, options: registry::RunOptions) -> Result<()> {
     let ctx = build_session();
     let deployment = read_deployment(&log_dir);
 
@@ -263,7 +285,7 @@ async fn run(log_dir: PathBuf, subjects: Vec<String>, lock_batch_size: bool) -> 
         subjects,
         deployment,
         registry::Scope::Run,
-        registry::RunOptions { lock_batch_size },
+        options,
     )
     .await
 }
@@ -399,6 +421,7 @@ fn subject_invocations(
                 *optimality,
                 registry::RunOptions {
                     lock_batch_size: true,
+                    ..options
                 },
             ));
         }
@@ -440,6 +463,7 @@ mod tests {
             registry::Scope::Run,
             registry::RunOptions {
                 lock_batch_size: true,
+                ..registry::RunOptions::default()
             },
         );
 

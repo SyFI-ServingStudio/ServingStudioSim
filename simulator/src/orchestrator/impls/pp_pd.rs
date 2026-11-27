@@ -303,7 +303,9 @@ mod tests {
 
     use super::*;
     use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, PipelineKvShares};
-    use crate::common::{AcceptanceProfile, DecodingStrategy, PoolId, RequestStore, SessionInput};
+    use crate::common::{
+        AcceptanceProfile, DecodingStrategy, PdStage, PoolId, RequestStore, SessionInput,
+    };
     use crate::orchestrator::{DpPlacementPolicy, UnifiedWorkerFactory};
     use crate::test_helpers::{text_request, FakeModel, FakeSpeculativeModel};
     use crate::worker::config::PdRelease;
@@ -465,6 +467,7 @@ mod tests {
                 pool: PoolId(1),
                 num_workers: decode_workers,
                 placement: DpPlacementPolicy::RoundRobin,
+                sticky_sessions: false,
             },
             &decode_factory,
             network,
@@ -544,6 +547,22 @@ mod tests {
             assert_eq!(spec.prefill_chunks, 0, "no prefill ran on the decode pool");
             assert_eq!(spec.emitted_tokens, u64::from(OUTPUT - 1));
             assert_eq!(spec.decode_rounds, u64::from((OUTPUT - 1).div_ceil(4)));
+        }
+        // The client saw each round's first token when the decode took it over
+        // (KV landed, decode entered), not when the pipeline produced it.
+        for id in 0..2 {
+            let r = &s[RequestId(id)];
+            let entered = |stage: PdStage| {
+                r.lifecycle
+                    .stage_log
+                    .iter()
+                    .find(|event| event.code == stage as u16)
+                    .map(|event| event.time)
+                    .expect("stage logged")
+            };
+            let takeover = entered(PdStage::Decode);
+            assert!(entered(PdStage::PrefillDoneAwaitPull) < takeover);
+            assert_eq!(r.telemetry.first_output_time, Some(takeover));
         }
         // The pipeline kept round 0's prompt: round 1 reads it from the cache
         // and prefills only the outputs decoded elsewhere and its own input.

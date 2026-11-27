@@ -248,17 +248,46 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
     } else {
         admission
     };
+    let execution = SpeculativeIterExecution::new(
+        Arc::clone(&model),
+        essentials.cost,
+        draft_tokens,
+        acceptance_seed,
+    );
+    // DSA context parallel: long chunks' DSA layers run over every rank,
+    // which hold DSA copies of the request; the model prices the split.
+    let (kv_store, admission, execution) = match config.dsa_cp {
+        None => (kv_store, admission, execution),
+        Some(dsa_cp) => {
+            let facts = model.dsa_context_parallel().unwrap_or_else(|| {
+                panic!("worker dsa_cp needs an arch compiled with dsa_context_parallel: true")
+            });
+            assert!(
+                config.phase_switch_kv.is_none(),
+                "DSA context parallel does not combine with a phase-switched arch"
+            );
+            assert_eq!(
+                usize::from(facts.ranks),
+                num_partitions,
+                "DSA context parallel runs over every attention DP rank"
+            );
+            assert_eq!(
+                num_partitions, 8,
+                "dsa_cp: cp8_* spans 8 attention DP ranks"
+            );
+            (
+                kv_store.with_dsa_cp_copy(&facts.copy_layout),
+                admission.with_dsa_cp(dsa_cp),
+                execution.with_dsa_cp_split(dsa_cp.split),
+            )
+        }
+    };
 
     SpeculativeParts {
         context: essentials.context,
         kv_store,
         admission,
-        execution: SpeculativeIterExecution::new(
-            model,
-            essentials.cost,
-            draft_tokens,
-            acceptance_seed,
-        ),
+        execution,
         allocation_base: essentials.allocation_base,
         num_attn_shards,
         kv_accounting,
@@ -875,5 +904,125 @@ mod tests {
         };
         assert_eq!(round_one_hit_after_eviction(vec![dram]), Some(50));
         assert_eq!(round_one_hit_after_eviction(Vec::new()), Some(0));
+    }
+
+    #[test]
+    fn a_round_admitted_before_its_sessions_scatter_lands_waits_and_hits() {
+        // The defect this catches: on a phase-switched server a finished
+        // round's context enters the group prefix cache only when its
+        // decode-end scatter lands on the copy engine. A next round arriving
+        // in between took from the cache, missed, and recomputed the whole
+        // context its owner still held.
+        use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+        use crate::arch::PhaseSwitchKvLayout;
+        use crate::common::SessionInput;
+        use crate::worker::kv::BalancedRetentionSpec;
+        use crate::worker::shared::copy_engine::CopyEngine;
+        const PARTITIONS: u16 = 2;
+        const SCATTER_FIXED_MS: f64 = 20.0;
+        struct PhaseSwitchedModel;
+        impl SpeculativeUnifiedModel for PhaseSwitchedModel {
+            fn eval_speculative_iter(
+                &self,
+                batch: &SpeculativeArchInput,
+                slots: &mut Vec<LeafMetrics>,
+                scratch: &mut Vec<LeafMetrics>,
+            ) -> LeafMetrics {
+                FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
+            }
+            fn kv_cache_layout(&self) -> KvCacheLayout {
+                KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1024))
+            }
+            fn max_model_len(&self) -> u32 {
+                8192
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                PARTITIONS
+            }
+            fn num_attn_dp_groups(&self) -> u16 {
+                PARTITIONS
+            }
+            fn phase_switch_kv(&self) -> Option<PhaseSwitchKvLayout> {
+                let kv = || KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1024));
+                Some(PhaseSwitchKvLayout {
+                    replica: kv(),
+                    kda_state: KvCacheLayout::new()
+                        .with_part(KvCachePart::per_request("kda", 1024)),
+                    retained: kv(),
+                    kda_state_pieces: 1,
+                    kda_group_gpus: 1,
+                    kda_sliced: false,
+                })
+            }
+        }
+        const PREFIX: u32 = 100;
+        const FRESH: u32 = 20;
+        let requests = shared_with(&[(0, PREFIX, 2), (1, FRESH, 2)]);
+        {
+            let mut store = requests.borrow_mut();
+            for (id, declared_prefix_tokens) in [(0, 0), (1, PREFIX + 2 - 1)] {
+                let record = &mut store[RequestId(id)];
+                record.request.definition.decoding = DecodingStrategy::Speculative {
+                    accept_rate: AcceptanceProfile::Uniform(0.0),
+                };
+                record.request.definition.session = SessionInput::Session {
+                    session_id: 7,
+                    session_start_time: Time::ZERO,
+                    declared_prefix_tokens,
+                };
+            }
+        }
+        let mut config = config(KvAdmissionConfig::FullFootprint);
+        config.batch_policy = crate::worker::config::BatchPolicy::SeparatePrefillGlobal;
+        config.copy_engine = Some(BalancedRetentionSpec {
+            copy: CopyEngine::linear(Time::from_ms(SCATTER_FIXED_MS), 0.0, 1.0e9),
+            pieces_per_block: 1,
+        });
+        let mut worker = build_speculative_worker(
+            WorkerId(0),
+            "test",
+            Arc::new(PhaseSwitchedModel),
+            requests.clone(),
+            config,
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        let mut events = Vec::new();
+        let mut first_done = None;
+        for step in 0..200u64 {
+            let now = Time::from_ms(step as f64);
+            worker.tick(now, &mut events);
+            if first_done.is_none()
+                && events.contains(&WorkerEventCommon::RequestComplete {
+                    worker: WorkerId(0),
+                    req: RequestId(0),
+                })
+            {
+                // The next round arrives at once, well before the scatter.
+                first_done = Some(now);
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+            }
+        }
+        let first_done = first_done.expect("the first round completes");
+        let store = requests.borrow();
+        let second = &store[RequestId(1)];
+        assert!(second.lifecycle.completed);
+        assert_eq!(
+            second.telemetry.prefix_cache_hit_tokens,
+            Some(PREFIX + 2 - 1),
+            "the next round hits the context its owner was scattering"
+        );
+        assert_eq!(second.progress.prefill_tokens_processed, FRESH);
+        let started = second
+            .telemetry
+            .first_output_time
+            .expect("the second round emitted");
+        assert!(
+            started >= first_done + Time::from_ms(SCATTER_FIXED_MS),
+            "the next round starts only once the scatter has landed"
+        );
     }
 }

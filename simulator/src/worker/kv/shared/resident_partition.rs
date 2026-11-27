@@ -221,6 +221,17 @@ impl ResidentPartitionState {
         }
     }
 
+    /// Take back `request`'s scheduled chunk, keeping the other admits in
+    /// their order.
+    pub(crate) fn unschedule_prefill_admit(&mut self, request: RequestId) {
+        let position = self
+            .prefill_admits
+            .iter()
+            .position(|&admit| admit == request)
+            .expect("unscheduling a request with no scheduled chunk");
+        self.prefill_admits.remove(position);
+    }
+
     pub(crate) fn has_prefill_admit(&self) -> bool {
         !self.prefill_admits.is_empty()
     }

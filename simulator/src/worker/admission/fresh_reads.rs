@@ -24,6 +24,13 @@
 //! nothing, and a landed one whose context HBM evicted again goes back to the
 //! pending order to be read again.
 //!
+//! On a phase-switched server a finished round's context enters the group
+//! prefix cache only when its scatter lands (`kv_cache_store/tp_prefill.rs`).
+//! Admission passes over a request of that session until then, holding
+//! nothing, so the request hits the context its owner still holds instead of
+//! recomputing it; the pass that forms nothing idles until the copy engine's
+//! next landing.
+//!
 //! A PD prefill head bounds its pending KV (`pd_handoff.rs`): each call that
 //! may start a read takes a `start_gate`, which commits the request's whole
 //! footprint under that bound or refuses the read. A refusal stops the
@@ -287,6 +294,7 @@ impl FreshReads {
 
     /// Decide what admission does with the candidate [`Self::peek`] returned
     /// (module docs). A landed candidate's context goes back into HBM; one
+    /// whose session's context is still scattering is passed over; one
     /// whose partition's tiers hold more than HBM starts its read (if
     /// `start_gate` admits it) or is passed over (`passed_over` takes it), or
     /// stops admission.
@@ -310,6 +318,13 @@ impl FreshReads {
             kv_store.restore_landed_read(partition, candidate.request_id, now);
             landed[0].restored = true;
             return AtHead::Admit;
+        }
+        if kv_store.session_context_scattering(candidate.session_input) {
+            // Its session's last context is still scattering into the group
+            // cache: pass over it until the copy engine lands it.
+            self.take(partition, policy, policy_context, source, candidate);
+            passed_over.push((source, candidate));
+            return AtHead::Moved;
         }
         let Some(read) = kv_store.plan_tier_read(
             partition,

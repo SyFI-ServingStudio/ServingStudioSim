@@ -258,7 +258,11 @@ footprint fits, reserves it (`KvCacheStore::reserve`), and pulls its context
 (`KvAccounting::transfer_bytes`) into that rank's own receive comm group. At
 the first formation at or after the pull lands it is committed resident,
 enters decode with the prefill's first token already emitted, and
-`PdDecodeEvent::PullComplete` lets the prefill release its KV. Queues,
+`PdDecodeEvent::PullComplete` lets the prefill release its KV. That first
+token reaches the client only now, through the decode, so its time moves to
+the takeover (`record_decode_takeover`): TTFT includes the prefill-to-decode
+gap, TPOT does not, and the prefill end stays visible as the start of
+`pending:kv_pull`. Both PD decode workers (`speculative`, `pd_decode`) do this. Queues,
 decode membership, retraction and completion stay the lifecycle's, so a
 colocated `speculative` worker and a PD speculative decode pool decode alike.
 The ingress also supplies the stage vocabulary (`UnifiedStage` or `PdStage`).
@@ -557,7 +561,9 @@ the final chunk, and holds decode until the KDA gather lands
 (`kv/shared/phase_switch_kv.rs`; L5.md §4). Its prefix cache is one
 group-level cache balanced `1/N` over the ranks; hits all-gather and finished
 contexts scatter at decode end (`retain_rebalance`) on the same copy engine,
-logged to `raw/tp_copy` (`kv/kv_cache_store/tp_prefill.rs`).
+logged to `raw/tp_copy` (`kv/kv_cache_store/tp_prefill.rs`). A session's next
+request waits in admission until its previous context's scatter lands, then
+hits it (`admission/fresh_reads.rs`).
 
 KV admission is a separate selector component (`kv_admission_policy`), shared
 by `chunked_prefill` and `speculative`:

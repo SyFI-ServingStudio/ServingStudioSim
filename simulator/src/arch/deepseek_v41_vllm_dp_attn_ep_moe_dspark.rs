@@ -1008,6 +1008,7 @@ mod tests {
                 group(&[(3000, 6); 2]),
             ],
             tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
         };
         let (target, ranks, draft) = normalize_dp_dspark_input(
             &DeepseekV41CudaGraphs::new(&parallel().cudagraph_capture_sizes, MAX_NUM_SEQS, &[6]),

@@ -135,6 +135,7 @@ fn decode_placeholder(groups: usize, draft_tokens: u32) -> SpeculativeArchInput 
             })
             .collect(),
         tokens_per_source_rank: vec![width; groups],
+        dsa_cp: Vec::new(),
     }
 }
 
@@ -154,6 +155,7 @@ fn prefill_placeholder(groups: usize, draft_tokens: u32) -> SpeculativeArchInput
             })
             .collect(),
         tokens_per_source_rank: vec![1; groups],
+        dsa_cp: Vec::new(),
     }
 }
 
@@ -457,6 +459,7 @@ mod tests {
         SpeculativeArchInput {
             draft_tokens: 7,
             tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(),
+            dsa_cp: Vec::new(),
             groups,
         }
     }

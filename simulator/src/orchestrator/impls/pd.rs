@@ -196,7 +196,7 @@ pub const PD_DECODE_POOL: PoolId = PoolId(1);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{RequestId, RequestStore};
+    use crate::common::{PdStage, RequestId, RequestRecord, RequestStore};
     use crate::orchestrator::DpPlacementPolicy;
     use crate::test_helpers::{text_request, FakeModel};
     use crate::worker::{
@@ -207,10 +207,15 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    fn build_flow() -> (
-        PdFlow<FakeModel, PdPrefillWorker<FakeModel>, FakeModel, PdDecodeWorker<FakeModel>>,
-        SharedRequests,
-    ) {
+    type TestFlow =
+        PdFlow<FakeModel, PdPrefillWorker<FakeModel>, FakeModel, PdDecodeWorker<FakeModel>>;
+
+    fn build_flow() -> (TestFlow, SharedRequests) {
+        build_flow_on(CostSource::analytic(100.0))
+    }
+
+    /// [`build_flow`] with the KV pulls priced by `network`.
+    fn build_flow_on(network: CostSource) -> (TestFlow, SharedRequests) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let prefill_factory = UnifiedWorkerFactory::new(
             Arc::new(FakeModel::for_ms(1.0)),
@@ -234,11 +239,13 @@ mod tests {
             pool: PD_PREFILL_POOL,
             num_workers: 1,
             placement: DpPlacementPolicy::RoundRobin,
+            sticky_sessions: false,
         };
         let decode_cfg = SimpleDpPoolConfig {
             pool: PD_DECODE_POOL,
             num_workers: 1,
             placement: DpPlacementPolicy::RoundRobin,
+            sticky_sessions: false,
         };
         // FakeModel: 1 gpu/replica, 1 attn dp group → num_attn_shards = 1.
         // Analytic cost so the transfer path is exercised without a real kernel.
@@ -247,7 +254,7 @@ mod tests {
             &prefill_factory,
             &decode_cfg,
             &decode_factory,
-            CostSource::analytic(100.0),
+            network,
         );
         (flow, store)
     }
@@ -271,6 +278,35 @@ mod tests {
             r.progress.output_tokens_emitted, 3,
             "1 prefill token + 2 decode tokens"
         );
+    }
+
+    /// When `record` entered stage `stage`.
+    fn entered(record: &RequestRecord, stage: PdStage) -> Time {
+        record
+            .lifecycle
+            .stage_log
+            .iter()
+            .find(|event| event.code == stage as u16)
+            .map(|event| event.time)
+            .expect("stage logged")
+    }
+
+    #[test]
+    fn the_client_sees_the_first_token_when_the_decode_takes_over() {
+        // A slow link (1 kB/ms), so the pull outlasts the prefill's tick.
+        let (mut flow, store) = build_flow_on(CostSource::analytic(1e-3));
+        flow.on_arrival(text_request(RequestId(0), 16, 3, Time::ZERO));
+        for step in 0..5_000u64 {
+            flow.tick(Time::from_ms(step as f64));
+        }
+        let s = store.borrow();
+        let r = &s[RequestId(0)];
+        let prefill_end = entered(r, PdStage::PrefillDoneAwaitPull);
+        let takeover = entered(r, PdStage::Decode);
+        assert!(prefill_end < takeover, "the pull takes time");
+        // TTFT spans the hand-off; the decode span starts at the takeover.
+        assert_eq!(r.telemetry.first_output_time, Some(takeover));
+        assert!(r.telemetry.last_output_time.unwrap() > takeover);
     }
 
     #[test]
@@ -333,6 +369,7 @@ mod tests {
             pool,
             num_workers: 1,
             placement: DpPlacementPolicy::RoundRobin,
+            sticky_sessions: false,
         };
         let mut flow: PdFlow<
             FakeModel,
@@ -378,6 +415,14 @@ mod tests {
             assert_eq!(spec.prefill_chunks, 0, "no prefill ran on the decode pool");
             assert_eq!(spec.emitted_tokens, u64::from(OUTPUT - 1));
             assert_eq!(spec.decode_rounds, u64::from((OUTPUT - 1).div_ceil(4)));
+        }
+        // Each request's first token reached the client when the decode took
+        // it over, after the prefill handed it off.
+        for id in 0..2 {
+            let r = &s[RequestId(id)];
+            let takeover = entered(r, PdStage::Decode);
+            assert!(entered(r, PdStage::PrefillDoneAwaitPull) < takeover);
+            assert_eq!(r.telemetry.first_output_time, Some(takeover));
         }
         // The second prompt waited for the first's KV to be released.
         assert!(

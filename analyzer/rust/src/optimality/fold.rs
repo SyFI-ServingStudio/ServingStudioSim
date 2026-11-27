@@ -507,7 +507,7 @@ mod tests {
     }
 }
 
-fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
+pub(super) fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
     col(batch, name)?
         .as_any()
         .downcast_ref::<StringArray>()
@@ -515,7 +515,7 @@ fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArr
 }
 
 /// Downcast a cost_log `List<f32>` column to `(list_offsets, flat_values)`.
-fn list_f32_column<'a>(
+pub(super) fn list_f32_column<'a>(
     batch: &'a RecordBatch,
     name: &str,
 ) -> Result<(&'a [i32], &'a Float32Array)> {

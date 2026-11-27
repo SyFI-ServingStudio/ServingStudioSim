@@ -53,9 +53,10 @@ pub mod qwen3_vllm_moe_dp_attn_ep_ffn;
 
 pub use config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 pub use contract::{
-    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel,
-    IterwiseUnifiedModel, PhaseSwitchKvLayout, SpeculativeArchGroupInput, SpeculativeArchInput,
-    SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
+    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, DsaCpChunk, DsaCpFacts, DsaCpSegment,
+    FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel, PhaseSwitchKvLayout,
+    SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
+    SpeculativeUnifiedModel, UnifiedArchInput,
 };
 pub use deepseek_v41_vllm::{
     DeepseekV41ModelCfg, DeepseekV41VllmConfigs, DeepseekV41VllmModel, DeepseekV41VllmParallel,

@@ -58,6 +58,7 @@ use crate::worker::kv::{
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
+mod dsa_cp;
 mod tp_prefill;
 mod writeback;
 
@@ -114,6 +115,9 @@ pub struct KvCacheStore {
     /// The copy engine's moves in flight (phase-switched only).
     tp_copies: TpCopies,
     tp_copy_logger: Option<TpCopyLogger>,
+    /// What a DSA context-parallel copy charges (`kv_cache_store/dsa_cp.rs`);
+    /// `None` unless the worker runs DSA context parallel.
+    dsa_cp_copy: Option<dsa_cp::DsaCpCopyCharge>,
 }
 
 impl KvStore for KvCacheStore {
@@ -474,6 +478,34 @@ impl ChunkedPrefillKv for KvCacheStore {
         self.ledger.complete_prefill_chunk(request);
     }
 
+    fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId) {
+        self.ledger.unschedule_prefill_chunk(request);
+        self.partitions[partition as usize].unschedule_prefill_admit(request);
+    }
+
+    fn dsa_cp_copy_fits(
+        &self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+    ) -> bool {
+        KvCacheStore::dsa_cp_copy_fits(self, request, owner, context_tokens)
+    }
+
+    fn set_dsa_cp_copy(
+        &mut self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+        now: Time,
+    ) {
+        KvCacheStore::set_dsa_cp_copy(self, request, owner, context_tokens, now);
+    }
+
+    fn clear_dsa_cp_copy(&mut self, request: RequestId) {
+        self.ledger.clear_cross(request, CrossCharge::CpPrefixCopy);
+    }
+
     fn tp_prefill(&self) -> bool {
         self.phase_switch.is_some()
     }
@@ -522,6 +554,10 @@ impl ChunkedPrefillKv for KvCacheStore {
 
     fn next_tp_landing(&self) -> Option<Time> {
         KvCacheStore::next_tp_landing(self)
+    }
+
+    fn session_context_scattering(&self, session_input: SessionInput) -> bool {
+        KvCacheStore::session_context_scattering(self, session_input)
     }
 
     fn finish_chunked_prefill(
@@ -1038,6 +1074,7 @@ impl KvCacheStore {
             group_cache: false,
             tp_copies: TpCopies::default(),
             tp_copy_logger: None,
+            dsa_cp_copy: None,
             accounting,
         }
     }

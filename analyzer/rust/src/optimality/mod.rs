@@ -70,6 +70,8 @@
 //!   level/report JSON.
 //! - `kernel.rs` — the kernel tier: per-location bars, per-worker kernel ladders,
 //!   and analyzer-owned pool/cluster ladder rollups.
+//! - `phase.rs` — the `phase-breakdown` subject: R0/R1/R2 over a sim-time window,
+//!   split by iteration class, with kernel-group and leaf-phase attribution.
 //! - `grid_peaks.rs` — the R3 grid-peak ceiling sidecar.
 //! - `achievable.rs` — the R4b best-measured GEMM / large-copy ceiling sidecar.
 //! - `spec.rs` — the R5 GPU-spec compute/bandwidth ceilings and the R4a
@@ -85,6 +87,7 @@ mod kernel;
 mod ladder;
 mod levels;
 mod location;
+mod phase;
 mod pipeline;
 mod prepare;
 mod run;
@@ -94,6 +97,7 @@ mod spec;
 pub(crate) use iteration::{
     iteration_kernel_ladder, iteration_waterfall, prediction_kernel_ladder, prediction_waterfall,
 };
+pub use phase::run_phase_breakdown;
 pub use run::run_optimality;
 pub(crate) use scoped::{compute_scoped, run_scoped};
 
