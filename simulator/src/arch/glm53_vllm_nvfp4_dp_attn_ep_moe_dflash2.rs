@@ -10,7 +10,8 @@
 //! costs the slowest rank's call. The draft's KV is full attention per token
 //! on the rank that holds the request (vLLM allocates the draft layers as
 //! full attention; their window only caps what each draft query reads), so it
-//! joins the target's per-token parts. Under HiSparse it stays on the GPU.
+//! joins the target's per-token parts. Under HiSparse it is held as its
+//! window per request on the GPU (an assumption, see [`build`]).
 
 use crate::arch::contract::{
     IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
@@ -212,10 +213,21 @@ pub fn build(
     let drafts = (0..target.num_attn_dp_groups().max(1))
         .map(|_| Dflash2DraftStage::build(format!("{name}.dflash2"), draft, bridge))
         .collect::<Result<Vec<_>, _>>()?;
-    let kv_cache_layout = target.kv_cache_layout().with_part(KvCachePart::per_token(
-        DRAFT_KV_PART,
-        draft_kv_bytes_per_token(draft)?,
-    ));
+    let draft_per_token = draft_kv_bytes_per_token(draft)?;
+    // Under HiSparse the draft's KV is held as its window per request, like
+    // the target's device buffer (which a retained prefix does not keep): an
+    // engine that already pages the target's cache per request is assumed to
+    // hold only the window the draft attends to (an assumption, the old
+    // study's; vLLM's unified pool pages it as full attention, as below).
+    let draft_part = if target.kv_host_offload().is_some() {
+        let window = draft_per_token
+            .checked_mul(u64::from(draft.sliding_window))
+            .ok_or_else(|| fit_failed("DFlash2 draft window KV overflows u64".to_string()))?;
+        KvCachePart::per_request(DRAFT_KV_PART, window).not_prefix_reusable()
+    } else {
+        KvCachePart::per_token(DRAFT_KV_PART, draft_per_token)
+    };
+    let kv_cache_layout = target.kv_cache_layout().with_part(draft_part);
     let mut model = Glm53VllmNvfp4DpAttnDflash2Model {
         target,
         drafts,

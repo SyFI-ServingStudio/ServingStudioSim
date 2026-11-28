@@ -4282,7 +4282,8 @@ mod tests {
             &bridge,
         )
         .unwrap();
-        assert_eq!(hs.kv_cache_layout().per_token_bytes(), 21 * 132 + 12_288);
+        // Under HiSparse the draft holds its 2048-token window per request.
+        assert_eq!(hs.kv_cache_layout().per_token_bytes(), 21 * 132);
         assert!(hs.kv_host_offload().is_some());
         assert!(glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
             &sel(serde_json::json!({"draft_tokens": 8})),
