@@ -39,8 +39,9 @@ use crate::arch::kv_layout::KvCacheLayout;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelInput, ResidualRmsNormKernel, ResidualRmsNormKernelInput,
+    ElementwiseKernel, MegaMoeKernelConfig, ElementwiseKernelInput, ResidualRmsNormKernel, ResidualRmsNormKernelInput,
     SingleGemmKernel, SingleGemmKernelInput,
 };
 use crate::timing::{
@@ -142,7 +143,34 @@ pub struct Glm52VllmNvfp4PpParallel {
     pub pp_size: u16,
     pub max_model_len: u32,
     pub gpu_name: String,
+    pub routed_moe: Glm52PpRoutedMoe,
 }
+
+/// Which kernel runs a stage's routed (and shared) experts (`routed_moe`).
+///
+/// An engine loads one expert weight layout at startup, so this is a
+/// deployment choice, not a per-shape best-of: A/B it as two runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Glm52PpRoutedMoe {
+    /// vLLM's default: NVFP4 activation quant + TRTLLM fused MoE, and the bf16
+    /// shared expert as its own GEMMs.
+    #[default]
+    TrtllmFused,
+    /// DeepGEMM `nvfp4_mega_moe` at EP1 (vLLM `MEGA_MOE_NVFP4`): routed and
+    /// bf16 shared experts in one launch, no dispatch/combine traffic.
+    MegaMoe,
+}
+
+/// The `routed_moe` choices the launcher schema advertises.
+pub const PP_ROUTED_MOE_CHOICES: [&str; 2] = ["trtllm_fused", "mega_moe"];
+
+/// vLLM MEGA_MOE_NVFP4's DeepGEMM backend.
+const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
+/// The mega MoE token axis stops at the first point at or above this: the
+/// pipeline worker's largest step (`max_batch_tokens` 32768 in the GLM-5.3
+/// PP8 study); larger steps extrapolate.
+const MEGA_MOE_MAX_TOKENS: u32 = 32_768;
 
 /// The pipeline's layout plus the EP1 recipe every stage builds from.
 #[derive(Clone, Debug)]
@@ -173,7 +201,7 @@ pub fn build_configs(
             parallel.max_model_len
         )));
     }
-    let stage = ep_graph::build_configs(
+    let mut stage = ep_graph::build_configs(
         model,
         &Glm52VllmNvfp4DsaMoeParallel {
             ep_size: 1,
@@ -186,6 +214,28 @@ pub fn build_configs(
         fp8,
         Glm52MtpMode::Off,
     )?;
+    if parallel.routed_moe == Glm52PpRoutedMoe::MegaMoe {
+        stage.mega_moe = Some(MegaMoeKernelConfig {
+            backends: MEGA_MOE_BACKENDS.to_vec(),
+            gpu_name: parallel.gpu_name.clone(),
+            ep_size: 1,
+            hidden_size: model.hidden_dim.clone(),
+            intermediate_size: model.moe_intermediate_dim.clone(),
+            num_experts: model.num_experts.get(),
+            num_shared_experts: model.num_shared_experts,
+            top_k: model.router_top_k,
+            // vLLM MEGA_MOE_NVFP4: per-token NVFP4 activations, NVFP4 routed
+            // weights, the checkpoint's bf16 shared expert fused.
+            activation_dtype: DType::Nvfp4E2m1,
+            weight_dtype: DType::Nvfp4E2m1,
+            shared_dtype: DType::Bf16,
+            max_tokens_per_rank: MEGA_MOE_MAX_TOKENS,
+            // The body fold every stage's TRTLLM experts price against.
+            expert_demand: body_demand.clone(),
+            placement: SlotPlacement::Contiguous,
+            skew_demand: None,
+        });
+    }
     Ok(Glm52VllmNvfp4PpConfigs {
         parallel: parallel.clone(),
         stage,
@@ -833,6 +883,7 @@ mod tests {
             pp_size,
             max_model_len: 131_072,
             gpu_name: "NVIDIA B200".to_string(),
+            routed_moe: Glm52PpRoutedMoe::TrtllmFused,
         }
     }
 
@@ -961,6 +1012,52 @@ mod tests {
                 assert_eq!(names.contains("unified.main.final_residual_rms_norm"), last);
             }
         }
+    }
+
+    #[test]
+    fn mega_moe_option_replaces_routed_and_shared_experts_with_one_launch() {
+        // DeepGEMM nvfp4_mega_moe fuses the bf16 shared expert, so a stage that
+        // still billed the shared-expert GEMMs (or the TRTLLM fused MoE) would
+        // double count the FFN.
+        let mut mega = parallel(8);
+        mega.routed_moe = Glm52PpRoutedMoe::MegaMoe;
+        let cfgs = build_configs(&model_cfg("glm52_nvfp4"), &mega, &uniform(), false).unwrap();
+        let config = cfgs.stage.mega_moe.as_ref().expect("mega_moe config");
+        assert_eq!(
+            (
+                config.ep_size,
+                config.hidden_size.get(),
+                config.intermediate_size.get(),
+                config.num_experts,
+                config.num_shared_experts,
+                config.top_k,
+            ),
+            (1, 6144, 2048, 256, 1, 8)
+        );
+        assert_eq!(config.shared_dtype, DType::Bf16);
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let model = build("unified".to_string(), resolve_configs(&cfgs), &bridge).unwrap();
+        let slots = model.cost_log_manifest().slots;
+        let sparse_layers = |pred: &dyn Fn(&str, &str) -> bool| {
+            slots
+                .iter()
+                .filter(|slot| pred(&slot.name, &slot.kind))
+                .count()
+        };
+        // One mega launch and one input quant per distinct sparse body section.
+        let megas = sparse_layers(&|_, kind| kind == "mega_moe");
+        assert!(megas > 0);
+        assert_eq!(
+            sparse_layers(&|name, _| name.ends_with("moe.routed_experts.input_quant")),
+            megas
+        );
+        assert_eq!(sparse_layers(&|_, kind| kind == "nvfp4_fused_moe"), 0);
+        assert_eq!(sparse_layers(&|name, _| name.contains(".moe.shared_expert")), 0);
+
+        let trtllm = built("glm52_nvfp4", 8).cost_log_manifest().slots;
+        assert!(trtllm.iter().all(|slot| slot.kind != "mega_moe"));
+        assert!(trtllm.iter().any(|slot| slot.name.contains(".moe.shared_expert")));
     }
 
     #[test]

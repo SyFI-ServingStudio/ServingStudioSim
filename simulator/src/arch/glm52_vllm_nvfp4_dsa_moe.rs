@@ -40,8 +40,9 @@ use crate::timing::kernels::{
     AllReduceResidualRmsNormKernel, AllReduceResidualRmsNormKernelConfig,
     AllReduceResidualRmsNormKernelInput, AllReduceResidualRmsNormSpec, ElementwiseKernel,
     ElementwiseKernelConfig, ElementwiseKernelInput, ResidualRmsNormKernel,
-    ResidualRmsNormKernelConfig, ResidualRmsNormKernelInput, SingleGemmKernel,
-    SingleGemmKernelConfig, SingleGemmKernelInput, MAX_LAUNCH_QUERY_ROWS,
+    MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput, Nvfp4QuantKernel,
+    Nvfp4QuantKernelInput, ResidualRmsNormKernelConfig, ResidualRmsNormKernelInput,
+    SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput, MAX_LAUNCH_QUERY_ROWS,
 };
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
@@ -193,6 +194,12 @@ pub struct Glm52VllmNvfp4DsaMoeConfigs {
     /// request carries no verify block. Present exactly when
     /// `mtp_recurrent_attention` is.
     pub mtp_recurrent_bf16_moe: Option<Vec<Bf16MoeLocalWorkletConfig>>,
+    /// `Some`: the body's routed and shared experts run as DeepGEMM's
+    /// `nvfp4_mega_moe` (vLLM's `MEGA_MOE_NVFP4` experts) instead of the
+    /// TRTLLM fused MoE plus a separate shared expert. Only an EP1 recipe
+    /// (one GPU owns every expert, so no dispatch or combine crosses NVLink)
+    /// sets it; see [`Glm52RoutedExperts::Mega`].
+    pub mega_moe: Option<MegaMoeKernelConfig>,
     pub tp_allreduce: AllReduceKernelConfig,
     pub tp_allreduce_fusion: AllReduceFusionKernelConfig,
     pub tp_allreduce_fused: AllReduceResidualRmsNormKernelConfig,
@@ -702,6 +709,7 @@ fn build_configs_for_decode(
         nvfp4_moe,
         mtp_bf16_moe,
         mtp_recurrent_bf16_moe,
+        mega_moe: None,
         tp_allreduce: AllReduceKernelConfig {
             backends: ALLREDUCE_BACKENDS.to_vec(),
             gpu_name: parallel.gpu_name.clone(),
@@ -936,6 +944,18 @@ enum Glm52RoutedExperts {
     /// One per EP child, ordered by identity-free active-expert workload.
     Nvfp4(Vec<Nvfp4MoeLocalWorklet>),
     Bf16(Vec<Bf16MoeLocalWorklet>),
+    /// DeepGEMM `nvfp4_mega_moe` on one GPU that owns every expert: one
+    /// persistent launch runs the gate/up GEMM, clamped SwiGLU, down GEMM,
+    /// top-k finalize and the checkpoint's bf16 shared expert (vLLM
+    /// `MEGA_MOE_NVFP4` fuses it). At EP1 the symmetric buffer is local, so
+    /// nothing crosses NVLink. The input staging (`prepare_megamoe_nvfp4_inputs`:
+    /// per-token NVFP4 quant, top-k repack, bf16 copy for the shared expert)
+    /// is priced as the NVFP4 activation quant, as the GLM-5.3-Flash mega MoE
+    /// exchange does.
+    Mega {
+        quant: Option<Op<Nvfp4QuantKernel>>,
+        mega: Op<MegaMoeKernel>,
+    },
 }
 
 impl Glm52RoutedExperts {
@@ -943,6 +963,7 @@ impl Glm52RoutedExperts {
         match self {
             Self::Nvfp4(_) => "NVFP4",
             Self::Bf16(_) => "BF16",
+            Self::Mega { .. } => "NVFP4 mega MoE (shared fused)",
         }
     }
 
@@ -988,6 +1009,13 @@ impl Glm52RoutedExperts {
                 .iter()
                 .map(|expert| child(shared_expert, builder, |b| expert.compile(b)))
                 .collect(),
+            // The shared expert runs inside the launch: no separate leaf.
+            Self::Mega { quant, mega } => {
+                let mut children: Vec<CostNode> =
+                    quant.iter().map(|quant| quant.compile(builder)).collect();
+                children.push(mega.compile(builder));
+                vec![CostNode::Sum(children)]
+            }
         }
     }
 
@@ -1023,6 +1051,17 @@ impl Glm52RoutedExperts {
                     );
                     shared_expert.eval_or_zero(&shared, overlapped, ev);
                 }
+            }
+            Self::Mega { quant, mega } => {
+                if let Some(quant) = quant {
+                    quant.eval(
+                        &Nvfp4QuantKernelInput {
+                            num_tokens: batch_tokens,
+                        },
+                        ev,
+                    );
+                }
+                mega.eval(&MegaMoeKernelInput::uniform(batch_tokens), ev);
             }
         }
     }
@@ -1186,6 +1225,30 @@ impl Glm52SparseBody {
         common: &Glm52VllmNvfp4DsaMoeResolved,
         bridge: &PerfApiBridge,
     ) -> Result<Glm52RoutedExperts, BuildError> {
+        if let Some(config) = &common.raw_cfg.mega_moe {
+            if common.raw_cfg.parallel.ep_size != 1 {
+                return Err(fit_failed(
+                    "the GLM-5.2 mega MoE option is wired only for an EP1 recipe",
+                ));
+            }
+            let quant = common.nvfp4_moe[0]
+                .quant
+                .clone()
+                .map(|config| -> Result<_, BuildError> {
+                    let quant_name = format!("{name}.moe.routed_experts.input_quant");
+                    Ok(Op::new(
+                        quant_name.clone(),
+                        Arc::new(Nvfp4QuantKernel::build(quant_name, config, bridge)?),
+                    ))
+                })
+                .transpose()?;
+            let mega_name = format!("{name}.moe.routed_experts.mega_moe");
+            let mega = Op::new(
+                mega_name.clone(),
+                Arc::new(MegaMoeKernel::build(mega_name, config.clone(), bridge)?),
+            );
+            return Ok(Glm52RoutedExperts::Mega { quant, mega });
+        }
         // Every rank keeps the same slot name: the rank axis already shows up
         // as the `Max` node's children, and a rank suffix would rename the
         // slots a labeled kernel inventory refers to.
