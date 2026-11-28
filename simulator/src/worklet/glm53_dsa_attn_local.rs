@@ -40,8 +40,9 @@
 //! context instead: the MQA logits price at the batch's mean context and the
 //! top-k list-schedules the rows over the SMs.
 
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{compute_capability, sm_count};
 use crate::op::attention::{
@@ -75,8 +76,8 @@ use crate::timing::kernels::{
 };
 use crate::timing::slot_input::DsaIndexerPrefillLog;
 use crate::timing::{
-    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
-    SlotInput,
+    BuildError, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics,
+    PerfApiBridge, Probe, SlotInput,
 };
 
 use super::glm53_common::{atomic, elementwise, push_or_zero, repeated};
@@ -464,6 +465,12 @@ pub struct Glm53DsaAttnLocalWorklet {
     /// wave: the longest-context pricing, or a GPU whose SM count the catalog
     /// does not record.
     topk_decode_slots: Option<u32>,
+    /// `eval_decode_topk`'s per-row cost by pool count, filled on first use
+    /// (NaN: not yet). A pure function of the kernel and the pool count; only
+    /// lookups inside the measured grid are kept, so a flagged one is still
+    /// noted to the lookup warnings every time, as before. A `Mutex` only
+    /// because built models are `Sync`.
+    topk_row_ms: Mutex<Vec<f64>>,
     /// `cooperative_topk`, which the fork's "auto" dispatch runs for at most
     /// [`COOPERATIVE_MAX_ROWS`] rows; its time lands in the `topk_decode`
     /// slot. `None` without cooperative backends, on a GPU the fork's dispatch
@@ -928,6 +935,7 @@ impl Glm53DsaAttnLocalWorklet {
             )?,
             topk_prefill_packed: None,
             topk_decode_slots,
+            topk_row_ms: Mutex::new(Vec::new()),
             topk_decode_cooperative: None,
             topk_prefill: atomic(
                 n,
@@ -1494,9 +1502,22 @@ impl Glm53DsaAttnLocalWorklet {
         let wave = (TOPK_WAVE_ROWS / next_n).max(1);
         let fixed = kernel.eval(&input(wave, cfg.index_topk / cfg.index_kpool));
         let fixed_ms = f64::from(fixed.m.time_ms);
-        let per_row_ms = |pools| {
+        // Taken once per batch; the sim thread is its only user.
+        let mut cache = self.topk_row_ms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let per_row_ms = |pools: u32| {
+            let index = pools as usize;
+            if let Some(&row_ms) = cache.get(index).filter(|row_ms| !row_ms.is_nan()) {
+                return row_ms;
+            }
             let one_wave = kernel.eval(&input(wave, pools));
-            (f64::from(one_wave.m.time_ms) - fixed_ms).max(0.0)
+            let row_ms = (f64::from(one_wave.m.time_ms) - fixed_ms).max(0.0);
+            if one_wave.coverage == CoverageFlags::EMPTY && fixed.coverage == CoverageFlags::EMPTY {
+                if cache.len() <= index {
+                    cache.resize(index + 1, f64::NAN);
+                }
+                cache[index] = row_ms;
+            }
+            row_ms
         };
         let time_ms = fixed_ms
             + list_schedule_ms(
@@ -1608,33 +1629,22 @@ fn list_schedule_ms(
     slots: u32,
     mut row_ms: impl FnMut(u32) -> f64,
 ) -> f64 {
-    /// A slot's free time, ordered so the max-heap yields the earliest.
-    struct Free(f64);
-    impl Ord for Free {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            other.0.total_cmp(&self.0)
-        }
-    }
-    impl PartialOrd for Free {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl PartialEq for Free {
-        fn eq(&self, other: &Self) -> bool {
-            self.cmp(other).is_eq()
-        }
-    }
-    impl Eq for Free {}
-    let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
+    // A slot's free time as its f64 bits, min first. Free times start at
+    // +0.0 and only grow by non-negative costs, so they stay non-negative,
+    // where the bit order is `total_cmp`'s. Which of two equal slots takes a
+    // row cannot change the multiset of free times, so the makespan is the
+    // same as with any other earliest-slot pick.
+    let mut heap: BinaryHeap<Reverse<u64>> = (0..slots).map(|_| Reverse(0.0f64.to_bits())).collect();
     for pools in pools {
         let cost = row_ms(pools);
         for _ in 0..next_n {
             let mut slot = heap.peek_mut().expect("at least one slot");
-            slot.0 += cost;
+            slot.0 = (f64::from_bits(slot.0) + cost).to_bits();
         }
     }
-    heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
+    heap.into_iter()
+        .map(|Reverse(bits)| f64::from_bits(bits))
+        .fold(0.0, f64::max)
 }
 
 /// What bounds the prefill indexer's launches.
