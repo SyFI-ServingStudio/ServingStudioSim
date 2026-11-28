@@ -39,7 +39,7 @@ def test_args_and_registration_preserve_varlen_request_boundaries():
     assert args.q_dtype is args.cache_dtype is DType.FP8_E4M3
     assert args.output_dtype is DType.BF16
 
-    assert known_backends(KIND) == ["flashinfer_trtllm_fp8"]
+    assert known_backends(KIND) == ["flashinfer_trtllm_fp8", "vllm_flashmla_upconvert_bf16"]
     spec = find_kernel_profiler_spec(KIND, "flashinfer_trtllm_fp8")
     assert spec.args_schema is DsaSparseMlaPrefillArgs
     assert spec.subprocess_env == "vllm_env"
@@ -140,3 +140,130 @@ def test_operand_builder_keeps_requests_in_disjoint_physical_page_ranges(
 def test_runner_ref_loads_without_importing_frameworks():
     runner = find_kernel_profiler_spec(KIND, "flashinfer_trtllm_fp8").runner_ref.load()
     assert runner.__name__ == ("profile_dsa_sparse_mla_prefill_flashinfer_trtllm_fp8")
+
+
+_FLASHMLA = "vllm_flashmla_upconvert_bf16"
+
+
+def test_flashmla_backend_serves_the_fp8_config_on_sm10x_only():
+    # The arch's prefill config is FP8 q/cache; a BF16-only registration would
+    # never be eligible for best-of beside flashinfer_trtllm_fp8.
+    spec = find_kernel_profiler_spec(KIND, _FLASHMLA)
+    assert spec.args_schema is DsaSparseMlaPrefillArgs
+    assert spec.subprocess_env == "vllm_env"
+    assert spec.supports.allows(DType.FP8_E4M3, kv_dtype=DType.FP8_E4M3, gpu="NVIDIA B200")
+    assert not spec.supports.allows(DType.FP8_E4M3, kv_dtype=DType.FP8_E4M3, gpu="NVIDIA H200")
+    assert spec.runner_ref.load().__name__ == (
+        "profile_dsa_sparse_mla_prefill_vllm_flashmla_upconvert_bf16"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"num_heads": 16}, "num_heads in"),
+        ({"num_heads": 32}, "num_heads in"),
+        ({"num_heads": 64, "selected_k": 2080}, "selected_k % 64"),
+        ({"num_heads": 128, "selected_k": 2112}, "selected_k % 128"),
+        ({"num_heads": 64, "q_dtype": "bf16"}, "vllm_flashmla_upconvert_bf16 requires storage"),
+    ],
+)
+def test_flashmla_validation_fails_closed_on_unsupported_tiles(overrides, match):
+    from profiling.runners.attention.dsa_sparse_mla_prefill_flashmla import _validate
+
+    spec = _BASE_SPEC | overrides
+    with pytest.raises(ProfilerNotImplemented, match=match):
+        _validate(
+            spec.pop("query_context_pairs"), spec.pop("num_heads"), spec.pop("selected_k"), **spec
+        )
+
+
+def _flashmla_shape(pairs, selected_k=4, distribution="recent_contiguous", num_heads=64):
+    # The builder is K-generic, so a narrow top-k keeps the CPU operands small
+    # (the FlashMLA tile check is covered above).
+    from profiling.runners.attention.dsa_sparse_mla_prefill import _validate_args
+
+    return _validate_args(
+        **(
+            _BASE_SPEC
+            | {
+                "query_context_pairs": pairs,
+                "num_heads": num_heads,
+                "selected_k": selected_k,
+                "index_distribution": distribution,
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("distribution", ["recent_contiguous", "uniform_stride"])
+def test_flashmla_indices_address_each_requests_own_workspace_rows(distribution):
+    # vLLM remaps prefill top-k into the gathered workspace; a row indexing
+    # another request's rows, or past its own causal position, would time a
+    # different gather/attention pattern than production.
+    from profiling.runners.attention import dsa_sparse_mla_prefill_flashmla as runner
+
+    shape = _flashmla_shape(((2, 3), (3, 70)), distribution=distribution)
+    operands = runner._build_operands(
+        torch, shape, softmax_scale=0.0625, device=torch.device("cpu")
+    )
+
+    assert operands.workspace.shape == (73, 576)
+    assert operands.workspace_starts.tolist() == [0, 3]
+    assert operands.cache.shape == (1 + 2, 64, 656)
+    assert operands.block_table.tolist() == [[0, 0], [1, 2]]
+    assert operands.topk_length.tolist() == [2, 3, 4, 4, 4]
+    rows = [(0, 1), (0, 2), (1, 67), (1, 68), (1, 69)]
+    for row, (request, position) in enumerate(rows):
+        count = operands.topk_length[row].item()
+        selected = operands.indices[row, 0, :count]
+        start = operands.workspace_starts[request].item()
+        assert int(selected.min()) >= start
+        assert int(selected.max()) <= start + position
+        assert (operands.indices[row, 0, count:] == -1).all()
+    if distribution == "recent_contiguous":
+        assert operands.indices[4, 0].tolist() == [3 + 66, 3 + 67, 3 + 68, 3 + 69]
+
+
+def test_flashmla_template_rows_pack_the_fp8_ds_mla_layout():
+    # The gather kernel reads 512 e4m3 values, 4 fp32 scales (one per 128), and
+    # 64 bf16 RoPE values per 656-byte row; a misplaced plane would still time
+    # but the output check would compare against the wrong reference.
+    from profiling.runners.attention import dsa_sparse_mla_prefill_flashmla as runner
+
+    packed, upconverted = runner._template(torch, torch.device("cpu"))
+    row = 5
+    nope = packed[row, :512].view(torch.float8_e4m3fn).float()
+    scales = packed[row, 512:528].view(torch.float32)
+    rope = packed[row, 528:656].view(torch.bfloat16)
+    expected = torch.cat(((nope.view(4, 128) * scales[:, None]).view(512).to(torch.bfloat16), rope))
+    assert torch.equal(upconverted[row], expected)
+    reference = torch.linspace(-0.5, 0.5, 512) + row / 512.0
+    torch.testing.assert_close(upconverted[row, :512].float(), reference, atol=0.0, rtol=1 / 16)
+
+
+def test_flashmla_workspace_rows_map_to_their_physical_cache_rows():
+    from profiling.runners.attention import dsa_sparse_mla_prefill_flashmla as runner
+
+    shape = _flashmla_shape(((2, 3), (3, 70)))
+    rows = torch.tensor([0, 2, 3, 3 + 64, 72])
+    # Request 1 starts at physical block 1 (row 64).
+    assert runner._workspace_source_rows(torch, shape, rows).tolist() == [0, 2, 64, 128, 133]
+
+
+def test_flashmla_logical_bytes_count_the_gather_of_every_context_token():
+    from profiling.runners.attention import dsa_sparse_mla_prefill_flashmla as runner
+
+    shape = _flashmla_shape(((2, 3),), selected_k=2048, num_heads=16)
+    # Mirrors simulator dsa_sparse_mla_prefill.rs flashmla_logical_bytes_match_the_profiler.
+    expected = (
+        2 * 2 * 16 * 576
+        + 4 * 2 * 2048
+        + 4 * 2
+        + 2 * 5 * 576
+        + 2 * 2 * 16 * 512
+        + 8 * 2 * 16
+        + 4 * 2 * 16 * 512
+        + 3 * (656 + 2 * 576)
+    )
+    assert runner._logical_bytes(shape) == expected
