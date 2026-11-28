@@ -196,13 +196,21 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
                 "a shared-pool write-back needs a write-back and a shared DRAM pool"
             );
             admission = admission.with_pd_pool_writeback(cluster.clone());
+        } else if config.pd_writeback && config.pd_writeback_dram {
+            admission = admission.with_pd_dram_writeback(cluster.clone());
         } else if config.pd_writeback {
             admission = admission.with_pd_writeback(cluster.clone());
         }
-        // A sticky write-back waits on HBM's loading area: by default the
-        // head keeps its pending KV out of it (`pd_handoff.rs`).
-        let sticky_writeback = config.pd_writeback && !config.pd_writeback_pool;
-        if config.pd_max_pending_kv_fraction.is_some() || sticky_writeback {
+        assert!(
+            !config.pd_writeback_dram || (config.pd_writeback && !config.pd_writeback_pool),
+            "a DRAM-landing write-back is a sticky write-back"
+        );
+        // A write-back landing in HBM waits on HBM's loading area: by default
+        // the head keeps its pending KV out of it (`pd_handoff.rs`). One
+        // landing in DRAM or the pool waits on nothing.
+        let hbm_writeback =
+            config.pd_writeback && !config.pd_writeback_pool && !config.pd_writeback_dram;
+        if config.pd_max_pending_kv_fraction.is_some() || hbm_writeback {
             admission = admission.with_pd_pending_limit(
                 kv_store.pending_kv_limit(0, config.pd_max_pending_kv_fraction),
             );

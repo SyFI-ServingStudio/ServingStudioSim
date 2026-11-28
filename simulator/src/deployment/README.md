@@ -115,6 +115,22 @@ and the inter curve otherwise. `.with_nics_per_domain(n)` caps inter-domain link
 per side, and `.with_placement(NvlPlacement::Explicit(..))` replaces the default
 packed GPU→domain placement (see `worker/gpu_cluster.rs`).
 
+A `pd` deployment with a pipeline prefill pool configures this through
+`network` (`NetworkSpec`): `inter_fabric`, `nics_per_domain`, `nvl_domains`
+(explicit GPU→domain list, prefill GPUs first), `inter_profile_gpu`,
+`handoff_scope` and `pd_transfer`. `inter_profile_gpu` names the GPU whose measured `p2p_inter`
+rows price the inter-domain link: an explicit proxy for a GPU type with no
+inter-node measurement (B200 nodes priced on the H200 rows, the same one 400G
+CX-7 NIC per GPU); its transfer rows log `fabric = <inter_fabric>@<gpu>`.
+`handoff_scope: node` keeps every hand-off inside the head's node (N independent
+single-node PD instances; pair it with `pools.prefill.placement: cache-aware`).
+`pd_transfer` routes a pull / write-back whose stage slices cross NVLink
+domains: `rail-balanced` (default) sends stage `i`'s slice over the NIC of the
+decode replica's rank `(owner + i) mod D` and adds an NVLink hop to the owner
+rank (rows tagged `rail` / `rail-nvlink` in `gpu_cluster.parquet`); `owner`
+sends every slice over the owner rank's NIC. It applies with one NIC per GPU
+(no `nics_per_domain`); same-domain transfers are unchanged.
+
 ## The build cascade (`AfdDeployment`)
 
 `afd` has an attention pool and an FFN pool. The wired arch pairs are

@@ -87,6 +87,13 @@ pool-level form of the in-worker rank rule.
 `SimpleDpFlow` inserts arrivals, admits session-aware to the controller, and maps worker
 completion to `OrchAction::Complete`.
 
+With `placement: cache-aware` each worker is a whole serving instance and the
+flow holds a `CacheAwareRouter` (`router.rs`) in front of them: vllm-router
+0.1.15's `cache_aware` rule with its default thresholds (imbalanced loads →
+least loaded; else the session's routed-history instance when it matches more
+than 0.3 of the input; else least loaded). Load = requests routed and not yet
+complete. The router sees only what it routed, never the engines' caches.
+
 ## PD (`pd.rs`)
 
 `PdFlow` composes two simple-DP controllers:
@@ -101,6 +108,11 @@ prefill PrefillDone
 
 The producer is ticked first so same-time handoffs can be consumed without an
 extra global tick. Pool tags are preserved in cost logs and cluster metadata.
+
+With a write-back (the attention-DP prefill pairing) `WritebackReady` routes to
+the source prefill worker as `PdPrefillMsg::Writeback` and its
+`WritebackLanded` back to the decode; `with_session_affinity` places session
+requests with `admit_session`.
 
 ## AFD (`afd_*.rs`)
 
@@ -144,6 +156,14 @@ GPUs are contiguous. `PpStagePoolController`:
 
 `PpFlow` builds the shared cluster with the `p2p_intra` cost and surfaces
 completed requests.
+
+`PpPdFlow` (`pp_pd.rs`) pairs the stage pool with a PD decode pool. As one
+cluster it places arrivals by the heads' rule (HBM hit, shared-pool hit, the
+session's last head, load) and hands off to any decode worker. N independent
+single-node PD instances are the same flow with `with_router` (the
+`CacheAwareRouter` in front of the pipelines; a request loads its instance until
+its decode completes) and `with_node_handoff` (`network.handoff_scope: node`: a
+head hands off only to the decode workers in its NVLink domain).
 
 ## Ownership rules
 

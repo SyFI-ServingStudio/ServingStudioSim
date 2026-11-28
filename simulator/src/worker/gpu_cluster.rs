@@ -50,7 +50,25 @@
 //! was built for, with each side's links capped by the NICs of the domains it
 //! spans. A deployment that fits one domain builds no inter curve
 //! ([`ClusterNetwork::within_domain`]). Each `gpu_cluster` log row records the
-//! chosen source's fabric.
+//! chosen source's fabric. A group keeps separate send/recv free-times for the
+//! two hops: its NVLink ports and its NICs are different engines, so an
+//! inter-node KV pull does not delay the same GPUs' NVLink traffic (a
+//! pipeline's stage activations). With one NIC per GPU (the default; B200 and
+//! H200 nodes carry one 400G CX-7 per GPU) a group's inter links are its own
+//! GPUs' NICs, so per-group NIC state is per-GPU NIC state.
+//!
+//! Rail-balanced PD hand-offs ([`PdTransfer`], config `network.pd_transfer`):
+//! a pipeline's stage slices crossing into a decode rank in another domain
+//! spread over the decode replica's ranks' NICs and meet on the owner over
+//! NVLink ([`GpuCluster::submit_kv_pull`]); the write-back is the reverse
+//! ([`GpuCluster::submit_kv_writeback`]).
+//!
+//! Inter-node proxy: a GPU type with no measured `p2p_inter` rows can price
+//! its inter-domain link on another GPU's measured curve
+//! ([`ClusterNetwork::profiled`]'s `inter_gpu`, config
+//! `network.inter_profile_gpu`). It is explicit, never a silent rename: the
+//! source is [`CostSource::ProxyKernel`] and its log rows read
+//! `<fabric>@<proxy gpu>`.
 //!
 //! Send/recv coupling: the two legs share a single `start` time =
 //! `max(now, all src.send_free, all dst.recv_free)`. A receiver cannot start
@@ -111,6 +129,16 @@ pub struct GpuInfo {
 /// bridge-free fallback.
 pub enum CostSource {
     Kernel(P2pInterKernel),
+    /// The profiled inter-node p2p curve of ANOTHER GPU type, standing in for
+    /// a GPU whose inter-node link was never measured (`network.inter_profile_gpu`).
+    /// Priced exactly as [`CostSource::Kernel`]; the transfer log's `fabric`
+    /// column reads `<fabric>@<proxy gpu>` (e.g. `infiniband@NVIDIA H200`) so
+    /// every proxied row says where its curve came from.
+    ProxyKernel {
+        kernel: P2pInterKernel,
+        /// `<fabric>@<gpu_name>`, built once (leaked: one per cluster build).
+        label: &'static str,
+    },
     IntraKernel(P2pIntraKernel),
     /// `fabric` only labels the `gpu_cluster` log row (`analytic` when `None`).
     Analytic {
@@ -141,6 +169,7 @@ impl CostSource {
     fn fabric_label(&self) -> &'static str {
         match self {
             CostSource::Kernel(k) => k.config.fabric.as_str(),
+            CostSource::ProxyKernel { label, .. } => label,
             CostSource::IntraKernel(k) => k.config.fabric.as_str(),
             CostSource::Analytic { fabric, .. } => fabric.map_or("analytic", Fabric::as_str),
         }
@@ -149,7 +178,7 @@ impl CostSource {
     /// Time for one link to carry `message_size_bytes`.
     fn link_time(&self, message_size_bytes: u64) -> Time {
         match self {
-            CostSource::Kernel(k) => {
+            CostSource::Kernel(k) | CostSource::ProxyKernel { kernel: k, .. } => {
                 let leaf = k.eval(&P2pInterKernelInput { message_size_bytes });
                 Time::from_ms(leaf.m.time_ms.max(0.0) as f64)
             }
@@ -172,7 +201,7 @@ impl CostSource {
     fn latency(&self) -> Time {
         match self {
             CostSource::Analytic { .. } => Time::ZERO,
-            CostSource::Kernel(_) | CostSource::IntraKernel(_) => {
+            CostSource::Kernel(_) | CostSource::ProxyKernel { .. } | CostSource::IntraKernel(_) => {
                 // 2^10 = the p2p sweep floor (see p2p_inter.rs / p2p_intra.rs
                 // sweep_grid).
                 let b0 = 1024u64;
@@ -241,6 +270,27 @@ pub enum NvlPlacement {
     Explicit(Vec<u16>),
 }
 
+/// How a PD hand-off pull (`pd_kv_pull`) and write-back (`pd_kv_writeback`)
+/// between a pipeline's stages and a decode rank cross NVLink domains
+/// (`network.pd_transfer`). Only a [`TransferCost::ByDomain`] cluster with one
+/// NIC per GPU (no `nics_per_domain`) and a slice that actually crosses a
+/// domain reads it; every other transfer is priced the same either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdTransfer {
+    /// Each stage's slice crosses the inter fabric on its own rail: stage `i`
+    /// to the decode replica's rank `i mod D` (each over its own NIC), then an
+    /// NVLink hop between that rank and the owner rank. The write-back runs it
+    /// in reverse. See [`GpuCluster::submit_kv_pull`].
+    #[default]
+    RailBalanced,
+    /// Every slice goes straight between its stage and the owner rank, so the
+    /// stages share the owner's NIC.
+    Owner,
+}
+
+pub const PD_TRANSFER_CHOICES: [&str; 2] = ["rail-balanced", "owner"];
+
 /// Everything the cluster needs to price transfers: the cost per pair and where
 /// each GPU sits. `GpuCluster::new(cost_source)` keeps the single-source
 /// behavior; a deployment opts into fabric-aware pricing by passing
@@ -248,6 +298,7 @@ pub enum NvlPlacement {
 pub struct ClusterNetwork {
     pub cost: TransferCost,
     pub placement: NvlPlacement,
+    pub pd_transfer: PdTransfer,
 }
 
 impl From<CostSource> for ClusterNetwork {
@@ -255,6 +306,7 @@ impl From<CostSource> for ClusterNetwork {
         Self {
             cost: TransferCost::Uniform(cost),
             placement: NvlPlacement::Packed,
+            pd_transfer: PdTransfer::default(),
         }
     }
 }
@@ -270,6 +322,7 @@ impl ClusterNetwork {
                 nics_per_domain: None,
             },
             placement: NvlPlacement::Packed,
+            pd_transfer: PdTransfer::default(),
         }
     }
 
@@ -284,30 +337,48 @@ impl ClusterNetwork {
                 nics_per_domain: None,
             },
             placement: NvlPlacement::Packed,
+            pd_transfer: PdTransfer::default(),
         }
     }
 
     /// The profiled pair for `gpu_name`: the NVLink `p2p_intra` curve and the
     /// `p2p_inter` curve over `inter_fabric` (infiniband for today's PD), both on
     /// the `nccl` backend, under one kernel `name`.
+    ///
+    /// `inter_gpu` names the GPU type whose measured `p2p_inter` rows price the
+    /// inter-domain link. `None` (or `gpu_name` itself) is the deployment's own
+    /// GPU; another name is an explicit proxy (a GPU type whose nodes carry the
+    /// same NICs but whose inter-node link was never measured), priced on that
+    /// GPU's curve and labelled `<fabric>@<inter_gpu>` in the transfer log. The
+    /// NVLink curve is always `gpu_name`'s.
     pub fn profiled(
         name: &str,
         gpu_name: &str,
         inter_fabric: Fabric,
+        inter_gpu: Option<&str>,
         bridge: &PerfApiBridge,
     ) -> anyhow::Result<Self> {
         let intra = Self::profiled_intra(name, gpu_name, bridge)?;
+        let proxy = inter_gpu.filter(|proxy| *proxy != gpu_name);
+        let curve_gpu = proxy.unwrap_or(gpu_name);
         let inter = P2pInterKernel::build(
             name.to_string(),
             P2pInterKernelConfig {
                 backends: vec!["nccl"],
-                gpu_name: gpu_name.to_string(),
+                gpu_name: curve_gpu.to_string(),
                 fabric: inter_fabric,
             },
             bridge,
         )
-        .with_context(|| format!("building p2p_inter kernel {name} on {gpu_name}"))?;
-        Ok(Self::by_domain(intra, CostSource::Kernel(inter)))
+        .with_context(|| format!("building p2p_inter kernel {name} on {curve_gpu}"))?;
+        let inter = match proxy {
+            None => CostSource::Kernel(inter),
+            Some(proxy) => CostSource::ProxyKernel {
+                kernel: inter,
+                label: Box::leak(format!("{}@{proxy}", inter_fabric.as_str()).into_boxed_str()),
+            },
+        };
+        Ok(Self::by_domain(intra, inter))
     }
 
     /// [`Self::within_domain`] on the profiled NVLink `p2p_intra` curve.
@@ -355,6 +426,12 @@ impl ClusterNetwork {
         self.placement = placement;
         self
     }
+
+    /// Replace the default rail-balanced PD transfer routing.
+    pub fn with_pd_transfer(mut self, pd_transfer: PdTransfer) -> Self {
+        self.pd_transfer = pd_transfer;
+        self
+    }
 }
 
 /// The packed placement's cursor: the open domain, how many GPUs it holds, its
@@ -382,10 +459,14 @@ struct CommGroup {
     base: u16,
     /// Number of GPUs = link count for aggregate-bandwidth math.
     count: u16,
-    /// Earliest time this group's send streams are idle.
-    send_free: Time,
-    /// Earliest time this group's recv streams are idle.
-    recv_free: Time,
+    /// Earliest time this group's send streams are idle, per [`Hop`]: the
+    /// NVLink ports (`Intra`) and the NICs (`Inter`) are separate engines, so
+    /// an inter-node pull does not hold the group's NVLink sends (stage
+    /// activations) and vice versa. A uniform or single-domain cluster routes
+    /// every transfer as `Intra`, so only slot 0 is ever used there.
+    send_free: [Time; 2],
+    /// Earliest time this group's recv streams are idle, per [`Hop`].
+    recv_free: [Time; 2],
     /// The worker that owns this group, supplied at registration. Lets
     /// `submit_transfer` resolve *both* endpoints of a transfer (sender = the
     /// `send_gid` group's owner, receiver = the `recv_gid` group's) into the
@@ -456,6 +537,13 @@ pub struct GpuCluster {
     placement: NvlPlacement,
     #[serde(skip)]
     pack: PackCursor,
+    /// PD hand-off routing across NVLink domains (see [`PdTransfer`]).
+    #[serde(skip)]
+    pd_transfer: PdTransfer,
+    /// Each group's rail peers ([`Self::rail_peers`]), filled on first use:
+    /// every group is registered before the first transfer.
+    #[serde(skip)]
+    rail_peers: Vec<Option<Rc<[u16]>>>,
     /// The `gpu_cluster` stream writer, attached once a log dir is available
     /// ([`attach_logger`](GpuCluster::attach_logger)). `None` for tests and
     /// no-log runs — `submit_transfer` then records nothing. One writer for the
@@ -485,7 +573,11 @@ impl GpuCluster {
     /// prices every pair with that source; a [`ClusterNetwork`] built with
     /// [`ClusterNetwork::by_domain`] prices per pair by NVLink domain.
     pub fn new(network: impl Into<ClusterNetwork>) -> Self {
-        let ClusterNetwork { cost, placement } = network.into();
+        let ClusterNetwork {
+            cost,
+            placement,
+            pd_transfer,
+        } = network.into();
         Self {
             gpus: Vec::new(),
             groups: Vec::new(),
@@ -493,6 +585,8 @@ impl GpuCluster {
             latency: [OnceCell::new(), OnceCell::new()],
             placement,
             pack: PackCursor::default(),
+            pd_transfer,
+            rail_peers: Vec::new(),
             logger: None,
             kv_caps: Vec::new(),
         }
@@ -657,8 +751,8 @@ impl GpuCluster {
         self.groups.push(CommGroup {
             base,
             count,
-            send_free: Time::ZERO,
-            recv_free: Time::ZERO,
+            send_free: [Time::ZERO; 2],
+            recv_free: [Time::ZERO; 2],
             owner_pool_tag: pool_tag,
             owner_worker_id: worker_id,
             nvl_domain,
@@ -761,10 +855,11 @@ impl GpuCluster {
         // Slower side bounds the collective; faster side is held throttled at
         // the bottleneck pace, so both links stay busy for the same window.
         let transfer_dur = send_dur.max(recv_dur);
-        let start = now.max(s.send_free).max(r.recv_free);
+        let h = hop as usize;
+        let start = now.max(s.send_free[h]).max(r.recv_free[h]);
         let end = start + transfer_dur;
-        self.groups[send_gid as usize].send_free = end;
-        self.groups[recv_gid as usize].recv_free = end;
+        self.groups[send_gid as usize].send_free[h] = end;
+        self.groups[recv_gid as usize].recv_free[h] = end;
         // Record the on-wire window (incl. queueing) with both endpoints resolved
         // from the two groups' owners. A logging failure warns but never aborts
         // the transfer — the timing above is already committed.
@@ -796,8 +891,22 @@ impl GpuCluster {
 
     /// Pull a handed-off request's KV from `source` into `recv_gid`: one
     /// [`Self::submit_transfer`] of `receiver_bytes` from a single sender group,
-    /// or one [`Self::submit_gather`] of the slices a pipeline's stages each
-    /// hold. Returns when every byte is resident at `recv_gid`.
+    /// or the slices a pipeline's stages each hold. Returns when every byte is
+    /// resident at `recv_gid`.
+    ///
+    /// Slices that stay inside `recv_gid`'s NVLink domain, or any pull under
+    /// [`PdTransfer::Owner`] / a NIC cap / a receiver with no rail peers, are one
+    /// [`Self::submit_gather`] into `recv_gid`. Otherwise the pull is
+    /// **rail-balanced** across the receiver's peers `P[0..D)` (the receiving
+    /// worker's other groups of the same size in its domain, by GPU id; the
+    /// owner is `P[o]`): stage `i`'s slice crosses the inter fabric into
+    /// `P[(o + i) mod D]` over that rank's own NIC (a same-domain stage goes to
+    /// the owner), one [`Self::submit_gather`] per peer with its stages; then
+    /// each non-owner peer forwards what it received to the owner over NVLink
+    /// (one [`Self::submit_transfer`] on the intra source, starting when that
+    /// peer's gather has landed, submitted in landing order so they queue on
+    /// the owner's NVLink receive). The pull completes when the last piece is
+    /// on the owner. Inter legs log tag `rail`, NVLink hops `rail-nvlink`.
     pub fn submit_kv_pull(
         &mut self,
         now: Time,
@@ -811,8 +920,182 @@ impl GpuCluster {
             KvSource::Group(send_gid) => {
                 self.submit_transfer(now, *send_gid, recv_gid, receiver_bytes(), kind, tag)
             }
-            KvSource::Slices(slices) => self.submit_gather(now, slices, recv_gid, kind, tag),
+            KvSource::Slices(slices) => match self.rail_buckets(recv_gid, slices) {
+                None => self.submit_gather(now, slices, recv_gid, kind, tag),
+                Some((peers, owner, buckets)) => {
+                    let leg_tag = rail_tag(tag, RAIL_TAG);
+                    let hop_tag = rail_tag(tag, RAIL_NVLINK_TAG);
+                    let mut done = now;
+                    let mut forwards: Vec<(Time, u16, u64)> = Vec::new();
+                    for (p, bucket) in buckets.iter().enumerate() {
+                        if bucket.is_empty() {
+                            continue;
+                        }
+                        let landed = self.submit_gather(now, bucket, peers[p], kind, &leg_tag);
+                        let bytes = self.live_bytes(bucket);
+                        if p == owner {
+                            done = done.max(landed);
+                        } else if bytes > 0 {
+                            forwards.push((landed, peers[p], bytes));
+                        }
+                    }
+                    forwards.sort_by_key(|&(landed, peer, _)| (landed, peer));
+                    for (landed, peer, bytes) in forwards {
+                        let on_owner =
+                            self.submit_transfer(landed, peer, recv_gid, bytes, kind, &hop_tag);
+                        done = done.max(on_owner);
+                    }
+                    done
+                }
+            },
         }
+    }
+
+    /// Write a decode rank's context back to a pipeline's stages: each
+    /// `(stage group, bytes)` slice of `destinations` from `source_gid`. The
+    /// reverse of [`Self::submit_kv_pull`]'s slices: one [`Self::submit_scatter`]
+    /// when no slice leaves the rank's NVLink domain (or under
+    /// [`PdTransfer::Owner`], a NIC cap, or no rail peers); otherwise
+    /// rail-balanced: the owner scatters each non-owner peer's pieces to it
+    /// over NVLink (one [`Self::submit_scatter`] on the intra source), and each
+    /// peer, once its pieces are there (the owner at once), scatters them to
+    /// its stages over its own NIC. Stage `i` maps to peer `P[(o + i) mod D]`
+    /// as in the pull. Returns when every stage holds its slice.
+    pub fn submit_kv_writeback(
+        &mut self,
+        now: Time,
+        source_gid: u16,
+        destinations: &[(u16, u64)],
+        kind: &'static str,
+        tag: &str,
+    ) -> Time {
+        let Some((peers, owner, buckets)) = self.rail_buckets(source_gid, destinations) else {
+            return self.submit_scatter(now, source_gid, destinations, kind, tag);
+        };
+        let leg_tag = rail_tag(tag, RAIL_TAG);
+        let hop_tag = rail_tag(tag, RAIL_NVLINK_TAG);
+        let staged: Vec<(u16, u64)> = buckets
+            .iter()
+            .enumerate()
+            .filter(|&(p, _)| p != owner)
+            .map(|(p, bucket)| (peers[p], self.live_bytes(bucket)))
+            .filter(|&(_, bytes)| bytes > 0)
+            .collect();
+        let on_peers = match staged.is_empty() {
+            true => now,
+            false => self.submit_scatter(now, source_gid, &staged, kind, &hop_tag),
+        };
+        let mut done = now;
+        for (p, bucket) in buckets.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let at = if p == owner { now } else { on_peers };
+            done = done.max(self.submit_scatter(at, peers[p], bucket, kind, &leg_tag));
+        }
+        done
+    }
+
+    /// Bytes of `slices` that move: non-empty slices on non-empty groups.
+    fn live_bytes(&self, slices: &[(u16, u64)]) -> u64 {
+        slices
+            .iter()
+            .filter(|&&(g, bytes)| bytes > 0 && self.groups[g as usize].count > 0)
+            .map(|&(_, bytes)| bytes)
+            .sum()
+    }
+
+    /// The rail-balanced routing of a PD hand-off between decode rank
+    /// `owner_gid` and the stage slices `stages`, or `None` when the transfer
+    /// goes through the owner alone: [`PdTransfer::Owner`], a cluster that is
+    /// not [`TransferCost::ByDomain`] with one NIC per GPU, an owner with no
+    /// single domain or no other rail peer, or no live slice crossing a
+    /// domain. `Some((peers, o, buckets))`: the owner is `peers[o]`, and
+    /// `buckets[p]` holds the slices that cross on `peers[p]`'s NIC, in stage
+    /// order (a same-domain slice stays with the owner).
+    fn rail_buckets(
+        &mut self,
+        owner_gid: u16,
+        stages: &[(u16, u64)],
+    ) -> Option<(Rc<[u16]>, usize, Vec<Vec<(u16, u64)>>)> {
+        if self.pd_transfer != PdTransfer::RailBalanced {
+            return None;
+        }
+        if !matches!(
+            self.cost,
+            TransferCost::ByDomain {
+                nics_per_domain: None,
+                ..
+            }
+        ) {
+            return None;
+        }
+        let domain = self.groups[owner_gid as usize].nvl_domain?;
+        let off_domain = |g: &CommGroup| g.nvl_domain != Some(domain);
+        let crosses = stages.iter().any(|&(sg, bytes)| {
+            let g = &self.groups[sg as usize];
+            bytes > 0 && g.count > 0 && off_domain(g)
+        });
+        if !crosses {
+            return None;
+        }
+        let peers = self.rail_peers(owner_gid);
+        if peers.len() < 2 {
+            return None;
+        }
+        let owner = peers.iter().position(|&g| g == owner_gid).unwrap();
+        let mut buckets = vec![Vec::new(); peers.len()];
+        for (i, &(sg, bytes)) in stages.iter().enumerate() {
+            let p = match off_domain(&self.groups[sg as usize]) {
+                true => (owner + i) % peers.len(),
+                false => owner,
+            };
+            buckets[p].push((sg, bytes));
+        }
+        Some((peers, owner, buckets))
+    }
+
+    /// The rail peers of group `gid`: `gid` and every other group of the same
+    /// GPU count, owned by the same worker (by its first GPU's pool and
+    /// worker id) and inside the same NVLink domain, disjoint from each other,
+    /// in GPU id order. Each peer's GPUs carry their own NICs. Just `[gid]`
+    /// when `gid` has no single domain or was never allocated.
+    fn rail_peers(&mut self, gid: u16) -> Rc<[u16]> {
+        if self.rail_peers.len() < self.groups.len() {
+            self.rail_peers.resize(self.groups.len(), None);
+        }
+        if let Some(peers) = &self.rail_peers[gid as usize] {
+            return Rc::clone(peers);
+        }
+        let g = self.groups[gid as usize];
+        let owner_of = |base: u16| {
+            self.gpus
+                .get(base as usize)
+                .map(|gpu| (gpu.pool, gpu.worker_id))
+        };
+        let mut peers = vec![gid];
+        if let (Some(owner), Some(domain)) = (owner_of(g.base), g.nvl_domain) {
+            for (other, h) in self.groups.iter().enumerate() {
+                if other == gid as usize
+                    || h.count != g.count
+                    || h.nvl_domain != Some(domain)
+                    || owner_of(h.base) != Some(owner)
+                {
+                    continue;
+                }
+                let overlaps = peers.iter().any(|&p| {
+                    let p = &self.groups[p as usize];
+                    h.base < p.base + p.count && p.base < h.base + h.count
+                });
+                if !overlaps {
+                    peers.push(other as u16);
+                }
+            }
+        }
+        peers.sort_by_key(|&p| self.groups[p as usize].base);
+        let peers: Rc<[u16]> = peers.into();
+        self.rail_peers[gid as usize] = Some(Rc::clone(&peers));
+        peers
     }
 
     /// Submit a **fan-in gather**: every `(send_gid, bytes)` in `sources` delivers
@@ -856,20 +1139,23 @@ impl GpuCluster {
         // per source. α itself is the precomputed per-hop latency.
         let mut live: Vec<(u16, u64, u16, Time, &'static str)> = Vec::with_capacity(sources.len());
         let mut total_bytes: u64 = 0;
-        let mut start = now.max(r.recv_free);
+        // Each sender's link (its hop's free-time) must be idle; the receiver's
+        // is added once its hop is known.
+        let mut start = now;
         // The receiver drains over the inter hop when any source is off-domain
         // (those bytes arrive through its NICs); otherwise over the intra hop.
         let mut recv_hop = Hop::Intra;
         let mut recv_links = r.count;
         let mut alpha = Time::ZERO;
+        let mut send_hops: Vec<Hop> = Vec::with_capacity(sources.len());
         for &(sg, bytes) in sources {
             let s = self.groups[sg as usize];
             if bytes == 0 || s.count == 0 {
                 continue;
             }
-            start = start.max(s.send_free);
             total_bytes += bytes;
             let (hop, send_links, hop_recv_links) = self.route(&s, &r);
+            start = start.max(s.send_free[hop as usize]);
             if hop == Hop::Inter && recv_hop == Hop::Intra {
                 recv_hop = Hop::Inter;
                 recv_links = hop_recv_links;
@@ -881,10 +1167,12 @@ impl GpuCluster {
             let xfer =
                 Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
             live.push((sg, bytes, s.count, xfer, cost.fabric_label()));
+            send_hops.push(hop);
         }
         if live.is_empty() {
             return now;
         }
+        let start = start.max(r.recv_free[recv_hop as usize]);
         // Senders push in parallel: the send-side bound is the slowest single
         // sender's transmission slice (each over its own links), NOT the sum.
         let mut send_xfer_max = Time::ZERO;
@@ -903,10 +1191,10 @@ impl GpuCluster {
         // Bookkeeping: each sender frees after its own transmission slice (no
         // latency, no coupling to the collective); the receiver is busy until
         // every byte lands (preserves the "recv_free tracks resident time" rule).
-        for &(sg, _, _, xfer, _) in &live {
-            self.groups[sg as usize].send_free = start + xfer;
+        for (&(sg, _, _, xfer, _), &hop) in live.iter().zip(&send_hops) {
+            self.groups[sg as usize].send_free[hop as usize] = start + xfer;
         }
-        self.groups[recv_gid as usize].recv_free = arrival;
+        self.groups[recv_gid as usize].recv_free[recv_hop as usize] = arrival;
         // One log row per source over the shared window (resolved endpoints).
         if self.logger.is_some() {
             for &(sg, bytes, count, xfer, fabric) in &live {
@@ -973,20 +1261,21 @@ impl GpuCluster {
         let mut live: Vec<(u16, u64, u16, Time, &'static str)> =
             Vec::with_capacity(destinations.len());
         let mut total_bytes: u64 = 0;
-        let mut start = now.max(s.send_free);
+        let mut start = now;
         // The sender drains over the inter hop when any destination is
         // off-domain; otherwise over the intra hop.
         let mut send_hop = Hop::Intra;
         let mut send_links = s.count;
         let mut alpha = Time::ZERO;
+        let mut recv_hops: Vec<Hop> = Vec::with_capacity(destinations.len());
         for &(rg, bytes) in destinations {
             let r = self.groups[rg as usize];
             if bytes == 0 || r.count == 0 {
                 continue;
             }
-            start = start.max(r.recv_free);
             total_bytes += bytes;
             let (hop, hop_send_links, recv_links) = self.route(&s, &r);
+            start = start.max(r.recv_free[hop as usize]);
             if hop == Hop::Inter && send_hop == Hop::Intra {
                 send_hop = Hop::Inter;
                 send_links = hop_send_links;
@@ -998,10 +1287,12 @@ impl GpuCluster {
             let xfer =
                 Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
             live.push((rg, bytes, r.count, xfer, cost.fabric_label()));
+            recv_hops.push(hop);
         }
         if live.is_empty() {
             return now;
         }
+        let start = start.max(s.send_free[send_hop as usize]);
         let recv_xfer_max = live
             .iter()
             .map(|&(_, _, _, xfer, _)| xfer)
@@ -1013,9 +1304,9 @@ impl GpuCluster {
             .max(0.0),
         );
         let arrival = start + alpha + send_xfer.max(recv_xfer_max);
-        self.groups[send_gid as usize].send_free = arrival;
-        for &(rg, _, _, xfer, _) in &live {
-            self.groups[rg as usize].recv_free = start + alpha + xfer;
+        self.groups[send_gid as usize].send_free[send_hop as usize] = arrival;
+        for (&(rg, _, _, xfer, _), &hop) in live.iter().zip(&recv_hops) {
+            self.groups[rg as usize].recv_free[hop as usize] = start + alpha + xfer;
         }
         if self.logger.is_some() {
             for &(rg, bytes, count, _, fabric) in &live {
@@ -1059,6 +1350,19 @@ pub enum KvSource {
     /// pipeline whose stages each hold only their own layers' KV. Each slice
     /// routes on its own (sender, receiver) hop.
     Slices(Rc<[(u16, u64)]>),
+}
+
+/// `gpu_cluster` log tags of a rail-balanced PD transfer's legs: the inter
+/// fabric crossing, and the NVLink hop between a rail peer and the owner.
+const RAIL_TAG: &str = "rail";
+const RAIL_NVLINK_TAG: &str = "rail-nvlink";
+
+/// `leg` appended to the caller's `tag` (`tag/leg`), or `leg` alone.
+fn rail_tag(tag: &str, leg: &str) -> String {
+    match tag.is_empty() {
+        true => leg.to_string(),
+        false => format!("{tag}/{leg}"),
+    }
 }
 
 /// Shared run-level handle: one cluster threaded into the PD pools (see module docs).
@@ -1364,10 +1668,11 @@ mod tests {
             "intra {}",
             intra.as_ms()
         );
-        // Cross domain (a is free again from t=0.1): 1 MB / 1 GB/s = 1 ms.
+        // Cross domain on a's NICs, which the NVLink send did not occupy:
+        // 1 MB / 1 GB/s = 1 ms from t=0.
         let inter = xfer(&mut c, Time::ZERO, a, d, bytes);
         assert!(
-            (inter.as_ms() - 1.1).abs() < 1e-9,
+            (inter.as_ms() - 1.0).abs() < 1e-9,
             "inter {}",
             inter.as_ms()
         );
@@ -1484,5 +1789,209 @@ mod tests {
         assert_eq!(fabric.len(), 2);
         assert_eq!(fabric.value(0), "nvlink");
         assert_eq!(fabric.value(1), "roce");
+    }
+    #[test]
+    fn nvlink_and_nic_queues_are_independent() {
+        // A long inter-domain send from `a` must not delay `a`'s NVLink send to
+        // a same-domain peer started at the same time, and vice versa.
+        let mut c = fabric_cluster(by_domain());
+        c.allocate(0, 0, 16, "NVIDIA B200", "x");
+        let a = reg(&mut c, 0, 1); // domain 0
+        let near = reg(&mut c, 1, 1); // domain 0
+        let far = reg(&mut c, 8, 1); // domain 1
+
+        // Inter at 1 GB/s: 10 MB = 10 ms.
+        let inter = xfer(&mut c, Time::ZERO, a, far, 10_000_000);
+        assert!(
+            (inter.as_ms() - 10.0).abs() < 1e-9,
+            "inter {}",
+            inter.as_ms()
+        );
+        // Intra at 10 GB/s: 1 MB = 0.1 ms, starting at 0, not after 10 ms.
+        let intra = xfer(&mut c, Time::ZERO, a, near, 1_000_000);
+        assert!(
+            (intra.as_ms() - 0.1).abs() < 1e-9,
+            "intra {}",
+            intra.as_ms()
+        );
+        // A second inter send from `a` still queues behind the first.
+        let inter2 = xfer(&mut c, Time::ZERO, a, far, 1_000_000);
+        assert!(
+            (inter2.as_ms() - 11.0).abs() < 1e-9,
+            "inter2 {}",
+            inter2.as_ms()
+        );
+    }
+
+    // ── Rail-balanced PD transfers ──────────────────────────────────────────
+
+    /// A PP4 prefill (stages = GPUs 0..4, domain 0; GPUs 4..8 pad the node)
+    /// and one decode worker of 4 single-GPU ranks (GPUs 8..12, domain 1),
+    /// inter at 1 GB/s and intra at `intra_gbps`. Returns the cluster, the
+    /// stage groups and the decode rank groups.
+    fn pp_pd(intra_gbps: f64, pd_transfer: PdTransfer) -> (GpuCluster, Vec<u16>, Vec<u16>) {
+        let net =
+            ClusterNetwork::by_domain(CostSource::analytic(intra_gbps), CostSource::analytic(1.0))
+                .with_pd_transfer(pd_transfer);
+        let mut c = fabric_cluster(net);
+        for stage in 0..8 {
+            c.allocate(0, stage, 1, "NVIDIA B200", "prefill");
+        }
+        c.allocate(1, 0, 4, "NVIDIA B200", "decode");
+        let stages = (0..4).map(|s| reg(&mut c, s, 1)).collect();
+        let ranks = (8..12).map(|g| reg(&mut c, g, 1)).collect();
+        (c, stages, ranks)
+    }
+
+    fn slices(stages: &[u16], bytes: u64) -> KvSource {
+        KvSource::Slices(stages.iter().map(|&s| (s, bytes)).collect())
+    }
+
+    fn pull(c: &mut GpuCluster, source: &KvSource, owner: u16) -> Time {
+        c.submit_kv_pull(Time::ZERO, source, owner, || 0, "pd_kv_pull", "")
+    }
+
+    #[test]
+    fn rail_pull_spreads_stages_over_the_decode_nics() {
+        // 4 × 1 MB slices into rank 2. Owner-only: 4 MB drain the owner's one
+        // NIC at 1 GB/s = 4 ms.
+        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::Owner);
+        let owner_only = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
+        assert!(
+            (owner_only.as_ms() - 4.0).abs() < 1e-9,
+            "owner {}",
+            owner_only.as_ms()
+        );
+        // Rail-balanced with a near-free NVLink hop: every rank's NIC carries
+        // one slice, 1 ms, a quarter of the owner-only pull.
+        let (mut c, stages, ranks) = pp_pd(1e9, PdTransfer::RailBalanced);
+        let rail = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
+        assert!((rail.as_ms() - 1.0).abs() < 1e-6, "rail {}", rail.as_ms());
+        // At 10 GB/s NVLink the three forwarded pieces land at 1 ms and queue
+        // on the owner's NVLink receive: 1 + 3 × 0.1 ms.
+        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let rail = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
+        assert!(
+            (rail.as_ms() - 1.3).abs() < 1e-9,
+            "rail+nvlink {}",
+            rail.as_ms()
+        );
+        // Each rank's NIC is busy for its own leg only.
+        for &rank in &ranks {
+            assert_eq!(
+                c.groups[rank as usize].recv_free[Hop::Inter as usize],
+                Time::from_ms(1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn rail_pull_inside_one_domain_is_the_owner_gather() {
+        // Decode ranks in the stages' domain: the pull is today's gather into
+        // the owner, whatever the routing switch says.
+        let build = |pd_transfer| {
+            let mut c = fabric_cluster(by_domain().with_pd_transfer(pd_transfer));
+            for stage in 0..4 {
+                c.allocate(0, stage, 1, "NVIDIA B200", "prefill");
+            }
+            c.allocate(1, 0, 4, "NVIDIA B200", "decode");
+            let stages: Vec<u16> = (0..4).map(|s| reg(&mut c, s, 1)).collect();
+            let ranks: Vec<u16> = (4..8).map(|g| reg(&mut c, g, 1)).collect();
+            (c, stages, ranks)
+        };
+        let (mut rail, stages, ranks) = build(PdTransfer::RailBalanced);
+        let (mut owner, _, _) = build(PdTransfer::Owner);
+        let source = slices(&stages, 1_000_000);
+        let a = pull(&mut rail, &source, ranks[1]);
+        let b = pull(&mut owner, &source, ranks[1]);
+        assert_eq!(a, b);
+        // 4 MB over the owner's one NVLink receive at 10 GB/s.
+        assert!((a.as_ms() - 0.4).abs() < 1e-9, "intra {}", a.as_ms());
+        for &rank in &ranks {
+            if rank != ranks[1] {
+                assert_eq!(rail.groups[rank as usize].recv_free, [Time::ZERO; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn rail_writeback_scatters_over_nvlink_then_each_nic() {
+        let destinations = |stages: &[u16]| -> Vec<(u16, u64)> {
+            stages.iter().map(|&s| (s, 1_000_000)).collect()
+        };
+        // Owner-only: the owner's NIC sends all 4 MB = 4 ms.
+        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::Owner);
+        let owner_only = c.submit_kv_writeback(
+            Time::ZERO,
+            ranks[0],
+            &destinations(&stages),
+            "pd_kv_writeback",
+            "",
+        );
+        assert!(
+            (owner_only.as_ms() - 4.0).abs() < 1e-9,
+            "owner {}",
+            owner_only.as_ms()
+        );
+        // Rail: the owner scatters 3 MB over NVLink (0.3 ms), then each of the
+        // other ranks sends its 1 MB (1 ms); the owner's own slice leaves at 0.
+        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let rail = c.submit_kv_writeback(
+            Time::ZERO,
+            ranks[0],
+            &destinations(&stages),
+            "pd_kv_writeback",
+            "",
+        );
+        assert!((rail.as_ms() - 1.3).abs() < 1e-9, "rail {}", rail.as_ms());
+        for &stage in &stages {
+            let landed = c.groups[stage as usize].recv_free[Hop::Inter as usize];
+            assert!(landed <= rail, "stage {stage} landed after the write-back");
+        }
+    }
+
+    #[test]
+    fn rail_pull_logs_inter_legs_and_nvlink_hops() {
+        use arrow_array::{Array, StringArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        c.attach_logger(dir.path());
+        pull(&mut c, &slices(&stages, 1_000_000), ranks[0]);
+        drop(c);
+        let file = std::fs::File::open(dir.path().join("raw/gpu_cluster.parquet")).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (tag, kind) = (column("tag"), column("kind"));
+        let mut tags: Vec<&str> = (0..tag.len()).map(|i| tag.value(i)).collect();
+        tags.sort_unstable();
+        assert_eq!(
+            tags,
+            [
+                "rail",
+                "rail",
+                "rail",
+                "rail",
+                "rail-nvlink",
+                "rail-nvlink",
+                "rail-nvlink"
+            ]
+        );
+        assert!((0..kind.len()).all(|i| kind.value(i) == "pd_kv_pull"));
     }
 }

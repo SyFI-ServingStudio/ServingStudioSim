@@ -141,9 +141,9 @@ pub enum WorkerEventCommon {
 }
 
 /// PD prefill worker's full message set: the universal `Request` (inlined,
-/// single-level) plus the decode-side ack `ReleaseKv` that lets it drop a
-/// held KV reservation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// single-level), the decode-side ack `ReleaseKv` that lets it drop a held KV
+/// reservation, and, with a write-back, the decode's finished round.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdPrefillMsg {
     /// Admit a new request — same shape as the universal `Request` (kept
     /// flat so call sites are single-level).
@@ -154,28 +154,43 @@ pub enum PdPrefillMsg {
     /// worker by `WorkerId` (*not* placement-chosen) — only that worker
     /// holds the request's KV slot.
     ReleaseKv { req: RequestId, at: Time },
+    /// Write-back (`writeback_target: sticky-prefill`): the decode finished a
+    /// round this worker prefilled and sends its whole context back. Routed
+    /// by L6 from `PdDecodeEvent::WritebackReady`; the worker fills in its
+    /// own destination group (`stage_groups`), the rank that prefilled it.
+    Writeback(DecodeWriteback),
 }
 
 /// PD prefill worker's full event set: the universal `RequestComplete`
 /// (inlined; single-token requests finish on prefill) plus the handoff signal
 /// that L6 forwards to the decode pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdPrefillEvent {
     /// Universal completion (inlined). Single-token requests finish at the
     /// prefill worker; multi-token requests emit `PrefillDone` instead and
     /// hand off to decode.
     RequestComplete { worker: WorkerId, req: RequestId },
     /// A PD prefill worker finished a request's prefill; L6 hands it off to a
-    /// decode pool. `send_gid` is the sender's comm-group id (registered at
-    /// prefill worker construction); `kv_tokens` is the request's KV token
-    /// count produced by prefill (resident prefix plus recomputed prefix/fresh
+    /// decode pool. `source` is where the sender holds the KV: its comm group
+    /// (registered at prefill worker construction; the receiver sizes the
+    /// pull), or the slices it sizes itself, such as the one slice of an
+    /// attention DP rank's group; `kv_tokens` is the request's KV token count
+    /// produced by prefill (resident prefix plus recomputed prefix/fresh
     /// prompt). Together they let L6 build the matching `PdDecodeMsg::Handoff`
     /// without re-deriving it from the request definition.
     PrefillDone {
         worker: WorkerId,
         req: RequestId,
-        send_gid: u16,
+        source: KvSource,
         kv_tokens: u64,
+    },
+    /// Write-back: `req`'s write-back landed at `at` and `decode_worker`,
+    /// which holds its context, may free it (`PdDecodeMsg::WritebackLanded`).
+    WritebackLanded {
+        worker: WorkerId,
+        req: RequestId,
+        decode_worker: WorkerId,
+        at: Time,
     },
 }
 
@@ -213,7 +228,8 @@ pub enum PdDecodeMsg {
     },
     /// Write-back (`writeback_target: sticky-prefill`): the prefill side took
     /// in `req`'s write-back at `at`, so the decode may free the context it
-    /// held for it. Routed by L6 from `PipelineHeadEvent::WritebackLanded`.
+    /// held for it. Routed by L6 from `PipelineHeadEvent::WritebackLanded` or
+    /// `PdPrefillEvent::WritebackLanded`.
     WritebackLanded { req: RequestId, at: Time },
 }
 
@@ -746,6 +762,10 @@ pub struct WorkerConfig {
     /// shared DRAM pool (`writeback_target: shared-pool`), not this head's
     /// HBM. Only the pipeline recipe reads it.
     pub pd_writeback_pool: bool,
+    /// With `pd_writeback` on a PD prefill head, not into the pool: the
+    /// round lands in this head's DRAM tier at once (`writeback_landing:
+    /// dram`), not in its HBM. Only the pipeline recipe reads it.
+    pub pd_writeback_dram: bool,
     /// The PD prefill heads' shared DRAM pool (`shared_pool`): this head's
     /// DRAM tier (`prefix_tiers[0]`, its segment) joins it. Only the
     /// pipeline recipe reads it.
@@ -865,6 +885,7 @@ impl Default for WorkerConfig {
             pd_writeback: false,
             pd_max_pending_kv_fraction: None,
             pd_writeback_pool: false,
+            pd_writeback_dram: false,
             shared_dram_pool: None,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,

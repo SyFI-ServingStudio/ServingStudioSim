@@ -83,6 +83,16 @@ impl Deployment for PpDeployment {
             );
         }
         if let IterWorkerSel::PipelineChunkedPrefill {
+            writeback_landing: Some(_),
+            ..
+        } = &g.worker
+        {
+            bail!(
+                "pp: writeback_landing applies to a pd deployment's pipeline prefill pool; a pp \
+                 pipeline decodes its own requests"
+            );
+        }
+        if let IterWorkerSel::PipelineChunkedPrefill {
             pd_max_pending_kv_fraction: Some(_),
             ..
         } = &g.worker
@@ -105,6 +115,10 @@ impl Deployment for PpDeployment {
             PlacementPolicy::LeastQueued => PpPlacement::LeastQueued,
             PlacementPolicy::RoundRobin => PpPlacement::RoundRobin,
             PlacementPolicy::LeastWorkAhead => PpPlacement::LeastWorkAhead,
+            PlacementPolicy::CacheAware => anyhow::bail!(
+                "pp: placement cache-aware is implemented for unified replicas and a pd \
+                 pipeline prefill pool"
+            ),
         };
         let model_spec = g.arch.model();
         let _scope =

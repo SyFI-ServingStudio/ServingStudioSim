@@ -406,6 +406,18 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self
     }
 
+    /// Take each finished session round's context back from the PD decode
+    /// into this head's DRAM tier (`writeback_landing: dram`), scattered over
+    /// `cluster` to the stages (`pd_handoff.rs`).
+    pub(crate) fn with_pd_dram_writeback(mut self, cluster: SharedGpuCluster) -> Self {
+        let pd_handoff = self
+            .pd_handoff
+            .take()
+            .expect("a write-back returns a context this head handed off");
+        self.pd_handoff = Some(pd_handoff.with_dram_writeback(cluster));
+        self
+    }
+
     /// Take each finished session round's context into the shared DRAM pool
     /// (`writeback_target: shared-pool`), priced from the decode rank to the
     /// segment over `cluster` (`pd_handoff.rs`).
@@ -1103,7 +1115,7 @@ where
 
     fn advance_writebacks(&mut self, kv_store: &mut K, now: Time, done: &mut Vec<LandedWriteback>) {
         if let Some(pd_handoff) = &mut self.pd_handoff {
-            pd_handoff.advance_writebacks(kv_store, PARTITION, now, done);
+            pd_handoff.advance_writebacks(kv_store, now, done);
         }
     }
 

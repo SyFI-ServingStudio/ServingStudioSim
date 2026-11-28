@@ -17,6 +17,15 @@
 //! [`PpPdFlow`]. That pairing prices every transfer by NVLink domain
 //! (`network`, [`NetworkSpec`](crate::deployment::config::NetworkSpec)): stage activations and KV pulls inside a
 //! domain on NVLink, across domains on the inter fabric.
+//!
+//! A prefill pool of `speculative` workers on the attention-DP DFlash2 arch
+//! (`glm53_flash_*_dp_attn_*_dflash2`, the colocated DP baseline's) is a pool
+//! of attention-DP prefill instances ([`build_dp_prefill`]): each prefills on
+//! its DP ranks exactly as the colocated worker does and hands every finished
+//! prompt off from its rank to the same DFlash2 decode, in a [`PdFlow`] on
+//! the same `network` (one slice per hand-off from the rank's GPUs, sized by
+//! the prefill's layout, as a pipeline's stages size theirs; a sticky
+//! write-back lands in the rank's DRAM tier).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +37,7 @@ use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
-use crate::deployment::config::PdConfig;
+use crate::deployment::config::{HandoffScope, PdConfig};
 use crate::orchestrator::common::WorkerBuildFn;
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::orchestrator::{
@@ -37,15 +46,18 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
-use crate::worker::config::WritebackTarget;
-use crate::worker::kv::SharedTierPool;
+use crate::worker::config::{WritebackLanding, WritebackTarget};
 use crate::worker::kv::{check_handoff_layouts, TierBytes};
-use crate::worker::workers::iter::build_pd_speculative_decode_worker;
+use crate::worker::kv::{SharedTierPool, DRAM_TIER};
+use crate::worker::workers::iter::{
+    build_pd_speculative_decode_worker, build_pd_speculative_prefill_worker,
+};
 use crate::worker::{
     build_pd_decode_worker, build_pd_prefill_worker, build_pipeline_head_worker,
     build_pipeline_stage_worker, resolve_prefix_cache_config, CostSource, IterWorker,
     IterWorkerSel, PdDecodeEvent, PdDecodeMsg, PdDecodeWorker, PdPrefillWorker,
-    PdSpeculativeDecodeWorker, PipelineLayout, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
+    PdSpeculativeDecodeWorker, PdSpeculativePrefillWorker, PipelineLayout, PrefixCacheMode,
+    PrefixCachePolicy, WorkerConfig,
 };
 
 use super::Deployment;
@@ -69,6 +81,9 @@ impl Deployment for PdDeployment {
 
         if let IterWorkerSel::PipelineChunkedPrefill { .. } = &pg.worker {
             return build_pipeline_prefill(cfg, pg, dg, bridge, store);
+        }
+        if let IterWorkerSel::Speculative { .. } = &pg.worker {
+            return build_dp_prefill(cfg, pg, dg, bridge, store);
         }
         ensure!(
             cfg.network.is_none(),
@@ -282,6 +297,7 @@ fn build_pipeline_prefill(
     let IterWorkerSel::PipelineChunkedPrefill {
         pd_release,
         writeback_target,
+        writeback_landing,
         pd_max_pending_kv_fraction,
         ..
     } = &pg.worker
@@ -300,6 +316,21 @@ fn build_pipeline_prefill(
             );
             (true, true)
         }
+    };
+    let dram_landing = match (writeback_target.unwrap_or_default(), writeback_landing) {
+        (_, None) | (WritebackTarget::StickyPrefill, Some(WritebackLanding::Hbm)) => false,
+        (WritebackTarget::StickyPrefill, Some(WritebackLanding::Dram)) => {
+            ensure!(
+                pool.is_none(),
+                "pd: writeback_landing: dram lands in the head's own DRAM tier; with a shared \
+                 DRAM pool use writeback_target: shared-pool"
+            );
+            true
+        }
+        (target, Some(landing)) => bail!(
+            "pd: writeback_landing ({landing:?}) places a writeback_target: sticky-prefill \
+             write-back; got writeback_target {target:?}"
+        ),
     };
     let mut prefill_worker = pg.worker.clone();
     if let (Some(pool), IterWorkerSel::PipelineChunkedPrefill { prefix_tiers, .. }) =
@@ -324,6 +355,16 @@ fn build_pipeline_prefill(
     );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
     prefill_wc.pd_writeback = writeback;
+    if dram_landing {
+        ensure!(
+            prefill_wc
+                .prefix_tiers
+                .first()
+                .is_some_and(|tier| tier.name == DRAM_TIER),
+            "pd: writeback_landing: dram lands in the prefill's DRAM tier; set dram_tier_gb"
+        );
+    }
+    prefill_wc.pd_writeback_dram = dram_landing;
     if let Some(fraction) = *pd_max_pending_kv_fraction {
         ensure!(
             fraction > 0.0 && fraction <= 1.0,
@@ -454,17 +495,16 @@ fn build_pipeline_prefill(
     // Each stage is one GPU; the prefill pipelines' GPUs come first.
     let gpus = usize::from(pg.replicas) * usize::from(layout.depth)
         + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
-    let network = cfg.network.clone().unwrap_or_default().cluster_network(
-        "pd_kv_transfer",
-        &dg.gpu,
-        gpus,
-        bridge,
-    )?;
+    let network_spec = cfg.network.clone().unwrap_or_default();
+    let network = network_spec.cluster_network("pd_kv_transfer", &dg.gpu, gpus, bridge)?;
+    // `cache-aware`: a router in front of the pipelines places every arrival
+    // (the heads' own rule is then unused; least-queued stands in).
+    let router = cfg.pools.prefill.placement == PlacementPolicy::CacheAware;
     let prefill_cfg = PpStagePoolConfig {
         replicas: pg.replicas,
         depth: layout.depth,
         placement: match cfg.pools.prefill.placement {
-            PlacementPolicy::LeastQueued => PpPlacement::LeastQueued,
+            PlacementPolicy::LeastQueued | PlacementPolicy::CacheAware => PpPlacement::LeastQueued,
             PlacementPolicy::RoundRobin => PpPlacement::RoundRobin,
             PlacementPolicy::LeastWorkAhead => PpPlacement::LeastWorkAhead,
         },
@@ -519,11 +559,278 @@ fn build_pipeline_prefill(
         network,
         shared_pool,
     );
+    let flow = match router {
+        true => flow.with_router(crate::orchestrator::CacheAwareConfig::default()),
+        false => flow,
+    };
+    let flow = match network_spec.handoff_scope {
+        HandoffScope::Cluster => flow,
+        HandoffScope::Node => flow.with_node_handoff()?,
+    };
     // Stage activations and KV pulls both go to `raw/gpu_cluster.parquet`.
     if let Some(dir) = log_dir.as_deref() {
         flow.cluster().borrow_mut().attach_logger(dir);
     }
     Ok(Box::new(flow))
+}
+
+// ── attention-DP prefill ───────────────────────────────────────────────────────
+
+/// A pd deployment whose prefill pool is `replicas` attention-DP prefill
+/// instances (`speculative` workers on GLM-5.3-Flash's DP-attention DFlash2
+/// arch, `glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2` /
+/// `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`) and whose decode
+/// pool runs the speculative worker on either of those archs.
+///
+/// A prefill instance places, queues, chunks and budgets each prompt on its
+/// DP ranks as the colocated worker does, with the same host tiers behind
+/// each rank, and runs only prefill: a prompt that finishes with outputs left
+/// is held on its rank and handed off (`build_pd_speculative_prefill_worker`).
+/// The pull takes one slice from the rank's GPUs, sized by the prefill's own
+/// layout ([`check_handoff_layouts`] with the rank's layout as the one
+/// stage), on one `ClusterNetwork` from `network` (default: packed placement,
+/// infiniband between domains), as the pipeline pairing prices its pulls.
+/// `pd_release` keeps the prompt on its rank after the pull (`retain`) or
+/// frees it. With `writeback_target: sticky-prefill` the decode sends each
+/// finished session round back to the rank that prefilled it, landing in that
+/// rank's DRAM tier (`writeback_landing: dram`, the only landing wired here);
+/// sessions keep their prefill instance (session affinity) and, with tiers,
+/// their rank, so the next round reads it there. Not wired: a shared DRAM
+/// pool, the cache-aware router, node-local hand-offs.
+fn build_dp_prefill(
+    cfg: &PdConfig,
+    pg: &GroupSpec<IterArchSel, IterWorkerSel>,
+    dg: &GroupSpec<IterArchSel, IterWorkerSel>,
+    bridge: &PerfApiBridge,
+    store: SharedRequests,
+) -> anyhow::Result<Box<dyn Flow>> {
+    ensure!(
+        pg.arch.model().model_config == dg.arch.model().model_config,
+        "pd: prefill and decode pools must share a model_config \
+         (prefill={:?}, decode={:?})",
+        pg.arch.model().model_config,
+        dg.arch.model().model_config,
+    );
+    ensure!(
+        pg.gpu == dg.gpu,
+        "pd: an attention-DP prefill pool and its decode pool share one GPU type \
+         (prefill={}, decode={})",
+        pg.gpu,
+        dg.gpu
+    );
+    ensure!(
+        !cfg.shared_pool.is_some_and(|pool| pool.enable),
+        "pd: `shared_pool` is wired for a pipeline prefill pool only"
+    );
+    let network_spec = cfg.network.clone().unwrap_or_default();
+    ensure!(
+        network_spec.handoff_scope == HandoffScope::Cluster,
+        "pd: network.handoff_scope: node is wired for a pipeline prefill pool only"
+    );
+    let IterWorkerSel::Speculative {
+        draft_tokens: prefill_draft_tokens,
+        pd_release,
+        writeback_target,
+        writeback_landing,
+        ..
+    } = &pg.worker
+    else {
+        unreachable!("routed here on the prefill worker");
+    };
+    let writeback = match writeback_target.unwrap_or_default() {
+        WritebackTarget::None => {
+            ensure!(
+                writeback_landing.is_none(),
+                "pd: writeback_landing places a writeback_target: sticky-prefill write-back"
+            );
+            false
+        }
+        WritebackTarget::StickyPrefill => {
+            ensure!(
+                *writeback_landing == Some(WritebackLanding::Dram),
+                "pd: an attention-DP prefill takes a sticky write-back into its rank's DRAM \
+                 tier; set writeback_landing: dram (an HBM landing is wired for a pipeline \
+                 prefill pool only)"
+            );
+            true
+        }
+        WritebackTarget::SharedPool => {
+            bail!("pd: writeback_target: shared-pool is wired for a pipeline prefill pool only")
+        }
+    };
+    // The selector's PD keys are read here; the colocated config builder
+    // refuses them anywhere else.
+    let mut prefill_worker = pg.worker.clone();
+    if let IterWorkerSel::Speculative {
+        pd_release,
+        writeback_target,
+        writeback_landing,
+        ..
+    } = &mut prefill_worker
+    {
+        *pd_release = None;
+        *writeback_target = None;
+        *writeback_landing = None;
+    }
+    let mut prefill_wc = super::unified::colocated_worker_config(
+        "pd prefill",
+        &prefill_worker,
+        pg.arch.max_model_len().ok(),
+        &cfg.io,
+    )?;
+    ensure!(
+        !prefill_wc.external_decode,
+        "pd: a prefill instance hands its requests to the decode pool; external_decode \
+         models a decode outside the simulation"
+    );
+    prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
+    prefill_wc.pd_writeback = writeback;
+    prefill_wc.pd_writeback_dram = writeback;
+    if writeback {
+        ensure!(
+            prefill_wc
+                .prefix_tiers
+                .first()
+                .is_some_and(|tier| tier.name == DRAM_TIER),
+            "pd: writeback_landing: dram lands in the prefill rank's DRAM tier; set dram_tier_gb"
+        );
+    }
+    let IterWorkerSel::Speculative {
+        draft_tokens: decode_draft_tokens,
+        ..
+    } = &dg.worker
+    else {
+        bail!(
+            "pd: an attention-DP prefill pool pairs with a speculative decode pool (worker \
+             `speculative`), got {:?}",
+            dg.worker
+        );
+    };
+    let mut decode_wc = super::unified::colocated_worker_config(
+        "pd decode",
+        &dg.worker,
+        dg.arch.max_model_len().ok(),
+        &cfg.io,
+    )?;
+    decode_wc.pd_writeback = writeback;
+    for (role, arch, worker_draft_tokens) in [
+        ("prefill", &pg.arch, *prefill_draft_tokens),
+        ("decode", &dg.arch, *decode_draft_tokens),
+    ] {
+        let arch_draft_tokens = dflash2_dp_draft_tokens(arch).ok_or_else(|| {
+            anyhow::anyhow!(
+                "pd: unsupported attention-DP prefill/decode arch pairing (got prefill={:?}, \
+                 decode={:?}); wired pair: glm53_flash_*_dp_attn_*_dflash2 → \
+                 glm53_flash_*_dp_attn_*_dflash2",
+                pg.arch,
+                dg.arch
+            )
+        })?;
+        ensure!(
+            worker_draft_tokens == arch_draft_tokens,
+            "pd: {role} worker draft_tokens={worker_draft_tokens} must match the arch's \
+             draft_tokens={arch_draft_tokens}"
+        );
+    }
+    let prefill_model = {
+        let _scope =
+            bridge.with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG));
+        Arc::new(build_dflash2_dp(&pg.arch, &pg.gpu, bridge)?)
+    };
+    let decode_model = {
+        let _scope =
+            bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG));
+        Arc::new(build_dflash2_dp(&dg.arch, &dg.gpu, bridge)?)
+    };
+
+    // What crosses the wire is the prefill rank's own cache; the decode must
+    // keep the same per-token bytes and every state sent.
+    let sender = prefill_model.kv_cache_layout();
+    let receiver = decode_model.kv_cache_layout();
+    let check = check_handoff_layouts(std::slice::from_ref(&sender), &receiver)
+        .context("pd: the prefill rank's KV does not fit the decode layout")?;
+    tracing::info!(
+        "pd hand-off (attention-DP prefill): {} B per context token on both sides; {} B of \
+         per-request state sent per request, {} B kept by the decode (decode-only parts: {:?})",
+        check.per_token_bytes,
+        check.sent_state_bytes,
+        check.received_state_bytes,
+        check.receiver_only_parts
+    );
+
+    let gpus = usize::from(pg.replicas) * usize::from(prefill_model.gpus_per_replica())
+        + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
+    let network = network_spec.cluster_network("pd_kv_transfer", &dg.gpu, gpus, bridge)?;
+    let prefill_cfg = SimpleDpPoolConfig {
+        pool: PD_PREFILL_POOL,
+        num_workers: pg.replicas,
+        placement: placement_into(cfg.pools.prefill.placement)?,
+        // A session's host-tier copy lives on the instance that ran it.
+        sticky_sessions: true,
+    };
+    let decode_cfg = pool_cfg(PD_DECODE_POOL, dg.replicas, cfg.pools.decode.placement)?;
+    let log_dir: Option<PathBuf> = Some(cfg.io.log_dir.clone());
+    let prefill_factory: UnifiedWorkerFactory<_, PdSpeculativePrefillWorker<_>> =
+        UnifiedWorkerFactory::new(
+            prefill_model,
+            std::rc::Rc::clone(&store),
+            prefill_wc,
+            log_dir.clone(),
+            pg.gpu.clone(),
+            PREFILL_POOL_TAG,
+            build_pd_speculative_prefill_worker as WorkerBuildFn<_, _>,
+        );
+    let decode_factory: UnifiedWorkerFactory<_, PdSpeculativeDecodeWorker<_>> =
+        UnifiedWorkerFactory::new(
+            decode_model,
+            store,
+            decode_wc,
+            log_dir.clone(),
+            dg.gpu.clone(),
+            DECODE_POOL_TAG,
+            build_pd_speculative_decode_worker as WorkerBuildFn<_, _>,
+        );
+    let flow = PdFlow::new(
+        &prefill_cfg,
+        &prefill_factory,
+        &decode_cfg,
+        &decode_factory,
+        network,
+    )
+    .with_session_affinity();
+    // KV pulls and write-backs go to `raw/gpu_cluster.parquet`.
+    if let Some(dir) = log_dir.as_deref() {
+        flow.cluster().borrow_mut().attach_logger(dir);
+    }
+    Ok(Box::new(flow))
+}
+
+/// A GLM-5.3-Flash attention-DP DFlash2 arch's `draft_tokens`; `None` for
+/// any other arch.
+fn dflash2_dp_draft_tokens(arch: &IterArchSel) -> Option<u32> {
+    match arch {
+        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => {
+            Some(*draft_tokens)
+        }
+        _ => None,
+    }
+}
+
+/// Build a GLM-5.3-Flash attention-DP DFlash2 arch (either selector).
+fn build_dflash2_dp(
+    arch: &IterArchSel,
+    gpu: &str,
+    bridge: &PerfApiBridge,
+) -> anyhow::Result<crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model> {
+    match arch {
+        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } => {
+            arch_build::glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2(arch, gpu, MODEL_NAME, bridge)
+        }
+        _ => arch_build::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
+            arch, gpu, MODEL_NAME, bridge,
+        ),
+    }
 }
 
 // ── per-pool helpers ───────────────────────────────────────────────────────────
@@ -727,6 +1034,9 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
         PlacementPolicy::RoundRobin => DpPlacementPolicy::RoundRobin,
         PlacementPolicy::LeastWorkAhead => {
             bail!("pd: placement least-work-ahead is implemented only for the pp deployment")
+        }
+        PlacementPolicy::CacheAware => {
+            bail!("pd: placement cache-aware routes arrivals; it is implemented for a pipeline prefill pool")
         }
     })
 }

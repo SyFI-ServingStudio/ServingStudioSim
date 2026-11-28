@@ -187,6 +187,25 @@ pub enum WritebackTarget {
 
 const WRITEBACK_TARGET_CHOICES: [&str; 3] = ["none", "sticky-prefill", "shared-pool"];
 
+/// Where a `writeback_target: sticky-prefill` write-back lands on the
+/// prefill pipeline that prefilled the round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritebackLanding {
+    /// In HBM, as the session's retained prefix: the write-back waits for a
+    /// share of HBM's loading area (or for its hold to fit), and the decode
+    /// keeps its copy meanwhile.
+    #[default]
+    Hbm,
+    /// In the host DRAM tier, as the RDMA write into host memory a real
+    /// system issues: it starts at once and holds no HBM; DRAM makes room by
+    /// its own LRU, its evictions going down the tier chain. The next round
+    /// reads it back as any DRAM-resident prefix. Needs a DRAM tier.
+    Dram,
+}
+
+const WRITEBACK_LANDING_CHOICES: [&str; 2] = ["hbm", "dram"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -1841,6 +1860,29 @@ pub enum IterWorkerSel {
         /// DSA context-parallel prefill; see [`DsaCpSpec`].
         #[serde(flatten)]
         dsa_cp: DsaCpSpec,
+        /// As the prefill pool of a `pd` deployment (an attention-DP prefill
+        /// instance), what the worker does with a request's context once the
+        /// decode side's pull lands: `retain` (default) keeps it as the
+        /// session's retained prefix on its rank, `drop` frees it. Only a
+        /// `pd` deployment's prefill pool reads it.
+        #[serde(default)]
+        #[param(string, choices = PD_RELEASE_CHOICES)]
+        pd_release: Option<PdRelease>,
+        /// As the prefill pool of a `pd` deployment, where the decode sends
+        /// each finished session round's whole context: `none` (default)
+        /// nowhere, `sticky-prefill` back to the rank that prefilled it (see
+        /// [`WritebackTarget`]; `shared-pool` is not wired here). Only a `pd`
+        /// deployment's prefill pool reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
+        writeback_target: Option<WritebackTarget>,
+        /// With `writeback_target: sticky-prefill`, where the write-back lands
+        /// on the rank: only `dram` (its DRAM tier, at once) is wired for an
+        /// attention-DP prefill (see [`WritebackLanding`]). Only a `pd`
+        /// deployment's prefill pool reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_LANDING_CHOICES)]
+        writeback_landing: Option<WritebackLanding>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1925,13 +1967,21 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
         writeback_target: Option<WritebackTarget>,
+        /// With `writeback_target: sticky-prefill`, where the write-back
+        /// lands on this pipeline: `hbm` (default) as the retained prefix,
+        /// waiting for HBM's loading area; `dram` in the DRAM tier at once,
+        /// evicting down the tier chain (see [`WritebackLanding`]). Only a
+        /// `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_LANDING_CHOICES)]
+        writeback_landing: Option<WritebackLanding>,
         /// As the prefill pool of a `pd` deployment, the bound on the KV the
         /// pipeline commits to requests it has not yet released to the
         /// decode (running prefills, held hand-offs, started tier reads at
         /// their whole footprint), as a fraction of its HBM KV capacity in
         /// (0, 1]: a fresh request is admitted, or its tier read started,
         /// only within it, or when nothing is pending. Unset: with
-        /// `writeback_target: sticky-prefill`, the capacity less
+        /// `writeback_target: sticky-prefill` landing in HBM, the capacity less
         /// `prefix_tier_loading_area`, which keeps the loading area free for
         /// write-backs so the prefill and decode cannot wait on each other
         /// (`admission/pd_handoff.rs`); otherwise unbounded. Not vLLM. Only

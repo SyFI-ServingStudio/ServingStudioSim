@@ -1621,20 +1621,25 @@ impl TierChain {
                 TierEventKind::WriteThrough,
                 session_id,
                 round,
+                &[],
                 site,
                 now,
             );
         }
     }
 
-    /// Write a finished round into `loc`'s tier (see [`Self::store_round`]);
+    /// Write a finished round into `loc`'s tier (see [`Self::store_round`]),
+    /// keeping, of the tier's old entry's states and `lineage`'s (states the
+    /// session's HBM copy keeps), those within what the round shares;
     /// returns the segment it went to, `None` when too large.
+    #[allow(clippy::too_many_arguments)]
     fn write_round(
         &mut self,
         loc: Loc,
         kind: TierEventKind,
         session_id: u32,
         round: RoundContext,
+        lineage: &[RoundState],
         site: WriterSite,
         now: Time,
     ) -> Option<usize> {
@@ -1647,8 +1652,10 @@ impl TierChain {
             .get(&session_id)
             .into_iter()
             .flat_map(TierEntry::states)
+            .chain(lineage.iter().copied())
             .filter(|state| state.at > 0 && state.at <= limit)
             .collect();
+        normalize(&mut states);
         // The round is one past the latest state it shares.
         let pass = StateTag {
             round: states.last().map_or(0, |state| state.tag.round + 1),
@@ -1699,8 +1706,15 @@ impl TierChain {
         );
         let site = self.pool().borrow().group_site(writer_gid);
         let loc = self.at(0);
-        let segment =
-            self.write_round(loc, TierEventKind::Writeback, session_id, round, site, now)?;
+        let segment = self.write_round(
+            loc,
+            TierEventKind::Writeback,
+            session_id,
+            round,
+            &[],
+            site,
+            now,
+        )?;
         // Priced here, not by `store_in`: the writer is the decode rank.
         let units = {
             let tier = self.tier(loc);
@@ -1731,11 +1745,66 @@ impl TierChain {
                 TierEventKind::WriteThrough,
                 session_id,
                 round,
+                &[],
                 site,
                 now,
             );
         }
         Some(ready)
+    }
+
+    /// Land a PD decode's finished round in this chain's DRAM tier at `now`
+    /// (`writeback_landing: dram`): written into the fastest tier whatever it
+    /// is written otherwise, which makes room by evicting its least recently
+    /// used entries to the victim tier behind it; a round larger than the
+    /// tier goes behind it instead (into a victim SSD, if it fits there).
+    /// Every slower write-through tier also takes it, as a finished round.
+    /// It keeps, beside the tier entries' states, `lineage`'s within what
+    /// the round shares. Returns whether a tier now holds the whole round.
+    /// Older copies stay: the caller supersedes them.
+    pub(crate) fn land_round(
+        &mut self,
+        session_id: u32,
+        round: RoundContext,
+        lineage: &[RoundState],
+        now: Time,
+    ) -> bool {
+        assert!(
+            self.pool.is_none(),
+            "a shared pool member takes a decode's round through `put_round`"
+        );
+        let site = self.own_site();
+        let loc = self.at(0);
+        self.write_round(
+            loc,
+            TierEventKind::Writeback,
+            session_id,
+            round,
+            lineage,
+            site,
+            now,
+        );
+        for tier in 1..self.tiers.len() {
+            if self.specs[tier].writes == TierWrites::EveryContext {
+                let loc = self.at(tier);
+                self.write_round(
+                    loc,
+                    TierEventKind::WriteThrough,
+                    session_id,
+                    round,
+                    lineage,
+                    site,
+                    now,
+                );
+            }
+        }
+        let tokens = round.positions.end();
+        (0..self.tiers.len()).any(|tier| {
+            self.tier(self.at(tier))
+                .entries
+                .get(&session_id)
+                .is_some_and(|entry| entry.tokens() >= tokens)
+        })
     }
 
     /// Put a context that predates the run into the slowest tier only, where
