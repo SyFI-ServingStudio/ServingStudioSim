@@ -15,8 +15,8 @@ three passes over the chunk's specs), then checks a fresh
 batch byte-exact on a sample of pieces with torch, outside timing.
 
 Host pools mirror ``ssengine/kvpool/backends.py`` ``HostTier``: anonymous
-memory, NUMA policy set to the GPU's node before the first touch when the
-process may set one, touched, then ``cudaHostRegister`` (portable | mapped).
+memory bound to the GPU's NUMA node before the first touch (checked to be
+there), touched, then ``cudaHostRegister`` (portable | mapped).
 """
 
 from __future__ import annotations
@@ -35,7 +35,11 @@ MIN_TIMED_S = 0.1  # keep repeating past MIN_REPS until this much time was timed
 PAGE = 4096
 PASSES = 3  # passes over the chunk's specs; a spec's time is the median of its passes
 CHECK_PIECES = 64  # pieces checked byte-exact after timing
-MPOL_PREFERRED = 1
+MPOL_BIND = 2
+SYS_MBIND = 237  # x86_64
+NODE_RESERVE_BYTES = (
+    50 * 10**9
+)  # left free on the node: memguard's 50 GB headroom (backends.TOUCH_RESERVE_GB)
 PEER_ROUTES = ("peer_pull", "peer_push")
 ROUTES = (*PEER_ROUTES, "h2d", "d2h")
 
@@ -94,8 +98,46 @@ def _gpu_numa_node(device: int) -> int | None:
     return node if node >= 0 else None
 
 
+def _node_reclaimable_bytes(node: int) -> int:
+    """MemFree plus the clean file pages of NUMA node ``node``: what a bound fault can take there
+    without touching anyone's anonymous or shared memory (``backends.node_reclaimable_gb``)."""
+    kb = {}
+    with open(f"/sys/devices/system/node/node{node}/meminfo") as f:
+        for line in f:
+            p = line.split()  # Node <n> <key>: <kB> kB
+            kb[p[2].rstrip(":")] = int(p[3])
+    clean = (
+        kb.get("Active(file)", 0)
+        + kb.get("Inactive(file)", 0)
+        - kb.get("Dirty", 0)
+        - kb.get("Writeback", 0)
+    )
+    return (kb.get("MemFree", 0) + max(clean, 0)) * 1024
+
+
+def _resident_bytes(ptr: int, nbytes: int) -> dict[int, int]:
+    """Bytes of the mappings starting in [ptr, ptr + nbytes) by NUMA node (``numa_maps``)."""
+    out: dict[int, int] = {}
+    with open("/proc/self/numa_maps") as f:
+        for line in f:
+            p = line.split()
+            if not p or not ptr <= int(p[0], 16) < ptr + nbytes:
+                continue
+            kb = next((int(x.split("=")[1]) for x in p if x.startswith("kernelpagesize_kB=")), 4)
+            for x in p:
+                if x.startswith("N") and "=" in x and x[1 : x.index("=")].isdigit():
+                    node = int(x[1 : x.index("=")])
+                    out[node] = out.get(node, 0) + int(x.split("=")[1]) * kb * 1024
+    return out
+
+
 class _HostPool:
-    """Pinned host bytes on ``device``'s NUMA node, as ``HostTier`` makes them."""
+    """Pinned host bytes on ``device``'s NUMA node, as ``HostTier`` makes them.
+
+    Anonymous memory, bound to the node (the ``mbind`` system call: the profiler image has no
+    libnuma) after checking that the node's free and clean file pages cover it, touched, then
+    ``cudaHostRegister`` (portable | mapped). The pages are checked to be on the node; a pool
+    that is not fails its specs rather than measure another placement."""
 
     def __init__(self, nbytes: int, device: int):
         import numpy as np
@@ -112,7 +154,17 @@ class _HostPool:
             ctypes.c_int,
             ctypes.c_long,
         ]
+        libc.syscall.restype = ctypes.c_long
         self._libc = libc
+        self.node = _gpu_numa_node(device)
+        if self.node is not None:
+            room = _node_reclaimable_bytes(self.node)
+            if room < self.nbytes + NODE_RESERVE_BYTES:
+                raise KernelLaunchFailed(
+                    f"NUMA node {self.node} has {room / 2**30:.1f} GiB free or reclaimable, "
+                    f"the pool needs {self.nbytes / 2**30:.1f} GiB + "
+                    f"{NODE_RESERVE_BYTES / 1e9:.0f} GB headroom"
+                )
         ptr = libc.mmap(
             None,
             self.nbytes,
@@ -124,29 +176,31 @@ class _HostPool:
         if ptr in (None, ctypes.c_void_p(-1).value):
             raise KernelLaunchFailed(f"mmap({self.nbytes}) failed: errno {ctypes.get_errno()}")
         self.ptr = int(ptr)
-        self.node = _gpu_numa_node(device)
-        self.numa_bound = False
         if self.node is not None:
-            try:
-                numa = ctypes.CDLL("libnuma.so.1", use_errno=True)
-                numa.mbind.restype = ctypes.c_long
-                numa.mbind.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_ulong,
-                    ctypes.c_int,
-                    ctypes.POINTER(ctypes.c_ulong),
-                    ctypes.c_ulong,
-                    ctypes.c_uint,
-                ]
-                words = self.node // 64 + 1
-                mask = (ctypes.c_ulong * words)()
-                mask[self.node // 64] = 1 << (self.node % 64)
-                self.numa_bound = (
-                    numa.mbind(self.ptr, self.nbytes, MPOL_PREFERRED, mask, words * 64 + 1, 0) == 0
+            words = self.node // 64 + 1
+            mask = (ctypes.c_ulong * words)()
+            mask[self.node // 64] = 1 << (self.node % 64)
+            rc = libc.syscall(
+                SYS_MBIND,
+                ctypes.c_void_p(self.ptr),
+                ctypes.c_ulong(self.nbytes),
+                ctypes.c_int(MPOL_BIND),
+                mask,
+                ctypes.c_ulong(words * 64 + 1),
+                ctypes.c_uint(0),
+            )
+            if rc != 0:
+                err = ctypes.get_errno()
+                self._unmap()
+                raise KernelLaunchFailed(f"mbind(node {self.node}) failed: errno {err}")
+        ctypes.memset(self.ptr, 0, self.nbytes)  # first touch, under the binding above
+        if self.node is not None:
+            where = _resident_bytes(self.ptr, self.nbytes)
+            if set(where) - {self.node}:
+                self._unmap()
+                raise KernelLaunchFailed(
+                    f"host pool pages by node {where}, not all on node {self.node}"
                 )
-            except OSError:
-                self.numa_bound = False
-        ctypes.memset(self.ptr, 0, self.nbytes)  # first touch, under the policy above
         flags = rt.cudaHostRegisterPortable | rt.cudaHostRegisterMapped
         (err,) = rt.cudaHostRegister(self.ptr, self.nbytes, flags)
         if int(err) != 0:
