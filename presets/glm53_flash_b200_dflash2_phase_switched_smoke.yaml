@@ -33,9 +33,11 @@ pools:
           prefill_tp_size: 8
           max_model_len: 1048576
           draft_tokens: 7
-          # UNMEASURED placeholder: no vLLM startup memory profile of the TP8 prefill exists yet, so
-          # nothing is deducted from the KV budget. Replace with the measured value.
-          prefill_activation_workspace_gb: 0.0
+          # ESTIMATE (user 2026-11-26: estimate, attention memory is not essential with DRAM/SSD offload):
+          # vLLM TP4 GLM-5.3-Flash NVFP4 at max_num_batched_tokens 32768 profiled 13.15 GiB peak activation
+          # (pp-impl/lanes/agentx/runs/agentx/vllm_tp4_c128_18148/server.log:164); scaled linearly to the
+          # 8192-token prefill budget = 3.29 GiB = 3.53 GB. TP8 shards more of it, so this is an upper side.
+          prefill_activation_workspace_gb: 3.53
           kda_state_placement: kda_tp_sliced
           cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176,
             184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400,
