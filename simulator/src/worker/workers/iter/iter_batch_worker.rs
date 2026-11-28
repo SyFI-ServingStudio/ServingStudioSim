@@ -384,11 +384,13 @@ mod tests {
                 session_id: 10,
                 session_start_time: Time::from_ms_u64(10),
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
             requests[RequestId(1)].request.definition.session = SessionInput::Session {
                 session_id: 1,
                 session_start_time: Time::from_ms_u64(1),
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
         }
         let mut worker = worker_with(Rc::clone(&store), config_with_budget(8));
@@ -442,6 +444,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
+                    prefix_source: None,
                 };
             }
         }
@@ -502,6 +505,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
+                    prefix_source: None,
                 };
             }
         }
@@ -1462,6 +1466,7 @@ mod tests {
                         session_id: 7,
                         session_start_time: Time::ZERO,
                         declared_prefix_tokens: 100,
+                        prefix_source: None,
                     };
                 }
             }
@@ -1568,6 +1573,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: declared,
+            prefix_source: None,
         };
         request.core.arrival_time = Time::from_ms(arrival_ms);
     }

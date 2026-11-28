@@ -34,6 +34,8 @@ pub use shared::tier_reads::{SharedTiersReports, TiersReport};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedPrefillContext {
     session_id: Option<u32>,
+    /// A cross-stream prefix's source session ([`SessionInput::prefix_source`]).
+    prefix_source: Option<u32>,
     declared_prefix_tokens: u32,
     resident_prefix_tokens: u32,
     prefill_tokens_to_compute: u32,
@@ -75,6 +77,7 @@ impl ResolvedPrefillContext {
             .expect("post-prefill context token count overflow");
         Self {
             session_id: session_input.session_id(),
+            prefix_source: session_input.prefix_source(),
             declared_prefix_tokens,
             resident_prefix_tokens,
             prefill_tokens_to_compute,
@@ -88,6 +91,10 @@ impl ResolvedPrefillContext {
     /// `None` for a standalone request — nothing to look up or retain.
     pub(crate) fn session_id(self) -> Option<u32> {
         self.session_id
+    }
+
+    pub(crate) fn prefix_source(self) -> Option<u32> {
+        self.prefix_source
     }
 
     pub fn resident_prefix_tokens(self) -> u32 {

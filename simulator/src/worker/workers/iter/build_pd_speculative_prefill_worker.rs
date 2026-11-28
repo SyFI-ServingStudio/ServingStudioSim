@@ -307,6 +307,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: declared,
+                    prefix_source: None,
                 };
             }
         }

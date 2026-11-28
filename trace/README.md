@@ -116,6 +116,30 @@ Multi-round coding-agent traces carry a wider schema, one row per round:
 request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms
 ```
 
+### Optional `prefix_from,prefix_from_len`: a cross-stream shared prefix
+
+ServingStudio Sim also accepts these two columns together, in any position, in
+a session-execution-v2 file. On a session's first round (`round_idx 0`,
+`prefix_len 0`), `prefix_from` names the `request_id` of an earlier row of
+another session and `prefix_from_len` says how many leading tokens of this
+round's prompt (`input_len`, which stays the whole prompt) equal the context
+that request left (at most its `prefix_len + input_len + output_len`). The
+row is otherwise canonical: dropping the columns leaves the trace a consumer
+without them replays. Blank cells mean no shared prefix; a file without the
+columns loads exactly as before.
+
+The Sim declares `prefix_from_len` as the request's prefix and the rest as
+fresh, and resolves it from the source *session's* retained context wherever
+it is (HBM peek; a DRAM/SSD read is a copy that leaves the source's entry in
+place and lands under the reader's own session), computing what is missing.
+The source keeps its entry. The session's current entry may by then be a newer
+context of the source session; the Sim assumes it still starts with the shared
+tokens. Under DP the head is placed where the source's context is retained
+(HBM), else (sticky sessions) on the source session's last rank.
+`trace/agentx/agentx_to_sessions.py` writes the columns for AgentX stream heads
+(`--cross-stream-prefix`, on by default). req-frontend does not declare them:
+keep such traces to the simulator.
+
 `trace/tracelab_preserving.csv` is the canonical one (4,281 sessions / 357,161
 rounds, materialized from the public syfi dataset under the `monotonic` context
 policy — the file name predates that policy's rename from `prefix-preserving`);

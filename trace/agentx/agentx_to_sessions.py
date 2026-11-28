@@ -46,9 +46,18 @@ timing/strategies/agentic_replay.py, timing/branch_orchestrator.py, timing/repla
   hash blocks this request shares as a leading prefix with the same stream's previous request, capped at that request's
   realized context (its prompt + the output tokens it generated); a stream's first replayed request has prefix 0.
   Sharing across streams (a subagent's turn 0 reusing its parent's prefix, AIPerf's hash_id_scope=local) cannot be
-  declared in session-execution-v2 (round 0 has no previous context), so those requests compute their whole prompt
-  (APPROXIMATION; the manifest reports the tokens involved). A cache-bust marker per replay means no reuse between
-  replays of one trace; here every replay is its own sessions, so none exists either.
+  declared by prefix_len (round 0 has no previous context). With --cross-stream-prefix (default) every stream head
+  but the tree's first row instead names, in the Sim-only columns `prefix_from` / `prefix_from_len`, the earlier
+  request of the same tree whose prompt shares the longest leading block prefix with it (hash_ids, 64-token blocks,
+  matched by (position, id): ids are chained within a root trace), among the requests that must have completed
+  before the head is released (its spawner, the spawner's earlier rounds, everything they wait on via spawned_by /
+  depends_on, transitively); ties go to the latest such request. prefix_from_len is capped at both prompts. The row
+  itself is unchanged (prefix_len 0, input_len = the whole prompt), so dropping the two columns gives exactly the
+  trace --no-cross-stream-prefix writes. A "prefix break" (a later round sharing more with another stream than with
+  its own previous request) is not declared. --global-prefix-tokens N (default 0) additionally lets each tree's first
+  row share min(N, prompt) tokens with the previous tree's first row: a system prompt common to every root trace,
+  which the local hash scope cannot show (an assumption, off by default). A cache-bust marker per replay means no
+  reuse between replays of one trace; here every replay is its own sessions, so none exists either.
 - Output: prefill-only = 1 token per request (`max_completion_tokens:1`, as the release runs); full = the recorded
   `out` (at least 1), which ignore_eos makes the exact output length. Warm-up requests (primers and the accelerated
   substage) ask for 1 token in both modes, as AIPerf's warm-up does.
@@ -96,6 +105,8 @@ class Row:
     depends_on: list[str] = field(default_factory=list)
     phase: str = "profiling"
     kind: str = ""
+    prefix_from: str = ""      # cross-stream source request id ("" = none)
+    prefix_from_len: int = 0   # leading prompt tokens shared with that source's prompt
 
     @property
     def rid(self) -> str:
@@ -132,6 +143,16 @@ class Converter:
         self.meta: list[dict] = []
         self.stats = {"cross_stream_prefix_tokens_lost": 0, "waits_capped": 0, "trees": 0,
                       "snapshot_trees": 0, "rootless_snapshot_trees": 0}
+        if a.cross_stream_prefix:
+            self.stats.update({"cross_stream_heads": 0, "cross_stream_prefix_rows": 0,
+                               "cross_stream_prefix_tokens": 0,
+                               # the subset the lost count covers (non-root streams starting at turn 0)
+                               "cross_stream_prefix_tokens_turn0": 0,
+                               "cross_stream_head_fresh_before": 0})
+        if a.global_prefix_tokens:
+            self.stats.update({"global_prefix_rows": 0, "global_prefix_tokens": 0})
+        self.prev_tree_head: Row | None = None
+        self.cross_cache: dict[str, dict] = {}
 
     # --- one stream (a conversation) as one session -------------------------------------------------------------
     def _emit_stream(self, tree: int, lane: int, conv: str, first_turn: int, primer: bool) -> list[Row]:
@@ -312,6 +333,18 @@ class Converter:
             self.stats["cross_stream_prefix_tokens_lost"] += min((t["hit_blocks"] or 0) * BLOCK,
                                                                  self.c.request(conv, r0.turn)["in"])
         ordered = [emitted[head_conv]] + [emitted[s] for s in emitted if s != head_conv]
+        if self.a.cross_stream_prefix:
+            self._cross_stream_sources([r for rows in ordered for r in rows], root if t_star is None else None)
+        if self.a.global_prefix_tokens:
+            first = ordered[0][0]
+            prev = self.prev_tree_head
+            if prev is not None:
+                n = min(self.a.global_prefix_tokens, first.inp, prev.prefix + prev.inp)
+                if n > 0:
+                    first.prefix_from, first.prefix_from_len = prev.rid, n
+                    self.stats["global_prefix_rows"] += 1
+                    self.stats["global_prefix_tokens"] += n
+            self.prev_tree_head = first
         for rows in ordered:
             for r in rows:
                 self.rows.append(r)
@@ -320,6 +353,96 @@ class Converter:
                                   "turn_index": r.turn, "kind": r.kind})
         self.stats["trees"] += 1
         self.stats["snapshot_trees"] += t_star is not None
+
+    def _cross_stream_sources(self, rows: list[Row], root: str | None) -> None:
+        """Give every stream head but the tree's first row its best earlier source (module docs). A recycled
+        tree (`root` given) replays its root identically every time, so its choices are cached per root."""
+        by_turn = {(r.conv, r.turn): r for r in rows}
+        choice = self.cross_cache.get(root) if root is not None else None
+        if choice is None:
+            choice = self._choose_sources(rows)
+            if root is not None:
+                self.cross_cache[root] = choice
+        for r in rows:
+            if r.k != 0 or not r.spawned_by:
+                continue
+            self.stats["cross_stream_heads"] += 1
+            self.stats["cross_stream_head_fresh_before"] += r.inp
+            got = choice.get((r.conv, r.turn))
+            if got is None:
+                continue
+            src, n = got
+            r.prefix_from, r.prefix_from_len = by_turn[src].rid, n
+            self.stats["cross_stream_prefix_rows"] += 1
+            self.stats["cross_stream_prefix_tokens"] += n
+            if r.turn == 0 and not self.c.convs[r.conv]["is_root"]:
+                self.stats["cross_stream_prefix_tokens_turn0"] += n
+
+    def _choose_sources(self, rows: list[Row]) -> dict[tuple[str, int], tuple[tuple[str, int], int]]:
+        """(conv, turn) of each stream head -> ((conv, turn) of its source, shared tokens)."""
+        pos = {r.rid: i for i, r in enumerate(rows)}
+        heads = [i for i, r in enumerate(rows) if r.k == 0 and r.spawned_by]
+        if not heads:
+            return {}
+        hashes = [self.c.request(r.conv, r.turn)["hash_ids"] or [] for r in rows]
+
+        def preds(i: int) -> list[int]:
+            r = rows[i]
+            p = [pos[x] for x in r.depends_on if x in pos]
+            if r.k > 0:
+                p.append(i - 1)          # a stream's rows are contiguous
+            elif r.spawned_by in pos:
+                p.append(pos[r.spawned_by])
+            return p
+
+        # ancestors (rows that complete before row i is released) as bitsets
+        anc: list[int | None] = [None] * len(rows)
+        for start in range(len(rows)):
+            stack = [start]
+            while stack:
+                i = stack[-1]
+                if anc[i] is not None:
+                    stack.pop()
+                    continue
+                todo = [p for p in preds(i) if anc[p] is None]
+                if todo:
+                    stack.extend(todo)
+                    continue
+                m = 0
+                for p in preds(i):
+                    m |= anc[p] | (1 << p)
+                anc[i] = m
+                stack.pop()
+        # (position, id) -> bitset of rows holding it, up to the longest head prompt
+        depth = max(len(hashes[i]) for i in heads)
+        index: dict[tuple[int, int], int] = {}
+        for j, h in enumerate(hashes):
+            bit = 1 << j
+            for k, x in enumerate(h[:depth]):
+                index[(k, x)] = index.get((k, x), 0) | bit
+        out = {}
+        for i in heads:
+            done, h = anc[i], hashes[i]
+
+            def sharers(k: int) -> int:   # completed rows sharing the first k blocks (chained ids)
+                return index.get((k - 1, h[k - 1]), 0) & done
+
+            lo, hi = 0, len(h)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if sharers(mid):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo == 0:
+                continue
+            src = sharers(lo).bit_length() - 1           # ties: the latest such row
+            assert _lcp(h, hashes[src]) >= lo
+            r, s = rows[i], rows[src]
+            n = min(lo * BLOCK, r.prefix + r.inp, s.prefix + s.inp)
+            if n > 0:
+                out[(r.conv, r.turn)] = ((s.conv, s.turn), n)
+        return out
 
     def run(self) -> None:
         roots = self.c.roots
@@ -355,6 +478,10 @@ def main() -> None:
     ap.add_argument("--tree-idle-cap-s", type=float, default=300.0)
     ap.add_argument("--recycles", type=int, default=393, help="recycled trees appended after the lanes")
     ap.add_argument("--accept-rate", help="add the speculative tag's accept_rate column with this value")
+    ap.add_argument("--cross-stream-prefix", action=argparse.BooleanOptionalAction, default=True,
+                    help="declare stream heads' prefix shared with earlier streams (prefix_from/prefix_from_len)")
+    ap.add_argument("--global-prefix-tokens", type=int, default=0,
+                    help="assumed system prompt shared by every root trace's first row (0 = off)")
     a = ap.parse_args()
 
     graph = json.load(gzip.open(a.graph))
@@ -365,6 +492,9 @@ def main() -> None:
             "tool_wait_after_ms", "spawned_by", "spawn_wait_ms", "depends_on"]
     if a.accept_rate:
         cols.append("accept_rate")
+    xcols = a.cross_stream_prefix or a.global_prefix_tokens > 0
+    if xcols:
+        cols += ["prefix_from", "prefix_from_len"]
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with open(a.out, "w", newline="") as f:
         w = csv.writer(f)
@@ -374,6 +504,8 @@ def main() -> None:
                    "" if r.spawn_wait is None else f"{r.spawn_wait:.6f}", ";".join(r.depends_on)]
             if a.accept_rate:
                 row.append(a.accept_rate)
+            if xcols:
+                row += [r.prefix_from, r.prefix_from_len if r.prefix_from else ""]
             w.writerow(row)
     side = a.out.with_suffix(".requests.csv")
     with open(side, "w", newline="") as f:

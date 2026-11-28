@@ -200,21 +200,28 @@ impl KvCacheStore {
         &self,
         session_input: SessionInput,
     ) -> Option<(PartitionId, u32)> {
-        let (session_id, declared_prefix_tokens) = match session_input {
+        let (session_id, declared_prefix_tokens, prefix_source) = match session_input {
             // A pinned prefix is resident on every partition, so it creates no
             // placement affinity.
             SessionInput::Standalone | SessionInput::PinnedPrefix { .. } => return None,
             SessionInput::Session {
                 session_id,
                 declared_prefix_tokens,
+                prefix_source,
                 ..
-            } => (session_id, declared_prefix_tokens),
+            } => (session_id, declared_prefix_tokens, prefix_source),
         };
 
         let mut best_partition = None;
         let mut best_resident_tokens = 0;
         for (partition_index, prefix_cache) in self.prefix_caches.iter().enumerate() {
-            let resident_tokens = prefix_cache.peek(session_id, declared_prefix_tokens);
+            // A cross-stream prefix goes where its source's context is.
+            let resident_tokens = cache_hit(
+                prefix_cache,
+                session_id,
+                declared_prefix_tokens,
+                prefix_source,
+            );
             if resident_tokens > best_resident_tokens {
                 best_resident_tokens = resident_tokens;
                 best_partition = Some(
@@ -225,6 +232,14 @@ impl KvCacheStore {
         }
         best_partition.map(|partition| (partition, best_resident_tokens))
     }
+}
+
+/// What `cache` resumes of a session's `declared` prefix: its own entry's
+/// hit, or a cross-stream prefix's source entry's when that is longer (read
+/// without taking it).
+fn cache_hit(cache: &PrefixCache, session_id: u32, declared: u32, source: Option<u32>) -> u32 {
+    let own = cache.peek(session_id, declared);
+    source.map_or(own, |source| own.max(cache.peek(source, declared)))
 }
 
 impl IterWorkerKv for KvCacheStore {
@@ -648,16 +663,8 @@ impl TieredPrefixKv for KvCacheStore {
         session_input: SessionInput,
     ) -> u32 {
         let resident = self.resident_prefix_tokens(fresh_prompt_tokens, session_input);
-        let SessionInput::Session {
-            session_id,
-            declared_prefix_tokens,
-            ..
-        } = session_input
-        else {
-            return resident;
-        };
-        self.tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
-            .map_or(resident, |(hit, _)| resident.max(hit.tokens as u32))
+        self.session_tier_lookup(partition, session_input)
+            .map_or(resident, |(hit, _, _)| resident.max(hit.tokens as u32))
     }
 
     fn plan_tier_read(
@@ -669,14 +676,9 @@ impl TieredPrefixKv for KvCacheStore {
         session_input: SessionInput,
         now: Time,
     ) -> Option<TierReadPlan<KvFootprint>> {
-        let SessionInput::Session {
-            session_id,
-            declared_prefix_tokens,
-            ..
-        } = session_input
-        else {
+        if session_input.session_id().is_none() {
             return None;
-        };
+        }
         let resolved = self.preview_prefill_context(partition, fresh_prompt_tokens, session_input);
         let resident = u64::from(resolved.resident_prefix_tokens());
         let reads = self.tier_reads.as_ref()?;
@@ -688,9 +690,11 @@ impl TieredPrefixKv for KvCacheStore {
                 return None;
             }
         }
-        let (hit, seeded) = self
-            .tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
-            .filter(|(hit, _)| hit.tokens > resident)?;
+        // `session_id`: the session whose context the read moves (a
+        // cross-stream prefix's source, or the request's own).
+        let (hit, seeded, session_id) = self
+            .session_tier_lookup(partition, session_input)
+            .filter(|(hit, _, _)| hit.tokens > resident)?;
         let chain = &self.tier_chains[slot_of(self.group_cache, partition)];
         // With anchors in place a round resuming from an anchor a tier holds
         // moves only that state: the KV of HBM's entry up to the hit counts
@@ -770,17 +774,12 @@ impl TieredPrefixKv for KvCacheStore {
         plan: TierReadPlan<KvFootprint>,
         now: Time,
     ) {
-        let SessionInput::Session {
-            session_id,
-            declared_prefix_tokens,
-            ..
-        } = session_input
-        else {
-            unreachable!("only a session request reads from a tier");
-        };
+        let session_id = session_input
+            .session_id()
+            .expect("only a session request reads from a tier");
         let resident = plan.resident_tokens;
-        let (hit, seeded) = self
-            .tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
+        let (hit, seeded, read_session) = self
+            .session_tier_lookup(partition, session_input)
             .expect("a planned read has a hit");
         debug_assert_eq!((hit.tier, hit.tokens), (plan.tier, plan.hit_tokens));
         let hold_units = plan.hold.reserved_units();
@@ -814,7 +813,13 @@ impl TieredPrefixKv for KvCacheStore {
                 hit.tokens,
             );
         }
-        let read = chain.read(session_id, hit, resident, now);
+        // A cross-stream prefix copies its source's context, which lands
+        // under the request's own session for its admission to take.
+        let read = if read_session == session_id {
+            chain.read(session_id, hit, resident, now)
+        } else {
+            chain.read_shared(read_session, hit, resident, now)
+        };
         reads.start(
             request,
             ReadRecord {
@@ -915,9 +920,14 @@ impl PrefixKv for KvCacheStore {
             SessionInput::Session {
                 session_id,
                 declared_prefix_tokens,
+                prefix_source,
                 ..
-            } => self.prefix_caches[slot_of(self.group_cache, partition)]
-                .peek(session_id, declared_prefix_tokens),
+            } => cache_hit(
+                &self.prefix_caches[slot_of(self.group_cache, partition)],
+                session_id,
+                declared_prefix_tokens,
+                prefix_source,
+            ),
         };
         ResolvedPrefillContext::new(session_input, resident_prefix_tokens, fresh_prompt_tokens)
     }
@@ -931,8 +941,17 @@ impl PrefixKv for KvCacheStore {
         now: Time,
     ) {
         if let Some(session_id) = resolved_prefill.session_id() {
-            let take_result = self.prefix_caches[slot_of(self.group_cache, partition)]
+            let slot = slot_of(self.group_cache, partition);
+            let mut take_result = self.prefix_caches[slot]
                 .take(session_id, resolved_prefill.declared_prefix_tokens());
+            // A cross-stream prefix resumes from its source's entry when that
+            // holds more, read in place: the source keeps its entry.
+            if let Some(source) = resolved_prefill.prefix_source() {
+                let shared = self.prefix_caches[slot]
+                    .peek(source, resolved_prefill.declared_prefix_tokens());
+                take_result.hit_tokens = take_result.hit_tokens.max(shared);
+                take_result.full_hit_tokens = take_result.full_hit_tokens.max(shared);
+            }
             // `ResolvedPrefillContext::new` borrows one token back from a fully
             // resident prefix so that a zero-length prefill never reaches the
             // model. The entry's position still sits at the boundary, so the
@@ -1412,6 +1431,42 @@ impl KvCacheStore {
                     .start_hop(partition, ready);
                 self.log_tier_events(partition, request, now);
             }
+        }
+    }
+
+    /// [`Self::tier_lookup`] of a session request's declared prefix, also in
+    /// a cross-stream prefix's source session (never a pre-run context
+    /// there), and the session whose entry serves it: the source only when
+    /// it resumes more.
+    fn session_tier_lookup(
+        &self,
+        partition: PartitionId,
+        session_input: SessionInput,
+    ) -> Option<(TierHit, bool, u32)> {
+        let SessionInput::Session {
+            session_id,
+            declared_prefix_tokens,
+            prefix_source,
+            ..
+        } = session_input
+        else {
+            return None;
+        };
+        let declared = u64::from(declared_prefix_tokens);
+        let own = self
+            .tier_lookup(partition, session_id, declared)
+            .map(|(hit, seeded)| (hit, seeded, session_id));
+        let shared = prefix_source.and_then(|source| {
+            self.tier_reads.as_ref()?;
+            self.tier_chains
+                .get(slot_of(self.group_cache, partition))?
+                .lookup(source, declared)
+                .map(|hit| (hit, false, source))
+        });
+        match (own, shared) {
+            (Some(own), Some(shared)) if shared.0.tokens > own.0.tokens => Some(shared),
+            (None, shared) => shared,
+            (own, _) => own,
         }
     }
 
@@ -2228,6 +2283,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens,
+            prefix_source: None,
         }
     }
 
@@ -2944,6 +3000,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 100,
+                prefix_source: None,
             },
         );
         assert_eq!(resolved_prefill.resident_prefix_tokens(), 0);
@@ -2968,6 +3025,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 60,
+                prefix_source: None,
             }),
             Some(2)
         );
@@ -2976,6 +3034,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 40,
+                prefix_source: None,
             }),
             Some(1),
             "equal reusable lengths keep the lowest partition deterministic"
@@ -3024,6 +3083,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 0,
+            prefix_source: None,
         };
         let resolved_prefill = kv_store.preview_prefill_context(0, 80, session_input);
         let session_footprint = kv_store.footprint(RequestId(0), 80, 0);
@@ -3210,6 +3270,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 50,
+                prefix_source: None,
             },
         );
         assert_eq!(resolved_prefill.resident_prefix_tokens(), 50);
@@ -3456,6 +3517,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 0,
+            prefix_source: None,
         };
         let finish = |resume_points| {
             let mut kv_store = state_store(
@@ -3518,6 +3580,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 0,
+            prefix_source: None,
         };
         let resolved_prefill = kv_store.preview_prefill_context(0, 5_000, session);
         let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
@@ -3573,6 +3636,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: declared,
+                prefix_source: None,
             };
             let resolved = kv_store.preview_prefill_context(0, 1_000, session);
             let context = resolved.post_prefill_context_tokens();
@@ -3636,6 +3700,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
             let resolved = kv_store.preview_prefill_context(0, 5_000, session);
             let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
@@ -3821,6 +3886,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 0,
+            prefix_source: None,
         };
         let resolved = kv_store.preview_prefill_context(0, 8_000, session);
         let footprint = kv_store.footprint(RequestId(0), 8_000, 500);
@@ -3840,6 +3906,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 8_500,
+            prefix_source: None,
         };
         let resolved = kv_store.preview_prefill_context(0, 100, next_turn);
         assert_eq!(resolved.resident_prefix_tokens(), 7_999);
@@ -4002,6 +4069,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: prefix,
+                prefix_source: None,
             };
             // Starts inside the window so the first tokens grow it.
             let resolved = kv_store.preview_prefill_context(0, 40, session(0));
@@ -4030,5 +4098,189 @@ mod tests {
             run(&[150]),
             "a jump past the budget stops at the budget"
         );
+    }
+
+    // ── cross-stream shared prefix (`SessionInput::Session::prefix_source`) ──
+
+    /// Session `session_id`'s first round sharing `declared` prompt tokens
+    /// with session `source`'s context.
+    fn cross(session_id: u32, declared: u32, source: u32) -> SessionInput {
+        SessionInput::Session {
+            session_id,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: declared,
+            prefix_source: Some(source),
+        }
+    }
+
+    /// Catches a cross-stream head that misses its source's HBM entry, or
+    /// takes it: the source session must still resume its whole context.
+    #[test]
+    fn a_cross_stream_prefix_hits_its_source_in_hbm_without_taking_it() {
+        let mut kv_store = tiered_store(10_000, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
+        complete(&mut kv_store, 1, session(1, 0), 3_000);
+        assert_eq!(kv_store.prefix_caches[0].entry_tokens(1), 3_000);
+        // Session 2 shares 2,000 tokens with session 1's context, then 500 fresh.
+        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
+        assert_eq!(resolved.resident_prefix_tokens(), 2_000);
+        assert_eq!(resolved.prefill_tokens_to_compute(), 500);
+        assert_eq!(resolved.post_prefill_context_tokens(), 2_500);
+        // Without the source it computes the whole prompt.
+        assert_eq!(
+            kv_store
+                .preview_prefill_context(0, 500, session(2, 2_000))
+                .resident_prefix_tokens(),
+            0
+        );
+        assert!(plan(&kv_store, 2, cross(2, 2_000, 1), 500, Time::ZERO).is_none());
+        admit(&mut kv_store, 2, cross(2, 2_000, 1), 500);
+        assert_eq!(
+            kv_store
+                .resolved_prefill_context(RequestId(2))
+                .resident_prefix_tokens(),
+            2_000
+        );
+        assert_eq!(
+            kv_store.prefix_caches[0].entry_tokens(1),
+            3_000,
+            "the source keeps its entry"
+        );
+        kv_store.release_retaining_prefix(RequestId(2), 0, Time::ZERO);
+        assert_eq!(kv_store.prefix_caches[0].entry_tokens(1), 3_000);
+        assert_eq!(
+            kv_store.prefix_caches[0].entry_tokens(2),
+            2_500,
+            "the head keeps its own"
+        );
+        // The source session's next round still resumes its whole context.
+        assert_eq!(
+            kv_store
+                .preview_prefill_context(0, 10, session(1, 3_000))
+                .resident_prefix_tokens(),
+            3_000
+        );
+        // A trace without the column (prefix_source None) is today's lookup.
+        assert_eq!(
+            kv_store
+                .preview_prefill_context(0, 10, session(3, 2_000))
+                .resident_prefix_tokens(),
+            0
+        );
+    }
+
+    /// Catches a cross-stream prefix that ignores what HBM evicted: past the
+    /// source's (shorter) entry the head computes, and with no entry anywhere
+    /// it computes the whole prompt.
+    #[test]
+    fn a_cross_stream_prefix_partly_evicted_computes_the_rest() {
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        // HBM keeps only the first 1,000 tokens of session 1's 3,000.
+        kv_store.retain_prefix(
+            RequestId(1),
+            0,
+            1,
+            3_000,
+            3_000,
+            0,
+            Carried::default(),
+            None,
+            Time::ZERO,
+            PrefixCacheRetentionReason::RequestComplete,
+        );
+        assert_eq!(kv_store.prefix_caches[0].peek(1, 3_000), 1_000);
+        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
+        assert_eq!(resolved.resident_prefix_tokens(), 1_000);
+        assert_eq!(resolved.prefill_tokens_to_compute(), 1_500);
+        kv_store.prefix_caches[0].shrink_to(0);
+        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
+        assert_eq!(resolved.resident_prefix_tokens(), 0);
+        assert_eq!(resolved.prefill_tokens_to_compute(), 2_500);
+    }
+
+    /// Catches a cross-stream read that moves its source's context out of an
+    /// exclusive tier (or cuts it), or lands it anywhere but the head's own
+    /// session: the copy is read, put back under the head, hit at admission,
+    /// and the source's tier entry stays whole.
+    #[test]
+    fn a_cross_stream_prefix_copies_its_source_from_an_exclusive_tier() {
+        let mut kv_store = tiered_store(
+            10_000,
+            &[("dram", 1.0, 1.0, TierWrites::EvictionsExclusive)],
+        );
+        complete(&mut kv_store, 1, session(1, 0), 3_000);
+        kv_store.prefix_caches[0].shrink_to(0);
+        kv_store.tier_chains[0].take_hbm_eviction(
+            LeavingContext {
+                session_id: 1,
+                positions: kv_store.accounting.resume_positions(3_000, 3_000),
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            },
+            Time::ZERO,
+        );
+        assert_eq!(tier_hit(&kv_store, 1, 3_000), Some((0, 3_000)));
+        assert_eq!(
+            kv_store.reusable_prefix_tokens(0, 500, cross(2, 2_000, 1)),
+            2_000
+        );
+        let read = plan(&kv_store, 2, cross(2, 2_000, 1), 500, Time::ZERO).expect("DRAM holds it");
+        assert_eq!(
+            (read.tier, read.hit_tokens, read.resident_tokens),
+            (0, 2_000, 0)
+        );
+        kv_store.start_tier_read(0, RequestId(2), cross(2, 2_000, 1), read, Time::ZERO);
+        assert_eq!(
+            tier_hit(&kv_store, 1, 3_000),
+            Some((0, 3_000)),
+            "the source stays in DRAM"
+        );
+        assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(2.0)));
+        assert_eq!(kv_store.take_landed_reads(Time::from_ms(3.0)).len(), 1);
+        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(3.0));
+        assert_eq!(kv_store.prefix_caches[0].entry_tokens(2), 2_000);
+        assert_eq!(
+            kv_store.prefix_caches[0].entry_tokens(1),
+            0,
+            "nothing lands under the source"
+        );
+        admit(&mut kv_store, 2, cross(2, 2_000, 1), 500);
+        assert_eq!(
+            kv_store
+                .resolved_prefill_context(RequestId(2))
+                .resident_prefix_tokens(),
+            2_000
+        );
+        // The source's own exclusive read still moves its whole context.
+        let read = plan(&kv_store, 3, session(1, 3_000), 10, Time::from_ms(3.0)).expect("DRAM");
+        assert_eq!(read.hit_tokens, 3_000);
+    }
+
+    /// Catches DP placement that ignores a cross-stream source: the head goes
+    /// to the partition retaining its source's context, the largest hit of
+    /// its own entry and the source's winning.
+    #[test]
+    fn a_cross_stream_head_is_placed_where_its_source_is_retained() {
+        let mut kv_store = KvCacheStore::new(
+            3,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        kv_store.prefix_caches[2].insert(5, 400, 400, 1_000, None);
+        assert_eq!(kv_store.retained_prefix_partition(session(9, 300)), None);
+        assert_eq!(
+            kv_store.retained_prefix_partition(cross(9, 300, 5)),
+            Some(2)
+        );
+        assert_eq!(kv_store.retained_prefix(cross(9, 300, 5)), Some((2, 300)));
+        kv_store.prefix_caches[1].insert(9, 350, 350, 1_000, None);
+        assert_eq!(kv_store.retained_prefix(cross(9, 300, 5)), Some((1, 300)));
     }
 }

@@ -189,6 +189,7 @@ mod tests {
                 session_id,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens,
+                prefix_source: None,
             },
             conversation_start_time: Time::ZERO,
             resident_prefix_tokens,

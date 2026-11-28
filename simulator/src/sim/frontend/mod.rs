@@ -7,6 +7,7 @@
 //! families cannot leak into the current text-only L5 workers.
 
 mod arrival;
+mod cross_prefix;
 mod dependency;
 mod pinned_prefix;
 mod release;
@@ -1056,6 +1057,98 @@ mod tests {
         );
     }
 
+    /// The cross-stream columns: a file without them loads as before (the
+    /// canonical v2 rows), blank cells are no shared prefix, and a head
+    /// naming an earlier request of another session declares that prefix and
+    /// computes only the rest.
+    #[test]
+    fn execution_v2_cross_stream_prefix_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms";
+        let rows = "session_b_round_000000,b,0,0.000000,0,512,64,100.000000\n\
+                    session_b_round_000001,b,1,0.000000,576,0,64,0.000000\n\
+                    session_a_round_000000,a,0,250.000000,0,400,48,0.000000\n";
+        let load = |name: &str, body: String| {
+            let path = write_csv(dir.path(), name, &body);
+            TraceFrontend::load(&[path], &declare_execution_v2(), open_loop(1.0), uncapped())
+        };
+        let definitions = |frontend: &TraceFrontend| -> Vec<(u32, SessionInput)> {
+            frontend
+                .scheduled_requests
+                .iter()
+                .map(|r| (r.definition.prompt_tokens, r.definition.session))
+                .collect()
+        };
+        let plain = load("plain.csv", format!("{header}\n{rows}")).unwrap();
+        let blank_rows = rows.replace("\n", ",,\n");
+        let blank = load(
+            "blank.csv",
+            format!("{header},prefix_from,prefix_from_len\n{blank_rows}"),
+        )
+        .unwrap();
+        assert_eq!(
+            definitions(&plain),
+            definitions(&blank),
+            "blank cells change nothing"
+        );
+        assert!(definitions(&plain)
+            .iter()
+            .all(|(_, s)| s.prefix_source().is_none()));
+
+        let shared = format!(
+            "{header},prefix_from,prefix_from_len\n\
+             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n\
+             session_b_round_000001,b,1,0.000000,576,0,64,0.000000,,\n\
+             session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_b_round_000000,300\n"
+        );
+        let frontend = load("shared.csv", shared).unwrap();
+        let defs = definitions(&frontend);
+        assert_eq!(defs[..2], definitions(&plain)[..2]);
+        assert_eq!(
+            defs[2],
+            (
+                100,
+                SessionInput::Session {
+                    session_id: 1,
+                    session_start_time: Time::from_ms(250.0),
+                    declared_prefix_tokens: 300,
+                    prefix_source: Some(0),
+                }
+            )
+        );
+
+        let reject = |name: &str, last: &str, needle: &str| {
+            let body = format!(
+                "{header},prefix_from,prefix_from_len\n\
+                 session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n{last}\n"
+            );
+            let error = load(name, body).unwrap_err();
+            assert!(format!("{error:#}").contains(needle), "{name}: {error:#}");
+        };
+        reject(
+            "later_round.csv",
+            "session_b_round_000001,b,1,0.000000,576,0,64,0.000000,session_b_round_000000,10",
+            "only for a session's first round",
+        );
+        reject(
+            "too_long.csv",
+            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_b_round_000000,401",
+            "exceeds the round's prompt",
+        );
+        reject(
+            "unknown.csv",
+            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_z_round_000000,10",
+            "is not an earlier row",
+        );
+        reject(
+            "no_source.csv",
+            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,10",
+            "without a prefix_from",
+        );
+        let one_column = format!("{header},prefix_from\n{}", rows.replace("\n", ",\n"));
+        assert!(load("one_column.csv", one_column).is_err());
+    }
+
     fn declare_execution_v2_with(tags: &[&str]) -> InputFileSchema {
         InputFileSchema::new(
             InputFileFormat::TextGenerationSessionExecutionV2,
@@ -1355,6 +1448,7 @@ mod tests {
                 session_id: 0,
                 session_start_time: Time::from_ms(4.0),
                 declared_prefix_tokens: 512,
+                prefix_source: None,
             }
         );
         assert_eq!(

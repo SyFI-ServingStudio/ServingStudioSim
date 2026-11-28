@@ -5,15 +5,17 @@
 //! module starts after that boundary: it assigns ServingStudioSim's dense ids and turns
 //! each shared row into one concrete [`RequestDefinition`]. The one exception is
 //! `text-generation-independent`'s optional `prefix_len` column, which the shared
-//! crate does not declare yet; [`super::pinned_prefix`] reads it.
+//! crate does not declare yet; [`super::pinned_prefix`] reads it. Likewise the
+//! session format's optional cross-stream `prefix_from,prefix_from_len` columns
+//! ([`super::cross_prefix`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use req_frontend::schema::format::{
-    audio_to_text, image_to_text, image_to_video, omni_generation, text_generation, text_to_image,
-    text_to_speech, text_to_video, video_to_text, ParsedIndependentRow,
+    audio_to_text, image_to_text, image_to_video, omni_generation, text_to_image, text_to_speech,
+    text_to_video, video_to_text, ParsedIndependentRow,
 };
 use req_frontend::schema::{RequestPriority, RequestSession, RequestSlo, RequestSpeculative};
 
@@ -21,6 +23,7 @@ use super::arrival::{
     DeclaredDependency, ReleaseMetadata, ScheduledRequest, SchedulingDeclaration,
     SessionReleaseMetadata,
 };
+use super::cross_prefix;
 use super::pinned_prefix::{self, TextGenerationIndependentRow};
 use crate::common::{
     AudioExtent, AudioTextGenerationDefinition, DecodingStrategy, ImageExtent,
@@ -82,6 +85,7 @@ fn parse_independent_metadata(
                     session_id,
                     session_start_time,
                     declared_prefix_tokens,
+                    prefix_source: None,
                 },
             )
         }
@@ -210,8 +214,12 @@ impl TraceDefinition for TextGenerationDefinition {
                 },
             ),
             InputFileFormat::TextGenerationSessionExecutionV2 => {
-                let sessions = text_generation::session::load(path, input_file_schema)?;
+                let (sessions, cross) = cross_prefix::load(path, input_file_schema)?;
                 output.reserve(sessions.iter().map(|(_, rounds)| rounds.len()).sum());
+                // Request id -> (dense session, context it leaves), kept only for
+                // a file that declares cross-stream prefixes.
+                let mut sources: HashMap<String, (u32, usize)> = HashMap::new();
+                let mut row_index = 0usize;
                 for (source_session_id, rounds) in sessions {
                     let session_id = source_identities.intern_session(&source_session_id);
                     let declared_session_start_time = Time::from_ms(
@@ -235,8 +243,49 @@ impl TraceDefinition for TextGenerationDefinition {
                                     .collect(),
                             })
                         });
+                        let mut declared_prefix_tokens =
+                            usize_to_u32(round.prefix_len, "prefix_len")?;
+                        let mut fresh_prompt_tokens = usize_to_u32(round.input_len, "input_len")?;
+                        let mut prefix_source = None;
+                        if !cross.is_empty() {
+                            if let Some(shared) = &cross[row_index] {
+                                let &(source_session, source_context) =
+                                    sources.get(&shared.source_request_id).with_context(|| {
+                                        format!(
+                                            "request {:?}: prefix_from {:?} is not an earlier row \
+                                             of this file",
+                                            round.request_id, shared.source_request_id
+                                        )
+                                    })?;
+                                if source_session == session_id {
+                                    bail!(
+                                        "request {:?}: prefix_from names its own session",
+                                        round.request_id
+                                    );
+                                }
+                                if shared.tokens as usize > source_context {
+                                    bail!(
+                                        "request {:?}: prefix_from_len {} exceeds the context \
+                                         {:?} leaves ({source_context})",
+                                        round.request_id,
+                                        shared.tokens,
+                                        shared.source_request_id
+                                    );
+                                }
+                                declared_prefix_tokens = shared.tokens;
+                                fresh_prompt_tokens -= shared.tokens;
+                                prefix_source = Some(source_session);
+                            }
+                            sources.insert(
+                                round.request_id.clone(),
+                                (
+                                    session_id,
+                                    round.prefix_len + round.input_len + round.output_len,
+                                ),
+                            );
+                        }
+                        row_index += 1;
                         let request_id = source_identities.intern_request(round.request_id);
-                        let declared_prefix_tokens = usize_to_u32(round.prefix_len, "prefix_len")?;
                         output.push(ScheduledRequest {
                             release: ReleaseMetadata {
                                 request_id,
@@ -252,12 +301,13 @@ impl TraceDefinition for TextGenerationDefinition {
                                     .context("session request priority does not fit i32")?,
                             },
                             definition: Self {
-                                prompt_tokens: usize_to_u32(round.input_len, "input_len")?,
+                                prompt_tokens: fresh_prompt_tokens,
                                 target_output_tokens: usize_to_u32(round.output_len, "output_len")?,
                                 session: SessionInput::Session {
                                     session_id,
                                     session_start_time,
                                     declared_prefix_tokens,
+                                    prefix_source,
                                 },
                                 decoding: round.speculative.strategy(),
                             },

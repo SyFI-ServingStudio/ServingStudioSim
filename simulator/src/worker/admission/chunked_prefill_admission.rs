@@ -969,13 +969,13 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
             return Some(usize::from(partition));
         }
-        if let Some(&partition) = session_input
-            .session_id()
-            .and_then(|session_id| self.session_partitions.as_ref()?.get(&session_id))
-        {
-            return Some(partition);
-        }
-        None
+        // A session's first request with a cross-stream prefix follows its
+        // source session, whose host-tier copy lives there.
+        let sessions = self.session_partitions.as_ref()?;
+        [session_input.session_id(), session_input.prefix_source()]
+            .into_iter()
+            .flatten()
+            .find_map(|session_id| sessions.get(&session_id).copied())
     }
 
     fn place<K: ChunkedPrefillKv>(&mut self, kv_store: &K, session_input: SessionInput) -> usize {

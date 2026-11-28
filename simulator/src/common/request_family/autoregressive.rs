@@ -22,6 +22,13 @@ pub enum SessionInput {
         /// Trace-declared reusable KV. This is a requirement, not an observed
         /// cache hit; a prefix-capable KV implementation must resolve it.
         declared_prefix_tokens: u32,
+        /// Cross-stream shared prefix: another session whose retained context
+        /// the declared prefix may also be resumed from (the trace's
+        /// `prefix_from`, only on a session's first round, so this session has
+        /// no context of its own to share it with). A lookup reads that
+        /// session's entry without taking it; `None` keeps the session to its
+        /// own entry, as before.
+        prefix_source: Option<u32>,
     },
 }
 
@@ -50,6 +57,14 @@ impl SessionInput {
             Self::Session {
                 session_start_time, ..
             } => session_start_time,
+        }
+    }
+
+    /// The other session a cross-stream shared prefix may be read from.
+    pub const fn prefix_source(self) -> Option<u32> {
+        match self {
+            Self::Session { prefix_source, .. } => prefix_source,
+            _ => None,
         }
     }
 
