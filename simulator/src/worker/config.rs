@@ -62,9 +62,12 @@ pub enum DpPlacement {
     #[default]
     RoundRobin,
     VllmLeastLoaded,
+    /// Not vLLM: fewest context tokens decoding or arriving on the rank
+    /// (see [`crate::worker::admission::LoadBalance::LeastKvTokens`]).
+    LeastKvTokens,
 }
 
-const DP_PLACEMENT_CHOICES: [&str; 2] = ["round-robin", "vllm-least-loaded"];
+const DP_PLACEMENT_CHOICES: [&str; 3] = ["round-robin", "vllm-least-loaded", "least-kv-tokens"];
 
 /// Back-pass batching on a bounded-replay arch; see
 /// [`crate::worker::shared::back_stash`]. `off` is the ordinary forward.

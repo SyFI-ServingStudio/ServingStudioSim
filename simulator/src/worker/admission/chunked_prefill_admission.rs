@@ -532,6 +532,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                 waiting: 0,
                 running: kv_store.status_active(partition),
                 kv_usage: kv_store.kv_usage(partition),
+                kv_tokens: 0,
             })
             .collect();
         let owner = tp.choose_owner(&loads, &fits)?;
@@ -998,6 +999,13 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
                     + self.ingress.waiting_handoffs(partition),
                 running: kv_store.status_active(partition as u16),
                 kv_usage: kv_store.kv_usage(partition as u16),
+                kv_tokens: if self.balance.needs_kv_tokens() {
+                    let mut tokens = self.ingress.pending_handoff_tokens(partition);
+                    kv_store.visit_decode_members(partition as u16, |_, kv| tokens += kv);
+                    tokens
+                } else {
+                    0
+                },
             })
             .collect();
         self.balance.choose_by_load(&loads)

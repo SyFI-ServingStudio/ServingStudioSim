@@ -14,6 +14,14 @@ pub enum LoadBalance {
     LeastLoaded {
         next: u16,
     },
+    /// Not vLLM: the partition holding the fewest context tokens (its decode
+    /// requests' KV plus the hand-offs queued or pulling into it), since a
+    /// decode step's sparse-attention indexer and host-miss work grow with
+    /// context; ties rotate as [`Self::LeastLoaded`]'s and fall back to its
+    /// request score.
+    LeastKvTokens {
+        next: u16,
+    },
 }
 
 impl LoadBalance {
@@ -25,6 +33,7 @@ impl LoadBalance {
             (1, _) => Self::Single,
             (_, DpPlacement::RoundRobin) => Self::RoundRobin { next: 0 },
             (_, DpPlacement::VllmLeastLoaded) => Self::LeastLoaded { next: 0 },
+            (_, DpPlacement::LeastKvTokens) => Self::LeastKvTokens { next: 0 },
         }
     }
 }
@@ -38,6 +47,9 @@ pub(crate) struct PartitionLoad {
     pub running: u32,
     /// Fraction of the partition's KV capacity in use, in `[0, 1]`.
     pub kv_usage: f64,
+    /// Context tokens the partition decodes or is about to (read only by
+    /// [`LoadBalance::LeastKvTokens`]).
+    pub kv_tokens: u64,
 }
 
 impl PartitionLoad {
@@ -64,36 +76,51 @@ impl LoadBalance {
                 *next = ((*next as usize + 1) % num_partitions) as u16;
                 partition
             }
-            Self::LeastLoaded { .. } => {
-                panic!("LeastLoaded placement needs partition loads; use choose_by_load")
+            Self::LeastLoaded { .. } | Self::LeastKvTokens { .. } => {
+                panic!("load-aware placement needs partition loads; use choose_by_load")
             }
         }
     }
 
     /// Whether [`Self::choose_by_load`] reads the loads it is given.
     pub(crate) fn needs_load(&self) -> bool {
-        matches!(self, Self::LeastLoaded { .. })
+        matches!(self, Self::LeastLoaded { .. } | Self::LeastKvTokens { .. })
+    }
+
+    /// Whether [`Self::choose_by_load`] reads [`PartitionLoad::kv_tokens`].
+    pub(crate) fn needs_kv_tokens(&self) -> bool {
+        matches!(self, Self::LeastKvTokens { .. })
+    }
+
+    /// The score a load-aware policy minimises, lexicographically.
+    fn score(&self, load: PartitionLoad) -> (f64, f64) {
+        match self {
+            Self::LeastKvTokens { .. } => (load.kv_tokens as f64, load.vllm_score()),
+            _ => (load.vllm_score(), 0.0),
+        }
     }
 
     /// Choose a partition from per-partition loads (`loads[i]` is partition
     /// `i`). Policies that ignore load fall back to [`Self::choose`].
     pub(crate) fn choose_by_load(&mut self, loads: &[PartitionLoad]) -> usize {
-        let Self::LeastLoaded { next } = self else {
+        let (Self::LeastLoaded { next } | Self::LeastKvTokens { next }) = *self else {
             return self.choose(loads.len());
         };
         let num_partitions = loads.len();
-        let start = (*next as usize) % num_partitions;
+        let start = (next as usize) % num_partitions;
         let mut best = start;
-        let mut best_score = f64::INFINITY;
+        let mut best_score = (f64::INFINITY, f64::INFINITY);
         for offset in 0..num_partitions {
             let partition = (start + offset) % num_partitions;
-            let score = loads[partition].vllm_score();
+            let score = self.score(loads[partition]);
             if score < best_score {
                 best_score = score;
                 best = partition;
             }
         }
-        *next = ((start + 1) % num_partitions) as u16;
+        if let Self::LeastLoaded { next } | Self::LeastKvTokens { next } = self {
+            *next = ((start + 1) % num_partitions) as u16;
+        }
         best
     }
 }
@@ -110,19 +137,21 @@ impl LoadBalance {
         let (start, by_load) = match *self {
             Self::Single => return eligible.first().copied().unwrap_or(false).then_some(0),
             Self::RoundRobin { next } => (next as usize % num_partitions, false),
-            Self::LeastLoaded { next } => (next as usize % num_partitions, true),
+            Self::LeastLoaded { next } | Self::LeastKvTokens { next } => {
+                (next as usize % num_partitions, true)
+            }
         };
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, (f64, f64))> = None;
         for offset in 0..num_partitions {
             let partition = (start + offset) % num_partitions;
             if !eligible[partition] {
                 continue;
             }
             if !by_load {
-                best = Some((partition, 0.0));
+                best = Some((partition, (0.0, 0.0)));
                 break;
             }
-            let score = loads[partition].vllm_score();
+            let score = self.score(loads[partition]);
             if best.is_none_or(|(_, best_score)| score < best_score) {
                 best = Some((partition, score));
             }
@@ -130,7 +159,9 @@ impl LoadBalance {
         let (chosen, _) = best?;
         match self {
             Self::RoundRobin { next } => *next = ((chosen + 1) % num_partitions) as u16,
-            Self::LeastLoaded { next } => *next = ((start + 1) % num_partitions) as u16,
+            Self::LeastLoaded { next } | Self::LeastKvTokens { next } => {
+                *next = ((start + 1) % num_partitions) as u16
+            }
             Self::Single => {}
         }
         Some(chosen)
@@ -146,6 +177,7 @@ mod tests {
             waiting,
             running,
             kv_usage,
+            kv_tokens: 0,
         }
     }
 

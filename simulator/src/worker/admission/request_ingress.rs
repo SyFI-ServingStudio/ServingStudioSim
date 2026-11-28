@@ -149,6 +149,11 @@ pub trait RequestIngress {
     /// Hand-offs placed on `partition` whose pull has not started: they wait,
     /// as queued requests do, in the balancer's load.
     fn waiting_handoffs(&self, partition: usize) -> u32;
+    /// Context tokens of the hand-offs queued for or pulling into
+    /// `partition` (the `least-kv-tokens` placement's arriving load).
+    fn pending_handoff_tokens(&self, _partition: usize) -> u64 {
+        0
+    }
     /// Hand-offs whose pull has not started, on every rank.
     fn queued_handoffs(&self) -> u32;
     fn cancel_handoff(&mut self, request: RequestId) -> bool;
@@ -455,6 +460,20 @@ impl RequestIngress for HandoffIngress {
 
     fn waiting_handoffs(&self, partition: usize) -> u32 {
         u32::try_from(self.waiting[partition].len()).expect("hand-off queue exceeds u32")
+    }
+
+    fn pending_handoff_tokens(&self, partition: usize) -> u64 {
+        let waiting: u64 = self.waiting[partition]
+            .iter()
+            .map(|h| h.context_tokens)
+            .sum();
+        let pulling: u64 = self
+            .in_flight
+            .iter()
+            .filter(|pull| usize::from(pull.partition) == partition)
+            .map(|pull| pull.handoff.context_tokens)
+            .sum();
+        waiting + pulling
     }
 
     fn queued_handoffs(&self) -> u32 {
