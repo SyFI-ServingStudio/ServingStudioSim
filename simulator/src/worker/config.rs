@@ -897,6 +897,14 @@ pub struct MicrobatchBudgetSpec {
     #[serde(default)]
     #[param(default = 0)]
     load_budget_low_tokens: u32,
+    /// Cost-weighted prefill budget (`0`: off, one budget token per prefill
+    /// token): a chunk of `t` tokens after a `p`-token context spends
+    /// `t * (1 + (p + t/2) / prefill_cost_context_tokens)` of its rank's
+    /// budget, so ranks whose prompts sit on long contexts (DSA indexer work
+    /// grows with context) take fewer tokens per step. Not vLLM.
+    #[serde(default)]
+    #[param(default = 0)]
+    prefill_cost_context_tokens: u32,
     #[serde(default)]
     #[param(default = 0)]
     load_budget_backlog_lo_tokens: u64,
@@ -1009,6 +1017,8 @@ impl MicrobatchBudgetSpec {
                 .then_some(self.long_prefill_token_threshold),
             load,
             late,
+            cost_context_tokens: (self.prefill_cost_context_tokens > 0)
+                .then_some(self.prefill_cost_context_tokens),
         })
     }
 }
@@ -1169,6 +1179,12 @@ pub struct DsaCpSpec {
     /// everything else is admitted below capacity minus the unused part.
     #[serde(default)]
     dsa_cp_copy_reserve: Option<f64>,
+    /// Selective CP: a chunk past the threshold runs context-parallel only
+    /// when its context before the chunk is at most this many times its
+    /// append (a short append on a long prefix makes every segment rescan
+    /// the prefix and every peer copy it). Absent: no limit.
+    #[serde(default)]
+    dsa_cp_max_prefix_per_append: Option<f64>,
     /// `dsa` (default): only a chunk's DSA attention runs on the segments'
     /// ranks; `layer`: every sublayer does (rows, KDA with a state exchange,
     /// MoE tokens), the logits row staying with the owner. `layer` needs an
@@ -1238,6 +1254,16 @@ impl DsaCpSpec {
                     "{owner}: dsa_cp_copy_reserve needs dsa_cp_charge_copies"
                 );
                 (reserve * 1e6).round() as u32
+            },
+            max_prefix_per_append_milli: match self.dsa_cp_max_prefix_per_append {
+                None => None,
+                Some(ratio) => {
+                    ensure!(
+                        ratio >= 0.0 && ratio.is_finite(),
+                        "{owner}: dsa_cp_max_prefix_per_append {ratio} must be >= 0"
+                    );
+                    Some((ratio * 1e3).round() as u64)
+                }
             },
             scope: self.dsa_cp_scope,
         }))

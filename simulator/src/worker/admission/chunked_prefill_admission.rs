@@ -1538,7 +1538,11 @@ where
             if let Some(dsa_cp) = self.dsa_cp.as_mut() {
                 dsa_cp.note_scheduled(chunk_partition, candidate);
             }
-            remaining_budget -= chunk_tokens + drafting_slots;
+            remaining_budget -= self
+                .budget
+                .chunk_charge(resolved_prefill, chunk_tokens)
+                .min(remaining_budget - drafting_slots)
+                + drafting_slots;
             admitted_prompts += 1;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
                 self.started_prefills[partition_index].push(candidate);
@@ -1606,11 +1610,18 @@ where
                 chunk_partition = owner;
             }
         }
+        let charge = self.budget.chunk_charge(
+            kv_store.resolved_prefill_context(candidate.request_id),
+            chunk_tokens,
+        );
         kv_store.schedule_prefill_chunk(candidate.request_id, chunk_partition, chunk_tokens);
         if let Some(dsa_cp) = self.dsa_cp.as_mut() {
             dsa_cp.note_scheduled(chunk_partition, candidate);
         }
-        (chunk_tokens, chunk_tokens + self.drafting_slots)
+        (
+            chunk_tokens,
+            charge.min(budget.saturating_sub(self.drafting_slots)) + self.drafting_slots,
+        )
     }
 }
 

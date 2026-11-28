@@ -73,6 +73,11 @@ pub struct MicrobatchBudget {
     pub long_prefill_token_threshold: Option<u32>,
     pub load: Option<LoadBudget>,
     pub late: Option<LateBudget>,
+    /// Cost-weighted prefill budget (`prefill_cost_context_tokens`): a chunk
+    /// of `t` tokens after a `p`-token context spends
+    /// `t * (1 + (p + t/2) / L)` budget tokens, so a rank whose chunks sit
+    /// on long contexts takes fewer tokens. `None`: one token each.
+    pub cost_context_tokens: Option<u32>,
 }
 
 impl MicrobatchBudget {
@@ -128,6 +133,10 @@ impl MicrobatchBudget {
         max_batch_tokens: u32,
     ) -> u32 {
         let threshold = self.long_prefill_token_threshold.unwrap_or(u32::MAX);
+        let budget = match self.cost_context_tokens {
+            None => budget,
+            Some(scale) => tokens_within(resolved_prefill.active_chunk().0, budget, scale),
+        };
         next_chunk_tokens(
             resolved_prefill,
             budget.min(threshold),
@@ -135,6 +144,39 @@ impl MicrobatchBudget {
             max_batch_tokens.min(threshold),
         )
     }
+
+    /// Budget tokens a chunk of `chunk_tokens` after `resolved_prefill`'s
+    /// context spends (`chunk_tokens` itself without a cost weight).
+    pub(crate) fn chunk_charge(
+        &self,
+        resolved_prefill: ResolvedPrefillContext,
+        chunk_tokens: u32,
+    ) -> u32 {
+        match self.cost_context_tokens {
+            None => chunk_tokens,
+            Some(scale) => cost_tokens(resolved_prefill.active_chunk().0, chunk_tokens, scale),
+        }
+    }
+}
+
+/// `t * (1 + (p + t/2) / scale)`, rounded up.
+fn cost_tokens(prefix: u32, tokens: u32, scale: u32) -> u32 {
+    let t = f64::from(tokens);
+    let cost = t * (1.0 + (f64::from(prefix) + t / 2.0) / f64::from(scale));
+    cost.ceil().min(f64::from(u32::MAX)) as u32
+}
+
+/// The most tokens after a `prefix`-token context whose [`cost_tokens`] fit
+/// `budget`: the root of `t^2 / (2 s) + t (1 + p / s) = budget`.
+fn tokens_within(prefix: u32, budget: u32, scale: u32) -> u32 {
+    let (s, b) = (f64::from(scale), f64::from(budget));
+    let lead = 1.0 + f64::from(prefix) / s;
+    let t = s * ((lead * lead + 2.0 * b / s).sqrt() - lead);
+    let mut tokens = t.floor().max(0.0) as u32;
+    while tokens > 0 && cost_tokens(prefix, tokens, scale) > budget {
+        tokens -= 1;
+    }
+    tokens
 }
 
 /// Per-minute count of budget decisions and of those at `max_batch_tokens`,
@@ -193,6 +235,20 @@ impl Drop for BudgetTally {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cost_weighted_budget_takes_fewer_tokens_on_a_long_context() {
+        // No context: (1 + t / 2s) t = 4096 at s = 262144 gives ~4064.
+        let short = tokens_within(0, 4096, 262_144);
+        assert!((4060..4096).contains(&short), "{short}");
+        assert!(cost_tokens(0, short, 262_144) <= 4096);
+        assert!(cost_tokens(0, short + 1, 262_144) > 4096);
+        // At a 262,144-token context each token costs about two.
+        let long = tokens_within(262_144, 4096, 262_144);
+        assert!((2030..2048).contains(&long), "{long}");
+        assert!(cost_tokens(262_144, long + 1, 262_144) > 4096);
+        assert_eq!(tokens_within(0, 0, 262_144), 0);
+    }
 
     #[test]
     fn a_late_budget_lifts_the_cap_only_while_a_request_is_late() {

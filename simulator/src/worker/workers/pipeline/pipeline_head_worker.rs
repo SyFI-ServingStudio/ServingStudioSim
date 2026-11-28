@@ -1231,6 +1231,7 @@ mod tests {
         long_prefill_token_threshold: None,
         load: None,
         late: None,
+        cost_context_tokens: None,
     };
 
     /// Prefill tokens of each launched microbatch, in order.

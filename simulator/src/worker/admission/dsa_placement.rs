@@ -96,6 +96,9 @@ pub struct DsaCpConfig {
     pub copy_reserve_ppm: u32,
     /// What of a context-parallel chunk runs on the segments' ranks.
     pub scope: crate::arch::DsaCpScope,
+    /// Selective CP: the most context before a chunk per token of its
+    /// append, in thousandths (`dsa_cp_max_prefix_per_append`).
+    pub max_prefix_per_append_milli: Option<u64>,
 }
 
 pub(crate) struct DsaPlacement {
@@ -149,6 +152,13 @@ impl DsaPlacement {
                 let (prefix, append) = kv_store.resolved_prefill_context(request).active_chunk();
                 if append <= self.config.threshold_append {
                     small.push((partition, request));
+                    continue;
+                }
+                if self
+                    .config
+                    .max_prefix_per_append_milli
+                    .is_some_and(|ratio| u64::from(prefix) * 1000 > ratio * u64::from(append))
+                {
                     continue;
                 }
                 let context = prefix + append;
@@ -278,6 +288,7 @@ mod tests {
             charge_copies: true,
             copy_reserve_ppm: 0,
             scope: crate::arch::DsaCpScope::Dsa,
+            max_prefix_per_append_milli: None,
         }
     }
 
