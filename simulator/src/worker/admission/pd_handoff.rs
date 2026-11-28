@@ -485,12 +485,14 @@ impl PdHandoff {
                         .copied()
                         .zip(stage_bytes.iter().copied())
                         .collect();
+                    // The request id tags its rows in `raw/gpu_cluster.parquet`,
+                    // so a write-back's duration and bytes can be read per request.
                     let ready = writeback.cluster.borrow_mut().submit_kv_writeback(
                         start,
                         front.source_gid,
                         &destinations,
                         "pd_kv_writeback",
-                        "",
+                        &format!("req{}", front.req.0),
                     );
                     if writeback.landing == Landing::Dram {
                         kv_store.start_dram_writeback(
