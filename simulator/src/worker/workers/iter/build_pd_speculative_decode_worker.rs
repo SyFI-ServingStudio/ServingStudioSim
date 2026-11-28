@@ -76,7 +76,8 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
             )
         })
         .collect();
-    let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting);
+    let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting)
+        .with_rank_cap(config.pd_decode_rank_cap);
     let admission = parts.admission.with_ingress(match config.pd_writeback {
         true => ingress.with_writeback(),
         false => ingress,

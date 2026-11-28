@@ -1248,6 +1248,12 @@ pub(super) fn colocated_worker_config(
             )
         }
         IterWorkerSel::Speculative {
+            pd_decode_rank_cap: Some(_),
+            ..
+        } if owner != "pd decode" => {
+            bail!("{owner}: pd_decode_rank_cap applies to a pd deployment's decode pool")
+        }
+        IterWorkerSel::Speculative {
             attn_gpu_memory_gb,
             max_batch_tokens,
             batch_policy,
@@ -1797,6 +1803,7 @@ pools:
             pd_release: None,
             writeback_target: None,
             writeback_landing: None,
+            pd_decode_rank_cap: None,
         }
     }
 

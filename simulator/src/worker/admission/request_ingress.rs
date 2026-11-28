@@ -286,6 +286,9 @@ pub struct HandoffIngress {
     /// with the prefill worker that prefilled it and the context it pulled,
     /// until it finishes decoding.
     pulled: Option<HashMap<RequestId, (WorkerId, u64)>>,
+    /// `pd_decode_rank_cap`: the most requests a rank decodes or pulls at
+    /// once; a pull does not start on a rank at the cap.
+    rank_cap: Option<u32>,
 }
 
 impl HandoffIngress {
@@ -306,7 +309,15 @@ impl HandoffIngress {
             kv_accounting,
             landed: Vec::new(),
             pulled: None,
+            rank_cap: None,
         }
+    }
+
+    /// Start no pull on a rank already decoding or pulling `cap` requests
+    /// (`pd_decode_rank_cap`); the hand-off waits in the rank's queue.
+    pub(crate) fn with_rank_cap(mut self, cap: Option<u32>) -> Self {
+        self.rank_cap = cap;
+        self
     }
 
     /// Write each finished session round's whole context back to the
@@ -370,10 +381,16 @@ impl HandoffIngress {
         }
     }
 
-    fn start_pulls<K: KvStore>(&mut self, kv_store: &mut K, context: &WorkerContext, now: Time) {
+    fn start_pulls<K: HandoffKv>(&mut self, kv_store: &mut K, context: &WorkerContext, now: Time) {
         for (partition, waiting) in self.waiting.iter_mut().enumerate() {
             let partition = partition as u16;
             while let Some(handoff) = waiting.front() {
+                if self
+                    .rank_cap
+                    .is_some_and(|cap| kv_store.status_active(partition) >= cap)
+                {
+                    break;
+                }
                 let remaining = {
                     let store = context.requests.borrow();
                     let record = &store[handoff.request];

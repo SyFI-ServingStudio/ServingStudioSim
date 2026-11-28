@@ -399,6 +399,16 @@ fn build_pipeline_prefill(
         &cfg.io,
     )?;
     decode_wc.pd_writeback = writeback;
+    if let IterWorkerSel::Speculative {
+        pd_decode_rank_cap, ..
+    } = &dg.worker
+    {
+        ensure!(
+            pd_decode_rank_cap.is_none_or(|cap| cap > 0),
+            "pd: pd_decode_rank_cap must be positive"
+        );
+        decode_wc.pd_decode_rank_cap = *pd_decode_rank_cap;
+    }
     let unsupported = || {
         anyhow::anyhow!(
             "pd: unsupported pipeline prefill/decode arch pairing (got prefill={:?}, \

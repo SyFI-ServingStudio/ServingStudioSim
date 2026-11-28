@@ -1907,6 +1907,14 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = WRITEBACK_LANDING_CHOICES)]
         writeback_landing: Option<WritebackLanding>,
+        /// As the decode pool of a `pd` deployment: the most requests a rank
+        /// decodes or pulls at once; a hand-off placed on a rank at the cap
+        /// waits in its queue (its pull does not start) until a request
+        /// leaves. Unset: only KV capacity bounds it. Not vLLM (a
+        /// `max_num_seqs`-like admission smoother). Only a `pd` deployment's
+        /// decode pool reads it.
+        #[serde(default)]
+        pd_decode_rank_cap: Option<u32>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and

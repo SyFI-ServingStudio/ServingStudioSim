@@ -770,6 +770,9 @@ pub struct WorkerConfig {
     /// tokens the head does not still hold (`writeback_payload: delta`).
     /// Only the pipeline recipe reads it.
     pub pd_writeback_delta: bool,
+    /// PD decode: the most requests a rank decodes or pulls at once
+    /// (`pd_decode_rank_cap`); `None`: KV capacity only.
+    pub pd_decode_rank_cap: Option<u32>,
     /// The PD prefill heads' shared DRAM pool (`shared_pool`): this head's
     /// DRAM tier (`prefix_tiers[0]`, its segment) joins it. Only the
     /// pipeline recipe reads it.
@@ -891,6 +894,7 @@ impl Default for WorkerConfig {
             pd_writeback_pool: false,
             pd_writeback_dram: false,
             pd_writeback_delta: false,
+            pd_decode_rank_cap: None,
             shared_dram_pool: None,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
