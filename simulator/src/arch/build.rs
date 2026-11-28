@@ -1593,7 +1593,7 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         .context(
             "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
         )?;
-    match sel.hisparse() {
+    match sel.hisparse().map_err(anyhow::Error::msg)? {
         None => Ok(model),
         Some(config) => Ok(model.with_hisparse(config, *nvl_num_gpu)?),
     }

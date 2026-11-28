@@ -1159,6 +1159,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_intra_step_overlap: Option<f64>,
+        /// Replay-measured miss table (JSON, `tools/dsa-topk-capture/`); replaces
+        /// the analytic miss curve and `hisparse_intra_step_overlap`. Absent:
+        /// the analytic model.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_miss_table: Option<String>,
+        /// With a miss table: share of the IndexShare-prefetchable misses the
+        /// side stream hides; the exposed share becomes `1 - this *
+        /// prefetchable` per request instead of `hisparse_exposed_io_fraction`.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefetch_hidden: Option<f64>,
         /// `measured_allgather` (vLLM's quantized all-gather + reduce-scatter)
         /// or `mega_moe` (DeepGEMM nvfp4 mega MoE: dispatch, routed and shared
         /// experts and combine in one kernel; a what-if, vLLM runs GLM mega
@@ -1257,6 +1269,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_intra_step_overlap: Option<f64>,
+        /// Replay-measured miss table (JSON, `tools/dsa-topk-capture/`); replaces
+        /// the analytic miss curve and `hisparse_intra_step_overlap`. Absent:
+        /// the analytic model.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_miss_table: Option<String>,
+        /// With a miss table: share of the IndexShare-prefetchable misses the
+        /// side stream hides; the exposed share becomes `1 - this *
+        /// prefetchable` per request instead of `hisparse_exposed_io_fraction`.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefetch_hidden: Option<f64>,
         /// `measured_allgather` (vLLM's quantized all-gather + reduce-scatter)
         /// or `mega_moe` (DeepGEMM nvfp4 mega MoE: dispatch, routed and shared
         /// experts and combine in one kernel; a what-if, vLLM runs GLM mega
@@ -2306,7 +2330,7 @@ pub enum IterArchSel {
 impl IterArchSel {
     /// The `hisparse_*` params as one config, `None` unless
     /// `hisparse_buffer_tokens` is set (on an arch that takes them).
-    pub fn hisparse(&self) -> Option<crate::arch::hisparse::HisparseConfig> {
+    pub fn hisparse(&self) -> Result<Option<crate::arch::hisparse::HisparseConfig>, String> {
         let (Self::Glm52VllmNvfp4DpAttnDsaMoe {
             hisparse_buffer_tokens,
             hisparse_top_k,
@@ -2315,6 +2339,8 @@ impl IterArchSel {
             hisparse_h2d_gb_per_s,
             hisparse_exposed_io_fraction,
             hisparse_intra_step_overlap,
+            hisparse_miss_table,
+            hisparse_prefetch_hidden,
             ..
         }
         | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
@@ -2325,14 +2351,25 @@ impl IterArchSel {
             hisparse_h2d_gb_per_s,
             hisparse_exposed_io_fraction,
             hisparse_intra_step_overlap,
+            hisparse_miss_table,
+            hisparse_prefetch_hidden,
             ..
         }) = self
         else {
-            return None;
+            return Ok(None);
+        };
+        let Some(buffer_tokens) = *hisparse_buffer_tokens else {
+            return Ok(None);
         };
         let defaults = crate::arch::hisparse::HisparseConfig::default();
-        Some(crate::arch::hisparse::HisparseConfig {
-            buffer_tokens: (*hisparse_buffer_tokens)?,
+        let miss_table = match hisparse_miss_table {
+            None => None,
+            Some(path) => Some(std::sync::Arc::new(crate::arch::hisparse::MissTable::load(
+                path,
+            )?)),
+        };
+        Ok(Some(crate::arch::hisparse::HisparseConfig {
+            buffer_tokens,
             top_k: hisparse_top_k.unwrap_or(defaults.top_k),
             host_dram_gb_per_node: hisparse_host_dram_gb_per_node
                 .unwrap_or(defaults.host_dram_gb_per_node),
@@ -2341,7 +2378,9 @@ impl IterArchSel {
             exposed_io_fraction: hisparse_exposed_io_fraction
                 .unwrap_or(defaults.exposed_io_fraction),
             intra_step_overlap: hisparse_intra_step_overlap.unwrap_or(defaults.intra_step_overlap),
-        })
+            miss_table,
+            prefetch_hidden: *hisparse_prefetch_hidden,
+        }))
     }
 
     /// The model identity/dims this arch operates on (every variant carries it).
