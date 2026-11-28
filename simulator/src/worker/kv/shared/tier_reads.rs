@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 use std::rc::Rc;
 
 use serde::Serialize;
@@ -111,7 +111,7 @@ pub(crate) struct TierReads {
     /// Per partition: reads in DRAM's loading area, in landing order.
     in_dram: Vec<VecDeque<RequestId>>,
     /// Per partition: the longest context the run stored for each session.
-    stored: Vec<HashMap<u32, u64>>,
+    stored: Vec<IdMap<u32, u64>>,
     stats: Vec<AdmissionStats>,
 }
 
@@ -121,7 +121,7 @@ impl TierReads {
             records: IdMap::default(),
             landing: BinaryHeap::new(),
             in_dram: vec![VecDeque::new(); num_partitions],
-            stored: vec![HashMap::new(); num_partitions],
+            stored: vec![IdMap::default(); num_partitions],
             stats: vec![
                 AdmissionStats {
                     tier_hit_requests: vec![0; num_tiers],
