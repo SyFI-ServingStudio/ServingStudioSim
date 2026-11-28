@@ -225,6 +225,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                     .iter()
                     .map(|decode| decode.kv_len)
                     .collect(),
+                rows: group.batch_tokens,
             })
             .collect();
         let mut chunks = std::mem::take(&mut out.dsa_cp);
@@ -235,6 +236,11 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
             self.dsa_cp_scope,
             &ranks,
             |pairs, segments, decodes| self.model.dsa_rank_time_ms(pairs, segments, decodes),
+            if self.dsa_cp_scope == DsaCpScope::Layer {
+                self.model.dsa_cp_row_ms_per_token()
+            } else {
+                0.0
+            },
             &mut chunks,
         );
         drop(ranks);

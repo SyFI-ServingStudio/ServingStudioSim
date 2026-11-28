@@ -296,6 +296,11 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
         None
     }
 
+    /// See [`SpeculativeUnifiedModel::dsa_cp_row_ms_per_token`].
+    fn dsa_cp_row_ms_per_token(&self) -> f64 {
+        0.0
+    }
+
     /// See [`SpeculativeUnifiedModel::dsa_rank_time_ms`]; decodes present one
     /// row each here.
     fn dsa_rank_time_ms(
@@ -643,6 +648,16 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// communication. `None` (every other model) rejects them.
     fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
         None
+    }
+
+    /// One rank's time per scheduled row outside attention (embedding,
+    /// router, experts, ...), in ms: what a whole-layer segment adds to its
+    /// rank beyond its attention, so the water-fill split levels whole ranks
+    /// under [`DsaCpScope::Layer`]. Zero (the default) levels attention only.
+    /// Read only while splitting, never at build (an enumerating build prices
+    /// nothing).
+    fn dsa_cp_row_ms_per_token(&self) -> f64 {
+        0.0
     }
 
     /// One attention DP rank's DSA attention time over every DSA layer, in

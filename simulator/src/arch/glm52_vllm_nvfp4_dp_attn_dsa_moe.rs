@@ -1182,6 +1182,10 @@ struct DsaCpModel {
     probe_shared: DsaProbe,
     /// What a peer holds of a request: the whole cache (every layer is DSA).
     copy_layout: KvCacheLayout,
+    /// [`IterwiseUnifiedModel::dsa_cp_row_ms_per_token`], measured on the
+    /// built model ([`Glm52VllmNvfp4DpAttnDsaMoeModel::row_ms_per_token`])
+    /// the first time a split asks.
+    layer_row_ms_per_token: std::sync::OnceLock<f64>,
 }
 
 struct DsaProbe {
@@ -1306,6 +1310,7 @@ pub fn build(
                     bridge,
                 )?,
                 copy_layout: kv_cache_layout.clone(),
+                layer_row_ms_per_token: std::sync::OnceLock::new(),
             }),
         ),
     };
@@ -1603,6 +1608,58 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
         Ok(())
     }
 
+    /// [`IterwiseUnifiedModel::dsa_cp_row_ms_per_token`]; zero without
+    /// context parallelism.
+    pub(crate) fn dsa_cp_row_ms_per_token(&self) -> f64 {
+        self.dsa_cp.as_ref().map_or(0.0, |model| {
+            *model
+                .layer_row_ms_per_token
+                .get_or_init(|| self.row_ms_per_token())
+        })
+    }
+
+    /// One rank's step time per row outside attention: the whole model on
+    /// equal context-free prefills of 2,048 and 8,192 rows per rank, less
+    /// the attention of those rows, per added row. Eager steps, so padding
+    /// does not enter.
+    fn row_ms_per_token(&self) -> f64 {
+        let (low, high) = (2_048_u32, 8_192_u32);
+        let step = |rows: u32| {
+            let group = crate::arch::contract::ArchGroupInput {
+                batch_tokens: rows,
+                prefill_tokens: rows,
+                decode_tokens: 0,
+                prefill_chunk_pairs: vec![(0, rows)],
+                decode_kv_lens: Vec::new(),
+                total_kv_len: 0,
+            };
+            let input = UnifiedArchInput {
+                groups: vec![group; usize::from(self.ep_size)],
+                tokens_per_source_rank: vec![rows; usize::from(self.ep_size)],
+                back_pass: None,
+                dsa_cp: Vec::new(),
+            };
+            let batch = normalize_input(
+                &input,
+                self.ep_size,
+                self.verify_width,
+                self.max_model_len,
+                &[],
+            )
+            .expect("a uniform prefill step is valid");
+            let total = eval_compiled(
+                &self.cost_flat,
+                self.n_slots,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None,
+                |ev| self.eval_normalized(&batch, ev),
+            );
+            f64::from(total.m.time_ms) - self.dsa_rank_time_ms(&[(0, rows)], &[], &[])
+        };
+        ((step(high) - step(low)) / f64::from(high - low)).max(0.0)
+    }
+
     /// The DSA context-parallel facts, `None` unless compiled for it.
     pub(crate) fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
         self.dsa_cp.as_ref().map(|model| DsaCpFacts {
@@ -1698,6 +1755,10 @@ impl IterwiseUnifiedModel for Glm52VllmNvfp4DpAttnDsaMoeModel {
 
     fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
         Glm52VllmNvfp4DpAttnDsaMoeModel::dsa_context_parallel(self)
+    }
+
+    fn dsa_cp_row_ms_per_token(&self) -> f64 {
+        Glm52VllmNvfp4DpAttnDsaMoeModel::dsa_cp_row_ms_per_token(self)
     }
 
     fn dsa_rank_time_ms(

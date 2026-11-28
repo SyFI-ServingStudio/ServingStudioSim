@@ -143,6 +143,10 @@ impl SpeculativeUnifiedModel for Glm53VllmNvfp4DpAttnDflash2Model {
         self.target.dsa_context_parallel()
     }
 
+    fn dsa_cp_row_ms_per_token(&self) -> f64 {
+        self.target.dsa_cp_row_ms_per_token()
+    }
+
     fn dsa_rank_time_ms(
         &self,
         prefill_chunk_pairs: &[(u32, u32)],

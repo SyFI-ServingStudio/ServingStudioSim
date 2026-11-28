@@ -106,6 +106,7 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
                 .map(|group| RankDsaWork {
                     prefill_chunk_pairs: &group.prefill_chunk_pairs,
                     decode_kv_lens: group.decode_kv_lens.clone(),
+                    rows: group.batch_tokens,
                 })
                 .collect();
             let mut chunks = Vec::new();
@@ -116,6 +117,11 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
                 self.dsa_cp_scope,
                 &ranks,
                 |pairs, segments, decodes| self.model.dsa_rank_time_ms(pairs, segments, decodes),
+                if self.dsa_cp_scope == DsaCpScope::Layer {
+                    self.model.dsa_cp_row_ms_per_token()
+                } else {
+                    0.0
+                },
                 &mut chunks,
             );
             drop(ranks);

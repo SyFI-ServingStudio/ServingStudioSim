@@ -21,14 +21,20 @@ use crate::worker::types::IterBatchPlan;
 pub(crate) struct RankDsaWork<'a> {
     pub prefill_chunk_pairs: &'a [(u32, u32)],
     pub decode_kv_lens: Vec<u32>,
+    /// Rows the rank schedules (prefill and decode).
+    pub rows: u32,
 }
 
 /// Lower the plan's context-parallel chunks into `out`: each chunk's index
 /// among its owner's prefill admits and its segments over the ranks.
 /// `rank_time(own_pairs, segments, decode_kv_lens)` is the model's
 /// [`dsa_rank_time_ms`](crate::arch::contract::IterwiseUnifiedModel::dsa_rank_time_ms),
-/// read only by the water-fill split. Shared by the ordinary and the
-/// speculative execution adapters.
+/// read only by the water-fill split. Under [`DsaCpScope::Layer`] a rank's
+/// rows also cost `row_ms_per_token` each
+/// ([`IterwiseUnifiedModel::dsa_cp_row_ms_per_token`](crate::arch::contract::IterwiseUnifiedModel::dsa_cp_row_ms_per_token)),
+/// so the split levels whole ranks: an owner loses its chunk's rows, a
+/// segment's rank gains them. Shared by the ordinary and the speculative
+/// execution adapters.
 pub(crate) fn lower_dsa_cp<K: IterWorkerKv>(
     kv_store: &K,
     batch_plan: &IterBatchPlan,
@@ -36,8 +42,14 @@ pub(crate) fn lower_dsa_cp<K: IterWorkerKv>(
     scope: DsaCpScope,
     ranks: &[RankDsaWork<'_>],
     rank_time: impl Fn(&[(u32, u32)], &[(u32, u32)], &[u32]) -> f64,
+    row_ms_per_token: f64,
     out: &mut Vec<DsaCpChunk>,
 ) {
+    let row_ms = if scope == DsaCpScope::Layer {
+        row_ms_per_token
+    } else {
+        0.0
+    };
     let pair_index = |owner: u16, request| {
         let mut index = 0;
         let mut found = None;
@@ -65,6 +77,8 @@ pub(crate) fn lower_dsa_cp<K: IterWorkerKv>(
     let mut rank_pairs: Vec<Vec<(u32, u32)>> = Vec::new();
     let mut rank_segments: Vec<Vec<(u32, u32)>> = Vec::new();
     let mut bases: Vec<f64> = Vec::new();
+    // Each rank's rows outside its context-parallel chunks, times `row_ms`.
+    let mut row_bases: Vec<f64> = Vec::new();
     if split == DsaCpSplit::WaterFill {
         for (rank, work) in ranks.iter().enumerate() {
             let pairs = work
@@ -78,7 +92,19 @@ pub(crate) fn lower_dsa_cp<K: IterWorkerKv>(
                 })
                 .map(|(_, &pair)| pair)
                 .collect::<Vec<_>>();
-            bases.push(rank_time(&pairs, &[], &work.decode_kv_lens));
+            let moved: u32 = work
+                .prefill_chunk_pairs
+                .iter()
+                .enumerate()
+                .filter(|&(index, _)| {
+                    chunks.iter().any(|&(owner, pair, _)| {
+                        usize::from(owner) == rank && pair as usize == index
+                    })
+                })
+                .map(|(_, &(_, append))| append)
+                .sum();
+            row_bases.push(row_ms * f64::from(work.rows - moved));
+            bases.push(rank_time(&pairs, &[], &work.decode_kv_lens) + row_bases[rank]);
             rank_segments.push(Vec::new());
             rank_pairs.push(pairs);
         }
@@ -94,7 +120,8 @@ pub(crate) fn lower_dsa_cp<K: IterWorkerKv>(
                         with_chunk.push((prefix, append));
                         let grown =
                             rank_time(&rank_pairs[rank], &with_chunk, &ranks[rank].decode_kv_lens);
-                        ((grown - bases[rank]) / f64::from(append)).max(f64::MIN_POSITIVE)
+                        ((grown + row_bases[rank] - bases[rank]) / f64::from(append) + row_ms)
+                            .max(f64::MIN_POSITIVE)
                     })
                     .collect();
                 water_fill_shares(&bases, &slopes, append)
@@ -105,11 +132,12 @@ pub(crate) fn lower_dsa_cp<K: IterWorkerKv>(
             for segment in &segments {
                 let rank = usize::from(segment.rank);
                 rank_segments[rank].push((segment.prefix, segment.tokens));
+                row_bases[rank] += row_ms * f64::from(segment.tokens);
                 bases[rank] = rank_time(
                     &rank_pairs[rank],
                     &rank_segments[rank],
                     &ranks[rank].decode_kv_lens,
-                );
+                ) + row_bases[rank];
             }
         }
         out.push(DsaCpChunk {
