@@ -116,9 +116,11 @@ pub(crate) fn kv_cache_store_with_retained_scale(
         prefix_cache_logger,
     )
     // A PD write-back hands each round's whole context back as an external
-    // decode does: two round-end states per round.
+    // decode does, and a worker that decodes its own rounds keeps its pass's
+    // end beside its decode's: two round-end states per round. Only a PD
+    // prefill without write-back leaves one.
     .with_external_decode(
-        config.external_decode || (config.pd_writeback && config.pd_handoff.is_some()),
+        config.external_decode || config.pd_writeback || config.pd_handoff.is_none(),
     )
 }
 

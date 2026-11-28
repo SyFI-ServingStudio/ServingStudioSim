@@ -472,13 +472,37 @@ impl PrefixCache {
         let own = self
             .accounting
             .resume_positions(prompt_tokens, context_tokens);
+        // A round that decoded here past its prompt leaves two states, as a
+        // handed-back round does: its pass's end at the prompt's end (the
+        // engine saves the state when the prefill finishes, before decode
+        // updates it in place) and the decode's end at the context's end.
+        // Only a retention that keeps earlier states keeps the first.
+        let pass = StateTag::after(incoming.resume);
+        let decoded_past_prompt = self.retention.keeps_earlier()
+            && prompt_tokens > 0
+            && prompt_tokens < own.end();
+        let (end, pass_end) = if decoded_past_prompt {
+            (
+                StateTag {
+                    handback: true,
+                    ..pass
+                },
+                Some(RoundState {
+                    at: prompt_tokens,
+                    tag: pass,
+                }),
+            )
+        } else {
+            (pass, None)
+        };
         self.insert_context(
             session_id,
             own,
             context_tokens,
             shared_tokens,
-            StateTag::after(incoming.resume),
+            end,
             incoming.states,
+            pass_end,
             physical_limit,
             return_metadata,
         )
@@ -504,6 +528,7 @@ impl PrefixCache {
             positions.end(),
             end,
             earlier,
+            None,
             physical_limit,
             None,
         )
@@ -561,6 +586,7 @@ impl PrefixCache {
             shared,
             StateTag::handed_back(latest),
             Vec::new(),
+            None,
             physical_limit,
             None,
         )
@@ -598,6 +624,7 @@ impl PrefixCache {
         shared_tokens: u64,
         end: StateTag,
         incoming: Vec<RoundState>,
+        pass_end: Option<RoundState>,
         physical_limit: u64,
         return_metadata: Option<PrefixCacheReturnMetadata>,
     ) -> PrefixCacheInsertResult {
@@ -613,6 +640,12 @@ impl PrefixCache {
                 .filter(|state| state.at > 0 && state.at <= limit)
                 .collect();
             normalize(&mut states);
+            // The round's own pass end lies past what it shares, above every
+            // earlier state and below its end.
+            let shared_top = states.last().map_or(0, |state| state.at);
+            states.extend(
+                pass_end.filter(|state| state.at > shared_top && state.at < own.end()),
+            );
             states.push(RoundState {
                 at: own.end(),
                 tag: end,
@@ -1102,6 +1135,36 @@ mod tests {
         assert_eq!(cache.peek(1, 1_350), 1_300);
         assert_eq!(cache.peek(1, 1_100), 1_000);
         assert_eq!(cache.used_units(), 1_600 + 3 * 500);
+    }
+
+    #[test]
+    fn a_round_decoded_here_keeps_its_prompt_end_beside_its_decode_end() {
+        let mut cache = round_end_cache(100_000, 2);
+        cache.set_states_added_per_round(2);
+        // A round whose prompt ends at 1_000 decodes 200 tokens here.
+        cache.insert(1, 1_000, 1_200, 100_000, None);
+        assert_eq!(cache.used_units(), 1_200 + 2 * 500);
+        // The next prompt re-renders the output's tail: it shares 1_100 and
+        // resumes from the prompt's end.
+        assert_eq!(cache.peek(1, 1_100), 1_000);
+        assert_eq!(cache.take(1, 1_100).hit_tokens, 1_000);
+        let carried = cache.take_carried(1);
+        assert!(carried.states.is_empty(), "both states of the round replace them");
+        cache.insert_sharing(1, 1_500, 1_700, 1_100, carried, 100_000, None);
+        // The kept states move with the session instead of staying at the
+        // first round's prompt end.
+        assert_eq!(entry_states(&cache), [(1_500, 1, false), (1_700, 1, true)]);
+        assert_eq!(cache.peek(1, 1_650), 1_500);
+        assert_eq!(cache.peek(1, 1_499), 0);
+        assert_eq!(cache.used_units(), 1_700 + 2 * 500);
+    }
+
+    #[test]
+    fn a_round_decoded_here_keeps_only_its_end_under_one_state() {
+        let mut cache = end_state_cache(10_000);
+        cache.insert(1, 1_000, 1_200, 10_000, None);
+        assert_eq!(cache.used_units(), 1_200 + 500);
+        assert_eq!(cache.peek(1, 1_100), 0);
     }
 
     fn anchor_cache(count: u32, stride: u32) -> PrefixCache {
