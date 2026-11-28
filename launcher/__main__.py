@@ -143,6 +143,15 @@ def _build_argparse():
         "each run needs a lot of memory.",
     )
     parser.add_argument(
+        "--order",
+        choices=("given", "longest-first"),
+        default="given",
+        help="Launch order of a sweep's runs: as expanded (default), or "
+        "longest-first by estimated cost (duration_ms x max_concurrency), so "
+        "the biggest runs do not start last and form the batch's tail. "
+        "Outputs and the sweep manifest are the same either way.",
+    )
+    parser.add_argument(
         "--build-type",
         default="release",
         help="Cargo profile / target subdir for the schema + binary (default: release).",
@@ -775,6 +784,7 @@ def run_simulation(argv: list[str]) -> int:
         args.build_type,
         refresh=args.refresh,
         **({"parallelism": args.parallelism} if args.parallelism else {}),
+        order=args.order,
         analyze=not args.no_analyze,
         analyze_subjects=analyze_subjects,
         plot=not args.no_plot,
