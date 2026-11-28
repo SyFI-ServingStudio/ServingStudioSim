@@ -2501,6 +2501,7 @@ mod tests {
             }],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         let batch = normalize_input(&input, 8192, &[]).unwrap();
         assert_eq!((batch.total_tokens, batch.request_count), (2048, 30));

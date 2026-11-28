@@ -1792,6 +1792,10 @@ pub enum IterWorkerSel {
         /// [`PrefillDelayerSpec`].
         #[serde(flatten)]
         prefill_delayer: PrefillDelayerSpec,
+        /// DSA context-parallel prefill; see [`DsaCpSpec`]. Needs an arch
+        /// whose ordinary (iter-wise) face compiled `dsa_context_parallel`.
+        #[serde(flatten)]
+        dsa_cp: DsaCpSpec,
     },
     /// Chunked prefill with a speculating decode engine: one verify pass per
     /// iteration submits `draft_tokens + 1` rows per resident decode, fewer for a
@@ -2260,10 +2264,13 @@ impl IterWorkerSel {
             microbatch_budget.resolve(owner, *max_batch_tokens, pipelined)?;
         match self {
             Self::ChunkedPrefill {
-                prefill_delayer, ..
+                prefill_delayer,
+                dsa_cp,
+                ..
             } => {
                 (config.prefill_delayer, config.prefill_max_requests) =
                     prefill_delayer.resolve(owner, false)?;
+                config.dsa_cp = dsa_cp.resolve(owner)?;
             }
             Self::Speculative {
                 prefill_delayer,

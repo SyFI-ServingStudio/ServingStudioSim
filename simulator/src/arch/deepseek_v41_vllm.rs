@@ -2753,6 +2753,7 @@ mod tests {
                 groups: vec![ArchGroupInput::default(), ArchGroupInput::default()],
                 tokens_per_source_rank: vec![],
                 back_pass: None,
+                dsa_cp: Vec::new(),
             },
             None,
         )
@@ -2905,6 +2906,7 @@ mod tests {
             groups: vec![group(prefill, decode)],
             tokens_per_source_rank: vec![],
             back_pass: None,
+            dsa_cp: Vec::new(),
         }
     }
 

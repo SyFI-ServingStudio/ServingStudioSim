@@ -67,6 +67,31 @@ impl DsaCpExchangeConfig {
     /// all-gathers carry every owner's segments in one call, so their grids
     /// run to `ranks * max_chunk_tokens` rows.
     pub fn new(gpu_name: &str, ranks: u32, hidden: u32, max_chunk_tokens: u32) -> Self {
+        Self::with_rows(
+            gpu_name,
+            ranks,
+            hidden,
+            max_chunk_tokens,
+            LATENT_ROW_VALUES,
+            INDEXER_ROW_VALUES,
+            INDEXER_TOKENS_PER_ENTRY,
+        )
+    }
+
+    /// [`Self::new`] for a model whose cache rows differ from
+    /// GLM-5.3-Flash's: `latent_values` / `indexer_values` bf16 values per
+    /// latent row / indexer entry, one entry per
+    /// `indexer_tokens_per_entry` tokens (GLM-5.2: 576 B latent = 288, a
+    /// 132 B index key per token padded to 144 B = 72, 1).
+    pub fn with_rows(
+        gpu_name: &str,
+        ranks: u32,
+        hidden: u32,
+        max_chunk_tokens: u32,
+        latent_values: u32,
+        indexer_values: u32,
+        indexer_tokens_per_entry: u32,
+    ) -> Self {
         let rows = |direction| RowScatterGatherKernelConfig {
             backends: NCCL_BACKENDS.to_vec(),
             gpu_name: gpu_name.to_string(),
@@ -89,10 +114,10 @@ impl DsaCpExchangeConfig {
         Self {
             scatter: rows(RowScatterGatherDirection::Scatter),
             gather: rows(RowScatterGatherDirection::Gather),
-            latent: all_gather(LATENT_ROW_VALUES, ranks * max_chunk_tokens),
+            latent: all_gather(latent_values, ranks * max_chunk_tokens),
             indexer: all_gather(
-                INDEXER_ROW_VALUES,
-                ranks * max_chunk_tokens / INDEXER_TOKENS_PER_ENTRY,
+                indexer_values,
+                ranks * max_chunk_tokens / indexer_tokens_per_entry,
             ),
             broadcast: NcclBroadcastKernelConfig {
                 backends: NCCL_BACKENDS.to_vec(),
@@ -135,7 +160,8 @@ pub fn indexer_entries(prefix: u32, tokens: u32) -> u32 {
 pub struct DsaCpLayerExchange {
     scatter: Op<RowScatterGatherKernel>,
     latent: Op<RowAllGatherKernel>,
-    indexer: Op<RowAllGatherKernel>,
+    /// `None` on a layer that keeps no index cache (GLM-5.2's IndexShare).
+    indexer: Option<Op<RowAllGatherKernel>>,
     gather: Op<RowScatterGatherKernel>,
 }
 
@@ -145,6 +171,17 @@ impl DsaCpLayerExchange {
     pub fn build(
         prefix: &str,
         config: &DsaCpExchangeConfig,
+        bridge: &PerfApiBridge,
+    ) -> Result<Self, BuildError> {
+        Self::build_with(prefix, config, true, bridge)
+    }
+
+    /// [`Self::build`]; without `indexer` the layer has no indexer
+    /// all-gather leaf.
+    pub fn build_with(
+        prefix: &str,
+        config: &DsaCpExchangeConfig,
+        indexer: bool,
         bridge: &PerfApiBridge,
     ) -> Result<Self, BuildError> {
         Ok(Self {
@@ -160,12 +197,16 @@ impl DsaCpLayerExchange {
                 RowAllGatherKernel::build,
                 bridge,
             )?,
-            indexer: atomic(
-                format!("{prefix}.dsa_cp_kv_indexer_all_gather"),
-                config.indexer.clone(),
-                RowAllGatherKernel::build,
-                bridge,
-            )?,
+            indexer: indexer
+                .then(|| {
+                    atomic(
+                        format!("{prefix}.dsa_cp_kv_indexer_all_gather"),
+                        config.indexer.clone(),
+                        RowAllGatherKernel::build,
+                        bridge,
+                    )
+                })
+                .transpose()?,
             gather: atomic(
                 format!("{prefix}.dsa_cp_output_gather"),
                 config.gather.clone(),
@@ -182,11 +223,14 @@ impl DsaCpLayerExchange {
 
     /// The all-gathers and the gather after it.
     pub fn compile_after(&self, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
-        vec![
-            self.latent.compile(builder),
-            self.indexer.compile(builder),
-            self.gather.compile(builder),
-        ]
+        let mut leaves = vec![self.latent.compile(builder)];
+        leaves.extend(
+            self.indexer
+                .as_ref()
+                .map(|indexer| indexer.compile(builder)),
+        );
+        leaves.push(self.gather.compile(builder));
+        leaves
     }
 
     pub fn eval_scatter(&self, traffic: &DsaCpTraffic, ev: &mut Evaluator) {
@@ -195,7 +239,9 @@ impl DsaCpLayerExchange {
 
     pub fn eval_after(&self, traffic: &DsaCpTraffic, ev: &mut Evaluator) {
         push_all_gather(&self.latent, &traffic.latent_rows, ev);
-        push_all_gather(&self.indexer, &traffic.indexer_rows, ev);
+        if let Some(indexer) = &self.indexer {
+            push_all_gather(indexer, &traffic.indexer_rows, ev);
+        }
         push_per_owner(&self.gather, traffic, ev);
     }
 }

@@ -24,8 +24,8 @@
 use std::sync::Arc;
 
 use crate::arch::contract::{
-    DsaCpChunk, DsaCpScope, SpeculativeArchGroupInput, SpeculativeArchInput,
-    SpeculativeDecodeInput, SpeculativeUnifiedModel,
+    DsaCpScope, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
+    SpeculativeUnifiedModel,
 };
 use crate::common::{DecodingStrategy, SharedRequests, Time};
 use crate::worker::admission::speculative_accepted_length;
@@ -35,7 +35,7 @@ use crate::worker::execution::IterModelExecution;
 use crate::worker::kv::{IterWorkerKv, PrefixKv};
 use crate::worker::types::IterBatchPlan;
 
-use super::dsa_cp_split::{contiguous_segments, even_shares, water_fill_shares};
+use super::dsa_cp_split::{lower_dsa_cp, RankDsaWork};
 
 pub struct SpeculativeIterExecution<M: SpeculativeUnifiedModel> {
     model: Arc<M>,
@@ -215,100 +215,30 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         let split = self
             .dsa_cp_split
             .expect("a DSA context-parallel plan needs with_dsa_cp_split");
-        let ranks = out.groups.len();
-        let pair_index = |owner: u16, request| {
-            let mut index = 0;
-            let mut found = None;
-            kv_store.visit_prefill_admits(owner, |admit| {
-                if admit == request {
-                    found = Some(index);
-                }
-                index += 1;
-            });
-            found.expect("a context-parallel chunk is one of its owner's prefill admits")
-        };
-        let chunks: Vec<(u16, u32, u32)> = batch_plan
-            .dsa_cp
+        let ranks: Vec<RankDsaWork<'_>> = out
+            .groups
             .iter()
-            .map(|planned| {
-                (
-                    planned.owner,
-                    pair_index(planned.owner, planned.request),
-                    planned.broadcast_prefix_tokens,
-                )
-            })
-            .collect();
-        // Water-fill: each rank's DSA work without the context-parallel
-        // chunks (their owners lose them), grown by each chunk's segments.
-        let mut rank_pairs: Vec<Vec<(u32, u32)>> = Vec::new();
-        let mut rank_decodes: Vec<Vec<u32>> = Vec::new();
-        let mut rank_segments: Vec<Vec<(u32, u32)>> = Vec::new();
-        let mut bases: Vec<f64> = Vec::new();
-        if split == DsaCpSplit::WaterFill {
-            for (rank, group) in out.groups.iter().enumerate() {
-                let pairs = group
-                    .prefill_chunk_pairs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(index, _)| {
-                        !chunks.iter().any(|&(owner, pair, _)| {
-                            usize::from(owner) == rank && pair as usize == index
-                        })
-                    })
-                    .map(|(_, &pair)| pair)
-                    .collect::<Vec<_>>();
-                let decodes = group
+            .map(|group| RankDsaWork {
+                prefill_chunk_pairs: &group.prefill_chunk_pairs,
+                decode_kv_lens: group
                     .decode_requests
                     .iter()
                     .map(|decode| decode.kv_len)
-                    .collect::<Vec<_>>();
-                bases.push(self.model.dsa_rank_time_ms(&pairs, &[], &decodes));
-                rank_segments.push(Vec::new());
-                rank_pairs.push(pairs);
-                rank_decodes.push(decodes);
-            }
-        }
-        for (owner, pair_index, broadcast_prefix_tokens) in chunks {
-            let (prefix, append) =
-                out.groups[usize::from(owner)].prefill_chunk_pairs[pair_index as usize];
-            let shares = match split {
-                DsaCpSplit::Even => even_shares(append, ranks),
-                DsaCpSplit::WaterFill => {
-                    let slopes: Vec<f64> = (0..ranks)
-                        .map(|rank| {
-                            let mut with_chunk = rank_segments[rank].clone();
-                            with_chunk.push((prefix, append));
-                            let grown = self.model.dsa_rank_time_ms(
-                                &rank_pairs[rank],
-                                &with_chunk,
-                                &rank_decodes[rank],
-                            );
-                            ((grown - bases[rank]) / f64::from(append)).max(f64::MIN_POSITIVE)
-                        })
-                        .collect();
-                    water_fill_shares(&bases, &slopes, append)
-                }
-            };
-            let segments = contiguous_segments(prefix, &shares);
-            if split == DsaCpSplit::WaterFill {
-                for segment in &segments {
-                    let rank = usize::from(segment.rank);
-                    rank_segments[rank].push((segment.prefix, segment.tokens));
-                    bases[rank] = self.model.dsa_rank_time_ms(
-                        &rank_pairs[rank],
-                        &rank_segments[rank],
-                        &rank_decodes[rank],
-                    );
-                }
-            }
-            out.dsa_cp.push(DsaCpChunk {
-                owner,
-                pair_index,
-                segments,
-                broadcast_prefix_tokens,
-                scope: self.dsa_cp_scope,
-            });
-        }
+                    .collect(),
+            })
+            .collect();
+        let mut chunks = std::mem::take(&mut out.dsa_cp);
+        lower_dsa_cp(
+            kv_store,
+            batch_plan,
+            split,
+            self.dsa_cp_scope,
+            &ranks,
+            |pairs, segments, decodes| self.model.dsa_rank_time_ms(pairs, segments, decodes),
+            &mut chunks,
+        );
+        drop(ranks);
+        out.dsa_cp = chunks;
     }
 
     pub(crate) fn evaluate_iteration(

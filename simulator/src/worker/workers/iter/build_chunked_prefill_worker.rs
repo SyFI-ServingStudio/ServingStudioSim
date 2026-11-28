@@ -212,10 +212,32 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         None => admission,
     };
 
-    IterBatchWorker::from_components(
-        essentials.context,
-        kv_store,
-        admission,
-        UnifiedIterExecution::new(model, essentials.cost),
-    )
+    let execution = UnifiedIterExecution::new(Arc::clone(&model), essentials.cost);
+    // DSA context parallel, as on `speculative`: long chunks' DSA layers run
+    // over every rank, which hold DSA copies of the request.
+    let (kv_store, admission, execution) = match config.dsa_cp {
+        None => (kv_store, admission, execution),
+        Some(dsa_cp) => {
+            let facts = model.dsa_context_parallel().unwrap_or_else(|| {
+                panic!("worker dsa_cp needs an arch compiled with dsa_context_parallel: true")
+            });
+            assert_eq!(
+                usize::from(facts.ranks),
+                num_partitions,
+                "DSA context parallel runs over every attention DP rank"
+            );
+            assert_eq!(
+                num_partitions, 8,
+                "dsa_cp: cp8_* spans 8 attention DP ranks"
+            );
+            (
+                kv_store
+                    .with_dsa_cp_copy(&facts.copy_layout, f64::from(dsa_cp.copy_reserve_ppm) / 1e6),
+                admission.with_dsa_cp(dsa_cp),
+                execution.with_dsa_cp_split(dsa_cp.split, dsa_cp.scope),
+            )
+        }
+    };
+
+    IterBatchWorker::from_components(essentials.context, kv_store, admission, execution)
 }

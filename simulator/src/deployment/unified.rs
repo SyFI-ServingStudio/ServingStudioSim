@@ -1621,6 +1621,7 @@ mod tests {
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
             prefill_delayer: Default::default(),
+            dsa_cp: Default::default(),
         }
     }
 

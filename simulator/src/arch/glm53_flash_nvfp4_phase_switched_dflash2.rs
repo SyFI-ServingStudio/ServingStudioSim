@@ -111,6 +111,7 @@ pub(crate) fn merged_prefill(input: &SpeculativeArchInput) -> UnifiedArchInput {
         tokens_per_source_rank: vec![group.batch_tokens],
         groups: vec![group],
         back_pass: None,
+        dsa_cp: Vec::new(),
     }
 }
 

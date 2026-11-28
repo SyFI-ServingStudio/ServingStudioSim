@@ -2516,7 +2516,7 @@ pub(crate) fn normalize_group(
 /// instead of the prefill indexer over its whole context. The decode launch
 /// here is uniform, so under a verify that request is billed a whole
 /// `verify_width` row group.
-fn attention_input(
+pub(crate) fn attention_input(
     prefill_query_cache_pairs: Vec<(u32, u32)>,
     mut decode_context_lens: Vec<u32>,
     verify_width: u32,
@@ -3620,6 +3620,7 @@ mod tests {
             groups: vec![group(5, vec![64, 91], vec![(3, 2), (0, 3)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         let normalized = normalize_input(&input, 4, 8_192).unwrap();
         assert_eq!(normalized.total_tokens, 7);
@@ -4025,6 +4026,7 @@ mod tests {
             groups: vec![ArchGroupInput::default(); 2],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&too_many_groups, 4, 8_192).is_err());
 
@@ -4032,6 +4034,7 @@ mod tests {
             groups: vec![group(1, vec![], vec![(0, 2)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&bad_prefill, 4, 8_192).is_err());
 
@@ -4039,6 +4042,7 @@ mod tests {
             groups: vec![group(0, vec![8_193], vec![])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&too_long, 4, 8_192).is_err());
     }
@@ -4050,6 +4054,7 @@ mod tests {
             groups: vec![group(65_000, vec![100_000; 535], vec![(0, 65_000)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&fits, 4, 202_752).is_ok());
 
@@ -4057,6 +4062,7 @@ mod tests {
             groups: vec![group(65_000, vec![100_000; 536], vec![(0, 65_000)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         let reason = normalize_input(&over, 4, 202_752).unwrap_err();
         assert!(reason.contains("65536 token rows"), "{reason}");

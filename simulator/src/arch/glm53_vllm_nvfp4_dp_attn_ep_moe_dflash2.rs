@@ -14,7 +14,7 @@
 //! window per request on the GPU (an assumption, see [`build`]).
 
 use crate::arch::contract::{
-    IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
+    DsaCpFacts, IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
 };
 use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnDsaMoeModel;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::verify_batch;
@@ -136,6 +136,21 @@ impl SpeculativeUnifiedModel for Glm53VllmNvfp4DpAttnDflash2Model {
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
+    }
+
+    /// A peer holds the target's cache; the draft's stays with the owner.
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        self.target.dsa_context_parallel()
+    }
+
+    fn dsa_rank_time_ms(
+        &self,
+        prefill_chunk_pairs: &[(u32, u32)],
+        segments: &[(u32, u32)],
+        decode_kv_lens: &[u32],
+    ) -> f64 {
+        self.target
+            .dsa_rank_time_ms(prefill_chunk_pairs, segments, decode_kv_lens)
     }
 
     fn kv_host_offload(&self) -> Option<KvHostOffload> {

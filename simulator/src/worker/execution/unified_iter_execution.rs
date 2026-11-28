@@ -6,21 +6,51 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{ArchGroupInput, DsaCpScope, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::common::{SharedRequests, Time};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::kv::{IterWorkerKv, PrefixKv};
 use crate::worker::types::IterBatchPlan;
 
+use super::dsa_cp_split::{lower_dsa_cp, RankDsaWork};
+use crate::worker::admission::DsaCpSplit;
+
 pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
     model: Arc<M>,
     cost: CostBuffers,
+    /// How a DSA context-parallel chunk splits over the ranks; `None` when
+    /// the worker runs none.
+    dsa_cp_split: Option<DsaCpSplit>,
+    /// What of such a chunk runs on the segments' ranks.
+    dsa_cp_scope: DsaCpScope,
 }
 
 impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
     pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
-        Self { model, cost }
+        Self {
+            model,
+            cost,
+            dsa_cp_split: None,
+            dsa_cp_scope: DsaCpScope::Dsa,
+        }
+    }
+
+    /// Split the plan's DSA context-parallel chunks with `split` and run
+    /// `scope` of each on its segments' ranks; the model must run DSA context
+    /// parallel, and price `scope`.
+    pub(crate) fn with_dsa_cp_split(mut self, split: DsaCpSplit, scope: DsaCpScope) -> Self {
+        let facts = self
+            .model
+            .dsa_context_parallel()
+            .expect("DSA context parallel needs an arch compiled with dsa_context_parallel");
+        assert!(
+            scope != DsaCpScope::Layer || facts.layer_scope,
+            "dsa_cp_scope: layer needs an arch compiled with layer_context_parallel: true"
+        );
+        self.dsa_cp_split = Some(split);
+        self.dsa_cp_scope = scope;
+        self
     }
 
     fn build_input<K: IterWorkerKv + PrefixKv>(
@@ -64,6 +94,32 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
                 .extend(out.groups.iter().map(|group| group.batch_tokens));
         } else {
             out.tokens_per_source_rank.clear();
+        }
+        out.dsa_cp.clear();
+        if !batch_plan.dsa_cp.is_empty() {
+            let split = self
+                .dsa_cp_split
+                .expect("a DSA context-parallel plan needs with_dsa_cp_split");
+            let ranks: Vec<RankDsaWork<'_>> = out
+                .groups
+                .iter()
+                .map(|group| RankDsaWork {
+                    prefill_chunk_pairs: &group.prefill_chunk_pairs,
+                    decode_kv_lens: group.decode_kv_lens.clone(),
+                })
+                .collect();
+            let mut chunks = Vec::new();
+            lower_dsa_cp(
+                kv_store,
+                batch_plan,
+                split,
+                self.dsa_cp_scope,
+                &ranks,
+                |pairs, segments, decodes| self.model.dsa_rank_time_ms(pairs, segments, decodes),
+                &mut chunks,
+            );
+            drop(ranks);
+            out.dsa_cp = chunks;
         }
     }
 

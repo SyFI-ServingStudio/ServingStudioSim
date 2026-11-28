@@ -73,6 +73,7 @@ pub fn model_probe<M: IterwiseUnifiedModel>(model: Arc<M>, groups: usize) -> Bac
             groups: vec![ArchGroupInput::default(); groups],
             tokens_per_source_rank: Vec::new(),
             back_pass: Some(back.to_vec()),
+            dsa_cp: Vec::new(),
         };
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
         f64::from(model.eval_iter(&input, &mut slots, &mut scratch).m.time_ms)

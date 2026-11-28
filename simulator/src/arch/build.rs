@@ -1517,6 +1517,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         cudagraph_capture_sizes,
         expert_exchange,
         dsa_topk_decode,
+        dsa_context_parallel,
+        layer_context_parallel,
         ..
     }
     | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
@@ -1531,6 +1533,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         cudagraph_capture_sizes,
         expert_exchange,
         dsa_topk_decode,
+        dsa_context_parallel,
+        layer_context_parallel,
         ..
     }) = sel
     else {
@@ -1571,6 +1575,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         },
         expert_exchange: *expert_exchange,
         dsa_topk_decode: *dsa_topk_decode,
+        dsa_context_parallel: *dsa_context_parallel,
+        layer_context_parallel: *layer_context_parallel,
     };
     let configs = match draft_tokens {
         None => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(

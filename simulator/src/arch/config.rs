@@ -1185,6 +1185,17 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// Compile the DSA context-parallel shape
+        /// ([`crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnParallel::dsa_context_parallel`]);
+        /// the worker's `dsa_cp` needs it. Off compiles nothing new.
+        #[serde(default)]
+        #[param(cache_key)]
+        dsa_context_parallel: bool,
+        /// Also price whole-layer context-parallel chunks (the worker's
+        /// `dsa_cp_scope: layer`). Needs `dsa_context_parallel`.
+        #[serde(default)]
+        #[param(cache_key)]
+        layer_context_parallel: bool,
     },
     /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
     /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
@@ -1295,6 +1306,17 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// Compile the DSA context-parallel shape
+        /// ([`crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnParallel::dsa_context_parallel`]);
+        /// the worker's `dsa_cp` needs it. Off compiles nothing new.
+        #[serde(default)]
+        #[param(cache_key)]
+        dsa_context_parallel: bool,
+        /// Also price whole-layer context-parallel chunks (the worker's
+        /// `dsa_cp_scope: layer`). Needs `dsa_context_parallel`.
+        #[serde(default)]
+        #[param(cache_key)]
+        layer_context_parallel: bool,
         /// DFlash2 draft attention leaf
         /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention`]).
         #[serde(default)]

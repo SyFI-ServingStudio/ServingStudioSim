@@ -1879,7 +1879,7 @@ impl Glm53FlashDpAttnEpModel {
             Some(inputs) => Evaluator::with_inputs(slots, inputs),
             None => Evaluator::new(slots),
         };
-        self.eval_into(batch, &[], &mut evaluator);
+        self.eval_into(batch, &batch.dsa_cp, &mut evaluator);
         assert_eq!(
             evaluator.filled(),
             self.n_slots,
@@ -1964,7 +1964,25 @@ impl Glm53FlashDpAttnEpModel {
 
 impl IterwiseUnifiedModel for Glm53FlashDpAttnEpModel {
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
-        self.normalize(batch, &[]).map(|_| ())
+        self.normalize(batch, &batch.dsa_cp).map(|_| ())
+    }
+
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        Glm53FlashDpAttnEpModel::dsa_context_parallel(self)
+    }
+
+    fn dsa_rank_time_ms(
+        &self,
+        prefill_chunk_pairs: &[(u32, u32)],
+        segments: &[(u32, u32)],
+        decode_kv_lens: &[u32],
+    ) -> f64 {
+        Glm53FlashDpAttnEpModel::dsa_rank_time_ms(
+            self,
+            prefill_chunk_pairs,
+            segments,
+            decode_kv_lens,
+        )
     }
 
     /// One DP rank's cache for a request (the rank that owns it): the DSA
@@ -2479,6 +2497,7 @@ mod tests {
             tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(),
             groups,
             back_pass: None,
+            dsa_cp: Vec::new(),
         }
     }
 

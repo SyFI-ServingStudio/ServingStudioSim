@@ -1202,6 +1202,7 @@ mod tests {
             groups: vec![group(vec![(0, 4_096)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(model.check_input(&one).is_ok());
         assert!(model.stages()[2].check_input(&one).is_ok());
@@ -1209,12 +1210,14 @@ mod tests {
             groups: vec![group(vec![(0, 8)]), group(vec![(0, 8)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(model.check_input(&two).is_err());
         let too_long = UnifiedArchInput {
             groups: vec![group(vec![(131_000, 4_096)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(model.check_input(&too_long).is_err());
     }

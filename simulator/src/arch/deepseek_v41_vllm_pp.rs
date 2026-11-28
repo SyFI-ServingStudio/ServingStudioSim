@@ -1844,6 +1844,7 @@ mod tests {
             groups: vec![group],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
+            dsa_cp: Vec::new(),
         }
     }
 
@@ -1991,6 +1992,7 @@ mod tests {
             groups: vec![ArchGroupInput::default()],
             tokens_per_source_rank: Vec::new(),
             back_pass: Some(vec![vec![(1000, 128)]]),
+            dsa_cp: Vec::new(),
         };
         assert!(model.check_input(&empty).is_ok());
         empty.back_pass = Some(vec![vec![]]);

@@ -597,6 +597,7 @@ fn iter_inputs(
                 groups,
                 tokens_per_source_rank,
                 back_pass: None,
+                dsa_cp: Vec::new(),
             };
             model
                 .check_input(&input)

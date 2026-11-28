@@ -1405,6 +1405,7 @@ mod tests {
             }],
             tokens_per_source_rank: vec![],
             back_pass: None,
+            dsa_cp: Vec::new(),
         }
     }
 
@@ -1470,6 +1471,7 @@ mod tests {
             }],
             tokens_per_source_rank: vec![],
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&x)
             .unwrap_err()
@@ -1485,6 +1487,7 @@ mod tests {
             }],
             tokens_per_source_rank: vec![],
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&x)
             .unwrap_err()
@@ -1500,6 +1503,7 @@ mod tests {
             }],
             tokens_per_source_rank: vec![],
             back_pass: None,
+            dsa_cp: Vec::new(),
         };
         assert!(normalize_input(&x).is_err());
     }

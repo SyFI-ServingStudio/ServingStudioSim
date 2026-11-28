@@ -435,6 +435,7 @@ where
                 groups: vec![Default::default(); input.groups.len()],
                 tokens_per_source_rank: Vec::new(),
                 back_pass: input.back_pass.take(),
+                dsa_cp: Vec::new(),
             };
             input.back_pass = Some(vec![Vec::new(); back.back_pass.as_ref().unwrap().len()]);
             let back_id = self.next_microbatch;

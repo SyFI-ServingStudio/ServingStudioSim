@@ -203,6 +203,7 @@ mod tests {
                 groups: vec![group],
                 tokens_per_source_rank: Vec::new(),
                 back_pass: None,
+                dsa_cp: Vec::new(),
             }),
             activation_bytes: 0,
             send_gid,

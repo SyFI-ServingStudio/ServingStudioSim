@@ -151,6 +151,10 @@ pub struct UnifiedArchInput {
     /// cut layer's `write_kv`. Each entry owns one lm-head row. `None` is the
     /// ordinary forward, where the step's own rows run every layer.
     pub back_pass: Option<Vec<Vec<(u32, u32)>>>,
+    /// Prefill chunks whose DSA layers run context-parallel this iteration
+    /// (empty: every chunk runs on its owner rank). Only a model whose
+    /// [`IterwiseUnifiedModel::dsa_context_parallel`] is `Some` accepts any.
+    pub dsa_cp: Vec<DsaCpChunk>,
 }
 
 /// Iter-wise query face for co-located workers: one call costs the whole
@@ -282,6 +286,25 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
     /// prefill worker nor the PD flow re-derives the formula.
     fn num_attn_shards(&self) -> u16 {
         (self.gpus_per_replica() / self.num_attn_dp_groups().max(1)).max(1)
+    }
+
+    /// `Some` when the model compiled DSA context parallelism: it accepts
+    /// [`UnifiedArchInput::dsa_cp`] chunks and prices their communication.
+    /// `None` (every other model) rejects them. See
+    /// [`SpeculativeUnifiedModel::dsa_context_parallel`].
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        None
+    }
+
+    /// See [`SpeculativeUnifiedModel::dsa_rank_time_ms`]; decodes present one
+    /// row each here.
+    fn dsa_rank_time_ms(
+        &self,
+        _prefill_chunk_pairs: &[(u32, u32)],
+        _segments: &[(u32, u32)],
+        _decode_kv_lens: &[u32],
+    ) -> f64 {
+        unreachable!("dsa_rank_time_ms needs a DSA context-parallel model")
     }
 }
 
