@@ -1844,6 +1844,25 @@ impl TierChain {
         best
     }
 
+    /// The session's states every tier's entry keeps at positions in
+    /// `1..=limit`, ascending, one per position: the lineage a newer context
+    /// of the session sharing `limit` tokens keeps from copies it supersedes.
+    pub(crate) fn states_within(&self, session_id: u32, limit: u64) -> Vec<RoundState> {
+        let mut states: Vec<RoundState> = (0..self.tiers.len())
+            .flat_map(|tier| {
+                self.tier(self.at(tier))
+                    .entries
+                    .get(&session_id)
+                    .into_iter()
+                    .flat_map(TierEntry::states)
+                    .filter(|state| state.at > 0 && state.at <= limit)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        normalize(&mut states);
+        states
+    }
+
     /// Whether anchors stay in the tier they first land in.
     pub(crate) fn anchors_in_place(&self) -> bool {
         self.options.anchors_in_place
@@ -2587,6 +2606,37 @@ mod tests {
         assert_eq!(hit(&chain, 1, 1_005), Some((0, 1_000)));
         assert_eq!(hit(&chain, 1, 1_011), Some((0, 1_010)));
         assert_eq!(hit(&chain, 1, 999), None);
+    }
+
+    #[test]
+    fn states_within_lists_a_tier_copys_states_up_to_the_limit() {
+        let mut chain = chain(
+            &[spec(DRAM, 1e-2, 1e-3, TierWrites::EveryContext)],
+            50_000,
+            2,
+        );
+        chain.store_round(
+            1,
+            RoundContext {
+                positions: at(1_010),
+                prompt_end: 1_000,
+                shared: 0,
+            },
+            Time::ZERO,
+        );
+        let positions = |limit| {
+            chain
+                .states_within(1, limit)
+                .iter()
+                .map(|state| state.at)
+                .collect::<Vec<_>>()
+        };
+        // A write-back of this round sharing up to its prompt's end keeps the
+        // prompt-end state the tier holds.
+        assert_eq!(positions(1_000), [1_000]);
+        assert_eq!(positions(1_010), [1_000, 1_010]);
+        assert!(positions(999).is_empty());
+        assert!(chain.states_within(2, 1_010).is_empty());
     }
 
     #[test]

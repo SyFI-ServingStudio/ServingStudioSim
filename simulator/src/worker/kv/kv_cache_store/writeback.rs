@@ -31,7 +31,7 @@
 
 use crate::common::{RequestId, Time};
 use crate::log::{PrefixCacheEventKind, PrefixCacheEvictionReason, PrefixCacheRetentionReason};
-use crate::worker::kv::shared::state_retention::StateTag;
+use crate::worker::kv::shared::state_retention::{normalize, RoundState, StateTag};
 use crate::worker::kv::shared::tier_chain::{LoadingQueue, RoundContext, StagedCharge};
 use crate::worker::kv::shared::tier_reads::{InboundWriteback, WritebackInto};
 use crate::worker::kv::{HandBack, WritebackRoom};
@@ -233,6 +233,19 @@ impl KvCacheStore {
         }
     }
 
+    /// The session's round-end states at positions in `1..=limit` that HBM's
+    /// retained copy and the host tiers' copies keep, ascending, one per
+    /// position.
+    fn lineage_within(&self, partition: PartitionId, session_id: u32, limit: u64) -> Vec<RoundState> {
+        let slot = slot_of(self.group_cache, partition);
+        let mut lineage = self.prefix_caches[slot].states_within(session_id, limit);
+        if let Some(chain) = self.tier_chains.get(slot) {
+            lineage.extend(chain.states_within(session_id, limit));
+        }
+        normalize(&mut lineage);
+        lineage
+    }
+
     pub(crate) fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
         let writeback = self.writebacks.take(request);
         let partition = writeback.partition;
@@ -276,11 +289,14 @@ impl KvCacheStore {
             ..
         } = writeback.round;
         let tokens = writeback.tokens;
-        // The states of the session's older copy up to the prompt's end (the
+        // The states of the session's older copies up to the prompt's end (the
         // prompt the pull retained, or an earlier round's prefix of it) are
-        // this context's lineage, as a hand-back keeps them.
-        let lineage = self.prefix_caches[slot_of(self.group_cache, partition)]
-            .states_within(session_id, prompt_end.min(tokens.saturating_sub(1)));
+        // this context's lineage, as a hand-back keeps them. The pull's copy
+        // may have left HBM for a host tier while the decode ran: its states
+        // still belong to the lineage (the write-back reuses that prefix, as
+        // the engine keeps a tier entry the round resumed from).
+        let limit = prompt_end.min(tokens.saturating_sub(1));
+        let lineage = self.lineage_within(partition, session_id, limit);
         let end = StateTag::handed_back(lineage.iter().copied().max());
         self.invalidate(partition, request, session_id, now);
         let positions = self.accounting.resume_positions(prompt_end, tokens);
@@ -336,7 +352,7 @@ impl KvCacheStore {
             ..
         } = round;
         let slot = slot_of(self.group_cache, partition);
-        let lineage = self.prefix_caches[slot].states_within(session_id, shared);
+        let lineage = self.lineage_within(partition, session_id, shared);
         let context = RoundContext {
             positions: self.accounting.resume_positions(prompt_end, tokens),
             prompt_end,
