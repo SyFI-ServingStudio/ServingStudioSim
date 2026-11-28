@@ -43,9 +43,9 @@
 //! [`TieredPrefixKv::reusable_prefix_tokens`], which is HBM's resident prefix
 //! without tiers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use crate::common::{RequestId, Time};
+use crate::common::{IdMap, RequestId, Time};
 use crate::worker::kv::{LoadingQueue, TieredPrefixKv};
 use crate::worker::shared::advance_scope::PartitionId;
 
@@ -82,7 +82,7 @@ struct Landed {
 #[derive(Debug)]
 pub(super) struct FreshReads {
     /// Fresh requests out of their queue while their host-tier read runs.
-    reading: HashMap<RequestId, (PartitionId, AdmissionCandidate)>,
+    reading: IdMap<RequestId, (PartitionId, AdmissionCandidate)>,
     /// Per partition: requests whose read has landed, in landing order,
     /// offered before every queue.
     landed: Vec<VecDeque<Landed>>,
@@ -93,7 +93,7 @@ pub(super) struct FreshReads {
 impl FreshReads {
     pub(super) fn new(partitions: usize) -> Self {
         Self {
-            reading: HashMap::new(),
+            reading: IdMap::default(),
             landed: (0..partitions).map(|_| VecDeque::new()).collect(),
             read_wait: None,
         }

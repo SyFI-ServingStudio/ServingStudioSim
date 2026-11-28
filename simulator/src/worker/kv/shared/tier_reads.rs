@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use serde::Serialize;
 
-use crate::common::{RequestId, Time};
+use crate::common::{IdMap, RequestId, Time};
 use crate::worker::kv::HandBack;
 use crate::worker::shared::advance_scope::PartitionId;
 
@@ -105,7 +105,7 @@ pub struct TiersReport {
 pub type SharedTiersReports = Rc<RefCell<Vec<TiersReport>>>;
 
 pub(crate) struct TierReads {
-    records: HashMap<RequestId, ReadRecord>,
+    records: IdMap<RequestId, ReadRecord>,
     /// Reads on a channel, by landing time.
     landing: BinaryHeap<Reverse<(Time, RequestId)>>,
     /// Per partition: reads in DRAM's loading area, in landing order.
@@ -118,7 +118,7 @@ pub(crate) struct TierReads {
 impl TierReads {
     pub(crate) fn new(num_partitions: usize, num_tiers: usize) -> Self {
         Self {
-            records: HashMap::new(),
+            records: IdMap::default(),
             landing: BinaryHeap::new(),
             in_dram: vec![VecDeque::new(); num_partitions],
             stored: vec![HashMap::new(); num_partitions],
@@ -289,7 +289,7 @@ pub(crate) enum WritebackInto {
 /// Write-backs from a PD decode in flight, by landing time.
 #[derive(Default)]
 pub(crate) struct InboundWritebacks {
-    records: HashMap<RequestId, InboundWriteback>,
+    records: IdMap<RequestId, InboundWriteback>,
     landing: BinaryHeap<Reverse<(Time, RequestId)>>,
 }
 
