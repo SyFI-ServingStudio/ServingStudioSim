@@ -763,4 +763,68 @@ mod tests {
         config.num_experts = 414;
         assert!(MegaMoeSpec::validate_config(&config).is_err());
     }
+
+    /// 2026-11-28 repro: run 20261128_6_pd_dpp_mega mbt16384 priced a DP
+    /// prefill rank at 16,370 tokens (group 65,466, least rank 16,363) at the
+    /// 8,192-token row, 1.606 ms, against 3.086 ms measured. The token axis is
+    /// cut at `max_tokens_per_rank = 8192`; the bracketing cell's
+    /// `(fill = 1, light = 0.75)` corner is masked, which sent the trilinear
+    /// lookup into its convex fallback and held the edge. On the real grid,
+    /// mask and coordinates, the lookup must now extend 4096 -> 8192.
+    #[test]
+    fn past_the_capacity_cut_the_token_axis_extrapolates() {
+        use crate::timing::bridge::KernelMetrics;
+        use crate::timing::cache::BackendCache;
+        use crate::timing::cache::interp::CoverageFlags;
+
+        let config = dsv41_flash_ep4(8192);
+        let grid = MegaMoeSpec::sweep_grid(&config);
+        assert_eq!(grid.axes()[0].last(), Some(&8192.0));
+        let mask = MegaMoeSpec::infeasible_mask(&config, &grid);
+        // Linear in tokens through the measured EP4 full-fill rows.
+        let slope = (1.606 - 0.868) / 4096.0;
+        let time = |tokens: f64| 0.868 + slope * (tokens - 4096.0);
+        let cells = grid.expand_3d(|tokens, _, _| tokens);
+        let samples: Vec<KernelMetrics> = cells
+            .iter()
+            .zip(&mask)
+            .map(|(&tokens, &masked)| {
+                if masked {
+                    KernelMetrics::non_finite()
+                } else {
+                    KernelMetrics {
+                        time_ms: time(tokens),
+                        tflops: Some(1.0),
+                        memory_bandwidth_gbps: Some(1.0),
+                        algbw_gbps: None,
+                        busbw_gbps: None,
+                        energy_j: 0.0,
+                    }
+                }
+            })
+            .collect();
+        let (cache, _) = BackendCache::fit(
+            MegaMoeSpec::KIND,
+            "deepgemm_sm100",
+            MegaMoeSpec::cache_kind("deepgemm_sm100"),
+            &grid,
+            &samples,
+        )
+        .unwrap();
+        let input = MegaMoeKernelInput {
+            num_tokens: 16370,
+            group_tokens: 65466,
+            min_tokens: Some(16363),
+        };
+        let coords = MegaMoeSpec::cache_coords(&config, &input);
+        assert!(!cache.contains(&coords));
+        let leaf = cache.eval(&coords);
+        assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
+        let expected = time(16370.0) as f32;
+        assert!(
+            (leaf.m.time_ms - expected).abs() < 0.01,
+            "got {} ms, want ~{expected} ms (the 8192 row is 1.606 ms)",
+            leaf.m.time_ms
+        );
+    }
 }

@@ -395,6 +395,10 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     // persist the structured form as `<log_dir>/summary.json` for regression
     // tests + the aggregator, then point at the parquet logs.
     summary.write_json(log_dir)?;
+    // Kernel lookups that left measured data (clamped / extrapolated /
+    // masked / no coverage): one line per key, plus the machine-readable form.
+    let lookup_warnings = simulator::timing::lookup_warn::log_summary();
+    simulator::timing::lookup_warn::write_json(log_dir, &lookup_warnings)?;
     // Dropping the flow drops every worker, which flushes and joins its
     // `cost_log` writer; a writer that failed fails the run here instead of
     // leaving an incomplete cost_log behind a successful exit.

@@ -7,6 +7,7 @@ pub mod dims;
 pub mod expert_demand;
 pub mod expert_placement;
 pub mod kernels;
+pub mod lookup_warn;
 pub mod result;
 pub mod routing;
 pub mod slot_input;
