@@ -276,14 +276,14 @@ impl KvCacheStore {
                 // The round is in the pool already; it supersedes the shorter
                 // copies of its session, unless a later round has left since.
                 if current {
+                    // What the pool entry holds (block-floored without a
+                    // resumable state), as `land_in_dram` supersedes.
                     let session_id = writeback.round.session_id;
-                    self.invalidate_older_copies(
-                        partition,
-                        request,
-                        session_id,
-                        writeback.tokens,
-                        now,
-                    );
+                    let stored = self
+                        .accounting
+                        .resume_positions(writeback.round.prompt_end, writeback.tokens)
+                        .end();
+                    self.invalidate_older_copies(partition, request, session_id, stored, now);
                 }
                 return;
             }
@@ -383,15 +383,20 @@ impl KvCacheStore {
         let Some(chain) = self.tier_chains.get_mut(slot) else {
             return;
         };
+        // The entry keeps the round's resume positions: a cache without a
+        // resumable state stops at the last whole block, so the landed entry
+        // can be shorter than `tokens`. Supersede by what it holds, or the
+        // landing would invalidate itself.
+        let stored = context.positions.end();
         let kept = chain.land_round(session_id, context, &lineage, now);
         self.log_tier_events(partition, request, now);
         if !kept {
             return;
         }
         if let Some(reads) = self.tier_reads.as_mut() {
-            reads.note_stored(slot as PartitionId, session_id, tokens);
+            reads.note_stored(slot as PartitionId, session_id, stored);
         }
-        self.invalidate_older_copies(partition, request, session_id, tokens, now);
+        self.invalidate_older_copies(partition, request, session_id, stored, now);
     }
 
     /// Drop every copy of the session's context `partition` keeps: HBM's
@@ -508,6 +513,47 @@ mod tests {
         )
         .with_prefix_tiers(
             &[tier("dram", dram), tier("ssd", ssd)],
+            TierBytes {
+                per_token: 1000,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        )
+    }
+
+    /// [`victim_store`] allocating and resuming in blocks of `block` tokens
+    /// (a full-attention cache: no resumable state, entries end on a block).
+    fn blocked_victim_store(capacity: u64, dram: u64, ssd: u64, block: u32) -> KvCacheStore {
+        let tier = |name, tokens: u64, writes| TierSpec {
+            name,
+            capacity_gb: tokens as f64 * 1000.0 / 1e9,
+            read_gb_per_s: 1.0,
+            writes,
+        };
+        let layout = crate::arch::kv_layout::KvCacheLayout::new()
+            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1));
+        let options = crate::worker::kv::shared::kv_accounting::KvAccountingOptions {
+            block_tokens: Some(block),
+            ..Default::default()
+        };
+        let accounting =
+            std::sync::Arc::new(KvAccounting::resolve(&layout, options, capacity).unwrap());
+        KvCacheStore::new(
+            1,
+            accounting,
+            PrefixCacheBudget {
+                max_retained_units: capacity,
+                policy: PrefixCachePolicy::Lru,
+                retained_scale: RetainedScale::ONE,
+            },
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &[
+                tier("dram", dram, TierWrites::EvictionsExclusive),
+                tier("ssd", ssd, TierWrites::Evictions),
+            ],
             TierBytes {
                 per_token: 1000,
                 state: 0,
@@ -663,6 +709,22 @@ mod tests {
         assert_eq!(
             kv_store.tier_chains[0].lookup(7, 45).map(|hit| hit.tier),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn a_block_floored_dram_landing_does_not_supersede_itself() {
+        // 16-token blocks: the 44-token round is kept to 32 tokens (the last
+        // whole block). It must stay DRAM's entry for the next round to read.
+        let mut kv_store = blocked_victim_store(1_024, 1_000, 1_000, 16);
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        land_in_dram(&mut kv_store, 0, round, 44, true);
+        assert_eq!(
+            kv_store.tier_chains[0]
+                .lookup(7, 45)
+                .map(|hit| (hit.tier, hit.tokens)),
+            Some((0, 32))
         );
     }
 
