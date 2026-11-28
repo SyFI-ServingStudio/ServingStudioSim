@@ -194,6 +194,9 @@ class Transport:
 
         argv = ["rsync", "-a", "--partial", *options]
         if self.remote.ssh is not None:
+            # Compress on the wire: the shipped tree carries the workload CSVs under trace/
+            # (tens of GB, highly compressible). zstd needs rsync >= 3.2 on both ends.
+            argv += ["-z", "--compress-choice=zstd"]
             argv += ["-e", shlex.join(self.ssh_argv())]
         argv += [source, destination]
         result = subprocess.run(argv, input=input, capture_output=True, text=True, check=False)
