@@ -406,6 +406,17 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self
     }
 
+    /// Send only the tokens this head does not still hold in each write-back
+    /// (`writeback_payload: delta`, `pd_handoff.rs`).
+    pub(crate) fn with_pd_delta_writeback(mut self) -> Self {
+        let pd_handoff = self
+            .pd_handoff
+            .take()
+            .expect("a write-back returns a context this head handed off");
+        self.pd_handoff = Some(pd_handoff.with_delta_payload());
+        self
+    }
+
     /// Take each finished session round's context back from the PD decode
     /// into this head's DRAM tier (`writeback_landing: dram`), scattered over
     /// `cluster` to the stages (`pd_handoff.rs`).

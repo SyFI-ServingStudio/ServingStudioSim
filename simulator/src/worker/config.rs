@@ -206,6 +206,27 @@ pub enum WritebackLanding {
 
 const WRITEBACK_LANDING_CHOICES: [&str; 2] = ["hbm", "dram"];
 
+/// What a `writeback_target: sticky-prefill` write-back sends back to the
+/// prefill pipeline that prefilled the round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritebackPayload {
+    /// The round's whole context (every token's KV and the per-request
+    /// state): what a cache whose state is not append-only, such as a
+    /// recurrent (KDA) state, needs back.
+    #[default]
+    Full,
+    /// Only the tokens the pipeline does not hold: the context less the
+    /// session's longest copy still resident on the head (HBM's retained
+    /// prefix or a host tier's entry), plus the per-request state. For an
+    /// append-only cache (MLA latent + indexer) the head then holds the
+    /// whole round again. With no copy resident it falls back to the whole
+    /// context. Where it lands is unchanged (`writeback_landing`).
+    Delta,
+}
+
+const WRITEBACK_PAYLOAD_CHOICES: [&str; 2] = ["full", "delta"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -1975,6 +1996,13 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = WRITEBACK_LANDING_CHOICES)]
         writeback_landing: Option<WritebackLanding>,
+        /// With `writeback_target: sticky-prefill`, what the write-back
+        /// sends: `full` (default) the whole context, `delta` only the
+        /// tokens this pipeline does not still hold (see
+        /// [`WritebackPayload`]). Only a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_PAYLOAD_CHOICES)]
+        writeback_payload: Option<WritebackPayload>,
         /// As the prefill pool of a `pd` deployment, the bound on the KV the
         /// pipeline commits to requests it has not yet released to the
         /// decode (running prefills, held hand-offs, started tier reads at

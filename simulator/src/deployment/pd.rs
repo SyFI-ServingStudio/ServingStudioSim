@@ -13,8 +13,10 @@
 //! A prefill pool of `pipeline_chunked_prefill` workers is a pool of prefill
 //! pipelines ([`build_pipeline_prefill`]): GLM-5.3-Flash's pipeline-parallel
 //! stages (`glm53_flash_*_pp_kda_dsa_moe`) handing off to its DFlash2
-//! speculative decode (`glm53_flash_*_dflash2` + `speculative`), in a
-//! [`PpPdFlow`]. That pairing prices every transfer by NVLink domain
+//! speculative decode (`glm53_flash_*_dflash2` + `speculative`), or
+//! GLM-5.3's (`glm52_vllm_nvfp4_pp_dsa_moe`, MLA latent + indexer cache, no
+//! recurrent state) handing off to its attention-DP EP-MoE DFlash2 decode
+//! (`glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2`), in a [`PpPdFlow`]. That pairing prices every transfer by NVLink domain
 //! (`network`, [`NetworkSpec`](crate::deployment::config::NetworkSpec)): stage activations and KV pulls inside a
 //! domain on NVLink, across domains on the inter fabric.
 //!
@@ -46,7 +48,7 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
-use crate::worker::config::{WritebackLanding, WritebackTarget};
+use crate::worker::config::{WritebackLanding, WritebackPayload, WritebackTarget};
 use crate::worker::kv::{check_handoff_layouts, TierBytes};
 use crate::worker::kv::{SharedTierPool, DRAM_TIER};
 use crate::worker::workers::iter::{
@@ -246,10 +248,11 @@ const DECODE_POOL_TAG: &str = "decode";
 
 /// A pd deployment whose prefill pool is `replicas` pipelines of
 /// `pipeline_chunked_prefill` stages and whose decode pool runs the
-/// speculative worker. Wired pairing: GLM-5.3-Flash's pipeline stages
+/// speculative worker. Wired pairings: GLM-5.3-Flash's pipeline stages
 /// (`glm53_flash_vllm_fp8_pp_kda_dsa_moe` / `glm53_flash_vllm_nvfp4_pp_kda_dsa_moe`)
 /// with its DFlash2 decode (`glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2` /
-/// `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`).
+/// `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`), and GLM-5.3's
+/// (`glm52_vllm_nvfp4_pp_dsa_moe`) with `glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2`.
 ///
 /// The head holds a handed-off context until the decode side's pull lands
 /// (`pd_release`: retain it as the session's prefix, or drop it). The pull
@@ -298,6 +301,7 @@ fn build_pipeline_prefill(
         pd_release,
         writeback_target,
         writeback_landing,
+        writeback_payload,
         pd_max_pending_kv_fraction,
         ..
     } = &pg.worker
@@ -345,8 +349,7 @@ fn build_pipeline_prefill(
         &pg.gpu,
         bridge,
     )?;
-    let shared_pool = pool.map(|_| SharedTierPool::shared());
-    prefill_wc.shared_dram_pool = shared_pool.clone();
+    prefill_wc.shared_dram_pool = pool.map(|_| SharedTierPool::shared());
     prefill_wc.pd_writeback_pool = pool_writeback;
     ensure!(
         !prefill_wc.external_decode,
@@ -365,6 +368,16 @@ fn build_pipeline_prefill(
         );
     }
     prefill_wc.pd_writeback_dram = dram_landing;
+    prefill_wc.pd_writeback_delta = match writeback_payload.unwrap_or_default() {
+        WritebackPayload::Full => false,
+        WritebackPayload::Delta => {
+            ensure!(
+                writeback && !pool_writeback,
+                "pd: writeback_payload: delta trims a writeback_target: sticky-prefill write-back"
+            );
+            true
+        }
+    };
     if let Some(fraction) = *pd_max_pending_kv_fraction {
         ensure!(
             fraction > 0.0 && fraction <= 1.0,
@@ -389,16 +402,16 @@ fn build_pipeline_prefill(
     let unsupported = || {
         anyhow::anyhow!(
             "pd: unsupported pipeline prefill/decode arch pairing (got prefill={:?}, \
-             decode={:?}); wired pair: glm53_flash_*_pp_kda_dsa_moe → glm53_flash_*_dflash2",
+             decode={:?}); wired pairs: glm53_flash_*_pp_kda_dsa_moe → glm53_flash_*_dflash2, \
+             glm52_vllm_nvfp4_pp_dsa_moe → glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
             pg.arch,
             dg.arch
         )
     };
     let decode_draft_tokens = match &dg.arch {
         IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
-        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => {
-            *draft_tokens
-        }
+        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => *draft_tokens,
         _ => return Err(unsupported()),
     };
     ensure!(
@@ -406,71 +419,199 @@ fn build_pipeline_prefill(
         "pd: decode worker draft_tokens={draft_tokens} must match the arch's \
          draft_tokens={decode_draft_tokens}"
     );
-    let (IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe {
-        pp_size,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-        layer_partition,
-        ..
-    }
-    | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe {
-        pp_size,
-        max_model_len,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        cudagraph_capture_sizes,
-        layer_partition,
-        ..
-    }) = &pg.arch
-    else {
-        return Err(unsupported());
+    let side = PipelinePdSide {
+        cfg,
+        pg,
+        dg,
+        bridge,
+        store,
+        prefill_wc,
+        decode_wc,
     };
-    let pipeline = {
-        let _scope =
-            bridge.with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG));
-        arch_build::glm53_flash_vllm_fp8_pp_kda_dsa_moe(
-            pg.arch.model(),
-            arch_build::glm53_flash_quant(&pg.arch),
-            *pp_size,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
+    let decode_scope =
+        || bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG));
+    match &pg.arch {
+        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe {
+            pp_size,
+            max_model_len,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            token_corpus_file,
             cudagraph_capture_sizes,
             layer_partition,
-            arch_build::glm53_flash_kernel_path(&pg.arch)?,
-            &pg.gpu,
-            MODEL_NAME,
-            bridge,
-        )?
-    };
-    let decode_model = {
-        let _scope =
-            bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG));
-        Arc::new(match &dg.arch {
-            IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } => {
-                arch_build::glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2(
-                    &dg.arch, &dg.gpu, MODEL_NAME, bridge,
-                )?
+            ..
+        }
+        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe {
+            pp_size,
+            max_model_len,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            token_corpus_file,
+            cudagraph_capture_sizes,
+            layer_partition,
+            ..
+        } => {
+            if !matches!(
+                &dg.arch,
+                IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
+                    | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
+            ) {
+                return Err(unsupported());
             }
-            _ => arch_build::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
-                &dg.arch, &dg.gpu, MODEL_NAME, bridge,
-            )?,
-        })
-    };
+            let pipeline = {
+                let _scope = bridge
+                    .with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG));
+                arch_build::glm53_flash_vllm_fp8_pp_kda_dsa_moe(
+                    pg.arch.model(),
+                    arch_build::glm53_flash_quant(&pg.arch),
+                    *pp_size,
+                    *max_model_len,
+                    *routing,
+                    *routing_seed,
+                    expert_popularity_file.as_deref(),
+                    token_corpus_file.as_deref(),
+                    cudagraph_capture_sizes,
+                    layer_partition,
+                    arch_build::glm53_flash_kernel_path(&pg.arch)?,
+                    &pg.gpu,
+                    MODEL_NAME,
+                    bridge,
+                )?
+            };
+            let built = BuiltPipeline {
+                stages: pipeline.stages().to_vec(),
+                stage_layouts: pipeline.stage_kv_cache_layouts().cloned().collect(),
+                kv_cache_layout: pipeline.pipeline_kv_cache_layout(),
+                kv_shares: pipeline.pipeline_kv_shares(),
+                activation_bytes_per_token: pipeline.activation_bytes_per_token(),
+            };
+            let decode_model = {
+                let _scope = decode_scope();
+                Arc::new(build_dflash2_dp(&dg.arch, &dg.gpu, bridge)?)
+            };
+            finish_pipeline_prefill(side, built, decode_model)
+        }
+        // GLM-5.3 (non-Flash, the GLM-5.2 structure): EP1 NVFP4 pipeline
+        // stages hand the MLA latent + indexer cache (no recurrent state) to
+        // the DP-attention EP-MoE DFlash2 decode.
+        IterArchSel::Glm52VllmNvfp4PpDsaMoe {
+            pp_size,
+            max_model_len,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            token_corpus_file,
+            routed_moe,
+            ..
+        } => {
+            if !matches!(
+                &dg.arch,
+                IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
+            ) {
+                return Err(unsupported());
+            }
+            let pipeline = {
+                let _scope = bridge
+                    .with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG));
+                arch_build::glm52_vllm_nvfp4_pp_dsa_moe(
+                    pg.arch.model(),
+                    *pp_size,
+                    *max_model_len,
+                    *routing,
+                    *routing_seed,
+                    expert_popularity_file.as_deref(),
+                    token_corpus_file.as_deref(),
+                    *routed_moe,
+                    &pg.gpu,
+                    MODEL_NAME,
+                    bridge,
+                )?
+            };
+            let built = BuiltPipeline {
+                stages: pipeline.stages().to_vec(),
+                stage_layouts: pipeline.stage_kv_cache_layouts().cloned().collect(),
+                kv_cache_layout: pipeline.pipeline_kv_cache_layout(),
+                kv_shares: pipeline.pipeline_kv_shares(),
+                activation_bytes_per_token: pipeline.activation_bytes_per_token(),
+            };
+            let decode_model = {
+                let _scope = decode_scope();
+                Arc::new(arch_build::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                    &dg.arch, &dg.gpu, MODEL_NAME, bridge,
+                )?)
+            };
+            finish_pipeline_prefill(side, built, decode_model)
+        }
+        _ => Err(unsupported()),
+    }
+}
 
+/// The cache a decode rank takes a hand-off into. Under a host offload
+/// (GLM-5.3 HiSparse) the arch's layout keeps only the GPU side (indexer keys
+/// and a per-request latent buffer); the MLA latent of every context token
+/// lives in the rank's host DRAM, which is where the pull lands it, so the
+/// receiver keeps it there as a per-token part of the host bytes per token.
+fn handoff_receiver_layout<D: SpeculativeUnifiedModel>(decode_model: &D) -> KvCacheLayout {
+    let layout = decode_model.kv_cache_layout();
+    match decode_model.kv_host_offload() {
+        Some(offload) => layout.with_part(crate::arch::kv_layout::KvCachePart::per_token(
+            crate::arch::glm52_vllm_nvfp4_dsa_moe::MLA_LATENT_PART,
+            offload.host_bytes_per_token,
+        )),
+        None => layout,
+    }
+}
+
+/// What [`build_pipeline_prefill`] resolved before building the models: the
+/// deployment, both groups and both pools' worker configs.
+struct PipelinePdSide<'a> {
+    cfg: &'a PdConfig,
+    pg: &'a GroupSpec<IterArchSel, IterWorkerSel>,
+    dg: &'a GroupSpec<IterArchSel, IterWorkerSel>,
+    bridge: &'a PerfApiBridge,
+    store: SharedRequests,
+    prefill_wc: WorkerConfig,
+    decode_wc: WorkerConfig,
+}
+
+/// A built prefill pipeline, independent of its arch: the stage models and
+/// the caches the hand-off and the host tiers are sized by.
+struct BuiltPipeline<S> {
+    stages: Vec<Arc<S>>,
+    stage_layouts: Vec<KvCacheLayout>,
+    kv_cache_layout: KvCacheLayout,
+    kv_shares: crate::arch::kv_layout::PipelineKvShares,
+    activation_bytes_per_token: u64,
+}
+
+/// Check the hand-off layouts, then wire the prefill pipelines, the decode
+/// pool and the network into a [`PpPdFlow`]. Shared by every pipeline
+/// prefill / speculative decode arch pair.
+fn finish_pipeline_prefill<S, D>(
+    side: PipelinePdSide<'_>,
+    pipeline: BuiltPipeline<S>,
+    decode_model: Arc<D>,
+) -> anyhow::Result<Box<dyn Flow>>
+where
+    S: IterwiseUnifiedModel + 'static,
+    D: SpeculativeUnifiedModel + 'static,
+{
+    let PipelinePdSide {
+        cfg,
+        pg,
+        dg,
+        bridge,
+        store,
+        prefill_wc,
+        decode_wc,
+    } = side;
     // What crosses the wire is the stages' own cache; the decode must keep the
     // same per-token bytes and every state sent.
-    let stage_layouts: Vec<KvCacheLayout> = pipeline.stage_kv_cache_layouts().cloned().collect();
-    let receiver = decode_model.kv_cache_layout();
-    let check = check_handoff_layouts(&stage_layouts, &receiver)
+    let stage_layouts = &pipeline.stage_layouts;
+    let receiver = handoff_receiver_layout(decode_model.as_ref());
+    let check = check_handoff_layouts(stage_layouts, &receiver)
         .context("pd: the prefill pipeline's KV does not fit the decode layout")?;
     tracing::info!(
         "pd hand-off: {} B per context token on both sides; {} B of per-request state \
@@ -482,16 +623,16 @@ fn build_pipeline_prefill(
     );
 
     let layout = PipelineLayout {
-        depth: pipeline.pp_size(),
-        activation_bytes_per_token: pipeline.activation_bytes_per_token(),
+        depth: pipeline.stages.len() as u16,
+        activation_bytes_per_token: pipeline.activation_bytes_per_token,
         tier_bytes: super::pp::tier_bytes(
             stage_layouts.iter().map(TierBytes::of_layout).collect(),
-            &pipeline.pipeline_kv_shares().unique,
+            &pipeline.kv_shares.unique,
             &prefill_wc,
         )?,
     };
-    let kv_cache_layout = pipeline.pipeline_kv_cache_layout();
-    let kv_shares = pipeline.pipeline_kv_shares();
+    let kv_cache_layout = pipeline.kv_cache_layout;
+    let kv_shares = pipeline.kv_shares;
     // Each stage is one GPU; the prefill pipelines' GPUs come first.
     let gpus = usize::from(pg.replicas) * usize::from(layout.depth)
         + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
@@ -511,6 +652,7 @@ fn build_pipeline_prefill(
     };
     let decode_cfg = pool_cfg(PD_DECODE_POOL, dg.replicas, cfg.pools.decode.placement)?;
     let log_dir: Option<PathBuf> = Some(cfg.io.log_dir.clone());
+    let shared_pool = prefill_wc.shared_dram_pool.clone();
     let decode_factory: UnifiedWorkerFactory<_, PdSpeculativeDecodeWorker<_>> =
         UnifiedWorkerFactory::new(
             decode_model,
@@ -521,7 +663,7 @@ fn build_pipeline_prefill(
             DECODE_POOL_TAG,
             build_pd_speculative_decode_worker as WorkerBuildFn<_, _>,
         );
-    let stages = pipeline.stages();
+    let stages = pipeline.stages;
     let flow = PpPdFlow::new(
         std::rc::Rc::clone(&store),
         &prefill_cfg,

@@ -2455,6 +2455,49 @@ mod tests {
     }
 
     #[test]
+    fn a_delta_writeback_sends_only_the_tokens_the_head_lacks() {
+        // `a_written_back_round_is_the_next_rounds_prefix` with a full and a
+        // delta payload. The head retained the 50-token prompt, so the delta
+        // sends 4 of the 54 tokens (8 B per stage, not 108) and lands
+        // sooner; either way round 1 hits all 54.
+        let run = |delta: bool| {
+            let store = shared_with(&[(0, 50, 5), (1, 4, 5)]);
+            as_session(&store, 0, 7, 0, 0.0);
+            as_session(&store, 1, 7, 55, 60.0);
+            let config = WorkerConfig {
+                pd_writeback_delta: delta,
+                ..pd_head_config()
+            };
+            let (mut worker, groups, decode) = writeback_head(Rc::clone(&store), config, false);
+            let mut events = Vec::new();
+            first_round_pulled(&mut worker, &mut events);
+            worker.enqueue(writeback(0, 54, &groups, decode, 40.0));
+            run_until(
+                &mut worker,
+                Time::from_ms(40.0),
+                Time::from_ms(59.0),
+                &mut events,
+            );
+            let landed = writebacks_landed(&events);
+            assert_eq!(landed.len(), 1);
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+            run_until(
+                &mut worker,
+                Time::from_ms(60.0),
+                Time::from_ms(90.0),
+                &mut events,
+            );
+            assert_eq!(hit_tokens(&store, 1), Some(54));
+            landed[0].1 - Time::from_ms(40.0)
+        };
+        let full = run(false);
+        let delta = run(true);
+        assert!(delta < full, "delta {delta:?} vs full {full:?}");
+        let ratio = delta.as_ms() / full.as_ms();
+        assert!((ratio - 8.0 / 108.0).abs() < 0.02, "ratio {ratio}");
+    }
+
+    #[test]
     fn a_writeback_waits_while_held_hand_offs_leave_no_room() {
         // Round 0 retained, then a 100-token prompt pushes it out and stays
         // held: the 54-token write-back (100 + 54 > 120) waits, and the

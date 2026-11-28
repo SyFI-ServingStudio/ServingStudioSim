@@ -53,6 +53,19 @@
 //! can hold leaves the older copies in place. The next round is served by
 //! the normal tier read, as any DRAM-resident prefix.
 //!
+//! Delta payload ([`PdHandoff::with_delta_payload`], `writeback_payload:
+//! delta`). A cache that only appends per-token KV (MLA latent + indexer, no
+//! recurrent state) already sits on this head up to the session's resident
+//! copy (the prompt `pd_release: retain` kept, or a host tier's entry), so a
+//! sticky write-back sends only the tokens past that copy
+//! (`HandoffKv::session_resident_tokens` when it starts) plus the per-request
+//! state ([`StageHandoffBytes::delta_bytes_at`]); with nothing resident it
+//! sends the whole context. Only the bytes on the wire change: the landing
+//! still makes the whole round the session's copy (HBM's retained prefix, or
+//! the DRAM tier's entry), as if the head stitched its resident prefix to the
+//! delta. That stitch (an HBM or SSD prefix copied into the DRAM entry) is
+//! not priced; tier writes are free anyway.
+//!
 //! With a shared DRAM pool ([`PdHandoff::with_pool_writeback`],
 //! `writeback_target: shared-pool`) the round goes to the pool instead, still
 //! through the head that prefilled it, which keeps the session's latest
@@ -185,6 +198,9 @@ struct PdWriteback {
     /// and the context's tokens.
     in_flight: HashMap<RequestId, (WorkerId, u32, u64)>,
     landing: Landing,
+    /// Send only the tokens this head does not still hold
+    /// (`writeback_payload: delta`; module docs).
+    delta: bool,
 }
 
 /// Where [`PdWriteback`] lands a round.
@@ -257,6 +273,7 @@ impl PdHandoff {
             waiting: VecDeque::new(),
             in_flight: HashMap::new(),
             landing: Landing::Hbm,
+            delta: false,
         });
         self
     }
@@ -268,6 +285,23 @@ impl PdHandoff {
         let mut this = self.with_writeback(cluster);
         this.writeback.as_mut().unwrap().landing = Landing::Dram;
         this
+    }
+
+    /// Send only the context this head does not still hold
+    /// (`writeback_payload: delta`): a sticky write-back's slices shrink to
+    /// the tokens past the session's longest resident copy here (module
+    /// docs). Needs a sticky write-back (HBM or DRAM landing).
+    pub(crate) fn with_delta_payload(mut self) -> Self {
+        let writeback = self
+            .writeback
+            .as_mut()
+            .expect("a delta payload trims a write-back");
+        assert!(
+            writeback.landing != Landing::Pool,
+            "a delta payload trims a sticky write-back, not a pool write-back"
+        );
+        writeback.delta = true;
+        self
     }
 
     /// Take each finished session round's context into the shared DRAM pool,
@@ -429,7 +463,17 @@ impl PdHandoff {
                     let (front, _) = writeback.waiting.pop_front().unwrap();
                     let (round, partition) = round.expect("a write-back with room has a round");
                     writeback.rounds.remove(&front.req);
-                    let stage_bytes = self.stage_bytes.bytes_at(front.kv_tokens);
+                    let stage_bytes = match writeback.delta {
+                        false => self.stage_bytes.bytes_at(front.kv_tokens),
+                        true => {
+                            let resident = kv_store.session_resident_tokens(
+                                partition,
+                                round.session_id(),
+                                front.kv_tokens,
+                            );
+                            self.stage_bytes.delta_bytes_at(front.kv_tokens, resident)
+                        }
+                    };
                     assert_eq!(
                         stage_bytes.len(),
                         front.stage_groups.len(),

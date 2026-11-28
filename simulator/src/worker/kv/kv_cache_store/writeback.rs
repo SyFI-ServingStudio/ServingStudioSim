@@ -92,6 +92,23 @@ impl KvCacheStore {
         }
     }
 
+    /// See `HandoffKv::session_resident_tokens`.
+    pub(crate) fn session_resident_tokens(
+        &self,
+        partition: PartitionId,
+        session_id: u32,
+        limit: u64,
+    ) -> u64 {
+        let slot = slot_of(self.group_cache, partition);
+        let hbm = self.prefix_caches[slot].entry_tokens(session_id);
+        let tier = self
+            .tier_chains
+            .get(slot)
+            .and_then(|chain| chain.lookup(session_id, limit))
+            .map_or(0, |hit| hit.tokens);
+        hbm.max(tier).min(limit)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_writeback(
         &mut self,
@@ -236,7 +253,12 @@ impl KvCacheStore {
     /// The session's round-end states at positions in `1..=limit` that HBM's
     /// retained copy and the host tiers' copies keep, ascending, one per
     /// position.
-    fn lineage_within(&self, partition: PartitionId, session_id: u32, limit: u64) -> Vec<RoundState> {
+    fn lineage_within(
+        &self,
+        partition: PartitionId,
+        session_id: u32,
+        limit: u64,
+    ) -> Vec<RoundState> {
         let slot = slot_of(self.group_cache, partition);
         let mut lineage = self.prefix_caches[slot].states_within(session_id, limit);
         if let Some(chain) = self.tier_chains.get(slot) {
@@ -642,6 +664,22 @@ mod tests {
             kv_store.tier_chains[0].lookup(7, 45).map(|hit| hit.tier),
             Some(0)
         );
+    }
+
+    #[test]
+    fn the_resident_tokens_are_the_longest_copy_in_hbm_or_a_tier() {
+        let mut kv_store = victim_store(200, 100, 1000);
+        // Nothing of session 7 yet.
+        assert_eq!(kv_store.session_resident_tokens(0, 7, 1_000), 0);
+        // The pull retains the 40-token prompt in HBM.
+        let round = hand_off(&mut kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        assert_eq!(kv_store.session_resident_tokens(0, 7, 1_000), 40);
+        assert_eq!(kv_store.session_resident_tokens(0, 7, 30), 30);
+        // A 44-token round landed in DRAM supersedes it.
+        land_in_dram(&mut kv_store, 0, round, 44, true);
+        assert_eq!(kv_store.session_resident_tokens(0, 7, 1_000), 44);
+        assert_eq!(kv_store.session_resident_tokens(0, 8, 1_000), 0);
     }
 
     #[test]

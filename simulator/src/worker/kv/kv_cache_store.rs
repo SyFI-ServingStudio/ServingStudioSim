@@ -315,6 +315,10 @@ impl HandoffKv for KvCacheStore {
         KvCacheStore::has_writeback_room(self, partition, tokens)
     }
 
+    fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
+        KvCacheStore::session_resident_tokens(self, partition, session_id, limit)
+    }
+
     fn committed_kv_units(&self, partition: PartitionId) -> u64 {
         KvCacheStore::committed_kv_units(self, partition)
     }

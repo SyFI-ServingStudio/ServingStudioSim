@@ -62,6 +62,32 @@ impl StageHandoffBytes {
             })
             .collect()
     }
+
+    /// The bytes each stage sends for a context of `context_tokens` of which
+    /// the receiver already holds the first `resident_tokens`: each part's
+    /// growth past the resident tokens, plus its per-request bytes (a part's
+    /// bytes at zero context). With nothing resident, [`Self::bytes_at`].
+    /// Exact for per-token parts; a sliding-window part sends what its
+    /// window grew by, not the window's turnover.
+    pub fn delta_bytes_at(&self, context_tokens: u64, resident_tokens: u64) -> Rc<[u64]> {
+        let resident = resident_tokens.min(context_tokens);
+        if resident == 0 {
+            return self.bytes_at(context_tokens);
+        }
+        self.stages
+            .iter()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .map(|part| {
+                        part.one_copy_bytes_at(context_tokens)
+                            .saturating_sub(part.one_copy_bytes_at(resident))
+                            + part.one_copy_bytes_at(0)
+                    })
+                    .sum()
+            })
+            .collect()
+    }
 }
 
 /// How a prefill pipeline's handed-off state compares with the decode rank
@@ -192,6 +218,22 @@ mod tests {
                 .map(|p| p.one_copy_bytes_at(100))
                 .sum::<u64>()
         );
+    }
+
+    #[test]
+    fn a_delta_sends_the_growth_past_the_resident_tokens_and_the_state() {
+        let stages = [stage(1_024, 300), stage(512, 200)];
+        let bytes = StageHandoffBytes::of_stages(&stages);
+        // Nothing resident: the whole context.
+        assert_eq!(bytes.delta_bytes_at(100, 0), bytes.bytes_at(100));
+        // 60 of 100 tokens resident: 40 tokens, 25 - 15 indexer rows, one state.
+        assert_eq!(
+            &*bytes.delta_bytes_at(100, 60),
+            &[40 * 1_024 + 10 * 256 + 300, 40 * 512 + 10 * 128 + 200][..]
+        );
+        // All resident (or more): the state alone.
+        assert_eq!(&*bytes.delta_bytes_at(100, 100), &[300, 200][..]);
+        assert_eq!(&*bytes.delta_bytes_at(100, 150), &[300, 200][..]);
     }
 
     #[test]

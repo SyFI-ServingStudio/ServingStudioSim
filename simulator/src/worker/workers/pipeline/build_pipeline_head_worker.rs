@@ -199,6 +199,13 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         } else if config.pd_writeback {
             admission = admission.with_pd_writeback(cluster.clone());
         }
+        if config.pd_writeback_delta {
+            assert!(
+                config.pd_writeback && !config.pd_writeback_pool,
+                "a delta write-back trims a sticky write-back"
+            );
+            admission = admission.with_pd_delta_writeback();
+        }
         assert!(
             !config.pd_writeback_dram || (config.pd_writeback && !config.pd_writeback_pool),
             "a DRAM-landing write-back is a sticky write-back"

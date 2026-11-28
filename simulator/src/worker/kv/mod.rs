@@ -614,6 +614,10 @@ pub trait HandoffKv: IterWorkerKv {
     /// read); unstaged, when its hold fits, never when it exceeds the
     /// partition.
     fn has_writeback_room(&self, partition: PartitionId, tokens: u64) -> WritebackRoom;
+    /// Context tokens of `session_id`'s longest copy resident on
+    /// `partition` (HBM's retained prefix or a host tier's entry), at most
+    /// `limit`: what a delta write-back need not send.
+    fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64;
     /// The KV a PD prefill has committed to requests it has not released to
     /// the decode: its residents, its reservations (running prefills), its
     /// held hand-offs and its tier reads' holds. Not write-backs' holds,
