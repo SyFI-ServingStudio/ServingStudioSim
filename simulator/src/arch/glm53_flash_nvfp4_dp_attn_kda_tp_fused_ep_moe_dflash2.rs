@@ -32,7 +32,10 @@
 //!   up-projections as one batched GEMM.
 //! * **Expert exchange.** The fixed-pattern MNNVL exchange as measured:
 //!   quantized all-gather dispatch and reduce-scatter combine, each its own
-//!   launch, the dispatch quant separate.
+//!   launch, the dispatch quant separate. Or, with `expert_exchange:
+//!   mega_moe`, DeepGEMM's nvfp4 mega MoE in place of the exchange, the
+//!   routed experts and the shared expert (one launch per rank; see
+//!   [`crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe`]).
 //! * **Fused routed MoE.** The routed experts run FC1 and FC2 in one CuTe DSL
 //!   kernel (`cutedsl_routed_fused_fc1_fc2_sm100`), or FlashInfer's TRT-LLM
 //!   routed kernel at the few tokens where that is faster.
@@ -153,12 +156,20 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         cudagraph_capture_sizes,
         indexer_max_logits_mb,
         draft_tokens,
+        expert_exchange,
         dsa_context_parallel,
         layer_context_parallel,
     } = sel
     else {
         bail!("{sel:?} is not {ARCH_TAG}");
     };
+    ensure!(
+        matches!(
+            expert_exchange,
+            ExpertExchange::FixedPattern | ExpertExchange::MegaMoe
+        ),
+        "{ARCH_TAG}: expert_exchange is fixed_pattern or mega_moe, not {expert_exchange:?}"
+    );
     ensure!(
         *kda_tp_gpus >= 1 && ep_size % kda_tp_gpus == 0,
         "{ARCH_TAG}: kda_tp_gpus {kda_tp_gpus} must divide ep_size {ep_size}"
@@ -179,7 +190,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         draft_tokens: *draft_tokens,
         kda_state_dtype: KdaStateDtype::Bf16,
         kda_spec_verify: KdaSpecVerify::Recoverssm,
-        expert_exchange: ExpertExchange::FixedPattern,
+        expert_exchange: *expert_exchange,
         mhc_fused_saving_us: None,
         dsa_glue: DsaGluePricing::ForkLaunchList,
         dsa_hidden_gemm: DsaHiddenGemmMode::Fp32SplitStateWriter,

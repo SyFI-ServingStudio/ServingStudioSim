@@ -71,7 +71,7 @@ def test_slot_topk_realizes_the_histogram_with_distinct_slots(ep_size: int) -> N
         hot = rows.argmax()
         rows[(hot + 1) % slots] += rows[hot] - group
         rows[hot] = group
-    ids = runner.slot_topk(rows.tolist(), ep_size, num_tokens, top_k)
+    ids = np.stack(runner.slot_topk(rows.tolist(), [num_tokens] * ep_size, top_k))
     assert ids.shape == (ep_size, num_tokens, top_k)
     assert np.array_equal(np.bincount(ids.ravel(), minlength=slots), rows)
     flat = ids.reshape(-1, top_k)
@@ -91,6 +91,60 @@ def test_slot_topk_realizes_the_histogram_with_distinct_slots(ep_size: int) -> N
     runner._validate(**spec)
     with pytest.raises(ValueError, match="sum"):
         runner._validate(**{**spec, "per_slot_rows": [0] * slots})
+
+
+def test_ragged_ranks_split_the_group_histogram_by_their_token_counts() -> None:
+    """A skewed step must route exactly the group histogram from ranks holding
+    their own token counts; an idle rank sends nothing."""
+    import numpy as np
+
+    rank_tokens, top_k, slots = [64, 0, 5, 3], 4, 16
+    group = sum(rank_tokens)
+    rows = [group * top_k // slots] * slots
+    ids = runner.slot_topk(rows, rank_tokens, top_k)
+    assert [len(r) for r in ids] == rank_tokens
+    assert np.array_equal(np.bincount(np.concatenate(ids).ravel(), minlength=slots), rows)
+    spec = dict(
+        ep_size=4,
+        num_tokens=64,
+        hidden_size=4096,
+        intermediate_size=2048,
+        num_experts=slots,
+        num_shared_experts=1,
+        top_k=top_k,
+        per_slot_rows=rows,
+        per_rank_tokens=rank_tokens,
+    )
+    runner.validate_geometry(**spec)
+    # num_tokens names the busiest rank, first; an equal split has no list.
+    with pytest.raises(ValueError, match="start with num_tokens"):
+        runner.validate_geometry(**{**spec, "per_rank_tokens": [5, 64, 0, 3]})
+    with pytest.raises(ValueError, match="equal split"):
+        runner.validate_geometry(
+            **{**spec, "per_rank_tokens": [64] * 4, "per_slot_rows": [64] * slots}
+        )
+
+
+def test_nvfp4_backend_rejects_other_formats() -> None:
+    """The NVFP4 runner times only nvfp4_mega_moe with a bf16 shared expert."""
+    from profiling.runners.moe import mega_moe_nvfp4_deepgemm as nvfp4
+
+    spec = dict(
+        ep_size=8,
+        num_tokens=16,
+        hidden_size=4096,
+        intermediate_size=2048,
+        num_experts=288,
+        num_shared_experts=1,
+        top_k=8,
+        activation_dtype="nvfp4_e2m1",
+        weight_dtype="nvfp4_e2m1",
+        per_slot_rows=[16 * 8 * 8 // 288] * 288,
+    )
+    with pytest.raises(Exception, match="bf16"):
+        nvfp4._validate(**spec)
+    with pytest.raises(Exception, match="mxfp8_e4m3"):
+        runner._validate(**{**spec, "shared_dtype": "bf16"})
 
 
 def test_reference_routes_each_choice_to_its_slot() -> None:

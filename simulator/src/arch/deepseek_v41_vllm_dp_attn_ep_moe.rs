@@ -644,6 +644,10 @@ pub(crate) fn mega_ffn_config(
         0,
         "the shared expert must be whole experts of the routed width"
     );
+    let demand = match engine.prefill_chunk_tokens {
+        Some(chunk) => f.expert_demand.with_group_size(chunk),
+        None => f.expert_demand.clone(),
+    };
     Ok(DeepseekV41MegaMoeFfnDpEpWorkletConfig {
         ep_size: f.ep_size,
         hidden_size: f.hidden_size.clone(),
@@ -664,15 +668,12 @@ pub(crate) fn mega_ffn_config(
         layer_demands: layers
             .iter()
             .map(|&layer| {
-                let demand = match engine.prefill_chunk_tokens {
-                    Some(chunk) => f.expert_demand.with_group_size(chunk),
-                    None => f.expert_demand.clone(),
-                };
                 demand
                     .layer(layer as usize)
                     .map_err(|err| fit_failed(format!("mega MoE demand: {err:#}")))
             })
             .collect::<std::result::Result<_, _>>()?,
+        fold_demand: demand,
         placement: if engine.force_load_balance {
             SlotPlacement::ForcedBalance {
                 num_redundant: engine.num_redundant_experts,

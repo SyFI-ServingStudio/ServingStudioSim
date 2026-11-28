@@ -2424,6 +2424,7 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         indexer_max_logits_mb: *indexer_max_logits_mb,
         draft_tokens: *draft_tokens,
+        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange::FixedPattern,
         dsa_context_parallel: false,
         layer_context_parallel: false,
     };
