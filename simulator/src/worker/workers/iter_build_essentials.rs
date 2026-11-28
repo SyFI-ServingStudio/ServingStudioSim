@@ -125,18 +125,25 @@ pub(crate) fn kv_cache_store_with_retained_scale(
 }
 
 /// `kv_store` with a model's HiSparse host tier (`kv_host_offload`), the
-/// context tokens one KV partition's host memory holds; unchanged without one.
+/// context tokens one KV partition's host memory holds, and the bytes each
+/// GPU's prefix tiers store and read per token; unchanged without one.
 /// The GPU side -- what the GPU keeps of a token and the fixed device buffer
 /// per request -- is in the arch's `KvCacheLayout` and charged by its
 /// accounting. Only full-footprint admission checks a host tier, so any other
-/// admission is refused here rather than silently over-admitting.
+/// admission is refused here rather than silently over-admitting. Under a
+/// `load_once` prefill the store reserves each prefilling request's latent
+/// (`KvCacheStore::with_prefill_latent`) and the prefix tiers hold and move
+/// a token's latent beside what HBM keeps of it (`tier_bytes`, per GPU of a
+/// partition of `attn_shards` GPUs): the host copy a round's prefill reads.
 pub(crate) fn with_hisparse_host_tier(
     kv_store: KvCacheStore,
+    tier_bytes: TierBytes,
     offload: Option<crate::arch::contract::KvHostOffload>,
+    attn_shards: u16,
     config: &WorkerConfig,
-) -> KvCacheStore {
+) -> (KvCacheStore, TierBytes) {
     let Some(offload) = offload else {
-        return kv_store;
+        return (kv_store, tier_bytes);
     };
     assert!(
         matches!(
@@ -145,10 +152,20 @@ pub(crate) fn with_hisparse_host_tier(
         ),
         "a host-tier (HiSparse) KV cache supports only full-footprint KV admission"
     );
-    kv_store.with_host_tier(crate::worker::kv::HostKvTier::from_bytes(
-        offload.host_bytes_per_partition,
-        offload.host_bytes_per_token,
-    ))
+    let kv_store = kv_store
+        .with_host_tier(crate::worker::kv::HostKvTier::from_bytes(
+            offload.host_bytes_per_partition,
+            offload.host_bytes_per_token,
+        ))
+        .with_prefill_latent(offload.prefill_latent_bytes_per_token);
+    let tier_bytes = TierBytes {
+        per_token: tier_bytes.per_token
+            + offload
+                .prefill_latent_bytes_per_token
+                .div_ceil(u64::from(attn_shards.max(1))),
+        ..tier_bytes
+    };
+    (kv_store, tier_bytes)
 }
 
 /// `kv_store` with the config's host tiers behind each partition's prefix

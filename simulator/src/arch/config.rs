@@ -1171,6 +1171,15 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefetch_hidden: Option<f64>,
+        /// How a prefill chunk reads a host-resident prefix: `none`
+        /// (default), `union` or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
+        /// `union`'s selection union in top-k multiples (default 4).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill_union_factor: Option<f64>,
         /// `measured_allgather` (vLLM's quantized all-gather + reduce-scatter)
         /// or `mega_moe` (DeepGEMM nvfp4 mega MoE: dispatch, routed and shared
         /// experts and combine in one kernel; a what-if, vLLM runs GLM mega
@@ -1304,6 +1313,15 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefetch_hidden: Option<f64>,
+        /// How a prefill chunk reads a host-resident prefix: `none`
+        /// (default), `union` or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
+        /// `union`'s selection union in top-k multiples (default 4).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill_union_factor: Option<f64>,
         /// `measured_allgather` (vLLM's quantized all-gather + reduce-scatter)
         /// or `mega_moe` (DeepGEMM nvfp4 mega MoE: dispatch, routed and shared
         /// experts and combine in one kernel; a what-if, vLLM runs GLM mega
@@ -2387,6 +2405,8 @@ impl IterArchSel {
             hisparse_intra_step_overlap,
             hisparse_miss_table,
             hisparse_prefetch_hidden,
+            hisparse_prefill,
+            hisparse_prefill_union_factor,
             ..
         }
         | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
@@ -2399,6 +2419,8 @@ impl IterArchSel {
             hisparse_intra_step_overlap,
             hisparse_miss_table,
             hisparse_prefetch_hidden,
+            hisparse_prefill,
+            hisparse_prefill_union_factor,
             ..
         }) = self
         else {
@@ -2426,6 +2448,11 @@ impl IterArchSel {
             intra_step_overlap: hisparse_intra_step_overlap.unwrap_or(defaults.intra_step_overlap),
             miss_table,
             prefetch_hidden: *hisparse_prefetch_hidden,
+            prefill: crate::arch::hisparse::HisparsePrefill::parse(
+                hisparse_prefill.as_deref(),
+                *hisparse_prefill_union_factor,
+            )
+            .unwrap_or_else(|reason| panic!("{reason}")),
         }))
     }
 

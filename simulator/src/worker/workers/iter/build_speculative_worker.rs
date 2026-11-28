@@ -218,14 +218,15 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
             TierBytes::of_layout(&kv_cache_layout).per_gpu(num_attn_shards),
         ),
     };
-    let kv_store = with_hisparse_host_tier(kv_store, model.kv_host_offload(), config);
-    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
-    let kv_store = with_host_tiers(
+    let (kv_store, tier_bytes) = with_hisparse_host_tier(
         kv_store,
         tier_bytes,
+        model.kv_host_offload(),
+        num_attn_shards,
         config,
-        essentials.tiers_reports,
     );
+    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
+    let kv_store = with_host_tiers(kv_store, tier_bytes, config, essentials.tiers_reports);
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.

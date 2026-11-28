@@ -170,13 +170,14 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
-    let kv_store = with_hisparse_host_tier(kv_store, model.kv_host_offload(), &config);
-    let kv_store = with_host_tiers(
+    let (kv_store, tier_bytes) = with_hisparse_host_tier(
         kv_store,
         TierBytes::of_layout(&kv_cache_layout).per_gpu(model.num_attn_shards()),
+        model.kv_host_offload(),
+        model.num_attn_shards(),
         &config,
-        essentials.tiers_reports,
     );
+    let kv_store = with_host_tiers(kv_store, tier_bytes, &config, essentials.tiers_reports);
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     let admission = ChunkedPrefillAdmission::new(
         (0..num_partitions)

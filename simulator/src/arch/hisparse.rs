@@ -38,7 +38,19 @@
 //!   device -> host backup of the step's new tokens is asynchronous and not
 //!   billed.
 //!
-//! Prefill chunks are not charged any IO: HiSparse is a decode-side mechanism.
+//! * **Prefill** ([`HisparsePrefill`], `hisparse_prefill`): how a prefill
+//!   chunk reads a prefix whose latent is on the host.
+//!   - `none` (default): no IO, the PD-prefill view (a prefill server keeps
+//!     its prefix on the GPU, and the decode lane's folded trace presents
+//!     its whole context as a 1-token chunk's prefix).
+//!   - `union`: per chunk, the selection union `min(prefix, top_k * factor)`
+//!     through the decode miss curve; a cheap code option, not calibrated.
+//!   - `load_once` (a colocated server): at the round's first chunk the
+//!     prefix latent is copied host -> GPU once and stays GPU resident until
+//!     the round's prefill finishes. The model charges nothing per chunk; the
+//!     worker's KV store reserves the full-context latent at admission
+//!     ([`KvHostOffload::prefill_latent_bytes_per_token`]) and moves it on
+//!     the host tiers' read channel.
 //!
 //! ## Calibration caveat
 //!
@@ -95,6 +107,35 @@ const fn default_half() -> f64 {
     0.5
 }
 
+/// How a prefill chunk reads a host-resident prefix (module doc).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum HisparsePrefill {
+    #[default]
+    None,
+    /// Per-chunk selection union `min(prefix, top_k * factor)`.
+    Union { factor: f64 },
+    /// The prefix latent copied once per round and held until its prefill
+    /// ends (the KV store's charge).
+    LoadOnce,
+}
+
+impl HisparsePrefill {
+    /// Parse `hisparse_prefill` (`none` | `union` | `load_once`) with the
+    /// union factor (default 4).
+    pub fn parse(mode: Option<&str>, union_factor: Option<f64>) -> Result<Self, String> {
+        match mode.unwrap_or("none") {
+            "none" => Ok(Self::None),
+            "union" => Ok(Self::Union {
+                factor: union_factor.unwrap_or(4.0),
+            }),
+            "load_once" => Ok(Self::LoadOnce),
+            other => Err(format!(
+                "hisparse_prefill must be none, union or load_once, got {other}"
+            )),
+        }
+    }
+}
+
 /// HiSparse parameters, from the arch's `hisparse_*` params
 /// (`IterArchSel::hisparse`). Absent: the cache is GPU resident.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +161,8 @@ pub struct HisparseConfig {
     /// prefetch hides. `Some` (table only) replaces `exposed_io_fraction` by
     /// `1 - prefetch_hidden * prefetchable_fraction` per request.
     pub prefetch_hidden: Option<f64>,
+    /// How prefill chunks read a host-resident prefix.
+    pub prefill: HisparsePrefill,
 }
 
 impl Default for HisparseConfig {
@@ -134,6 +177,7 @@ impl Default for HisparseConfig {
             intra_step_overlap: default_half(),
             miss_table: None,
             prefetch_hidden: None,
+            prefill: HisparsePrefill::None,
         }
     }
 }
@@ -274,8 +318,10 @@ pub struct HisparseRankStep {
     pub offloaded_requests: u32,
     /// Sum of the decode requests' KV lengths (the host tier's occupancy).
     pub context_tokens: u64,
-    /// Misses per layer, summed over the rank's requests.
+    /// Misses per layer, summed over the rank's requests (decode and prefill).
     pub misses_per_layer: f64,
+    /// The prefill chunks' share of `misses_per_layer`.
+    pub prefill_misses_per_layer: f64,
     /// Host -> device bytes over all layers.
     pub io_bytes: f64,
     /// Exposed copy time added to the step.
@@ -314,6 +360,21 @@ impl HisparseConfig {
         miss_fraction(f64::from(self.buffer_tokens) / union) * union
     }
 
+    /// Host -> device misses per layer for one prefill chunk of `append` rows
+    /// over `prefix` cached tokens. Only `union` charges here: zero when the
+    /// prefix fits the buffer, else the decode miss curve over
+    /// `min(prefix, top_k * factor)`.
+    pub fn prefill_misses_per_layer(&self, prefix: u32, append: u32) -> f64 {
+        let HisparsePrefill::Union { factor } = self.prefill else {
+            return 0.0;
+        };
+        if prefix <= self.buffer_tokens || append == 0 {
+            return 0.0;
+        }
+        let union = (f64::from(self.top_k) * factor).min(f64::from(prefix));
+        miss_fraction(f64::from(self.buffer_tokens) / union) * union
+    }
+
     /// Reject a config no step or capacity can be priced from: a zero buffer
     /// or top-k, a non-positive bandwidth or host DRAM, or a fraction outside
     /// `0..=1`.
@@ -326,6 +387,7 @@ impl HisparseConfig {
             || !unit(self.exposed_io_fraction)
             || !unit(self.intra_step_overlap)
             || self.prefetch_hidden.is_some_and(|h| !unit(h))
+            || matches!(self.prefill, HisparsePrefill::Union { factor } if !(factor >= 1.0))
         {
             return Err(format!("invalid hisparse config {self:?}"));
         }
@@ -374,16 +436,22 @@ impl HisparseConfig {
                 + extra_device_bytes_per_request,
             host_bytes_per_token: latent_bytes_per_token,
             host_bytes_per_partition: (host_bytes_per_gpu * f64::from(gpus_per_partition)) as u64,
+            prefill_latent_bytes_per_token: match self.prefill {
+                HisparsePrefill::LoadOnce => latent_bytes_per_token,
+                HisparsePrefill::None | HisparsePrefill::Union { .. } => 0,
+            },
         }
     }
 
     /// One rank's step: `decode_kv_lens` are its decode requests' KV lengths,
-    /// `width` the query rows each presents, `latent_bytes_per_layer_token` and
-    /// `layers` the latent cache shape.
+    /// `width` the query rows each presents, `prefill_chunks` its `(prefix,
+    /// append)` prefill chunks, `latent_bytes_per_layer_token` and `layers`
+    /// the latent cache shape.
     pub fn rank_step(
         &self,
         decode_kv_lens: &[u32],
         width: u32,
+        prefill_chunks: &[(u32, u32)],
         latent_bytes_per_layer_token: u64,
         layers: u32,
     ) -> HisparseRankStep {
@@ -406,6 +474,10 @@ impl HisparseConfig {
             }
         }
         // Kept in this operation order so the analytic path stays bit-identical.
+        for &(prefix, append) in prefill_chunks {
+            step.prefill_misses_per_layer += self.prefill_misses_per_layer(prefix, append);
+        }
+        step.misses_per_layer += step.prefill_misses_per_layer;
         step.io_bytes =
             step.misses_per_layer * latent_bytes_per_layer_token as f64 * f64::from(layers);
         let exposed_bytes = match self.prefetch_hidden {
@@ -593,7 +665,7 @@ mod tests {
     #[test]
     fn a_rank_step_sums_misses_and_bills_the_exposed_share() {
         let config = HisparseConfig::default();
-        let step = config.rank_step(&[100_000, 1_000, 200_000], 1, 576, 78);
+        let step = config.rank_step(&[100_000, 1_000, 200_000], 1, &[], 576, 78);
         assert_eq!(step.decode_requests, 3);
         assert_eq!(step.offloaded_requests, 2);
         assert_eq!(step.context_tokens, 301_000);
@@ -602,7 +674,7 @@ mod tests {
         assert!(close(step.io_bytes, bytes));
         assert!(close(step.exposed_ms, 0.5 * bytes / 50e9 * 1e3));
         assert_eq!(
-            config.rank_step(&[], 8, 576, 78),
+            config.rank_step(&[], 8, &[], 576, 78),
             HisparseRankStep::default()
         );
     }
@@ -652,15 +724,15 @@ mod tests {
     #[test]
     fn a_table_rank_step_bills_the_unprefetched_share() {
         // Without prefetch_hidden the old exposed fraction applies.
-        let step = with_table(None).rank_step(&[100_000, 1_000], 8, 576, 78);
+        let step = with_table(None).rank_step(&[100_000, 1_000], 8, &[], 576, 78);
         assert_eq!(step.offloaded_requests, 1);
         assert!(close(step.misses_per_layer, 900.0));
         assert!(close(step.io_bytes, 900.0 * 576.0 * 78.0));
         assert!(close(step.exposed_ms, 0.5 * step.io_bytes / 50e9 * 1e3));
         // Fully hidden prefetch exposes only the leader layers' 20%.
-        let step = with_table(Some(1.0)).rank_step(&[100_000], 8, 576, 78);
+        let step = with_table(Some(1.0)).rank_step(&[100_000], 8, &[], 576, 78);
         assert!(close(step.exposed_ms, 0.2 * step.io_bytes / 50e9 * 1e3));
-        let step = with_table(Some(0.0)).rank_step(&[100_000], 8, 576, 78);
+        let step = with_table(Some(0.0)).rank_step(&[100_000], 8, &[], 576, 78);
         assert!(close(step.exposed_ms, step.io_bytes / 50e9 * 1e3));
     }
 
@@ -695,5 +767,60 @@ mod tests {
         let table = MissTable::load(path).unwrap();
         assert_eq!(table.top_k, 2048);
         assert!(table.buffer(49_152).is_some());
+    }
+
+    #[test]
+    fn only_union_prefill_charges_per_chunk() {
+        let at = |prefill| HisparseConfig {
+            buffer_tokens: 49_152,
+            prefill,
+            ..HisparseConfig::default()
+        };
+        // none and load_once charge no chunk IO in the model.
+        for prefill in [HisparsePrefill::None, HisparsePrefill::LoadOnce] {
+            assert_eq!(at(prefill).prefill_misses_per_layer(200_000, 2048), 0.0);
+        }
+        let union4 = at(HisparsePrefill::Union { factor: 4.0 });
+        // A prefix that fits the buffer, or no prefix, never misses.
+        assert_eq!(union4.prefill_misses_per_layer(49_152, 8192), 0.0);
+        assert_eq!(union4.prefill_misses_per_layer(0, 8192), 0.0);
+        // U = 2048 * 4 = 8192, r = 6 > 4: clamped at 0.067.
+        assert!(close(
+            union4.prefill_misses_per_layer(200_000, 2048),
+            0.067 * 8192.0
+        ));
+        // Factor 16: U = 32768, r = 1.5, log-log between (1, .30) and (2, .134).
+        let union16 = at(HisparsePrefill::Union { factor: 16.0 });
+        let f = (0.30_f64.ln() + 1.5_f64.log2() * (0.134_f64 / 0.30).ln()).exp();
+        assert!(close(
+            union16.prefill_misses_per_layer(200_000, 2048),
+            f * 32768.0
+        ));
+        // A step adds the chunk's misses to the decode ones.
+        let step = union4.rank_step(&[100_000], 4, &[(200_000, 2048)], 576, 78);
+        let decode = union4.misses_per_layer(100_000, 4);
+        assert!(close(step.prefill_misses_per_layer, 0.067 * 8192.0));
+        assert!(close(
+            step.misses_per_layer,
+            decode + step.prefill_misses_per_layer
+        ));
+        assert!(close(step.io_bytes, step.misses_per_layer * 576.0 * 78.0));
+    }
+
+    #[test]
+    fn load_once_declares_the_latent_the_store_reserves() {
+        let load_once = HisparseConfig {
+            prefill: HisparsePrefill::LoadOnce,
+            ..HisparseConfig::default()
+        };
+        let offload = load_once.kv_host_offload(44_928, 0, 8, 1);
+        assert_eq!(offload.prefill_latent_bytes_per_token, 44_928);
+        let none = HisparseConfig::default().kv_host_offload(44_928, 0, 8, 1);
+        assert_eq!(none.prefill_latent_bytes_per_token, 0);
+        assert_eq!(
+            HisparsePrefill::parse(Some("union"), None),
+            Ok(HisparsePrefill::Union { factor: 4.0 })
+        );
+        assert!(HisparsePrefill::parse(Some("bogus"), None).is_err());
     }
 }
