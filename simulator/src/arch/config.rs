@@ -391,6 +391,10 @@ const fn default_kda_tp_gpus() -> u16 {
     1
 }
 
+const fn default_rank_token_budget() -> u32 {
+    8192
+}
+
 /// The KDA-TP design's one-node EP group.
 const KDA_TP_FUSED_EXPERT_EXCHANGES: [&str; 2] = ["fixed_pattern", "mega_moe"];
 
@@ -1597,6 +1601,15 @@ pub enum IterArchSel {
         #[serde(default = "default_kda_tp_gpus")]
         #[param(default = 1, cache_key)]
         kda_tp_gpus: u16,
+        /// Most tokens one DP rank runs in a step (the worker's
+        /// `max_batch_tokens`): the top of the per-rank token grids the MoE
+        /// exchange, the mega MoE and the KDA group gather are priced on. A
+        /// step above it is priced at this edge, so set it to the worker's
+        /// `max_batch_tokens` when that is larger. Default 8192 (vLLM's
+        /// `max_num_batched_tokens`).
+        #[serde(default = "default_rank_token_budget")]
+        #[param(default = 8192, cache_key)]
+        rank_token_budget: u32,
         /// Each KDA layer's two low-rank gate up-projections (`f_b`, `g_b`) as
         /// one batched GEMM. Not a vLLM path.
         #[serde(default)]
@@ -1787,6 +1800,15 @@ pub enum IterArchSel {
         /// divide `ep_size`; the fastest group size depends on the load.
         #[param(cache_key)]
         kda_tp_gpus: u16,
+        /// Most tokens one DP rank runs in a step (the worker's
+        /// `max_batch_tokens`): the top of the per-rank token grids the MoE
+        /// exchange, the mega MoE and the KDA group gather are priced on. A
+        /// step above it is priced at this edge, so set it to the worker's
+        /// `max_batch_tokens` when that is larger. Default 8192 (vLLM's
+        /// `max_num_batched_tokens`).
+        #[serde(default = "default_rank_token_budget")]
+        #[param(default = 8192, cache_key)]
+        rank_token_budget: u32,
         #[serde(default = "default_glm53_flash_max_model_len")]
         #[param(default = 8192, cache_key)]
         max_model_len: u32,
