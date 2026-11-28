@@ -199,16 +199,25 @@ impl FreshReads {
     /// Put the candidates passed over this pass back at the front of the
     /// queues they came from, in their order, after the pending requests a
     /// hits-only pass went past. A landed one, whose context HBM evicted
-    /// again, goes back to the pending order.
+    /// again, goes back to the pending order -- or, under a force-schedule
+    /// bound, to the front of the overdue queue: its arrival left the bound's
+    /// tracking when its read took it out of the queue, so back in the
+    /// pending order a shortest-first order could pass it over for good
+    /// (each pass re-reading it) and nothing would ever make it overdue.
     pub(super) fn return_passed_over<P: PendingOrderPolicy>(
         policy: &mut Deadline<P>,
         policy_context: &mut P::Context,
         passed_over: Vec<(FreshSource, AdmissionCandidate)>,
     ) {
         policy.restore_set_aside(policy_context);
+        let landed_to = if policy.has_bound() {
+            Queued::Overdue { hit: false }
+        } else {
+            Queued::Pending
+        };
         for (source, candidate) in passed_over.into_iter().rev() {
             let queued = match source {
-                FreshSource::Landed => Queued::Pending,
+                FreshSource::Landed => landed_to,
                 FreshSource::Queued(queued) => queued,
             };
             policy.return_head(candidate, queued, policy_context);
@@ -409,5 +418,49 @@ impl FreshReads {
                 !(hbm > 0 && victim_tier)
                     && kv_store.reusable_prefix_tokens(partition, fresh, session_input) > hbm
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::SessionInput;
+    use crate::worker::admission::policy::{EnqueueSequence, JobSize, ShortestJobFirst};
+
+    /// Catches a landed request whose context HBM evicted again going back
+    /// to a shortest-first order untracked: no bound could then make it
+    /// overdue, and shorter requests would pass it for good.
+    #[test]
+    fn a_re_read_request_returns_overdue_under_a_bound_and_pending_without() {
+        let freeze = |sequence: &mut EnqueueSequence, id: u32, tokens: u32| {
+            sequence.freeze(
+                RequestId(id),
+                tokens,
+                1,
+                SessionInput::Standalone,
+                Time::ZERO,
+                0,
+            )
+        };
+        for bound in [true, false] {
+            let mut sequence = EnqueueSequence::default();
+            let inner = ShortestJobFirst::by(JobSize::PrefillTokens);
+            let mut deadline = if bound {
+                Deadline::new(inner).with_bound(Time::from_ms(60_000.0))
+            } else {
+                Deadline::new(inner)
+            };
+            let long = freeze(&mut sequence, 0, 9_000);
+            let short = freeze(&mut sequence, 1, 20);
+            deadline.push_arrived(short, Time::from_ms(10.0), &mut ());
+            FreshReads::return_passed_over(
+                &mut deadline,
+                &mut (),
+                vec![(FreshSource::Landed, long)],
+            );
+            let head = deadline.peek().map(|candidate| candidate.request_id);
+            assert_eq!(head, Some(RequestId(if bound { 0 } else { 1 })));
+            assert_eq!(deadline.head_is_overdue(), bound);
+        }
     }
 }
