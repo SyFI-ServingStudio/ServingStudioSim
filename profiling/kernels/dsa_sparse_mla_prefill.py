@@ -79,10 +79,11 @@ DOC = KernelDoc(
         "flashinfer_trtllm_fp8's output check covers shape and finiteness only. "
         "vllm_flashmla_upconvert_bf16 checks sampled workspace rows against a Torch"
         " dequantization and sampled query rows against Torch softmax attention.",
-        "vllm_flashmla_upconvert_bf16 runs as one workspace chunk; vLLM splits a "
-        "step whose prefill contexts sum past factor·max_model_len (factor 5, or 2 "
-        "past 256k) into more chunks. Its query is BF16, not FP8, and its "
-        "fp8_ds_mla cache row is 656 bytes, not 576; neither the query-quant slot "
+        "vllm_flashmla_upconvert_bf16 splits requests into chunks of at most "
+        "2,097,152 summed context rows, vLLM's workspace (factor 2 x max_model_len)"
+        " at max_model_len 1M; a deployment with a smaller max_model_len has a "
+        "smaller workspace (5 x up to 256k) and so more chunks. Its query is BF16, "
+        "not FP8, and its fp8_ds_mla cache row is 656 bytes, not 576; neither the query-quant slot "
         "nor KV capacity changes with the backend.",
         "TFLOPS counts only valid slots; masked selected_k slots take time but do "
         "no attention work. GB/s includes 8 bytes per query head for outputs this "

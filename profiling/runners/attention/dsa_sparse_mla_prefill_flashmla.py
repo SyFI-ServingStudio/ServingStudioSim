@@ -63,6 +63,12 @@ _ROW_BYTES = _NOPE_BYTES + 4 * _NUM_SCALES + 2 * _ROPE_DIM
 # selected rows carry different values).
 _TEMPLATE_ROWS = 257
 _FILL_ROWS = 1 << 22
+# vLLM's prefill workspace: sparse_mla_prefill_workspace_factor x max_model_len
+# rows (factor 2 past 256k, else 5). The kind carries no max_model_len, so this
+# is the GLM-5.2 deployments' 2 x 1,048,576; a step whose prefill contexts sum
+# past it runs as more gather + FlashMLA launches. Without it a 64-request
+# 1M-context cell (64M rows) hits a device-side assert.
+_WORKSPACE_ROWS = 2 * 1_048_576
 _ATOL = 8e-4
 _RTOL = 3.01 / 128
 
@@ -137,7 +143,46 @@ def _request_blocks(context: int) -> int:
     return -(-context // _BLOCK_SIZE)
 
 
-def _build_operands(torch: Any, shape: _Shape, *, softmax_scale: float, device: Any) -> _Operands:
+def _chunks(shape: _Shape) -> tuple[_Shape, ...]:
+    """vLLM's `split_prefill_chunks`: consecutive requests whose contexts fit
+    one workspace of `_WORKSPACE_ROWS` rows share a gather + FlashMLA launch."""
+    chunks = []
+    start = 0
+    query_start = 0
+    while start < len(shape.pairs):
+        stop = start
+        rows = 0
+        while stop < len(shape.pairs) and (
+            stop == start or rows + shape.pairs[stop][1] <= _WORKSPACE_ROWS
+        ):
+            rows += shape.pairs[stop][1]
+            stop += 1
+        pairs = shape.pairs[start:stop]
+        queries = sum(query for query, _ in pairs)
+        chunks.append(
+            _Shape(
+                num_heads=shape.num_heads,
+                selected_k=shape.selected_k,
+                pairs=pairs,
+                valid_counts=shape.valid_counts[query_start : query_start + queries],
+                request_page_offsets=(),
+                num_pages=0,
+                index_distribution=shape.index_distribution,
+            )
+        )
+        start = stop
+        query_start += queries
+    return tuple(chunks)
+
+
+def _build_operands(
+    torch: Any,
+    shape: _Shape,
+    *,
+    softmax_scale: float,
+    device: Any,
+    workspace_buffer: Any = None,
+) -> _Operands:
     contexts = [context for _, context in shape.pairs]
     blocks = [_request_blocks(context) for context in contexts]
     num_blocks = sum(blocks)
@@ -164,7 +209,12 @@ def _build_operands(torch: Any, shape: _Shape, *, softmax_scale: float, device: 
         workspace_starts_list.append(workspace_offset)
         workspace_offset += context
     workspace_starts = torch.tensor(workspace_starts_list, dtype=torch.int32, device=device)
-    workspace = torch.empty((total_context, _SCORE_DIM), dtype=torch.bfloat16, device=device)
+    if workspace_buffer is None:
+        workspace = torch.empty((total_context, _SCORE_DIM), dtype=torch.bfloat16, device=device)
+    else:
+        # vLLM reuses one workspace across chunks; the gather sizes its
+        # output by the slice it is handed.
+        workspace = workspace_buffer[:total_context]
 
     feature = torch.linspace(-0.5, 0.5, _SCORE_DIM, dtype=torch.float32, device=device)
     rows = torch.arange(shape.num_queries, dtype=torch.float32, device=device)
@@ -394,11 +444,27 @@ def profile_dsa_sparse_mla_prefill_vllm_flashmla_upconvert_bf16(
     gather, sparse_fwd = _load_callables()
     try:
         device = torch.device("cuda", torch.cuda.current_device())
-        operands = _build_operands(torch, shape, softmax_scale=float(softmax_scale), device=device)
-        _check_output(torch, gather, sparse_fwd, shape, operands)
+        chunks = _chunks(shape)
+        workspace = torch.empty(
+            (max(sum(c for _, c in chunk.pairs) for chunk in chunks), _SCORE_DIM),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        operands = tuple(
+            _build_operands(
+                torch,
+                chunk,
+                softmax_scale=float(softmax_scale),
+                device=device,
+                workspace_buffer=workspace,
+            )
+            for chunk in chunks
+        )
+        for chunk, chunk_operands in zip(chunks, operands, strict=True):
+            _check_output(torch, gather, sparse_fwd, chunk, chunk_operands)
 
         def run() -> Any:
-            return _launch(gather, sparse_fwd, operands)
+            return tuple(_launch(gather, sparse_fwd, chunk) for chunk in operands)
 
         # Gather + sparse prefill + output copy: every launch counted.
         time_ms = Timer.cupti(run, kernel_name=None)

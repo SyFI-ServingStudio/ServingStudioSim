@@ -267,3 +267,21 @@ def test_flashmla_logical_bytes_count_the_gather_of_every_context_token():
         + 3 * (656 + 2 * 576)
     )
     assert runner._logical_bytes(shape) == expected
+
+
+def test_flashmla_chunks_follow_vllms_prefill_workspace():
+    # vLLM gathers at most factor x max_model_len context rows per launch; one
+    # 64M-row gather (64 requests at 1M) hit a device-side assert on B200.
+    from profiling.runners.attention import dsa_sparse_mla_prefill_flashmla as runner
+
+    shape = _flashmla_shape(((2, 1_048_576), (2, 1_048_576), (3, 1_048_576), (1, 5)))
+    chunks = runner._chunks(shape)
+    assert [chunk.pairs for chunk in chunks] == [
+        ((2, 1_048_576), (2, 1_048_576)),
+        ((3, 1_048_576), (1, 5)),
+    ]
+    assert [chunk.valid_counts for chunk in chunks] == [
+        shape.valid_counts[:4],
+        shape.valid_counts[4:],
+    ]
+    assert runner._chunks(_flashmla_shape(((2, 3), (3, 70))))[0].pairs == ((2, 3), (3, 70))
