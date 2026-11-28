@@ -46,7 +46,7 @@ impl KvCacheStore {
             request,
             session_id: resolved.session_id()?,
             prompt_end: u64::from(resolved.post_prefill_context_tokens()),
-            shared: u64::from(resolved.declared_prefix_tokens()),
+            shared: u64::from(resolved.own_prefix_tokens()),
         })
     }
 
@@ -567,6 +567,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens,
+            prefix_source: None,
         }
     }
 

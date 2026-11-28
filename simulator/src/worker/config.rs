@@ -1712,6 +1712,14 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "round-robin", choices = DP_PLACEMENT_CHOICES)]
         dp_placement: DpPlacement,
+        /// Cross-stream heads (trace `prefix_from`) over attention DP ranks:
+        /// absent is hard affinity to the rank holding the source session's
+        /// context, as for a session's own; a value is soft: the head goes to
+        /// the least-backlogged rank instead when the source rank's prefill
+        /// backlog exceeds it by more than the shared prefix plus this many
+        /// tokens, and recomputes the prefix there. Not vLLM.
+        #[serde(default)]
+        cross_prefix_affinity_slack_tokens: Option<u64>,
         /// Back-pass batching (bounded-replay archs only): `off`, `every-step`,
         /// `knee` (derived flush size), `fixed` (`back_flush_k` entries).
         #[serde(default)]

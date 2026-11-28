@@ -24,7 +24,7 @@ pub use request_family::{
     ImageExtent, ImageGenerationDefinition, ImageGenerationRequest, ImageTextGenerationDefinition,
     ImageTextGenerationRequest, ImageToTextDefinition, ImageToTextRequest, ImageToVideoDefinition,
     ImageToVideoRequest, OmniGenerationDefinition, OmniGenerationProgress, OmniGenerationRequest,
-    OmniInputSegment, OmniOutputSpec, RequestDefinition, SessionInput, SpeechGenerationDefinition,
+    OmniInputSegment, OmniOutputSpec, RequestDefinition, PrefixSource, SessionInput, SpeechGenerationDefinition,
     SpeechGenerationRequest, TextGenerationDefinition, TextGenerationProgress,
     TextGenerationRequest, TextToImageDefinition, TextToImageRequest, TextToSpeechDefinition,
     TextToSpeechRequest, TextToVideoDefinition, TextToVideoRequest, VideoExtent,

@@ -127,6 +127,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 100,
+            prefix_source: None,
         };
         let mut worker = build_pd_prefill_worker(
             WorkerId(0),
@@ -212,6 +213,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
+                    prefix_source: None,
                 };
             }
         }

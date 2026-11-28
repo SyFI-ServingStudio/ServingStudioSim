@@ -277,9 +277,14 @@ where
 
     /// A sticky pool's last worker for `session`; `None` when not sticky,
     /// standalone, or the session's first request.
+    /// A session's first request with a cross-stream prefix takes its source
+    /// session's last worker.
     fn session_last_worker(&self, session: SessionInput) -> Option<usize> {
-        let session_id = session.session_id()?;
-        self.session_workers.as_ref()?.get(&session_id).copied()
+        let workers = self.session_workers.as_ref()?;
+        [session.session_id(), session.prefix_source()]
+            .into_iter()
+            .flatten()
+            .find_map(|session_id| workers.get(&session_id).copied())
     }
 }
 
@@ -418,6 +423,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 0,
+            prefix_source: None,
         };
         req
     }
@@ -444,6 +450,35 @@ mod tests {
             flow.on_arrival(session_round(1, 7));
             assert_eq!(queued_per_worker(&flow), expected, "sticky={sticky}");
         }
+    }
+
+    /// A session's first round with a cross-stream prefix follows its source
+    /// session's last worker (whose host tiers hold the source's context),
+    /// not the load policy.
+    #[test]
+    fn sticky_pool_sends_a_cross_stream_head_to_its_source_worker() {
+        let (mut flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
+        flow.dp_pool.session_workers = Some(HashMap::new());
+        flow.on_arrival(session_round(0, 7));
+        assert_eq!(queued_per_worker(&flow), vec![1, 0]);
+        let mut head = session_round(1, 9);
+        head.definition.session = SessionInput::Session {
+            session_id: 9,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 4,
+            prefix_source: Some(crate::common::PrefixSource {
+                session_id: 7,
+                own_prefix_tokens: 0,
+            }),
+        };
+        flow.on_arrival(head);
+        assert_eq!(queued_per_worker(&flow), vec![2, 0]);
+        flow.on_arrival(session_round(2, 10));
+        assert_eq!(
+            queued_per_worker(&flow),
+            vec![2, 1],
+            "no source: the load policy"
+        );
     }
 
     /// Stickiness is per session and leaves standalone requests and new

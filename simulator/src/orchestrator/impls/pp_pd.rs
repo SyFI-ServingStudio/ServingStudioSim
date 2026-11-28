@@ -484,6 +484,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: declared,
+            prefix_source: None,
         };
         request.definition.decoding = DecodingStrategy::Speculative {
             accept_rate: AcceptanceProfile::Uniform(1.0),

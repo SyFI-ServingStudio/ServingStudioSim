@@ -384,11 +384,13 @@ mod tests {
                 session_id: 10,
                 session_start_time: Time::from_ms_u64(10),
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
             requests[RequestId(1)].request.definition.session = SessionInput::Session {
                 session_id: 1,
                 session_start_time: Time::from_ms_u64(1),
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
         }
         let mut worker = worker_with(Rc::clone(&store), config_with_budget(8));
@@ -442,6 +444,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
+                    prefix_source: None,
                 };
             }
         }
@@ -502,6 +505,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
+                    prefix_source: None,
                 };
             }
         }
@@ -1416,6 +1420,76 @@ mod tests {
         )
     }
 
+    /// Where a cross-stream head (session 9, sharing 80 tokens with session
+    /// 7) lands while session 7's next round queues 5,000 fresh tokens on
+    /// the partition retaining its context: `(partition 0, partition 1)`
+    /// prefill admits of the head.
+    fn cross_head_partition(slack: Option<u64>) -> (bool, bool) {
+        let store = shared_with(&[(0, 100, 1), (1, 5_000, 1), (2, 20, 1)]);
+        {
+            let mut requests = store.borrow_mut();
+            let session = |session_id, declared, prefix_source| SessionInput::Session {
+                session_id,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: declared,
+                prefix_source,
+            };
+            requests[RequestId(0)].request.definition.session = session(7, 0, None);
+            requests[RequestId(1)].request.definition.session = session(7, 101, None);
+            requests[RequestId(2)].request.definition.session = session(
+                9,
+                80,
+                Some(crate::common::PrefixSource {
+                    session_id: 7,
+                    own_prefix_tokens: 0,
+                }),
+            );
+        }
+        let mut worker = build_chunked_prefill_worker(
+            WorkerId(0),
+            "main",
+            Arc::new(FakeModel::with_dp_groups(1.0, 2)),
+            Rc::clone(&store),
+            WorkerConfig {
+                attn_kv_bytes: 1_000_000,
+                max_batch_tokens: Some(8_192),
+                dp_placement: DpPlacement::VllmLeastLoaded,
+                cross_prefix_affinity_slack: slack,
+                ..WorkerConfig::default()
+            },
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        let mut events = Vec::new();
+        for step in 0..50 {
+            worker.tick(Time::from_ms(step as f64), &mut events);
+        }
+        assert_eq!(events.len(), 1, "request 0 finished");
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert!(worker.form_batch(Time::from_ms(100.0), &mut Vec::new()));
+        let admitted = |partition| {
+            worker
+                .kv_store
+                .prefill_admits(partition)
+                .any(|r| r == RequestId(2))
+        };
+        (admitted(0), admitted(1))
+    }
+
+    /// Hard affinity follows the source onto its busy partition; soft
+    /// affinity leaves when the backlog gap (5,000) exceeds the shared 80
+    /// tokens plus the slack, and stays within a large slack.
+    #[test]
+    fn soft_cross_affinity_leaves_a_busy_source_partition() {
+        assert_eq!(cross_head_partition(None), (true, false));
+        assert_eq!(cross_head_partition(Some(0)), (false, true));
+        assert_eq!(cross_head_partition(Some(10_000)), (true, false));
+    }
+
     #[test]
     fn round_robin_dp_placement_ignores_partition_load() {
         assert_eq!(third_request_partition(DpPlacement::RoundRobin), (1, 0));
@@ -1462,6 +1536,7 @@ mod tests {
                         session_id: 7,
                         session_start_time: Time::ZERO,
                         declared_prefix_tokens: 100,
+                        prefix_source: None,
                     };
                 }
             }
@@ -1568,6 +1643,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: declared,
+            prefix_source: None,
         };
         request.core.arrival_time = Time::from_ms(arrival_ms);
     }

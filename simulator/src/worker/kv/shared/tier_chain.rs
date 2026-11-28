@@ -1944,6 +1944,31 @@ impl TierChain {
         resident: u64,
         now: Time,
     ) -> TierRead {
+        self.read_from(session_id, hit, resident, now, false)
+    }
+
+    /// [`Self::read`] of another session's context for a cross-stream shared
+    /// prefix: a copy, so the entry stays whole whatever the tier's writes
+    /// (only its recency is refreshed) and no faster tier is written, as the
+    /// copy lands under the reader's own session.
+    pub(crate) fn read_shared(
+        &mut self,
+        session_id: u32,
+        hit: TierHit,
+        resident: u64,
+        now: Time,
+    ) -> TierRead {
+        self.read_from(session_id, hit, resident, now, true)
+    }
+
+    fn read_from(
+        &mut self,
+        session_id: u32,
+        hit: TierHit,
+        resident: u64,
+        now: Time,
+        shared: bool,
+    ) -> TierRead {
         let state_tokens = self.state_tokens;
         let loc = self.at(hit.tier);
         let earlier = self.read_states(session_id, hit);
@@ -2000,7 +2025,9 @@ impl TierChain {
                 counters.loaded_states += 1 + earlier.len() as u64;
             });
             tier.touch(session_id);
-            if tier.spec.writes == TierWrites::EvictionsExclusive {
+            if shared {
+                // A copy for another session: the entry stays as it is.
+            } else if tier.spec.writes == TierWrites::EvictionsExclusive {
                 let entry = tier
                     .remove(session_id, state_tokens)
                     .expect("a hit has an entry");
@@ -2038,7 +2065,7 @@ impl TierChain {
         );
         let site = self.own_site();
         for faster in 0..hit.tier {
-            if self.specs[faster].writes == TierWrites::EveryContext {
+            if !shared && self.specs[faster].writes == TierWrites::EveryContext {
                 // The copy is a prefix of the session's latest context, as is
                 // the faster tier's own entry: the latest states of both stay.
                 let faster_loc = self.at(faster);

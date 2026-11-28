@@ -917,6 +917,7 @@ mod tests {
                     session_id: id % 3,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 80,
+                    prefix_source: None,
                 },
                 Time::ZERO,
                 0,

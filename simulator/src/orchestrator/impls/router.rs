@@ -153,6 +153,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens,
+            prefix_source: None,
         }
     }
 

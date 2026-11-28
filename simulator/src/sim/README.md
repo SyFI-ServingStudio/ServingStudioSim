@@ -74,7 +74,9 @@ For the layer overview see `doc/detailed_design/L7.md`.
   `input_file_format: text-generation-independent`. An optional `prefix_len`
   column pins a resident prefix (`SessionInput::PinnedPrefix`); req-frontend
   does not declare it yet, so `frontend/pinned_prefix.rs` reads that format
-  itself when the column is present and defers to req-frontend otherwise. `RequestStore::reserve_slots` creates empty
+  itself when the column is present and defers to req-frontend otherwise. Likewise `frontend/cross_prefix.rs` reads session-execution-v2's optional
+  `prefix_from,prefix_from_len` columns (a cross-stream shared prefix, `SessionInput::Session::prefix_source`;
+  `trace/README.md`). `RequestStore::reserve_slots` creates empty
   `Option` slots; requests are inserted only when the scheduler releases them.
   Compact arrived/admitted id indexes keep lifecycle scans proportional to the
   relevant live set rather than the full reserved trace.
