@@ -139,6 +139,7 @@ _FP4_ARCHS = frozenset(
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
+        "glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2",
         # Inkling NVFP4 (routed experts only; layer 2's stay BF16).
         "inkling_vllm_nvfp4_rel_attn_moe",
         # Qwen3.8-27B ModelOpt MIXED_PRECISION: NVFP4 MLPs and lm_head, FP8 attention
@@ -159,6 +160,7 @@ _SPECULATIVE_ARCHS = frozenset(
         "glm53_vllm_nvfp4_dsa_moe_dflash2",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
+        "glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2",
         "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative",
     }
 )
@@ -173,6 +175,7 @@ _DEFAULT_DRAFT_TOKENS = {
     "glm53_vllm_nvfp4_dsa_moe_dflash2": 7,
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": 7,
+    "glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2": 7,
     "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative": 3,
 }
 
