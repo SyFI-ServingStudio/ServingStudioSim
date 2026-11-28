@@ -122,6 +122,33 @@ pub(crate) fn kv_cache_store_with_retained_scale(
     )
 }
 
+/// `kv_store` with a model's HiSparse host tier (`kv_host_offload`), the
+/// context tokens one KV partition's host memory holds; unchanged without one.
+/// The GPU side -- what the GPU keeps of a token and the fixed device buffer
+/// per request -- is in the arch's `KvCacheLayout` and charged by its
+/// accounting. Only full-footprint admission checks a host tier, so any other
+/// admission is refused here rather than silently over-admitting.
+pub(crate) fn with_hisparse_host_tier(
+    kv_store: KvCacheStore,
+    offload: Option<crate::arch::contract::KvHostOffload>,
+    config: &WorkerConfig,
+) -> KvCacheStore {
+    let Some(offload) = offload else {
+        return kv_store;
+    };
+    assert!(
+        matches!(
+            config.kv_admission,
+            crate::worker::config::KvAdmissionConfig::FullFootprint
+        ),
+        "a host-tier (HiSparse) KV cache supports only full-footprint KV admission"
+    );
+    kv_store.with_host_tier(crate::worker::kv::HostKvTier::from_bytes(
+        offload.host_bytes_per_partition,
+        offload.host_bytes_per_token,
+    ))
+}
+
 /// `kv_store` with the config's host tiers behind each partition's prefix
 /// cache, each GPU storing and reading `tier_bytes`, reads staged through
 /// loading areas when the config has one, and the tiers' end-of-run report

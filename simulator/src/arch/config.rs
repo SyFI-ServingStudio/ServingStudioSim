@@ -381,6 +381,8 @@ const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"
 const EXPERT_EXCHANGES: [&str; 3] =
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::EXPERT_EXCHANGES;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
+const GLM52_DSA_TOPK_DECODES: [&str; 2] =
+    crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DSA_TOPK_DECODES;
 const DRAFT_TOPKS: [&str; 2] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_TOPKS;
 
 const fn default_true() -> bool {
@@ -394,7 +396,8 @@ const fn default_kda_tp_gpus() -> u16 {
 /// The KDA-TP design's one-node EP group.
 const KDA_TP_FUSED_EXPERT_EXCHANGES: [&str; 2] = ["fixed_pattern", "mega_moe"];
 
-const fn default_fixed_pattern() -> crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange {
+const fn default_fixed_pattern() -> crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange
+{
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange::FixedPattern
 }
 
@@ -1119,6 +1122,173 @@ pub enum IterArchSel {
         /// Empty: every step runs eager, unpadded.
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
+        /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
+        /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
+        /// token slots per layer). Absent: the whole cache stays on the GPU.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Indexer selection per layer per query position (default 2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_top_k: Option<u32>,
+        /// Host DRAM per node for the offloaded latent, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (default `nvl_num_gpu`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the IndexShare prefetch
+        /// (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Overlap of consecutive verify rows' top-k selections (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_intra_step_overlap: Option<f64>,
+        /// `measured_allgather` (vLLM's quantized all-gather + reduce-scatter)
+        /// or `mega_moe` (DeepGEMM nvfp4 mega MoE: dispatch, routed and shared
+        /// experts and combine in one kernel; a what-if, vLLM runs GLM mega
+        /// MoE only in MXFP8), or `fixed_pattern` (the fixed-pattern MNNVL
+        /// all-gather + reduce-scatter in place of pynccl's).
+        #[serde(default)]
+        #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange,
+        /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk) or
+        /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
+        /// at each shape, the GLM-5.3-Flash ladder's choice).
+        #[serde(default)]
+        #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
+        dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+    },
+    /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
+    /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
+    /// a DFlash2 proposer's drafts, one TP1 proposer per attention DP rank. See
+    /// [`Self::Glm53VllmNvfp4DsaMoeDflash2`]. No KDA, so nothing is committed
+    /// after a verify.
+    Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// Data-parallel attention ranks, which are also the expert-parallel
+        /// group: one GPU each.
+        #[serde(default = "default_glm52_nvfp4_parallel_size")]
+        #[param(default = 4, cache_key)]
+        ep_size: u16,
+        #[serde(default = "default_glm52_nvfp4_parallel_size")]
+        #[param(default = 4, cache_key)]
+        nvl_num_gpu: u16,
+        /// Configured context cap and padded DSA-logits row stride.
+        #[serde(default = "default_glm52_nvfp4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        /// Measured per-expert popularity. Requires `routing = popularity`.
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Recorded per-token target expert routes from a `token_corpus` pass,
+        /// as a manifest path. Requires `routing = corpus`. Only the body
+        /// slice is read, grouped by the verify width.
+        #[serde(default)]
+        #[param(cache_key)]
+        token_corpus_file: Option<String>,
+        /// vLLM's CUDA-graph capture sizes, as for
+        /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`]: counted in tokens, so a
+        /// verify step pads its `requests * (draft_tokens + 1)` rows.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+        /// Candidate positions drafted per request per iteration: at most the
+        /// draft checkpoint's `block_size - 1` (7). The speculative worker's
+        /// `draft_tokens` must match.
+        #[serde(default = "default_dflash2_draft_tokens")]
+        #[param(default = 7, cache_key)]
+        draft_tokens: u32,
+        /// The draft's own attention window (see
+        /// [`Self::Glm53VllmNvfp4DsaMoeDflash2`]).
+        #[serde(default = "default_dflash2_sliding_window")]
+        #[param(default = 2048, cache_key)]
+        draft_sliding_window: u32,
+        /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
+        /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
+        /// token slots per layer). Absent: the whole cache stays on the GPU.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Indexer selection per layer per query position (default 2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_top_k: Option<u32>,
+        /// Host DRAM per node for the offloaded latent, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (default `nvl_num_gpu`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the IndexShare prefetch
+        /// (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Overlap of consecutive verify rows' top-k selections (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_intra_step_overlap: Option<f64>,
+        /// `measured_allgather` (vLLM's quantized all-gather + reduce-scatter)
+        /// or `mega_moe` (DeepGEMM nvfp4 mega MoE: dispatch, routed and shared
+        /// experts and combine in one kernel; a what-if, vLLM runs GLM mega
+        /// MoE only in MXFP8), or `fixed_pattern` (the fixed-pattern MNNVL
+        /// all-gather + reduce-scatter in place of pynccl's).
+        #[serde(default)]
+        #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange,
+        /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk) or
+        /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
+        /// at each shape, the GLM-5.3-Flash ladder's choice).
+        #[serde(default)]
+        #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
+        dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// DFlash2 draft attention leaf
+        /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention`]).
+        #[serde(default)]
+        #[param(string, default = "fa2_bf16", choices = DRAFT_ATTENTIONS, cache_key)]
+        draft_attention: crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention,
+        /// DFlash2 draft vocabulary top-k
+        /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftTopk`]).
+        #[serde(default)]
+        #[param(string, default = "flashinfer", choices = DRAFT_TOPKS, cache_key)]
+        draft_topk: crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftTopk,
+        /// DFlash2 context K/V in one launch (`layered_kv_norm_rope_cache_write`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_context_kv_store: bool,
+        /// DFlash2 draft layers: one launch for q/k norm, RoPE, the fp8 query
+        /// quant and the block's K/V write. Needs an fp8 `draft_attention`.
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_qk_norm_rope_kv_write: bool,
+        /// DFlash2 draft layers: each conv finish fused with the residual
+        /// RMSNorm after it.
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_conv_residual_norm: bool,
     },
     /// [`Self::Glm52VllmNvfp4DsaMoe`]'s kernels under pure pipeline
     /// parallelism. Each of `pp_size` stages is one GPU running a contiguous
@@ -2103,6 +2273,46 @@ pub enum IterArchSel {
 }
 
 impl IterArchSel {
+    /// The `hisparse_*` params as one config, `None` unless
+    /// `hisparse_buffer_tokens` is set (on an arch that takes them).
+    pub fn hisparse(&self) -> Option<crate::arch::hisparse::HisparseConfig> {
+        let (Self::Glm52VllmNvfp4DpAttnDsaMoe {
+            hisparse_buffer_tokens,
+            hisparse_top_k,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_intra_step_overlap,
+            ..
+        }
+        | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+            hisparse_buffer_tokens,
+            hisparse_top_k,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_intra_step_overlap,
+            ..
+        }) = self
+        else {
+            return None;
+        };
+        let defaults = crate::arch::hisparse::HisparseConfig::default();
+        Some(crate::arch::hisparse::HisparseConfig {
+            buffer_tokens: (*hisparse_buffer_tokens)?,
+            top_k: hisparse_top_k.unwrap_or(defaults.top_k),
+            host_dram_gb_per_node: hisparse_host_dram_gb_per_node
+                .unwrap_or(defaults.host_dram_gb_per_node),
+            gpus_per_node: hisparse_gpus_per_node.or(defaults.gpus_per_node),
+            h2d_gb_per_s: hisparse_h2d_gb_per_s.unwrap_or(defaults.h2d_gb_per_s),
+            exposed_io_fraction: hisparse_exposed_io_fraction
+                .unwrap_or(defaults.exposed_io_fraction),
+            intra_step_overlap: hisparse_intra_step_overlap.unwrap_or(defaults.intra_step_overlap),
+        })
+    }
+
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
@@ -2127,6 +2337,7 @@ impl IterArchSel {
             | Self::Glm52VllmNvfp4DpAttnDsaMoe { model, .. }
             | Self::Glm52VllmNvfp4DsaMoeSpeculative { model, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { model, .. }
+            | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { model, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { model, .. }
             | Self::Glm53FlashVllmFp8DpAttnEpMoe { model, .. }
@@ -2155,6 +2366,7 @@ impl IterArchSel {
             | Self::Glm52VllmNvfp4DpAttnDsaMoe { max_model_len, .. }
             | Self::Glm52VllmNvfp4DsaMoeSpeculative { max_model_len, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { max_model_len, .. }
+            | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8DpAttnEpMoe { max_model_len, .. }

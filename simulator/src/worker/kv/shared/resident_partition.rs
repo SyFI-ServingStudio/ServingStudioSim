@@ -338,6 +338,29 @@ impl ResidentPartitionState {
     pub(crate) fn projected_peak_units(&self) -> u64 {
         self.cached_peak
     }
+
+    /// Context tokens of every resident decode: what a host tier
+    /// (`super::host_tier`) holds for them. Summed on demand: only a store
+    /// with a host tier asks, once per admission test.
+    pub(crate) fn resident_context_tokens(&self) -> u64 {
+        self.decodes.iter().map(|(_, state)| state.current_kv).sum()
+    }
+
+    /// [`Self::projected_peak_units`] over context tokens alone, as a store
+    /// with a second, context-only capacity (a host tier) needs.
+    pub(crate) fn projected_peak_context_tokens(&self) -> u64 {
+        let entries = self
+            .decodes
+            .iter()
+            .map(|(_, state)| (state.remaining_decode, state.current_kv))
+            .collect();
+        peak_over_exits(
+            self.resident_context_tokens(),
+            entries,
+            |&(exit, context)| (exit, context),
+            |remaining, exit_step| remaining.len() as u64 * u64::from(exit_step),
+        )
+    }
 }
 
 /// Peak resident units from now until every live decode drains.

@@ -39,6 +39,11 @@ pub(crate) struct RequestLedger {
     chunked_prefill: HashMap<RequestId, (PartitionId, u64)>,
     /// Charge and count of `promised` plus `chunked_prefill`, per partition.
     reserved_by_partition: Vec<(u64, u32)>,
+    /// Context tokens a host tier holds for a request of `promised` or
+    /// `chunked_prefill` (only footprints that declare one), and their sum per
+    /// partition.
+    reserved_context: HashMap<RequestId, (PartitionId, u64)>,
+    reserved_context_by_partition: Vec<u64>,
     /// Prefilled KV awaiting a decode-side pull acknowledgement, as
     /// `(partition, units, context tokens)`.
     held: HashMap<RequestId, (PartitionId, u64, u64)>,
@@ -106,6 +111,8 @@ impl RequestLedger {
             next_promise: 0,
             chunked_prefill: HashMap::new(),
             reserved_by_partition: vec![(0, 0); num_partitions],
+            reserved_context: HashMap::new(),
+            reserved_context_by_partition: vec![0; num_partitions],
             held: HashMap::new(),
             held_by_partition: vec![0; num_partitions],
             loading_area_by_partition: vec![0; num_partitions],
@@ -208,6 +215,9 @@ impl RequestLedger {
         self.chunked_prefill.insert(request, (to, charge));
         self.add_reserved(to, charge);
         self.placement.insert(request, to);
+        if let Some(context) = self.forget_context(request) {
+            self.set_context(request, to, context);
+        }
     }
 
     // ── placement ────────────────────────────────────────────────────────────
@@ -243,7 +253,28 @@ impl RequestLedger {
     pub(crate) fn forget_promise(&mut self, request: RequestId) {
         if let Some((partition, charge, _)) = self.promised.remove(&request) {
             self.remove_reserved(partition, charge);
+            self.forget_context(request);
         }
+    }
+
+    /// Record the context tokens `request`'s reservation on `partition`
+    /// covers, for a host tier; replaces any earlier record.
+    pub(crate) fn set_context(&mut self, request: RequestId, partition: PartitionId, tokens: u64) {
+        self.forget_context(request);
+        self.reserved_context.insert(request, (partition, tokens));
+        self.reserved_context_by_partition[partition as usize] += tokens;
+    }
+
+    fn forget_context(&mut self, request: RequestId) -> Option<u64> {
+        let (partition, tokens) = self.reserved_context.remove(&request)?;
+        self.reserved_context_by_partition[partition as usize] -= tokens;
+        Some(tokens)
+    }
+
+    /// Context tokens of `partition`'s reservations (see [`Self::set_context`]).
+    #[inline]
+    pub(crate) fn partition_promised_context(&self, partition: PartitionId) -> u64 {
+        self.reserved_context_by_partition[partition as usize]
     }
 
     pub(crate) fn has_promise(&self, request: RequestId) -> bool {
@@ -301,6 +332,7 @@ impl RequestLedger {
     pub(crate) fn forget_chunked_prefill(&mut self, request: RequestId) {
         if let Some((partition, charge)) = self.chunked_prefill.remove(&request) {
             self.remove_reserved(partition, charge);
+            self.forget_context(request);
         }
     }
 
@@ -316,8 +348,9 @@ impl RequestLedger {
             .drain()
             .map(|(request, (partition, charge, seq))| (seq, partition, request, charge))
             .collect();
-        for &(_, partition, _, charge) in &drained {
+        for &(_, partition, request, charge) in &drained {
             self.remove_reserved(partition, charge);
+            self.forget_context(request);
         }
         drained.sort_unstable_by_key(|&(seq, _, _, _)| seq);
         drained

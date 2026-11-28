@@ -47,10 +47,45 @@
 //! the padded rows; attention and the lm_head (on the sampled rows only) keep
 //! the real counts. With no capture sizes every step is eager, and an idle
 //! rank's compute is billed as zero (it hides under the busy ranks' `Max`).
+//!
+//! # Options
+//!
+//! - **DFlash2 verify target** (`glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2`,
+//!   built through [`build_verify_configs`]): each decode request presents
+//!   `draft_tokens + 1` rows at its final KV length, the DSA indexer scores
+//!   them as one `next_n` group, the lm_head scores every one, and the routed
+//!   experts see the request's rows as one verify block. Padding and the dummy
+//!   batch are unchanged: they count tokens, and an idle rank's
+//!   `execute_dummy_batch` still schedules one.
+//! - **SGLang HiSparse** ([`Glm52VllmNvfp4DpAttnDsaMoeModel::with_hisparse`],
+//!   `arch::hisparse`, a rough analytic model): the per-token GPU cache
+//!   shrinks to the indexer keys, a fixed latent buffer per request and a host
+//!   tier join the capacity contract (`kv_host_offload`), and each step adds
+//!   the exposed host -> device miss copy as one more `Max` over ranks.
+//! - **`expert_exchange: mega_moe`** (the GLM-5.3-Flash DP arch's option, same
+//!   semantics): DeepGEMM's `nvfp4_mega_moe` (vLLM's `MEGA_MOE_NVFP4` experts)
+//!   runs the dispatch, the routed experts, the combine and the checkpoint's
+//!   bf16 shared expert in one launch per rank, priced at the busiest rank's
+//!   entered rows, the group's routed tokens and the least-loaded rank's
+//!   entered rows. No shared expert runs outside it, on either stream; the
+//!   router and its top-k select stay rank-local, and the input staging
+//!   (`prepare_megamoe_nvfp4_inputs`) is priced as the NVFP4 input quant. An
+//!   engine loads one weight layout at startup, so it is a deployment choice,
+//!   never a per-shape best-of. A what-if: vLLM runs GLM mega MoE only in
+//!   MXFP8.
+//! - **`expert_exchange: fixed_pattern`** (the Flash DP arch's option): the
+//!   NVFP4 dispatch and bf16 combine on the fixed-pattern MNNVL exchange
+//!   (`op::comm::fixed_exchange`, `mnnvl_lamport` rows at the EP size) in
+//!   place of vLLM's pynccl all-gatherv / reduce-scatterv; same slots, the
+//!   dispatch quant still its own launch, the shared expert as vLLM runs it.
+//! - **`dsa_topk_decode`**: the DSA decode top-k as the fastest of
+//!   the listed `dsa_persistent_topk_decode` backends at each shape (the
+//!   GLM-5.3-Flash ladder's `[deep_select, vllm_cuda]`). The default is vLLM's
+//!   `persistent_topk` alone.
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{IterwiseUnifiedModel, KvHostOffload, UnifiedArchInput};
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
     self as ep_graph, build_atomic, eval_atomic_or_zero, kv_cache_layout, normalize_group,
@@ -58,17 +93,21 @@ use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
     NormalizedGroup, CHECKPOINT_MAX_CONTEXT, NUM_DENSE_LAYERS, NUM_INITIAL_SHARED_LAYERS,
 };
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
+use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::hisparse::{push_rank_step, HisparseConfig, HisparseRankStep};
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::op::comm::FixedExpertExchangeConfig;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelInput, MoeEpCollectiveKernelInput,
-    MoeEpQuantizedAllGatherKernel, MoeEpQuantizedAllGatherKernelConfig, MoeEpReduceScatterKernel,
-    MoeEpReduceScatterKernelConfig, Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelInput,
-    Nvfp4QuantKernel, Nvfp4QuantKernelInput, ResidualRmsNormKernel, ResidualRmsNormKernelInput,
-    SingleGemmKernel, SingleGemmKernelInput,
+    ElementwiseKernel, ElementwiseKernelInput, MegaMoeKernel, MegaMoeKernelConfig,
+    MegaMoeKernelInput, MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernel,
+    MoeEpQuantizedAllGatherKernelConfig, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig,
+    Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelInput, Nvfp4QuantKernel, Nvfp4QuantKernelInput,
+    ResidualRmsNormKernel, ResidualRmsNormKernelInput, SingleGemmKernel, SingleGemmKernelInput,
 };
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
@@ -94,6 +133,32 @@ const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 const MAX_RANK_BATCH_TOKENS: u32 = 8_192;
 const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
 const ROUTED_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_routed_sm100"];
+/// vLLM's DeepGEMM `nvfp4_mega_moe` (`expert_exchange: mega_moe`).
+const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
+
+/// The DSA decode top-k choice (`dsa_topk_decode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsaTopkDecode {
+    /// vLLM's `persistent_topk`.
+    #[default]
+    VllmCuda,
+    /// The faster of DeepSelect and `persistent_topk` at each shape.
+    BestOfDeepSelect,
+}
+
+/// The `dsa_topk_decode` choices the launcher schema advertises.
+pub const DSA_TOPK_DECODES: [&str; 2] = ["vllm_cuda", "best_of_deep_select"];
+
+impl DsaTopkDecode {
+    /// The `dsa_persistent_topk_decode` backends this choice prices from.
+    pub fn backends(self) -> Vec<&'static str> {
+        match self {
+            Self::VllmCuda => vec!["vllm_cuda"],
+            Self::BestOfDeepSelect => vec!["deep_select", "vllm_cuda"],
+        }
+    }
+}
 
 fn fit_failed(reason: impl Into<String>) -> BuildError {
     BuildError::FitFailed {
@@ -112,6 +177,11 @@ pub struct Glm52VllmNvfp4DpAttnParallel {
     /// vLLM's CUDA-graph capture sizes, ascending and deduplicated. Empty:
     /// every step runs eager.
     pub cudagraph_capture_sizes: Vec<u32>,
+    /// `MeasuredAllgather` (vLLM's layout), `FixedPattern` or `MegaMoe`
+    /// (module doc).
+    pub expert_exchange: ExpertExchange,
+    /// DSA decode top-k (module doc).
+    pub dsa_topk_decode: DsaTopkDecode,
 }
 
 /// The EP1 recipe every GPU's non-expert work builds from, plus the expert
@@ -128,6 +198,9 @@ pub struct Glm52VllmNvfp4DpAttnConfigs {
     pub routed_experts: Vec<Nvfp4MoeLocalWorkletConfig>,
     pub dispatch: MoeEpQuantizedAllGatherKernelConfig,
     pub combine: MoeEpReduceScatterKernelConfig,
+    /// `Some` under `expert_exchange: mega_moe`, in place of `dispatch`, the
+    /// routed experts, `combine` and the shared expert.
+    pub mega_moe: Option<MegaMoeKernelConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +210,7 @@ pub struct Glm52VllmNvfp4DpAttnResolved {
     pub routed_experts: Vec<Nvfp4MoeLocalWorkletResolved>,
     pub dispatch: MoeEpQuantizedAllGatherKernelConfig,
     pub combine: MoeEpReduceScatterKernelConfig,
+    pub mega_moe: Option<MegaMoeKernelConfig>,
 }
 
 /// `body_demand` is the whole body's routed demand, folded over `ep_size`
@@ -146,6 +220,31 @@ pub fn build_configs(
     parallel: &Glm52VllmNvfp4DpAttnParallel,
     body_demand: &ExpertDemand,
     fp8: bool,
+) -> Result<Glm52VllmNvfp4DpAttnConfigs, BuildError> {
+    build_configs_for(model, parallel, body_demand, fp8, None)
+}
+
+/// The target of a speculative deployment whose proposer is a separate
+/// checkpoint (GLM-5.3's DFlash2): every rank verifies `draft_tokens + 1` rows
+/// per decode request, through the TP/EP graph's
+/// [`build_verify_configs`](ep_graph::build_verify_configs) recipe at TP1.
+/// `body_demand` must group the verify width's rows.
+pub fn build_verify_configs(
+    model: &Glm52ModelCfg,
+    parallel: &Glm52VllmNvfp4DpAttnParallel,
+    body_demand: &ExpertDemand,
+    fp8: bool,
+    draft_tokens: u32,
+) -> Result<Glm52VllmNvfp4DpAttnConfigs, BuildError> {
+    build_configs_for(model, parallel, body_demand, fp8, Some(draft_tokens))
+}
+
+fn build_configs_for(
+    model: &Glm52ModelCfg,
+    parallel: &Glm52VllmNvfp4DpAttnParallel,
+    body_demand: &ExpertDemand,
+    fp8: bool,
+    draft_tokens: Option<u32>,
 ) -> Result<Glm52VllmNvfp4DpAttnConfigs, BuildError> {
     // The two collective kernels are measured on 2, 4 and 8 GPUs of one node.
     if !matches!(parallel.ep_size, 2 | 4 | 8) {
@@ -173,19 +272,37 @@ pub fn build_configs(
             "cudagraph_capture_sizes {sizes:?} must be positive, ascending and distinct"
         )));
     }
-    let mut local = ep_graph::build_configs(
-        model,
-        &Glm52VllmNvfp4DsaMoeParallel {
-            ep_size: 1,
-            nvl_num_gpu: 1,
-            max_model_len: parallel.max_model_len,
-            gpu_name: parallel.gpu_name.clone(),
-        },
-        body_demand,
-        None,
-        fp8,
-        Glm52MtpMode::Off,
-    )?;
+    let mega = match parallel.expert_exchange {
+        ExpertExchange::MeasuredAllgather => false,
+        ExpertExchange::MegaMoe if fp8 => {
+            return Err(fit_failed(
+                "the mega MoE exchange runs DeepGEMM's nvfp4_mega_moe: it needs the NVFP4 \
+                 checkpoint",
+            ))
+        }
+        ExpertExchange::MegaMoe => true,
+        ExpertExchange::FixedPattern => false,
+    };
+    let rank = Glm52VllmNvfp4DsaMoeParallel {
+        ep_size: 1,
+        nvl_num_gpu: 1,
+        max_model_len: parallel.max_model_len,
+        gpu_name: parallel.gpu_name.clone(),
+    };
+    let mut local = match draft_tokens {
+        None => ep_graph::build_configs(model, &rank, body_demand, None, fp8, Glm52MtpMode::Off)?,
+        Some(draft_tokens) => {
+            ep_graph::build_verify_configs(model, &rank, body_demand, fp8, draft_tokens)?
+        }
+    };
+    for attention in [
+        &mut local.dense_full_index_attention,
+        &mut local.initial_shared_attention,
+        &mut local.cycle_full_attention,
+        &mut local.cycle_shared_attention,
+    ] {
+        attention.index_decode_topk_backends = parallel.dsa_topk_decode.backends();
+    }
     // The modular experts take routing already chosen, so the router runs
     // vLLM's bias top-k on each GPU's own tokens before dispatch.
     local.sparse_router.include_router_select = true;
@@ -206,6 +323,15 @@ pub fn build_configs(
     let max_total_tokens = MAX_RANK_BATCH_TOKENS
         .checked_mul(u32::from(parallel.ep_size))
         .ok_or_else(|| fit_failed("gathered token bound overflows u32"))?;
+    let fixed = (parallel.expert_exchange == ExpertExchange::FixedPattern).then(|| {
+        FixedExpertExchangeConfig::new(
+            &parallel.gpu_name,
+            u32::from(parallel.ep_size),
+            model.hidden_dim.get(),
+            model.router_top_k.into(),
+            max_total_tokens,
+        )
+    });
     let dispatch = MoeEpQuantizedAllGatherKernelConfig {
         backends: COLLECTIVE_BACKENDS.to_vec(),
         gpu_name: parallel.gpu_name.clone(),
@@ -225,12 +351,41 @@ pub fn build_configs(
         fabric: "nvlink".to_string(),
         max_total_tokens,
     };
+    let mega_moe = mega.then(|| MegaMoeKernelConfig {
+        backends: MEGA_MOE_BACKENDS.to_vec(),
+        gpu_name: parallel.gpu_name.clone(),
+        ep_size: u32::from(parallel.ep_size),
+        hidden_size: model.hidden_dim.clone(),
+        intermediate_size: model.moe_intermediate_dim.clone(),
+        num_experts: model.num_experts.get(),
+        num_shared_experts: model.num_shared_experts,
+        top_k: model.router_top_k.into(),
+        // vLLM MEGA_MOE_NVFP4: per-token NVFP4 dispatch, NVFP4 routed
+        // weights, the checkpoint's bf16 shared expert (routed_experts_only)
+        // fused.
+        activation_dtype: DType::Nvfp4E2m1,
+        weight_dtype: DType::Nvfp4E2m1,
+        shared_dtype: DType::Bf16,
+        max_tokens_per_rank: MAX_RANK_BATCH_TOKENS,
+        // The body's demand folded at the group total, as the routed experts
+        // of the measured exchange see it; no redundant slots.
+        expert_demand: body_demand.clone(),
+        placement: SlotPlacement::Contiguous,
+        skew_demand: None,
+    });
+    // The fixed-pattern exchange keeps the measured exchange's slots and
+    // shapes on its own (`mnnvl_lamport`) rows.
+    let (dispatch, combine) = match fixed {
+        Some(fixed) => (fixed.dispatch, fixed.combine),
+        None => (dispatch, combine),
+    };
     Ok(Glm52VllmNvfp4DpAttnConfigs {
         parallel: parallel.clone(),
         local,
         routed_experts,
         dispatch,
         combine,
+        mega_moe,
     })
 }
 
@@ -245,20 +400,34 @@ pub fn resolve_configs(cfgs: &Glm52VllmNvfp4DpAttnConfigs) -> Glm52VllmNvfp4DpAt
             .collect(),
         dispatch: cfgs.dispatch.clone(),
         combine: cfgs.combine.clone(),
+        mega_moe: cfgs.mega_moe.clone(),
     }
 }
 
 /// One sparse decoder layer under DP attention and EP MoE.
 struct DpSparseLayer {
     name: String,
+    /// DP ranks, which are the EP ranks.
+    ranks: usize,
     attention: VllmGlm52DsaAttnLocalWorklet,
     router: Glm52MoeRouterLocalWorklet,
     shared_expert: Glm52SharedExpertLocalWorklet,
     input_quant: Op<Nvfp4QuantKernel>,
-    dispatch: Op<MoeEpQuantizedAllGatherKernel>,
-    /// One per EP rank, ordered by identity-free active-expert workload.
-    routed_experts: Vec<Op<Nvfp4FusedMoeKernel>>,
-    combine: Op<MoeEpReduceScatterKernel>,
+    experts: ExpertPath,
+}
+
+/// How the routed tokens reach the experts and come back.
+enum ExpertPath {
+    /// vLLM's quantized all-gather, the routed experts and the bf16
+    /// reduce-scatter, with the shared expert outside them.
+    Measured {
+        dispatch: Op<MoeEpQuantizedAllGatherKernel>,
+        /// One per EP rank, ordered by identity-free active-expert workload.
+        routed_experts: Vec<Op<Nvfp4FusedMoeKernel>>,
+        combine: Op<MoeEpReduceScatterKernel>,
+    },
+    /// DeepGEMM's mega MoE: one launch per rank, shared expert included.
+    Mega(Op<MegaMoeKernel>),
 }
 
 impl DpSparseLayer {
@@ -304,31 +473,76 @@ impl DpSparseLayer {
                 bridge,
             )?,
             input_quant,
-            dispatch: build_atomic(
-                format!("{name}.moe.dispatch_ep_all_gather"),
-                resolved.dispatch.clone(),
-                MoeEpQuantizedAllGatherKernel::build,
-                bridge,
-            )?,
-            routed_experts: experts.into_iter().map(|expert| expert.fused_moe).collect(),
-            combine: build_atomic(
-                format!("{name}.moe.combine_ep_reduce_scatter"),
-                resolved.combine.clone(),
-                MoeEpReduceScatterKernel::build,
-                bridge,
-            )?,
+            experts: match &resolved.mega_moe {
+                Some(mega) => ExpertPath::Mega(build_atomic(
+                    format!("{name}.moe.mega_moe"),
+                    mega.clone(),
+                    MegaMoeKernel::build,
+                    bridge,
+                )?),
+                None => ExpertPath::Measured {
+                    dispatch: build_atomic(
+                        format!("{name}.moe.dispatch_ep_all_gather"),
+                        resolved.dispatch.clone(),
+                        MoeEpQuantizedAllGatherKernel::build,
+                        bridge,
+                    )?,
+                    routed_experts: experts.into_iter().map(|expert| expert.fused_moe).collect(),
+                    combine: build_atomic(
+                        format!("{name}.moe.combine_ep_reduce_scatter"),
+                        resolved.combine.clone(),
+                        MoeEpReduceScatterKernel::build,
+                        bridge,
+                    )?,
+                },
+            },
+            ranks: resolved.routed_experts.len(),
             name,
         })
     }
 
     fn ranks(&self) -> usize {
-        self.routed_experts.len()
+        self.ranks
     }
 
     /// Leaves are numbered in the order they are declared here, and `eval`
     /// pushes them in the same order.
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let ranks = self.ranks();
+        if let ExpertPath::Mega(mega) = &self.experts {
+            let local = labeled_max(
+                format!(
+                    "{} rank-local segment [Max over DP ranks: attention -> router + select -> \
+                     NVFP4 mega MoE input staging]",
+                    self.name
+                ),
+                (0..ranks)
+                    .map(|_| {
+                        CostNode::Sum(vec![
+                            self.attention.compile(builder),
+                            self.router.compile(builder),
+                            self.input_quant.compile(builder),
+                        ])
+                    })
+                    .collect(),
+            );
+            return CostNode::Labeled {
+                label: format!(
+                    "{} [sparse layer; DP attention x{ranks}; EP={ranks} DeepGEMM nvfp4 mega MoE \
+                     (dispatch, routed + shared experts, combine; one launch per rank)]",
+                    self.name
+                ),
+                child: Box::new(CostNode::Sum(vec![local, mega.compile(builder)])),
+            };
+        }
+        let ExpertPath::Measured {
+            dispatch,
+            routed_experts,
+            combine,
+        } = &self.experts
+        else {
+            unreachable!("the mega MoE returned above");
+        };
         let local = labeled_max(
             format!(
                 "{} rank-local segment [Max over DP ranks: attention -> router + select -> \
@@ -355,18 +569,18 @@ impl DpSparseLayer {
                 .map(|_| self.shared_expert.compile(builder))
                 .collect(),
         );
-        let dispatch = self.dispatch.compile(builder);
+        let dispatch = dispatch.compile(builder);
         let routed = labeled_max(
             format!(
                 "{}.moe.routed_experts [Max over EP ranks; every gathered token]",
                 self.name
             ),
-            self.routed_experts
+            routed_experts
                 .iter()
                 .map(|expert| expert.compile(builder))
                 .collect(),
         );
-        let combine = self.combine.compile(builder);
+        let combine = combine.compile(builder);
         let exchange = CostNode::Labeled {
             label: format!(
                 "{}.moe exchange [quantized all-gather -> routed experts -> reduce-scatter, \
@@ -388,6 +602,46 @@ impl DpSparseLayer {
     }
 
     fn eval(&self, batch: &DpBatch, ev: &mut Evaluator) {
+        if let ExpertPath::Mega(mega) = &self.experts {
+            for (group, &rows) in batch.groups.iter().zip(&batch.rows) {
+                self.attention.eval(&group.attention_input, ev);
+                self.router.eval_with_post_attn_norm(
+                    &Glm52MoeRouterLocalWorkletInput { batch_tokens: rows },
+                    true,
+                    ev,
+                );
+                eval_atomic_or_zero(
+                    &self.input_quant,
+                    Nvfp4QuantKernelInput { num_tokens: rows },
+                    rows == 0,
+                    ev,
+                );
+            }
+            // Every rank enters with its collective rows (the common graph
+            // size when padded, an idle rank's one-token dummy batch eager)
+            // and routes only its real tokens.
+            let routed: Vec<u32> = batch
+                .groups
+                .iter()
+                .zip(&batch.collective_tokens)
+                .map(|(group, &entered)| group.batch_tokens.min(entered))
+                .collect();
+            eval_atomic_or_zero(
+                mega,
+                MegaMoeKernelInput::from_rank_rows(&batch.collective_tokens, &routed),
+                batch.gathered_tokens == 0,
+                ev,
+            );
+            return;
+        }
+        let ExpertPath::Measured {
+            dispatch,
+            routed_experts,
+            combine,
+        } = &self.experts
+        else {
+            unreachable!("the mega MoE returned above");
+        };
         for (group, &rows) in batch.groups.iter().zip(&batch.rows) {
             self.attention.eval(&group.attention_input, ev);
             // No all-reduce owns the post-attention residual RMSNorm at TP1.
@@ -417,14 +671,14 @@ impl DpSparseLayer {
         }
         let idle = batch.gathered_tokens == 0;
         eval_atomic_or_zero(
-            &self.dispatch,
+            dispatch,
             MoeEpCollectiveKernelInput {
                 per_rank_tokens: batch.collective_tokens.clone(),
             },
             idle,
             ev,
         );
-        for expert in &self.routed_experts {
+        for expert in routed_experts {
             eval_atomic_or_zero(
                 expert,
                 Nvfp4FusedMoeKernelInput {
@@ -435,7 +689,7 @@ impl DpSparseLayer {
             );
         }
         eval_atomic_or_zero(
-            &self.combine,
+            combine,
             MoeEpCollectiveKernelInput {
                 per_rank_tokens: batch.collective_tokens.clone(),
             },
@@ -475,6 +729,8 @@ struct DpBatch {
     /// Every token the routed experts see on each rank; zero only when no
     /// rank has work.
     gathered_tokens: u32,
+    /// Each rank's HiSparse miss copy; empty without HiSparse.
+    hisparse: Vec<HisparseRankStep>,
 }
 
 /// vLLM's DP step agreement (`vllm/v1/worker/dp_utils.py`
@@ -492,6 +748,7 @@ fn dp_graph_rows(sorted_capture_sizes: &[u32], collective_tokens: &[u32]) -> Opt
 fn normalize_input(
     input: &UnifiedArchInput,
     ep_size: u16,
+    verify_width: u32,
     max_model_len: u32,
     sorted_capture_sizes: &[u32],
 ) -> Result<DpBatch, String> {
@@ -506,7 +763,7 @@ fn normalize_input(
         .groups
         .iter()
         .enumerate()
-        .map(|(index, group)| normalize_group(index, group, max_model_len))
+        .map(|(index, group)| normalize_group(index, group, verify_width, max_model_len))
         .collect::<Result<Vec<_>, _>>()?;
     if !input.tokens_per_source_rank.is_empty() {
         let expected: Vec<u32> = groups.iter().map(|group| group.batch_tokens).collect();
@@ -542,6 +799,7 @@ fn normalize_input(
         rows,
         collective_tokens,
         gathered_tokens,
+        hisparse: Vec::new(),
     })
 }
 
@@ -560,7 +818,14 @@ pub struct Glm52VllmNvfp4DpAttnDsaMoeModel {
     /// Full vocabulary: a TP1 `ParallelLMHead` shards nothing.
     lm_head: Op<SingleGemmKernel>,
     kv_cache_layout: KvCacheLayout,
+    /// Query rows each decode request presents: 1, or `draft_tokens + 1` for
+    /// the target of a DFlash2 verify.
+    verify_width: u32,
     cudagraph_capture_sizes: Vec<u32>,
+    /// SGLang HiSparse KV offload (see [`Self::with_hisparse`]); `None` keeps
+    /// the whole cache on the GPU.
+    hisparse: Option<HisparseConfig>,
+    host_offload: Option<KvHostOffload>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
@@ -577,11 +842,20 @@ pub fn build(
             recipe.parallel.ep_size, recipe.parallel.nvl_num_gpu
         )));
     }
-    if recipe.mtp_mode != Glm52MtpMode::Off || recipe.speculative_draft_tokens.is_some() {
+    // A verify is supported only for a proposer outside this graph: the MTP
+    // layer's draft passes are not modeled under data-parallel attention.
+    if recipe.mtp_mode != Glm52MtpMode::Off {
         return Err(fit_failed(
-            "data-parallel attention runs neither the MTP layer nor a speculative verify",
+            "data-parallel attention does not run the MTP layer",
         ));
     }
+    let verify_width = match recipe.speculative_draft_tokens {
+        None => 1,
+        Some(draft_tokens) => draft_tokens
+            .checked_add(1)
+            .filter(|&width| width > 1)
+            .ok_or_else(|| fit_failed("speculative draft_tokens must be in 1..u32::MAX"))?,
+    };
     let ep_size = resolved.parallel.ep_size;
     if resolved.routed_experts.len() != usize::from(ep_size)
         || resolved.dispatch.num_gpus != u32::from(ep_size)
@@ -643,19 +917,68 @@ pub fn build(
         name,
         ep_size,
         max_model_len: recipe.parallel.max_model_len,
+        verify_width,
         cudagraph_capture_sizes: resolved.parallel.cudagraph_capture_sizes.clone(),
+        hisparse: None,
+        host_offload: None,
         cost_flat: Vec::new(),
         n_slots: 0,
     };
-    let tree = model.cost_tree();
-    model.cost_flat = tree.flatten();
-    model.n_slots = tree.n_slots();
+    model.recompile();
     Ok(model)
 }
 
 impl Glm52VllmNvfp4DpAttnDsaMoeModel {
     pub fn ep_size(&self) -> u16 {
         self.ep_size
+    }
+
+    pub fn verify_width(&self) -> u32 {
+        self.verify_width
+    }
+
+    pub fn max_model_len(&self) -> u32 {
+        self.max_model_len
+    }
+
+    fn recompile(&mut self) {
+        let tree = self.cost_tree();
+        self.cost_flat = tree.flatten();
+        self.n_slots = tree.n_slots();
+    }
+
+    /// Serve the cache through SGLang HiSparse (`arch::hisparse`): each rank
+    /// keeps every full-index layer's indexer keys and a `buffer_tokens`
+    /// latent buffer per request on the GPU, the whole latent cache in its
+    /// share of the node's host DRAM (`nvl_num_gpu` GPUs per node unless the
+    /// config says otherwise), and pays the exposed host -> device miss copy
+    /// as one more `Max` over ranks per step. Kernels are unchanged.
+    pub fn with_hisparse(
+        mut self,
+        config: HisparseConfig,
+        nvl_num_gpu: u16,
+    ) -> Result<Self, BuildError> {
+        config.validate().map_err(fit_failed)?;
+        let latent_bytes_per_token =
+            u64::from(ep_graph::NUM_LAYERS) * ep_graph::mla_bytes_per_layer_token();
+        // A token's indexer keys stay on the GPU: one per full-index layer
+        // (IndexShare layers build no indexer and cache no key).
+        self.kv_cache_layout
+            .parts
+            .retain(|part| part.name != ep_graph::MLA_LATENT_PART);
+        let host_offload = config.kv_host_offload(latent_bytes_per_token, 0, nvl_num_gpu, 1);
+        // In its place each request holds a fixed latent buffer on the GPU.
+        self.kv_cache_layout.parts.push(
+            KvCachePart::per_request(
+                crate::arch::hisparse::DEVICE_BUFFER_PART,
+                host_offload.device_bytes_per_request,
+            )
+            .not_prefix_reusable(),
+        );
+        self.host_offload = Some(host_offload);
+        self.hisparse = Some(config);
+        self.recompile();
+        Ok(self)
     }
 
     fn per_rank(
@@ -668,9 +991,16 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
 
     pub fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
+        let root = self.compile_root(&mut builder);
+        builder.finish(root)
+    }
+
+    /// The whole graph as one node of `builder`, so a speculative model can
+    /// compile it beside its proposer. Slots are declared in `eval_into` order.
+    pub(crate) fn compile_root(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let embedding = labeled_max(
             format!("{}.main.embedding [Max over DP ranks]", self.name),
-            self.per_rank(&mut builder, |b| self.embedding.compile(b)),
+            self.per_rank(builder, |b| self.embedding.compile(b)),
         );
         let dense = CostNode::Labeled {
             label: "layers 0..2: dense + full index (3 layers) [Max over DP ranks]".to_string(),
@@ -678,7 +1008,7 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 n: NUM_DENSE_LAYERS,
                 child: Box::new(CostNode::Max {
                     overlap: 1.0,
-                    children: self.per_rank(&mut builder, |b| {
+                    children: self.per_rank(builder, |b| {
                         CostNode::Sum(vec![
                             self.dense_attention.compile(b),
                             self.dense_ffn.compile(b),
@@ -691,7 +1021,7 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
             label: "layers 3..5: sparse + IndexShare (3 layers)".to_string(),
             child: Box::new(CostNode::Scale {
                 n: NUM_INITIAL_SHARED_LAYERS,
-                child: Box::new(self.initial_shared.compile(&mut builder)),
+                child: Box::new(self.initial_shared.compile(builder)),
             }),
         };
         let cycle = CostNode::Labeled {
@@ -699,10 +1029,10 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
             child: Box::new(CostNode::Scale {
                 n: NUM_SPARSE_CYCLES,
                 child: Box::new(CostNode::Sum(vec![
-                    self.cycle_full.compile(&mut builder),
+                    self.cycle_full.compile(builder),
                     CostNode::Scale {
                         n: NUM_SHARED_PER_CYCLE,
-                        child: Box::new(self.cycle_shared.compile(&mut builder)),
+                        child: Box::new(self.cycle_shared.compile(builder)),
                     },
                 ])),
             }),
@@ -712,37 +1042,68 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 "{}.main output head [Max over DP ranks: final residual RMSNorm -> full-vocab lm_head]",
                 self.name
             ),
-            self.per_rank(&mut builder, |b| {
+            self.per_rank(builder, |b| {
                 CostNode::Sum(vec![self.final_norm.compile(b), self.lm_head.compile(b)])
             }),
         );
-        let root = CostNode::Labeled {
+        let mut sections = vec![embedding, dense, initial_shared, cycle, head];
+        if let Some(hisparse) = &self.hisparse {
+            sections.push(hisparse.compile(&self.name, self.ep_size, builder));
+        }
+        CostNode::Labeled {
             label: format!(
                 "{} (Glm52VllmNvfp4DpAttnDsaMoeModel) [DP attention x{n} at TP1; EP{n} NVFP4 MoE; \
-                 timing_context<={}]",
+                 {} query row(s) per decode request; timing_context<={}]",
                 self.name,
+                self.verify_width,
                 self.max_model_len,
                 n = self.ep_size
             ),
-            child: Box::new(CostNode::Sum(vec![
-                embedding,
-                dense,
-                initial_shared,
-                cycle,
-                head,
-            ])),
-        };
-        builder.finish(root)
+            child: Box::new(CostNode::Sum(sections)),
+        }
     }
 
     fn normalize(&self, input: &UnifiedArchInput) -> DpBatch {
-        normalize_input(
+        let mut batch = normalize_input(
             input,
             self.ep_size,
+            self.verify_width,
             self.max_model_len,
             &self.cudagraph_capture_sizes,
         )
-        .unwrap_or_else(|reason| panic!("invalid Glm52VllmNvfp4DpAttnDsaMoeModel input: {reason}"))
+        .unwrap_or_else(|reason| panic!("invalid Glm52VllmNvfp4DpAttnDsaMoeModel input: {reason}"));
+        if let Some(hisparse) = &self.hisparse {
+            batch.hisparse = input
+                .groups
+                .iter()
+                .map(|group| {
+                    hisparse.rank_step(
+                        &group.decode_kv_lens,
+                        self.verify_width,
+                        ep_graph::mla_bytes_per_layer_token(),
+                        ep_graph::NUM_LAYERS,
+                    )
+                })
+                .collect();
+        }
+        batch
+    }
+
+    /// Fill the slots of [`Self::compile_root`] for one iteration.
+    pub(crate) fn eval_into(&self, input: &UnifiedArchInput, ev: &mut Evaluator) {
+        self.eval_normalized(&self.normalize(input), ev);
+    }
+
+    /// See [`IterwiseUnifiedModel::check_input`].
+    pub(crate) fn check_unified_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
+        normalize_input(
+            batch,
+            self.ep_size,
+            self.verify_width,
+            self.max_model_len,
+            &self.cudagraph_capture_sizes,
+        )
+        .map(|_| ())
     }
 
     fn eval_normalized(&self, batch: &DpBatch, ev: &mut Evaluator) {
@@ -782,24 +1143,25 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 ev,
             );
         }
+        for &step in &batch.hisparse {
+            push_rank_step(step, ev);
+        }
     }
 }
 
 impl IterwiseUnifiedModel for Glm52VllmNvfp4DpAttnDsaMoeModel {
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
-        normalize_input(
-            batch,
-            self.ep_size,
-            self.max_model_len,
-            &self.cudagraph_capture_sizes,
-        )
-        .map(|_| ())
+        self.check_unified_input(batch)
     }
 
     /// One token's cache, which one rank holds whole: 78 layers of MLA latent
     /// plus index key, with nothing replicated.
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
+    }
+
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        self.host_offload
     }
 
     fn gpus_per_replica(&self) -> u16 {
@@ -909,6 +1271,8 @@ mod tests {
             max_model_len: 131_072,
             gpu_name: "NVIDIA B200".to_string(),
             cudagraph_capture_sizes: Vec::new(),
+            expert_exchange: ExpertExchange::MeasuredAllgather,
+            dsa_topk_decode: DsaTopkDecode::VllmCuda,
         }
     }
 
@@ -961,6 +1325,193 @@ mod tests {
             groups,
             back_pass: None,
         }
+    }
+
+    /// A verify group: each decode request presents `width` rows.
+    fn verify_group(decode: &[u32], width: u32) -> ArchGroupInput {
+        let decode_tokens = decode.len() as u32 * width;
+        ArchGroupInput {
+            batch_tokens: decode_tokens,
+            prefill_tokens: 0,
+            decode_tokens,
+            prefill_chunk_pairs: Vec::new(),
+            decode_kv_lens: decode.to_vec(),
+            total_kv_len: decode.iter().map(|&kv| kv.saturating_sub(width)).sum(),
+        }
+    }
+
+    fn built_with(parallel: Glm52VllmNvfp4DpAttnParallel) -> Glm52VllmNvfp4DpAttnDsaMoeModel {
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let cfgs = build_configs(&model_cfg("glm52_nvfp4"), &parallel, &demand(), false).unwrap();
+        build("unified".to_string(), resolve_configs(&cfgs), &bridge).unwrap()
+    }
+
+    /// Catches a verify target that bills a request's `k + 1` rows as `k + 1`
+    /// requests, scores only one logit per request, or pads the request count
+    /// rather than its rows.
+    #[test]
+    fn a_verify_step_lowers_each_request_once_with_its_rows() {
+        let sizes = vllm_capture_sizes(2_048);
+        let batch = normalize_input(
+            &input(vec![
+                verify_group(&[100, 2_000, 300], 4),
+                verify_group(&[50], 4),
+                group(&[], &[]),
+                verify_group(&[], 4),
+            ]),
+            4,
+            4,
+            131_072,
+            &sizes,
+        )
+        .unwrap();
+        let busy = &batch.groups[0];
+        assert_eq!(busy.batch_tokens, 12);
+        assert_eq!(busy.request_count, 3);
+        assert_eq!(busy.logits_rows, 12);
+        let decode = busy.attention_input.decode.as_ref().unwrap();
+        assert_eq!(busy.attention_input.num_new_tokens, 12);
+        assert_eq!(decode.batch_size, 3);
+        assert_eq!(decode.context_len, 2_000);
+        // Twelve rows replay the 16-token graph on every rank.
+        assert_eq!(batch.rows, vec![16; 4]);
+        assert_eq!(batch.collective_tokens, vec![16; 4]);
+
+        let ragged = |group: ArchGroupInput| {
+            normalize_input(&input(vec![group; 4]), 4, 4, 131_072, &sizes).is_err()
+        };
+        // A decode request must present exactly the verify width ...
+        assert!(ragged(group(&[], &[100, 200])));
+        // ... at a context that holds it.
+        assert!(ragged(verify_group(&[3], 4)));
+    }
+
+    /// Catches HiSparse keeping the latent on the GPU, or its copy missing a
+    /// rank or landing before a kernel slot.
+    #[test]
+    fn hisparse_keeps_the_indexer_on_the_gpu_and_bills_one_copy_per_rank() {
+        use crate::arch::hisparse::{HisparseConfig, HISPARSE_H2D_IO_KIND};
+        let ep_size = 8;
+        let model = built("glm52_nvfp4", ep_size)
+            .with_hisparse(HisparseConfig::default(), ep_size)
+            .unwrap();
+        // Only the 21 full-index layers' keys stay per token.
+        assert_eq!(model.kv_cache_layout().per_token_bytes(), 21 * 132);
+        let offload = model.kv_host_offload().unwrap();
+        assert_eq!(offload.host_bytes_per_token, 78 * 576);
+        assert_eq!(offload.device_bytes_per_request, 4096 * 44_928);
+        assert_eq!(offload.host_bytes_per_partition, 250_000_000_000);
+        let slots = model.cost_log_manifest().slots;
+        let copies: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.kind == HISPARSE_H2D_IO_KIND)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            copies,
+            (expected_slot_count(ep_size)..model.n_slots).collect::<Vec<_>>()
+        );
+        let mut groups = vec![group(&[], &[]); usize::from(ep_size)];
+        groups[0] = group(&[], &[100_000, 2_000]);
+        let batch = model.normalize(&input(groups));
+        assert_eq!(batch.hisparse.len(), usize::from(ep_size));
+        assert_eq!(batch.hisparse[0].offloaded_requests, 1);
+        assert!((batch.hisparse[0].misses_per_layer - 0.134 * 2048.0).abs() < 1e-6);
+        assert!(built("glm52_nvfp4", ep_size).kv_host_offload().is_none());
+    }
+
+    /// Catches the mega MoE leaving a shared expert, a collective or a
+    /// per-rank routed kernel beside it, or pricing it at the padded rows
+    /// as routed tokens.
+    #[test]
+    fn mega_moe_replaces_the_exchange_and_both_shared_expert_streams() {
+        let ep_size = 8;
+        let model = built_with(Glm52VllmNvfp4DpAttnParallel {
+            expert_exchange: ExpertExchange::MegaMoe,
+            ..parallel(ep_size)
+        });
+        let ep = usize::from(ep_size);
+        let sparse = |attention: usize| ep * (attention + ROUTER_SLOTS + INPUT_QUANT_SLOTS) + 1;
+        assert_eq!(
+            model.n_slots,
+            ep + ep * (ATTN_FULL_SLOTS + DENSE_FFN_SLOTS)
+                + sparse(ATTN_SHARED_SLOTS)
+                + sparse(ATTN_FULL_SLOTS)
+                + sparse(ATTN_SHARED_SLOTS)
+                + 2 * ep
+        );
+        let slots = model.cost_log_manifest().slots;
+        assert_eq!(
+            slots.iter().filter(|slot| slot.kind == "mega_moe").count(),
+            3
+        );
+        assert!(!slots.iter().any(|slot| slot.name.contains("shared_expert")
+            || slot.kind.starts_with("moe_ep_")
+            || slot.kind == "nvfp4_fused_moe"));
+        // Entered rows: the padded graph size; routed: the real tokens.
+        let sizes = vllm_capture_sizes(2_048);
+        let batch = normalize_input(
+            &input(vec![
+                group(&[], &[100; 5]),
+                group(&[], &[]),
+                group(&[], &[200]),
+                group(&[], &[]),
+            ]),
+            4,
+            1,
+            131_072,
+            &sizes,
+        )
+        .unwrap();
+        let routed: Vec<u32> = batch
+            .groups
+            .iter()
+            .zip(&batch.collective_tokens)
+            .map(|(group, &entered)| group.batch_tokens.min(entered))
+            .collect();
+        let mega = MegaMoeKernelInput::from_rank_rows(&batch.collective_tokens, &routed);
+        assert_eq!(
+            (mega.num_tokens, mega.group_tokens, mega.min_tokens),
+            (8, 6, Some(8))
+        );
+    }
+
+    /// Catches the fixed-pattern exchange changing the graph rather than only
+    /// the collectives' rows, and the decode top-k choice not reaching every
+    /// indexer.
+    #[test]
+    fn exchange_and_topk_options_change_only_their_backends() {
+        let fixed = configs_with(Glm52VllmNvfp4DpAttnParallel {
+            expert_exchange: ExpertExchange::FixedPattern,
+            dsa_topk_decode: DsaTopkDecode::BestOfDeepSelect,
+            ..parallel(8)
+        });
+        assert_eq!(fixed.dispatch.backends, vec!["mnnvl_lamport"]);
+        assert_eq!(fixed.combine.backends, vec!["mnnvl_lamport"]);
+        assert_eq!(fixed.dispatch.hidden_size.get(), 6144);
+        for attention in [
+            &fixed.local.dense_full_index_attention,
+            &fixed.local.initial_shared_attention,
+            &fixed.local.cycle_full_attention,
+            &fixed.local.cycle_shared_attention,
+        ] {
+            assert_eq!(
+                attention.index_decode_topk_backends,
+                vec!["deep_select", "vllm_cuda"]
+            );
+        }
+        let model = built_with(Glm52VllmNvfp4DpAttnParallel {
+            expert_exchange: ExpertExchange::FixedPattern,
+            ..parallel(8)
+        });
+        assert_eq!(model.n_slots, expected_slot_count(8));
+        assert!(configs_with(parallel(8)).mega_moe.is_none());
+    }
+
+    fn configs_with(parallel: Glm52VllmNvfp4DpAttnParallel) -> Glm52VllmNvfp4DpAttnConfigs {
+        build_configs(&model_cfg("glm52_nvfp4"), &parallel, &demand(), false).unwrap()
     }
 
     #[test]
@@ -1117,6 +1668,7 @@ mod tests {
                 group(&[], &[]),
             ]),
             4,
+            1,
             131_072,
             &[],
         )
@@ -1126,7 +1678,7 @@ mod tests {
         assert_eq!(busy.gathered_tokens, 6_148);
         assert_eq!(busy.groups[2].batch_tokens, 2_050);
 
-        let idle = normalize_input(&input(vec![group(&[], &[]); 4]), 4, 131_072, &[]).unwrap();
+        let idle = normalize_input(&input(vec![group(&[], &[]); 4]), 4, 1, 131_072, &[]).unwrap();
         assert_eq!(idle.collective_tokens, vec![0; 4]);
         assert_eq!(idle.gathered_tokens, 0);
     }
@@ -1138,7 +1690,7 @@ mod tests {
         assert_eq!(sizes[..5], [1, 2, 4, 8, 16]);
         assert_eq!(sizes.last(), Some(&2_048));
         let step = |groups: Vec<ArchGroupInput>| {
-            normalize_input(&input(groups), 4, 131_072, &sizes).unwrap()
+            normalize_input(&input(groups), 4, 1, 131_072, &sizes).unwrap()
         };
 
         // One 1000-token prompt: the busy rank's graph is 1008, and the three

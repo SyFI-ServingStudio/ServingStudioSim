@@ -33,30 +33,30 @@ use crate::arch::{
     glm52_sglang_nvfp4_tp_dsa_moe, glm52_vllm_dsa_moe, glm52_vllm_nvfp4_dp_attn_dsa_moe,
     glm52_vllm_nvfp4_dsa_moe, glm52_vllm_nvfp4_pp_dsa_moe, glm53_flash_vllm_fp8_dp_attn_ep_moe,
     glm53_flash_vllm_fp8_kda_dsa_moe, glm53_flash_vllm_fp8_pp_kda_dsa_moe,
-    glm53_vllm_nvfp4_dsa_moe_dflash2, inkling_vllm_nvfp4_rel_attn_moe, llama3_dense,
-    llama3_dense_tp, llama3_dp_attn_tp_ffn, mimo_v2_vllm_fp8_swa_moe, qwen35_vllm_nvfp4_gdn_dense,
-    qwen36_local, qwen3_attn_layerwise, qwen3_ffn_moe_layerwise, qwen3_fp8_ffn_moe_layerwise,
-    qwen3_moe_dp_attn_ep_ffn, qwen3_moe_fp8_dp_attn_ep_ffn, qwen3_vllm_moe_dp_attn_ep_ffn,
-    qwen4_exp_vllm_nvfp4_gdn_qsa_moe, AttnLayerwiseModel, DeepseekV41ModelCfg,
-    DeepseekV41VllmDpDsparkModel, DeepseekV41VllmDsparkModel, DeepseekV41VllmModel,
-    DeepseekV41VllmParallel, DeepseekV4ModelCfg, DeepseekV4VllmModel, DeepseekV4VllmParallel,
-    DenseParallel, DenseTpParallel, Dflash2DraftResolved, DpAttnTpFfnParallel, DsparkCfg,
-    FfnLayerwiseModel, Glm52ModelCfg, Glm52MtpMode, Glm52SglangNvfp4TpDsaMoeModel,
-    Glm52SglangNvfp4TpDsaMoeParallel, Glm52VllmDsaMoeModel, Glm52VllmDsaMoeParallel,
-    Glm52VllmNvfp4DpAttnDsaMoeModel, Glm52VllmNvfp4DpAttnParallel, Glm52VllmNvfp4DsaMoeModel,
-    Glm52VllmNvfp4DsaMoeParallel, Glm52VllmNvfp4DsaMoeSpeculativeModel,
-    Glm52VllmNvfp4PpDsaMoeModel, Glm52VllmNvfp4PpParallel, Glm53FlashKernelPath,
-    Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmFp8PpModel, Glm53FlashVllmFp8PpParallel,
-    Glm53FlashVllmModel, Glm53FlashVllmParallel, Glm53VllmNvfp4DsaMoeDflash2Model,
-    InklingExpertDemand, InklingExpertPrecision, InklingModelCfg, InklingVllmModel,
-    InklingVllmParallel, IterwiseUnifiedModel, Llama3DenseModel, Llama3DenseTpModel,
-    Llama3DpAttnTpFfnModel, MimoV2ModelCfg, MimoV2VllmModel, MimoV2VllmParallel, Qwen35ModelCfg,
-    Qwen35VllmModel, Qwen35VllmParallel, Qwen36LocalModel, Qwen36LocalParallel, Qwen36ModelCfg,
-    Qwen3AttnLayerwiseModel, Qwen3AttnParallel, Qwen3FfnMoeLayerwiseModel, Qwen3FfnMoeParallel,
-    Qwen3Fp8FfnMoeLayerwiseModel, Qwen3Fp8FfnMoeParallel, Qwen3MoeDpAttnEpFfnModel,
-    Qwen3MoeFp8DpAttnEpFfnModel, Qwen3MoeFp8Parallel, Qwen3MoeParallel,
-    Qwen3VllmMoeDpAttnEpFfnModel, Qwen3VllmMoeParallel, Qwen4ExpModelCfg, Qwen4ExpVllmParallel,
-    Qwen4ExpVllmSpeculativeModel,
+    glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2, glm53_vllm_nvfp4_dsa_moe_dflash2,
+    inkling_vllm_nvfp4_rel_attn_moe, llama3_dense, llama3_dense_tp, llama3_dp_attn_tp_ffn,
+    mimo_v2_vllm_fp8_swa_moe, qwen35_vllm_nvfp4_gdn_dense, qwen36_local, qwen3_attn_layerwise,
+    qwen3_ffn_moe_layerwise, qwen3_fp8_ffn_moe_layerwise, qwen3_moe_dp_attn_ep_ffn,
+    qwen3_moe_fp8_dp_attn_ep_ffn, qwen3_vllm_moe_dp_attn_ep_ffn, qwen4_exp_vllm_nvfp4_gdn_qsa_moe,
+    AttnLayerwiseModel, DeepseekV41ModelCfg, DeepseekV41VllmDpDsparkModel,
+    DeepseekV41VllmDsparkModel, DeepseekV41VllmModel, DeepseekV41VllmParallel, DeepseekV4ModelCfg,
+    DeepseekV4VllmModel, DeepseekV4VllmParallel, DenseParallel, DenseTpParallel,
+    Dflash2DraftResolved, DpAttnTpFfnParallel, DsparkCfg, FfnLayerwiseModel, Glm52ModelCfg,
+    Glm52MtpMode, Glm52SglangNvfp4TpDsaMoeModel, Glm52SglangNvfp4TpDsaMoeParallel,
+    Glm52VllmDsaMoeModel, Glm52VllmDsaMoeParallel, Glm52VllmNvfp4DpAttnDsaMoeModel,
+    Glm52VllmNvfp4DpAttnParallel, Glm52VllmNvfp4DsaMoeModel, Glm52VllmNvfp4DsaMoeParallel,
+    Glm52VllmNvfp4DsaMoeSpeculativeModel, Glm52VllmNvfp4PpDsaMoeModel, Glm52VllmNvfp4PpParallel,
+    Glm53FlashKernelPath, Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmFp8PpModel,
+    Glm53FlashVllmFp8PpParallel, Glm53FlashVllmModel, Glm53FlashVllmParallel,
+    Glm53VllmNvfp4DsaMoeDflash2Model, InklingExpertDemand, InklingExpertPrecision, InklingModelCfg,
+    InklingVllmModel, InklingVllmParallel, IterwiseUnifiedModel, Llama3DenseModel,
+    Llama3DenseTpModel, Llama3DpAttnTpFfnModel, MimoV2ModelCfg, MimoV2VllmModel,
+    MimoV2VllmParallel, Qwen35ModelCfg, Qwen35VllmModel, Qwen35VllmParallel, Qwen36LocalModel,
+    Qwen36LocalParallel, Qwen36ModelCfg, Qwen3AttnLayerwiseModel, Qwen3AttnParallel,
+    Qwen3FfnMoeLayerwiseModel, Qwen3FfnMoeParallel, Qwen3Fp8FfnMoeLayerwiseModel,
+    Qwen3Fp8FfnMoeParallel, Qwen3MoeDpAttnEpFfnModel, Qwen3MoeFp8DpAttnEpFfnModel,
+    Qwen3MoeFp8Parallel, Qwen3MoeParallel, Qwen3VllmMoeDpAttnEpFfnModel, Qwen3VllmMoeParallel,
+    Qwen4ExpModelCfg, Qwen4ExpVllmParallel, Qwen4ExpVllmSpeculativeModel,
 };
 use crate::common::Fabric;
 use crate::timing::bridge::DType;
@@ -1489,41 +1489,79 @@ pub fn glm52_vllm_nvfp4_dsa_moe(
 
 /// Build the B200 GLM-5.2/5.3 NVFP4 graph under data-parallel attention and
 /// expert-parallel MoE: `ep_size` GPUs, each its own attention rank at TP1,
-/// sharing the routed experts.
+/// sharing the routed experts. `sel` is
+/// [`IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe`], or the
+/// [`IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2`] whose target this is
+/// (compiled at verify width `draft_tokens + 1`, the routed demand grouping
+/// that many consecutive rows). Its `hisparse_*` params serve the cache
+/// through SGLang HiSparse
+/// ([`Glm52VllmNvfp4DpAttnDsaMoeModel::with_hisparse`]).
 ///
 /// Routing is folded over `ep_size` ranks, so a popularity profile must have
 /// been captured at that `expert_parallel_size`.
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
-    model_spec: &ModelSpec,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmNvfp4DpAttnDsaMoeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
-        ep_size,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    let body_demand = source.demand(0..num_sparse_layers(&model_cfg) as usize, 1)?;
-    let parallel = Glm52VllmNvfp4DpAttnParallel {
+    let (IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
+        model: model_spec,
         ep_size,
         nvl_num_gpu,
         max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        expert_exchange,
+        dsa_topk_decode,
+        ..
+    }
+    | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+        model: model_spec,
+        ep_size,
+        nvl_num_gpu,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        expert_exchange,
+        dsa_topk_decode,
+        ..
+    }) = sel
+    else {
+        bail!("{sel:?} is not a GLM-5.2/5.3 NVFP4 DP-attention selector");
+    };
+    let draft_tokens = match sel {
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => Some(*draft_tokens),
+        _ => None,
+    };
+    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model_cfg.num_experts.get(),
+        experts_per_token: model_cfg.router_top_k,
+        ep_size: *ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: num_sparse_layers(&model_cfg),
+    };
+    let verify_width = match draft_tokens {
+        None => 1,
+        Some(draft_tokens) => draft_tokens
+            .checked_add(1)
+            .context("speculative draft_tokens + 1 overflows u32")?,
+    };
+    let body_demand = source.demand(0..num_sparse_layers(&model_cfg) as usize, verify_width)?;
+    let parallel = Glm52VllmNvfp4DpAttnParallel {
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        max_model_len: *max_model_len,
         gpu_name: gpu.to_string(),
         cudagraph_capture_sizes: {
             let mut sizes = cudagraph_capture_sizes.to_vec();
@@ -1531,18 +1569,88 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
             sizes.dedup();
             sizes
         },
+        expert_exchange: *expert_exchange,
+        dsa_topk_decode: *dsa_topk_decode,
     };
-    let configs = glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(
-        &model_cfg,
-        &parallel,
-        &body_demand,
-        model_spec.fp8,
-    )
+    let configs = match draft_tokens {
+        None => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(
+            &model_cfg,
+            &parallel,
+            &body_demand,
+            model_spec.fp8,
+        ),
+        Some(draft_tokens) => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_verify_configs(
+            &model_cfg,
+            &parallel,
+            &body_demand,
+            model_spec.fp8,
+            draft_tokens,
+        ),
+    }
     .context("expanding B200 GLM-5.2 NVFP4 DP-attention + EP architecture configs")?;
     let resolved = glm52_vllm_nvfp4_dp_attn_dsa_moe::resolve_configs(&configs);
-    glm52_vllm_nvfp4_dp_attn_dsa_moe::build(name.to_string(), resolved, bridge).context(
-        "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
+    let model = glm52_vllm_nvfp4_dp_attn_dsa_moe::build(name.to_string(), resolved, bridge)
+        .context(
+            "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
+        )?;
+    match sel.hisparse() {
+        None => Ok(model),
+        Some(config) => Ok(model.with_hisparse(config, *nvl_num_gpu)?),
+    }
+}
+
+/// GLM-5.3 NVFP4 (DP-attention/EP graph) verifying the GLM-5.3 DFlash2
+/// proposer: one TP1 draft per attention DP rank. The target is
+/// [`glm52_vllm_nvfp4_dp_attn_dsa_moe`] compiled at verify width
+/// `draft_tokens + 1`; the draft is the one
+/// [`glm53_vllm_nvfp4_dsa_moe_dflash2`] runs, at TP1, with the selector's
+/// draft-chain options.
+pub fn glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::Glm53VllmNvfp4DpAttnDflash2Model> {
+    let IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+        draft_tokens,
+        draft_sliding_window,
+        draft_attention,
+        draft_topk,
+        draft_context_kv_store,
+        draft_qk_norm_rope_kv_write,
+        draft_conv_residual_norm,
+        ..
+    } = sel
+    else {
+        bail!("{sel:?} is not glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2");
+    };
+    let checkpoint = &GLM53_DFLASH2;
+    anyhow::ensure!(
+        (1..=checkpoint.draft_tokens()).contains(draft_tokens),
+        "the {} draft has block_size {} and drafts 1..={} tokens, not {draft_tokens}",
+        checkpoint.name,
+        checkpoint.block_size,
+        checkpoint.draft_tokens()
+    );
+    let target = glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?;
+    let chain = Dflash2DraftChain {
+        attention: *draft_attention,
+        topk: *draft_topk,
+        context_kv_store: *draft_context_kv_store,
+        qk_norm_rope_kv_write: *draft_qk_norm_rope_kv_write,
+        conv_residual_norm: *draft_conv_residual_norm,
+    };
+    let draft = dflash2_draft_resolved(
+        checkpoint,
+        1,
+        gpu,
+        *draft_tokens,
+        *draft_sliding_window,
+        &chain,
     )
+    .context("expanding the DFlash2 draft configs")?;
+    glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::build(name, target, *draft_tokens, &draft, bridge)
+        .context("building GLM-5.3 NVFP4 DP + DFlash2 (often a missing profile.db row)")
 }
 
 /// Build the B200 GLM-5.2/5.3 NVFP4 graph under pure pipeline parallelism:
@@ -2424,7 +2532,8 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         indexer_max_logits_mb: *indexer_max_logits_mb,
         draft_tokens: *draft_tokens,
-        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange::FixedPattern,
+        expert_exchange:
+            crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange::FixedPattern,
         dsa_context_parallel: false,
         layer_context_parallel: false,
     };
@@ -3156,30 +3265,9 @@ pub fn build_iter_model(
             name,
             bridge,
         )?),
-        IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
-            model,
-            ep_size,
-            nvl_num_gpu,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-        } => Box::new(glm52_vllm_nvfp4_dp_attn_dsa_moe(
-            model,
-            *ep_size,
-            *nvl_num_gpu,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
+        IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
+            Box::new(glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?)
+        }
         IterArchSel::Glm52VllmNvfp4PpDsaMoe {
             model,
             pp_size,
@@ -3396,6 +3484,7 @@ pub fn build_iter_model(
         )?),
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
+        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
         | IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { .. }
@@ -3470,6 +3559,12 @@ pub fn build_speculative_iter_model(
                 gpu,
                 name,
                 bridge,
+            )?),
+            *draft_tokens,
+        )),
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => Ok((
+            Box::new(glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                selector, gpu, name, bridge,
             )?),
             *draft_tokens,
         )),
@@ -3884,6 +3979,7 @@ fn build_arch(
                 let (gpus, shape, manifest, kv_cache) = match selector {
                     IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
                     | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
+                    | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
                     | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
                     | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
                     | IterArchSel::Glm53FlashNvfp4PhaseSwitchedTpPrefillDflash2 { .. }
@@ -4087,6 +4183,111 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    /// Catches the GLM-5.3 DP + DFlash2 composition losing a piece: the target
+    /// verifies `k + 1` rows with no commit after it, each of the eight ranks
+    /// runs its own TP1 draft (no all-reduce) after the target's slots, the
+    /// draft's KV joins every token of a rank, and HiSparse reaches the target.
+    #[test]
+    fn glm53_dp_dflash2_drafts_per_rank_after_a_commitless_verify() {
+        use crate::arch::contract::{
+            SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
+            SpeculativeUnifiedModel,
+        };
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let sel = |extra: serde_json::Value| -> IterArchSel {
+            let mut value = serde_json::json!({
+                "type": "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
+                "model_config": Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("model/config/glm52_nvfp4.json"),
+                "fp8": false,
+                "ep_size": 8,
+                "nvl_num_gpu": 8,
+                "max_model_len": 131_072,
+                "draft_tokens": 7,
+                "cudagraph_capture_sizes": [64, 8, 16, 32],
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(value).unwrap()
+        };
+        let model = glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+            &sel(serde_json::json!({})),
+            "NVIDIA B200",
+            "test",
+            &bridge,
+        )
+        .unwrap();
+        let slots = model.cost_log_manifest().slots;
+        let drafted: Vec<bool> = slots
+            .iter()
+            .map(|slot| slot.name.starts_with("test.dflash2"))
+            .collect();
+        assert!(drafted.windows(2).all(|w| w[0] <= w[1]));
+        assert!(slots.iter().all(|slot| !slot.kind.starts_with("kda_")));
+        assert!(slots
+            .iter()
+            .filter(|slot| slot.name.starts_with("test.dflash2"))
+            .all(|slot| !slot.kind.starts_with("all_reduce")));
+        assert_eq!(model.gpus_per_replica(), 8);
+        assert_eq!(model.num_attn_dp_groups(), 8);
+        assert_eq!(model.drafting_slots_per_request(), 7);
+        // 78 latents of 576 B + 21 index keys of 132 B, plus six draft layers
+        // x 8 KV heads x 128 x K/V x fp8, on the one rank holding the token.
+        assert_eq!(
+            model.kv_cache_layout().per_token_bytes(),
+            78 * 576 + 21 * 132 + 12_288
+        );
+        let group = |decodes: usize| SpeculativeArchGroupInput {
+            batch_tokens: decodes as u32 * 8,
+            prefill_tokens: 0,
+            decode_tokens: decodes as u32 * 8,
+            prefill_chunk_pairs: Vec::new(),
+            decode_requests: vec![
+                SpeculativeDecodeInput {
+                    kv_len: 1_000,
+                    query_len: 8,
+                    committed_rows: 3,
+                };
+                decodes
+            ],
+            total_kv_len: decodes as u32 * 992,
+        };
+        let groups: Vec<_> = (0..8).map(|rank| group(rank % 3)).collect();
+        let input = SpeculativeArchInput {
+            draft_tokens: 7,
+            tokens_per_source_rank: groups.iter().map(|g| g.batch_tokens).collect(),
+            groups,
+            dsa_cp: Vec::new(),
+        };
+        assert!(model.check_input(&input).is_ok());
+        let mut narrow = input.clone();
+        narrow.groups[1].decode_requests[0].query_len = 4;
+        assert!(model.check_input(&narrow).is_err());
+        let (mut slots_buf, mut scratch) = (Vec::new(), Vec::new());
+        let total = model.eval_speculative_iter(&input, &mut slots_buf, &mut scratch);
+        assert!(total.m.time_ms.is_finite());
+
+        let hs = glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+            &sel(serde_json::json!({"hisparse_buffer_tokens": 49_152})),
+            "NVIDIA B200",
+            "test",
+            &bridge,
+        )
+        .unwrap();
+        assert_eq!(hs.kv_cache_layout().per_token_bytes(), 21 * 132 + 12_288);
+        assert!(hs.kv_host_offload().is_some());
+        assert!(glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+            &sel(serde_json::json!({"draft_tokens": 8})),
+            "NVIDIA B200",
+            "test",
+            &bridge
+        )
+        .is_err());
+    }
 
     #[test]
     fn glm53_flash_kernel_path_reads_the_layout_params() {

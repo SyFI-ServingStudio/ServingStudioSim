@@ -392,6 +392,7 @@ impl KvCacheStore {
     fn writeback_hold(&self, tokens: u64) -> KvFootprint {
         KvFootprint {
             reserved_units: self.accounting.footprint(tokens, 0),
+            context_tokens: 0,
             basis: ReservationBasis::FullFootprint,
         }
     }

@@ -11,6 +11,27 @@
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::timing::{CostManifest, CostManifestDoc, LeafMetrics, SlotInput};
 
+/// The host tier of a KV cache split between GPU and host memory (SGLang
+/// HiSparse). Same "total over the attention ranks of one KV partition"
+/// convention as [`IterwiseUnifiedModel::kv_cache_layout`].
+///
+/// A request's GPU footprint is the layout's bytes at its context: the layout
+/// of an offloading arch leaves the offloaded part out and declares
+/// `device_bytes_per_request` as a per-request part. Its host footprint is
+/// `context * host_bytes_per_token`, and the host tier of one KV partition
+/// holds at most `host_bytes_per_partition`. Admission must fit both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvHostOffload {
+    /// Fixed GPU bytes one request holds whatever its context: the device
+    /// buffer the sparse attention reads from. The arch's layout carries it
+    /// as its [`crate::arch::hisparse::DEVICE_BUFFER_PART`] part.
+    pub device_bytes_per_request: u64,
+    /// Host bytes one context token occupies.
+    pub host_bytes_per_token: u64,
+    /// Host memory one KV partition may use.
+    pub host_bytes_per_partition: u64,
+}
+
 /// One attention/FFN group view for an iter-wise batch. Local/unified and PD
 /// prefill/decode workers usually pass one group; HP/DP-attn variants may pass
 /// multiple groups.
@@ -225,6 +246,17 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
     /// reconstructs each request's exact causal interaction.
     fn logs_decode_kv_lens(&self) -> bool {
         false
+    }
+
+    /// The host tier of a KV cache split between GPU and host memory
+    /// (SGLang HiSparse), or `None` (the default) for a GPU-resident cache.
+    ///
+    /// When `Some`, the per-token parts of [`Self::kv_cache_layout`] are only
+    /// the part of a token's cache that stays on the GPU for the request's
+    /// whole life, and the returned facts carry the rest: see
+    /// [`KvHostOffload`].
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        None
     }
 
     /// GPUs one replica of this model spans. The model_arch is the source of truth
@@ -541,6 +573,11 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// The target model's layout plus the drafter's own cache parts. See
     /// [`IterwiseUnifiedModel::kv_cache_layout`].
     fn kv_cache_layout(&self) -> KvCacheLayout;
+
+    /// See [`IterwiseUnifiedModel::kv_host_offload`].
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        None
+    }
 
     /// Maximum context accepted by the model's timing kernels. A verify
     /// window that would pass it is clipped

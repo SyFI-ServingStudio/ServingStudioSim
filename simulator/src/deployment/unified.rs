@@ -1001,31 +1001,10 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
-            IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
-                ep_size,
-                nvl_num_gpu,
-                max_model_len,
-                routing,
-                routing_seed,
-                expert_popularity_file,
-                token_corpus_file,
-                cudagraph_capture_sizes,
-                ..
-            } => {
+            IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
                 ensure_hp_or_chunked_worker("GLM-5.2 NVFP4 DP attention", &g.worker)?;
                 let model = Arc::new(arch_build::glm52_vllm_nvfp4_dp_attn_dsa_moe(
-                    model_spec,
-                    *ep_size,
-                    *nvl_num_gpu,
-                    *max_model_len,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    cudagraph_capture_sizes,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
+                    &g.arch, &gpu_name, MODEL_NAME, bridge,
                 )?);
                 assemble_hp_or_chunked_flow(
                     "GLM-5.2 NVFP4 DP attention",
@@ -1037,6 +1016,24 @@ impl Deployment for UnifiedDeployment {
                     dp_cfg,
                     &g.worker,
                 )
+            }
+            // DFlash2 on the GLM-5.3 DP target: no recurrent state, and the
+            // draft's KV is full attention per token, so the plain speculative
+            // recipe's per-token store sizes each rank's partition.
+            IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => {
+                ensure_speculative(&g.worker, *draft_tokens)?;
+                let model = Arc::new(arch_build::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                    &g.arch, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_speculative_worker,
+                ))
             }
             // A pipeline stage is its own worker cadence, so the arch is not a
             // unified worker's model.

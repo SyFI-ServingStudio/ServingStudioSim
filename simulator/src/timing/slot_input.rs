@@ -118,6 +118,20 @@ pub struct Dflash2DraftAttnLog {
     pub rectangles: Vec<(u32, u32)>,
 }
 
+/// SGLang HiSparse's analytic host -> device miss copy for one attention DP
+/// rank in one step (`arch::hisparse`): the rank's decode requests, how many
+/// overflow the device buffer, their summed context, the misses per layer
+/// summed over requests, and the bytes copied over all layers. The slot's time
+/// is the exposed share of that copy.
+#[derive(Clone, Serialize)]
+pub struct HisparseH2dIoLog {
+    pub decode_requests: u32,
+    pub offloaded_requests: u32,
+    pub context_tokens: u64,
+    pub misses_per_layer: f64,
+    pub io_bytes: f64,
+}
+
 /// Gated DeltaNet causal-convolution prefill fan-in: every request-local
 /// sequence length whose metrics were accumulated into the one fixed leaf.
 #[derive(Clone, Serialize)]
@@ -298,6 +312,7 @@ log_inputs! {
     AttnDecode  => FlashinferAttnDecodeKernelInput,
     AttnRect    => FlashinferAttnRectKernelInput,
     Dflash2DraftAttn => Dflash2DraftAttnLog,
+    HisparseH2dIo => HisparseH2dIoLog,
     KvCacheAppend => KvCacheAppendKernelInput,
     MlaCacheAppend => MlaCacheAppendKernelInput,
     DsaIndexCacheAppend => DsaIndexCacheAppendKernelInput,

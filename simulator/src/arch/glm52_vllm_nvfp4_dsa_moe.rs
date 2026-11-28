@@ -2328,7 +2328,7 @@ pub(crate) fn normalize_input(
             input.groups.len()
         ));
     }
-    let group = normalize_group(0, &input.groups[0], max_model_len)?;
+    let group = normalize_group(0, &input.groups[0], 1, max_model_len)?;
     let total_tokens = group.batch_tokens;
     Ok(NormalizedBatch {
         groups: vec![group],
@@ -2341,11 +2341,22 @@ pub(crate) fn normalize_input(
 /// `group_index` only labels errors. A data-parallel graph lowers each of its
 /// attention groups through this, so every group obeys the same rules as the
 /// single tensor-parallel group.
+///
+/// Each decode request presents `verify_width` query rows at its final KV
+/// length: 1 for plain decode, `draft_tokens + 1` for the verify of a proposer
+/// outside this graph (the data-parallel graph under DFlash2). A one-token
+/// append after a cached prefix joins the decodes either way, as the GLM-5.3
+/// NVFP4 DFlash2 fork's indexer splits by query length
+/// ([`VerifyDecodeSplit::ByQueryLength`]).
 pub(crate) fn normalize_group(
     group_index: usize,
     group: &ArchGroupInput,
+    verify_width: u32,
     max_model_len: u32,
 ) -> std::result::Result<NormalizedGroup, String> {
+    if verify_width == 0 {
+        return Err("verify width must be positive".to_string());
+    }
     let mut prefill_tokens = 0_u32;
     let mut prefill_query_cache_pairs = Vec::with_capacity(group.prefill_chunk_pairs.len());
     let mut endpoint_context_lens =
@@ -2378,18 +2389,22 @@ pub(crate) fn normalize_group(
             group.prefill_tokens
         ));
     }
-    let decode_tokens = u32::try_from(group.decode_kv_lens.len())
+    let decode_request_count = u32::try_from(group.decode_kv_lens.len())
         .map_err(|_| format!("group {group_index} decode request count exceeds u32"))?;
+    let decode_tokens = decode_request_count
+        .checked_mul(verify_width)
+        .ok_or_else(|| format!("group {group_index} decode token count overflows u32"))?;
     if group.decode_tokens != decode_tokens {
         return Err(format!(
-            "group {group_index} decode_tokens {} must equal decode_kv_lens length {decode_tokens}",
+            "group {group_index} decode_tokens {} must equal decode_kv_lens length x verify width \
+             {verify_width} = {decode_tokens}",
             group.decode_tokens
         ));
     }
     for (request_index, &context) in group.decode_kv_lens.iter().enumerate() {
-        if !(1..=max_model_len).contains(&context) {
+        if !(verify_width..=max_model_len).contains(&context) {
             return Err(format!(
-                "group {group_index} decode request {request_index} context {context} must be in 1..={max_model_len}"
+                "group {group_index} decode request {request_index} context {context} must be in {verify_width}..={max_model_len}"
             ));
         }
         endpoint_context_lens.push(context);
@@ -2404,19 +2419,25 @@ pub(crate) fn normalize_group(
         ));
     }
     check_sparse_attention_rows(group_index, batch_tokens)?;
-    let request_count = u32::try_from(group.prefill_chunk_pairs.len() + group.decode_kv_lens.len())
-        .map_err(|_| format!("group {group_index} request count exceeds u32"))?;
+    let prefill_request_count = u32::try_from(group.prefill_chunk_pairs.len())
+        .map_err(|_| format!("group {group_index} prefill request count exceeds u32"))?;
+    let request_count = prefill_request_count
+        .checked_add(decode_request_count)
+        .ok_or_else(|| format!("group {group_index} request count overflows u32"))?;
+    // One row per prefill request and every decode query row: a verify scores
+    // all of them, and plain decode submits one per request.
+    let logits_rows = prefill_request_count
+        .checked_add(decode_tokens)
+        .ok_or_else(|| format!("group {group_index} logits row count overflows u32"))?;
     Ok(NormalizedGroup {
         batch_tokens,
         request_count,
-        // Without speculation every decode request submits one query row,
-        // so the sampler scores exactly one row per request.
-        logits_rows: request_count,
+        logits_rows,
         endpoint_context_lens,
         attention_input: attention_input(
             prefill_query_cache_pairs,
             group.decode_kv_lens.clone(),
-            1,
+            verify_width,
             true,
         ),
     })
@@ -2739,6 +2760,10 @@ pub(crate) fn indexer_bytes_per_layer_token() -> u64 {
     u64::from(INDEX_HEAD_DIM + DType::Fp32.size_bytes())
 }
 
+/// Name of the layout part holding the MLA latent, the part SGLang HiSparse
+/// moves to host memory.
+pub(crate) const MLA_LATENT_PART: &str = "mla";
+
 /// The MLA latent and DSA index caches of `mla_layers` and `index_layers`
 /// layers over an attention TP group of `attn_tp` ranks. vLLM and SGLang
 /// replicate both on every rank, so the group keeps `attn_tp` copies.
@@ -2750,8 +2775,11 @@ pub(crate) fn mla_dsa_kv_cache_layout(
     let replicas = u32::from(attn_tp);
     KvCacheLayout::new()
         .with_part(
-            KvCachePart::per_token("mla", u64::from(mla_layers) * mla_bytes_per_layer_token())
-                .replicated(replicas),
+            KvCachePart::per_token(
+                MLA_LATENT_PART,
+                u64::from(mla_layers) * mla_bytes_per_layer_token(),
+            )
+            .replicated(replicas),
         )
         .with_part(
             KvCachePart::per_token(

@@ -34,6 +34,7 @@ use crate::log::{
     KvSampler, KvSubmit, PrefixCacheActivation, PrefixCacheEvent, PrefixCacheEventKind,
     PrefixCacheEvictionReason, PrefixCacheLogger, PrefixCacheRetentionReason, HBM_TIER,
 };
+use crate::worker::kv::shared::host_tier::HostKvTier;
 use crate::worker::kv::shared::kv_accounting::SharedKvAccounting;
 use crate::worker::kv::shared::phase_switch_kv::PhaseSwitchKv;
 use crate::worker::kv::shared::prefix_cache::{
@@ -76,6 +77,9 @@ enum ReservationBasis {
 /// Hard-tier units one admission reserves.
 pub struct KvFootprint {
     reserved_units: u64,
+    /// Context tokens the reservation covers, which a host tier holds; 0 for
+    /// reservations a host tier does not count (holds, write-backs).
+    context_tokens: u64,
     basis: ReservationBasis,
 }
 
@@ -118,6 +122,9 @@ pub struct KvCacheStore {
     /// What a DSA context-parallel copy charges (`kv_cache_store/dsa_cp.rs`);
     /// `None` unless the worker runs DSA context parallel.
     dsa_cp_copy: Option<dsa_cp::DsaCpCopyCharge>,
+    /// A HiSparse-style host tier for the requests' context
+    /// ([`Self::with_host_tier`]); `None` keeps the whole cache on the GPU.
+    host_tier: Option<HostKvTier>,
 }
 
 impl KvStore for KvCacheStore {
@@ -250,7 +257,15 @@ impl IterWorkerKv for KvCacheStore {
         let used = partition_state.resident_units()
             + self.ledger.partition_held_and_cross(partition)
             + self.ledger.partition_promised(partition);
-        used as f64 / partition_state.capacity_units().max(1) as f64
+        let gpu = used as f64 / partition_state.capacity_units().max(1) as f64;
+        // With a host tier, the fuller of the two memories.
+        match self.host_tier {
+            None => gpu,
+            Some(tier) => gpu.max(tier.usage(
+                partition_state,
+                self.ledger.partition_promised_context(partition),
+            )),
+        }
     }
 
     fn release_external(&mut self, request: RequestId, current_kv: u64) -> Option<PartitionId> {
@@ -387,6 +402,7 @@ impl ChunkedPrefillKv for KvCacheStore {
             reserved_units: self
                 .accounting
                 .footprint(u64::from(post_prefill_context_tokens), future_tokens),
+            context_tokens: 0,
             basis: ReservationBasis::BoundedFuture,
         }
     }
@@ -711,11 +727,13 @@ impl TieredPrefixKv for KvCacheStore {
                 // reserves its replica only at admission.
                 Some(phase_switch) => KvFootprint {
                     reserved_units: phase_switch.balanced_units(hit.tokens - resident),
+                    context_tokens: 0,
                     basis: ReservationBasis::EveryPartition,
                 },
                 None => KvFootprint {
                     reserved_units: self.accounting.footprint(context, outputs)
                         + earlier * self.accounting.reusable_state_units(),
+                    context_tokens: 0,
                     basis: ReservationBasis::FullFootprint,
                 },
             },
@@ -1118,8 +1136,31 @@ impl KvCacheStore {
             tp_copies: TpCopies::default(),
             tp_copy_logger: None,
             dsa_cp_copy: None,
+            host_tier: None,
             accounting,
         }
+    }
+
+    /// Split each request's cache between GPU and host memory (SGLang
+    /// HiSparse): the GPU side is the accounting's layout (what the GPU keeps
+    /// of a token, the fixed device buffer per request), and `tier` bounds the
+    /// summed context of a partition's resident and reserved requests. Only
+    /// full-footprint admission checks it; the recipes that build one refuse
+    /// the others.
+    pub(crate) fn with_host_tier(mut self, tier: HostKvTier) -> Self {
+        self.host_tier = Some(tier);
+        self
+    }
+
+    /// The host half of [`Self::fits`]; always true without a host tier.
+    fn host_fits(&self, partition: PartitionId, context_tokens: u64) -> bool {
+        self.host_tier.is_none_or(|tier| {
+            tier.fits(
+                &self.partitions[partition as usize],
+                self.ledger.partition_promised_context(partition),
+                context_tokens,
+            )
+        })
     }
 
     /// Whether `partition` takes `add` more units once `credit` of what it
@@ -1420,6 +1461,8 @@ impl KvCacheStore {
                 u64::from(post_prefill_context_tokens),
                 u64::from(remaining_output_tokens),
             ),
+            context_tokens: u64::from(post_prefill_context_tokens)
+                + u64::from(remaining_output_tokens),
             basis: ReservationBasis::FullFootprint,
         }
     }
@@ -1478,6 +1521,7 @@ impl KvCacheStore {
                 .all(|partition| self.fits_units(partition, footprint.reserved_units(), 0));
         }
         self.fits_units(partition, footprint.reserved_units(), 0)
+            && self.host_fits(partition, footprint.context_tokens)
     }
 
     pub(crate) fn reserve(
@@ -1489,6 +1533,10 @@ impl KvCacheStore {
     ) {
         self.ledger
             .promise(request, partition, footprint.reserved_units());
+        if self.host_tier.is_some() && footprint.context_tokens > 0 {
+            self.ledger
+                .set_context(request, partition, footprint.context_tokens);
+        }
         let evictions = match footprint.basis {
             ReservationBasis::FullFootprint | ReservationBasis::EveryPartition => {
                 self.trim_prefix_cache_to_physical_slack(partition)
@@ -2190,6 +2238,27 @@ mod tests {
         let footprint =
             kv_store.footprint(RequestId(id), resolved.post_prefill_context_tokens(), 1);
         kv_store.reserve_prefill_context(RequestId(id), 0, resolved, footprint, Time::ZERO);
+    }
+
+    /// Catches the host tier counting units instead of context, missing a
+    /// promise, or gating a store that has none.
+    #[test]
+    fn a_host_tier_bounds_the_summed_context_of_promises() {
+        let mut kv_store =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(1_000_000), None)
+                .with_host_tier(HostKvTier {
+                    host_capacity_tokens: 250,
+                });
+        admit(&mut kv_store, 0, SessionInput::Standalone, 99);
+        assert_eq!(kv_store.ledger.partition_promised_context(0), 100);
+        assert!(!kv_store.fits(0, &kv_store.footprint(RequestId(1), 150, 1)));
+        assert!(kv_store.fits(0, &kv_store.footprint(RequestId(1), 149, 1)));
+        assert!((kv_store.kv_usage(0) - 100.0 / 250.0).abs() < 1e-12);
+        kv_store.ledger.forget_promise(RequestId(0));
+        assert_eq!(kv_store.ledger.partition_promised_context(0), 0);
+        let plain =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(1_000_000), None);
+        assert!(plain.fits(0, &plain.footprint(RequestId(1), 150_000, 1)));
     }
 
     fn tier_hit(kv_store: &KvCacheStore, session_id: u32, declared: u64) -> Option<(usize, u64)> {

@@ -56,7 +56,8 @@ use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
 };
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{atomic, push};
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
-    draft_kv_bytes_per_token, Dflash2DraftResolved, Dflash2DraftStage,
+    compile_draft_ranks, draft_kv_bytes_per_token, eval_draft_ranks, Dflash2DraftResolved,
+    Dflash2DraftStage,
 };
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
 use crate::op::Op;
@@ -208,40 +209,13 @@ impl Glm53FlashDflash2Model {
 
     /// The DFlash2 proposers, one per attention DP group, as one Max node.
     pub(crate) fn compile_drafts(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        let mut drafts: Vec<CostNode> = self
-            .drafts
-            .iter()
-            .map(|draft| draft.compile(builder))
-            .collect();
-        if drafts.len() == 1 {
-            drafts.pop().expect("one draft stage")
-        } else {
-            CostNode::Max {
-                overlap: 1.0,
-                children: drafts,
-            }
-        }
+        compile_draft_ranks(&self.drafts, builder)
     }
 
     /// Fill [`Self::compile_drafts`]'s slots: each group's proposer over the
     /// rows it scheduled (prefill chunks and verify windows).
     pub(crate) fn eval_drafts(&self, input: &SpeculativeArchInput, ev: &mut Evaluator) {
-        for (draft, group) in self.drafts.iter().zip(&input.groups) {
-            // Each request's context at the end of its scheduled rows.
-            let endpoints: Vec<u32> = group
-                .prefill_chunk_pairs
-                .iter()
-                .map(|&(prefix, append)| prefix + append)
-                .chain(group.decode_requests.iter().map(|decode| decode.kv_len))
-                .collect();
-            draft.eval_group(
-                group.request_count(),
-                group.batch_tokens,
-                &endpoints,
-                self.draft_tokens,
-                ev,
-            );
-        }
+        eval_draft_ranks(&self.drafts, input, self.draft_tokens, ev);
     }
 
     pub(crate) fn target(&self) -> &Glm53FlashDpAttnEpModel {
@@ -353,7 +327,7 @@ impl Glm53FlashDflash2Model {
 /// The verify batch as the target sees it: prefill chunks unchanged, and each
 /// decode request as one entry at its final KV length that presents the
 /// target's verify width of query rows.
-fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
+pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
     UnifiedArchInput {
         groups: input
             .groups

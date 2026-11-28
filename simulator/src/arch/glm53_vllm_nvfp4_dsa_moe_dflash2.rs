@@ -190,6 +190,49 @@ pub struct Dflash2DraftResolved {
     pub tp_allreduce: AllReduceKernelConfig,
 }
 
+/// One proposer per attention DP rank as one `Max` node: the ranks draft
+/// concurrently, so the draft costs the slowest rank's call.
+pub(crate) fn compile_draft_ranks(
+    drafts: &[Dflash2DraftStage],
+    builder: &mut CostTreeBuilder,
+) -> CostNode {
+    let mut nodes: Vec<CostNode> = drafts.iter().map(|draft| draft.compile(builder)).collect();
+    if nodes.len() == 1 {
+        nodes.pop().expect("one draft stage")
+    } else {
+        CostNode::Max {
+            overlap: 1.0,
+            children: nodes,
+        }
+    }
+}
+
+/// Fill [`compile_draft_ranks`]'s slots: each group's proposer over the rows
+/// it scheduled (prefill chunks and verify windows).
+pub(crate) fn eval_draft_ranks(
+    drafts: &[Dflash2DraftStage],
+    input: &crate::arch::contract::SpeculativeArchInput,
+    draft_tokens: u32,
+    ev: &mut Evaluator,
+) {
+    for (draft, group) in drafts.iter().zip(&input.groups) {
+        // Each request's context at the end of its scheduled rows.
+        let endpoints: Vec<u32> = group
+            .prefill_chunk_pairs
+            .iter()
+            .map(|&(prefix, append)| prefix + append)
+            .chain(group.decode_requests.iter().map(|decode| decode.kv_len))
+            .collect();
+        draft.eval_group(
+            group.request_count(),
+            group.batch_tokens,
+            &endpoints,
+            draft_tokens,
+            ev,
+        );
+    }
+}
+
 /// The proposer: one context-KV precomputation, `num_draft_layers` identical
 /// decoder layers, and the selector head.
 pub(crate) struct Dflash2DraftStage {
