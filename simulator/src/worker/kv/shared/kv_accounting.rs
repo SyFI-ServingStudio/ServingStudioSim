@@ -223,7 +223,11 @@ pub(crate) struct KvAccounting {
     overhead: KvOverhead,
     bytes_per_unit: u64,
     capacity_units: u64,
-    per_token: Vec<PerTokenCharge>,
+    /// The per-token parts, split for [`Self::per_token_units`]: the units
+    /// one block adds over the parts whose entry divides the block (their
+    /// entries per allocated length are exact), and the other parts.
+    per_block_units: u64,
+    ragged_per_token: Vec<PerTokenCharge>,
     windows: Vec<WindowCharge>,
     /// All per-request state, with the copies a running request holds.
     state_units: u64,
@@ -365,6 +369,14 @@ impl KvAccounting {
             );
         }
 
+        let (even, ragged_per_token): (Vec<_>, Vec<_>) = per_token
+            .into_iter()
+            .partition(|part| block_tokens % part.tokens_per_entry == 0);
+        let per_block_units = even
+            .iter()
+            .map(|part| part.units_per_entry * (block_tokens / part.tokens_per_entry))
+            .sum();
+
         Ok(Self {
             layout: layout.clone(),
             overhead: options.overhead,
@@ -376,7 +388,8 @@ impl KvAccounting {
             reserved_units: 0,
             bytes_per_unit,
             capacity_units,
-            per_token,
+            per_block_units,
+            ragged_per_token,
             windows,
             state_units,
             align_estimate_units,
@@ -507,11 +520,16 @@ impl KvAccounting {
         if len == 0 {
             return 0;
         }
-        let allocated = len.div_ceil(self.block_tokens) * self.block_tokens;
-        self.per_token
-            .iter()
-            .map(|part| part.units_per_entry * allocated.div_ceil(part.tokens_per_entry))
-            .sum()
+        let blocks = len.div_ceil(self.block_tokens);
+        let allocated = blocks * self.block_tokens;
+        // A part whose entry divides the block has `allocated / entry`
+        // entries exactly: the same sum as part by part.
+        blocks * self.per_block_units
+            + self
+                .ragged_per_token
+                .iter()
+                .map(|part| part.units_per_entry * allocated.div_ceil(part.tokens_per_entry))
+                .sum::<u64>()
     }
 
     fn window_units(&self, len: u64, kept: impl Fn(u64) -> u64) -> u64 {
