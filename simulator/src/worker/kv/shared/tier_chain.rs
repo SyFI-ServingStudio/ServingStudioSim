@@ -1827,6 +1827,16 @@ impl TierChain {
         );
     }
 
+    /// Whether a [`Self::lookup`] hit of `session_id` may be staged on the
+    /// DRAM loading queue ([`Self::staged_charge`]): DRAM's area is in use
+    /// and tier 1 holds an entry of the session. `false` means any read of
+    /// the session lands on HBM's queue.
+    pub(crate) fn may_hit_dram_queue(&self, session_id: u32) -> bool {
+        self.loading.is_some_and(|loading| loading.dram.size > 0)
+            && self.tiers.len() > 1
+            && self.tier(self.at(1)).entries.contains_key(&session_id)
+    }
+
     /// The fastest tier whose entry a prompt sharing `declared` tokens with
     /// it resumes the most of.
     pub(crate) fn lookup(&self, session_id: u32, declared: u64) -> Option<TierHit> {

@@ -593,6 +593,32 @@ impl<P: PendingOrderPolicy> Deadline<P> {
         }
     }
 
+    /// Visit what successive [`QueueAccess::All`] `peek_head`/`take_head`
+    /// pairs would offer, in that order, without taking anything: the
+    /// overdue hits, the other overdue requests, then the inner order. Stops
+    /// when `visit` returns `false`. Returns `false`, visiting nothing, when
+    /// the order cannot be walked in place (ranked mode, or an inner order
+    /// that re-ranks its head or cannot visit).
+    pub fn visit_all_in_order(
+        &self,
+        visit: &mut dyn FnMut(AdmissionCandidate, Queued) -> bool,
+    ) -> bool {
+        // Probe the inner order first (a visit that stops at once), so an
+        // order that cannot be walked in place visits nothing at all.
+        if self.ranked.is_some() || !self.inner.visit_in_order(&mut |_| false) {
+            return false;
+        }
+        for (queue, hit) in [(&self.overdue_hits, true), (&self.overdue, false)] {
+            for &candidate in queue {
+                if !visit(candidate, Queued::Overdue { hit }) {
+                    return true;
+                }
+            }
+        }
+        self.inner
+            .visit_in_order(&mut |candidate| visit(candidate, Queued::Pending))
+    }
+
     /// Take the candidate [`Self::peek_head`] offered out of `from`.
     pub fn take_head(&mut self, from: Queued, context: &mut P::Context) -> AdmissionCandidate {
         match from {

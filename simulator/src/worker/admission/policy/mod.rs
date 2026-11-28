@@ -133,6 +133,10 @@ impl PendingOrderPolicy for PendingOrder {
         dispatch!(self, inner => inner.contains(request))
     }
 
+    fn visit_in_order(&self, visit: &mut dyn FnMut(AdmissionCandidate) -> bool) -> bool {
+        dispatch!(self, inner => inner.visit_in_order(visit))
+    }
+
     #[inline]
     fn len(&self) -> usize {
         dispatch!(self, inner => inner.len())
@@ -268,6 +272,14 @@ pub trait PendingOrderPolicy {
     fn pop(&mut self, context: &mut Self::Context) -> Option<AdmissionCandidate>;
     fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate>;
     fn contains(&self, request: RequestId) -> bool;
+    /// Visit the queued requests in the order successive `peek`/`pop` pairs
+    /// would offer them (no `refresh_head` re-ranking in between), without
+    /// changing the queue, until `visit` returns `false`. Returns `false`,
+    /// visiting nothing, when the policy cannot: one whose head refresh
+    /// re-ranks, or that keeps no such order. Default: cannot.
+    fn visit_in_order(&self, _visit: &mut dyn FnMut(AdmissionCandidate) -> bool) -> bool {
+        false
+    }
     fn len(&self) -> usize;
     fn queued_kv_tokens(&self) -> u64;
     /// Sum of the queued candidates' `fresh_prompt_tokens`: the prefill work

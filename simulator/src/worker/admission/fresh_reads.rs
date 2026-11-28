@@ -230,7 +230,14 @@ impl FreshReads {
     ) {
         let (mut hbm_stopped, mut dram_stopped) = (false, false);
         let mut kept = Vec::new();
+        let mut in_place_tried = false;
         while !(hbm_stopped && dram_stopped) {
+            if hbm_stopped && !in_place_tried {
+                in_place_tried = true;
+                if self.start_dram_reads_in_place(partition, policy, kv_store, start_gate, now) {
+                    break;
+                }
+            }
             let Some((candidate, queued)) =
                 policy.peek_head(QueueAccess::All, policy_context, &mut |candidate| {
                     kv_store.reusable_prefix_tokens(
@@ -280,6 +287,68 @@ impl FreshReads {
                 .insert(candidate.request_id, (partition, candidate));
         }
         Self::return_passed_over(policy, policy_context, kept);
+    }
+
+    /// The rest of a loading pass whose HBM queue has stopped: only a read
+    /// landing in DRAM (an SSD read) can still start, so walk the queues in
+    /// place, skipping by [`TieredPrefixKv::may_plan_dram_read`] every request
+    /// that cannot plan one, instead of taking each out and putting it back.
+    /// Starts and stops exactly where the taking walk would; the queues keep
+    /// every request that starts no read in its place. Under a queue order
+    /// that cannot be walked in place, it takes and returns as before.
+    fn start_dram_reads_in_place<P: PendingOrderPolicy, K: TieredPrefixKv>(
+        &mut self,
+        partition: PartitionId,
+        policy: &mut Deadline<P>,
+        kv_store: &mut K,
+        start_gate: &mut dyn FnMut(&K, &AdmissionCandidate) -> bool,
+        now: Time,
+    ) -> bool {
+        let mut started = Vec::new();
+        let walked = policy.visit_all_in_order(&mut |candidate, _queued| {
+            if !kv_store.may_plan_dram_read(partition, candidate.session_input) {
+                return true;
+            }
+            let Some(read) = kv_store.plan_tier_read(
+                partition,
+                candidate.request_id,
+                candidate.fresh_prompt_tokens,
+                candidate.remaining_output_tokens,
+                candidate.session_input,
+                now,
+            ) else {
+                return true;
+            };
+            match read.staged.expect("a staged read").queue {
+                // HBM's queue has stopped: kept.
+                LoadingQueue::Hbm => true,
+                LoadingQueue::Dram => {
+                    // Either way the DRAM queue is done: no room stops it,
+                    // a refused gate stops the pass.
+                    if !kv_store.has_loading_room(partition, &read)
+                        || !start_gate(kv_store, &candidate)
+                    {
+                        return false;
+                    }
+                    kv_store.start_tier_read(
+                        partition,
+                        candidate.request_id,
+                        candidate.session_input,
+                        read,
+                        now,
+                    );
+                    started.push(candidate);
+                    true
+                }
+            }
+        });
+        for candidate in started {
+            let taken = PendingOrderPolicy::remove(policy, candidate.request_id);
+            debug_assert_eq!(taken, Some(candidate));
+            self.reading
+                .insert(candidate.request_id, (partition, candidate));
+        }
+        walked
     }
 
     /// Move the reads landed by `now` from reading to their partition's

@@ -735,6 +735,20 @@ impl TieredPrefixKv for KvCacheStore {
             .is_some_and(TierChain::takes_hbm_evictions)
     }
 
+    fn may_plan_dram_read(&self, partition: PartitionId, session_input: SessionInput) -> bool {
+        let SessionInput::Session { session_id, .. } = session_input else {
+            return false;
+        };
+        if self.tier_reads.is_none() {
+            return false;
+        }
+        let Some(chain) = self.tier_chains.get(slot_of(self.group_cache, partition)) else {
+            return false;
+        };
+        // A warm start seeds a hit in the last tier without an entry.
+        self.tier_warm_start || chain.may_hit_dram_queue(session_id)
+    }
+
     fn stages_tier_reads(&self) -> bool {
         self.tier_chains.first().is_some_and(TierChain::is_staged)
     }

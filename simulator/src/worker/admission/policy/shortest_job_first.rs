@@ -1,10 +1,9 @@
 //! Incremental shortest-job-first pending-request selection, keyed on the
 //! request's whole KV footprint or on the prefill it still has to compute.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 
-use crate::common::RequestId;
+use crate::common::{IdMap, RequestId};
 
 use super::{AdmissionCandidate, PendingOrderPolicy};
 
@@ -33,39 +32,19 @@ impl JobSize {
     }
 }
 
-struct ShortestWorkFirst {
-    candidate: AdmissionCandidate,
-    work: u64,
-}
+/// A queued request's place: shortest work first, then earliest enqueue.
+/// `enqueue_sequence` is unique per freeze, so the order is total; the id
+/// only keeps the key unique should a sequence ever repeat.
+type Place = (u64, u64, u32);
 
-impl Ord for ShortestWorkFirst {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.work.cmp(&self.work).then_with(|| {
-            other
-                .candidate
-                .enqueue_sequence
-                .cmp(&self.candidate.enqueue_sequence)
-        })
-    }
-}
-
-impl PartialOrd for ShortestWorkFirst {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Eq for ShortestWorkFirst {}
-
-impl PartialEq for ShortestWorkFirst {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
+/// Ordered map instead of a heap: the same total order (so the same
+/// `peek`/`pop` sequence), plus O(log n) keyed removal (`Deadline::promote`
+/// removes every request that turns overdue) and in-order visits without
+/// popping ([`PendingOrderPolicy::visit_in_order`]).
 #[derive(Default)]
 pub struct ShortestJobFirst {
-    queue: BinaryHeap<ShortestWorkFirst>,
+    queue: BTreeMap<Place, AdmissionCandidate>,
+    places: IdMap<RequestId, Place>,
     queued_kv_tokens: u64,
     queued_prompt_tokens: u64,
     size: JobSize,
@@ -83,6 +62,14 @@ impl ShortestJobFirst {
             ..Self::default()
         }
     }
+
+    fn take(&mut self, place: Place) -> AdmissionCandidate {
+        let candidate = self.queue.remove(&place).expect("a placed request is queued");
+        self.places.remove(&candidate.request_id);
+        self.queued_kv_tokens -= candidate.queued_kv_tokens();
+        self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
+        candidate
+    }
 }
 
 impl PendingOrderPolicy for ShortestJobFirst {
@@ -91,49 +78,45 @@ impl PendingOrderPolicy for ShortestJobFirst {
     fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
-        let work = self.size.of(&candidate);
-        self.queue.push(ShortestWorkFirst { candidate, work });
+        let place = (
+            self.size.of(&candidate),
+            candidate.enqueue_sequence,
+            candidate.request_id.0,
+        );
+        let previous = self.places.insert(candidate.request_id, place);
+        assert!(
+            previous.is_none(),
+            "request {} queued twice",
+            candidate.request_id.0
+        );
+        self.queue.insert(place, candidate);
     }
 
     fn peek(&self) -> Option<AdmissionCandidate> {
-        self.queue.peek().map(|entry| entry.candidate)
+        self.queue.first_key_value().map(|(_, &candidate)| candidate)
     }
 
     fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
-        let candidate = self.queue.pop()?.candidate;
-        self.queued_kv_tokens -= candidate.queued_kv_tokens();
-        self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
-        Some(candidate)
+        let place = *self.queue.first_key_value()?.0;
+        Some(self.take(place))
     }
 
-    /// `BinaryHeap` has no keyed removal. Cancellation is a rare control path;
-    /// rebuilding here keeps the per-iteration `peek`/`pop` path incremental.
     fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate> {
-        let mut removed = None;
-        let retained: Vec<ShortestWorkFirst> = std::mem::take(&mut self.queue)
-            .into_vec()
-            .into_iter()
-            .filter_map(|entry| {
-                if entry.candidate.request_id == request {
-                    removed = Some(entry.candidate);
-                    None
-                } else {
-                    Some(entry)
-                }
-            })
-            .collect();
-        self.queue = BinaryHeap::from(retained);
-        if let Some(candidate) = removed {
-            self.queued_kv_tokens -= candidate.queued_kv_tokens();
-            self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
-        }
-        removed
+        let place = *self.places.get(&request)?;
+        Some(self.take(place))
     }
 
     fn contains(&self, request: RequestId) -> bool {
-        self.queue
-            .iter()
-            .any(|entry| entry.candidate.request_id == request)
+        self.places.contains_key(&request)
+    }
+
+    fn visit_in_order(&self, visit: &mut dyn FnMut(AdmissionCandidate) -> bool) -> bool {
+        for &candidate in self.queue.values() {
+            if !visit(candidate) {
+                break;
+            }
+        }
+        true
     }
 
     fn len(&self) -> usize {
