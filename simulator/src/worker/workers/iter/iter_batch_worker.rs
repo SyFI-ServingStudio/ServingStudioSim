@@ -1471,8 +1471,12 @@ mod tests {
         worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
         worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
         assert!(worker.form_batch(Time::from_ms(100.0), &mut Vec::new()));
-        let admitted =
-            |partition| worker.kv_store.prefill_admits(partition).any(|r| r == RequestId(2));
+        let admitted = |partition| {
+            worker
+                .kv_store
+                .prefill_admits(partition)
+                .any(|r| r == RequestId(2))
+        };
         (admitted(0), admitted(1))
     }
 
