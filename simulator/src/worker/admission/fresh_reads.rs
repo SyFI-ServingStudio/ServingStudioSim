@@ -150,7 +150,8 @@ impl FreshReads {
     /// The next fresh candidate of `partition`: a landed read, then what
     /// `queues` offers of the overdue requests and the pending order, whose
     /// head is re-ranked by what HBM or a tier now holds. Landed reads come
-    /// only with the pending order.
+    /// only with the pending order (see [`Self::peek_landed_if`] for the one
+    /// exception).
     pub(super) fn peek<P: PendingOrderPolicy, K: TieredPrefixKv>(
         &self,
         partition: PartitionId,
@@ -159,7 +160,27 @@ impl FreshReads {
         kv_store: &K,
         queues: QueueAccess,
     ) -> Option<(FreshSource, AdmissionCandidate)> {
-        if queues.takes_pending() {
+        self.peek_landed_if(partition, policy, policy_context, kv_store, queues, false)
+    }
+
+    /// Whether `partition` has a landed read waiting for admission.
+    pub(super) fn has_landed(&self, partition: PartitionId) -> bool {
+        !self.landed[usize::from(partition)].is_empty()
+    }
+
+    /// [`Self::peek`]; `landed_ok` also offers a landed read under an
+    /// overdue-only access (an overdue head that cannot start its read while
+    /// landed reads hold the KV it needs would otherwise wait forever).
+    pub(super) fn peek_landed_if<P: PendingOrderPolicy, K: TieredPrefixKv>(
+        &self,
+        partition: PartitionId,
+        policy: &mut Deadline<P>,
+        policy_context: &mut P::Context,
+        kv_store: &K,
+        queues: QueueAccess,
+        landed_ok: bool,
+    ) -> Option<(FreshSource, AdmissionCandidate)> {
+        if queues.takes_pending() || landed_ok {
             if let Some(landed) = self.landed[usize::from(partition)].front() {
                 return Some((FreshSource::Landed, landed.candidate));
             }
@@ -374,6 +395,14 @@ impl FreshReads {
         }
         // The whole request must fit before its read starts (vLLM's waiting
         // loop stops at an async load that cannot allocate).
+        if source == FreshSource::Landed && !kv_store.fits(partition, &read.hold) {
+            // A landed read whose context HBM evicted again and whose re-read
+            // does not fit: back to its queue (`return_passed_over`), so the
+            // landed reads behind it, which hold the KV it needs, can go.
+            self.take(partition, policy, policy_context, source, candidate);
+            passed_over.push((source, candidate));
+            return AtHead::Moved;
+        }
         if !kv_store.fits(partition, &read.hold) || !start_gate(kv_store, &candidate) {
             return AtHead::Stop;
         }
@@ -462,5 +491,58 @@ mod tests {
             assert_eq!(head, Some(RequestId(if bound { 0 } else { 1 })));
             assert_eq!(deadline.head_is_overdue(), bound);
         }
+    }
+
+    /// Catches the deadlock where a force-schedule bound limits a pass to the
+    /// overdue queue, its head's read cannot start because landed reads hold
+    /// the KV it needs, and landed reads come only with the pending order:
+    /// the rank then never admits again. Under `landed_ok` the landed read
+    /// comes first even under an overdue-only access.
+    #[test]
+    fn a_landed_read_comes_under_an_overdue_only_access_only_when_unblocking() {
+        use crate::worker::kv::{KvAccounting, KvCacheStore};
+        let candidate = |id: u32| AdmissionCandidate {
+            request_id: RequestId(id),
+            enqueue_sequence: u64::from(id),
+            fresh_prompt_tokens: 1_000,
+            remaining_output_tokens: 1,
+            session_input: SessionInput::Standalone,
+            conversation_start_time: Time::ZERO,
+            resident_prefix_tokens: 0,
+            retracted: false,
+        };
+        let kv_store =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(100_000), None);
+        let mut deadline = Deadline::new(ShortestJobFirst::by(JobSize::PrefillTokens))
+            .with_bound(Time::from_ms(60_000.0));
+        deadline.push_front_overdue(candidate(0), false);
+        let mut reads = FreshReads::new(1);
+        reads.landed[0].push_back(Landed {
+            candidate: candidate(1),
+            restored: false,
+        });
+        assert!(reads.has_landed(0));
+        let overdue_only = reads
+            .peek(0, &mut deadline, &mut (), &kv_store, QueueAccess::Overdue)
+            .map(|(source, candidate)| (source, candidate.request_id));
+        assert!(matches!(
+            overdue_only,
+            Some((FreshSource::Queued(_), RequestId(0)))
+        ));
+        let unblocking = reads
+            .peek_landed_if(
+                0,
+                &mut deadline,
+                &mut (),
+                &kv_store,
+                QueueAccess::Overdue,
+                true,
+            )
+            .map(|(source, candidate)| (source, candidate.request_id));
+        assert_eq!(unblocking, Some((FreshSource::Landed, RequestId(1))));
+        let all = reads
+            .peek(0, &mut deadline, &mut (), &kv_store, QueueAccess::All)
+            .map(|(source, candidate)| (source, candidate.request_id));
+        assert_eq!(all, Some((FreshSource::Landed, RequestId(1))));
     }
 }
