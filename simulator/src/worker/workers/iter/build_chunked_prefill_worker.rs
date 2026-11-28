@@ -172,8 +172,6 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         TierBytes::of_layout(&kv_cache_layout).per_gpu(model.num_attn_shards()),
         &config,
         essentials.tiers_reports,
-        pool_tag,
-        id,
     );
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     let admission = ChunkedPrefillAdmission::new(

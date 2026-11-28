@@ -147,8 +147,6 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         layout.tier_bytes,
         &config,
         essentials.tiers_reports,
-        pool_tag,
-        id,
     );
     let admission = PipelinedChunkedPrefillAdmission::new(
         PendingOrder::new(config.pending_order),

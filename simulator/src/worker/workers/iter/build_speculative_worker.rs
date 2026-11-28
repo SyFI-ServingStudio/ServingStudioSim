@@ -224,8 +224,6 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         tier_bytes,
         config,
         essentials.tiers_reports,
-        pool_tag,
-        id,
     );
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution

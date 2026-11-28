@@ -638,7 +638,7 @@ pub struct PrefixTierSpec {
     /// them. Before each admission pass, reads start in queue order while the
     /// area each lands in has room, and admission takes a request only once
     /// its read has landed. `0`: a read starts when admission reaches its
-    /// request. In `[0, 0.5)`; needs a tier and a recurrent-state arch, and
+    /// request. In `[0, 0.5)`; needs a tier (full-attention archs stage KV alone), and
     /// takes no read-wait bound.
     #[serde(default)]
     #[param(default = 0.0)]
