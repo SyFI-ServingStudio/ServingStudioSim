@@ -64,7 +64,10 @@ impl ShortestJobFirst {
     }
 
     fn take(&mut self, place: Place) -> AdmissionCandidate {
-        let candidate = self.queue.remove(&place).expect("a placed request is queued");
+        let candidate = self
+            .queue
+            .remove(&place)
+            .expect("a placed request is queued");
         self.places.remove(&candidate.request_id);
         self.queued_kv_tokens -= candidate.queued_kv_tokens();
         self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
@@ -93,7 +96,9 @@ impl PendingOrderPolicy for ShortestJobFirst {
     }
 
     fn peek(&self) -> Option<AdmissionCandidate> {
-        self.queue.first_key_value().map(|(_, &candidate)| candidate)
+        self.queue
+            .first_key_value()
+            .map(|(_, &candidate)| candidate)
     }
 
     fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {

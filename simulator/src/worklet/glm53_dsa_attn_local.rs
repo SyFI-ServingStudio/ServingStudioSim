@@ -40,8 +40,6 @@
 //! context instead: the MQA logits price at the batch's mean context and the
 //! top-k list-schedules the rows over the SMs.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{compute_capability, sm_count};
@@ -1503,7 +1501,10 @@ impl Glm53DsaAttnLocalWorklet {
         let fixed = kernel.eval(&input(wave, cfg.index_topk / cfg.index_kpool));
         let fixed_ms = f64::from(fixed.m.time_ms);
         // Taken once per batch; the sim thread is its only user.
-        let mut cache = self.topk_row_ms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self
+            .topk_row_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let per_row_ms = |pools: u32| {
             let index = pools as usize;
             if let Some(&row_ms) = cache.get(index).filter(|row_ms| !row_ms.is_nan()) {
@@ -1629,21 +1630,52 @@ fn list_schedule_ms(
     slots: u32,
     mut row_ms: impl FnMut(u32) -> f64,
 ) -> f64 {
-    // A slot's free time as its f64 bits, min first. Free times start at
-    // +0.0 and only grow by non-negative costs, so they stay non-negative,
-    // where the bit order is `total_cmp`'s. Which of two equal slots takes a
-    // row cannot change the multiset of free times, so the makespan is the
-    // same as with any other earliest-slot pick.
-    let mut heap: BinaryHeap<Reverse<u64>> = (0..slots).map(|_| Reverse(0.0f64.to_bits())).collect();
+    // Each row goes to an earliest-free slot. Which of two equally free
+    // slots takes it cannot change the multiset of free times, so the
+    // makespan is the same for any such pick. A winner tree over the slots
+    // (each inner node holds the earliest-free slot below it) finds it in
+    // O(1) and re-plays one leaf-to-root path per row. Free times start at
+    // +0.0 and only grow by non-negative costs, so their bits order them as
+    // `total_cmp` does.
+    let slots = slots as usize;
+    let leaves = slots.next_power_of_two();
+    let mut free = vec![u64::MAX; leaves];
+    free[..slots].fill(0.0f64.to_bits());
+    // `winner[node]` for inner nodes `1..leaves`; leaf `i` is node `leaves + i`.
+    let mut winner = vec![0u32; leaves.max(2)];
+    let pick = |free: &[u64], winner: &[u32], node: usize| -> u32 {
+        let side = |child: usize| {
+            if child >= leaves {
+                (child - leaves) as u32
+            } else {
+                winner[child]
+            }
+        };
+        let (left, right) = (side(2 * node), side(2 * node + 1));
+        if free[right as usize] < free[left as usize] {
+            right
+        } else {
+            left
+        }
+    };
+    for node in (1..leaves).rev() {
+        winner[node] = pick(&free, &winner, node);
+    }
     for pools in pools {
         let cost = row_ms(pools);
         for _ in 0..next_n {
-            let mut slot = heap.peek_mut().expect("at least one slot");
-            slot.0 = (f64::from_bits(slot.0) + cost).to_bits();
+            let slot = if leaves == 1 { 0 } else { winner[1] as usize };
+            free[slot] = (f64::from_bits(free[slot]) + cost).to_bits();
+            let mut node = (leaves + slot) / 2;
+            while node >= 1 {
+                winner[node] = pick(&free, &winner, node);
+                node /= 2;
+            }
         }
     }
-    heap.into_iter()
-        .map(|Reverse(bits)| f64::from_bits(bits))
+    free[..slots]
+        .iter()
+        .map(|&bits| f64::from_bits(bits))
         .fold(0.0, f64::max)
 }
 
@@ -2122,6 +2154,59 @@ mod tests {
             21.0
         );
         assert_eq!(list_schedule_ms(std::iter::empty(), 4, 148, row_ms), 0.0);
+    }
+
+    /// The winner tree matches a heap of f64 slots (the previous
+    /// implementation) bit for bit, ties and one slot included.
+    #[test]
+    fn decode_topk_list_schedule_matches_a_heap() {
+        use std::collections::BinaryHeap;
+        struct Free(f64);
+        impl Ord for Free {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.0.total_cmp(&self.0)
+            }
+        }
+        impl PartialOrd for Free {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl PartialEq for Free {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl Eq for Free {}
+        let heap_ms = |pools: &[u32], next_n: u32, slots: u32, row_ms: &dyn Fn(u32) -> f64| {
+            let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
+            for &pools in pools {
+                let cost = row_ms(pools);
+                for _ in 0..next_n {
+                    heap.peek_mut().unwrap().0 += cost;
+                }
+            }
+            heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
+        };
+        let row_ms = |pools: u32| (f64::from(pools) * 0.0137 + 0.001).max(0.0);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..400u32 {
+            let slots = [1, 2, 3, 7, 64, 148, 170][case as usize % 7];
+            let next_n = 1 + case % 8;
+            let len = (case * 37) % 900;
+            let pools: Vec<u32> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // Few distinct values, so slots tie often.
+                    (state % 40) as u32 * if case % 3 == 0 { 1 } else { 97 }
+                })
+                .collect();
+            let tree = list_schedule_ms(pools.iter().copied(), next_n, slots, row_ms);
+            let heap = heap_ms(&pools, next_n, slots, &row_ms);
+            assert_eq!(tree.to_bits(), heap.to_bits(), "case {case}");
+        }
     }
 
     /// The per-request pricing is opt-in: the default keeps the uniform
