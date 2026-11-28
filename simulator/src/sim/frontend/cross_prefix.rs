@@ -1,8 +1,10 @@
 //! The optional `prefix_from,prefix_from_len` columns of
 //! `text-generation-session-execution-v2`: a cross-stream shared prefix.
 //!
-//! A row naming `prefix_from` (the request id of an earlier row of another
-//! session in the same file) declares that the first `prefix_from_len` tokens
+//! A row naming `prefix_from` (the request id of a row of another session in
+//! the same file, issued and finished before this one in the replay: the
+//! trace's writer guarantees that, as file order across sessions is not
+//! replay order) declares that the first `prefix_from_len` tokens
 //! of its prompt equal the leading context that request left (its prompt and
 //! output). Only a session's first round may name one: a later round declares
 //! what it shares with its own previous context in `prefix_len`. The row itself

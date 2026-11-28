@@ -120,7 +120,7 @@ request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,
 
 ServingStudio Sim also accepts these two columns together, in any position, in
 a session-execution-v2 file. On a session's first round (`round_idx 0`,
-`prefix_len 0`), `prefix_from` names the `request_id` of an earlier row of
+`prefix_len 0`), `prefix_from` names the `request_id` of a row (anywhere in the file) of
 another session and `prefix_from_len` says how many leading tokens of this
 round's prompt (`input_len`, which stays the whole prompt) equal the context
 that request left (at most its `prefix_len + input_len + output_len`). The

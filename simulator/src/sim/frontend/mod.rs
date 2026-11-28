@@ -1117,6 +1117,21 @@ mod tests {
             )
         );
 
+        // A source later in the file (file order is not replay order): the
+        // same dense ids as without the columns.
+        let forward = format!(
+            "{header},prefix_from,prefix_from_len\n\
+             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,session_a_round_000000,100\n\
+             session_b_round_000001,b,1,0.000000,576,0,64,0.000000,,\n\
+             session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,\n"
+        );
+        let frontend = load("forward.csv", forward).unwrap();
+        let defs = definitions(&frontend);
+        assert_eq!(defs[0].0, 412);
+        assert_eq!(defs[0].1.prefix_source(), Some(1));
+        assert_eq!(defs[0].1.session_id(), Some(0));
+        assert_eq!(defs[1..], definitions(&plain)[1..]);
+
         let reject = |name: &str, last: &str, needle: &str| {
             let body = format!(
                 "{header},prefix_from,prefix_from_len\n\
@@ -1138,7 +1153,7 @@ mod tests {
         reject(
             "unknown.csv",
             "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_z_round_000000,10",
-            "is not an earlier row",
+            "is not a row of this file",
         );
         reject(
             "no_source.csv",

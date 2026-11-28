@@ -217,8 +217,25 @@ impl TraceDefinition for TextGenerationDefinition {
                 let (sessions, cross) = cross_prefix::load(path, input_file_schema)?;
                 output.reserve(sessions.iter().map(|(_, rounds)| rounds.len()).sum());
                 // Request id -> (dense session, context it leaves), kept only for
-                // a file that declares cross-stream prefixes.
+                // a file that declares cross-stream prefixes. A source may sit
+                // later in the file than its reader (file order is not replay
+                // order across sessions); interning the sessions here in file
+                // order assigns the same dense ids the loop below would.
                 let mut sources: HashMap<String, (u32, usize)> = HashMap::new();
+                if !cross.is_empty() {
+                    for (source_session_id, rounds) in &sessions {
+                        let session_id = source_identities.intern_session(source_session_id);
+                        for round in rounds {
+                            sources.insert(
+                                round.request_id.clone(),
+                                (
+                                    session_id,
+                                    round.prefix_len + round.input_len + round.output_len,
+                                ),
+                            );
+                        }
+                    }
+                }
                 let mut row_index = 0usize;
                 for (source_session_id, rounds) in sessions {
                     let session_id = source_identities.intern_session(&source_session_id);
@@ -252,8 +269,8 @@ impl TraceDefinition for TextGenerationDefinition {
                                 let &(source_session, source_context) =
                                     sources.get(&shared.source_request_id).with_context(|| {
                                         format!(
-                                            "request {:?}: prefix_from {:?} is not an earlier row \
-                                             of this file",
+                                            "request {:?}: prefix_from {:?} is not a row of this \
+                                             file",
                                             round.request_id, shared.source_request_id
                                         )
                                     })?;
@@ -276,13 +293,6 @@ impl TraceDefinition for TextGenerationDefinition {
                                 fresh_prompt_tokens -= shared.tokens;
                                 prefix_source = Some(source_session);
                             }
-                            sources.insert(
-                                round.request_id.clone(),
-                                (
-                                    session_id,
-                                    round.prefix_len + round.input_len + round.output_len,
-                                ),
-                            );
                         }
                         row_index += 1;
                         let request_id = source_identities.intern_request(round.request_id);
