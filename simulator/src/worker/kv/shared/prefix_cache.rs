@@ -1280,7 +1280,7 @@ mod tests {
     /// the entry from HBM or reads it back from a host tier first.
     #[test]
     fn an_inside_round_carries_the_same_states_from_hbm_and_from_a_tier() {
-        use crate::common::{IdMap, Time};
+        use crate::common::Time;
         use crate::worker::kv::shared::tier_chain::{
             TierBytes, TierChain, TierSpec, TierStateOptions, TierWrites,
         };

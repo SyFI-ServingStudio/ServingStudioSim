@@ -1644,10 +1644,28 @@ fn list_schedule_ms(
     let mut time = vec![u64::MAX; 2 * leaves];
     let mut slot_of = vec![0u32; 2 * leaves];
     for slot in 0..leaves {
-        if slot < slots {
-            time[leaves + slot] = 0.0f64.to_bits();
-        }
         slot_of[leaves + slot] = slot as u32;
+    }
+    // The first wave: while a slot is still untouched at +0.0, it is an
+    // earliest-free one, so row `i` of the first `slots` rows takes slot `i`
+    // (0.0 + cost is the cost) and the tree is built once after it.
+    let mut pools = pools;
+    let mut pending = (0u32, 0.0f64);
+    let mut filled = 0;
+    'wave: while filled < slots {
+        let Some(pools) = pools.next() else { break };
+        let cost = row_ms(pools);
+        for row in 0..next_n {
+            if filled == slots {
+                pending = (next_n - row, cost);
+                break 'wave;
+            }
+            time[leaves + filled] = (0.0f64 + cost).to_bits();
+            filled += 1;
+        }
+    }
+    for slot in filled..slots {
+        time[leaves + slot] = 0.0f64.to_bits();
     }
     let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
         let left = 2 * node;
@@ -1658,9 +1676,11 @@ fn list_schedule_ms(
     for node in (1..leaves).rev() {
         settle(&mut time, &mut slot_of, node);
     }
-    for pools in pools {
-        let cost = row_ms(pools);
-        for _ in 0..next_n {
+    let (left_over, left_over_cost) = pending;
+    let rows = std::iter::once((left_over, left_over_cost))
+        .chain(pools.map(|pools| (next_n, row_ms(pools))));
+    for (count, cost) in rows {
+        for _ in 0..count {
             let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
             let mut node = leaves + slot;
             time[node] = (f64::from_bits(time[node]) + cost).to_bits();
