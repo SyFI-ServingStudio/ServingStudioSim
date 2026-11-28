@@ -380,6 +380,8 @@ const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"
 
 const EXPERT_EXCHANGES: [&str; 3] =
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::EXPERT_EXCHANGES;
+const PP_ROUTED_MOE_CHOICES: [&str; 2] =
+    crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::PP_ROUTED_MOE_CHOICES;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
 const GLM52_DSA_TOPK_DECODES: [&str; 2] =
     crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DSA_TOPK_DECODES;
@@ -1322,6 +1324,13 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         token_corpus_file: Option<String>,
+        /// Routed experts: `trtllm_fused` (vLLM's TRTLLM NVFP4 fused MoE plus a
+        /// separate bf16 shared expert) or `mega_moe` (DeepGEMM
+        /// `nvfp4_mega_moe` at EP1, vLLM `MEGA_MOE_NVFP4`: routed and bf16
+        /// shared experts in one launch).
+        #[serde(default)]
+        #[param(string, default = "trtllm_fused", choices = PP_ROUTED_MOE_CHOICES, cache_key)]
+        routed_moe: crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::Glm52PpRoutedMoe,
     },
     /// [`Self::Glm52VllmNvfp4DsaMoe`] driving its MTP layer as a real drafter:
     /// one target verify pass over `draft_tokens + 1` rows per decode request,

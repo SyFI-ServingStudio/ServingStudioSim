@@ -1669,6 +1669,7 @@ pub fn glm52_vllm_nvfp4_pp_dsa_moe(
     routing_seed: Option<u64>,
     expert_popularity_file: Option<&str>,
     token_corpus_file: Option<&str>,
+    routed_moe: glm52_vllm_nvfp4_pp_dsa_moe::Glm52PpRoutedMoe,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
@@ -1690,6 +1691,7 @@ pub fn glm52_vllm_nvfp4_pp_dsa_moe(
         pp_size,
         max_model_len,
         gpu_name: gpu.to_string(),
+        routed_moe,
     };
     let configs = glm52_vllm_nvfp4_pp_dsa_moe::build_configs(
         &model_cfg,
@@ -3276,6 +3278,7 @@ pub fn build_iter_model(
             routing_seed,
             expert_popularity_file,
             token_corpus_file,
+            routed_moe,
         } => Box::new(glm52_vllm_nvfp4_pp_dsa_moe(
             model,
             *pp_size,
@@ -3284,6 +3287,7 @@ pub fn build_iter_model(
             *routing_seed,
             expert_popularity_file.as_deref(),
             token_corpus_file.as_deref(),
+            *routed_moe,
             gpu,
             name,
             bridge,

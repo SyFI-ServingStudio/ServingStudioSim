@@ -132,6 +132,7 @@ impl Deployment for PpDeployment {
                 routing_seed,
                 expert_popularity_file,
                 token_corpus_file,
+                routed_moe,
                 ..
             } => {
                 let pipeline = arch_build::glm52_vllm_nvfp4_pp_dsa_moe(
@@ -142,6 +143,7 @@ impl Deployment for PpDeployment {
                     *routing_seed,
                     expert_popularity_file.as_deref(),
                     token_corpus_file.as_deref(),
+                    *routed_moe,
                     &gpu_name,
                     MODEL_NAME,
                     bridge,
