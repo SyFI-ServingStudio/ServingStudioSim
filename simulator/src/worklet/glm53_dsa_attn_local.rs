@@ -1633,47 +1633,45 @@ fn list_schedule_ms(
     // Each row goes to an earliest-free slot. Which of two equally free
     // slots takes it cannot change the multiset of free times, so the
     // makespan is the same for any such pick. A winner tree over the slots
-    // (each inner node holds the earliest-free slot below it) finds it in
-    // O(1) and re-plays one leaf-to-root path per row. Free times start at
-    // +0.0 and only grow by non-negative costs, so their bits order them as
+    // keeps, in each node, the earliest free time below it and its slot, so
+    // the pick is the root and a row replays one leaf-to-root path, each
+    // step comparing two adjacent siblings. Free times start at +0.0 and
+    // only grow by non-negative costs, so their bits order them as
     // `total_cmp` does.
     let slots = slots as usize;
     let leaves = slots.next_power_of_two();
-    let mut free = vec![u64::MAX; leaves];
-    free[..slots].fill(0.0f64.to_bits());
-    // `winner[node]` for inner nodes `1..leaves`; leaf `i` is node `leaves + i`.
-    let mut winner = vec![0u32; leaves.max(2)];
-    let pick = |free: &[u64], winner: &[u32], node: usize| -> u32 {
-        let side = |child: usize| {
-            if child >= leaves {
-                (child - leaves) as u32
-            } else {
-                winner[child]
-            }
-        };
-        let (left, right) = (side(2 * node), side(2 * node + 1));
-        if free[right as usize] < free[left as usize] {
-            right
-        } else {
-            left
+    // Node `i` has children `2i` and `2i + 1`; leaf `slot` is node `leaves + slot`.
+    let mut time = vec![u64::MAX; 2 * leaves];
+    let mut slot_of = vec![0u32; 2 * leaves];
+    for slot in 0..leaves {
+        if slot < slots {
+            time[leaves + slot] = 0.0f64.to_bits();
         }
+        slot_of[leaves + slot] = slot as u32;
+    }
+    let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
+        let left = 2 * node;
+        let pick = if time[left + 1] < time[left] { left + 1 } else { left };
+        time[node] = time[pick];
+        slot_of[node] = slot_of[pick];
     };
     for node in (1..leaves).rev() {
-        winner[node] = pick(&free, &winner, node);
+        settle(&mut time, &mut slot_of, node);
     }
     for pools in pools {
         let cost = row_ms(pools);
         for _ in 0..next_n {
-            let slot = if leaves == 1 { 0 } else { winner[1] as usize };
-            free[slot] = (f64::from_bits(free[slot]) + cost).to_bits();
-            let mut node = (leaves + slot) / 2;
+            let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
+            let mut node = leaves + slot;
+            time[node] = (f64::from_bits(time[node]) + cost).to_bits();
+            node /= 2;
             while node >= 1 {
-                winner[node] = pick(&free, &winner, node);
+                settle(&mut time, &mut slot_of, node);
                 node /= 2;
             }
         }
     }
-    free[..slots]
+    time[leaves..leaves + slots]
         .iter()
         .map(|&bits| f64::from_bits(bits))
         .fold(0.0, f64::max)
