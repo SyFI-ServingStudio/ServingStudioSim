@@ -92,6 +92,8 @@ pub struct DsaCpConfig {
     pub broadcast: DsaCpBroadcast,
     /// Charge (and fit-check) the other ranks' DSA copies.
     pub charge_copies: bool,
+    /// Share of each rank's capacity kept for copies, in parts per million.
+    pub copy_reserve_ppm: u32,
     /// What of a context-parallel chunk runs on the segments' ranks.
     pub scope: crate::arch::DsaCpScope,
 }
@@ -274,6 +276,7 @@ mod tests {
             small_max_iterations: 0,
             broadcast: DsaCpBroadcast::PerRequest,
             charge_copies: true,
+            copy_reserve_ppm: 0,
             scope: crate::arch::DsaCpScope::Dsa,
         }
     }
@@ -285,7 +288,7 @@ mod tests {
             KvAccounting::tokens_for_test(capacity),
             None,
         )
-        .with_dsa_cp_copy(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1)))
+        .with_dsa_cp_copy(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1)), 0.0)
     }
 
     fn candidate(request: RequestId, prompt: u32) -> AdmissionCandidate {
@@ -401,6 +404,7 @@ mod tests {
         // Without copy charges it runs context-parallel and charges nothing.
         let mut placement = DsaPlacement::new(DsaCpConfig {
             charge_copies: false,
+            copy_reserve_ppm: 0,
             ..config()
         });
         place(

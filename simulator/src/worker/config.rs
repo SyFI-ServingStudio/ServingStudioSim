@@ -1122,6 +1122,10 @@ pub struct DsaCpSpec {
     /// Charge the other ranks' DSA copies (default `true`).
     #[serde(default)]
     dsa_cp_charge_copies: Option<bool>,
+    /// Share of each rank's KV capacity only DSA copies may take (default 0):
+    /// everything else is admitted below capacity minus the unused part.
+    #[serde(default)]
+    dsa_cp_copy_reserve: Option<f64>,
     /// `dsa` (default): only a chunk's DSA attention runs on the segments'
     /// ranks; `layer`: every sublayer does (rows, KDA with a state exchange,
     /// MoE tokens), the logits row staying with the owner. `layer` needs an
@@ -1180,6 +1184,18 @@ impl DsaCpSpec {
             small_max_iterations,
             broadcast: self.dsa_cp_broadcast,
             charge_copies: self.dsa_cp_charge_copies.unwrap_or(true),
+            copy_reserve_ppm: {
+                let reserve = self.dsa_cp_copy_reserve.unwrap_or(0.0);
+                ensure!(
+                    (0.0..1.0).contains(&reserve),
+                    "{owner}: dsa_cp_copy_reserve {reserve} must be in [0, 1)"
+                );
+                ensure!(
+                    reserve == 0.0 || self.dsa_cp_charge_copies.unwrap_or(true),
+                    "{owner}: dsa_cp_copy_reserve needs dsa_cp_charge_copies"
+                );
+                (reserve * 1e6).round() as u32
+            },
             scope: self.dsa_cp_scope,
         }))
     }

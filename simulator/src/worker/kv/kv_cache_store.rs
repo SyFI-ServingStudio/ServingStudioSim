@@ -1112,16 +1112,29 @@ impl KvCacheStore {
     }
 
     /// Whether `partition` takes `add` more units once `credit` of what it
-    /// already reserves is released.
+    /// already reserves is released. Everything but a DSA context-parallel
+    /// copy stays out of the copies' unused reserve (`kv_cache_store/dsa_cp.rs`).
     fn fits_units(&self, partition: PartitionId, add: u64, credit: u64) -> bool {
+        let headroom = self.dsa_cp_copy_reserve_left(partition);
+        self.fits_units_leaving(partition, add, credit, headroom)
+    }
+
+    /// [`Self::fits_units`] with `headroom` units of the capacity kept free.
+    fn fits_units_leaving(
+        &self,
+        partition: PartitionId,
+        add: u64,
+        credit: u64,
+        headroom: u64,
+    ) -> bool {
         let partition_state = &self.partitions[partition as usize];
+        let capacity = partition_state.capacity_units().saturating_sub(headroom);
         let reserved_units = (self.ledger.partition_promised(partition)
             + self.ledger.partition_held_and_cross(partition)
             + add)
             .saturating_sub(credit);
-        partition_state.resident_units() + reserved_units <= partition_state.capacity_units()
-            && partition_state.projected_peak_units() + reserved_units
-                <= partition_state.capacity_units()
+        partition_state.resident_units() + reserved_units <= capacity
+            && partition_state.projected_peak_units() + reserved_units <= capacity
     }
 
     /// A decode run elsewhere hands each round's output back

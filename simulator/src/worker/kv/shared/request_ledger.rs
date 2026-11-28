@@ -58,6 +58,9 @@ pub(crate) struct RequestLedger {
     cross: HashMap<(RequestId, CrossCharge), (u64, u64)>,
     /// Units of `cross` on each partition.
     cross_by_partition: Vec<u64>,
+    /// Units of [`CrossCharge::CpPrefixCopy`] on each partition (part of
+    /// `cross_by_partition`): what the DSA copy reserve has handed out.
+    cp_copy_by_partition: Vec<u64>,
 }
 
 /// What a cross-partition charge holds.
@@ -110,6 +113,7 @@ impl RequestLedger {
             resolved_prefill_contexts: HashMap::new(),
             cross: HashMap::new(),
             cross_by_partition: vec![0; num_partitions],
+            cp_copy_by_partition: vec![0; num_partitions],
         }
     }
 
@@ -128,13 +132,13 @@ impl RequestLedger {
         if mask == 0 || units == 0 {
             return;
         }
-        self.apply_cross(mask, units, true);
+        self.apply_cross(kind, mask, units, true);
         self.cross.insert((request, kind), (mask, units));
     }
 
     pub(crate) fn clear_cross(&mut self, request: RequestId, kind: CrossCharge) {
         if let Some((mask, units)) = self.cross.remove(&(request, kind)) {
-            self.apply_cross(mask, units, false);
+            self.apply_cross(kind, mask, units, false);
         }
     }
 
@@ -152,16 +156,28 @@ impl RequestLedger {
         self.cross.get(&(request, kind)).copied()
     }
 
-    fn apply_cross(&mut self, mask: u64, units: u64, add: bool) {
-        for (partition, total) in self.cross_by_partition.iter_mut().enumerate() {
-            if mask >> partition & 1 == 1 {
-                if add {
-                    *total += units;
-                } else {
-                    *total -= units;
+    fn apply_cross(&mut self, kind: CrossCharge, mask: u64, units: u64, add: bool) {
+        let apply = |totals: &mut [u64]| {
+            for (partition, total) in totals.iter_mut().enumerate() {
+                if mask >> partition & 1 == 1 {
+                    if add {
+                        *total += units;
+                    } else {
+                        *total -= units;
+                    }
                 }
             }
+        };
+        apply(&mut self.cross_by_partition);
+        if kind == CrossCharge::CpPrefixCopy {
+            apply(&mut self.cp_copy_by_partition);
         }
+    }
+
+    /// DSA context-parallel copy units on `partition`.
+    #[inline]
+    pub(crate) fn partition_cp_copy(&self, partition: PartitionId) -> u64 {
+        self.cp_copy_by_partition[partition as usize]
     }
 
     #[inline]

@@ -276,7 +276,10 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
                 "dsa_cp: cp8_* spans 8 attention DP ranks"
             );
             (
-                kv_store.with_dsa_cp_copy(&facts.copy_layout),
+                kv_store.with_dsa_cp_copy(
+                    &facts.copy_layout,
+                    f64::from(dsa_cp.copy_reserve_ppm) / 1e6,
+                ),
                 admission.with_dsa_cp(dsa_cp),
                 execution.with_dsa_cp_split(dsa_cp.split, dsa_cp.scope),
             )
