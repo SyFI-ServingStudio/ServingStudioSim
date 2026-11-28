@@ -1358,6 +1358,9 @@ where
             );
         }
         let mut admitted_prompts = 0;
+        // Set when an overdue head stops on KV that landed reads hold: the
+        // landed reads go next (see `FreshReads::peek_landed_if`).
+        let mut landed_unblock = false;
         while step.admits && remaining_budget > drafting_slots {
             if gate
                 .max_prompts
@@ -1374,10 +1377,14 @@ where
                 break;
             }
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
-            let Some((source, candidate)) =
-                self.reads
-                    .peek(partition, policy, policy_context, kv_store, gate.queues)
-            else {
+            let Some((source, candidate)) = self.reads.peek_landed_if(
+                partition,
+                policy,
+                policy_context,
+                kv_store,
+                gate.queues,
+                landed_unblock,
+            ) else {
                 stop = Some(FreshStop::QueueEmpty);
                 break;
             };
@@ -1394,6 +1401,14 @@ where
             ) {
                 AtHead::Admit => {}
                 AtHead::Moved => continue,
+                AtHead::Stop
+                    if !gate.queues.takes_pending()
+                        && !landed_unblock
+                        && self.reads.has_landed(partition) =>
+                {
+                    landed_unblock = true;
+                    continue;
+                }
                 AtHead::Stop => {
                     stop = Some(FreshStop::ReadBlocked);
                     break;
