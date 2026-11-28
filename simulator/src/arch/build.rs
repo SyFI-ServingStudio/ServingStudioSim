@@ -2175,6 +2175,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
         model: model_spec,
         ep_size,
         kda_tp_gpus,
+        rank_token_budget,
         kda_gate_b_merged,
         max_model_len,
         routing,
@@ -2304,6 +2305,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     );
     parallel.expert_exchange = *expert_exchange;
     parallel.kda_tp_gpus = *kda_tp_gpus;
+    parallel.rank_token_budget = *rank_token_budget;
     parallel.kda_gate_b_merged = *kda_gate_b_merged;
     parallel.mhc_fused_saving_us = *mhc_fused_saving_us;
     parallel.router_gate_once = *router_gate_once;
@@ -2416,6 +2418,8 @@ pub fn glm53_flash_nvfp4_phase_switched_tp_prefill_dflash2(
         model: model.clone(),
         ep_size: *ep_size,
         kda_tp_gpus: *kda_tp_gpus,
+        // The decode graph's steps are decode batches, far below the budget.
+        rank_token_budget: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::RANK_TOKEN_BUDGET,
         max_model_len: *max_model_len,
         routing: *routing,
         routing_seed: *routing_seed,
