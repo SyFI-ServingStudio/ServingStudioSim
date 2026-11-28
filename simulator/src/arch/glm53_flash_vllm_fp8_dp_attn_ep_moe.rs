@@ -155,8 +155,9 @@ const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
 /// kernel (`moe_combine_add_in_mhc_post`).
 const MHC_POST_ADDEND_BACKENDS: &[&str] = &["vllm_tilelang_post_addend"];
 /// vLLM V1's default `max_num_batched_tokens` for chunked prefill: one rank's
-/// scheduler budget, which bounds the collectives' profiled token grid.
-const RANK_TOKEN_BUDGET: u32 = 8192;
+/// scheduler budget, the default top of the collectives' and the mega MoE's
+/// profiled token grids ([`Glm53FlashDpAttnEpParallel::rank_token_budget`]).
+pub const RANK_TOKEN_BUDGET: u32 = 8192;
 
 /// Deployment layout: `dp_size` engine cores, one GPU each, forming one EP group.
 #[derive(Clone, Debug)]
@@ -170,6 +171,12 @@ pub struct Glm53FlashDpAttnEpParallel {
     pub expert_exchange: ExpertExchange,
     /// KDA-only attention TP group size (module doc); 1 is plain DP attention.
     pub kda_tp_gpus: u16,
+    /// Most tokens one rank runs in a step: the top of the per-rank token
+    /// grids of the exchange, the mega MoE and the KDA group gather. A larger
+    /// step is priced at this edge (2026-11-28: a DP prefill rank at 16,384
+    /// tokens priced at the 8,192-token mega MoE row), so it must cover the
+    /// worker's `max_batch_tokens`. [`RANK_TOKEN_BUDGET`] by default.
+    pub rank_token_budget: u32,
     /// KDA `f_b` / `g_b` as one batched GEMM (worklet
     /// `Glm53KdaAttnLocalWorkletConfig::merge_gate_b`).
     pub kda_gate_b_merged: bool,
@@ -228,6 +235,7 @@ impl Glm53FlashDpAttnEpParallel {
             kernel_path,
             expert_exchange: ExpertExchange::MeasuredAllgather,
             kda_tp_gpus: 1,
+            rank_token_budget: RANK_TOKEN_BUDGET,
             kda_gate_b_merged: false,
             mhc_fused_saving_us: None,
             router_gate_once: false,
@@ -345,7 +353,7 @@ pub fn build_configs(
             &gpu,
             gpus,
             model.hidden,
-            RANK_TOKEN_BUDGET * gpus,
+            parallel.rank_token_budget * gpus,
         ))
     } else {
         None
@@ -370,7 +378,7 @@ pub fn build_configs(
             shared_addend: true,
         }
     });
-    let max_total_tokens = RANK_TOKEN_BUDGET * u32::from(dp);
+    let max_total_tokens = parallel.rank_token_budget * u32::from(dp);
     let fixed_exchange = match parallel.expert_exchange {
         ExpertExchange::MeasuredAllgather | ExpertExchange::MegaMoe => None,
         ExpertExchange::FixedPattern if model.quant != Glm53FlashQuant::Nvfp4 => {
@@ -401,7 +409,7 @@ pub fn build_configs(
         activation_dtype: DType::Nvfp4E2m1,
         weight_dtype: DType::Nvfp4E2m1,
         shared_dtype: DType::Bf16,
-        max_tokens_per_rank: RANK_TOKEN_BUDGET,
+        max_tokens_per_rank: parallel.rank_token_budget,
         // Every routed layer's demand folded at the group total, as the
         // routed experts of every other exchange are; no redundant slots.
         expert_demand: demand.clone(),
@@ -457,7 +465,7 @@ pub fn build_configs(
             &parallel.gpu_name,
             dp.into(),
             model.hidden,
-            RANK_TOKEN_BUDGET,
+            parallel.rank_token_budget,
         )
     });
     Ok(Glm53FlashDpAttnEpConfigs {

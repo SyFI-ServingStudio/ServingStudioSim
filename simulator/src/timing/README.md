@@ -150,6 +150,13 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   reason to reject a shape the production kernel runs. `dsa_sparse_mla_prefill`
   (bandwidth) and `compressed_sparse_mla_prefill` (64-request launches, then
   bandwidth) are the shipped examples.
+  Independently of `off_grid`, a `Cache3DLinear` or `Cache2DLinear(Clamp)`
+  cache never holds the edge above its grid: `BackendCache::eval` extends each
+  axis's last measured segment there (and holds the edge below the first
+  point). Every lookup that leaves measured data — off-grid, masked cell, no
+  coverage — warns once per key and is tallied at end of run into
+  `raw/lookup_warnings.json`; see [LOOKUP_COVERAGE.md](LOOKUP_COVERAGE.md) for
+  the full inventory of clamps, extrapolations and substitutions.
 
 ## Cross-language identity (must stay equal)
 
