@@ -45,6 +45,23 @@
 //! The miss curve is three points from one GLM-5.1 trace (k = 2048, 100K
 //! context, width-1 decode). The width-`w` union overlap `o` is an assumption,
 //! not a measurement.
+//!
+//! ## Replay-measured misses (optional)
+//!
+//! With a [`MissTable`] (`hisparse_miss_table`), the misses per layer per
+//! request-step come from replaying real GLM-5.3 DSA selections, captured by
+//! a teacher-forced prefill over agentic coding transcripts, through an LRU
+//! buffer (`tools/dsa-topk-capture/`): a function of context length, verify
+//! width and buffer size that already contains the union of the `w` rows.
+//! The table also gives the share of misses that land on IndexShare
+//! follower layers, known one layer ahead and prefetchable; with
+//! `hisparse_prefetch_hidden` (`h`) set, a request's exposed share of its
+//! copy is `1 - h * prefetchable` instead of `exposed_io_fraction`. Without a
+//! table the analytic curve above is used, unchanged.
+
+use std::sync::Arc;
+
+use serde::Deserialize;
 
 use crate::arch::contract::KvHostOffload;
 use crate::timing::slot_input::HisparseH2dIoLog;
@@ -97,6 +114,12 @@ pub struct HisparseConfig {
     pub exposed_io_fraction: f64,
     /// Overlap of consecutive query positions' top-k inside one verify step.
     pub intra_step_overlap: f64,
+    /// Replay-measured misses; `None` keeps the analytic curve.
+    pub miss_table: Option<Arc<MissTable>>,
+    /// Share of the prefetchable (IndexShare follower) misses the side-stream
+    /// prefetch hides. `Some` (table only) replaces `exposed_io_fraction` by
+    /// `1 - prefetch_hidden * prefetchable_fraction` per request.
+    pub prefetch_hidden: Option<f64>,
 }
 
 impl Default for HisparseConfig {
@@ -109,7 +132,114 @@ impl Default for HisparseConfig {
             h2d_gb_per_s: default_h2d_gb_per_s(),
             exposed_io_fraction: default_half(),
             intra_step_overlap: default_half(),
+            miss_table: None,
+            prefetch_hidden: None,
         }
+    }
+}
+
+/// Misses per layer per request-step, measured by replaying captured DSA
+/// selections through an LRU buffer (`tools/dsa-topk-capture/miss_table.py`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct MissTable {
+    /// Where the numbers come from (transcripts, model, replay policy).
+    pub source: String,
+    /// The indexer top-k the selections were captured at.
+    pub top_k: u32,
+    /// Verify widths (query rows per request-step), ascending.
+    pub widths: Vec<u32>,
+    /// Context lengths the values are given at, ascending.
+    pub ctx_points: Vec<f64>,
+    /// One block per replayed buffer size.
+    pub buffers: Vec<MissTableBuffer>,
+}
+
+/// One buffer size's measurements, indexed `[width][ctx point]`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct MissTableBuffer {
+    pub buffer_tokens: u32,
+    /// Misses per layer (mean over all attention layers) per request-step.
+    pub misses_per_layer: Vec<Vec<f64>>,
+    /// Share of those misses on IndexShare follower layers.
+    pub prefetchable_fraction: Vec<Vec<f64>>,
+}
+
+/// Piecewise-linear interpolation of `ys` over ascending `xs`, clamped.
+fn interp(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if x <= xs[0] {
+        return ys[0];
+    }
+    for i in 1..xs.len() {
+        if x <= xs[i] {
+            let t = (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
+            return ys[i - 1] + t * (ys[i] - ys[i - 1]);
+        }
+    }
+    ys[ys.len() - 1]
+}
+
+impl MissTable {
+    /// Read and check a table from a JSON file.
+    pub fn load(path: &str) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading hisparse miss table {path}: {e}"))?;
+        let table: Self = serde_json::from_str(&text)
+            .map_err(|e| format!("parsing hisparse miss table {path}: {e}"))?;
+        table
+            .check()
+            .map_err(|e| format!("hisparse miss table {path}: {e}"))?;
+        Ok(table)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let ascending = |v: &[f64]| v.windows(2).all(|p| p[0] < p[1]);
+        let widths: Vec<f64> = self.widths.iter().map(|&w| f64::from(w)).collect();
+        if self.widths.is_empty() || self.ctx_points.is_empty() || self.buffers.is_empty() {
+            return Err("empty axis".into());
+        }
+        if !ascending(&widths) || !ascending(&self.ctx_points) || self.widths[0] == 0 {
+            return Err("widths and ctx_points must ascend (widths from 1)".into());
+        }
+        for b in &self.buffers {
+            for grid in [&b.misses_per_layer, &b.prefetchable_fraction] {
+                if grid.len() != self.widths.len()
+                    || grid.iter().any(|row| {
+                        row.len() != self.ctx_points.len()
+                            || row.iter().any(|v| !v.is_finite() || *v < 0.0)
+                    })
+                {
+                    return Err(format!("buffer {}: grid shape or value", b.buffer_tokens));
+                }
+            }
+            if b.prefetchable_fraction.iter().flatten().any(|v| *v > 1.0) {
+                return Err(format!("buffer {}: fraction above 1", b.buffer_tokens));
+            }
+        }
+        Ok(())
+    }
+
+    fn buffer(&self, buffer_tokens: u32) -> Option<&MissTableBuffer> {
+        self.buffers
+            .iter()
+            .find(|b| b.buffer_tokens == buffer_tokens)
+    }
+
+    /// `(misses per layer, prefetchable fraction)` for one request-step at
+    /// `context` and `width`: linear in context between the table's points and
+    /// in width between its widths, clamped at both ends of each axis.
+    pub fn lookup(&self, buffer_tokens: u32, context: u32, width: u32) -> (f64, f64) {
+        let b = self
+            .buffer(buffer_tokens)
+            .unwrap_or_else(|| panic!("miss table has no buffer {buffer_tokens}"));
+        let at = |grid: &[Vec<f64>]| {
+            let per_width: Vec<f64> = grid
+                .iter()
+                .map(|row| interp(&self.ctx_points, row, f64::from(context)))
+                .collect();
+            let widths: Vec<f64> = self.widths.iter().map(|&w| f64::from(w)).collect();
+            interp(&widths, &per_width, f64::from(width))
+        };
+        (at(&b.misses_per_layer), at(&b.prefetchable_fraction))
     }
 }
 
@@ -164,9 +294,22 @@ impl HisparseConfig {
     /// Host -> device misses per layer for one request of `context` tokens in
     /// a step of `width` query rows; zero when the context fits the buffer.
     pub fn misses_per_layer(&self, context: u32, width: u32) -> f64 {
+        self.misses_and_prefetchable(context, width).0
+    }
+
+    /// Misses per layer and the prefetchable share of them (0 on the analytic
+    /// curve, which has no notion of it).
+    pub fn misses_and_prefetchable(&self, context: u32, width: u32) -> (f64, f64) {
         if context <= self.buffer_tokens {
-            return 0.0;
+            return (0.0, 0.0);
         }
+        if let Some(table) = &self.miss_table {
+            return table.lookup(self.buffer_tokens, context, width);
+        }
+        (self.analytic_misses_per_layer(width), 0.0)
+    }
+
+    fn analytic_misses_per_layer(&self, width: u32) -> f64 {
         let union = self.selection_union(width);
         miss_fraction(f64::from(self.buffer_tokens) / union) * union
     }
@@ -182,8 +325,28 @@ impl HisparseConfig {
             || !(self.host_dram_gb_per_node > 0.0)
             || !unit(self.exposed_io_fraction)
             || !unit(self.intra_step_overlap)
+            || self.prefetch_hidden.is_some_and(|h| !unit(h))
         {
             return Err(format!("invalid hisparse config {self:?}"));
+        }
+        if let Some(table) = &self.miss_table {
+            if table.top_k != self.top_k || table.buffer(self.buffer_tokens).is_none() {
+                return Err(format!(
+                    "hisparse miss table ({}) has top_k {} and buffers {:?}; this config wants \
+                     top_k {} and buffer {}",
+                    table.source,
+                    table.top_k,
+                    table
+                        .buffers
+                        .iter()
+                        .map(|b| b.buffer_tokens)
+                        .collect::<Vec<_>>(),
+                    self.top_k,
+                    self.buffer_tokens
+                ));
+            }
+        } else if self.prefetch_hidden.is_some() {
+            return Err("hisparse_prefetch_hidden needs hisparse_miss_table".into());
         }
         Ok(())
     }
@@ -228,25 +391,35 @@ impl HisparseConfig {
             decode_requests: decode_kv_lens.len() as u32,
             ..HisparseRankStep::default()
         };
+        // Misses weighted by each request's exposed share (table +
+        // prefetch_hidden only; otherwise one fraction for the whole step).
+        let mut exposed_misses = 0.0;
         for &context in decode_kv_lens {
             step.context_tokens += u64::from(context);
-            let misses = self.misses_per_layer(context, width);
+            let (misses, prefetchable) = self.misses_and_prefetchable(context, width);
             if misses > 0.0 {
                 step.offloaded_requests += 1;
                 step.misses_per_layer += misses;
+                if let Some(hidden) = self.prefetch_hidden {
+                    exposed_misses += misses * (1.0 - hidden * prefetchable);
+                }
             }
         }
+        // Kept in this operation order so the analytic path stays bit-identical.
         step.io_bytes =
             step.misses_per_layer * latent_bytes_per_layer_token as f64 * f64::from(layers);
-        step.exposed_ms =
-            self.exposed_io_fraction * step.io_bytes / (self.h2d_gb_per_s * 1e9) * 1e3;
+        let exposed_bytes = match self.prefetch_hidden {
+            Some(_) => exposed_misses * latent_bytes_per_layer_token as f64 * f64::from(layers),
+            None => self.exposed_io_fraction * step.io_bytes,
+        };
+        step.exposed_ms = exposed_bytes / (self.h2d_gb_per_s * 1e9) * 1e3;
         step
     }
 
     /// One leaf per rank under a `Max` over ranks: the ranks meet at the next
     /// expert-parallel collective, so the slowest rank's copy is exposed.
     pub fn compile(&self, name: &str, ranks: u16, builder: &mut CostTreeBuilder) -> CostNode {
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "backends": [],
             "buffer_tokens": self.buffer_tokens,
             "top_k": self.top_k,
@@ -254,12 +427,28 @@ impl HisparseConfig {
             "exposed_io_fraction": self.exposed_io_fraction,
             "intra_step_overlap": self.intra_step_overlap,
         });
-        CostNode::Labeled {
-            label: format!(
+        let label = match &self.miss_table {
+            None => format!(
                 "hisparse host->device miss copy [analytic; B={} k={}; {}x exposed at {} GB/s; \
                  Max over DP ranks]",
                 self.buffer_tokens, self.top_k, self.exposed_io_fraction, self.h2d_gb_per_s
             ),
+            Some(table) => {
+                config["miss_table"] = serde_json::json!(table.source);
+                config["prefetch_hidden"] = serde_json::json!(self.prefetch_hidden);
+                let exposed = match self.prefetch_hidden {
+                    Some(h) => format!("1-{h}*prefetchable exposed"),
+                    None => format!("{}x exposed", self.exposed_io_fraction),
+                };
+                format!(
+                    "hisparse host->device miss copy [replay table; B={} k={}; {exposed} at {} \
+                     GB/s; Max over DP ranks]",
+                    self.buffer_tokens, self.top_k, self.h2d_gb_per_s
+                )
+            }
+        };
+        CostNode::Labeled {
+            label,
             child: Box::new(CostNode::Max {
                 overlap: 1.0,
                 children: (0..ranks)
@@ -416,5 +605,95 @@ mod tests {
             config.rank_step(&[], 8, 576, 78),
             HisparseRankStep::default()
         );
+    }
+
+    fn table() -> MissTable {
+        MissTable {
+            source: "test".into(),
+            top_k: 2048,
+            widths: vec![1, 8],
+            ctx_points: vec![60_000.0, 100_000.0],
+            buffers: vec![MissTableBuffer {
+                buffer_tokens: 49_152,
+                misses_per_layer: vec![vec![100.0, 200.0], vec![500.0, 900.0]],
+                prefetchable_fraction: vec![vec![0.7, 0.7], vec![0.7, 0.8]],
+            }],
+        }
+    }
+
+    fn with_table(prefetch_hidden: Option<f64>) -> HisparseConfig {
+        HisparseConfig {
+            buffer_tokens: 49_152,
+            miss_table: Some(Arc::new(table())),
+            prefetch_hidden,
+            ..HisparseConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_miss_table_interpolates_in_context_and_width_and_clamps() {
+        let c = with_table(None);
+        assert!(c.validate().is_ok());
+        // Fast path below the buffer, whatever the table says.
+        assert_eq!(c.misses_and_prefetchable(49_152, 8), (0.0, 0.0));
+        // On the grid.
+        assert!(close(c.misses_per_layer(60_000, 1), 100.0));
+        assert!(close(c.misses_per_layer(100_000, 8), 900.0));
+        // Linear in context, clamped outside.
+        assert!(close(c.misses_per_layer(80_000, 1), 150.0));
+        assert!(close(c.misses_per_layer(50_000, 1), 100.0));
+        assert!(close(c.misses_per_layer(300_000, 8), 900.0));
+        // Linear in width: w = 4 is 3/7 of the way from 1 to 8.
+        let m = c.misses_and_prefetchable(100_000, 4);
+        assert!(close(m.0, 200.0 + 3.0 / 7.0 * 700.0));
+        assert!(close(m.1, 0.7 + 3.0 / 7.0 * 0.1));
+    }
+
+    #[test]
+    fn a_table_rank_step_bills_the_unprefetched_share() {
+        // Without prefetch_hidden the old exposed fraction applies.
+        let step = with_table(None).rank_step(&[100_000, 1_000], 8, 576, 78);
+        assert_eq!(step.offloaded_requests, 1);
+        assert!(close(step.misses_per_layer, 900.0));
+        assert!(close(step.io_bytes, 900.0 * 576.0 * 78.0));
+        assert!(close(step.exposed_ms, 0.5 * step.io_bytes / 50e9 * 1e3));
+        // Fully hidden prefetch exposes only the leader layers' 20%.
+        let step = with_table(Some(1.0)).rank_step(&[100_000], 8, 576, 78);
+        assert!(close(step.exposed_ms, 0.2 * step.io_bytes / 50e9 * 1e3));
+        let step = with_table(Some(0.0)).rank_step(&[100_000], 8, 576, 78);
+        assert!(close(step.exposed_ms, step.io_bytes / 50e9 * 1e3));
+    }
+
+    #[test]
+    fn a_table_must_cover_the_buffer_and_top_k() {
+        let wrong_buffer = HisparseConfig {
+            buffer_tokens: 4096,
+            ..with_table(None)
+        };
+        assert!(wrong_buffer.validate().is_err());
+        let wrong_k = HisparseConfig {
+            top_k: 1024,
+            ..with_table(None)
+        };
+        assert!(wrong_k.validate().is_err());
+        let hidden_without_table = HisparseConfig {
+            prefetch_hidden: Some(1.0),
+            ..HisparseConfig::default()
+        };
+        assert!(hidden_without_table.validate().is_err());
+        let mut bad = table();
+        bad.buffers[0].misses_per_layer[0].pop();
+        assert!(bad.check().is_err());
+    }
+
+    #[test]
+    fn the_shipped_glm53_table_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/model/hisparse/glm53_swe_rebench_lru_cold.json"
+        );
+        let table = MissTable::load(path).unwrap();
+        assert_eq!(table.top_k, 2048);
+        assert!(table.buffer(49_152).is_some());
     }
 }
