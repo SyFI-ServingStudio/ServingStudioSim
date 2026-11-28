@@ -1232,6 +1232,7 @@ mod tests {
         load: None,
         late: None,
         cost_context_tokens: None,
+        load_shared: false,
     };
 
     /// Prefill tokens of each launched microbatch, in order.

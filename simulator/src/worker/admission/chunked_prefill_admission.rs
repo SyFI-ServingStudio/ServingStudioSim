@@ -1903,11 +1903,20 @@ where
                     .partition_policies
                     .iter()
                     .any(|(policy, _)| policy.has_late());
+            let shared_backlog =
+                (self.budget.load_shared && self.budget.reads_round()).then(|| {
+                    (0..num_partitions)
+                        .map(|partition| self.partition_backlog_tokens(kv_store, partition))
+                        .sum::<u64>()
+                        / num_partitions.max(1) as u64
+                });
             for (partition, budget) in remaining_budgets.iter_mut().enumerate() {
-                let backlog = if self.budget.reads_round() {
-                    self.partition_backlog_tokens(kv_store, partition)
-                } else {
-                    0
+                let backlog = match shared_backlog {
+                    Some(backlog) => backlog,
+                    None if self.budget.reads_round() => {
+                        self.partition_backlog_tokens(kv_store, partition)
+                    }
+                    None => 0,
                 };
                 let late = any_late || self.partition_policies[partition].0.has_late();
                 let rule = self

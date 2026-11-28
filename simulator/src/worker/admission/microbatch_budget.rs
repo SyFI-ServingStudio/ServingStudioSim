@@ -78,6 +78,10 @@ pub struct MicrobatchBudget {
     /// `t * (1 + (p + t/2) / L)` budget tokens, so a rank whose chunks sit
     /// on long contexts takes fewer tokens. `None`: one token each.
     pub cost_context_tokens: Option<u32>,
+    /// Every attention DP rank follows the mean backlog of all ranks under
+    /// the load-following budget (`load_budget_shared`), so lockstep ranks
+    /// take equal budgets. `false`: each rank its own backlog.
+    pub load_shared: bool,
 }
 
 impl MicrobatchBudget {
