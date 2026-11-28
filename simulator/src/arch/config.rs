@@ -1196,6 +1196,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         layer_context_parallel: bool,
+        /// Sequence-sharded indexer what-if
+        /// ([`crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
+        /// the least context before a prefill chunk whose indexer is sharded
+        /// over the ranks. Absent: off.
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_min_context: Option<u32>,
+        /// Candidates each rank returns per sharded query (default 2048, the
+        /// exact merge; fewer is an approximation of the top-2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_candidates: Option<u32>,
     },
     /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
     /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
@@ -1317,6 +1329,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         layer_context_parallel: bool,
+        /// Sequence-sharded indexer what-if
+        /// ([`crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
+        /// the least context before a prefill chunk whose indexer is sharded
+        /// over the ranks. Absent: off.
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_min_context: Option<u32>,
+        /// Candidates each rank returns per sharded query (default 2048, the
+        /// exact merge; fewer is an approximation of the top-2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_candidates: Option<u32>,
         /// DFlash2 draft attention leaf
         /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention`]).
         #[serde(default)]

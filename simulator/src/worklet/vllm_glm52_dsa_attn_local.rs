@@ -712,6 +712,7 @@ impl VllmGlm52DsaAttnLocalWorklet {
                     num_new_tokens: input.num_new_tokens,
                     prefill_query_key_pairs: input.prefill_query_cache_pairs.clone(),
                     decode: normalized.indexer_decode.clone(),
+                    logits_pairs: input.indexer_logits_pairs.clone(),
                 },
                 ev,
             );
@@ -1255,6 +1256,7 @@ mod tests {
                 context_lens: None,
                 requires_padding: true,
             }),
+            indexer_logits_pairs: None,
         };
         let n = normalize_input(&input, 2, MAX_MODEL_LEN).unwrap();
         assert_eq!(n.active_rows, 48);
@@ -1276,6 +1278,7 @@ mod tests {
                 context_lens: Some(vec![12, 190, 12, 190]),
                 requires_padding: false,
             }),
+            indexer_logits_pairs: None,
         };
         let normalized = normalize_input(&input, 1, MAX_MODEL_LEN).unwrap();
         assert_eq!(normalized.sparse_decode, Some((4, 190)));
@@ -1301,6 +1304,7 @@ mod tests {
             num_new_tokens: 7,
             prefill_query_cache_pairs: vec![(8, 8)],
             decode: None,
+            indexer_logits_pairs: None,
         };
         assert!(normalize_input(&mismatched, 1, MAX_MODEL_LEN)
             .unwrap_err()
@@ -1345,6 +1349,7 @@ mod tests {
             num_new_tokens: 0,
             prefill_query_cache_pairs: vec![(u32::MAX, u32::MAX), (1, 1)],
             decode: None,
+            indexer_logits_pairs: None,
         };
         assert!(normalize_input(&sum_overflow, 1, MAX_MODEL_LEN)
             .unwrap_err()

@@ -135,6 +135,12 @@ pub struct DsaIndexerInput {
     pub num_new_tokens: u32,
     pub prefill_query_key_pairs: Vec<(u32, u32)>,
     pub decode: Option<DsaIndexerDecodeInput>,
+    /// `(queries, keys)` the prefill key gather, logits and top-k run on when
+    /// they differ from `prefill_query_key_pairs` (a sequence-sharded
+    /// indexer: this rank scores every sharded query against its shard of the
+    /// keys). `None`: the prefill pairs. The projections keep the prefill
+    /// pairs' rows either way.
+    pub logits_pairs: Option<Vec<(u32, u32)>>,
 }
 
 pub struct DsaIndexerOp {
@@ -357,16 +363,20 @@ impl DsaIndexerOp {
 
         push_elementwise(&self.topk_buffer_fill, normalized.active_query_rows, ev);
 
+        let logits_pairs = input
+            .logits_pairs
+            .as_deref()
+            .unwrap_or(&input.prefill_query_key_pairs);
         let mut gather_metrics = LeafMetrics::ZERO;
-        for &(_, num_keys) in &input.prefill_query_key_pairs {
+        for &(_, num_keys) in logits_pairs {
             gather_metrics.add_fanin(self.prefill_cache_gather.eval(&ElementwiseKernelInput {
                 num_tokens: num_keys,
             }));
         }
-        push_prefill_log(ev, gather_metrics, &input.prefill_query_key_pairs);
+        push_prefill_log(ev, gather_metrics, logits_pairs);
 
         let mut prefill_logits_metrics = LeafMetrics::ZERO;
-        for &(num_queries, num_keys) in &input.prefill_query_key_pairs {
+        for &(num_queries, num_keys) in logits_pairs {
             prefill_logits_metrics.add_fanin(self.prefill_logits.eval(
                 &DsaMqaLogitsPrefillKernelInput {
                     num_queries,
@@ -374,16 +384,16 @@ impl DsaIndexerOp {
                 },
             ));
         }
-        push_prefill_log(ev, prefill_logits_metrics, &input.prefill_query_key_pairs);
+        push_prefill_log(ev, prefill_logits_metrics, logits_pairs);
 
         let mut prefill_topk_metrics = LeafMetrics::ZERO;
-        for &(num_queries, num_keys) in &input.prefill_query_key_pairs {
+        for &(num_queries, num_keys) in logits_pairs {
             prefill_topk_metrics.add_fanin(self.prefill_topk.eval(&DsaTopkPrefillKernelInput {
                 num_queries,
                 num_keys,
             }));
         }
-        push_prefill_log(ev, prefill_topk_metrics, &input.prefill_query_key_pairs);
+        push_prefill_log(ev, prefill_topk_metrics, logits_pairs);
 
         push_elementwise(&self.decode_pack, normalized.padded_decode_rows, ev);
 
@@ -1145,6 +1155,7 @@ mod tests {
                 context_len: 8192,
                 requires_padding: true,
             }),
+            logits_pairs: None,
         };
         let normalized = normalize_input(&input, 2, MAX_MODEL_LEN).unwrap();
         assert_eq!(normalized.active_query_rows, 48);

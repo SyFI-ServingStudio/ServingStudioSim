@@ -1519,6 +1519,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         dsa_topk_decode,
         dsa_context_parallel,
         layer_context_parallel,
+        indexer_shard_min_context,
+        indexer_shard_candidates,
         ..
     }
     | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
@@ -1535,6 +1537,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         dsa_topk_decode,
         dsa_context_parallel,
         layer_context_parallel,
+        indexer_shard_min_context,
+        indexer_shard_candidates,
         ..
     }) = sel
     else {
@@ -1577,6 +1581,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         dsa_topk_decode: *dsa_topk_decode,
         dsa_context_parallel: *dsa_context_parallel,
         layer_context_parallel: *layer_context_parallel,
+        indexer_shard_min_context: *indexer_shard_min_context,
+        indexer_shard_candidates: indexer_shard_candidates.unwrap_or(2_048),
     };
     let configs = match draft_tokens {
         None => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(
