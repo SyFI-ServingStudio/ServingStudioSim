@@ -2129,6 +2129,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
         model: model_spec,
         ep_size,
         kda_tp_gpus,
+        rank_token_budget,
         kda_gate_b_merged,
         max_model_len,
         routing,
@@ -2247,6 +2248,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     );
     parallel.expert_exchange = *expert_exchange;
     parallel.kda_tp_gpus = *kda_tp_gpus;
+    parallel.rank_token_budget = *rank_token_budget;
     parallel.kda_gate_b_merged = *kda_gate_b_merged;
     parallel.mhc_fused_saving_us = *mhc_fused_saving_us;
     parallel.router_gate_once = *router_gate_once;
