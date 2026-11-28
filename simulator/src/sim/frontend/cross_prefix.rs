@@ -6,15 +6,16 @@
 //! trace's writer guarantees that, as file order across sessions is not
 //! replay order) declares that the first `prefix_from_len` tokens
 //! of its prompt equal the leading context that request left (its prompt and
-//! output). Only a session's first round may name one: a later round declares
-//! what it shares with its own previous context in `prefix_len`. The row itself
-//! stays canonical (`prefix_len` 0, `input_len` the whole prompt), so dropping
-//! the two columns gives the trace a consumer without them replays; blank cells
-//! mean no shared prefix.
+//! output). On a session's first round that is the whole shared prefix; on a
+//! later round it exceeds the `prefix_len` the round shares with its own
+//! previous context (a "prefix break"). The row itself stays canonical
+//! (`prefix_len` the own share, `input_len` the rest of the prompt), so
+//! dropping the two columns gives the trace a consumer without them replays;
+//! blank cells mean no shared prefix.
 //!
 //! The Sim turns such a round into a session request whose declared prefix is
 //! `prefix_from_len` and whose fresh prompt is the rest, with the source's
-//! session as [`SessionInput::Session::prefix_source`]
+//! session and the own share as [`SessionInput::Session::prefix_source`]
 //! (crate::common::SessionInput): admission resumes the prefix from that
 //! session's retained context (HBM or a host tier) without taking it, and
 //! computes whatever is not there.
@@ -139,16 +140,17 @@ fn parse_cross(from: &str, len: &str, row: &ExecutionRow, at: &str) -> Result<Op
     if tokens == 0 {
         return Ok(None);
     }
-    if row.round_idx != 0 || row.prefix_len != 0 {
+    if tokens as usize <= row.prefix_len {
         bail!(
-            "{at}: {PREFIX_FROM_COLUMN} names a cross-stream prefix only for a session's first \
-             round; a later round shares its own previous context through prefix_len"
+            "{at}: {PREFIX_FROM_LEN_COLUMN}={tokens} adds nothing to the prefix_len ({}) the \
+             round shares with its own previous context",
+            row.prefix_len
         );
     }
-    if tokens as usize > row.input_len {
+    if tokens as usize > row.prefix_len + row.input_len {
         bail!(
             "{at}: {PREFIX_FROM_LEN_COLUMN}={tokens} exceeds the round's prompt ({})",
-            row.input_len
+            row.prefix_len + row.input_len
         );
     }
     Ok(Some(CrossPrefix {

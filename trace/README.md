@@ -119,23 +119,28 @@ request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,
 ### Optional `prefix_from,prefix_from_len`: a cross-stream shared prefix
 
 ServingStudio Sim also accepts these two columns together, in any position, in
-a session-execution-v2 file. On a session's first round (`round_idx 0`,
-`prefix_len 0`), `prefix_from` names the `request_id` of a row (anywhere in the file) of
-another session and `prefix_from_len` says how many leading tokens of this
-round's prompt (`input_len`, which stays the whole prompt) equal the context
-that request left (at most its `prefix_len + input_len + output_len`). The
-row is otherwise canonical: dropping the columns leaves the trace a consumer
-without them replays. Blank cells mean no shared prefix; a file without the
-columns loads exactly as before.
+a session-execution-v2 file. `prefix_from` names the `request_id` of a row
+(anywhere in the file) of another session; `prefix_from_len` says how many
+leading tokens of this round's prompt equal the context that request left (at
+most its `prefix_len + input_len + output_len`). On a session's first round
+(`prefix_len 0`) that is the whole shared prefix; on a later round it must
+exceed the round's own `prefix_len` (a "prefix break": the round shares more
+with another session than with its own previous context) and stay within
+`prefix_len + input_len`. The row is otherwise canonical: dropping the columns
+leaves the trace a consumer without them replays. Blank cells mean no shared
+prefix; a file without the columns loads exactly as before.
 
 The Sim declares `prefix_from_len` as the request's prefix and the rest as
-fresh, and resolves it from the source *session's* retained context wherever
-it is (HBM peek; a DRAM/SSD read is a copy that leaves the source's entry in
-place and lands under the reader's own session), computing what is missing.
+fresh. The session's own context serves only its `prefix_len`; the source
+*session's* retained context serves up to `prefix_from_len` wherever it is
+(HBM peek; a DRAM/SSD read is a copy that leaves the source's tier entry in
+place and lands as the source's HBM entry, read in place), and what is
+missing is computed.
 The source keeps its entry. The session's current entry may by then be a newer
 context of the source session; the Sim assumes it still starts with the shared
-tokens. Under DP the head is placed where the source's context is retained
-(HBM), else (sticky sessions) on the source session's last rank.
+tokens. Under DP a first round goes where the source's context is retained (HBM),
+else (sticky sessions) to the source session's last rank;
+`cross_prefix_affinity_slack_tokens` (chunked_prefill) makes that soft.
 `trace/agentx/agentx_to_sessions.py` writes the columns for AgentX stream heads
 (`--cross-stream-prefix`, on by default). req-frontend does not declare them:
 keep such traces to the simulator.

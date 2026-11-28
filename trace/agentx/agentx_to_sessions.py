@@ -53,8 +53,8 @@ timing/strategies/agentic_replay.py, timing/branch_orchestrator.py, timing/repla
   before the head is released (its spawner, the spawner's earlier rounds, everything they wait on via spawned_by /
   depends_on, transitively); ties go to the latest such request. prefix_from_len is capped at both prompts. The row
   itself is unchanged (prefix_len 0, input_len = the whole prompt), so dropping the two columns gives exactly the
-  trace --no-cross-stream-prefix writes. A "prefix break" (a later round sharing more with another stream than with
-  its own previous request) is not declared. --global-prefix-tokens N (default 0) additionally lets each tree's first
+  trace --no-cross-stream-prefix writes. With --cross-stream-breaks (default) a later round whose best such source
+  shares more than its own prefix_len (a "prefix break") names it too; its prefix_len/input_len stay as they are. --global-prefix-tokens N (default 0) additionally lets each tree's first
   row share min(N, prompt) tokens with the previous tree's first row: a system prompt common to every root trace,
   which the local hash scope cannot show (an assumption, off by default). A cache-bust marker per replay means no
   reuse between replays of one trace; here every replay is its own sessions, so none exists either.
@@ -148,7 +148,8 @@ class Converter:
                                "cross_stream_prefix_tokens": 0,
                                # the subset the lost count covers (non-root streams starting at turn 0)
                                "cross_stream_prefix_tokens_turn0": 0,
-                               "cross_stream_head_fresh_before": 0})
+                               "cross_stream_head_fresh_before": 0,
+                               "cross_stream_break_rows": 0, "cross_stream_break_tokens": 0})
         if a.global_prefix_tokens:
             self.stats.update({"global_prefix_rows": 0, "global_prefix_tokens": 0})
         self.prev_tree_head: Row | None = None
@@ -364,24 +365,29 @@ class Converter:
             if root is not None:
                 self.cross_cache[root] = choice
         for r in rows:
-            if r.k != 0 or not r.spawned_by:
-                continue
-            self.stats["cross_stream_heads"] += 1
-            self.stats["cross_stream_head_fresh_before"] += r.inp
+            head = r.k == 0 and bool(r.spawned_by)
+            if head:
+                self.stats["cross_stream_heads"] += 1
+                self.stats["cross_stream_head_fresh_before"] += r.inp
             got = choice.get((r.conv, r.turn))
             if got is None:
                 continue
             src, n = got
             r.prefix_from, r.prefix_from_len = by_turn[src].rid, n
-            self.stats["cross_stream_prefix_rows"] += 1
-            self.stats["cross_stream_prefix_tokens"] += n
-            if r.turn == 0 and not self.c.convs[r.conv]["is_root"]:
-                self.stats["cross_stream_prefix_tokens_turn0"] += n
+            if head:
+                self.stats["cross_stream_prefix_rows"] += 1
+                self.stats["cross_stream_prefix_tokens"] += n
+                if r.turn == 0 and not self.c.convs[r.conv]["is_root"]:
+                    self.stats["cross_stream_prefix_tokens_turn0"] += n
+            else:   # a prefix break: what it adds past its own prefix
+                self.stats["cross_stream_break_rows"] += 1
+                self.stats["cross_stream_break_tokens"] += n - r.prefix
 
     def _choose_sources(self, rows: list[Row]) -> dict[tuple[str, int], tuple[tuple[str, int], int]]:
         """(conv, turn) of each stream head -> ((conv, turn) of its source, shared tokens)."""
         pos = {r.rid: i for i, r in enumerate(rows)}
-        heads = [i for i, r in enumerate(rows) if r.k == 0 and r.spawned_by]
+        heads = [i for i, r in enumerate(rows)
+                 if (r.k == 0 and r.spawned_by) or (r.k > 0 and self.a.cross_stream_breaks)]
         if not heads:
             return {}
         hashes = [self.c.request(r.conv, r.turn)["hash_ids"] or [] for r in rows]
@@ -420,9 +426,12 @@ class Converter:
             bit = 1 << j
             for k, x in enumerate(h[:depth]):
                 index[(k, x)] = index.get((k, x), 0) | bit
+        own: dict[str, int] = {}             # a session's rows (never its own source)
+        for j, r in enumerate(rows):
+            own[r.sid] = own.get(r.sid, 0) | (1 << j)
         out = {}
         for i in heads:
-            done, h = anc[i], hashes[i]
+            done, h = anc[i] & ~own[rows[i].sid], hashes[i]
 
             def sharers(k: int) -> int:   # completed rows sharing the first k blocks (chained ids)
                 return index.get((k - 1, h[k - 1]), 0) & done
@@ -440,7 +449,7 @@ class Converter:
             assert _lcp(h, hashes[src]) >= lo
             r, s = rows[i], rows[src]
             n = min(lo * BLOCK, r.prefix + r.inp, s.prefix + s.inp)
-            if n > 0:
+            if n > r.prefix:                 # a later round: only past what its own context shares
                 out[(r.conv, r.turn)] = ((s.conv, s.turn), n)
         return out
 
@@ -480,6 +489,9 @@ def main() -> None:
     ap.add_argument("--accept-rate", help="add the speculative tag's accept_rate column with this value")
     ap.add_argument("--cross-stream-prefix", action=argparse.BooleanOptionalAction, default=True,
                     help="declare stream heads' prefix shared with earlier streams (prefix_from/prefix_from_len)")
+    ap.add_argument("--cross-stream-breaks", action=argparse.BooleanOptionalAction, default=True,
+                    help="with --cross-stream-prefix, also declare later rounds that share more with an earlier "
+                         "stream than with their own previous request (prefix breaks)")
     ap.add_argument("--global-prefix-tokens", type=int, default=0,
                     help="assumed system prompt shared by every root trace's first row (0 = off)")
     a = ap.parse_args()

@@ -1,5 +1,16 @@
 use crate::common::Time;
 
+/// The other session a cross-stream shared prefix is read from, and how much
+/// of the declared prefix the request's own session context still shares
+/// (0 on a session's first round; a later round's `prefix_len` when its
+/// prompt shares more with another session than with its own previous
+/// context, a "prefix break").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixSource {
+    pub session_id: u32,
+    pub own_prefix_tokens: u32,
+}
+
 /// Conversation context declared for one autoregressive request.
 ///
 /// A session's identity, trace-declared start, and reusable-prefix requirement
@@ -22,13 +33,12 @@ pub enum SessionInput {
         /// Trace-declared reusable KV. This is a requirement, not an observed
         /// cache hit; a prefix-capable KV implementation must resolve it.
         declared_prefix_tokens: u32,
-        /// Cross-stream shared prefix: another session whose retained context
-        /// the declared prefix may also be resumed from (the trace's
-        /// `prefix_from`, only on a session's first round, so this session has
-        /// no context of its own to share it with). A lookup reads that
-        /// session's entry without taking it; `None` keeps the session to its
-        /// own entry, as before.
-        prefix_source: Option<u32>,
+        /// Cross-stream shared prefix (the trace's `prefix_from`): another
+        /// session whose retained context the declared prefix may be resumed
+        /// from, read without taking it, while the session's own context
+        /// serves only the first `own_prefix_tokens`. `None` keeps the
+        /// session to its own entry, as before.
+        prefix_source: Option<PrefixSource>,
     },
 }
 
@@ -63,8 +73,43 @@ impl SessionInput {
     /// The other session a cross-stream shared prefix may be read from.
     pub const fn prefix_source(self) -> Option<u32> {
         match self {
-            Self::Session { prefix_source, .. } => prefix_source,
+            Self::Session {
+                prefix_source: Some(source),
+                ..
+            } => Some(source.session_id),
             _ => None,
+        }
+    }
+
+    /// How much of the declared prefix the session's own context may serve:
+    /// all of it, but under a cross-stream prefix only what the round shares
+    /// with its own previous context.
+    pub const fn own_prefix_tokens(self) -> u32 {
+        match self {
+            Self::Session {
+                prefix_source: Some(source),
+                ..
+            } => source.own_prefix_tokens,
+            _ => self.declared_prefix_tokens(),
+        }
+    }
+
+    /// This input without its cross-stream source: what the session's own
+    /// context alone resolves.
+    pub const fn without_prefix_source(self) -> Self {
+        match self {
+            Self::Session {
+                session_id,
+                session_start_time,
+                declared_prefix_tokens,
+                ..
+            } => Self::Session {
+                session_id,
+                session_start_time,
+                declared_prefix_tokens,
+                prefix_source: None,
+            },
+            other => other,
         }
     }
 

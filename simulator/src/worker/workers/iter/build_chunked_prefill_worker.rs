@@ -62,6 +62,9 @@ pub(super) fn with_chunked_scheduling<D>(
     if config.sticky_sessions() {
         admission = admission.with_sticky_sessions();
     }
+    if let Some(slack) = config.cross_prefix_affinity_slack {
+        admission = admission.with_soft_cross_affinity(slack);
+    }
     if let Some(read_wait) = config.prefix_tier_read_wait {
         admission = admission.with_read_wait(read_wait);
     }

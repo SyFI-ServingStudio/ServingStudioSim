@@ -154,6 +154,9 @@ pub struct ChunkedPrefillAdmission<
     reads: FreshReads,
     /// The partition each session last ran on, when sessions are sticky.
     session_partitions: Option<HashMap<u32, usize>>,
+    /// Soft affinity of cross-stream heads ([`Self::with_soft_cross_affinity`]);
+    /// `None`: hard, as a session's own retained context.
+    cross_affinity_slack: Option<u64>,
     /// The decode runs elsewhere: a request completes at its first token.
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
@@ -283,6 +286,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             drafting_slots,
             reads,
             session_partitions: None,
+            cross_affinity_slack: None,
             external_decode: None,
             back: None,
             ingress: LocalIngress,
@@ -323,6 +327,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             drafting_slots: self.drafting_slots,
             reads: self.reads,
             session_partitions: self.session_partitions,
+            cross_affinity_slack: self.cross_affinity_slack,
             external_decode: self.external_decode,
             back: self.back,
             ingress,
@@ -861,6 +866,17 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         self
     }
 
+    /// A cross-stream head (a session's first request sharing a prefix with
+    /// another session's context, `SessionInput::Session::prefix_source`)
+    /// goes to the rank holding its source unless that rank's prefill backlog
+    /// exceeds the least-backlogged rank's by more than the shared prefix
+    /// plus `slack_tokens`; it then goes there and recomputes the prefix
+    /// (each rank's tiers are its own). Not vLLM.
+    pub(crate) fn with_soft_cross_affinity(mut self, slack_tokens: u64) -> Self {
+        self.cross_affinity_slack = Some(slack_tokens);
+        self
+    }
+
     /// Start a host-tier read only within `read_wait` of its tier's channel.
     /// Not vLLM.
     pub(crate) fn with_read_wait(mut self, read_wait: ReadWait) -> Self {
@@ -978,12 +994,48 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             .find_map(|session_id| sessions.get(&session_id).copied())
     }
 
+    /// `affine`, or under soft cross affinity, for a cross-stream head whose
+    /// affinity comes from its source alone, the least-backlogged rank when
+    /// `affine`'s backlog exceeds it by more than the shared prefix plus the
+    /// slack (ties to the lower rank).
+    fn soften_cross_affinity<K: ChunkedPrefillKv>(
+        &self,
+        kv_store: &K,
+        session_input: SessionInput,
+        affine: usize,
+    ) -> usize {
+        let Some(slack) = self.cross_affinity_slack else {
+            return affine;
+        };
+        if session_input.prefix_source().is_none()
+            || self
+                .affine_partition(kv_store, session_input.without_prefix_source())
+                .is_some()
+        {
+            return affine;
+        }
+        let backlogs: Vec<u64> = (0..self.partition_policies.len())
+            .map(|partition| self.partition_backlog_tokens(kv_store, partition))
+            .collect();
+        let (least, &min) = backlogs
+            .iter()
+            .enumerate()
+            .min_by_key(|&(partition, backlog)| (*backlog, partition))
+            .expect("at least one partition");
+        let shared = u64::from(session_input.declared_prefix_tokens());
+        if backlogs[affine] > min + shared + slack {
+            least
+        } else {
+            affine
+        }
+    }
+
     fn place<K: ChunkedPrefillKv>(&mut self, kv_store: &K, session_input: SessionInput) -> usize {
         // Under TP prefill every rank prefills every prompt and the owner is
         // bound by load at the final chunk: the lane has no affinity.
         if self.tp.is_none() {
             if let Some(partition) = self.affine_partition(kv_store, session_input) {
-                return partition;
+                return self.soften_cross_affinity(kv_store, session_input, partition);
             }
         }
         if !self.balance.needs_load() {

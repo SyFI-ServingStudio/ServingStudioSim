@@ -1112,7 +1112,10 @@ mod tests {
                     session_id: 1,
                     session_start_time: Time::from_ms(250.0),
                     declared_prefix_tokens: 300,
-                    prefix_source: Some(0),
+                    prefix_source: Some(crate::common::PrefixSource {
+                        session_id: 0,
+                        own_prefix_tokens: 0,
+                    }),
                 }
             )
         );
@@ -1143,7 +1146,7 @@ mod tests {
         reject(
             "later_round.csv",
             "session_b_round_000001,b,1,0.000000,576,0,64,0.000000,session_b_round_000000,10",
-            "only for a session's first round",
+            "adds nothing to the prefix_len",
         );
         reject(
             "too_long.csv",
@@ -1159,6 +1162,30 @@ mod tests {
             "no_source.csv",
             "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,10",
             "without a prefix_from",
+        );
+        // A prefix break: a later round sharing 600 of its 576 + 100 prompt
+        // tokens with another session, 576 with its own previous context.
+        let brk = format!(
+            "{header},prefix_from,prefix_from_len\n\
+             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n\
+             session_b_round_000001,b,1,0.000000,576,100,64,0.000000,session_a_round_000000,600\n\
+             session_a_round_000000,a,0,250.000000,0,700,48,0.000000,,\n"
+        );
+        let defs = definitions(&load("break.csv", brk).unwrap());
+        assert_eq!(
+            defs[1],
+            (
+                76,
+                SessionInput::Session {
+                    session_id: 0,
+                    session_start_time: Time::ZERO,
+                    declared_prefix_tokens: 600,
+                    prefix_source: Some(crate::common::PrefixSource {
+                        session_id: 1,
+                        own_prefix_tokens: 576,
+                    }),
+                }
+            )
         );
         let one_column = format!("{header},prefix_from\n{}", rows.replace("\n", ",\n"));
         assert!(load("one_column.csv", one_column).is_err());

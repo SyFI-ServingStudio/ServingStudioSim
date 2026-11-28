@@ -36,6 +36,9 @@ pub struct ResolvedPrefillContext {
     session_id: Option<u32>,
     /// A cross-stream prefix's source session ([`SessionInput::prefix_source`]).
     prefix_source: Option<u32>,
+    /// What of the declared prefix the session's own context serves
+    /// ([`SessionInput::own_prefix_tokens`]).
+    own_prefix_tokens: u32,
     declared_prefix_tokens: u32,
     resident_prefix_tokens: u32,
     prefill_tokens_to_compute: u32,
@@ -78,6 +81,7 @@ impl ResolvedPrefillContext {
         Self {
             session_id: session_input.session_id(),
             prefix_source: session_input.prefix_source(),
+            own_prefix_tokens: session_input.own_prefix_tokens(),
             declared_prefix_tokens,
             resident_prefix_tokens,
             prefill_tokens_to_compute,
@@ -95,6 +99,12 @@ impl ResolvedPrefillContext {
 
     pub(crate) fn prefix_source(self) -> Option<u32> {
         self.prefix_source
+    }
+
+    /// The tokens the round shares with its session's own previous context:
+    /// the declared prefix, or under a cross-stream prefix only its own part.
+    pub(crate) fn own_prefix_tokens(self) -> u32 {
+        self.own_prefix_tokens
     }
 
     pub fn resident_prefix_tokens(self) -> u32 {

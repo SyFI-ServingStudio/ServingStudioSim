@@ -466,12 +466,19 @@ mod tests {
             session_id: 9,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 4,
-            prefix_source: Some(7),
+            prefix_source: Some(crate::common::PrefixSource {
+                session_id: 7,
+                own_prefix_tokens: 0,
+            }),
         };
         flow.on_arrival(head);
         assert_eq!(queued_per_worker(&flow), vec![2, 0]);
         flow.on_arrival(session_round(2, 10));
-        assert_eq!(queued_per_worker(&flow), vec![2, 1], "no source: the load policy");
+        assert_eq!(
+            queued_per_worker(&flow),
+            vec![2, 1],
+            "no source: the load policy"
+        );
     }
 
     /// Stickiness is per session and leaves standalone requests and new

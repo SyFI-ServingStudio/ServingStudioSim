@@ -28,8 +28,8 @@ use super::pinned_prefix::{self, TextGenerationIndependentRow};
 use crate::common::{
     AudioExtent, AudioTextGenerationDefinition, DecodingStrategy, ImageExtent,
     ImageGenerationDefinition, ImageTextGenerationDefinition, ImageToVideoDefinition,
-    OmniGenerationDefinition, RequestDefinition, RequestId, SessionInput, SloContract,
-    SpeechGenerationDefinition, TextGenerationDefinition, Time, VideoExtent,
+    OmniGenerationDefinition, PrefixSource, RequestDefinition, RequestId, SessionInput,
+    SloContract, SpeechGenerationDefinition, TextGenerationDefinition, Time, VideoExtent,
     VideoGenerationDefinition, VideoTextGenerationDefinition,
 };
 
@@ -289,9 +289,15 @@ impl TraceDefinition for TextGenerationDefinition {
                                         shared.source_request_id
                                     );
                                 }
+                                // `parse_cross` checked prefix_len < tokens
+                                // <= prefix_len + input_len.
+                                let own_prefix_tokens = declared_prefix_tokens;
+                                fresh_prompt_tokens -= shared.tokens - own_prefix_tokens;
                                 declared_prefix_tokens = shared.tokens;
-                                fresh_prompt_tokens -= shared.tokens;
-                                prefix_source = Some(source_session);
+                                prefix_source = Some(PrefixSource {
+                                    session_id: source_session,
+                                    own_prefix_tokens,
+                                });
                             }
                         }
                         row_index += 1;
