@@ -2842,4 +2842,41 @@ mod tests {
         sharded.eval_iter_with_inputs(&batch, &mut slots, &mut scratch, &mut inputs);
         assert_eq!(inputs.len(), sharded.n_slots);
     }
+
+    #[test]
+    fn the_sharded_indexer_and_layer_context_parallelism_coexist() {
+        let mut both = parallel(8);
+        both.indexer_shard_min_context = Some(32_768);
+        both.dsa_context_parallel = true;
+        both.layer_context_parallel = true;
+        let model = built_with(both);
+        let eval = |batch: &UnifiedArchInput| {
+            let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+            let out = model.eval_iter_with_inputs(batch, &mut slots, &mut scratch, &mut inputs);
+            // Every compiled slot is filled once, in order.
+            assert_eq!(inputs.len(), model.n_slots);
+            let _ = out;
+        };
+        // A step without a context-parallel chunk shards its long indexer.
+        let mut groups = vec![group(&[], &[]); 8];
+        groups[1] = group(&[(100_000, 2_048)], &[]);
+        eval(&input(groups.clone()));
+        // A context-parallel step keeps every indexer unsharded.
+        groups[1] = group(&[(8192, 4096)], &[]);
+        let mut batch = input(groups);
+        batch.dsa_cp = vec![DsaCpChunk {
+            owner: 1,
+            pair_index: 0,
+            segments: vec![
+                segment(0, 8192, 1000),
+                segment(1, 9192, 1000),
+                segment(2, 10192, 1000),
+                segment(3, 11192, 1096),
+            ],
+            broadcast_prefix_tokens: 8192,
+            scope: DsaCpScope::Layer,
+        }];
+        assert!(model.normalize(&batch).shard_rows.iter().all(|&rows| rows == 0));
+        eval(&batch);
+    }
 }
