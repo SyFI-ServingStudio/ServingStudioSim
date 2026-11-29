@@ -384,7 +384,7 @@ def run_sweep(
     analyze_subjects: list[str] | None = None,
     *,
     plot: bool = True,
-    order: str = "given",
+    order: str = "longest-first",
 ) -> int:
     """Expand-then-launch a full sweep. Returns a process exit code. The caller
     must pass the already-loaded Rust schema from `load_schema()`; the sweep
@@ -421,7 +421,7 @@ async def _run_sweep_async(
     analyze: bool = True,
     analyze_subjects: list[str] | None = None,
     plot: bool = True,
-    order: str = "given",
+    order: str = "longest-first",
 ) -> int:
     if not validate_unique_log_dirs(param_sets):
         return 2

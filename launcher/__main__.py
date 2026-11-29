@@ -145,10 +145,10 @@ def _build_argparse():
     parser.add_argument(
         "--order",
         choices=("given", "longest-first"),
-        default="given",
-        help="Launch order of a sweep's runs: as expanded (default), or "
-        "longest-first by estimated cost (duration_ms x max_concurrency), so "
-        "the biggest runs do not start last and form the batch's tail. "
+        default="longest-first",
+        help="Launch order of a sweep's runs: longest-first by estimated cost "
+        "(duration_ms x max_concurrency; default), so the biggest runs do not "
+        "start last and form the batch's tail, or as expanded (given). "
         "Outputs and the sweep manifest are the same either way.",
     )
     parser.add_argument(
