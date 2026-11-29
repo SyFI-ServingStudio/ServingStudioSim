@@ -72,13 +72,13 @@
 //! back.
 
 use std::cell::{Ref, RefMut};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use serde::Serialize;
 
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
-use crate::common::Time;
+use crate::common::{IdMap, Time};
 
 use super::kv_accounting::ResumePositions;
 use super::shared_pool::SharedDramPool;
@@ -536,7 +536,7 @@ pub(super) struct Tier {
     pub(super) capacity: u64,
     pub(super) used: u64,
     used_tokens: u64,
-    pub(super) entries: HashMap<u32, TierEntry>,
+    pub(super) entries: IdMap<u32, TierEntry>,
     lru: BTreeMap<u64, u32>,
     earlier_states: u64,
     next_stamp: u64,
@@ -561,7 +561,7 @@ impl Tier {
             capacity: (spec.capacity_gb * 1e9 / per_token) as u64,
             used: 0,
             used_tokens: 0,
-            entries: HashMap::new(),
+            entries: IdMap::default(),
             lru: BTreeMap::new(),
             earlier_states: 0,
             next_stamp: 0,
@@ -1825,6 +1825,17 @@ impl TierChain {
             site,
             now,
         );
+    }
+
+    /// Whether [`Self::staged_charge`] can put a read on DRAM's loading
+    /// queue: DRAM's area is in use (an SSD sits behind it).
+    pub(crate) fn dram_queue_in_use(&self) -> bool {
+        self.loading.is_some_and(|loading| loading.dram.size > 0)
+    }
+
+    /// Whether `tier` holds an entry of `session_id`.
+    pub(crate) fn has_entry(&self, tier: usize, session_id: u32) -> bool {
+        tier < self.tiers.len() && self.tier(self.at(tier)).entries.contains_key(&session_id)
     }
 
     /// The fastest tier whose entry a prompt sharing `declared` tokens with

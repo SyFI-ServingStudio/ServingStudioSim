@@ -384,6 +384,7 @@ def run_sweep(
     analyze_subjects: list[str] | None = None,
     *,
     plot: bool = True,
+    order: str = "given",
 ) -> int:
     """Expand-then-launch a full sweep. Returns a process exit code. The caller
     must pass the already-loaded Rust schema from `load_schema()`; the sweep
@@ -405,6 +406,7 @@ def run_sweep(
             analyze,
             analyze_subjects,
             plot,
+            order,
         )
     )
 
@@ -419,6 +421,7 @@ async def _run_sweep_async(
     analyze: bool = True,
     analyze_subjects: list[str] | None = None,
     plot: bool = True,
+    order: str = "given",
 ) -> int:
     if not validate_unique_log_dirs(param_sets):
         return 2
@@ -463,6 +466,8 @@ async def _run_sweep_async(
                 print("[error] cache prebuild failed; aborting sweep")
                 return 1
 
+            if order == "longest-first":
+                pending = launch_longest_first(pending)
             scheduler = ResourceScheduler(parallelism)
             for params in pending:
                 RunJournal(Path(log_dir_of(params))).update(
@@ -500,6 +505,27 @@ async def _run_sweep_async(
         return 0 if succeeded else 1
     finally:
         experiment_directory_lease.release()
+
+
+def estimated_run_cost(params: dict) -> float:
+    """A run's relative wall-time estimate: simulated duration x session
+    concurrency, as sim wall grows about linearly with the requests a run
+    completes. `0.0` when either is unknown."""
+    workload = params.get("workload") or {}
+    try:
+        duration = float(workload.get("duration_ms") or 0.0)
+        concurrency = float(workload.get("max_concurrency") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return duration * concurrency
+
+
+def launch_longest_first(pending: list[dict]) -> list[dict]:
+    """`pending` reordered by `estimated_run_cost`, largest first (stable, so
+    equal estimates keep their expansion order). With more runs than slots,
+    the batch then ends on short runs instead of on the largest ones started
+    last."""
+    return sorted(pending, key=lambda params: -estimated_run_cost(params))
 
 
 def _experiment_root(param_sets: list[dict]) -> Path:

@@ -735,6 +735,32 @@ impl TieredPrefixKv for KvCacheStore {
             .is_some_and(TierChain::takes_hbm_evictions)
     }
 
+    fn may_plan_dram_read(&self, partition: PartitionId, session_input: SessionInput) -> bool {
+        let SessionInput::Session {
+            session_id,
+            declared_prefix_tokens,
+            ..
+        } = session_input
+        else {
+            return false;
+        };
+        if self.tier_reads.is_none() {
+            return false;
+        }
+        let Some(chain) = self.tier_chains.get(slot_of(self.group_cache, partition)) else {
+            return false;
+        };
+        // `plan_tier_read` stages a read on DRAM's queue only for a hit in
+        // tier 1 while DRAM's area is in use. Without a tier-1 entry (and
+        // no warm start, which seeds a hit without one) there is none.
+        if !chain.dram_queue_in_use() || (!self.tier_warm_start && !chain.has_entry(1, session_id))
+        {
+            return false;
+        }
+        self.tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
+            .is_some_and(|(hit, _)| hit.tier == 1)
+    }
+
     fn stages_tier_reads(&self) -> bool {
         self.tier_chains.first().is_some_and(TierChain::is_staged)
     }

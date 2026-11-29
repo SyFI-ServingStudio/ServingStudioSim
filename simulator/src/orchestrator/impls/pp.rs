@@ -49,14 +49,15 @@
 //!
 //! [`PipelineHeadWorker`]: crate::worker::workers::pipeline::PipelineHeadWorker
 
-use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
+use crate::common::{
+    IdMap, PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId,
+};
 use crate::worker::kv::SharedDramPool;
 use crate::worker::{
     ClusterNetwork, DecodeWriteback, GpuCluster, IterWorker, KvSource, PipelineHeadEvent,
     PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
 };
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::{Flow, OrchAction};
@@ -130,10 +131,10 @@ where
     placement: PpPlacement,
     rr_next: usize,
     /// Each admitted request's replica and prompt tokens, until it completes.
-    assigned: HashMap<RequestId, (usize, u64)>,
+    assigned: IdMap<RequestId, (usize, u64)>,
     /// Each session's replica: a session's later rounds follow its first, to
     /// the pipeline holding its context.
-    session_replica: HashMap<u32, usize>,
+    session_replica: IdMap<u32, usize>,
     head_events: Vec<PipelineHeadEvent>,
     stage_events: Vec<PipelineStageEvent>,
     /// PD write-back acknowledgements since the flow last took them.
@@ -181,8 +182,8 @@ where
             replicas,
             placement: cfg.placement,
             rr_next: 0,
-            assigned: HashMap::new(),
-            session_replica: HashMap::new(),
+            assigned: IdMap::default(),
+            session_replica: IdMap::default(),
             head_events: Vec::new(),
             stage_events: Vec::new(),
             writeback_acks: Vec::new(),

@@ -40,8 +40,7 @@
 //! context instead: the MQA logits price at the batch's mean context and the
 //! top-k list-schedules the rows over the SMs.
 
-use std::collections::BinaryHeap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{compute_capability, sm_count};
 use crate::op::attention::{
@@ -75,8 +74,8 @@ use crate::timing::kernels::{
 };
 use crate::timing::slot_input::DsaIndexerPrefillLog;
 use crate::timing::{
-    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
-    SlotInput,
+    BuildError, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics,
+    PerfApiBridge, Probe, SlotInput,
 };
 
 use super::glm53_common::{atomic, elementwise, push_or_zero, repeated};
@@ -464,6 +463,12 @@ pub struct Glm53DsaAttnLocalWorklet {
     /// wave: the longest-context pricing, or a GPU whose SM count the catalog
     /// does not record.
     topk_decode_slots: Option<u32>,
+    /// `eval_decode_topk`'s per-row cost by pool count, filled on first use
+    /// (NaN: not yet). A pure function of the kernel and the pool count; only
+    /// lookups inside the measured grid are kept, so a flagged one is still
+    /// noted to the lookup warnings every time, as before. A `Mutex` only
+    /// because built models are `Sync`.
+    topk_row_ms: Mutex<Vec<f64>>,
     /// `cooperative_topk`, which the fork's "auto" dispatch runs for at most
     /// [`COOPERATIVE_MAX_ROWS`] rows; its time lands in the `topk_decode`
     /// slot. `None` without cooperative backends, on a GPU the fork's dispatch
@@ -928,6 +933,7 @@ impl Glm53DsaAttnLocalWorklet {
             )?,
             topk_prefill_packed: None,
             topk_decode_slots,
+            topk_row_ms: Mutex::new(Vec::new()),
             topk_decode_cooperative: None,
             topk_prefill: atomic(
                 n,
@@ -1494,9 +1500,25 @@ impl Glm53DsaAttnLocalWorklet {
         let wave = (TOPK_WAVE_ROWS / next_n).max(1);
         let fixed = kernel.eval(&input(wave, cfg.index_topk / cfg.index_kpool));
         let fixed_ms = f64::from(fixed.m.time_ms);
-        let per_row_ms = |pools| {
+        // Taken once per batch; the sim thread is its only user.
+        let mut cache = self
+            .topk_row_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let per_row_ms = |pools: u32| {
+            let index = pools as usize;
+            if let Some(&row_ms) = cache.get(index).filter(|row_ms| !row_ms.is_nan()) {
+                return row_ms;
+            }
             let one_wave = kernel.eval(&input(wave, pools));
-            (f64::from(one_wave.m.time_ms) - fixed_ms).max(0.0)
+            let row_ms = (f64::from(one_wave.m.time_ms) - fixed_ms).max(0.0);
+            if one_wave.coverage == CoverageFlags::EMPTY && fixed.coverage == CoverageFlags::EMPTY {
+                if cache.len() <= index {
+                    cache.resize(index + 1, f64::NAN);
+                }
+                cache[index] = row_ms;
+            }
+            row_ms
         };
         let time_ms = fixed_ms
             + list_schedule_ms(
@@ -1608,33 +1630,71 @@ fn list_schedule_ms(
     slots: u32,
     mut row_ms: impl FnMut(u32) -> f64,
 ) -> f64 {
-    /// A slot's free time, ordered so the max-heap yields the earliest.
-    struct Free(f64);
-    impl Ord for Free {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            other.0.total_cmp(&self.0)
-        }
+    // Each row goes to an earliest-free slot. Which of two equally free
+    // slots takes it cannot change the multiset of free times, so the
+    // makespan is the same for any such pick. A winner tree over the slots
+    // keeps, in each node, the earliest free time below it and its slot, so
+    // the pick is the root and a row replays one leaf-to-root path, each
+    // step comparing two adjacent siblings. Free times start at +0.0 and
+    // only grow by non-negative costs, so their bits order them as
+    // `total_cmp` does.
+    let slots = slots as usize;
+    let leaves = slots.next_power_of_two();
+    // Node `i` has children `2i` and `2i + 1`; leaf `slot` is node `leaves + slot`.
+    let mut time = vec![u64::MAX; 2 * leaves];
+    let mut slot_of = vec![0u32; 2 * leaves];
+    for slot in 0..leaves {
+        slot_of[leaves + slot] = slot as u32;
     }
-    impl PartialOrd for Free {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl PartialEq for Free {
-        fn eq(&self, other: &Self) -> bool {
-            self.cmp(other).is_eq()
-        }
-    }
-    impl Eq for Free {}
-    let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
-    for pools in pools {
+    // The first wave: while a slot is still untouched at +0.0, it is an
+    // earliest-free one, so row `i` of the first `slots` rows takes slot `i`
+    // (0.0 + cost is the cost) and the tree is built once after it.
+    let mut pools = pools;
+    let mut pending = (0u32, 0.0f64);
+    let mut filled = 0;
+    'wave: while filled < slots {
+        let Some(pools) = pools.next() else { break };
         let cost = row_ms(pools);
-        for _ in 0..next_n {
-            let mut slot = heap.peek_mut().expect("at least one slot");
-            slot.0 += cost;
+        for row in 0..next_n {
+            if filled == slots {
+                pending = (next_n - row, cost);
+                break 'wave;
+            }
+            time[leaves + filled] = (0.0f64 + cost).to_bits();
+            filled += 1;
         }
     }
-    heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
+    for slot in filled..slots {
+        time[leaves + slot] = 0.0f64.to_bits();
+    }
+    let settle = |time: &mut [u64], slot_of: &mut [u32], node: usize| {
+        let left = 2 * node;
+        let pick = if time[left + 1] < time[left] { left + 1 } else { left };
+        time[node] = time[pick];
+        slot_of[node] = slot_of[pick];
+    };
+    for node in (1..leaves).rev() {
+        settle(&mut time, &mut slot_of, node);
+    }
+    let (left_over, left_over_cost) = pending;
+    let rows = std::iter::once((left_over, left_over_cost))
+        .chain(pools.map(|pools| (next_n, row_ms(pools))));
+    for (count, cost) in rows {
+        for _ in 0..count {
+            let slot = if leaves == 1 { 0 } else { slot_of[1] as usize };
+            let mut node = leaves + slot;
+            time[node] = (f64::from_bits(time[node]) + cost).to_bits();
+            node /= 2;
+            while node >= 1 {
+                settle(&mut time, &mut slot_of, node);
+                node /= 2;
+            }
+        }
+    }
+    time[leaves..leaves + slots]
+        .iter()
+        .map(|&bits| f64::from_bits(bits))
+        .fold(0.0, f64::max)
 }
 
 /// What bounds the prefill indexer's launches.
@@ -2112,6 +2172,59 @@ mod tests {
             21.0
         );
         assert_eq!(list_schedule_ms(std::iter::empty(), 4, 148, row_ms), 0.0);
+    }
+
+    /// The winner tree matches a heap of f64 slots (the previous
+    /// implementation) bit for bit, ties and one slot included.
+    #[test]
+    fn decode_topk_list_schedule_matches_a_heap() {
+        use std::collections::BinaryHeap;
+        struct Free(f64);
+        impl Ord for Free {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.0.total_cmp(&self.0)
+            }
+        }
+        impl PartialOrd for Free {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl PartialEq for Free {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl Eq for Free {}
+        let heap_ms = |pools: &[u32], next_n: u32, slots: u32, row_ms: &dyn Fn(u32) -> f64| {
+            let mut heap: BinaryHeap<Free> = (0..slots).map(|_| Free(0.0)).collect();
+            for &pools in pools {
+                let cost = row_ms(pools);
+                for _ in 0..next_n {
+                    heap.peek_mut().unwrap().0 += cost;
+                }
+            }
+            heap.into_iter().map(|free| free.0).fold(0.0, f64::max)
+        };
+        let row_ms = |pools: u32| (f64::from(pools) * 0.0137 + 0.001).max(0.0);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..400u32 {
+            let slots = [1, 2, 3, 7, 64, 148, 170][case as usize % 7];
+            let next_n = 1 + case % 8;
+            let len = (case * 37) % 900;
+            let pools: Vec<u32> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // Few distinct values, so slots tie often.
+                    (state % 40) as u32 * if case % 3 == 0 { 1 } else { 97 }
+                })
+                .collect();
+            let tree = list_schedule_ms(pools.iter().copied(), next_n, slots, row_ms);
+            let heap = heap_ms(&pools, next_n, slots, &row_ms);
+            assert_eq!(tree.to_bits(), heap.to_bits(), "case {case}");
+        }
     }
 
     /// The per-request pricing is opt-in: the default keeps the uniform

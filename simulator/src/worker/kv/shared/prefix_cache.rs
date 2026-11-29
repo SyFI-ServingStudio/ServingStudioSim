@@ -26,7 +26,9 @@
 //! that a decode run elsewhere hands back extends the prompt's entry, its
 //! prompt-end state kept as the retention picks it ([`PrefixCache::hand_back`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+use crate::common::IdMap;
 
 use serde::Deserialize;
 
@@ -267,10 +269,10 @@ pub(crate) struct PrefixCache {
     /// Context tokens the entries keep; reported in receipts.
     used_tokens: u64,
     policy: PrefixCachePolicy,
-    entries: HashMap<u32, PrefixEntry>,
+    entries: IdMap<u32, PrefixEntry>,
     /// The states a running request of the session carries from the entry it
     /// took, until its context returns.
-    carried: HashMap<u32, Carried>,
+    carried: IdMap<u32, Carried>,
     /// `entries` ordered by the policy's eviction key, session id last, so the
     /// victim is the first element. A retained entry never changes (a hit
     /// removes it), so only insert and remove touch this.
@@ -289,8 +291,8 @@ impl PrefixCache {
             used_units: 0,
             used_tokens: 0,
             policy: budget.policy,
-            entries: HashMap::new(),
-            carried: HashMap::new(),
+            entries: IdMap::default(),
+            carried: IdMap::default(),
             eviction_order: BTreeSet::new(),
             next_sequence: 0,
         }
