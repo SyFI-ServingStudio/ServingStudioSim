@@ -577,7 +577,23 @@ def list_params(argv: list[str]) -> int:
     return 0
 
 
+def _raise_open_file_limit() -> None:
+    """Lift the soft RLIMIT_NOFILE to the hard limit. A sweep holds a lease file, logs and
+    pipes per run in flight; at --parallelism 200+ the common 1024 soft limit runs out
+    ("Too many open files") and kills the launcher mid-sweep (pakuchi, 2026-11-28/29)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = hard if hard != resource.RLIM_INFINITY else 1 << 20
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _raise_open_file_limit()
     return dispatch(list(sys.argv[1:] if argv is None else argv), simulation=run_simulation)
 
 
