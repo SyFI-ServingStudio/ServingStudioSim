@@ -236,7 +236,10 @@ async def prebuild_trace_caches(
         return
     unique: dict[str, dict] = {}
     for params in param_sets:
-        unique.setdefault(_trace_key(params), params)
+        if (params.get("workload") or {}).get("trace_files"):
+            unique.setdefault(_trace_key(params), params)
+    if not unique:
+        return
     binary = binary_path(build_type)
     env = _build_subprocess_env()
     gate = asyncio.Semaphore(max(1, parallelism))
@@ -252,11 +255,14 @@ async def prebuild_trace_caches(
                 subcommand="build-trace-cache",
             )
             log_path = cfg_dir / "trace_cache.log"
-            with log_path.open("ab") as log:
-                process = await asyncio.create_subprocess_exec(
-                    *argv, cwd=REPO_ROOT, env=env, stdout=log, stderr=log
-                )
-                code = await process.wait()
+            try:
+                with log_path.open("ab") as log:
+                    process = await asyncio.create_subprocess_exec(
+                        *argv, cwd=REPO_ROOT, env=env, stdout=log, stderr=log
+                    )
+                    code = await process.wait()
+            except OSError as error:
+                code = f"{error}"
             if code != 0:
                 print(
                     f"[trace-cache] build failed (exit {code}); runs will parse the "
