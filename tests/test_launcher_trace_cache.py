@@ -59,3 +59,10 @@ def test_one_build_per_distinct_trace_and_schema(monkeypatch, tmp_path):
 def test_turned_off_builds_nothing(monkeypatch, tmp_path):
     monkeypatch.setenv("VIBESIM_TRACE_CACHE", "off")
     assert _run(monkeypatch, tmp_path, [_params("trace/a.csv")]) == []
+
+
+def test_rebuild_passes_the_flag(monkeypatch, tmp_path):
+    monkeypatch.delenv("VIBESIM_TRACE_CACHE", raising=False)
+    monkeypatch.setenv(cache_build.TRACE_CACHE_REBUILD_ENV, "1")
+    built = _run(monkeypatch, tmp_path, [_params("trace/a.csv")])
+    assert [argv[-1] for argv in built] == ["--rebuild"]

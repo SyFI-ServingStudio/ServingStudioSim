@@ -208,6 +208,9 @@ async def prebuild_caches(
     return True
 
 
+TRACE_CACHE_REBUILD_ENV = "VIBESIM_TRACE_CACHE_REBUILD"
+
+
 def _trace_key(params: dict) -> str:
     """What a trace cache depends on in a run's config: its trace files and
     declared schema (the simulator keys the file by their size and mtime)."""
@@ -234,6 +237,8 @@ async def prebuild_trace_caches(
 
     if os.environ.get("VIBESIM_TRACE_CACHE", "").strip().lower() in ("off", "0", "false", "no"):
         return
+    # `--rebuild-trace-cache`: rewrite each trace's cache even if one matches.
+    rebuild = os.environ.get(TRACE_CACHE_REBUILD_ENV) == "1"
     unique: dict[str, dict] = {}
     for params in param_sets:
         if (params.get("workload") or {}).get("trace_files"):
@@ -254,6 +259,8 @@ async def prebuild_trace_caches(
                 cfg_dir / "trace_cache_config.yaml",
                 subcommand="build-trace-cache",
             )
+            if rebuild:
+                argv.append("--rebuild")
             log_path = cfg_dir / "trace_cache.log"
             try:
                 with log_path.open("ab") as log:
