@@ -585,7 +585,6 @@ impl CachedTrace {
                 accept_rate: self.profile(profile as usize),
             }
         };
-        let dependency = u32_at(r, 76);
         ScheduledRequest {
             release: self.release(index),
             slo: SloContract {
@@ -602,9 +601,14 @@ impl CachedTrace {
                 session,
                 decoding,
             },
-            dependency: (dependency != NONE)
-                .then(|| Box::new(self.dependency(dependency as usize))),
+            dependency: self.declared_dependency(index),
         }
+    }
+
+    /// Row `index`'s declared dependency edges, without decoding the rest.
+    pub(super) fn declared_dependency(&self, index: usize) -> Option<Box<DeclaredDependency>> {
+        let dependency = u32_at(self.record(index), 76);
+        (dependency != NONE).then(|| Box::new(self.dependency(dependency as usize)))
     }
 
     /// What `check_trace` reads of row `index`: declared prefix, prompt and

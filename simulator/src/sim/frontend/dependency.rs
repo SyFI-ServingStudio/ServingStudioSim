@@ -47,7 +47,7 @@ impl ReleaseDependencies {
     pub(super) fn resolve(
         releases: &[ReleaseMetadata],
         declared: &[Option<Box<DeclaredDependency>>],
-        source_request_ids: &[String],
+        source_request_ids: &[&str],
     ) -> Result<Option<Self>> {
         if declared.iter().all(Option::is_none) {
             return Ok(None);
@@ -55,7 +55,7 @@ impl ReleaseDependencies {
         let index: HashMap<&str, u32> = source_request_ids
             .iter()
             .enumerate()
-            .map(|(row, id)| (id.as_str(), row as u32))
+            .map(|(row, id)| (*id, row as u32))
             .collect();
         let lookup = |row: usize, id: &str, column: &str| -> Result<u32> {
             index.get(id).copied().ok_or_else(|| {
@@ -144,7 +144,7 @@ impl ReleaseDependencies {
     fn check_acyclic(
         &self,
         releases: &[ReleaseMetadata],
-        source_request_ids: &[String],
+        source_request_ids: &[&str],
     ) -> Result<()> {
         let n = releases.len();
         let mut out: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -219,8 +219,10 @@ mod tests {
             .collect()
     }
 
-    fn ids(n: usize) -> Vec<String> {
-        (0..n).map(|row| format!("r{row}")).collect()
+    fn ids(n: usize) -> Vec<&'static str> {
+        (0..n)
+            .map(|row| &*Box::leak(format!("r{row}").into_boxed_str()))
+            .collect()
     }
 
     fn dep(spawned_by: Option<&str>, depends_on: &[&str]) -> Option<Box<DeclaredDependency>> {

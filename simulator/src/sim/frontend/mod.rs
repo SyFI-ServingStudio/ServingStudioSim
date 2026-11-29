@@ -439,7 +439,7 @@ fn parse_rows<Definition: TraceDefinition>(
 fn assemble<Definition: RequestDefinition>(
     scheduled_requests: Rows<Definition>,
     cached: Option<std::sync::Arc<cache::CachedTrace>>,
-    mut source_identities: schema::SourceIdentities,
+    source_identities: schema::SourceIdentities,
     input_file_schema: &InputFileSchema,
     arrival: ArrivalSchedule,
     capacity: CapacityLimit,
@@ -450,15 +450,20 @@ fn assemble<Definition: RequestDefinition>(
                 .iter()
                 .map(|request| request.release)
                 .collect::<Vec<_>>();
-            let declared = rows
-                .iter()
-                .map(|request| request.dependency.clone())
-                .collect::<Vec<_>>();
-            let dependencies = dependency::ReleaseDependencies::resolve(
-                &releases,
-                &declared,
-                source_identities.request_source_ids(),
-            )?;
+            let dependencies = if rows.iter().any(|request| request.dependency.is_some()) {
+                let declared = rows
+                    .iter()
+                    .map(|request| request.dependency.clone())
+                    .collect::<Vec<_>>();
+                let ids = source_identities
+                    .request_source_ids()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                dependency::ReleaseDependencies::resolve(&releases, &declared, &ids)?
+            } else {
+                None
+            };
             (releases, dependencies)
         }
         (Rows::Cached(_), Some(cached)) => {
@@ -467,14 +472,12 @@ fn assemble<Definition: RequestDefinition>(
                 .collect::<Vec<_>>();
             let dependencies = if cached.has_dependencies() {
                 let declared = (0..cached.len())
-                    .map(|index| cached.row(index).dependency)
+                    .map(|index| cached.declared_dependency(index))
                     .collect::<Vec<_>>();
-                source_identities.materialize_requests();
-                dependency::ReleaseDependencies::resolve(
-                    &releases,
-                    &declared,
-                    source_identities.request_source_ids(),
-                )?
+                let ids = (0..cached.len())
+                    .map(|index| cached.request_source_id(index))
+                    .collect::<Vec<_>>();
+                dependency::ReleaseDependencies::resolve(&releases, &declared, &ids)?
             } else {
                 None
             };

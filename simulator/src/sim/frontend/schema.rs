@@ -660,23 +660,12 @@ impl SourceIdentities {
         }
     }
 
-    /// Copy a cached trace's request ids into memory, for the dependency
-    /// resolution that indexes them all.
-    pub(super) fn materialize_requests(&mut self) {
-        if let Some(cached) = &self.cached {
-            self.requests = (0..cached.len())
-                .map(|index| cached.request_source_id(index).to_string())
-                .collect();
-        }
-    }
-
     /// Every session id in dense order. Loaded (not cached) traces only.
     pub fn session_source_ids(&self) -> &[String] {
         &self.session_order
     }
 
-    /// Every request id in dense order. Loaded traces, or a cached one after
-    /// [`Self::materialize_requests`].
+    /// Every request id in dense order. Loaded (not cached) traces only.
     pub fn request_source_ids(&self) -> &[String] {
         &self.requests
     }
