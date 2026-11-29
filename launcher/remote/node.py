@@ -53,6 +53,7 @@ from .layout import Layout
 # The managed-job context variables (launcher/managed_client.py).
 MANAGED_CONTEXT_VARIABLES = ("VIBESIM_MANAGED_JOB_CONTEXT", "VIBESIM_MANAGED_RUN_CONTEXT")
 PROFILE_DB_ENV = "VIBESIM_PROFILE_DB"
+TRACE_CACHE_DIR_ENV = "VIBESIM_TRACE_CACHE_DIR"
 _BUILD_EXCLUDES = ("/target", "/.venv", "/bin", "/logs")
 _BUILT_FILES = ("simulator", "analyze")
 # Overrides `.cargo/config.toml`'s `-fuse-ld=mold` (cargo reads config from env).
@@ -189,6 +190,12 @@ def _job_environment(job: dict, scratch: Path) -> dict[str, str]:
         # The project `uv run` resolves to, which would otherwise be the version's `.venv`.
         env["UV_PROJECT_ENVIRONMENT"] = venv
     env[PROFILE_DB_ENV] = str(scratch / "profile.db")
+    # Parsed-trace caches outlive a code version: they are keyed by the trace
+    # files' size and mtime, which a shipped copy keeps, so every version on
+    # this remote shares one directory instead of re-parsing per version.
+    env.setdefault(
+        TRACE_CACHE_DIR_ENV, str(Path(job["src"]).resolve().parents[1] / "trace-cache")
+    )
     return env
 
 
