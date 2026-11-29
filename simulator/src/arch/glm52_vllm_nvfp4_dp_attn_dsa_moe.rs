@@ -871,7 +871,7 @@ impl DpSparseLayer {
                 );
             }
             if let Some(exchange) = &self.cp {
-                eval_cp_shape(exchange, local, batch, ev);
+                eval_cp_shape(exchange, local..ev.filled(), batch, ev);
             }
             if let Some(shard) = &self.shard {
                 shard.eval(&batch.shard_rows, ev);
@@ -923,7 +923,7 @@ impl DpSparseLayer {
             );
         }
         if let Some(exchange) = &self.cp {
-            eval_cp_shape(exchange, local, batch, ev);
+            eval_cp_shape(exchange, local..ev.filled(), batch, ev);
         }
         if let Some(shard) = &self.shard {
             shard.eval(&batch.shard_rows, ev);
@@ -1001,8 +1001,12 @@ fn compile_cp_shape(
 
 /// Fill [`compile_cp_shape`]'s slots: a copy of the rank-local slots written
 /// since `local`, then the exchange; zero the shape this step does not run.
-fn eval_cp_shape(exchange: &DsaCpLayerExchange, local: usize, batch: &DpBatch, ev: &mut Evaluator) {
-    let local = local..ev.filled();
+fn eval_cp_shape(
+    exchange: &DsaCpLayerExchange,
+    local: std::ops::Range<usize>,
+    batch: &DpBatch,
+    ev: &mut Evaluator,
+) {
     ev.push_copy(local.clone());
     let none = DsaCpTraffic::default();
     let traffic = batch.cp.as_ref().unwrap_or(&none);
@@ -1945,6 +1949,9 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 ev,
             );
         }
+        // The context-parallel shape copies the rank-local slots only (it
+        // compiles after the shard's, as here).
+        let dense_local = dense_local..ev.filled();
         if let Some(shard) = &self.dense_shard {
             shard.eval(&batch.shard_rows, ev);
         }
