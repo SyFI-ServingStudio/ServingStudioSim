@@ -99,6 +99,10 @@ pub struct DsaCpConfig {
     /// Selective CP: the most context before a chunk per token of its
     /// append, in thousandths (`dsa_cp_max_prefix_per_append`).
     pub max_prefix_per_append_milli: Option<u64>,
+    /// Load gate: a step runs no chunk context-parallel (and takes back no
+    /// small chunk) when more ranks than this have prefill chunks
+    /// (`dsa_cp_max_busy_ranks`); `None`: no gate.
+    pub max_busy_ranks: Option<u16>,
 }
 
 pub(crate) struct DsaPlacement {
@@ -144,6 +148,18 @@ impl DsaPlacement {
         now: Time,
     ) {
         let num_partitions = kv_store.num_partitions() as u16;
+        if let Some(max_busy) = self.config.max_busy_ranks {
+            let busy = (0..num_partitions)
+                .filter(|&partition| {
+                    let mut any = false;
+                    kv_store.visit_prefill_admits(partition, |_| any = true);
+                    any
+                })
+                .count();
+            if busy > usize::from(max_busy) {
+                return;
+            }
+        }
         let mut small = Vec::new();
         for partition in 0..num_partitions {
             let mut admits = Vec::new();
@@ -289,6 +305,7 @@ mod tests {
             copy_reserve_ppm: 0,
             scope: crate::arch::DsaCpScope::Dsa,
             max_prefix_per_append_milli: None,
+            max_busy_ranks: None,
         }
     }
 

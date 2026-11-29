@@ -1192,6 +1192,11 @@ pub struct DsaCpSpec {
     /// the prefix and every peer copy it). Absent: no limit.
     #[serde(default)]
     dsa_cp_max_prefix_per_append: Option<f64>,
+    /// Load gate: no chunk runs context-parallel in a step where more than
+    /// this many attention DP ranks have prefill chunks (CP only borrows idle
+    /// ranks). Absent: no gate.
+    #[serde(default)]
+    dsa_cp_max_busy_ranks: Option<u16>,
     /// `dsa` (default): only a chunk's DSA attention runs on the segments'
     /// ranks; `layer`: every sublayer does (rows, KDA with a state exchange,
     /// MoE tokens), the logits row staying with the owner. `layer` needs an
@@ -1272,6 +1277,7 @@ impl DsaCpSpec {
                     Some((ratio * 1e3).round() as u64)
                 }
             },
+            max_busy_ranks: self.dsa_cp_max_busy_ranks,
             scope: self.dsa_cp_scope,
         }))
     }

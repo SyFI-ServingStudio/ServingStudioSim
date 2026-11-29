@@ -473,11 +473,6 @@ fn build_configs_for(
             1,
         )
     });
-    if parallel.indexer_shard_min_context.is_some() && parallel.dsa_context_parallel {
-        return Err(fit_failed(
-            "the sharded indexer and DSA context parallelism are separate what-ifs",
-        ));
-    }
     let indexer_shard = parallel
         .indexer_shard_min_context
         .map(|_| RowAllGatherKernelConfig {
@@ -1773,7 +1768,11 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
             &self.cudagraph_capture_sizes,
         )
         .unwrap_or_else(|reason| panic!("invalid Glm52VllmNvfp4DpAttnDsaMoeModel input: {reason}"));
-        if let Some(min_context) = self.indexer_shard_min_context {
+        // A step with context-parallel chunks keeps every indexer unsharded
+        // (their segments already split the prefix scan).
+        if let (Some(min_context), true) =
+            (self.indexer_shard_min_context, input.dsa_cp.is_empty())
+        {
             batch.shard_rows = shard_indexer(
                 &mut batch.groups,
                 min_context,
