@@ -67,6 +67,10 @@ enum Cmd {
     Run(RunArgs),
     /// Prebuild the profile.db kernel cache, then exit without simulating.
     BuildCacheOnly(RunArgs),
+    /// Parse the config's trace and write its trace cache (skipped when a
+    /// matching one exists), then exit. The launcher runs it once per trace
+    /// before a sweep, so its runs map the cache instead of parsing.
+    BuildTraceCache(RunArgs),
     /// Report how many kernel specs are missing from profile.db (the JIT work a
     /// cache build would do), per kernel, then exit without building or running.
     DryRun(DryRunArgs),
@@ -293,6 +297,7 @@ fn dispatch(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Run(args) => cmd_run(&args.config),
         Cmd::BuildCacheOnly(args) => cmd_build_cache(&args.config),
+        Cmd::BuildTraceCache(args) => load_frontend(load_config(&args.config)?.workload()).map(drop),
         Cmd::DryRun(args) => cmd_dry_run(&args.run.config, args.report_json.as_deref()),
         Cmd::EmitBackends(args) => cmd_emit_backends(&args.config),
         Cmd::KvCache(args) => cmd_kv_cache(&args.run.config, args.json),

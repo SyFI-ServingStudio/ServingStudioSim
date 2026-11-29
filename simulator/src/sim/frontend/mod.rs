@@ -7,6 +7,7 @@
 //! families cannot leak into the current text-only L5 workers.
 
 mod arrival;
+mod cache;
 mod dependency;
 mod pinned_prefix;
 mod release;
@@ -17,10 +18,10 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 
 use crate::common::{
-    AudioTextGenerationDefinition, ImageGenerationDefinition, ImageTextGenerationDefinition,
-    ImageToVideoDefinition, OmniGenerationDefinition, Request, RequestDefinition, RequestId,
-    SpeechGenerationDefinition, TextGenerationDefinition, Time, VideoGenerationDefinition,
-    VideoTextGenerationDefinition,
+    AcceptanceProfile, AudioTextGenerationDefinition, DecodingStrategy, ImageGenerationDefinition,
+    ImageTextGenerationDefinition, ImageToVideoDefinition, OmniGenerationDefinition, Request,
+    RequestDefinition, RequestId, SpeechGenerationDefinition, TextGenerationDefinition, Time,
+    VideoGenerationDefinition, VideoTextGenerationDefinition,
 };
 use release::{ReplayScheduler, SessionDependency};
 use schema::TraceDefinition;
@@ -32,10 +33,63 @@ pub use arrival::{
 pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit};
 pub use schema::{InputFileFormat, InputFileSchema, RequestFamily, SourceIdentities, TraceTag};
 
+/// A trace's rows decoded on demand (the mapped trace cache).
+trait LazyRows<Definition: RequestDefinition>: std::fmt::Debug {
+    fn len(&self) -> usize;
+    fn row(&self, index: usize) -> ScheduledRequest<Definition>;
+}
+
+impl LazyRows<TextGenerationDefinition> for cache::CachedTrace {
+    fn len(&self) -> usize {
+        cache::CachedTrace::len(self)
+    }
+
+    fn row(&self, index: usize) -> ScheduledRequest<TextGenerationDefinition> {
+        cache::CachedTrace::row(self, index)
+    }
+}
+
+/// A trace's rows: parsed in memory, or decoded from the mapped trace cache
+/// row by row as replay releases them.
+#[derive(Debug)]
+enum Rows<Definition: RequestDefinition> {
+    Parsed(Vec<ScheduledRequest<Definition>>),
+    Cached(std::sync::Arc<dyn LazyRows<Definition>>),
+}
+
+impl<Definition: RequestDefinition> Rows<Definition> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Parsed(rows) => rows.len(),
+            Self::Cached(cached) => cached.len(),
+        }
+    }
+
+    /// Row `index`, borrowed when parsed.
+    fn get(&self, index: usize) -> std::borrow::Cow<'_, ScheduledRequest<Definition>> {
+        match self {
+            Self::Parsed(rows) => std::borrow::Cow::Borrowed(&rows[index]),
+            Self::Cached(cached) => std::borrow::Cow::Owned(cached.row(index)),
+        }
+    }
+
+    /// The parsed rows; tests only build parsed frontends.
+    #[cfg(test)]
+    fn parsed(&self) -> &[ScheduledRequest<Definition>] {
+        match self {
+            Self::Parsed(rows) => rows,
+            Self::Cached(_) => panic!("a cached trace has no parsed rows"),
+        }
+    }
+}
+
 /// Typed immutable requests plus a definition-blind replay scheduler.
 #[derive(Debug)]
 pub struct TraceFrontend<Definition: RequestDefinition = TextGenerationDefinition> {
-    scheduled_requests: Vec<ScheduledRequest<Definition>>,
+    scheduled_requests: Rows<Definition>,
+    /// The mapping behind cached rows, for the text-only checks that read
+    /// records without decoding them.
+    cached: Option<std::sync::Arc<cache::CachedTrace>>,
     releases: Vec<ReleaseMetadata>,
     emitted: usize,
     completed: u64,
@@ -50,16 +104,44 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
         &self.source_identities
     }
 
-    /// Every request's definition with its id in the source trace, in row
-    /// order: what a check of the whole trace before the run reads.
-    pub fn source_requests(&self) -> impl Iterator<Item = (String, &Definition)> + '_ {
-        self.scheduled_requests.iter().map(|request| {
-            (
-                self.source_identities
-                    .request_source_id(request.release.request_id),
-                &request.definition,
-            )
-        })
+    /// Every request's dense id and definition, in row order. The id's
+    /// source name is [`SourceIdentities::request_source_id`].
+    pub fn for_each_request(&self, mut visit: impl FnMut(RequestId, &Definition)) {
+        for index in 0..self.scheduled_requests.len() {
+            let request = self.scheduled_requests.get(index);
+            visit(request.release.request_id, &request.definition);
+        }
+    }
+}
+
+impl TraceFrontend<TextGenerationDefinition> {
+    /// What a check of the whole trace reads of every text request, in row
+    /// order: dense id, declared prefix, prompt and output tokens, and the
+    /// length of a by-position accept-rate vector. A cached trace answers
+    /// from its records without decoding whole rows.
+    pub fn for_each_shape(&self, mut visit: impl FnMut(RequestId, u32, u32, u32, Option<usize>)) {
+        if let Some(cached) = &self.cached {
+            for index in 0..cached.len() {
+                let (prefix, prompt, output, by_position) = cached.shape(index);
+                visit(RequestId(index as u32), prefix, prompt, output, by_position);
+            }
+            return;
+        }
+        self.for_each_request(|id, definition| {
+            let by_position = match &definition.decoding {
+                DecodingStrategy::Speculative {
+                    accept_rate: AcceptanceProfile::ByPosition(rates),
+                } => Some(rates.len()),
+                _ => None,
+            };
+            visit(
+                id,
+                definition.session.declared_prefix_tokens(),
+                definition.prompt_tokens,
+                definition.target_output_tokens,
+                by_position,
+            );
+        });
     }
 }
 
@@ -96,7 +178,8 @@ impl TraceFrontend<TextGenerationDefinition> {
         let mut previous_request_by_session: std::collections::HashMap<u32, String> =
             std::collections::HashMap::new();
         let mut rows = Vec::with_capacity(self.scheduled_requests.len());
-        for request in &self.scheduled_requests {
+        for index in 0..self.scheduled_requests.len() {
+            let request = self.scheduled_requests.get(index);
             let release = &request.release;
             let source_request_id = self.source_identities.request_source_id(release.request_id);
             let (session_id, round_idx, predecessor_request_id) = match release.session {
@@ -166,7 +249,7 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
                 break;
             };
             self.emitted += 1;
-            emit(self.scheduled_requests[index].realize_at(arrival_time));
+            emit(self.scheduled_requests.get(index).realize_at(arrival_time));
         }
     }
 
@@ -212,9 +295,13 @@ impl LoadedTrace {
         capacity: CapacityLimit,
     ) -> Result<Self> {
         Ok(match input_file_schema.request_family() {
-            RequestFamily::TextGeneration => {
-                Self::TextGeneration(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
+            RequestFamily::TextGeneration => Self::TextGeneration(load_text(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                &cache::Policy::from_env(),
+            )?),
             RequestFamily::ImageToText => {
                 Self::ImageToText(load_typed(files, input_file_schema, arrival, capacity)?)
             }
@@ -308,6 +395,23 @@ fn load_typed<Definition: TraceDefinition>(
     arrival: ArrivalSchedule,
     capacity: CapacityLimit,
 ) -> Result<TraceFrontend<Definition>> {
+    let (scheduled_requests, source_identities) = parse_rows(files, input_file_schema)?;
+    assemble(
+        Rows::Parsed(scheduled_requests),
+        None,
+        source_identities,
+        input_file_schema,
+        arrival,
+        capacity,
+    )
+}
+
+/// Parse and validate every row of `files`: the run-independent part of a
+/// load, which the trace cache stores.
+fn parse_rows<Definition: TraceDefinition>(
+    files: &[PathBuf],
+    input_file_schema: &InputFileSchema,
+) -> Result<(Vec<ScheduledRequest<Definition>>, schema::SourceIdentities)> {
     if files.is_empty() {
         bail!("no trace files given (--trace-files)");
     }
@@ -328,19 +432,56 @@ fn load_typed<Definition: TraceDefinition>(
     }
     source_identities.finish_loading()?;
     validate_arrival_order(&scheduled_requests)?;
-    let releases = scheduled_requests
-        .iter()
-        .map(|request| request.release)
-        .collect::<Vec<_>>();
-    let declared_dependencies = scheduled_requests
-        .iter()
-        .map(|request| request.dependency.clone())
-        .collect::<Vec<_>>();
-    let dependencies = dependency::ReleaseDependencies::resolve(
-        &releases,
-        &declared_dependencies,
-        source_identities.request_source_ids(),
-    )?;
+    Ok((scheduled_requests, source_identities))
+}
+
+/// Resolve the rows' dependencies and set up replay: the run-dependent part.
+fn assemble<Definition: RequestDefinition>(
+    scheduled_requests: Rows<Definition>,
+    cached: Option<std::sync::Arc<cache::CachedTrace>>,
+    mut source_identities: schema::SourceIdentities,
+    input_file_schema: &InputFileSchema,
+    arrival: ArrivalSchedule,
+    capacity: CapacityLimit,
+) -> Result<TraceFrontend<Definition>> {
+    let (releases, dependencies) = match (&scheduled_requests, &cached) {
+        (Rows::Parsed(rows), _) => {
+            let releases = rows
+                .iter()
+                .map(|request| request.release)
+                .collect::<Vec<_>>();
+            let declared = rows
+                .iter()
+                .map(|request| request.dependency.clone())
+                .collect::<Vec<_>>();
+            let dependencies = dependency::ReleaseDependencies::resolve(
+                &releases,
+                &declared,
+                source_identities.request_source_ids(),
+            )?;
+            (releases, dependencies)
+        }
+        (Rows::Cached(_), Some(cached)) => {
+            let releases = (0..cached.len())
+                .map(|index| cached.release(index))
+                .collect::<Vec<_>>();
+            let dependencies = if cached.has_dependencies() {
+                let declared = (0..cached.len())
+                    .map(|index| cached.row(index).dependency)
+                    .collect::<Vec<_>>();
+                source_identities.materialize_requests();
+                dependency::ReleaseDependencies::resolve(
+                    &releases,
+                    &declared,
+                    source_identities.request_source_ids(),
+                )?
+            } else {
+                None
+            };
+            (releases, dependencies)
+        }
+        (Rows::Cached(_), None) => unreachable!("cached rows come with their mapping"),
+    };
     let replay_scheduler = ReplayScheduler::new(
         arrival,
         capacity,
@@ -350,12 +491,80 @@ fn load_typed<Definition: TraceDefinition>(
     );
     Ok(TraceFrontend {
         scheduled_requests,
+        cached,
         releases,
         emitted: 0,
         completed: 0,
         replay_scheduler,
         source_identities,
     })
+}
+
+/// The production text load: from the trace cache when one matches, else a
+/// parse that then writes it (see [`cache`]).
+fn load_text(
+    files: &[PathBuf],
+    input_file_schema: &InputFileSchema,
+    arrival: ArrivalSchedule,
+    capacity: CapacityLimit,
+    policy: &cache::Policy,
+) -> Result<TraceFrontend<TextGenerationDefinition>> {
+    let cache::Policy::On { dir } = policy else {
+        return load_typed(files, input_file_schema, arrival, capacity);
+    };
+    if files.is_empty() {
+        bail!("no trace files given (--trace-files)");
+    }
+    let started = std::time::Instant::now();
+    let key = cache::key(files, input_file_schema)?;
+    let path = cache::path_for(files, &key, dir.as_deref());
+    match cache::CachedTrace::open(&path, &key) {
+        Ok(Some(cached)) => {
+            tracing::info!(
+                "trace: {} rows from cache {} in {:.2}s",
+                cached.len(),
+                path.display(),
+                started.elapsed().as_secs_f64()
+            );
+            let identities = schema::SourceIdentities::from_cache(std::sync::Arc::clone(&cached));
+            let rows: std::sync::Arc<dyn LazyRows<TextGenerationDefinition>> = cached.clone();
+            return assemble(
+                Rows::Cached(rows),
+                Some(cached),
+                identities,
+                input_file_schema,
+                arrival,
+                capacity,
+            );
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            "trace cache {} unreadable, rebuilding: {error:#}",
+            path.display()
+        ),
+    }
+    let (rows, identities) = parse_rows::<TextGenerationDefinition>(files, input_file_schema)?;
+    let parsed = started.elapsed().as_secs_f64();
+    match cache::write(&path, &key, &rows, &identities) {
+        Ok(()) => tracing::info!(
+            "trace: {} rows parsed in {parsed:.2}s, cache written to {} in {:.2}s",
+            rows.len(),
+            path.display(),
+            started.elapsed().as_secs_f64() - parsed
+        ),
+        Err(error) => tracing::warn!(
+            "trace: {} rows parsed in {parsed:.2}s; {error:#}",
+            rows.len()
+        ),
+    }
+    assemble(
+        Rows::Parsed(rows),
+        None,
+        identities,
+        input_file_schema,
+        arrival,
+        capacity,
+    )
 }
 
 /// Arrival times must be non-decreasing across rows.
@@ -564,7 +773,7 @@ mod tests {
         )
         .unwrap();
 
-        let scheduled = &frontend.scheduled_requests;
+        let scheduled = &frontend.scheduled_requests.parsed();
         assert_eq!(scheduled[0].slo.ttft_slo, Some(Time::from_ms(500.0)));
         assert_eq!(scheduled[0].slo.tpot_slo, Some(Time::from_ms(20.0)));
         assert_eq!(scheduled[0].slo.e2e_slo, Some(Time::from_ms(2000.0)));
@@ -1301,7 +1510,7 @@ mod tests {
             "id,input_len,output_len,arrival_time\n0,8,2,0.0\n",
         );
         let fe = load_text(&[path], 1.0).unwrap();
-        let scheduled_request = &fe.scheduled_requests[0];
+        let scheduled_request = &fe.scheduled_requests.parsed()[0];
         assert_eq!(scheduled_request.release.request_id, RequestId(0));
         assert_eq!(scheduled_request.definition.prompt_tokens, 8);
         assert_eq!(scheduled_request.definition.target_output_tokens, 2);
@@ -1341,7 +1550,7 @@ mod tests {
             uncapped(),
         )
         .unwrap();
-        let scheduled_request = &fe.scheduled_requests[0];
+        let scheduled_request = &fe.scheduled_requests.parsed()[0];
         assert_eq!(
             scheduled_request.release.session,
             Some(SessionReleaseMetadata {
@@ -1403,6 +1612,7 @@ mod tests {
         let fe = load_text(&[path], 1.0).unwrap();
         let sessions: Vec<_> = fe
             .scheduled_requests
+            .parsed()
             .iter()
             .map(|scheduled| {
                 assert_eq!(scheduled.definition.prompt_tokens, 4096);
@@ -1419,7 +1629,7 @@ mod tests {
                 SessionInput::Standalone,
             ]
         );
-        assert_eq!(fe.scheduled_requests[0].release.session, None);
+        assert_eq!(fe.scheduled_requests.parsed()[0].release.session, None);
         assert_eq!(
             fe.plan_rows()
                 .iter()
@@ -1449,11 +1659,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            fe.scheduled_requests[0].definition.session,
+            fe.scheduled_requests.parsed()[0].definition.session,
             SessionInput::PinnedPrefix { prefix_tokens: 16 }
         );
         assert_eq!(
-            fe.scheduled_requests[0].scheduling,
+            fe.scheduled_requests.parsed()[0].scheduling,
             SchedulingDeclaration { priority: 3 }
         );
 
@@ -1571,11 +1781,18 @@ mod tests {
             uncapped(),
         )
         .unwrap();
-        assert!(fe.scheduled_requests[0].release.session.is_none());
-        assert_eq!(fe.scheduled_requests[0].slo, SloContract::default());
-        assert_eq!(fe.scheduled_requests[0].scheduling.priority, 0);
+        assert!(fe.scheduled_requests.parsed()[0].release.session.is_none());
         assert_eq!(
-            fe.scheduled_requests[1].release.session.unwrap().session_id,
+            fe.scheduled_requests.parsed()[0].slo,
+            SloContract::default()
+        );
+        assert_eq!(fe.scheduled_requests.parsed()[0].scheduling.priority, 0);
+        assert_eq!(
+            fe.scheduled_requests.parsed()[1]
+                .release
+                .session
+                .unwrap()
+                .session_id,
             0
         );
     }
@@ -1625,7 +1842,7 @@ mod tests {
             panic!("expected image-to-text frontend");
         };
         assert_eq!(
-            frontend.scheduled_requests[0].definition.extent,
+            frontend.scheduled_requests.parsed()[0].definition.extent,
             ImageExtent {
                 width: 1024,
                 height: 1024,
@@ -1663,11 +1880,11 @@ mod tests {
             panic!("expected audio-to-text frontend");
         };
         assert_eq!(
-            frontend.scheduled_requests[0].definition.extent,
+            frontend.scheduled_requests.parsed()[0].definition.extent,
             AudioExtent { samples: 200_000 }
         );
         assert_eq!(
-            frontend.scheduled_requests[0]
+            frontend.scheduled_requests.parsed()[0]
                 .definition
                 .encoded_input_tokens,
             625
@@ -1697,7 +1914,7 @@ mod tests {
             panic!("expected text-to-video frontend");
         };
         assert_eq!(
-            frontend.scheduled_requests[0].definition.extent,
+            frontend.scheduled_requests.parsed()[0].definition.extent,
             VideoExtent {
                 width: 1280,
                 height: 720,
@@ -1735,7 +1952,7 @@ mod tests {
         .unwrap() else {
             panic!("expected image-to-video frontend");
         };
-        let definition = &frontend.scheduled_requests[0].definition;
+        let definition = &frontend.scheduled_requests.parsed()[0].definition;
         assert_eq!(
             definition.input_extent,
             ImageExtent {
@@ -1815,7 +2032,7 @@ mod tests {
         .unwrap() else {
             panic!("expected omni-generation frontend");
         };
-        let definition = &frontend.scheduled_requests[0].definition;
+        let definition = &frontend.scheduled_requests.parsed()[0].definition;
         assert_eq!(definition.input, input);
         assert_eq!(definition.output, output);
         assert_eq!(
@@ -1855,7 +2072,10 @@ mod tests {
         );
         let fe = load_text(&[first, second], 1.0).unwrap();
         assert_eq!(fe.expected_count(), 2);
-        assert_eq!(fe.scheduled_requests[1].definition.prompt_tokens, 64);
+        assert_eq!(
+            fe.scheduled_requests.parsed()[1].definition.prompt_tokens,
+            64
+        );
     }
 
     // ---- header verification (hard fail) ------------------------------------
