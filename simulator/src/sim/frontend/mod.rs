@@ -503,6 +503,59 @@ fn assemble<Definition: RequestDefinition>(
     })
 }
 
+/// Write the trace cache of `files` read under `input_file_schema` (unless a
+/// matching one exists and not `rebuild`); returns its path. Fails when
+/// `VIBESIM_TRACE_CACHE=off` or the cache cannot be written.
+pub fn build_trace_cache(
+    files: &[PathBuf],
+    input_file_schema: &InputFileSchema,
+    rebuild: bool,
+) -> Result<PathBuf> {
+    let cache::Policy::On { dir, .. } = cache::Policy::from_env() else {
+        bail!("the trace cache is turned off (VIBESIM_TRACE_CACHE)");
+    };
+    if input_file_schema.request_family() != RequestFamily::TextGeneration {
+        bail!("only text-generation traces are cached");
+    }
+    if files.is_empty() {
+        bail!("no trace files given (--trace-files)");
+    }
+    let key = cache::key(files, input_file_schema)?;
+    let path = cache::path_for(files, &key, dir.as_deref());
+    let policy = cache::Policy::On { dir, rebuild };
+    load_text(
+        files,
+        input_file_schema,
+        ArrivalSchedule::saturated(),
+        CapacityLimit::parse(None)?,
+        &policy,
+    )?;
+    if !path.is_file() {
+        bail!(
+            "trace cache {} was not written (see the warning above)",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+/// Delete every cache of the first trace file in the cache directory, of any
+/// key (older layouts and versions included); returns what was removed.
+pub fn clear_trace_cache(
+    files: &[PathBuf],
+    input_file_schema: &InputFileSchema,
+) -> Result<Vec<PathBuf>> {
+    let dir = match cache::Policy::from_env() {
+        cache::Policy::On { dir, .. } => dir,
+        cache::Policy::Off => None,
+    };
+    if files.is_empty() {
+        bail!("no trace files given (--trace-files)");
+    }
+    let key = cache::key(files, input_file_schema)?;
+    cache::clear(&cache::path_for(files, &key, dir.as_deref()))
+}
+
 /// The production text load: from the trace cache when one matches, else a
 /// parse that then writes it (see [`cache`]).
 fn load_text(
@@ -512,7 +565,7 @@ fn load_text(
     capacity: CapacityLimit,
     policy: &cache::Policy,
 ) -> Result<TraceFrontend<TextGenerationDefinition>> {
-    let cache::Policy::On { dir } = policy else {
+    let cache::Policy::On { dir, rebuild } = policy else {
         return load_typed(files, input_file_schema, arrival, capacity);
     };
     if files.is_empty() {
@@ -521,7 +574,12 @@ fn load_text(
     let started = std::time::Instant::now();
     let key = cache::key(files, input_file_schema)?;
     let path = cache::path_for(files, &key, dir.as_deref());
-    match cache::CachedTrace::open(&path, &key) {
+    let opened = if *rebuild {
+        Ok(None)
+    } else {
+        cache::CachedTrace::open(&path, &key)
+    };
+    match opened {
         Ok(Some(cached)) => {
             tracing::info!(
                 "trace: {} rows from cache {} in {:.2}s",

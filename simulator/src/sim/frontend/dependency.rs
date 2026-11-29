@@ -24,7 +24,7 @@ use super::arrival::{DeclaredDependency, ReleaseMetadata};
 use crate::common::Time;
 
 /// Resolved edges, indexed by row (= dense request id).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct ReleaseDependencies {
     /// Rows that start a child session: the spawning row and the wait after
     /// its completion.

@@ -4,26 +4,44 @@
 //! PD trace (9.9M rows) takes ~23 s and ~6 GB peak per process, every run, and
 //! a sweep repeats it in every process at once. What that parse produces
 //! depends only on the trace files and the declared input schema, never on the
-//! run (arrival schedule, capacity and everything after replay are applied on
-//! top), so it is written once to a compact binary file and every later run
-//! maps it instead.
+//! run (arrival schedule, capacity, dependency resolution and replay are
+//! applied on top at every load), so it is written once to a compact binary
+//! file and every later run maps it instead.
 //!
-//! The file holds one fixed-size little-endian record per row (release,
-//! SLO, priority and definition facts), the source request and session ids as
-//! string tables, the distinct accept-rate profiles, and the declared
-//! dependency edges. It is memory-mapped read-only, so concurrent runs share
-//! one copy in the page cache, and a row is decoded into its
-//! [`ScheduledRequest`] only when replay releases it. A cached load returns the
-//! same requests, ids and releases as a parse (tests compare every row).
+//! **What is cached**: per row, everything [`ScheduledRequest`] holds (release,
+//! SLO, priority, text definition, declared dependency) as one fixed-size
+//! little-endian record; the source request and session ids as string tables;
+//! the distinct accept-rate profiles; the declared dependency edges. The file
+//! is memory-mapped read-only, so concurrent runs share one copy in the page
+//! cache, and a row is decoded into its [`ScheduledRequest`] only when replay
+//! releases it. Only this module reads or writes the layout; the frontend sees
+//! [`CachedTrace`]'s accessors.
 //!
-//! The key is [`FORMAT_VERSION`], the input file format and tags, and each
-//! file's name, size and modification time (as the launcher names shipped
-//! trace data). Bump [`FORMAT_VERSION`] whenever parsing or the encoding
-//! changes what a row decodes to. A file is written to a temporary name and
-//! renamed into place, so concurrent builders are safe; a file whose header
-//! does not match is rebuilt. `VIBESIM_TRACE_CACHE=off` disables the cache;
-//! `VIBESIM_TRACE_CACHE_DIR` moves it (default: `.trace_cache/` next to the
-//! first trace file).
+//! **Staleness cannot be forgotten**: the key holds [`FORMAT_VERSION`] *and*
+//! [`layout_fingerprint`], a hash of the source of every file that decides what
+//! a row parses or decodes to (this module, the row types, the row adapter,
+//! req-frontend's session/independent parsers and tags, the definition types).
+//! Editing any of them changes the key, so an old file is never read. The key
+//! also holds the input file format and tags and each trace file's name, size
+//! and modification time.
+//!
+//! **Failure is never fatal**: a missing, stale, truncated or inconsistent file
+//! (every record and table is checked when it is opened) is ignored and the
+//! trace is parsed and the cache rewritten; a cache that cannot be written is
+//! only warned about. Files are written under a temporary name and renamed into
+//! place, so concurrent builders are safe.
+//!
+//! **Knobs**: `VIBESIM_TRACE_CACHE=off` disables it, `=rebuild` ignores and
+//! rewrites existing files; `VIBESIM_TRACE_CACHE_DIR` moves it (default:
+//! `.trace_cache/` next to the first trace file). `simulator build-trace-cache`
+//! and `simulator clear-trace-cache` build or delete a config's cache.
+//!
+//! **Extending it** (a new field on a cached type, a new tag): add the field to
+//! the record in [`write`] and [`CachedTrace::row`] (or a new table section),
+//! add any newly involved source file to [`FINGERPRINT_SOURCES`], and extend the
+//! fixtures in this module's tests, which compare a cached load with a parsed
+//! one row by row and replay by replay. A family other than text generation
+//! is not cached; it always parses.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -44,8 +62,42 @@ use crate::common::{
     TextGenerationDefinition, Time,
 };
 
-/// Version of the parse and of the encoding below. Part of the key.
+/// Version of the encoding below. Part of the key, beside
+/// [`layout_fingerprint`], which changes by itself when the code does.
 pub(super) const FORMAT_VERSION: u32 = 1;
+
+/// Every source file that decides what a cached row holds or decodes to.
+const FINGERPRINT_SOURCES: &[&str] = &[
+    include_str!("cache.rs"),
+    include_str!("arrival.rs"),
+    include_str!("schema.rs"),
+    include_str!("pinned_prefix.rs"),
+    include_str!("../../common/time.rs"),
+    include_str!("../../common/request.rs"),
+    include_str!("../../common/request_family/autoregressive.rs"),
+    include_str!("../../common/request_family/text_generation.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/input_file_schema.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/format/text_generation/session.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/format/text_generation/independent.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/mod.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/session.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/slo.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/priority.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/speculative.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/dependency.rs"),
+];
+
+/// A hash of [`FINGERPRINT_SOURCES`]: any edit to the parse, the row types or
+/// this encoding gives every trace a new key.
+pub(super) fn layout_fingerprint() -> u64 {
+    let mut hash = fnv1a(b"trace-cache");
+    for source in FINGERPRINT_SOURCES {
+        hash = (hash ^ fnv1a(source.as_bytes()))
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(17);
+    }
+    hash
+}
 
 const MAGIC: &[u8; 8] = b"VSTRACE\0";
 const HEADER_BYTES: usize = 80;
@@ -56,33 +108,39 @@ const NONE: u32 = u32::MAX;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Policy {
     Off,
-    On { dir: Option<PathBuf> },
+    /// `rebuild`: ignore an existing file and write it again.
+    On {
+        dir: Option<PathBuf>,
+        rebuild: bool,
+    },
 }
 
 impl Policy {
-    /// `VIBESIM_TRACE_CACHE` (`off`/`0`/`false`/`no` disables) and
-    /// `VIBESIM_TRACE_CACHE_DIR`.
+    /// `VIBESIM_TRACE_CACHE` (`off`/`0`/`false`/`no` disables, `rebuild`
+    /// rewrites) and `VIBESIM_TRACE_CACHE_DIR`.
     pub(crate) fn from_env() -> Self {
-        let off = std::env::var("VIBESIM_TRACE_CACHE").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
-            )
-        });
-        if off {
+        let mode = std::env::var("VIBESIM_TRACE_CACHE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(mode.as_str(), "off" | "0" | "false" | "no") {
             return Self::Off;
         }
         let dir = std::env::var_os("VIBESIM_TRACE_CACHE_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
-        Self::On { dir }
+        Self::On {
+            dir,
+            rebuild: mode == "rebuild",
+        }
     }
 }
 
 /// The cache key of `files` read under `schema`.
 pub(super) fn key(files: &[PathBuf], schema: &InputFileSchema) -> Result<String> {
     let mut key = format!(
-        "trace-cache v{FORMAT_VERSION}; format {}; tags",
+        "trace-cache v{FORMAT_VERSION}; layout {:016x}; format {}; tags",
+        layout_fingerprint(),
         schema.input_file_format.name()
     );
     for tag in &schema.tags {
@@ -128,6 +186,42 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Delete `path` and every other cache of the same trace stem beside it.
+pub(super) fn clear(path: &Path) -> Result<Vec<PathBuf>> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(Vec::new());
+    };
+    // `<stem>.<16 hex>.vstc` (`path_for`); the stem may itself hold dots.
+    let name = name.to_string_lossy();
+    let stem = name
+        .strip_suffix(".vstc")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .map(|(stem, _)| stem.to_string())
+        .unwrap_or_default();
+    let mut removed = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+        Err(error) => return Err(error).with_context(|| format!("listing {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let ours = file
+            .strip_suffix(".vstc")
+            .and_then(|rest| rest.rsplit_once('.'))
+            .is_some_and(|(file_stem, hash)| {
+                file_stem == stem && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if ours {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("removing {}", entry.path().display()))?;
+            removed.push(entry.path());
+        }
+    }
+    Ok(removed)
 }
 
 // ── writing ────────────────────────────────────────────────────────────────
@@ -413,9 +507,21 @@ struct Strings {
 
 impl Strings {
     fn at(map: &[u8], start: usize) -> Result<(Self, usize)> {
+        ensure!(
+            start + 8 <= map.len(),
+            "trace cache string table runs past the file"
+        );
         let len = usize::try_from(u64_at(map, start))?;
+        ensure!(
+            len < map.len(),
+            "trace cache string table runs past the file"
+        );
         let offsets = start + 8;
         let bytes = offsets + 8 * (len + 1);
+        ensure!(
+            bytes <= map.len(),
+            "trace cache string table runs past the file"
+        );
         let end = bytes + usize::try_from(u64_at(map, offsets + 8 * len))?;
         ensure!(
             end <= map.len(),
@@ -491,9 +597,17 @@ impl CachedTrace {
         if total != bytes.len() {
             return Ok(None);
         }
+        let ordered = rows
+            .checked_mul(ROW_BYTES)
+            .and_then(|size| size.checked_add(off_rows))
+            .is_some_and(|end| end <= off_requests)
+            && off_requests < off_sessions
+            && off_sessions < off_profiles
+            && off_profiles < off_deps
+            && off_deps + 8 <= total;
         ensure!(
-            off_rows + rows * ROW_BYTES <= off_requests,
-            "trace cache {}: rows overrun their section",
+            ordered,
+            "trace cache {}: sections out of order",
             path.display()
         );
         let (requests, _) = Strings::at(bytes, off_requests)?;
@@ -504,10 +618,25 @@ impl CachedTrace {
             path.display()
         );
         let profile_count = header_len(bytes, off_profiles)?;
+        ensure!(
+            profile_count <= bytes.len(),
+            "trace cache {}: profiles",
+            path.display()
+        );
         let profile_kinds = off_profiles + 8;
         let profile_offsets = (profile_kinds + profile_count).div_ceil(8) * 8;
         let profile_rates = profile_offsets + 8 * (profile_count + 1);
+        ensure!(
+            profile_rates <= off_deps,
+            "trace cache {}: profiles",
+            path.display()
+        );
         let dep_count = header_len(bytes, off_deps)?;
+        ensure!(
+            dep_count <= bytes.len(),
+            "trace cache {}: deps",
+            path.display()
+        );
         let dep_offsets = off_deps + 8;
         let dep_bytes = dep_offsets + 8 * (dep_count + 1);
         ensure!(
@@ -515,7 +644,7 @@ impl CachedTrace {
             "trace cache {}: deps",
             path.display()
         );
-        Ok(Some(Arc::new(Self {
+        let trace = Self {
             rows,
             off_rows,
             requests,
@@ -529,7 +658,15 @@ impl CachedTrace {
             dep_bytes,
             has_deps,
             map,
-        })))
+        };
+        if let Err(problem) = trace.validate() {
+            tracing::warn!(
+                "trace cache {} is inconsistent ({problem}); rebuilding",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(trace)))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -643,36 +780,81 @@ impl CachedTrace {
         }
     }
 
+    fn dependency_bytes(&self, index: usize) -> &[u8] {
+        let start = u64_at(&self.map, self.dep_offsets + 8 * index) as usize;
+        let end = u64_at(&self.map, self.dep_offsets + 8 * (index + 1)) as usize;
+        &self.map[self.dep_bytes + start..self.dep_bytes + end]
+    }
+
     fn dependency(&self, index: usize) -> DeclaredDependency {
-        debug_assert!(index < self.dep_count);
-        let start = self.dep_bytes + u64_at(&self.map, self.dep_offsets + 8 * index) as usize;
-        let mut at = start;
+        decode_dependency(self.dependency_bytes(index))
+            .expect("dependency entries are checked when the cache is opened")
+    }
+
+    /// Check every table and record, so decoding a row cannot fail later.
+    fn validate(&self) -> std::result::Result<(), String> {
         let map = &self.map[..];
-        let string = |at: &mut usize| {
-            let len = u32_at(map, *at) as usize;
-            let value = std::str::from_utf8(&map[*at + 4..*at + 4 + len])
-                .expect("trace cache strings are written from Rust strings")
-                .to_string();
-            *at += 4 + len;
-            value
-        };
-        let spawned_by = if map[at] == 1 {
-            at += 1;
-            Some(string(&mut at))
-        } else {
-            at += 1;
-            None
-        };
-        let spawn_wait = Time(u64_at(map, at));
-        at += 8;
-        let count = u32_at(map, at) as usize;
-        at += 4;
-        let depends_on = (0..count).map(|_| string(&mut at)).collect();
-        DeclaredDependency {
-            spawned_by,
-            spawn_wait,
-            depends_on,
+        for (name, table) in [("request", self.requests), ("session", self.sessions)] {
+            let bytes_len = u64_at(map, table.offsets + 8 * table.len) as usize;
+            let text = std::str::from_utf8(&map[table.bytes..table.bytes + bytes_len])
+                .map_err(|error| format!("{name} ids are not UTF-8: {error}"))?;
+            let mut previous = 0;
+            for index in 0..=table.len {
+                let offset = u64_at(map, table.offsets + 8 * index) as usize;
+                if offset < previous || offset > bytes_len || !text.is_char_boundary(offset) {
+                    return Err(format!("{name} id {index} has a bad offset"));
+                }
+                previous = offset;
+            }
         }
+        let rates = u64_at(map, self.profile_offsets + 8 * self.profile_count) as usize;
+        if self.profile_rates + 4 * rates > map.len() {
+            return Err("accept-rate profiles run past the file".into());
+        }
+        for index in 0..self.profile_count {
+            let (start, end) = (
+                u64_at(map, self.profile_offsets + 8 * index) as usize,
+                u64_at(map, self.profile_offsets + 8 * (index + 1)) as usize,
+            );
+            let ok = match map[self.profile_kinds + index] {
+                0 => end == start + 1,
+                1 => end >= start,
+                _ => false,
+            };
+            if !ok || end > rates {
+                return Err(format!("accept-rate profile {index} is malformed"));
+            }
+        }
+        let dep_len = u64_at(map, self.dep_offsets + 8 * self.dep_count) as usize;
+        if self.dep_bytes + dep_len > map.len() {
+            return Err("dependency entries run past the file".into());
+        }
+        for index in 0..self.dep_count {
+            let (start, end) = (
+                u64_at(map, self.dep_offsets + 8 * index) as usize,
+                u64_at(map, self.dep_offsets + 8 * (index + 1)) as usize,
+            );
+            if start > end
+                || end > dep_len
+                || decode_dependency(self.dependency_bytes(index)).is_none()
+            {
+                return Err(format!("dependency entry {index} is malformed"));
+            }
+        }
+        for index in 0..self.rows {
+            let r = self.record(index);
+            let (profile, dependency, flags) = (u32_at(r, 72), u32_at(r, 76), u32_at(r, 80));
+            let bad = (flags >> 1) & 3 == 3
+                || flags >> 6 != 0
+                || u32_at(r, 84) as usize != index
+                || (profile != NONE && profile as usize >= self.profile_count)
+                || (dependency != NONE && dependency as usize >= self.dep_count)
+                || (dependency != NONE && !self.has_deps);
+            if bad {
+                return Err(format!("row {index} is malformed"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn request_source_id(&self, index: usize) -> &str {
@@ -688,6 +870,35 @@ impl CachedTrace {
     }
 }
 
+/// Decode one dependency entry; `None` if it is malformed.
+fn decode_dependency(bytes: &[u8]) -> Option<DeclaredDependency> {
+    let mut at = 0usize;
+    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+        let slice = bytes.get(*at..at.checked_add(n)?)?;
+        *at += n;
+        Some(slice)
+    };
+    let string = |at: &mut usize| -> Option<String> {
+        let len = u32::from_le_bytes(take(at, 4)?.try_into().ok()?) as usize;
+        Some(std::str::from_utf8(take(at, len)?).ok()?.to_string())
+    };
+    let spawned_by = match take(&mut at, 1)?[0] {
+        0 => None,
+        1 => Some(string(&mut at)?),
+        _ => return None,
+    };
+    let spawn_wait = Time(u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?));
+    let count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
+    let depends_on = (0..count)
+        .map(|_| string(&mut at))
+        .collect::<Option<Vec<_>>>()?;
+    (at == bytes.len()).then_some(DeclaredDependency {
+        spawned_by,
+        spawn_wait,
+        depends_on,
+    })
+}
+
 fn header_len(map: &[u8], at: usize) -> Result<usize> {
     if at + 8 > map.len() {
         bail!("trace cache section header runs past the file");
@@ -699,6 +910,7 @@ fn header_len(map: &[u8], at: usize) -> Result<usize> {
 mod tests {
     use super::super::{load_text, load_typed, ArrivalSchedule, CapacityLimit, TraceFrontend};
     use super::*;
+    use crate::common::RequestId;
     use req_frontend::schema::{InputFileFormat, TraceTag};
 
     fn schema(format: InputFileFormat, tags: &[&str]) -> InputFileSchema {
@@ -841,6 +1053,7 @@ mod tests {
         let files = vec![path.to_path_buf()];
         let policy = Policy::On {
             dir: Some(cache_dir.to_path_buf()),
+            rebuild: false,
         };
         let parsed = load_typed(&files, schema, ArrivalSchedule::saturated(), capacity()).unwrap();
         // The first load parses and writes the cache; the second maps it.
@@ -932,6 +1145,166 @@ mod tests {
         let bytes = std::fs::read(&cache).unwrap();
         std::fs::write(&cache, &bytes[..bytes.len() - 8]).unwrap();
         assert!(CachedTrace::open(&cache, &key_).unwrap().is_none());
+    }
+
+    /// The whole in-memory load from the cache equals the parse: every row,
+    /// the releases, the source ids and the resolved dependency edges.
+    #[test]
+    fn a_cached_load_equals_the_parsed_load_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        for (path, schema) in fixtures(dir.path()) {
+            let capacity = || CapacityLimit::parse(Some(2)).unwrap();
+            let [parsed, _, reader] = frontends(&path, &schema, &cache_dir, capacity);
+            let n = parsed.expected_count();
+            assert_eq!(reader.expected_count(), n);
+            for index in 0..n {
+                assert_eq!(
+                    *reader.scheduled_requests.get(index),
+                    *parsed.scheduled_requests.get(index),
+                    "{} row {index}",
+                    path.display()
+                );
+                let id = RequestId(index as u32);
+                assert_eq!(
+                    reader.source_identities.request_source_id(id),
+                    parsed.source_identities.request_source_id(id)
+                );
+            }
+            assert_eq!(reader.releases, parsed.releases);
+            for session in 0..parsed.source_identities.session_source_ids().len() as u32 {
+                assert_eq!(
+                    reader.source_identities.session_source_id(session),
+                    parsed.source_identities.session_source_id(session)
+                );
+            }
+            // Resolved edges, from each load's own declared dependencies and ids.
+            let cached = reader.cached.as_ref().unwrap();
+            let declared_cached: Vec<_> = (0..n).map(|i| cached.declared_dependency(i)).collect();
+            let ids_cached: Vec<&str> = (0..n).map(|i| cached.request_source_id(i)).collect();
+            let rows = parsed.scheduled_requests.parsed();
+            let declared_parsed: Vec<_> = rows.iter().map(|row| row.dependency.clone()).collect();
+            let ids_parsed: Vec<&str> = parsed
+                .source_identities
+                .request_source_ids()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                super::super::dependency::ReleaseDependencies::resolve(
+                    &reader.releases,
+                    &declared_cached,
+                    &ids_cached
+                )
+                .unwrap(),
+                super::super::dependency::ReleaseDependencies::resolve(
+                    &parsed.releases,
+                    &declared_parsed,
+                    &ids_parsed
+                )
+                .unwrap(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    /// A cache that fails any check is ignored and rebuilt, never fatal.
+    #[test]
+    fn a_corrupt_cache_is_rebuilt_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let (path, schema) = dependency_tree(dir.path());
+        let files = vec![path.clone()];
+        let policy = Policy::On {
+            dir: Some(cache_dir.clone()),
+            rebuild: false,
+        };
+        let load = || {
+            load_text(
+                &files,
+                &schema,
+                ArrivalSchedule::saturated(),
+                CapacityLimit::parse(None).unwrap(),
+                &policy,
+            )
+            .unwrap()
+        };
+        let expected = load_typed(
+            &files,
+            &schema,
+            ArrivalSchedule::saturated(),
+            CapacityLimit::parse(None).unwrap(),
+        )
+        .unwrap()
+        .plan_rows();
+        load();
+        let key_ = key(&files, &schema).unwrap();
+        let cache = path_for(&files, &key_, Some(&cache_dir));
+        let pristine = std::fs::read(&cache).unwrap();
+        let off_rows = u64_at(&pristine, 32) as usize;
+        let off_deps = u64_at(&pristine, 64) as usize;
+        let corruptions: Vec<Box<dyn Fn(&mut Vec<u8>)>> = vec![
+            // A record's session kind out of range.
+            Box::new(move |bytes| bytes[off_rows + 80] = 0b110),
+            // A record naming a profile that does not exist.
+            Box::new(move |bytes| {
+                bytes[off_rows + 72..off_rows + 76].copy_from_slice(&7u32.to_le_bytes())
+            }),
+            // Section offsets pointing anywhere.
+            Box::new(|bytes| bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes())),
+            Box::new(|bytes| bytes[56..64].copy_from_slice(&3u64.to_le_bytes())),
+            // A dependency entry cut short.
+            Box::new(move |bytes| {
+                bytes[off_deps + 16..off_deps + 24].copy_from_slice(&1u64.to_le_bytes())
+            }),
+            // A string table's count larger than the file.
+            Box::new(|bytes| {
+                let at = u64_at(bytes, 40) as usize;
+                bytes[at..at + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+            }),
+        ];
+        for (case, corrupt) in corruptions.iter().enumerate() {
+            let mut bytes = pristine.clone();
+            corrupt(&mut bytes);
+            std::fs::write(&cache, &bytes).unwrap();
+            assert!(
+                CachedTrace::open(&cache, &key_).map_or(true, |opened| opened.is_none()),
+                "case {case} was accepted"
+            );
+            let frontend = load();
+            assert!(
+                frontend.cached.is_none(),
+                "case {case} rebuilt from the parse"
+            );
+            assert_eq!(frontend.plan_rows(), expected, "case {case}");
+            // ...and the rebuilt file is whole again.
+            assert_eq!(std::fs::read(&cache).unwrap(), pristine, "case {case}");
+        }
+    }
+
+    #[test]
+    fn the_key_carries_the_layout_fingerprint_and_clear_removes_every_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, schema) = tagged_sessions(dir.path());
+        let files = vec![path];
+        let key_ = key(&files, &schema).unwrap();
+        assert!(key_.contains(&format!("layout {:016x}", layout_fingerprint())));
+        let (rows, ids) =
+            super::super::parse_rows::<TextGenerationDefinition>(&files, &schema).unwrap();
+        let cache = path_for(&files, &key_, None);
+        write(&cache, &key_, &rows, &ids).unwrap();
+        // A cache left by an older layout of the same trace.
+        let old = path_for(&files, "an older key", None);
+        std::fs::copy(&cache, &old).unwrap();
+        let unrelated = cache.with_file_name("other.0123456789abcdef.vstc");
+        std::fs::copy(&cache, &unrelated).unwrap();
+        let mut removed = clear(&cache).unwrap();
+        removed.sort();
+        let mut expected = vec![cache.clone(), old];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(unrelated.exists());
     }
 
     #[test]
