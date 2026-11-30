@@ -163,6 +163,66 @@ pub struct HisparseConfig {
     pub prefetch_hidden: Option<f64>,
     /// How prefill chunks read a host-resident prefix.
     pub prefill: HisparsePrefill,
+    /// Measured decode kernel cost (`hisparse_kernel_model`); `Some` prices a
+    /// rank's decode misses with it instead of `bytes / h2d_gb_per_s`.
+    pub kernel_model: Option<KernelModel>,
+}
+
+/// Exposed decode cost of a measured HiSparse kernel per rank-step, in us:
+/// `anchors * (const + per_request * R + per_miss_row * R m) + follower_alpha *
+/// max(0, R m - follower_knee)`, with `R` the rank's offloaded decode requests
+/// and `R m` their misses per layer summed (one 78-layer step; fitted from the
+/// frozen evaluator, `tools/hisparse-real/eval`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelModel {
+    pub source: String,
+    pub anchors: f64,
+    pub anchor_const_us: f64,
+    pub anchor_per_request_us: f64,
+    pub anchor_per_miss_row_us: f64,
+    pub follower_alpha_us: f64,
+    pub follower_knee: f64,
+}
+
+impl KernelModel {
+    /// Load `path` (the evaluator's `costmodel_*.json`) at the `by_buffer`
+    /// entry closest to `buffer_tokens`.
+    pub fn load(path: &str, buffer_tokens: u32) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading hisparse kernel model {path}: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("parsing hisparse kernel model {path}: {e}"))?;
+        let by = v["by_buffer"].as_object().ok_or(format!("{path}: no by_buffer"))?;
+        let (key, e) = by
+            .iter()
+            .min_by_key(|(k, _)| k.parse::<i64>().map_or(i64::MAX, |b| (b - i64::from(buffer_tokens)).abs()))
+            .ok_or(format!("{path}: empty by_buffer"))?;
+        let f = |x: &serde_json::Value, what: &str| {
+            x.as_f64().ok_or(format!("{path}: by_buffer.{key}: missing {what}"))
+        };
+        Ok(Self {
+            source: format!("{} [B={key}]", v["candidate"].as_str().unwrap_or(path)),
+            anchors: v["anchors"].as_f64().unwrap_or(21.0),
+            anchor_const_us: f(&e["anchor"]["const"], "anchor.const")?,
+            anchor_per_request_us: f(&e["anchor"]["per_request"], "anchor.per_request")?,
+            anchor_per_miss_row_us: f(&e["anchor"]["per_miss_row"], "anchor.per_miss_row")?,
+            follower_alpha_us: f(&e["follower"]["alpha_us_per_Rm"], "follower.alpha_us_per_Rm")?,
+            follower_knee: f(&e["follower"]["knee_Rm"], "follower.knee_Rm")?,
+        })
+    }
+
+    /// Exposed ms for `requests` offloaded decode requests with `rm` misses per
+    /// layer summed over them.
+    pub fn exposed_ms(&self, requests: u32, rm: f64) -> f64 {
+        if requests == 0 {
+            return 0.0;
+        }
+        let r = f64::from(requests);
+        let anchor = self.anchors
+            * (self.anchor_const_us + self.anchor_per_request_us * r + self.anchor_per_miss_row_us * rm);
+        let follower = self.follower_alpha_us * (rm - self.follower_knee).max(0.0);
+        (anchor + follower) * 1e-3
+    }
 }
 
 impl Default for HisparseConfig {
@@ -178,6 +238,7 @@ impl Default for HisparseConfig {
             miss_table: None,
             prefetch_hidden: None,
             prefill: HisparsePrefill::None,
+            kernel_model: None,
         }
     }
 }
@@ -484,7 +545,19 @@ impl HisparseConfig {
             Some(_) => exposed_misses * latent_bytes_per_layer_token as f64 * f64::from(layers),
             None => self.exposed_io_fraction * step.io_bytes,
         };
-        step.exposed_ms = exposed_bytes / (self.h2d_gb_per_s * 1e9) * 1e3;
+        step.exposed_ms = match &self.kernel_model {
+            None => exposed_bytes / (self.h2d_gb_per_s * 1e9) * 1e3,
+            Some(km) => {
+                // Decode misses through the measured kernel; prefill misses keep
+                // the bandwidth pricing (the kernel model is decode-only).
+                let decode_rm = step.misses_per_layer - step.prefill_misses_per_layer;
+                let prefill_bytes = step.prefill_misses_per_layer
+                    * latent_bytes_per_layer_token as f64
+                    * f64::from(layers);
+                km.exposed_ms(step.offloaded_requests, decode_rm)
+                    + self.exposed_io_fraction * prefill_bytes / (self.h2d_gb_per_s * 1e9) * 1e3
+            }
+        };
         step
     }
 
@@ -499,7 +572,7 @@ impl HisparseConfig {
             "exposed_io_fraction": self.exposed_io_fraction,
             "intra_step_overlap": self.intra_step_overlap,
         });
-        let label = match &self.miss_table {
+        let mut label = match &self.miss_table {
             None => format!(
                 "hisparse host->device miss copy [analytic; B={} k={}; {}x exposed at {} GB/s; \
                  Max over DP ranks]",
@@ -519,6 +592,10 @@ impl HisparseConfig {
                 )
             }
         };
+        if let Some(km) = &self.kernel_model {
+            config["kernel_model"] = serde_json::json!(km.source);
+            label = format!("{label} [decode priced by measured kernel: {}]", km.source);
+        }
         CostNode::Labeled {
             label,
             child: Box::new(CostNode::Max {
@@ -691,6 +768,29 @@ mod tests {
                 prefetchable_fraction: vec![vec![0.7, 0.7], vec![0.7, 0.8]],
             }],
         }
+    }
+
+    #[test]
+    fn the_kernel_model_prices_decode_misses_and_keeps_prefill_on_bandwidth() {
+        let km = KernelModel {
+            source: "t".into(),
+            anchors: 21.0,
+            anchor_const_us: 8.0,
+            anchor_per_request_us: 0.18,
+            anchor_per_miss_row_us: 0.0129,
+            follower_alpha_us: 1.09,
+            follower_knee: 1800.0,
+        };
+        // R16 m50: 21*(8 + 2.88 + 0.0129*800) us, follower hidden.
+        assert!(close(km.exposed_ms(16, 800.0), 21.0 * (8.0 + 2.88 + 0.0129 * 800.0) * 1e-3));
+        // R16 m150: R m = 2400 is past the knee.
+        let want = 21.0 * (8.0 + 2.88 + 0.0129 * 2400.0) * 1e-3 + 1.09 * 600.0 * 1e-3;
+        assert!(close(km.exposed_ms(16, 2400.0), want));
+        assert_eq!(km.exposed_ms(0, 0.0), 0.0);
+        let config = HisparseConfig { kernel_model: Some(km.clone()), ..with_table(None) };
+        let step = config.rank_step(&[100_000; 16], 8, &[], 576, 78);
+        let rm = step.misses_per_layer - step.prefill_misses_per_layer;
+        assert!(close(step.exposed_ms, km.exposed_ms(16, rm)));
     }
 
     fn with_table(prefetch_hidden: Option<f64>) -> HisparseConfig {

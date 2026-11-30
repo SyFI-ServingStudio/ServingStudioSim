@@ -1171,6 +1171,12 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefetch_hidden: Option<f64>,
+        /// Measured decode kernel cost model (JSON, the HiSparse evaluator's
+        /// `costmodel_*.json`); replaces `bytes / hisparse_h2d_gb_per_s` for
+        /// decode misses. Absent: the bandwidth model.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_kernel_model: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none`
         /// (default), `union` or `load_once` (`arch::hisparse::HisparsePrefill`).
         #[serde(default)]
@@ -1313,6 +1319,12 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_prefetch_hidden: Option<f64>,
+        /// Measured decode kernel cost model (JSON, the HiSparse evaluator's
+        /// `costmodel_*.json`); replaces `bytes / hisparse_h2d_gb_per_s` for
+        /// decode misses. Absent: the bandwidth model.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_kernel_model: Option<String>,
         /// How a prefill chunk reads a host-resident prefix: `none`
         /// (default), `union` or `load_once` (`arch::hisparse::HisparsePrefill`).
         #[serde(default)]
@@ -2405,6 +2417,7 @@ impl IterArchSel {
             hisparse_intra_step_overlap,
             hisparse_miss_table,
             hisparse_prefetch_hidden,
+            hisparse_kernel_model,
             hisparse_prefill,
             hisparse_prefill_union_factor,
             ..
@@ -2419,6 +2432,7 @@ impl IterArchSel {
             hisparse_intra_step_overlap,
             hisparse_miss_table,
             hisparse_prefetch_hidden,
+            hisparse_kernel_model,
             hisparse_prefill,
             hisparse_prefill_union_factor,
             ..
@@ -2448,6 +2462,10 @@ impl IterArchSel {
             intra_step_overlap: hisparse_intra_step_overlap.unwrap_or(defaults.intra_step_overlap),
             miss_table,
             prefetch_hidden: *hisparse_prefetch_hidden,
+            kernel_model: match hisparse_kernel_model {
+                None => None,
+                Some(path) => Some(crate::arch::hisparse::KernelModel::load(path, buffer_tokens)?),
+            },
             prefill: crate::arch::hisparse::HisparsePrefill::parse(
                 hisparse_prefill.as_deref(),
                 *hisparse_prefill_union_factor,
