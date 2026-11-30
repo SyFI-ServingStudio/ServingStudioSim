@@ -65,6 +65,13 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorkletConfig {
     /// experts; with the placement it sets every rank's rows in that layer.
     pub layer_demands: Vec<ExpertDemand>,
     pub placement: SlotPlacement,
+    /// Price the group kernel at the mean of the ranks' scheduled token counts
+    /// instead of the busiest rank's rows. vLLM's `DeepGemmMegaMoEExperts` skips padding
+    /// rows (`VLLM_MOE_SKIP_PADDING`, on by default), so every rank's slots
+    /// see the group's real rows, about `top_k / num_experts` of the total
+    /// each; the profile's per-rank count is uniform, so the mean carries the
+    /// same total. DeepInfer routes its padding, so it prices the busiest.
+    pub price_mean_rank: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -176,10 +183,11 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
         CostNode::Labeled {
             label: format!(
                 "{} exchange [DeepGEMM mega MoE over EP{}: dispatch, {} physical expert slots, \
-                 fused shared expert, combine; busiest rank]",
+                 fused shared expert, combine; {} rank]",
                 self.name,
                 self.resolved.raw_cfg.ep_size,
-                self.resolved.raw_cfg.num_physical_experts
+                self.resolved.raw_cfg.num_physical_experts,
+                if self.resolved.raw_cfg.price_mean_rank { "mean" } else { "busiest" }
             ),
             child: Box::new(self.mega_moe.compile(b)),
         }
@@ -198,21 +206,58 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
     }
 
     pub fn eval_exchange(&self, input: &DeepseekV41MoeFfnDpEpWorkletInput, ev: &mut Evaluator) {
-        // Every rank's rows enter the kernel (padding included: DeepInfer
-        // routes them like any other); the group waits for the busiest.
-        let busiest = input
-            .ranks
-            .iter()
-            .map(|rank| rank.num_tokens)
-            .max()
-            .unwrap_or(0);
-        let group = MegaMoeKernelInput {
-            num_tokens: busiest,
-        };
-        if busiest == 0 {
+        // DeepInfer: every rank's rows enter the kernel (padding included,
+        // routed like any other) and the group waits for the busiest. vLLM:
+        // the scheduled rows only, spread over every rank's slots.
+        let tokens = group_tokens(&input.ranks, self.resolved.raw_cfg.price_mean_rank);
+        let group = MegaMoeKernelInput { num_tokens: tokens };
+        if tokens == 0 {
             self.mega_moe.eval_zero(&group, ev);
         } else {
             self.mega_moe.eval(&group, ev);
         }
+    }
+}
+
+/// The per-rank token count the group kernel is priced at: the busiest
+/// rank's rows, or with `mean` the mean of the scheduled rows (padding is
+/// skipped), at least one row when any rank launches.
+fn group_tokens(ranks: &[DeepseekV41MoeFfnDpRankInput], mean: bool) -> u32 {
+    if !mean {
+        return ranks.iter().map(|rank| rank.num_tokens).max().unwrap_or(0);
+    }
+    let n = ranks.len().max(1) as u64;
+    let total: u64 = ranks.iter().map(|rank| rank.scheduled_tokens as u64).sum();
+    let launched = ranks.iter().any(|rank| rank.num_tokens > 0);
+    (total.div_ceil(n) as u32).max(u32::from(launched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rank(num_tokens: u32, scheduled_tokens: u32) -> DeepseekV41MoeFfnDpRankInput {
+        DeepseekV41MoeFfnDpRankInput {
+            num_tokens,
+            scheduled_tokens,
+            mhc_overlap: false,
+        }
+    }
+
+    /// Catches vLLM's mega MoE priced at the busiest rank, or with its
+    /// padding rows counted.
+    #[test]
+    fn the_mean_rank_counts_scheduled_rows_and_the_busiest_counts_padded_rows() {
+        let ranks = [rank(65536, 65536), rank(1024, 1000), rank(8, 3), rank(8, 0)];
+        assert_eq!(group_tokens(&ranks, false), 65536);
+        // (65536 + 1000 + 3 + 0) / 4, rounded up.
+        assert_eq!(group_tokens(&ranks, true), 16635);
+    }
+
+    #[test]
+    fn a_dummy_step_launches_one_row_and_an_empty_one_none() {
+        assert_eq!(group_tokens(&[rank(1, 0), rank(1, 0)], true), 1);
+        assert_eq!(group_tokens(&[rank(0, 0), rank(0, 0)], true), 0);
+        assert_eq!(group_tokens(&[], true), 0);
     }
 }

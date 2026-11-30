@@ -1102,6 +1102,9 @@ impl Deployment for UnifiedDeployment {
                 sampler_top_p,
                 sampler_top_k,
                 sampler_top_logprobs,
+                moe_backend,
+                mega_moe_redundant_experts,
+                mega_moe_draft_redundant_experts,
                 ..
             } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
@@ -1131,6 +1134,12 @@ impl Deployment for UnifiedDeployment {
                             top_k: *sampler_top_k,
                             top_logprobs: *sampler_top_logprobs,
                         },
+                    )?,
+                    crate::arch::config::deepseek_v41_vllm_mega_moe(
+                        *moe_backend,
+                        *engine,
+                        *mega_moe_redundant_experts,
+                        *mega_moe_draft_redundant_experts,
                     )?,
                     *engram_fetch,
                     &gpu_name,

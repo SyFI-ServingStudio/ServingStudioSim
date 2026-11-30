@@ -1162,6 +1162,7 @@ pub fn deepseek_v41_vllm_dp_attn_ep_moe(
         cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
         deepinfer,
         dp_size,
+        vllm_mega_moe: None,
     };
     let source = ExpertDemandSource {
         kind: routing_kind,
@@ -1280,6 +1281,7 @@ pub fn deepseek_v41_vllm_dp_attn_ep_moe_dspark(
         deepseek_v41_vllm_dp_attn_ep_moe::DeepInferEngine,
         deepseek_v41_vllm_dp_attn_ep_moe_dspark::DflashDeepInfer,
     )>,
+    vllm_mega_moe: Option<deepseek_v41_vllm_dp_attn_ep_moe::VllmMegaMoe>,
     engram_fetch: EngramFetch,
     gpu: &str,
     name: &str,
@@ -1300,6 +1302,7 @@ pub fn deepseek_v41_vllm_dp_attn_ep_moe_dspark(
         cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
         deepinfer: deepinfer.map(|(engine, _)| engine),
         dp_size: deepseek_v41_vllm_dp_attn_ep_moe::DP_SIZE,
+        vllm_mega_moe,
     };
     let ep_size = deepseek_v41_vllm_dp_attn_ep_moe::DP_SIZE as u16;
     let (target_demand, draft_demand) = dspark_demands(
@@ -3406,6 +3409,9 @@ pub fn build_speculative_iter_model(
             sampler_top_p,
             sampler_top_k,
             sampler_top_logprobs,
+            moe_backend,
+            mega_moe_redundant_experts,
+            mega_moe_draft_redundant_experts,
         } => Ok((
             Box::new(deepseek_v41_vllm_dp_attn_ep_moe_dspark(
                 model,
@@ -3433,6 +3439,12 @@ pub fn build_speculative_iter_model(
                         top_k: *sampler_top_k,
                         top_logprobs: *sampler_top_logprobs,
                     },
+                )?,
+                super::config::deepseek_v41_vllm_mega_moe(
+                    *moe_backend,
+                    *engine,
+                    *mega_moe_redundant_experts,
+                    *mega_moe_draft_redundant_experts,
                 )?,
                 *engram_fetch,
                 gpu,

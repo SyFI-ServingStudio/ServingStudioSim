@@ -109,6 +109,51 @@ fn default_decoder_swa_bounded_replay() -> bool {
 /// [`DeepseekV41Engine`]).
 const DEEPSEEK_V41_ENGINES: [&str; 2] = ["vllm", "deepinfer"];
 
+/// The `moe_backend` choices of `deepseek_v41_vllm_dp_attn_ep_moe_dspark`
+/// (mirror of [`DeepseekV41MoeBackend`]).
+const DEEPSEEK_V41_MOE_BACKENDS: [&str; 2] = ["flashinfer_trtllm", "deep_gemm_mega_moe"];
+
+/// The vLLM fork's `--kernel-config moe_backend` on the DP/EP arch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepseekV41MoeBackend {
+    /// All-gatherv, FlashInfer TRT-LLM MXFP4 MoE, reduce-scatterv.
+    #[default]
+    FlashinferTrtllm,
+    /// DeepGEMM MegaMoE ([`super::deepseek_v41_vllm_dp_attn_ep_moe::VllmMegaMoe`]).
+    DeepGemmMegaMoe,
+}
+
+/// The vLLM mega MoE option, `None` under the default backend; its fields
+/// set under the default backend or under DeepInfer are an error.
+pub fn deepseek_v41_vllm_mega_moe(
+    backend: DeepseekV41MoeBackend,
+    engine: DeepseekV41Engine,
+    num_redundant_experts: u32,
+    draft_num_redundant_experts: u32,
+) -> anyhow::Result<Option<super::deepseek_v41_vllm_dp_attn_ep_moe::VllmMegaMoe>> {
+    match backend {
+        DeepseekV41MoeBackend::FlashinferTrtllm => {
+            anyhow::ensure!(
+                num_redundant_experts == 0 && draft_num_redundant_experts == 0,
+                "mega_moe_redundant_experts and mega_moe_draft_redundant_experts need \
+                 moe_backend: deep_gemm_mega_moe"
+            );
+            Ok(None)
+        }
+        DeepseekV41MoeBackend::DeepGemmMegaMoe => {
+            anyhow::ensure!(
+                engine == DeepseekV41Engine::Vllm,
+                "moe_backend is a vLLM option; DeepInfer always runs the mega MoE"
+            );
+            Ok(Some(super::deepseek_v41_vllm_dp_attn_ep_moe::VllmMegaMoe {
+                num_redundant_experts,
+                draft_num_redundant_experts,
+            }))
+        }
+    }
+}
+
 /// Which engine's kernels `deepseek_v41_vllm_dp_attn_ep_moe` composes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1007,6 +1052,22 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(default = 0, cache_key)]
         sampler_top_logprobs: u32,
+        /// vLLM only: `--kernel-config '{"moe_backend": ...}'`.
+        /// `flashinfer_trtllm` is the all-gatherv / TRT-LLM MXFP4 MoE /
+        /// reduce-scatterv exchange; `deep_gemm_mega_moe` is DeepGEMM's fused
+        /// dispatch + experts + shared expert + combine (`VllmMegaMoe`).
+        #[serde(default)]
+        #[param(string, default = "flashinfer_trtllm", choices = DEEPSEEK_V41_MOE_BACKENDS, cache_key)]
+        moe_backend: DeepseekV41MoeBackend,
+        /// `moe_backend: deep_gemm_mega_moe` only: EPLB redundant slots on the
+        /// target MoE (0 = no EPLB, contiguous experts).
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        mega_moe_redundant_experts: u32,
+        /// `moe_backend: deep_gemm_mega_moe` only: the same on the draft MoE.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        mega_moe_draft_redundant_experts: u32,
     },
     /// GLM-5.2's aligned vLLM execution graph with local TP1 attention and
     /// expert parallelism across the replica.

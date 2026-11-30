@@ -121,6 +121,29 @@ pub struct DeepseekV41VllmDpParallel {
     pub deepinfer: Option<DeepInferEngine>,
     /// DP ranks of one replica, which are also its EP group.
     pub dp_size: u32,
+    /// `Some`: the vLLM fork's `--kernel-config '{"moe_backend":
+    /// "deep_gemm_mega_moe"}'` (vLLM only; [`VllmMegaMoe`]).
+    pub vllm_mega_moe: Option<VllmMegaMoe>,
+}
+
+/// The vLLM fork's DeepGEMM MegaMoE backend
+/// (`fused_moe/deep_gemm_mega_moe.py`, `DeepGemmMegaMoEExperts`): on SM100
+/// every MoE layer routes with DeepGEMM's `bf16_mega_gate`
+/// (`deepseek_v4/nvidia/model.py` `_use_mega_gate`) and runs one
+/// `fp8_fp4_mega_moe` launch for the EP dispatch, the routed experts, the
+/// fused shared expert and the combine, so there is no NCCL all-gatherv,
+/// reduce-scatterv, separate shared expert or residual add. The FFN is the
+/// mega MoE worklet DeepInfer uses, priced at the mean rank (vLLM skips
+/// padding rows); the rest of the layer keeps vLLM's kernels. Not modeled:
+/// `prepare_megamoe_inputs`' MXFP8 quantize into the symmetric buffer (the
+/// DeepInfer entry `mega_mhc` writes that layout directly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VllmMegaMoe {
+    /// EPLB redundant slots on the target MoE (`--eplb-config
+    /// num_redundant_experts`; 0 = contiguous placement, no EPLB).
+    pub num_redundant_experts: u32,
+    /// The same for the DSpark draft MoE.
+    pub draft_num_redundant_experts: u32,
 }
 
 /// DeepInfer (deepseek-ai/DeepInfer a679bb8) on the DP4/EP4 skeleton: the MoE
@@ -426,7 +449,22 @@ pub fn build_configs(
             model.num_experts
         )));
     }
-    if parallel.deepinfer.is_some() {
+    if let Some(mega) = &parallel.vllm_mega_moe {
+        if parallel.deepinfer.is_some() {
+            return Err(fit_failed(
+                "moe_backend: deep_gemm_mega_moe is a vLLM option; DeepInfer always runs the mega MoE",
+            ));
+        }
+        let slots = model.num_experts + mega.num_redundant_experts;
+        if slots % dp_size != 0 {
+            return Err(fit_failed(format!(
+                "{slots} physical expert slots ({} experts + {} redundant) must split over \
+                 {dp_size} EP ranks",
+                model.num_experts, mega.num_redundant_experts
+            )));
+        }
+    }
+    if parallel.deepinfer.is_some() || parallel.vllm_mega_moe.is_some() {
         // The mega MoE prices each layer from its own routes.
         for layer in 0..model.num_layers {
             demand
@@ -467,6 +505,16 @@ pub fn build_configs(
             layer.mega = Some(
                 mega_ffn_config(&layer.ffn, &layer.layers, engine, max_rank_tokens)
                     .expect("every layer's demand was checked above"),
+            );
+        } else if let Some(mega) = &parallel.vllm_mega_moe {
+            layer.mega = Some(
+                vllm_mega_ffn_config(
+                    &layer.ffn,
+                    &layer.layers,
+                    mega.num_redundant_experts,
+                    max_rank_tokens,
+                )
+                .expect("every layer's demand was checked above"),
             );
         }
         layer
@@ -678,6 +726,31 @@ pub(crate) fn deepinfer_backends(
     }
 }
 
+/// The vLLM fork's mega MoE FFN ([`VllmMegaMoe`]) from the vLLM FFN's
+/// geometry: contiguous slots without redundancy, EPLB over
+/// `num_redundant_experts` extra slots otherwise; priced at the mean rank.
+pub(crate) fn vllm_mega_ffn_config(
+    vllm: &DeepseekV41MoeFfnDpEpWorkletConfig,
+    layers: &[u32],
+    num_redundant_experts: u32,
+    max_rank_tokens: u32,
+) -> std::result::Result<DeepseekV41MegaMoeFfnDpEpWorkletConfig, BuildError> {
+    let engine = DeepInferEngine {
+        num_redundant_experts,
+        yoco_keep_tokens: None,
+        engram_fetch: true,
+        force_load_balance: false,
+        prefill_chunk_tokens: None,
+        max_num_seqs: 0,
+    };
+    let mut cfg = mega_ffn_config(vllm, layers, &engine, max_rank_tokens)?;
+    if num_redundant_experts == 0 {
+        cfg.placement = SlotPlacement::Contiguous;
+    }
+    cfg.price_mean_rank = true;
+    Ok(cfg)
+}
+
 /// DeepInfer's FFN from the vLLM FFN's geometry: the mega MoE over the
 /// logical experts plus the EPLB redundant slots.
 pub(crate) fn mega_ffn_config(
@@ -732,6 +805,7 @@ pub(crate) fn mega_ffn_config(
                 num_redundant: engine.num_redundant_experts,
             }
         },
+        price_mean_rank: false,
     })
 }
 
@@ -1803,6 +1877,7 @@ mod tests {
             cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
             deepinfer: None,
             dp_size: DP_SIZE,
+            vllm_mega_moe: None,
         }
     }
 
@@ -1911,6 +1986,83 @@ mod tests {
             max_num_seqs: 256,
         });
         assert!(build_configs(&cfg(), &p, &uniform_demand()).is_err());
+    }
+
+    /// Catches the vLLM mega MoE keeping the NCCL exchange, taking DeepInfer's
+    /// linears with it, pricing the busiest rank, or placing without EPLB as
+    /// if it had redundant slots.
+    #[test]
+    fn vllm_mega_moe_swaps_only_the_ffn_exchange() {
+        let mut p = parallel();
+        p.vllm_mega_moe = Some(VllmMegaMoe {
+            num_redundant_experts: 0,
+            draft_num_redundant_experts: 0,
+        });
+        let configs = build_configs(&cfg(), &p, &uniform_demand()).unwrap();
+        let plain = build_configs(&cfg(), &parallel(), &uniform_demand()).unwrap();
+        assert!(configs.engram_prefetch.is_some());
+        for (body, plain) in configs
+            .bodies
+            .iter()
+            .chain([&configs.layer0])
+            .zip(plain.bodies.iter().chain([&plain.layer0]))
+        {
+            let mega = body.mega.as_ref().unwrap();
+            assert_eq!((mega.num_physical_experts, mega.num_shared_experts), (384, 1));
+            assert_eq!(mega.placement, SlotPlacement::Contiguous);
+            assert!(mega.price_mean_rank);
+            assert_eq!(body.attention.gemm_backends, plain.attention.gemm_backends);
+            assert_eq!(body.attention.mega_attn_backends, plain.attention.mega_attn_backends);
+        }
+        p.vllm_mega_moe = Some(VllmMegaMoe {
+            num_redundant_experts: 32,
+            draft_num_redundant_experts: 0,
+        });
+        let configs = build_configs(&cfg(), &p, &uniform_demand()).unwrap();
+        let mega = configs.layer0.mega.as_ref().unwrap();
+        assert_eq!(mega.num_physical_experts, 416);
+        assert_eq!(mega.placement, SlotPlacement::Eplb { num_redundant: 32 });
+        // 384 + 30 slots do not split over 4 ranks.
+        p.vllm_mega_moe = Some(VllmMegaMoe {
+            num_redundant_experts: 30,
+            draft_num_redundant_experts: 0,
+        });
+        assert!(build_configs(&cfg(), &p, &uniform_demand()).is_err());
+        // DeepInfer always runs the mega MoE; the vLLM option is refused there.
+        p.vllm_mega_moe = Some(VllmMegaMoe {
+            num_redundant_experts: 0,
+            draft_num_redundant_experts: 0,
+        });
+        p.deepinfer = Some(DeepInferEngine {
+            num_redundant_experts: 0,
+            yoco_keep_tokens: None,
+            engram_fetch: true,
+            force_load_balance: false,
+            prefill_chunk_tokens: None,
+            max_num_seqs: 256,
+        });
+        assert!(build_configs(&cfg(), &p, &uniform_demand()).is_err());
+    }
+
+    #[test]
+    fn vllm_mega_moe_has_no_nccl_exchange_in_the_cost_tree() {
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let mut p = parallel();
+        p.vllm_mega_moe = Some(VllmMegaMoe {
+            num_redundant_experts: 0,
+            draft_num_redundant_experts: 0,
+        });
+        let configs = build_configs(&cfg(), &p, &uniform_demand()).unwrap();
+        let model = build("dp".into(), resolve_configs(&configs), &bridge).unwrap();
+        let manifest = model.cost_tree().manifest();
+        let names: Vec<&str> = manifest.slots.iter().map(|s| s.name.as_str()).collect();
+        let count = |suffix: &str| names.iter().filter(|n| n.contains(suffix)).count();
+        assert_eq!(count(".routed.dispatch_all_gather"), 0);
+        assert_eq!(count(".routed.combine_reduce_scatter"), 0);
+        assert_eq!(count(".routed.fused_moe"), 0);
+        assert!(count(".routed.mega_moe") > 0);
+        assert_eq!(count(".routed.mega_gate"), 40);
     }
 
     /// Catches the sparse candidate schedule priced on every consumer (they
