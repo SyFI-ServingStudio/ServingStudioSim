@@ -119,7 +119,8 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     let admission = match chunk_end_alignment {
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
-    };
+    }
+    .with_prefill_schedule_interval(config.prefill_schedule_interval);
 
     IterBatchWorker::from_components(
         essentials.context,

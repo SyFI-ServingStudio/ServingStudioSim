@@ -685,6 +685,127 @@ mod tests {
         );
     }
 
+    // ---- prefill schedule interval (vLLM --prefill-schedule-interval) ------
+
+    fn interval_worker(store: SharedRequests, max_batch_tokens: u32) -> ChunkedPrefillWorker<FakeModel> {
+        chunked_worker_with(
+            store,
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(max_batch_tokens),
+                prefill_schedule_interval: 4,
+                ..WorkerConfig::default()
+            },
+        )
+    }
+
+    /// Run one iteration at `ms` and return the single group's prefill chunks.
+    fn interval_step(worker: &mut ChunkedPrefillWorker<FakeModel>, ms: f64) -> Vec<(u32, u32)> {
+        let pairs = formed_chunk_pairs(worker, Time::from_ms(ms));
+        worker.admission.complete_iteration(
+            &mut worker.kv_store,
+            &worker.context,
+            &worker.batch_plan,
+            &mut Vec::new(),
+            Time::from_ms(ms + 1.0),
+        );
+        pairs.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_new_prompt_waits_for_the_next_prefill_step_while_a_decode_runs() {
+        let store = shared_with(&[(0, 10, 100), (1, 10, 2)]);
+        let mut worker = interval_worker(Rc::clone(&store), 64);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        // Steps 1-3 decode request 0 alone.
+        for ms in [1.0, 2.0, 3.0] {
+            assert_eq!(interval_step(&mut worker, ms), [], "step at {ms} ms");
+        }
+        assert_eq!(interval_step(&mut worker, 4.0), [(0, 10)]);
+    }
+
+    #[test]
+    fn with_nothing_decoding_a_prompt_is_not_throttled() {
+        let store = shared_with(&[(0, 10, 1), (1, 10, 1)]);
+        let mut worker = interval_worker(Rc::clone(&store), 64);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        // Request 0 finished at its first token: step 1 has no decode.
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(interval_step(&mut worker, 1.0), [(0, 10)]);
+    }
+
+    #[test]
+    fn a_waiting_request_lifts_the_throttle_and_a_started_prompt_is_throttled() {
+        let store = shared_with(&[(0, 10, 100), (1, 10, 100), (2, 10, 100)]);
+        // 11 tokens: one decode row plus one 10-token prompt fill a step.
+        let mut worker = interval_worker(Rc::clone(&store), 11);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        for ms in [1.0, 2.0, 3.0] {
+            assert_eq!(interval_step(&mut worker, ms), []);
+        }
+        // Step 4 admits request 1; request 2 is left waiting...
+        assert_eq!(interval_step(&mut worker, 4.0), [(0, 10)]);
+        // ...so step 5 is not throttled and starts it with what two decodes leave.
+        assert_eq!(interval_step(&mut worker, 5.0), [(0, 9)]);
+        // Nothing waits now: its last token waits for step 8.
+        for ms in [6.0, 7.0] {
+            assert_eq!(interval_step(&mut worker, ms), []);
+        }
+        assert_eq!(interval_step(&mut worker, 8.0), [(9, 1)]);
+    }
+
+    #[test]
+    fn a_dp_engine_restarts_the_prefill_cadence_after_going_idle() {
+        // Round-robin over two ranks: A -> 0, B -> 1, C -> 0, D -> 1.
+        let store = shared_with(&[(0, 10, 3), (1, 10, 100), (2, 10, 1), (3, 10, 2)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::with_dp_groups(1.0, 2),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                prefill_schedule_interval: 4,
+                dp_placement: DpPlacement::RoundRobin,
+                ..WorkerConfig::default()
+            },
+        );
+        let step = |worker: &mut ChunkedPrefillWorker<FakeModel>, ms: f64| {
+            let pairs = formed_chunk_pairs(worker, Time::from_ms(ms));
+            worker.admission.complete_iteration(
+                &mut worker.kv_store,
+                &worker.context,
+                &worker.batch_plan,
+                &mut Vec::new(),
+                Time::from_ms(ms + 1.0),
+            );
+            pairs
+        };
+        // First wave: A prefills, decodes twice and finishes; three steps ran.
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(step(&mut worker, 0.0), [vec![(0, 10)], vec![]]);
+        step(&mut worker, 1.0);
+        step(&mut worker, 2.0);
+        assert!(store.borrow()[RequestId(0)].lifecycle.completed);
+
+        // Second wave starts at step 0: B and C prefill at once.
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert_eq!(step(&mut worker, 10.0), [vec![(0, 10)], vec![(0, 10)]]);
+        // D lands on B's rank while B decodes: it waits for the wave's step 4,
+        // not the lifetime step 4 (which would be the very next step).
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(3)));
+        for ms in [11.0, 12.0, 13.0] {
+            assert_eq!(step(&mut worker, ms), [vec![], vec![]], "step at {ms} ms");
+        }
+        assert_eq!(step(&mut worker, 14.0), [vec![], vec![(0, 10)]]);
+    }
+
     /// Form one iteration at `now`; returns each DP group's prefill chunks.
     fn formed_chunk_pairs(
         worker: &mut ChunkedPrefillWorker<FakeModel>,
