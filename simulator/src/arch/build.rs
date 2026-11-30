@@ -3412,6 +3412,7 @@ pub fn build_speculative_iter_model(
             moe_backend,
             mega_moe_redundant_experts,
             mega_moe_draft_redundant_experts,
+            mega_moe_prefill_chunk_tokens,
         } => Ok((
             Box::new(deepseek_v41_vllm_dp_attn_ep_moe_dspark(
                 model,
@@ -3445,6 +3446,7 @@ pub fn build_speculative_iter_model(
                     *engine,
                     *mega_moe_redundant_experts,
                     *mega_moe_draft_redundant_experts,
+                    *mega_moe_prefill_chunk_tokens,
                 )?,
                 *engram_fetch,
                 gpu,

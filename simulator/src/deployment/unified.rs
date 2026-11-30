@@ -1105,6 +1105,7 @@ impl Deployment for UnifiedDeployment {
                 moe_backend,
                 mega_moe_redundant_experts,
                 mega_moe_draft_redundant_experts,
+            mega_moe_prefill_chunk_tokens,
                 ..
             } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
@@ -1140,6 +1141,7 @@ impl Deployment for UnifiedDeployment {
                         *engine,
                         *mega_moe_redundant_experts,
                         *mega_moe_draft_redundant_experts,
+                        *mega_moe_prefill_chunk_tokens,
                     )?,
                     *engram_fetch,
                     &gpu_name,

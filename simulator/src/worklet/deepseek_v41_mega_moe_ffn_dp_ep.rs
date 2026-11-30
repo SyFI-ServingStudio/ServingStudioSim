@@ -33,9 +33,12 @@ use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::{
-    MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaMhcKernel,
-    MegaMhcKernelConfig, MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput,
+    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MegaGateKernel,
+    MegaGateKernelConfig, MegaGateKernelInput, MegaMhcKernel, MegaMhcKernelConfig,
+    MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput, SingleGemmKernel,
+    SingleGemmKernelConfig, SingleGemmKernelInput,
 };
+use crate::timing::{LeafMetrics, Probe};
 use crate::timing::kernels::mega_mhc::SF_LAYOUT_MEGA_MOE;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
 
@@ -72,6 +75,20 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorkletConfig {
     /// each; the profile's per-rank count is uniform, so the mean carries the
     /// same total. DeepInfer routes its padding, so it prices the busiest.
     pub price_mean_rank: bool,
+    /// With `price_mean_rank`: the shared expert's kernels at TP1 (gate/up
+    /// GEMM, act-and-mul, down GEMM). The mega kernel runs the shared expert
+    /// on each rank's own tokens, so the busiest rank does more of it than the
+    /// mean the kernel is priced at; the excess, `k(busiest) - k(mean)` per
+    /// kernel, is charged after the kernel.
+    pub own_token_shared: Option<OwnTokenShared>,
+}
+
+/// The shared expert's kernel configs, for [`DeepseekV41MegaMoeFfnDpEpWorkletConfig::own_token_shared`].
+#[derive(Clone, Debug)]
+pub struct OwnTokenShared {
+    pub gate_up: SingleGemmKernelConfig,
+    pub act: ElementwiseKernelConfig,
+    pub down: SingleGemmKernelConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +105,8 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorklet {
     pub entry: Op<MegaMhcKernel>,
     pub gate: Op<MegaGateKernel>,
     pub mega_moe: MegaMoeLayersOp,
+    /// `Some` with [`OwnTokenShared`]: the busiest rank's excess shared expert.
+    pub excess_shared: Option<(Op<SingleGemmKernel>, Op<ElementwiseKernel>, Op<SingleGemmKernel>)>,
     resolved: DeepseekV41MegaMoeFfnDpEpWorkletResolved,
 }
 
@@ -168,6 +187,14 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
             entry: op!(MegaMhcKernel, r.entry, "entry.mega_mhc"),
             gate: op!(MegaGateKernel, r.gate, "routed.mega_gate"),
             mega_moe: MegaMoeLayersOp::build(format!("{name}.routed.mega_moe"), &r.mega_moe, bridge)?,
+            excess_shared: match &r.raw_cfg.own_token_shared {
+                Some(s) => Some((
+                    op!(SingleGemmKernel, s.gate_up.clone(), "routed.mega_moe.excess_shared.gate_up"),
+                    op!(ElementwiseKernel, s.act.clone(), "routed.mega_moe.excess_shared.act_and_mul"),
+                    op!(SingleGemmKernel, s.down.clone(), "routed.mega_moe.excess_shared.down"),
+                )),
+                None => None,
+            },
             name,
             resolved,
         })
@@ -189,7 +216,15 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                 self.resolved.raw_cfg.num_physical_experts,
                 if self.resolved.raw_cfg.price_mean_rank { "mean" } else { "busiest" }
             ),
-            child: Box::new(self.mega_moe.compile(b)),
+            child: Box::new(match &self.excess_shared {
+                Some((gate_up, act, down)) => CostNode::Sum(vec![
+                    self.mega_moe.compile(b),
+                    gate_up.compile(b),
+                    act.compile(b),
+                    down.compile(b),
+                ]),
+                None => self.mega_moe.compile(b),
+            }),
         }
     }
 
@@ -216,7 +251,45 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
         } else {
             self.mega_moe.eval(&group, ev);
         }
+        if let Some((gate_up, act, down)) = &self.excess_shared {
+            let busiest = input
+                .ranks
+                .iter()
+                .map(|rank| rank.scheduled_tokens)
+                .max()
+                .unwrap_or(0);
+            push_excess(gate_up, |m| SingleGemmKernelInput { m }, busiest, tokens, ev);
+            push_excess(act, |num_tokens| ElementwiseKernelInput { num_tokens }, busiest, tokens, ev);
+            push_excess(down, |m| SingleGemmKernelInput { m }, busiest, tokens, ev);
+        }
     }
+}
+
+/// One leaf holding `k(busiest) - k(priced)`: what the busiest rank's own
+/// tokens add over the count the group kernel was priced at (zero when they
+/// match).
+fn push_excess<K: Probe>(
+    op: &Op<K>,
+    input: impl Fn(u32) -> K::Input,
+    busiest: u32,
+    priced: u32,
+    ev: &mut Evaluator,
+) where
+    K::Input: Clone + Into<crate::timing::SlotInput>,
+{
+    if busiest <= priced {
+        eval_or_zero(op, input(priced.max(1)), true, ev);
+        return;
+    }
+    let hi = op.kernel.eval(&input(busiest));
+    let lo = if priced == 0 { LeafMetrics::ZERO } else { op.kernel.eval(&input(priced)) };
+    let mut d = hi;
+    d.m.time_ms = (hi.m.time_ms - lo.m.time_ms).max(0.0);
+    d.m.flops = (hi.m.flops - lo.m.flops).max(0.0);
+    d.m.bytes = (hi.m.bytes - lo.m.bytes).max(0.0);
+    d.m.energy_j = (hi.m.energy_j - lo.m.energy_j).max(0.0);
+    let logged = input(busiest - priced);
+    ev.push(d, || logged.into());
 }
 
 /// The per-rank token count the group kernel is priced at: the busiest
@@ -259,5 +332,30 @@ mod tests {
         assert_eq!(group_tokens(&[rank(1, 0), rank(1, 0)], true), 1);
         assert_eq!(group_tokens(&[rank(0, 0), rank(0, 0)], true), 0);
         assert_eq!(group_tokens(&[], true), 0);
+    }
+
+    struct Linear;
+    impl Probe for Linear {
+        type Input = SingleGemmKernelInput;
+        fn kind(&self) -> &'static str { "single_gemm" }
+        fn describe_config(&self) -> serde_json::Value { serde_json::Value::Null }
+        fn eval(&self, input: &SingleGemmKernelInput) -> LeafMetrics {
+            let mut m = LeafMetrics::ZERO;
+            m.m.time_ms = 0.01 + 0.001 * input.m as f32;
+            m
+        }
+    }
+
+    /// Catches the busiest rank's own shared expert charged in full on top of
+    /// the mean (double counting), or not at all.
+    #[test]
+    fn the_excess_leaf_is_the_busiest_minus_the_priced_count() {
+        let op = Op::new("x".into(), Arc::new(Linear));
+        let mut buf = [LeafMetrics::ZERO; 2];
+        let mut ev = Evaluator::new(&mut buf);
+        push_excess(&op, |m| SingleGemmKernelInput { m }, 4000, 1000, &mut ev);
+        push_excess(&op, |m| SingleGemmKernelInput { m }, 1000, 1000, &mut ev);
+        assert!((buf[0].m.time_ms - 3.0).abs() < 1e-4);
+        assert_eq!(buf[1].m.time_ms, 0.0);
     }
 }

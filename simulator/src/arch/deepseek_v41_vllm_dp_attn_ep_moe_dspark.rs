@@ -271,6 +271,8 @@ pub fn build_configs(
                 &layer.ffn,
                 &rows,
                 mega.draft_num_redundant_experts,
+                // The draft MoE routes uniformly (no capture), so no runs.
+                None,
                 max_rank_tokens,
             )?);
         }

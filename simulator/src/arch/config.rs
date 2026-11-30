@@ -131,13 +131,16 @@ pub fn deepseek_v41_vllm_mega_moe(
     engine: DeepseekV41Engine,
     num_redundant_experts: u32,
     draft_num_redundant_experts: u32,
+    prefill_chunk_tokens: u32,
 ) -> anyhow::Result<Option<super::deepseek_v41_vllm_dp_attn_ep_moe::VllmMegaMoe>> {
     match backend {
         DeepseekV41MoeBackend::FlashinferTrtllm => {
             anyhow::ensure!(
-                num_redundant_experts == 0 && draft_num_redundant_experts == 0,
-                "mega_moe_redundant_experts and mega_moe_draft_redundant_experts need \
-                 moe_backend: deep_gemm_mega_moe"
+                num_redundant_experts == 0
+                    && draft_num_redundant_experts == 0
+                    && prefill_chunk_tokens == 0,
+                "mega_moe_redundant_experts, mega_moe_draft_redundant_experts and \
+                 mega_moe_prefill_chunk_tokens need moe_backend: deep_gemm_mega_moe"
             );
             Ok(None)
         }
@@ -149,6 +152,7 @@ pub fn deepseek_v41_vllm_mega_moe(
             Ok(Some(super::deepseek_v41_vllm_dp_attn_ep_moe::VllmMegaMoe {
                 num_redundant_experts,
                 draft_num_redundant_experts,
+                prefill_chunk_tokens: (prefill_chunk_tokens > 0).then_some(prefill_chunk_tokens),
             }))
         }
     }
@@ -1068,6 +1072,12 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(default = 0, cache_key)]
         mega_moe_draft_redundant_experts: u32,
+        /// `moe_backend: deep_gemm_mega_moe`, `routing: corpus` only: draw the
+        /// target MoE's routes in contiguous corpus runs of this many tokens
+        /// (a prefill chunk's tokens route alike); 0 draws independent tokens.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        mega_moe_prefill_chunk_tokens: u32,
     },
     /// GLM-5.2's aligned vLLM execution graph with local TP1 attention and
     /// expert parallelism across the replica.

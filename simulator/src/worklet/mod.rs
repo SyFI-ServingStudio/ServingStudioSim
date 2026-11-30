@@ -149,7 +149,7 @@ pub use deepseek_v41_head_tp::{
 };
 pub use deepseek_v41_mega_moe_ffn_dp_ep::{
     DeepseekV41MegaMoeFfnDpEpWorklet, DeepseekV41MegaMoeFfnDpEpWorkletConfig,
-    DeepseekV41MegaMoeFfnDpEpWorkletResolved,
+    DeepseekV41MegaMoeFfnDpEpWorkletResolved, OwnTokenShared,
 };
 pub use deepseek_v41_moe_ffn_dp_ep::{
     DeepseekV41MoeFfnDpEpWorklet, DeepseekV41MoeFfnDpEpWorkletConfig,

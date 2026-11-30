@@ -87,6 +87,7 @@ use crate::worklet::{
     DeepseekV41MoeFfnDpEpWorkletResolved, DeepseekV41MoeFfnDpRankInput,
     DeepseekV41PrologueTpWorklet, DeepseekV41PrologueTpWorkletConfig,
     DeepseekV41PrologueTpWorkletInput, DeepseekV41PrologueTpWorkletResolved,
+    DeepseekV41MoeFfnEpWorklet, OwnTokenShared,
 };
 
 const ARCH_KIND: &str = "deepseek_v41_vllm_dp_attn_ep_moe";
@@ -144,6 +145,10 @@ pub struct VllmMegaMoe {
     pub num_redundant_experts: u32,
     /// The same for the DSpark draft MoE.
     pub draft_num_redundant_experts: u32,
+    /// Draw the target mega MoE's routes in contiguous corpus runs of this
+    /// many tokens (one request's prefill chunk routes alike), as DeepInfer's
+    /// `prefill_chunk_tokens`; `None` draws independent tokens.
+    pub prefill_chunk_tokens: Option<u32>,
 }
 
 /// DeepInfer (deepseek-ai/DeepInfer a679bb8) on the DP4/EP4 skeleton: the MoE
@@ -512,6 +517,7 @@ pub fn build_configs(
                     &layer.ffn,
                     &layer.layers,
                     mega.num_redundant_experts,
+                    mega.prefill_chunk_tokens,
                     max_rank_tokens,
                 )
                 .expect("every layer's demand was checked above"),
@@ -733,6 +739,7 @@ pub(crate) fn vllm_mega_ffn_config(
     vllm: &DeepseekV41MoeFfnDpEpWorkletConfig,
     layers: &[u32],
     num_redundant_experts: u32,
+    prefill_chunk_tokens: Option<u32>,
     max_rank_tokens: u32,
 ) -> std::result::Result<DeepseekV41MegaMoeFfnDpEpWorkletConfig, BuildError> {
     let engine = DeepInferEngine {
@@ -740,7 +747,7 @@ pub(crate) fn vllm_mega_ffn_config(
         yoco_keep_tokens: None,
         engram_fetch: true,
         force_load_balance: false,
-        prefill_chunk_tokens: None,
+        prefill_chunk_tokens,
         max_num_seqs: 0,
     };
     let mut cfg = mega_ffn_config(vllm, layers, &engine, max_rank_tokens)?;
@@ -748,6 +755,14 @@ pub(crate) fn vllm_mega_ffn_config(
         cfg.placement = SlotPlacement::Contiguous;
     }
     cfg.price_mean_rank = true;
+    // The vLLM FFN's own shared-expert kernels at TP1 price the busiest
+    // rank's excess shared expert.
+    let ffn = DeepseekV41MoeFfnEpWorklet::resolve_config(&vllm.ffn);
+    cfg.own_token_shared = Some(OwnTokenShared {
+        gate_up: ffn.shared_gate_up,
+        act: ffn.shared_act,
+        down: ffn.shared_down,
+    });
     Ok(cfg)
 }
 
@@ -806,6 +821,7 @@ pub(crate) fn mega_ffn_config(
             }
         },
         price_mean_rank: false,
+        own_token_shared: None,
     })
 }
 
@@ -1997,6 +2013,7 @@ mod tests {
         p.vllm_mega_moe = Some(VllmMegaMoe {
             num_redundant_experts: 0,
             draft_num_redundant_experts: 0,
+            prefill_chunk_tokens: None,
         });
         let configs = build_configs(&cfg(), &p, &uniform_demand()).unwrap();
         let plain = build_configs(&cfg(), &parallel(), &uniform_demand()).unwrap();
@@ -2011,12 +2028,14 @@ mod tests {
             assert_eq!((mega.num_physical_experts, mega.num_shared_experts), (384, 1));
             assert_eq!(mega.placement, SlotPlacement::Contiguous);
             assert!(mega.price_mean_rank);
+            assert!(mega.own_token_shared.is_some());
             assert_eq!(body.attention.gemm_backends, plain.attention.gemm_backends);
             assert_eq!(body.attention.mega_attn_backends, plain.attention.mega_attn_backends);
         }
         p.vllm_mega_moe = Some(VllmMegaMoe {
             num_redundant_experts: 32,
             draft_num_redundant_experts: 0,
+            prefill_chunk_tokens: None,
         });
         let configs = build_configs(&cfg(), &p, &uniform_demand()).unwrap();
         let mega = configs.layer0.mega.as_ref().unwrap();
@@ -2026,12 +2045,14 @@ mod tests {
         p.vllm_mega_moe = Some(VllmMegaMoe {
             num_redundant_experts: 30,
             draft_num_redundant_experts: 0,
+            prefill_chunk_tokens: None,
         });
         assert!(build_configs(&cfg(), &p, &uniform_demand()).is_err());
         // DeepInfer always runs the mega MoE; the vLLM option is refused there.
         p.vllm_mega_moe = Some(VllmMegaMoe {
             num_redundant_experts: 0,
             draft_num_redundant_experts: 0,
+            prefill_chunk_tokens: None,
         });
         p.deepinfer = Some(DeepInferEngine {
             num_redundant_experts: 0,
@@ -2052,6 +2073,7 @@ mod tests {
         p.vllm_mega_moe = Some(VllmMegaMoe {
             num_redundant_experts: 0,
             draft_num_redundant_experts: 0,
+            prefill_chunk_tokens: None,
         });
         let configs = build_configs(&cfg(), &p, &uniform_demand()).unwrap();
         let model = build("dp".into(), resolve_configs(&configs), &bridge).unwrap();
