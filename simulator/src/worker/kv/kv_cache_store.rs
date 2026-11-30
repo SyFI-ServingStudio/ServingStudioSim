@@ -127,6 +127,8 @@ pub struct KvCacheStore {
     /// A HiSparse-style host tier for the requests' context
     /// ([`Self::with_host_tier`]); `None` keeps the whole cache on the GPU.
     host_tier: Option<HostKvTier>,
+    /// See [`Self::with_prefill_latent`]; 0 without.
+    prefill_latent_bytes_per_token: u64,
 }
 
 impl KvStore for KvCacheStore {
@@ -708,6 +710,13 @@ impl TieredPrefixKv for KvCacheStore {
                 return None;
             }
         }
+        // Under a load-once prefill HBM keeps only a retained context's
+        // indexer keys: the round reads its whole prefix from the host.
+        let resident = if self.prefill_latent_bytes_per_token > 0 {
+            0
+        } else {
+            resident
+        };
         // `session_id`: the session whose context the read moves (a
         // cross-stream prefix's source, or the request's own).
         let (hit, seeded, session_id) = self
@@ -754,7 +763,8 @@ impl TieredPrefixKv for KvCacheStore {
                 },
                 None => KvFootprint {
                     reserved_units: self.accounting.footprint(context, outputs)
-                        + earlier * self.accounting.reusable_state_units(),
+                        + earlier * self.accounting.reusable_state_units()
+                        + self.prefill_latent_units(context),
                     context_tokens: 0,
                     basis: ReservationBasis::FullFootprint,
                 },
@@ -1177,8 +1187,30 @@ impl KvCacheStore {
             tp_copy_logger: None,
             dsa_cp_copy: None,
             host_tier: None,
+            prefill_latent_bytes_per_token: 0,
             accounting,
         }
+    }
+
+    /// HiSparse `load_once` prefill (`arch::hisparse::HisparsePrefill`): a
+    /// prefilling request holds its whole context's latent,
+    /// `bytes_per_token` a token, on the GPU from admission until its prefill
+    /// ends (its footprint and any tier read's hold carry it; the resident
+    /// request it commits to does not), and its round reads the whole prefix
+    /// from the host tiers, HBM's retained entry (indexer keys) saving no
+    /// copy.
+    pub(crate) fn with_prefill_latent(mut self, bytes_per_token: u64) -> Self {
+        self.prefill_latent_bytes_per_token = bytes_per_token;
+        self
+    }
+
+    /// Units of the prefill latent of `tokens` context tokens; 0 unless
+    /// [`Self::with_prefill_latent`].
+    fn prefill_latent_units(&self, tokens: u64) -> u64 {
+        let bytes = tokens
+            .checked_mul(self.prefill_latent_bytes_per_token)
+            .expect("prefill latent bytes overflow");
+        bytes.div_ceil(self.accounting.bytes_per_unit())
     }
 
     /// Split each request's cache between GPU and host memory (SGLang
@@ -1539,7 +1571,7 @@ impl KvCacheStore {
             reserved_units: self.accounting.footprint(
                 u64::from(post_prefill_context_tokens),
                 u64::from(remaining_output_tokens),
-            ),
+            ) + self.prefill_latent_units(u64::from(post_prefill_context_tokens)),
             context_tokens: u64::from(post_prefill_context_tokens)
                 + u64::from(remaining_output_tokens),
             basis: ReservationBasis::FullFootprint,
@@ -2456,6 +2488,39 @@ mod tests {
             (1, 6_000)
         );
         assert_eq!(stats.rereads, 0);
+    }
+
+    /// Catches a load-once prefill (HiSparse) leaving its latent out of the
+    /// admission footprint or a read's hold, or skipping the host read of a
+    /// prefix HBM keeps (HBM keeps only its indexer keys there).
+    #[test]
+    fn a_load_once_prefill_reserves_its_latent_and_reads_its_prefix_from_the_host() {
+        let tiers = [("dram", 1.0, 1.0, TierWrites::EveryContext)];
+        let mut plain = tiered_store(10_000, &tiers);
+        let mut kv_store = tiered_store(10_000, &tiers).with_prefill_latent(3);
+        assert_eq!(
+            kv_store.footprint(RequestId(9), 100, 1).reserved_units(),
+            plain.footprint(RequestId(9), 100, 1).reserved_units() + 300
+        );
+        complete(&mut plain, 1, session(1, 0), 6_000);
+        complete(&mut kv_store, 1, session(1, 0), 6_000);
+        assert_eq!(kv_store.prefix_caches[0].peek(1, 6_000), 6_000);
+        // HBM holds the whole prefix: a plain store reads nothing.
+        assert!(plan(&plain, 2, session(1, 6_000), 10, Time::ZERO).is_none());
+        let read = plan(&kv_store, 2, session(1, 6_000), 10, Time::ZERO)
+            .expect("the prefix is read from the host");
+        assert_eq!(
+            (read.tier, read.hit_tokens, read.resident_tokens),
+            (0, 6_000, 0)
+        );
+        // Unstaged, the read holds the request's footprint, latent included.
+        assert_eq!(read.hold.reserved_units(), 6_010 + 1 + 3 * 6_010);
+        kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), read, Time::ZERO);
+        let landed = kv_store.take_landed_reads(Time::from_ms(7.0));
+        assert_eq!(landed, [(RequestId(2), Time::from_ms(6.0))]);
+        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(7.0));
+        // Put back, the round is admitted without a second read.
+        assert!(plan(&kv_store, 2, session(1, 6_000), 10, Time::from_ms(7.0)).is_none());
     }
 
     /// A plain-token store of 100,000 tokens with a 10% loading area (10,000

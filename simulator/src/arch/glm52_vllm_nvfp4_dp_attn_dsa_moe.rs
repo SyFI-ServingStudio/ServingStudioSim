@@ -1799,6 +1799,7 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                     hisparse.rank_step(
                         &group.decode_kv_lens,
                         self.verify_width,
+                        &group.prefill_chunk_pairs,
                         ep_graph::mla_bytes_per_layer_token(),
                         ep_graph::NUM_LAYERS,
                     )
