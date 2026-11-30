@@ -27,7 +27,7 @@ use schema::TraceDefinition;
 pub use arrival::{
     ReleaseMetadata, ScheduledRequest, SchedulingDeclaration, SessionReleaseMetadata,
 };
-pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit};
+pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit, ServerFrontEnd};
 pub use schema::{InputFileFormat, InputFileSchema, RequestFamily, SourceIdentities, TraceTag};
 
 /// Typed immutable requests plus a definition-blind replay scheduler.
@@ -143,6 +143,31 @@ impl TraceFrontend<TextGenerationDefinition> {
     ) -> Result<Self> {
         load_typed(files, input_file_schema, arrival, capacity)
     }
+
+    /// Model the serving engine's front end between arrival and the capacity
+    /// gate (see [`ServerFrontEnd`]); `None` leaves releases as they were.
+    ///
+    /// A request's front-end work covers its whole prompt: the fresh
+    /// `input_len` and the cached `prefix_len`, since the API server renders and
+    /// tokenizes the prompt before the engine looks anything up in its cache.
+    pub fn with_server_front_end(mut self, front_end: Option<ServerFrontEnd>) -> Result<Self> {
+        let Some(spec) = front_end else {
+            return Ok(self);
+        };
+        let service = self
+            .scheduled_requests
+            .iter()
+            .map(|request| {
+                let definition = &request.definition;
+                spec.service(
+                    u64::from(definition.prompt_tokens)
+                        + u64::from(definition.session.declared_prefix_tokens()),
+                )
+            })
+            .collect();
+        self.replay_scheduler.install_front_end(spec, service)?;
+        Ok(self)
+    }
 }
 
 impl<Definition: RequestDefinition> TraceFrontend<Definition> {
@@ -157,14 +182,14 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
     pub fn drain_due(&mut self, now: Time, mut emit: impl FnMut(Request<Definition>)) {
         loop {
             let in_flight = self.in_flight();
-            let Some((index, arrival_time)) =
+            let Some((index, arrival_time, sent_time)) =
                 self.replay_scheduler
                     .next_ready(&self.releases, in_flight, now)
             else {
                 break;
             };
             self.emitted += 1;
-            emit(self.scheduled_requests[index].realize_at(arrival_time));
+            emit(self.scheduled_requests[index].realize_at(arrival_time, sent_time));
         }
     }
 
@@ -661,6 +686,174 @@ mod tests {
             ));
         });
         released
+    }
+
+    // ---- serving front end --------------------------------------------------
+
+    /// 1 µs per prompt token, no fixed cost: a request's front-end time in ms is
+    /// its whole prompt in thousands of tokens.
+    fn front_end(workers: u32) -> Option<ServerFrontEnd> {
+        ServerFrontEnd::parse(Some(workers), 0.0, 1.0).unwrap()
+    }
+
+    /// A 5,000-token prompt sent at 0 ms, then a 10-token one at 1 ms.
+    fn big_then_small(dir: &std::path::Path) -> PathBuf {
+        write_csv(
+            dir,
+            "fe.csv",
+            "id,input_len,output_len,arrival_time\n\
+             0,5000,2,0.0\n\
+             1,10,2,1.0\n",
+        )
+    }
+
+    #[test]
+    fn one_front_end_worker_holds_a_short_request_behind_a_long_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fe = load_text(&[big_then_small(dir.path())], 1.0)
+            .unwrap()
+            .with_server_front_end(front_end(1))
+            .unwrap();
+
+        // Nothing reaches the engine before the long prompt is tokenized.
+        assert_eq!(drain_pairs(&mut fe, 4.9), vec![]);
+        assert_eq!(drain_pairs(&mut fe, 5.0), vec![(RequestId(0), 5.0)]);
+        // The short one started only when the worker freed: 5 + 0.01 ms.
+        assert_eq!(drain_pairs(&mut fe, 5.01), vec![(RequestId(1), 5.01)]);
+        assert!(fe.exhausted());
+    }
+
+    #[test]
+    fn a_request_keeps_its_send_time_through_the_front_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fe = load_text(&[big_then_small(dir.path())], 1.0)
+            .unwrap()
+            .with_server_front_end(front_end(1))
+            .unwrap();
+        let mut sent = Vec::new();
+        fe.drain_due(Time::from_ms(5.01), |request| {
+            sent.push((
+                request.core.id,
+                request.core.arrival_time.as_ms(),
+                request.core.sent_time.map(Time::as_ms),
+            ))
+        });
+        assert_eq!(
+            sent,
+            vec![(RequestId(0), 5.0, Some(0.0)), (RequestId(1), 5.01, Some(1.0))]
+        );
+
+        // Without a front end nothing is stamped: arrival is the send.
+        let mut plain = load_text(&[big_then_small(dir.path())], 1.0).unwrap();
+        plain.drain_due(Time::from_ms(0.0), |request| assert_eq!(request.core.sent_time, None));
+    }
+
+    #[test]
+    fn a_second_front_end_worker_lets_the_short_request_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fe = load_text(&[big_then_small(dir.path())], 1.0)
+            .unwrap()
+            .with_server_front_end(front_end(2))
+            .unwrap();
+
+        assert_eq!(drain_pairs(&mut fe, 1.01), vec![(RequestId(1), 1.01)]);
+        assert_eq!(drain_pairs(&mut fe, 5.0), vec![(RequestId(0), 5.0)]);
+        assert!(fe.exhausted());
+    }
+
+    #[test]
+    fn the_front_end_tokenizes_the_cached_prefix_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "prefix.csv",
+            "id,input_len,output_len,arrival_time,prefix_len\n0,10,2,0.0,990\n",
+        );
+        let mut fe = load_text(&[path], 1.0)
+            .unwrap()
+            .with_server_front_end(front_end(1))
+            .unwrap();
+
+        assert_eq!(drain_pairs(&mut fe, 0.99), vec![]);
+        assert_eq!(drain_pairs(&mut fe, 1.0), vec![(RequestId(0), 1.0)]);
+    }
+
+    #[test]
+    fn the_capacity_gate_applies_after_the_front_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "cap.csv",
+            "id,input_len,output_len,arrival_time\n\
+             0,1000,2,0.0\n\
+             1,1000,2,0.0\n",
+        );
+        let mut fe = TraceFrontend::load(
+            &[path],
+            &InputFileSchema::text_generation_independent(),
+            open_loop(1.0),
+            capped(1),
+        )
+        .unwrap()
+        .with_server_front_end(front_end(2))
+        .unwrap();
+
+        // Both are tokenized by 1 ms; only one slot is free.
+        assert_eq!(drain_pairs(&mut fe, 1.0), vec![(RequestId(0), 1.0)]);
+        assert_eq!(drain_pairs(&mut fe, 3.0), vec![]);
+        // The second enters when the first completes, stamped at that instant.
+        fe.record_completion(RequestId(0), Time::from_ms(3.0));
+        assert_eq!(drain_pairs(&mut fe, 3.0), vec![(RequestId(1), 3.0)]);
+    }
+
+    #[test]
+    fn no_front_end_leaves_releases_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fe = load_text(&[big_then_small(dir.path())], 1.0)
+            .unwrap()
+            .with_server_front_end(None)
+            .unwrap();
+
+        assert_eq!(drain_pairs(&mut fe, 0.0), vec![(RequestId(0), 0.0)]);
+        assert_eq!(drain_pairs(&mut fe, 1.0), vec![(RequestId(1), 1.0)]);
+    }
+
+    #[test]
+    fn front_end_settings_are_validated() {
+        assert_eq!(ServerFrontEnd::parse(None, 0.0, 0.0).unwrap(), None);
+        for (workers, fixed, per_token) in [
+            (Some(0), 0.0, 1.0),
+            (None, 1.0, 0.0),
+            (None, 0.0, 2.3),
+            (Some(1), -1.0, 0.0),
+            (Some(1), 0.0, f64::NAN),
+        ] {
+            assert!(
+                ServerFrontEnd::parse(workers, fixed, per_token).is_err(),
+                "{workers:?} {fixed} {per_token}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_front_end_is_refused_for_chained_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "sessions.csv",
+            &format!("{SESSION_HEADER}0,8,2,0.0,7,0,0.0\n"),
+        );
+        let error = TraceFrontend::load(
+            &[path],
+            &declare("text_generation", &["session"]),
+            open_loop(1.0),
+            uncapped(),
+        )
+        .unwrap()
+        .with_server_front_end(front_end(1))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("without sessions"), "{error}");
     }
 
     // ---- open / closed loop replay -----------------------------------------
@@ -1245,7 +1438,7 @@ mod tests {
                 accept_rate: AcceptanceProfile::Uniform(0.75)
             }
         );
-        let realized_request = scheduled_request.realize_at(Time::from_ms(10.0));
+        let realized_request = scheduled_request.realize_at(Time::from_ms(10.0), None);
         assert_eq!(realized_request.core.slo, scheduled_request.slo);
         assert_eq!(
             realized_request.definition.session.session_start_time(),

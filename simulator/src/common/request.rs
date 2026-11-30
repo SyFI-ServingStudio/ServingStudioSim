@@ -42,8 +42,21 @@ pub struct RequestCore {
     pub id: RequestId,
     /// Actual time the replay scheduler released the request into L6.
     pub arrival_time: Time,
+    /// When the client sent it, when that precedes `arrival_time`: a workload
+    /// front end (`ServerFrontEnd`) holds a request between the two. `None`
+    /// means it reached the engine as it was sent.
+    #[serde(default)]
+    pub sent_time: Option<Time>,
     pub slo: SloContract,
     pub scheduling: SchedulingContract,
+}
+
+impl RequestCore {
+    /// When the client's clock for this request starts: its send time, or its
+    /// arrival when nothing held it in between. TTFT and E2E count from here.
+    pub fn sent_or_arrival_time(&self) -> Time {
+        self.sent_time.unwrap_or(self.arrival_time)
+    }
 }
 
 /// One concrete request whose definition fixes its family at the type level.
@@ -58,6 +71,7 @@ pub struct RequestCore {
 ///     RequestCore {
 ///         id: RequestId(0),
 ///         arrival_time: Time::ZERO,
+///         sent_time: None,
 ///         slo: SloContract::default(),
 ///         scheduling: SchedulingContract::default(),
 ///     },

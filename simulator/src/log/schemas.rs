@@ -308,6 +308,9 @@ pub fn request_state_schema() -> Arc<Schema> {
 /// sim-end-flush of a request still in prefill). `finish_decode_time_ms` is the
 /// absolute sim-time ms of the final decoded token; E2E = `finish_decode_time_ms
 /// - arrival_time_ms` (kept as a scalar so E2E survives with the array off).
+/// `arrival_time_ms` is when the client sent the request; with a workload
+/// front end that is earlier than its arrival at the engine, which is the
+/// first entry of `stage_times_ms`. `ttft_ms` counts from it too.
 pub fn request_slo_schema() -> Arc<Schema> {
     let token_times_item = Arc::new(Field::new("item", DataType::Float32, false));
     Arc::new(Schema::new(vec![

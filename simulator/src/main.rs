@@ -30,7 +30,7 @@ use simulator::log::LoggerSession;
 use simulator::schema::list_params;
 use simulator::sim::{
     run_sim, trace_formats, ArrivalSchedule, CapacityLimit, InputFileFormat, InputFileSchema,
-    LoadedTrace, TickCfg, TraceFrontend, TraceTag,
+    LoadedTrace, ServerFrontEnd, TickCfg, TraceFrontend, TraceTag,
 };
 use simulator::timing::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
@@ -221,8 +221,14 @@ fn load_frontend(workload: &WorkloadSpec) -> Result<TraceFrontend> {
     let input_file_schema = InputFileSchema::new(input_file_format, input_file_tags)?;
     let arrival = ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?;
     let capacity = CapacityLimit::parse(workload.max_concurrency.map(|n| n as usize))?;
+    let front_end = ServerFrontEnd::parse(
+        workload.frontend_workers,
+        workload.frontend_fixed_ms,
+        workload.frontend_us_per_prompt_token,
+    )?;
     LoadedTrace::load(&workload.trace_files, &input_file_schema, arrival, capacity)?
-        .into_current_text_frontend()
+        .into_current_text_frontend()?
+        .with_server_front_end(front_end)
 }
 
 /// Compact wall-clock log timestamp: `[MM:SS.mmm]` (UTC minute-of-hour). Drops
