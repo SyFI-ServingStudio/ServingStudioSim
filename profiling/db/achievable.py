@@ -44,16 +44,18 @@ def achievable_peaks(db_path: Path | str, gpu_name: str) -> dict[str, Any]:
     gemm_rows = _query(
         layout.kind_file(root, "single_gemm"),
         """
-            SELECT dtype, backend, m, n, k, tflops
+            WITH best AS (
+                SELECT dtype, MAX(tflops) AS tflops FROM single_gemm
+                WHERE gpu_name = ? AND is_outlier = 0
+                GROUP BY dtype
+            )
+            SELECT row.dtype, row.backend, row.m, row.n, row.k, row.tflops
             FROM single_gemm AS row
-            WHERE gpu_name = ? AND is_outlier = 0
-              AND tflops = (
-                SELECT MAX(tflops) FROM single_gemm
-                WHERE gpu_name = row.gpu_name AND dtype = row.dtype AND is_outlier = 0
-              )
-            ORDER BY dtype, backend
+            JOIN best ON row.dtype = best.dtype AND row.tflops = best.tflops
+            WHERE row.gpu_name = ? AND row.is_outlier = 0
+            ORDER BY row.dtype, row.backend
             """,
-        (gpu_name,),
+        (gpu_name, gpu_name),
     )
     copy_rows = _query(
         layout.kind_file(root, "elementwise"),
