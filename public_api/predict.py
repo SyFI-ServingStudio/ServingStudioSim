@@ -278,7 +278,9 @@ def predict(
     if fraction is not None:
         drafts = draft_tokens(member)
         for case, out in zip(cases, prediction["cases"], strict=True):
-            iteration_ms = sum(section["total_ms"] for section in out["sections"])
+            # A speculative case is one iteration: one `iter` row.
+            (iteration,) = out["sections"]
+            iteration_ms = iteration["total_ms"]
             out["speculative"] = speculative(
                 drafts, fraction, iteration_ms if _has_decode(case) else None
             )

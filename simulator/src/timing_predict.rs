@@ -325,7 +325,13 @@ impl SpeculativePredictGroup {
     ) -> Result<SpeculativeArchGroupInput> {
         // decode source: exact pairs xor uniform shorthand xor neither.
         let decode_requests = match (self.decode_requests.is_empty(), self.decode_count) {
-            (_, None) => self.decode_requests,
+            (_, None) => {
+                ensure!(
+                    self.average_decode_length.is_none(),
+                    "average_decode_length requires decode_count"
+                );
+                self.decode_requests
+            }
             (true, Some(count)) => {
                 let kv_len = self
                     .average_decode_length
@@ -994,8 +1000,16 @@ mod tests {
         );
         assert_eq!(shorthand.decode_requests, explicit.decode_requests);
         assert_eq!(
-            (shorthand.batch_tokens, shorthand.prefill_tokens, shorthand.decode_tokens),
-            (explicit.batch_tokens, explicit.prefill_tokens, explicit.decode_tokens)
+            (
+                shorthand.batch_tokens,
+                shorthand.prefill_tokens,
+                shorthand.decode_tokens
+            ),
+            (
+                explicit.batch_tokens,
+                explicit.prefill_tokens,
+                explicit.decode_tokens
+            )
         );
         assert_eq!(shorthand.total_kv_len, explicit.total_kv_len);
         assert_eq!(shorthand.prefill_chunk_pairs, explicit.prefill_chunk_pairs);
@@ -1015,6 +1029,8 @@ mod tests {
             r#"{"decode_requests": [[4096, 8]], "decode_count": 1, "average_decode_length": 4096}"#,
         );
         assert!(both.contains("exactly one"), "got: {both}");
+        let alone = lower(r#"{"average_decode_length": 4096}"#);
+        assert!(alone.contains("requires decode_count"), "got: {alone}");
         // A verify row of 8 queries needs a context of at least 8.
         let short = lower(r#"{"decode_count": 1, "average_decode_length": 4}"#);
         assert!(short.contains("kv_len 4"), "got: {short}");
