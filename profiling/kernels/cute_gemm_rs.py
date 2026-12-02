@@ -75,7 +75,7 @@ DOC = KernelDoc(
     caveats=(
         "Requires SM100-family GPUs with NVLink multicast (fabric='nvlink'), "
         "num_gpus in {2, 4, 8, 16}, n divisible by 128, and k divisible by 64 "
-        "for BF16."
+        "for BF16.",
     ),
     reference=None,
 )

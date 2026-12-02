@@ -283,6 +283,13 @@ class KernelDoc:
     reference: str | None = None
     view: ConfigView | None = None
 
+    def __post_init__(self) -> None:
+        # A one-item tuple without its trailing comma is a bare string, which
+        # the public API would serve as a string where readers expect a list.
+        for name in ("formula", "caveats"):
+            if not isinstance(getattr(self, name), tuple):
+                raise TypeError(f"KernelDoc.{name} must be a tuple of strings")
+
 
 def kernel_doc(kernel_kind: str) -> KernelDoc | None:
     """The ``DOC`` of ``profiling/kernels/<kernel_kind>.py``, or None if it has none."""
