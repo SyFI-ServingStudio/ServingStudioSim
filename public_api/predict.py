@@ -268,19 +268,21 @@ def predict(
     On a member that drafts, each case also gets ``speculative``
     (:func:`speculative`) at the accepted draft ``fraction``
     (:func:`accepted_draft_fraction`); a member that does not refuses one."""
-    if member.error or member.predict is None:
-        raise NotPredictable(f"{member.preset} {member.params} does not build: {member.error}")
-    if member.missing:
-        raise NotPredictable(
-            f"{member.preset} {member.params} lacks profile.db rows: "
-            + ", ".join(f"{kind} {count}" for kind, count in sorted(member.missing.items()))
-        )
-    fraction = accepted_draft_fraction(member, fraction)
+    # The request's own input first, so a bad one answers 400 whatever the
+    # member's rows; only whether the member drafts needs it built.
     if not isinstance(cases, list) or not cases:
         raise BadCases("cases must be a non-empty list")
     if len(cases) > MAX_CASES:
         raise BadCases(f"at most {MAX_CASES} cases per request")
     _check_decode_requests(cases)
+    if member.error or member.predict is None:
+        raise NotPredictable(f"{member.preset} {member.params} does not build: {member.error}")
+    fraction = accepted_draft_fraction(member, fraction)
+    if member.missing:
+        raise NotPredictable(
+            f"{member.preset} {member.params} lacks profile.db rows: "
+            + ", ".join(f"{kind} {count}" for kind, count in sorted(member.missing.items()))
+        )
     with tempfile.TemporaryDirectory(prefix="public-predict-") as directory:
         scratch = Path(directory)
         log_dir = runs_dir / uuid.uuid4().hex if analyze else scratch / "out"

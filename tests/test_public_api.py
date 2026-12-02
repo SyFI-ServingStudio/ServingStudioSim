@@ -494,6 +494,8 @@ def test_predict_refuses_what_it_cannot_cost(client: TestClient) -> None:
     assert lacking.status_code == 409
     assert "lacks profile.db rows: single_gemm 1" in lacking.json()["detail"]
     assert post(1, []).status_code == 400
+    # Bad input answers 400 before the member's missing rows answer 409.
+    assert post(2, []).status_code == 400
     assert client.post(f"{PREFIX}/predict", json={"preset": PRESET}).status_code == 422
 
 
@@ -786,6 +788,26 @@ def test_get_predict_passes_the_accepted_draft_fraction(
     assert answer.json()["request"]["accepted_draft_fraction"] == 0.8
     plain = client.get(f"{PREFIX}/predict", params=query)
     assert seen[-1] is None and "accepted_draft_fraction" not in plain.json()["request"]
+
+
+def test_a_fraction_on_a_member_that_lacks_rows_and_does_not_draft_is_400(
+    db: Path, tmp_path: Path
+) -> None:
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    # tp 2 lacks a row: without the fraction it answers 409.
+    answer = client.post(
+        f"{PREFIX}/predict",
+        json={
+            "preset": PRESET,
+            "params": {"tp_size": 2},
+            "cases": [{"groups": [{"decode_count": 8, "average_decode_length": 1024}] * 2}],
+            "accepted_draft_fraction": 0.5,
+        },
+    )
+    assert answer.status_code == 400
+    assert "does not draft" in answer.json()["detail"]
 
 
 def test_get_and_post_refuse_an_out_of_range_fraction_alike(

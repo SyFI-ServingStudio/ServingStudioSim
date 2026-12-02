@@ -319,6 +319,9 @@ Errors carry `detail`:
 | 404 | Unknown preset id | `no public preset '...'` |
 | 409 | The member does not build, lacks profile.db rows, or a case needs a row nobody measured | the build error or the missing rows; the service never profiles, so report it and pick another member or shape |
 
+The request's own input is checked before the member's rows: a bad case list
+or `accepted_draft_fraction` answers 400 even on a member that lacks rows.
+
 ```bash
 curl -s -X POST "$API/predict" -H 'content-type: application/json' \
   -d '{"preset": "Llama-3.1-8B/llama3_dense_tp", "params": {"tp_size": 3}, "cases": [{"groups": [{"decode_kv_lens": [1024]}]}]}'
