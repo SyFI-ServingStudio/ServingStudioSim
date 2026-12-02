@@ -1744,13 +1744,22 @@ pub(crate) fn verify_width(cfg: &Glm53FlashVllmConfigs) -> std::result::Result<u
 /// threshold of 1, `v1/attention/backends/gdn_attn.py`), and the DSA decode
 /// indexer and sparse MLA (the indexer and sparse-MLA builders keep
 /// `treat_short_extends_as_decodes` on without prefill context parallelism).
+///
+/// Under a speculative verify (`verify_width` = `k + 1` > 1) such an append
+/// joins the decodes too (the GLM-5.3 NVFP4 DFlash2 fork splits by query
+/// length: every request with at most `1 + k` query rows is a decode). The
+/// uniform decode launch bills it a whole `verify_width` row group, so its
+/// context is billed at no less than `verify_width` keys, the least a verify
+/// row group can attend: a prompt chunked down to `(2, 1)` by a spent token
+/// budget would otherwise present 8 query rows over 3 keys.
 pub(crate) fn attention_inputs(
     prefill_chunk_pairs: &[(u32, u32)],
     decode_kv_lens: &[u32],
+    verify_width: u32,
 ) -> (Glm53KdaAttnLocalWorkletInput, Glm53DsaAttnLocalWorkletInput) {
     let (prefills, appended) = split_short_appends(prefill_chunk_pairs);
     let mut decodes = decode_kv_lens.to_vec();
-    decodes.extend(appended);
+    decodes.extend(appended.into_iter().map(|context| context.max(verify_width)));
     (
         Glm53KdaAttnLocalWorkletInput {
             prefill_sequence_lengths: prefills.iter().map(|&(_, append)| append).collect(),
@@ -1839,7 +1848,7 @@ pub(crate) fn normalize_input(
     if total_tokens == 0 {
         return Err("an iteration must carry at least one token".into());
     }
-    let (kda, mut dsa) = attention_inputs(&group.prefill_chunk_pairs, &group.decode_kv_lens);
+    let (kda, mut dsa) = attention_inputs(&group.prefill_chunk_pairs, &group.decode_kv_lens, 1);
     dsa.decode_graph_replay = replays_full_graph(sorted_capture_sizes, total_tokens, &dsa);
     Ok(NormalizedBatch {
         total_tokens,
