@@ -218,23 +218,26 @@ def predict(
     return prediction
 
 
-def _leaf_limits(log_dir: Path) -> dict[tuple, dict]:
-    """Each row's per-leaf limits (`kernel-limits`), keyed like the cost_log rows.
+def _leaf_limits(log_dir: Path) -> tuple[dict[tuple, dict], str | None]:
+    """Each row's per-leaf limits (`kernel-limits`), keyed like the cost_log rows,
+    or none and why.
 
     Best-effort like the rest of the analysis: a prediction without the payload
-    answers without `limits`."""
+    answers without `limits`, and says why in `limits_unavailable`."""
     path = log_dir / "payloads" / "kernel_limits_leaves.json"
     try:
         payload = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as error:
+        return {}, f"kernel-limits payload unreadable ({error.__class__.__name__})"
     if not payload.get("available"):
-        return {}
+        reason = payload.get("meta", {}).get("reason")
+        return {}, reason or "kernel-limits unavailable"
     keys = ("pool_tag", "worker_id", "iter_id", "section", "layer")
-    return {
+    limits = {
         (row["iter_id"], row["section"], row["layer"]): {k: v for k, v in row.items() if k not in keys}
         for row in payload["rows"]
     }
+    return limits, None
 
 
 def _read(member: Member, cases: list, log_dir: Path) -> dict:
@@ -267,7 +270,7 @@ def _read(member: Member, cases: list, log_dir: Path) -> dict:
         ]
     }
     trees = {s["section"]: s for s in member.sections}
-    limits = _leaf_limits(log_dir)
+    limits, limits_unavailable = _leaf_limits(log_dir)
     out: list[dict] = [{"sections": []} for _ in cases]
     for row in rows:
         section = sections[row["section"]]
@@ -304,4 +307,7 @@ def _read(member: Member, cases: list, log_dir: Path) -> dict:
         )
     # The Analyzer's kernel ranking over every case (`kernel-time-share`).
     share = json.loads((log_dir / "payloads" / "kernel_time_share_composition.json").read_text())
-    return {"cases": out, "kernel_time_share": share["overall"]}
+    prediction = {"cases": out, "kernel_time_share": share["overall"]}
+    if limits_unavailable:
+        prediction["limits_unavailable"] = limits_unavailable
+    return prediction

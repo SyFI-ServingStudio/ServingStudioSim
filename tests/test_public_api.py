@@ -782,7 +782,12 @@ def test_leaf_limits_are_keyed_like_the_cost_log_rows(tmp_path):
     (payloads / "kernel_limits_leaves.json").write_text(
         json.dumps({"available": True, "rows": [{**row, **columns}]})
     )
-    assert predict._leaf_limits(tmp_path) == {(1, "iter", 0): columns}
-    (payloads / "kernel_limits_leaves.json").write_text(json.dumps({"available": False}))
-    assert predict._leaf_limits(tmp_path) == {}
-    assert predict._leaf_limits(tmp_path / "missing") == {}
+    assert predict._leaf_limits(tmp_path) == ({(1, "iter", 0): columns}, None)
+    reason = "cost_log holds 2048 rows (> 1024)"
+    (payloads / "kernel_limits_leaves.json").write_text(
+        json.dumps({"available": False, "meta": {"reason": reason}})
+    )
+    assert predict._leaf_limits(tmp_path) == ({}, reason)
+    limits, why = predict._leaf_limits(tmp_path / "missing")
+    assert limits == {}
+    assert why.startswith("kernel-limits payload unreadable")

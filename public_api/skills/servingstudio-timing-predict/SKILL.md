@@ -271,7 +271,9 @@ by kernel kind. Each case's `sections` gives, per section:
   measured grid, by flag: `extrapolated` (outside the grid), `jit` or
   `no_coverage`;
 - `limits`, each kernel leaf's distance to its limits, as arrays indexed by
-  slot like `slot_backend` (absent when the Analyzer could not run). `ms` is
+  slot like `slot_backend` (absent when the Analyzer gave none; the answer's
+  top-level `limits_unavailable` then says why, e.g. more than 1,024 cost-log
+  rows). `ms` is
   one call's predicted time, `flops` its FLOPs, `local_bytes` its HBM bytes
   and `network_bytes` the bytes the leaf sends per GPU over the interconnect
   (each 0 where it does not apply). A kernel that fuses communication into its
