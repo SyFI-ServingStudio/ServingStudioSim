@@ -36,6 +36,12 @@ pub(crate) struct GridPeakRates {
     pub tflops: f64,
     pub gbps: f64,
     pub max_arithmetic_intensity_flops_per_byte: f64,
+    /// Network bytes per FLOP of a kind that fuses communication into compute
+    /// (its leaves log FLOPs and HBM bytes; network bytes = FLOPs × this); `0`
+    /// for every other kind.
+    pub network_bytes_per_flop: f64,
+    /// The same per HBM byte, for a fused kind that does no FLOPs.
+    pub network_bytes_per_byte: f64,
 }
 
 /// The run's per-config peaks plus where they came from (for the report caveat).
@@ -139,12 +145,16 @@ fn load(log_dir: &Path) -> Option<GridPeakCatalog> {
         }
         let max_arithmetic_intensity_flops_per_byte =
             entry.max_arithmetic_intensity_flops_per_byte?;
+        let network_bytes_per_flop = entry.network_bytes_per_flop?;
+        let network_bytes_per_byte = entry.network_bytes_per_byte?;
         rates_by_config_key.insert(
             config_key(&entry.kind, &entry.config),
             GridPeakRates {
                 tflops: entry.peak_tflops,
                 gbps: entry.peak_gbps,
                 max_arithmetic_intensity_flops_per_byte,
+                network_bytes_per_flop,
+                network_bytes_per_byte,
             },
         );
     }
@@ -209,6 +219,9 @@ fn generate(
             .get("max_arithmetic_intensity_flops_per_byte")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        let ratio = |name: &str| result.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+        let network_bytes_per_flop = ratio("network_bytes_per_flop");
+        let network_bytes_per_byte = ratio("network_bytes_per_byte");
         if error.is_none() {
             rates_by_config_key.insert(
                 config_key(kind, config),
@@ -216,6 +229,8 @@ fn generate(
                     tflops: peak_tflops,
                     gbps: peak_gbps,
                     max_arithmetic_intensity_flops_per_byte,
+                    network_bytes_per_flop,
+                    network_bytes_per_byte,
                 },
             );
         }
@@ -225,6 +240,8 @@ fn generate(
             "peak_tflops": peak_tflops,
             "peak_gbps": peak_gbps,
             "max_arithmetic_intensity_flops_per_byte": max_arithmetic_intensity_flops_per_byte,
+            "network_bytes_per_flop": network_bytes_per_flop,
+            "network_bytes_per_byte": network_bytes_per_byte,
             "error": error,
         }));
     }
@@ -280,6 +297,10 @@ struct SidecarEntry {
     // Optional on purpose: an old sidecar must be regenerated rather than
     // silently classifying every compute kernel as memory-bound.
     max_arithmetic_intensity_flops_per_byte: Option<f64>,
+    // Optional for the same reason: a sidecar written before fused kernels
+    // carried network bytes must be regenerated, or their network bound is lost.
+    network_bytes_per_flop: Option<f64>,
+    network_bytes_per_byte: Option<f64>,
     #[serde(default)]
     error: Option<String>,
 }

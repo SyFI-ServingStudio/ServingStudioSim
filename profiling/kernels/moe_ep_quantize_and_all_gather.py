@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork
 
 KIND = "moe_ep_quantize_and_all_gather"
 
@@ -68,6 +69,19 @@ DOC = KernelDoc(
     reference=None,
     fuses_communication=True,
 )
+
+
+def work(args: MoeEpQuantizeAndAllGatherArgs) -> KernelWork:
+    """The local HBM traffic of one GPU: its bf16 tokens read for quantization
+    and every GPU's NVFP4 rows, scales, weights and IDs landing in its buffer;
+    the row's bus bandwidth gives the network bytes."""
+
+    token_bytes = args.hidden_size / 2 + args.hidden_size / 16 + 8 * args.top_k
+    own = max(args.per_rank_tokens)
+    return KernelWork(
+        flops=0.0,
+        hbm_bytes=float(own * args.hidden_size * 2 + sum(args.per_rank_tokens) * token_bytes),
+    )
 
 
 register(

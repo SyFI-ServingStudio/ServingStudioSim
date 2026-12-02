@@ -328,7 +328,15 @@ impl LeafBound {
 /// every scope.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LeafLimits {
+    /// The resource the hardware limit divides by: a fused leaf whose network
+    /// bytes at the link outlast its local work reads `Network`.
     pub(crate) bound: LeafBound,
+    /// Bytes the leaf moves per GPU over the interconnect: a communication
+    /// leaf's logged bytes, a fused leaf's FLOPs (or, without FLOPs, HBM bytes)
+    /// × its config's network bytes per unit, else 0.
+    pub(crate) network_bytes: f64,
+    /// A local leaf's HBM bytes (0 for a communication leaf).
+    pub(crate) local_bytes: f64,
     /// R2: the predicted / observed time.
     pub(crate) observed_ms: f64,
     /// R3: at the config's best grid rate (locked: = observed).
@@ -382,6 +390,12 @@ pub(super) fn leaf_rungs_ms(
 /// analysis uses the bound class R3 chose from the config's large-grid peaks;
 /// locked analysis classifies the current point against the ridge
 /// (`hardware_bandwidth_gbps` is HBM, for that ridge).
+///
+/// A leaf whose kind fuses communication into compute is a local leaf: each
+/// rung is its FLOPs or HBM bytes at that rung's rate, but never below its
+/// network bytes at the one-way interconnect, which no rate past the link can
+/// beat (`limit = max(local limit, network bytes / link)`, still capped by the
+/// rung above).
 pub(crate) fn leaf_limits(
     fold_plan: &SectionFoldPlan,
     slot: usize,
@@ -439,14 +453,40 @@ pub(crate) fn leaf_limits(
         fold_plan.hardware_peak_tflops_by_slot[slot],
         fold_plan.hardware_peak_gbps_by_slot[slot],
     );
+    let fused_network_bytes = if is_communication {
+        0.0
+    } else {
+        (leaf_flops * fold_plan.network_bytes_per_flop_by_slot[slot]
+            + leaf_bytes * fold_plan.network_bytes_per_byte_by_slot[slot])
+            .max(0.0)
+    };
+    let network_floor_ms = if fused_network_bytes > 0.0 && fold_plan.link_gbps > 0.0 {
+        fused_network_bytes / fold_plan.link_gbps / 1e6
+    } else {
+        0.0
+    };
+    // The floor applies down the chain, each rung still capped by the one above.
+    let per_config_best_ms = per_config_best_ms
+        .max(network_floor_ms)
+        .min(observed_time_ms);
+    let sustained_ms = sustained_ms.max(network_floor_ms).min(per_config_best_ms);
+    let achievable_ms = achievable_ms.max(network_floor_ms).min(sustained_ms);
+    let network_bound = network_floor_ms > 0.0 && network_floor_ms >= hardware_ms;
+    let hardware_ms = hardware_ms.max(network_floor_ms).min(achievable_ms);
     LeafLimits {
-        bound: if is_communication {
+        bound: if is_communication || network_bound {
             LeafBound::Network
         } else if uses_compute_throughput {
             LeafBound::Compute
         } else {
             LeafBound::Memory
         },
+        network_bytes: if is_communication {
+            leaf_bytes
+        } else {
+            fused_network_bytes
+        },
+        local_bytes: if is_communication { 0.0 } else { leaf_bytes },
         observed_ms: observed_time_ms,
         per_config_best_ms,
         sustained_ms,

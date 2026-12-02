@@ -271,8 +271,10 @@ class KernelDoc:
     whose Rust config carries both of its fields. ``fuses_communication`` marks a
     kind that moves data between GPUs inside a launch that also computes (a GEMM
     fused with an all-gather, a MoE layer that dispatches and combines its own
-    tokens): optimality keeps it a local kernel, and its measured time, hence its
-    distance to the hardware limit, includes that network time.
+    tokens): optimality keeps it a local kernel whose limit is never below its
+    network bytes at the link. Such a kind module also defines ``work(args)``
+    (:mod:`profiling.db.work`), the half of its work its row's metric family
+    lacks.
     """
 
     title: str

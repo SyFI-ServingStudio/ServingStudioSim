@@ -22,7 +22,16 @@ A communication leaf (`prepare::is_communication_kind`, the one list) is an
 ordinary leaf whose resource is the network: its bytes moved per GPU are divided
 by a link rate at every rung, and R6/R7 count it as unnecessary work (an ideal
 single device moves nothing). A kernel that fuses communication into compute
-stays a local leaf; its kind's DOC declares `fuses_communication`.
+stays a local leaf; its kind's DOC declares `fuses_communication`. Its kind
+module's `work(args)` (`profiling/db/work.py`) supplies the half its profile row
+lacks (FLOPs and HBM bytes for a fused GEMM + collective, network bytes for a
+MoE layer that dispatches its own tokens), so it logs FLOPs and HBM bytes like
+any local leaf, and its network bytes come back as FLOPs (or HBM bytes) times
+the config's `network_bytes_per_flop` / `network_bytes_per_byte` from
+`raw/kernel_grid_peaks.json`. Each rung is `min(rung above, max(local limit,
+network bytes / one-way interconnect))` (`fold::leaf_limits`). A mixed MMA's
+compute peak is its wider operand's: a config's wider `activation_dtype`
+overrides the marked weight dtype (MXFP8 x MXFP4 mega MoE runs at FP8).
 
 Buckets telescope and sum exactly back to Real, drawn as a stacked bar at five
 levels — cluster / pool / worker / iteration (idle 0 by construction) / per-kernel.
@@ -184,7 +193,13 @@ appear in `omitted_rungs` with the reason. `provenance.communication_leaves`
 lists the selected communication leaves, and `provenance.fused_communication_leaves` lists the
 selected leaves whose kind's DOC declares `fuses_communication` (a GEMM fused
 with an all-gather, a MoE layer that dispatches its own tokens): they stay local
-kernels, so their gap includes the network time they carry.
+kernels whose limits are never below their network bytes at the one-way
+interconnect. Scoped R6/R7 price each `model.work` row at its own
+`compute_dtype` peak (the pool's model dtype only for rows from labelers that
+predate it), like the whole-run ladder. Unlocked scoped R6/R7 label the
+saturated workload (`UNLOCKED_ITERATION_REPLICATION_FACTOR` replicas, weight
+reads amortised), as the whole-run unlocked ladder does, so they sit on the same
+saturated-batch basis as unlocked R3..R5; locked mode labels the actual batch.
 
 ## Cost model notes
 

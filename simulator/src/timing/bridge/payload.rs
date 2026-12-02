@@ -275,6 +275,22 @@ impl KernelMetrics {
         }
         0
     }
+
+    /// Bytes this leaf sent over the interconnect per GPU: `busbw × time`. A
+    /// communication row's [`Self::bytes`] already is this; a row of a kind
+    /// that fuses communication into compute carries both rates, so `bytes`
+    /// is its HBM traffic and this its network traffic. 0 without `busbw`.
+    pub fn network_bytes(&self) -> f64 {
+        let Some(busbw_gbps) = self.busbw_gbps else {
+            return 0.0;
+        };
+        let value = busbw_gbps * (self.time_ms / 1000.0) * 1e9;
+        if finite_non_negative(value) {
+            value
+        } else {
+            0.0
+        }
+    }
 }
 
 fn finite_non_negative(value: f64) -> bool {

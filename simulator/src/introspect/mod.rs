@@ -138,6 +138,11 @@ struct PeakItemResult {
     /// Highest algorithmic intensity among fitted cells. The analyzer compares
     /// this with the GPU-spec ridge point to choose R3's one throughput basis.
     max_arithmetic_intensity_flops_per_byte: f64,
+    /// Network bytes per FLOP of a kind that fuses communication into compute
+    /// (`PeakRates::network_bytes_per_flop`); `0` for every other kind.
+    network_bytes_per_flop: f64,
+    /// The same per HBM byte, for a fused kind without FLOPs.
+    network_bytes_per_byte: f64,
     /// Set (with the rates left `0`) when this one config failed to build — e.g.
     /// a profile.db row is missing. A per-item error keeps one bad config from
     /// sinking the whole sidecar; the caller degrades that leaf to its observed peak.
@@ -285,6 +290,8 @@ pub fn run_kernel_query() -> anyhow::Result<()> {
                             peak_tflops: 0.0,
                             peak_gbps: 0.0,
                             max_arithmetic_intensity_flops_per_byte: 0.0,
+                            network_bytes_per_flop: 0.0,
+                            network_bytes_per_byte: 0.0,
                             error: Some(format!("{e:#}")),
                         });
                         continue;
@@ -299,6 +306,8 @@ pub fn run_kernel_query() -> anyhow::Result<()> {
                             peak_gbps: peak.gbps,
                             max_arithmetic_intensity_flops_per_byte: peak
                                 .max_arithmetic_intensity_flops_per_byte,
+                            network_bytes_per_flop: peak.network_bytes_per_flop,
+                            network_bytes_per_byte: peak.network_bytes_per_byte,
                             error: None,
                         });
                     }
@@ -307,6 +316,8 @@ pub fn run_kernel_query() -> anyhow::Result<()> {
                         peak_tflops: 0.0,
                         peak_gbps: 0.0,
                         max_arithmetic_intensity_flops_per_byte: 0.0,
+                        network_bytes_per_flop: 0.0,
+                        network_bytes_per_byte: 0.0,
                         error: Some(format!(
                             "build failed (often a missing profile.db row): {e:#}"
                         )),

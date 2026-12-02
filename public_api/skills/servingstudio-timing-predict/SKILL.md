@@ -285,9 +285,13 @@ by kernel kind. On a speculative member each case also has `speculative`
 - `limits`, each kernel leaf's distance to its limits, as arrays indexed by
   slot like `slot_backend` (absent when the Analyzer could not run). `ms` is
   one call's predicted time, `flops` its FLOPs, `local_bytes` its HBM bytes
-  and `network_bytes` the bytes a communication leaf moves per GPU (each 0
-  where it does not apply; a kernel that fuses a collective into a GEMM is a
-  local leaf). `locked` (the batch as given) and `unlocked` (the kernel's
+  and `network_bytes` the bytes the leaf sends per GPU over the interconnect
+  (each 0 where it does not apply). A kernel that fuses communication into its
+  compute (a GEMM fused with an all-gather or reduce-scatter, a MoE layer that
+  dispatches its own tokens) is a local leaf with both: its limits are its
+  FLOPs or HBM bytes at each rate, but never below its `network_bytes` at the
+  one-way interconnect, and its `bound` reads `network` when that is what
+  binds. `locked` (the batch as given) and `unlocked` (the kernel's
   config at its best batch) each hold `bound` (`compute`, `memory` or
   `network`) and the time that work takes at three rates:
   `sustained_ms` (what the GPU holds back to back under its power cap; for

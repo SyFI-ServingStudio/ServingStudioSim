@@ -159,13 +159,9 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
                     })
                     .collect()
             };
-            let communication = &plan.is_communication_by_slot;
-            let split = |is_network: bool| -> Vec<Value> {
-                bytes
-                    .iter()
-                    .zip(communication)
-                    .map(|(&value, &is_comm)| rounded(if is_comm == is_network { value } else { 0.0 }))
-                    .collect()
+            let locked = limits(true);
+            let column = |value: fn(&LeafLimits) -> f64| -> Vec<Value> {
+                locked.iter().map(|limit| rounded(value(limit))).collect()
             };
             entries.push(json!({
                 "pool_tag": pool_tag,
@@ -175,9 +171,9 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
                 "layer": value_f64(col(batch, "layer")?, row)? as i64,
                 "ms": times.iter().copied().map(rounded).collect::<Vec<_>>(),
                 "flops": flops.iter().copied().map(rounded).collect::<Vec<_>>(),
-                "local_bytes": split(false),
-                "network_bytes": split(true),
-                "locked": mode_json(&limits(true), false),
+                "local_bytes": column(|limit| limit.local_bytes),
+                "network_bytes": column(|limit| limit.network_bytes),
+                "locked": mode_json(&locked, false),
                 "unlocked": mode_json(&limits(false), true),
             }));
         }
@@ -241,12 +237,13 @@ fn definitions() -> Value {
         "ms": "the predicted time of one call of the leaf (Scale ancestors repeat it)",
         "flops": "FLOPs the leaf's kernel logged",
         "local_bytes": "HBM bytes a local leaf logged (0 for a communication leaf)",
-        "network_bytes": "bytes a communication leaf moves per GPU (bus bandwidth x time; 0 for a local leaf); kernels that fuse communication into compute are local leaves",
-        "bound": "compute | memory | network: the resource the limits divide by; locked classifies the leaf's current FLOPs/byte against the GPU ridge, unlocked uses the class R3 chose from the config's large-grid peaks",
+        "network_bytes": "bytes the leaf moves per GPU over the interconnect: a communication leaf's logged bytes (bus bandwidth x time); for a local leaf whose kind fuses communication into compute (KernelDoc.fuses_communication), its FLOPs (HBM bytes for a fused kind without FLOPs) x its config's network bytes per FLOP (per HBM byte); 0 for every other local leaf",
+        "bound": "compute | memory | network: the resource the hardware limit divides by; locked classifies the leaf's current FLOPs/byte against the GPU ridge, unlocked uses the class R3 chose from the config's large-grid peaks; a fused leaf reads network when its network bytes at the one-way interconnect outlast its local work",
         "per_config_best_ms": "unlocked only: the work at the config's best grid rate (R3)",
         "sustained_ms": "R4a: compute at the sustained back-to-back GEMM rate of its dtype class, memory at the sustained large-copy rate (gpu/spec.json sustained); network at the burst rate (no sustained link rate is measured)",
         "burst_ms": "R4b: compute at the best measured single_gemm of its dtype class, memory at the best >= 1 GiB copy, network at the best bus bandwidth any grid config of the kind reached on this GPU",
         "hardware_ms": "R5: compute or memory at the gpu/spec.json peak, network at the one-way interconnect (half the bidirectional interconnect_bandwidth_gbps)",
+        "fused": "a leaf whose kind fuses communication into compute is a local leaf: every limit is its FLOPs or HBM bytes at that rate, but never below network_bytes at the one-way interconnect (limit = max(local limit, network_bytes / link)), capped by the limit above",
         "monotone": "each limit is capped at the one above it: ms >= per_config_best_ms >= sustained_ms >= burst_ms >= hardware_ms (locked: ms >= sustained_ms)",
     })
 }

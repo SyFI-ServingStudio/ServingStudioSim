@@ -83,6 +83,16 @@ pub(super) struct SectionFoldPlan {
     /// Hardware spec bandwidth for R5: HBM for a local leaf, the one-way
     /// interconnect for a communication leaf (`0` = no spec).
     pub(super) hardware_peak_gbps_by_slot: Vec<f64>,
+    /// Network bytes per FLOP and per HBM byte of a local leaf whose kind
+    /// fuses communication into compute (from its grid peaks; `0` for every
+    /// other leaf, and one of the two is `0`). Its network bytes are its FLOPs
+    /// and HBM bytes times these, and no rung puts it below those bytes at the
+    /// one-way interconnect (`link_gbps`).
+    pub(super) network_bytes_per_flop_by_slot: Vec<f64>,
+    pub(super) network_bytes_per_byte_by_slot: Vec<f64>,
+    /// One-way interconnect GB/s (`0` = no spec): the link a fused leaf's
+    /// network bytes are bounded by at every rung.
+    pub(super) link_gbps: f64,
 }
 
 /// Intern every manifest leaf into a global location, and precompute each
@@ -117,6 +127,8 @@ pub(super) fn build_section_fold_plans(
             let mut achievable_peak_gbps_by_slot = Vec::with_capacity(num_slots);
             let mut hardware_peak_tflops_by_slot = Vec::with_capacity(num_slots);
             let mut hardware_peak_gbps_by_slot = Vec::with_capacity(num_slots);
+            let mut network_bytes_per_flop_by_slot = Vec::with_capacity(num_slots);
+            let mut network_bytes_per_byte_by_slot = Vec::with_capacity(num_slots);
             for leaf in &manifest.slots {
                 let is_communication = is_communication_kind(&leaf.kind);
                 let location_id =
@@ -138,6 +150,13 @@ pub(super) fn build_section_fold_plans(
                     .unwrap_or_default();
                 grid_peak_tflops_by_slot.push(peak.tflops);
                 grid_peak_gbps_by_slot.push(peak.gbps);
+                let (per_flop, per_byte) = if is_communication {
+                    (0.0, 0.0)
+                } else {
+                    (peak.network_bytes_per_flop, peak.network_bytes_per_byte)
+                };
+                network_bytes_per_flop_by_slot.push(per_flop);
+                network_bytes_per_byte_by_slot.push(per_byte);
                 let dtype = compute_dtypes.dtype(&leaf.kind, &leaf.kernel_config);
                 let hardware_peak_tflops = if is_communication {
                     0.0
@@ -221,6 +240,9 @@ pub(super) fn build_section_fold_plans(
                     achievable_peak_gbps_by_slot,
                     hardware_peak_tflops_by_slot,
                     hardware_peak_gbps_by_slot,
+                    network_bytes_per_flop_by_slot,
+                    network_bytes_per_byte_by_slot,
+                    link_gbps: gpu_spec.interconnect_one_way_gbps,
                 },
             );
         }
@@ -263,6 +285,15 @@ fn r3_uses_compute_throughput(
 /// Collective / point-to-point leaves: their resource is the network, so every
 /// rung limits their bytes by a link rate, and R6 counts them as unnecessary.
 ///
+/// `sparse_mla_shard_q` is here: it is one Triton kernel that only stores
+/// query / output rows into the peers' symmetric-memory buffers between two
+/// barriers (the ShardQ token/head exchange), with no arithmetic of its own.
+///
+/// A kind that fuses communication into compute (`fused_ag_gemm`,
+/// `cute_gemm_rs`, `mega_moe*`, its DOC's `fuses_communication`) is not: it is
+/// a local leaf whose network bytes only bound it from below (see
+/// `SectionFoldPlan::network_bytes_per_flop_by_slot`).
+///
 /// `moe_alltoall` is here because it is the MoE expert-parallel exchange itself:
 /// leaving it out of this list would limit hundreds of milliseconds of MNNVL
 /// traffic by HBM, as optimizable local compute.
@@ -290,6 +321,7 @@ pub(super) fn is_communication_kind(kind: &str) -> bool {
             | "scatter"
             | "send"
             | "recv"
+            | "sparse_mla_shard_q"
     ) || kind.starts_with("p2p")
         || kind.starts_with("nccl")
         || kind.starts_with("comm")
@@ -332,6 +364,19 @@ mod tests {
             "row_all_gather",
         ] {
             assert!(is_communication_kind(kind), "{kind}");
+        }
+    }
+
+    #[test]
+    fn shard_q_exchange_is_communication_and_fused_gemms_are_not() {
+        assert!(is_communication_kind("sparse_mla_shard_q"));
+        for kind in [
+            "fused_ag_gemm",
+            "cute_gemm_rs",
+            "mega_moe",
+            "mega_moe_relu2_postnorm",
+        ] {
+            assert!(!is_communication_kind(kind), "{kind}");
         }
     }
 
