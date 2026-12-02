@@ -87,7 +87,7 @@ variants:
       dp_size: 1
       ep_fabric: nvlink
       routing: corpus
-      token_corpus_file: ../../../logs/20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_corpus/token_corpus/manifest.json
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json
     worker:
       type: speculative
       max_batch_tokens: 8192

@@ -1,0 +1,23 @@
+# vLLM (amazon-fmr-ergo) Ergo MXFP4 verifying the DSpark draft (8 draft tokens)
+# on one HGX B200 NVL8 node: TP8 attention, the routed experts EP8 over NVLink
+# with deep_gemm_mega_moe (presets/alignment/ergo_mxfp4_b200_tp8_ep8). The MoE
+# rows are measured for this capture's routes on this deployment. max_model_len
+# 131072 is the capture's --max-model-len.
+checkpoint: Amazon-FMR/Ergo
+gpu: NVIDIA B200
+arch:
+  type: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
+  draft_tokens: 8
+  tp_size: 8
+  dp_size: 1
+  ep_fabric: nvlink
+  max_model_len: ${max_model_len}
+  routing: ${routing}
+  token_corpus_file: ${token_corpus_file}
+sweep:
+  max_model_len: [131072]
+compound:
+  workload:
+    diverse_100:
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json
