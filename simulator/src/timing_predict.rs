@@ -287,10 +287,12 @@ struct SpeculativePredictCase {
     groups: Vec<SpeculativePredictGroup>,
 }
 
-/// Decode pairs are [final verify-row KV length, query width]. Ordinary decode
-/// shorthand is deliberately absent: it loses request/query cardinality.
+/// Decode is EITHER the exact `[final verify-row KV length, query width]` pairs
+/// (`decode_requests`) OR the uniform shorthand (`decode_count` +
+/// `average_decode_length`), which keeps request cardinality by spelling each
+/// request at the full verify width — never both.
 /// Its fields are published by `list-params` (`predict_cases`).
-#[derive(Debug, Deserialize, ParamStruct)]
+#[derive(Debug, Default, Deserialize, ParamStruct)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SpeculativePredictGroup {
     /// Prefill requests, one `[prefix_len, append_len]` each: the tokens already
@@ -304,6 +306,15 @@ pub(crate) struct SpeculativePredictGroup {
     /// `max_model_len - 1`).
     #[serde(default)]
     decode_requests: Vec<[u32; 2]>,
+    /// Shorthand for `decode_requests`: this many decode requests, each
+    /// `[average_decode_length, draft_tokens + 1]` (the full verify width).
+    /// Give this or `decode_requests`, not both.
+    #[serde(default)]
+    decode_count: Option<u32>,
+    /// The final verify-row KV length of each `decode_count` request; required
+    /// with it, and at least `draft_tokens + 1`.
+    #[serde(default)]
+    average_decode_length: Option<u32>,
 }
 
 impl SpeculativePredictGroup {
@@ -312,6 +323,23 @@ impl SpeculativePredictGroup {
         draft_tokens: u32,
         max_model_len: u32,
     ) -> Result<SpeculativeArchGroupInput> {
+        // decode source: exact pairs xor uniform shorthand xor neither.
+        let decode_requests = match (self.decode_requests.is_empty(), self.decode_count) {
+            (_, None) => self.decode_requests,
+            (true, Some(count)) => {
+                let kv_len = self
+                    .average_decode_length
+                    .context("decode_count requires average_decode_length")?;
+                ensure!(kv_len > 0, "average_decode_length must be > 0");
+                let width = draft_tokens
+                    .checked_add(1)
+                    .context("verify width overflows u32")?;
+                vec![[kv_len, width]; count as usize]
+            }
+            (false, Some(_)) => {
+                bail!("group sets both decode_requests and decode_count; use exactly one")
+            }
+        };
         let mut group = SpeculativeArchGroupInput::default();
         for [prefix, append] in self.prefill_chunk_pairs {
             ensure!(append > 0, "prefill append must be positive");
@@ -322,7 +350,7 @@ impl SpeculativePredictGroup {
                 .context("prefill token sum overflows u32")?;
             group.prefill_chunk_pairs.push((prefix, append));
         }
-        for [kv_len, query_len] in self.decode_requests {
+        for [kv_len, query_len] in decode_requests {
             ensure_fits("final verify KV length", kv_len, max_model_len)?;
             // A case states no acceptance, so every row commits.
             let row = SpeculativeDecodeInput {
@@ -942,7 +970,56 @@ mod tests {
         assert!(
             serde_json::from_str::<PredictGroup>(r#"{"decode_requests": [[105, 6]]}"#).is_err()
         );
-        assert!(serde_json::from_str::<SpeculativePredictGroup>(r#"{"decode_count": 2}"#).is_err());
+        let shorthand: SpeculativePredictGroup =
+            serde_json::from_str(r#"{"decode_count": 2}"#).unwrap();
+        let err = shorthand.into_arch_group(5, 8192).unwrap_err().to_string();
+        assert!(err.contains("average_decode_length"), "got: {err}");
+    }
+
+    /// `decode_count` + `average_decode_length` is `decode_count` full-width
+    /// `[average_decode_length, draft_tokens + 1]` pairs.
+    #[test]
+    fn speculative_shorthand_equals_explicit_full_width_requests() {
+        let parse = |json: &str| -> SpeculativeArchGroupInput {
+            serde_json::from_str::<SpeculativePredictGroup>(json)
+                .unwrap()
+                .into_arch_group(7, 131_072)
+                .unwrap()
+        };
+        let shorthand = parse(
+            r#"{"prefill_chunk_pairs": [[0, 512]], "decode_count": 3, "average_decode_length": 4096}"#,
+        );
+        let explicit = parse(
+            r#"{"prefill_chunk_pairs": [[0, 512]], "decode_requests": [[4096, 8], [4096, 8], [4096, 8]]}"#,
+        );
+        assert_eq!(shorthand.decode_requests, explicit.decode_requests);
+        assert_eq!(
+            (shorthand.batch_tokens, shorthand.prefill_tokens, shorthand.decode_tokens),
+            (explicit.batch_tokens, explicit.prefill_tokens, explicit.decode_tokens)
+        );
+        assert_eq!(shorthand.total_kv_len, explicit.total_kv_len);
+        assert_eq!(shorthand.prefill_chunk_pairs, explicit.prefill_chunk_pairs);
+        assert_eq!(shorthand.decode_tokens, 24);
+    }
+
+    #[test]
+    fn speculative_shorthand_rejects_both_forms_and_short_contexts() {
+        let lower = |json: &str| {
+            serde_json::from_str::<SpeculativePredictGroup>(json)
+                .unwrap()
+                .into_arch_group(7, 131_072)
+                .unwrap_err()
+                .to_string()
+        };
+        let both = lower(
+            r#"{"decode_requests": [[4096, 8]], "decode_count": 1, "average_decode_length": 4096}"#,
+        );
+        assert!(both.contains("exactly one"), "got: {both}");
+        // A verify row of 8 queries needs a context of at least 8.
+        let short = lower(r#"{"decode_count": 1, "average_decode_length": 4}"#);
+        assert!(short.contains("kv_len 4"), "got: {short}");
+        let long = lower(r#"{"decode_count": 1, "average_decode_length": 131073}"#);
+        assert!(long.contains("exceeds max_model_len"), "got: {long}");
     }
 
     #[test]
@@ -951,12 +1028,14 @@ mod tests {
             let group = SpeculativePredictGroup {
                 prefill_chunk_pairs: vec![],
                 decode_requests: vec![pair],
+                ..Default::default()
             };
             assert!(group.into_arch_group(5, 8192).is_err());
         }
         let group = SpeculativePredictGroup {
             prefill_chunk_pairs: vec![[u32::MAX, 1]],
             decode_requests: vec![],
+            ..Default::default()
         };
         assert!(group.into_arch_group(5, 8192).is_err());
     }
@@ -969,6 +1048,7 @@ mod tests {
             let group = SpeculativePredictGroup {
                 prefill_chunk_pairs: vec![],
                 decode_requests: vec![pair],
+                ..Default::default()
             };
             let lowered = group.into_arch_group(5, 8192).unwrap();
             assert_eq!(lowered.decode_tokens, pair[1]);
@@ -978,6 +1058,7 @@ mod tests {
         let full = SpeculativePredictGroup {
             prefill_chunk_pairs: vec![],
             decode_requests: vec![[8192, 6]],
+            ..Default::default()
         };
         assert_eq!(full.into_arch_group(5, 8192).unwrap().decode_tokens, 6);
         // Clipped anywhere else, empty, or wider than the window is refused.
@@ -985,6 +1066,7 @@ mod tests {
             let group = SpeculativePredictGroup {
                 prefill_chunk_pairs: vec![],
                 decode_requests: vec![pair],
+                ..Default::default()
             };
             assert!(group.into_arch_group(5, 8192).is_err(), "{pair:?}");
         }
@@ -1013,6 +1095,7 @@ mod tests {
         let speculative = SpeculativePredictGroup {
             prefill_chunk_pairs: vec![[8000, 193]],
             decode_requests: vec![],
+            ..Default::default()
         };
         assert_eq!(
             speculative
