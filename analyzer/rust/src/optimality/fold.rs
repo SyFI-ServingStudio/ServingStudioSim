@@ -21,6 +21,44 @@ use crate::trace::manifest::BalancedFold;
 use super::prepare::SectionFoldPlan;
 use super::{FOLD_RUNGS, MAX_STRIDE, TARGET_SAMPLED_ITERS};
 
+/// A routed-expert leaf's necessary work: its local R5 time, split by the
+/// resource it divides by. Nothing inside a routed-expert call is unnecessary
+/// (which experts a batch touches is the router's, not the kernel's), so this is
+/// the leaf's R5 contribution in the mode at hand, without the network floor of
+/// a kind that fuses dispatch/combine into the call (that stays communication).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RoutedWork {
+    pub(crate) compute: f64,
+    pub(crate) memory: f64,
+}
+
+impl RoutedWork {
+    pub(crate) fn total(self) -> f64 {
+        self.compute + self.memory
+    }
+
+    pub(crate) fn scaled(self, factor: f64) -> Self {
+        Self {
+            compute: self.compute * factor,
+            memory: self.memory * factor,
+        }
+    }
+
+    pub(crate) fn add_assign(&mut self, other: Self) {
+        self.compute += other.compute;
+        self.memory += other.memory;
+    }
+}
+
+/// One `(location, worker)` cell of the sampled fold, in GPU·ms before anchoring.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LocationFold {
+    /// `[R2, R3, R4a, R4b, R5]`.
+    pub(super) rungs_ms: [f64; FOLD_RUNGS],
+    /// The routed-expert share of R5 ([`RoutedWork`]); zero for other leaves.
+    pub(super) routed_ms: RoutedWork,
+}
+
 /// Per-worker exact totals + sampled fold accumulators.
 pub(super) struct WorkerFoldAccumulator {
     pub(super) pool_tag: String,
@@ -145,7 +183,7 @@ pub(super) async fn accumulate_fold(
     section_fold_plan_by_key: &HashMap<(String, u16, String), SectionFoldPlan>,
     worker_index_by_key: &HashMap<(String, u16), usize>,
     workers: &mut [WorkerFoldAccumulator],
-    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
+    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), LocationFold>,
 ) -> Result<u64> {
     let sql = format!(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, \
@@ -178,7 +216,7 @@ pub(super) async fn accumulate_iteration_fold(
     section_fold_plan_by_key: &HashMap<(String, u16, String), SectionFoldPlan>,
     worker_index_by_key: &HashMap<(String, u16), usize>,
     workers: &mut [WorkerFoldAccumulator],
-    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
+    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), LocationFold>,
 ) -> Result<u64> {
     let pool_tag = sql_string_literal(pool_tag);
     let sql = format!(
@@ -209,12 +247,14 @@ async fn accumulate_fold_query(
     section_fold_plan_by_key: &HashMap<(String, u16, String), SectionFoldPlan>,
     worker_index_by_key: &HashMap<(String, u16), usize>,
     workers: &mut [WorkerFoldAccumulator],
-    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
+    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), LocationFold>,
 ) -> Result<u64> {
     let record_batches = collect(ctx, &sql).await?;
     let mut sampled_rows = 0u64;
     let mut balanced_fold = BalancedFold::<FOLD_RUNGS>::default();
     let mut leaf_rungs_by_slot: Vec<[f64; FOLD_RUNGS]> = Vec::new();
+    // Per routed-expert slot: the local share of its R5, and its resource.
+    let mut routed_share_by_slot: Vec<Option<(f64, bool)>> = Vec::new();
     for batch in &record_batches {
         let pool_tags = string_column(batch, "pool_tag")?;
         let worker_ids = col(batch, "worker_id")?;
@@ -265,8 +305,10 @@ async fn accumulate_fold_query(
             let num_slots = fold_plan.location_id_by_slot.len();
             leaf_rungs_by_slot.clear();
             leaf_rungs_by_slot.resize(num_slots, [0.0; FOLD_RUNGS]);
+            routed_share_by_slot.clear();
+            routed_share_by_slot.resize(num_slots, None);
             for (slot, value_index) in (start..end).enumerate().take(num_slots) {
-                leaf_rungs_by_slot[slot] = leaf_rungs_ms(
+                let limits = leaf_limits(
                     fold_plan,
                     slot,
                     times.value(value_index) as f64,
@@ -275,6 +317,10 @@ async fn accumulate_fold_query(
                     hardware_bandwidth_gbps,
                     lock_batch_size,
                 );
+                leaf_rungs_by_slot[slot] = limits.rungs();
+                if fold_plan.routed_experts_by_slot[slot] {
+                    routed_share_by_slot[slot] = Some(limits.routed_share());
+                }
             }
             let row_rungs_ms = balanced_fold.fold(
                 &fold_plan.manifest,
@@ -285,11 +331,15 @@ async fn accumulate_fold_query(
                     let Some(&location_id) = fold_plan.location_id_by_slot.get(slot) else {
                         return;
                     };
-                    let location_worker_rungs = sampled_rungs_by_location_worker
+                    let cell = sampled_rungs_by_location_worker
                         .entry((location_id, worker_index))
-                        .or_insert([0.0; FOLD_RUNGS]);
+                        .or_default();
                     for rung_index in 0..FOLD_RUNGS {
-                        location_worker_rungs[rung_index] += contribution_ms[rung_index];
+                        cell.rungs_ms[rung_index] += contribution_ms[rung_index];
+                    }
+                    if let Some(Some(share)) = routed_share_by_slot.get(slot) {
+                        cell.routed_ms
+                            .add_assign(routed_work(contribution_ms[FOLD_RUNGS - 1], *share));
                     }
                 },
             );
@@ -348,6 +398,11 @@ pub(crate) struct LeafLimits {
     pub(crate) achievable_ms: f64,
     /// R5: at the GPU spec peak (network: one-way interconnect bandwidth).
     pub(crate) hardware_ms: f64,
+    /// R5 of the leaf's local work alone, before the network floor of a kind
+    /// that fuses communication (= `hardware_ms` for every other leaf).
+    pub(crate) local_hardware_ms: f64,
+    /// Whether the local work divides by the compute peak (else HBM).
+    pub(crate) local_uses_compute: bool,
 }
 
 impl LeafLimits {
@@ -361,28 +416,33 @@ impl LeafLimits {
             self.hardware_ms,
         ]
     }
+
+    /// The fraction of R5 that is the leaf's local work, and whether that work
+    /// is compute-bound: what a routed-expert leaf keeps as necessary work.
+    pub(crate) fn routed_share(&self) -> (f64, bool) {
+        let share = if self.hardware_ms > 0.0 {
+            (self.local_hardware_ms / self.hardware_ms).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (share, self.local_uses_compute)
+    }
 }
 
-/// [`leaf_limits`] in the fold's rung order.
-pub(super) fn leaf_rungs_ms(
-    fold_plan: &SectionFoldPlan,
-    slot: usize,
-    observed_time_ms: f64,
-    leaf_flops: f64,
-    leaf_bytes: f64,
-    hardware_bandwidth_gbps: f64,
-    lock_batch_size: bool,
-) -> [f64; FOLD_RUNGS] {
-    leaf_limits(
-        fold_plan,
-        slot,
-        observed_time_ms,
-        leaf_flops,
-        leaf_bytes,
-        hardware_bandwidth_gbps,
-        lock_batch_size,
-    )
-    .rungs()
+/// A routed-expert leaf's necessary work for one R5 contribution of it.
+pub(crate) fn routed_work(hardware_contribution: f64, (share, compute): (f64, bool)) -> RoutedWork {
+    let local = hardware_contribution * share;
+    if compute {
+        RoutedWork {
+            compute: local,
+            memory: 0.0,
+        }
+    } else {
+        RoutedWork {
+            compute: 0.0,
+            memory: local,
+        }
+    }
 }
 
 /// One leaf's limits. A communication leaf is limited like any other: its
@@ -472,6 +532,7 @@ pub(crate) fn leaf_limits(
     let sustained_ms = sustained_ms.max(network_floor_ms).min(per_config_best_ms);
     let achievable_ms = achievable_ms.max(network_floor_ms).min(sustained_ms);
     let network_bound = network_floor_ms > 0.0 && network_floor_ms >= hardware_ms;
+    let local_hardware_ms = hardware_ms;
     let hardware_ms = hardware_ms.max(network_floor_ms).min(achievable_ms);
     LeafLimits {
         bound: if is_communication || network_bound {
@@ -492,6 +553,8 @@ pub(crate) fn leaf_limits(
         sustained_ms,
         achievable_ms,
         hardware_ms,
+        local_hardware_ms: local_hardware_ms.min(hardware_ms),
+        local_uses_compute: uses_compute_throughput,
     }
 }
 

@@ -58,6 +58,13 @@ pub(super) struct Floors {
 }
 
 impl Floors {
+    /// Add routed-expert calls' own work (GPU·s), which the labeler leaves to
+    /// the run: necessary as is, so it adds to both floors unchanged.
+    pub(super) fn add_routed(&mut self, routed_gpu_s: f64) {
+        self.fused += routed_gpu_s;
+        self.segmented += routed_gpu_s;
+    }
+
     fn add_scaled(&mut self, other: Self, scale: f64) {
         self.fused += other.fused * scale;
         self.segmented += other.segmented * scale;

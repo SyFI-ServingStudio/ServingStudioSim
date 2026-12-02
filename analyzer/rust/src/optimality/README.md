@@ -185,7 +185,7 @@ selected node's CostTree wall fold times its physical-GPU count, read from
 `r1_busy` (= R0: a subtree runs inside one iteration, so it holds no scheduler
 idle), then `r2_balanced`, `r3_per_config_best`,
 `r4a_sustained_limit`, `r4b_achievable_limit` and `r5_hardware_limit`, which
-are the whole-run per-leaf substitution (`fold::leaf_rungs_ms`) folded from the
+are the whole-run per-leaf substitution (`fold::leaf_limits`) folded from the
 selected node with the same `BalancedFold`, so a rung means the same at every
 scope, communication leaves included (limited by link rates). Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
 locked R3 = R2. `r6_segmented_necessary` and `r7_scope_fused_necessary` require
