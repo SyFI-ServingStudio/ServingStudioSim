@@ -77,9 +77,9 @@ impl GridPeakCatalog {
         self.rates_by_config_key.is_empty()
     }
 
-    /// The best grid bandwidth any queried config of `kind` reached (`0` = none):
-    /// a communication kind's best measured bus bandwidth on this GPU, its R4b
-    /// burst rate.
+    /// The best grid bandwidth among the queried configs of `kind` — the configs
+    /// in this run's manifests, not every profiled config (`0` = none): a
+    /// communication kind's R4b burst rate.
     pub fn best_gbps_of_kind(&self, kind: &str) -> f64 {
         let prefix = config_key(kind, &Value::Null);
         let prefix = &prefix[..prefix.len() - "null".len()];

@@ -170,7 +170,7 @@ pub(super) fn build_section_fold_plans(
                 hardware_peak_tflops_by_slot.push(hardware_peak_tflops);
                 // A communication leaf's resource is the link: its bytes (moved
                 // per GPU) at the one-way interconnect for R5, and at the best bus
-                // bandwidth any grid config of its kind reached for R4b. No
+                // bandwidth among this run's configs of its kind for R4b. No
                 // sustained link rate is measured, so R4a uses that burst rate.
                 // gpu/spec.json has no inter-node bandwidth, so a cross-node
                 // leaf's R5 is that measured R4b rate.

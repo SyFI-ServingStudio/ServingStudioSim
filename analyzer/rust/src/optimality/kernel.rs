@@ -1,8 +1,7 @@
 //! Kernel tier — the per-location bars. Unlike the worker/pool/cluster tiers a
 //! location is a single leaf pooled across workers, so it carries only the five
-//! attributable-to-a-leaf buckets (batching / communication / kernel-gap / hw-gap
-//! / hw-optimal),
-//! no idle/imbalance. The fold's per-`(location, worker)` cells are anchored with
+//! attributable-to-a-leaf buckets (batching / kernel-gap / power-gap / hw-gap /
+//! hw-optimal), no idle/imbalance; a communication leaf is flagged `is_comm`. The fold's per-`(location, worker)` cells are anchored with
 //! each worker's factor and summed per location.
 
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +16,7 @@ use super::prepare::KernelLocation;
 use super::{ms_to_s, FOLD_RUNGS, TOP_KERNELS};
 
 /// Anchor the fold's per-`(location, worker)` R2..R5 cells with each worker's factor
-/// and sum per location → one `[R2, R3, R4, R4a, R4b, R5]` (GPU·ms) row per location.
+/// and sum per location → one `[R2, R3, R4a, R4b, R5]` (GPU·ms) row per location.
 pub(super) fn aggregate_kernel_rungs(
     sampled_rungs_by_location_worker: &HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
     worker_anchor_factors: &[f64],
@@ -35,7 +34,7 @@ pub(super) fn aggregate_kernel_rungs(
 }
 
 /// Kernel-level bars: per location the Real (balanced) GPU·s split into batching /
-/// communication / kernel-gap / power-gap / hw-gap / hw-optimal. Top-N by Real + an `other` roll-up.
+/// kernel-gap / power-gap / hw-gap / hw-optimal. Top-N by Real + an `other` roll-up.
 pub(super) fn kernel_levels_json(
     kernel_locations: &[KernelLocation],
     kernel_rungs_by_location: &[[f64; FOLD_RUNGS]],

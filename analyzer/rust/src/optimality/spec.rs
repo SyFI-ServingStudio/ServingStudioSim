@@ -13,7 +13,7 @@
 //! onto the `GpuSpec` shape the fold needs. Adapter semantics are explicit here:
 //!
 //! - `gpu/spec.json` JSON `null` (unsupported dtype for that GPU) maps to `0.0`,
-//!   meaning "no hardware ceiling, R5 leaf degrades to R4".
+//!   meaning "no hardware ceiling, R5 leaf degrades to R4b".
 //! - `peak_tflops` falls back to bf16 for an unrecognized dtype (the common
 //!   training/inference default) — the UI resolver, by contrast, keeps `None` for
 //!   unknown dtypes and never defaulted GPUs.
@@ -84,7 +84,7 @@ impl DtypeClass {
 impl GpuSpec {
     /// Dense compute peak (TFLOP/s) for a leaf's compute `dtype`. Falls back to
     /// bf16 (the common training/inference default) for an unrecognized dtype, and
-    /// to `0.0` — meaning "no hardware ceiling, R5 leaf degrades to R4" — when the
+    /// to `0.0` — meaning "no hardware ceiling, R5 leaf degrades to R4b" — when the
     /// matched spec entry lacks that field (e.g. an fp8 kernel on a pre-fp8 GPU).
     pub fn peak_tflops(&self, dtype: &str) -> f64 {
         match DtypeClass::of(dtype) {
@@ -124,7 +124,7 @@ impl GpuSpec {
 /// Resolve the run's `gpu_name` to a `gpu/spec.json` entry via the shared
 /// exact `name`/`aliases` resolver. Returns the matched canonical spec name (for
 /// the report, so the resolution is auditable) + its peaks. `None` when the
-/// file is absent/unparseable or no alias matches — R5 then collapses onto R4 (no
+/// file is absent/unparseable or no alias matches — R5 then collapses onto R4b (no
 /// hardware-gap bucket) with a logged caveat pointing at the missing alias.
 pub(crate) fn load_gpu_spec(repo_root: &Path, gpu_name: &str) -> Option<(String, GpuSpec)> {
     let resolved = resolve_gpu(repo_root, gpu_name)?;

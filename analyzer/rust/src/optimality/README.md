@@ -13,7 +13,7 @@ each successive gap is an attributable source of sub-optimality:
 | R2 Balanced        | real times, rank `Max`→mean, stream `Parallel` kept | **imbalance** (DP/EP straggler) |
 | R3 per-config best | unlocked: selected grid-peak throughput; locked: R2 unchanged | **batching** |
 | R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained`; network: the R4b rate | **kernel gap** |
-| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s | **power gap** (power-capped clocks) |
+| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s over the configs in this run's manifests | **power gap** (power-capped clocks) |
 | R5 hardware limit  | active regime's work unit / matching GPU-spec peak; network: one-way interconnect (half the bidirectional `interconnect_bandwidth_gbps`); cross-node (`p2p_inter`, NIC fabrics): R4b, as `gpu/spec.json` has no inter-node bandwidth (caveat) | **hardware gap** (best measured ↔ spec) |
 | R6 segmented necessary | sum of per-location semantic rooflines | **redundant work** |
 | R7 scope-fused necessary | fused semantic roofline within the allowed batch boundary | **fusion** |

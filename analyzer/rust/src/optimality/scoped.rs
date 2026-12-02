@@ -1115,7 +1115,7 @@ fn ladder_definitions(lock_batch_size: bool) -> [(&'static str, String); LADDER_
             },
         ),
         ("r4a_sustained_limit", "each local leaf's work at the GPU's sustained back-to-back GEMM / copy rate; each communication leaf's bytes at its R4b link rate (no sustained link rate is measured); R3 - R4a is kernel gap"),
-        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; each communication leaf's bytes at the best bus bandwidth any profiled config of its kind reached on this GPU (raw/kernel_grid_peaks.json); R4a - R4b is power gap"),
+        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; each communication leaf's bytes at the best grid bus bandwidth among the configs of its kind in this run's manifests (raw/kernel_grid_peaks.json); R4a - R4b is power gap"),
         ("r5_hardware_limit", "each local leaf's work at the gpu/spec.json compute / HBM peak; each communication leaf's bytes at the one-way interconnect bandwidth (half the spec's bidirectional interconnect_bandwidth_gbps), a cross-node one (p2p_inter, NIC fabrics) at its R4b rate since the spec has no inter-node bandwidth; R4b - R5 is hardware gap"),
     ]
     .map(|(name, definition)| (name, definition.to_owned()))
