@@ -75,8 +75,12 @@ backends/algorithms = different arch files (no in-file if/match polymorphism).
   or `mixed(&[…])` for an entry of several types; `validate` rejects a
   uniform precision the bytes are not whole blocks of. Mark a speculative
   draft's KV `.held_by(ModelRole::Draft)` (or `TargetAndDraft` for an MTP
-  layer counted in a target part), and list a draft the engine keeps in its
-  own pool with `with_separate_pool_part`, never charged.
+  layer counted in a target part). List every part the model holds, target
+  and draft; where the engine keeps it is engine overhead: `.stored_in(
+  PartStorage::OwnPool)` for a part in a pool of its own (a draft under vLLM
+  `--draft-kv-pool`), `PartStorage::PreallocatedSlots` for per-sequence slots
+  reserved before the pool (charge those through
+  `EngineOverhead::fixed_device_bytes`). L5 charges only the shared pool's.
   - Write each part's **one-copy** bytes (summed over its layers), then declare
     how it sits on the partition's ranks: `.sharded(n)` when split (KDA/GQA
     heads, PP stages), `.replicated(m)` when every rank holds it whole (MLA

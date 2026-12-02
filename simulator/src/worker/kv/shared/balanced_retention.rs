@@ -100,11 +100,11 @@ pub struct BalancedRetention {
     spec: BalancedRetentionSpec,
 }
 
-/// Charged bytes of `layout`'s per-token parts over [`SPAN_TOKENS`] tokens.
+/// Charged bytes of `layout`'s per-token shared-pool parts over
+/// [`SPAN_TOKENS`] tokens.
 fn charged_bytes_per_span(layout: &KvCacheLayout, options: &KvAccountingOptions) -> u64 {
     layout
-        .parts
-        .iter()
+        .pool_parts()
         .filter_map(|part| match part.growth {
             KvGrowth::PerToken { tokens_per_entry } => {
                 let entries = SPAN_TOKENS / u64::from(tokens_per_entry.max(1));

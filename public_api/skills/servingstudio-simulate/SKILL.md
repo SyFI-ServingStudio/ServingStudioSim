@@ -104,8 +104,9 @@ It answers:
   concurrency" for one partition, `result.request_parts` what one request of
   `max_model_len` holds per part, and `layout` the arch's declared parts
   (each with its `precision` and `model`: `target`, `draft` or
-  `target_and_draft`; `layout.separate_pool_parts` lists a draft's KV its
-  engine keeps in a pool of its own, outside this budget and the capacity);
+  `target_and_draft`; a part whose `overhead.stored_in` is `own_pool` (a
+  draft's own pool) or `preallocated_slots` (per-sequence slots in the
+  engine's fixed bytes) is outside the per-request charge and the capacity);
   bytes are over `attention_shards` GPUs.
 - `unavailable`: per capture, why the configuration cannot run it:
   `{"error": ...}` when it does not build, `{"missing": {<kernel role>:

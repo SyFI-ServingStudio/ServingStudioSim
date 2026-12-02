@@ -36,10 +36,15 @@
 //!
 //! Each part also says how its bytes are stored ([`KvPrecision`]: the element
 //! type of every tensor it keeps and any block scales beside them) and which
-//! model keeps it ([`ModelRole`]: the target, or a speculative draft). A
-//! draft whose engine keeps its KV in a pool of its own, outside the budget
-//! the target's capacity is computed from, lists its parts under
-//! [`KvCacheLayout::separate_pool_parts`]: reported, never charged.
+//! model keeps it ([`ModelRole`]: the target, or a speculative draft). The
+//! parts list everything a request holds in the model, target and draft alike.
+//!
+//! Where the engine keeps a part is engine overhead, not the model's:
+//! [`PartOverhead::stored_in`] says whether it sits in the shared paged pool
+//! (the default), in a pool of its own outside the KV budget (a draft's own
+//! pool), or in per-sequence slots the engine preallocates before sizing the
+//! pool (charged only as [`EngineOverhead::fixed_device_bytes`]). L5 charges
+//! only the shared pool's parts ([`KvCacheLayout::pool_parts`]).
 
 use serde::Serialize;
 
@@ -48,12 +53,9 @@ use crate::timing::bridge::DType;
 /// One request's persistent attention state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KvCacheLayout {
-    /// The parts the pool capacity is computed from: every part L5 charges.
+    /// Everything one request holds, target and draft. L5 charges the ones
+    /// the engine keeps in the shared pool ([`Self::pool_parts`]).
     pub parts: Vec<KvCachePart>,
-    /// Parts the engine keeps in a pool of their own (a draft model's own KV
-    /// pool), outside the budget `parts` share. Listed so a reader sees all the
-    /// KV a request keeps; L5 never charges them.
-    pub separate_pool_parts: Vec<KvCachePart>,
     pub engine: EngineOverhead,
 }
 
@@ -77,7 +79,7 @@ pub struct KvCachePart {
     /// SWA) is not reusable: a prefix hit stands, and that part recomputes its
     /// window.
     pub prefix_reusable: bool,
-    #[serde(flatten)]
+    /// What the engine adds to the part and where it keeps it.
     pub overhead: PartOverhead,
     /// How the part's bytes sit on the partition's ranks.
     pub placement: RankPlacement,
@@ -101,7 +103,7 @@ struct KvCachePartJson {
     /// average GPU's.
     per_gpu_bytes_per_entry: f64,
     prefix_reusable: bool,
-    #[serde(flatten)]
+    /// What the engine adds to the part and where it keeps it.
     overhead: PartOverhead,
     placement: RankPlacement,
 }
@@ -392,6 +394,24 @@ pub enum KvGrowth {
     PerRequest,
 }
 
+/// Where the serving engine keeps a part's bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartStorage {
+    /// The paged KV pool the engine sizes from its KV budget: what capacity,
+    /// admission, prefix reuse and tiering charge.
+    #[default]
+    SharedPool,
+    /// A pool of the part's own, outside the budget the shared pool is sized
+    /// from (vLLM `--draft-kv-pool` keeps a draft's KV in Pool 1). Never
+    /// charged against the shared pool.
+    OwnPool,
+    /// A slot per sequence the engine reserves before it sizes the pool
+    /// (DeepInfer's state slots): charged once, as
+    /// [`EngineOverhead::fixed_device_bytes`], never per request.
+    PreallocatedSlots,
+}
+
 /// What the serving engine adds to one part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PartOverhead {
@@ -403,6 +423,9 @@ pub struct PartOverhead {
     /// mode: one plus vLLM's speculative blocks. `None` means one. L5 adds
     /// align mode's previous-step copy to vLLM's concurrency estimate only.
     pub copies: Option<u32>,
+    /// Where the engine keeps the part. Anything but the shared pool is out of
+    /// every L5 charge.
+    pub stored_in: PartStorage,
 }
 
 /// What the serving engine adds to the whole pool.
@@ -444,7 +467,6 @@ impl KvCacheLayout {
     pub fn new() -> Self {
         Self {
             parts: Vec::new(),
-            separate_pool_parts: Vec::new(),
             engine: EngineOverhead::default(),
         }
     }
@@ -454,11 +476,12 @@ impl KvCacheLayout {
         self
     }
 
-    /// A part the engine keeps in a pool of its own, outside the budget the
-    /// capacity is computed from: listed, never charged.
-    pub fn with_separate_pool_part(mut self, part: KvCachePart) -> Self {
-        self.separate_pool_parts.push(part);
-        self
+    /// The parts the engine keeps in its shared paged pool: the only ones L5
+    /// charges (capacity, admission, unit size, prefix reuse, transfers and
+    /// tiering). A part kept in its own pool or in preallocated slots is
+    /// listed in `parts` but never charged here.
+    pub fn pool_parts(&self) -> impl Iterator<Item = &KvCachePart> {
+        self.parts.iter().filter(|part| part.in_shared_pool())
     }
 
     pub fn with_engine(mut self, engine: EngineOverhead) -> Self {
@@ -469,18 +492,17 @@ impl KvCacheLayout {
     /// Every part cut over `shards` more ranks: a pipeline-parallel replica,
     /// whose stages each cache only their own layers.
     pub fn sharded(mut self, shards: u32) -> Self {
-        for part in self.parts.iter_mut().chain(&mut self.separate_pool_parts) {
+        for part in &mut self.parts {
             part.placement.shards *= shards;
         }
         self
     }
 
-    /// Bytes one more token of context adds once every sliding window is full:
-    /// the per-token parts only. Used to size transfers and logs that speak in
-    /// tokens.
+    /// Bytes one more token of context adds to the shared pool once every
+    /// sliding window is full: its per-token parts only. Used to size
+    /// transfers and logs that speak in tokens.
     pub fn per_token_bytes(&self) -> u64 {
-        self.parts
-            .iter()
+        self.pool_parts()
             .filter_map(|part| match part.growth {
                 KvGrowth::PerToken { tokens_per_entry } => {
                     Some(part.bytes_per_entry / u64::from(tokens_per_entry.max(1)))
@@ -495,7 +517,7 @@ impl KvCacheLayout {
     /// partition accepts only the default placement.
     pub fn check_placement(&self, attention_shards: u16) -> anyhow::Result<()> {
         let ranks = u32::from(attention_shards.max(1));
-        for part in self.parts.iter().chain(&self.separate_pool_parts) {
+        for part in &self.parts {
             anyhow::ensure!(
                 part.placement.ranks() == ranks,
                 "KV cache part {} sits on {} shards x {} replicas, but the partition \
@@ -508,12 +530,15 @@ impl KvCacheLayout {
         Ok(())
     }
 
-    /// Reject layouts L5 cannot account: no parts, a zero-byte part, bytes
+    /// Reject layouts L5 cannot account: no part in the shared pool, a zero-byte part, bytes
     /// that are not whole blocks of the part's declared precision, a zero
     /// window or entry span, or an engine block of zero tokens.
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.parts.is_empty(), "KV cache layout has no parts");
-        for part in self.parts.iter().chain(&self.separate_pool_parts) {
+        anyhow::ensure!(
+            self.pool_parts().next().is_some(),
+            "KV cache layout has no part in the shared pool"
+        );
+        for part in &self.parts {
             anyhow::ensure!(
                 part.bytes_per_entry > 0,
                 "KV cache part {} has zero bytes per entry",
@@ -583,10 +608,10 @@ pub struct PipelineKvShares {
 
 impl PipelineKvShares {
     /// Stages that copy no source: the model's cache is the stages' per-token
-    /// parts together.
+    /// pool parts together.
     pub fn without_copies(stages: Vec<KvCacheLayout>) -> Self {
         let mut unique = KvCacheLayout::new();
-        for part in stages.iter().flat_map(|stage| &stage.parts) {
+        for part in stages.iter().flat_map(|stage| stage.pool_parts()) {
             if matches!(part.growth, KvGrowth::PerToken { .. }) {
                 unique = unique.with_part(part.clone());
             }
@@ -660,6 +685,18 @@ impl KvCachePart {
     pub fn held_by(mut self, model: ModelRole) -> Self {
         self.model = model;
         self
+    }
+
+    /// The engine keeps the part somewhere other than the shared pool.
+    pub fn stored_in(mut self, storage: PartStorage) -> Self {
+        self.overhead.stored_in = storage;
+        self
+    }
+
+    /// Whether the engine keeps the part in its shared paged pool, the one
+    /// L5 charges.
+    pub fn in_shared_pool(&self) -> bool {
+        self.overhead.stored_in == PartStorage::SharedPool
     }
 
     pub fn padded_to(mut self, padded_bytes_per_entry: u64) -> Self {
@@ -1015,26 +1052,51 @@ mod tests {
             ("rope", KvElements::plain(ElementType::Bf16)),
         ]);
         assert!(layout(7, mixed).validate().is_ok());
-        // A separate-pool part is checked too.
-        let separate = layout(8, KvPrecision::FP8_E4M3).with_separate_pool_part(
-            KvCachePart::per_token("draft", 7, KvPrecision::BF16).held_by(ModelRole::Draft),
+        // A part outside the shared pool is checked too.
+        let own_pool = layout(8, KvPrecision::FP8_E4M3).with_part(
+            KvCachePart::per_token("draft", 7, KvPrecision::BF16)
+                .held_by(ModelRole::Draft)
+                .stored_in(PartStorage::OwnPool),
         );
-        assert!(separate.validate().is_err());
+        assert!(own_pool.validate().is_err());
     }
 
     #[test]
-    fn separate_pool_parts_are_listed_but_never_counted() {
+    fn parts_outside_the_shared_pool_are_listed_but_never_pooled() {
         let layout = KvCacheLayout::new()
             .with_part(KvCachePart::per_token("kv", 1000, KvPrecision::FP8_E4M3))
-            .with_separate_pool_part(
-                KvCachePart::per_token("draft", 500, KvPrecision::BF16).held_by(ModelRole::Draft),
+            .with_part(
+                KvCachePart::per_token("draft", 500, KvPrecision::BF16)
+                    .held_by(ModelRole::Draft)
+                    .stored_in(PartStorage::OwnPool),
+            )
+            .with_part(
+                KvCachePart::per_token("slot", 300, KvPrecision::BF16)
+                    .stored_in(PartStorage::PreallocatedSlots),
             )
             .sharded(2);
         assert_eq!(layout.per_token_bytes(), 1000);
-        assert_eq!(layout.separate_pool_parts[0].placement.shards, 2);
+        assert_eq!(
+            layout
+                .pool_parts()
+                .map(|part| part.name)
+                .collect::<Vec<_>>(),
+            ["kv"]
+        );
+        assert_eq!(layout.parts[1].placement.shards, 2);
         assert!(layout.check_placement(2).is_ok());
         let json = serde_json::to_value(&layout).unwrap();
-        assert_eq!(json["parts"].as_array().unwrap().len(), 1);
-        assert_eq!(json["separate_pool_parts"][0]["name"], "draft");
+        assert_eq!(json["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(json["parts"][0]["overhead"]["stored_in"], "shared_pool");
+        assert_eq!(json["parts"][1]["overhead"]["stored_in"], "own_pool");
+        assert_eq!(
+            json["parts"][2]["overhead"]["stored_in"],
+            "preallocated_slots"
+        );
+        // A layout with nothing in the shared pool has nothing to charge.
+        let no_pool = KvCacheLayout::new().with_part(
+            KvCachePart::per_token("draft", 500, KvPrecision::BF16).stored_in(PartStorage::OwnPool),
+        );
+        assert!(no_pool.validate().is_err());
     }
 }

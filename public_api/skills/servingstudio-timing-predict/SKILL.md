@@ -150,16 +150,16 @@ the tree's `kv_cache`:
 
 ```bash
 curl -s "$API/attention?preset=GLM-5.3-NVFP4/glm53_vllm_nvfp4_dsa_moe_dflash2&max_model_len=8192&workload=diverse_100&tokens=8192" \
-  | jq -c '.kv_cache.parts[] | [.name, .model, .precision.label, .separate_pool, .growth.kind, .entries, .bytes.per_gpu, .share]'
+  | jq -c '.kv_cache.parts[] | [.name, .model, .precision.label, .overhead.stored_in, .growth.kind, .entries, .bytes.per_gpu, .share]'
 ```
 
 Each part says how its bytes are stored (`precision.label`, such as `fp8 e4m3`
 or `fp8 e4m3 + fp32 scale per 128`; `precision.tensors` gives each tensor's
 `dtype` and block `scale`) and which model keeps it (`model`: `target`,
 `draft`, or `target_and_draft` for an MTP draft layer paged with the target's
-layers). A draft whose engine keeps its KV in a pool of its own (Ergo's DSpark)
-has `separate_pool: true`: it is listed, but left out of every total and has a
-null `share`.
+layers). Every part counts in the totals. `overhead.stored_in` is engine
+information: where the engine keeps the part (`shared_pool`; `own_pool` for
+Ergo's DSpark draft; `preallocated_slots` for DeepInfer's windows and rings).
 
 Each size comes three ways: `one_copy` (stored once, the least the model
 needs), `per_gpu` (on one GPU of the KV partition, `attention_shards` GPUs)

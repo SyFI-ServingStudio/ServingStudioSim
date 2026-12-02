@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::arch::kv_layout::{KvGrowth, ModelRole, RankPlacement};
+use crate::arch::kv_layout::{KvGrowth, ModelRole, PartStorage, RankPlacement};
 use crate::worker::kv::{KvCacheReport, KvOverhead, PartCharge, TiersReport};
 use crate::worker::GpuCluster;
 
@@ -176,8 +176,7 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         line.push_str(" · prefix caching off");
     }
     let has_window = layout
-        .parts
-        .iter()
+        .pool_parts()
         .any(|part| matches!(part.growth, KvGrowth::SlidingWindow { .. }));
     if vllm && has_window {
         match options.max_in_flight_tokens {
@@ -213,19 +212,23 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         "ranks",
         "stored as",
     ])];
-    // A draft's own-pool parts follow the charged ones, marked as such.
-    let separate = layout.separate_pool_parts.iter().map(|part| (part, true));
-    for (part, own_pool) in layout
-        .parts
-        .iter()
-        .map(|part| (part, false))
-        .chain(separate)
-    {
-        let name = match (part.model, own_pool) {
-            (ModelRole::Target, _) => part.name.to_string(),
-            (ModelRole::Draft, false) => format!("{} (draft)", part.name),
-            (ModelRole::Draft, true) => format!("{} (draft, own pool, not charged)", part.name),
-            (ModelRole::TargetAndDraft, _) => format!("{} (target + draft)", part.name),
+    // Every part the model holds; one the engine keeps outside its shared
+    // pool says where, and is not charged below.
+    for part in &layout.parts {
+        let model = match part.model {
+            ModelRole::Target => None,
+            ModelRole::Draft => Some("draft"),
+            ModelRole::TargetAndDraft => Some("target + draft"),
+        };
+        let storage = match part.overhead.stored_in {
+            PartStorage::SharedPool => None,
+            PartStorage::OwnPool => Some("own pool, not charged"),
+            PartStorage::PreallocatedSlots => Some("preallocated slots, in fixed"),
+        };
+        let notes: Vec<&str> = model.into_iter().chain(storage).collect();
+        let name = match notes.is_empty() {
+            true => part.name.to_string(),
+            false => format!("{} ({})", part.name, notes.join("; ")),
         };
         rows.push(vec![
             name,
@@ -285,8 +288,7 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         "amplified",
     ])];
     for ((part, held), charge) in layout
-        .parts
-        .iter()
+        .pool_parts()
         .zip(&result.request_parts)
         .zip(&accounting.parts)
     {

@@ -163,14 +163,14 @@ impl TierBytes {
         bytes.div_ceil(self.per_token.max(1))
     }
 
-    /// A one-GPU layout's bytes: its per-token parts, and the model's own
-    /// bytes (no padding) of its prefix-reusable per-request parts.
+    /// A one-GPU layout's bytes: its shared-pool per-token parts, and the
+    /// model's own bytes (no padding) of its prefix-reusable per-request pool
+    /// parts. A part outside the shared pool is never tiered.
     pub fn of_layout(layout: &KvCacheLayout) -> Self {
         Self {
             per_token: layout.per_token_bytes(),
             state: layout
-                .parts
-                .iter()
+                .pool_parts()
                 .filter(|part| part.prefix_reusable && part.growth == KvGrowth::PerRequest)
                 .map(|part| part.bytes_per_entry)
                 .sum(),
