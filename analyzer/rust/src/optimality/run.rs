@@ -113,18 +113,25 @@ pub async fn run_optimality(
     };
     let hardware_bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
 
-    let grid_peak_catalog = if lock_batch_size {
-        // Locked R3 is the observed time; the cached sidecar still gives each
-        // communication kind's best bus bandwidth (its R4b) without a fresh query.
-        grid_peaks::load_cached(log_dir)
-    } else {
-        grid_peaks::load_or_generate(log_dir, &manifests_by_worker)
-    };
-    if !lock_batch_size && grid_peak_catalog.is_empty() {
-        caveats.push(format!(
-            "grid-peaks sidecar {}: batching headroom not computed (R3 = R2)",
-            grid_peak_catalog.source
-        ));
+    // Both modes read the same sidecar: unlocked R3 is each config's grid peak,
+    // and in either mode it gives each communication kind's best bus bandwidth
+    // (its R4b) and each fused kind's network bytes.
+    let grid_peak_catalog = grid_peaks::load_or_generate(log_dir, &manifests_by_worker);
+    if grid_peak_catalog.is_empty() {
+        caveats.push(if lock_batch_size {
+            format!(
+                "grid-peaks sidecar {}: communication R4a/R4b fall back to R3 and fused \
+                 communication leaves have no network floor",
+                grid_peak_catalog.source
+            )
+        } else {
+            format!(
+                "grid-peaks sidecar {}: batching headroom not computed (R3 = R2); \
+                 communication R4a/R4b fall back to R3 and fused communication leaves \
+                 have no network floor",
+                grid_peak_catalog.source
+            )
+        });
     }
 
     // R4b reads the run GPU's best measured GEMM / large-copy rates; it does not
