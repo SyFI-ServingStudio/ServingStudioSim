@@ -12,7 +12,7 @@ use anyhow::Result;
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::mla_dsa_kv_cache_layout;
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::kv_layout::{KvCacheLayout, ModelRole};
 use crate::common::Fabric;
 use crate::op::attention::DsaSparseMlaExactVarlenConfig;
 use crate::op::Op;
@@ -1410,7 +1410,20 @@ fn kv_cache_layout(tp_size: u16, mtp_mode: Glm52MtpMode) -> KvCacheLayout {
         Glm52MtpMode::FullIndex => (1, 1),
         Glm52MtpMode::IndexShare => (1, 0),
     };
-    mla_dsa_kv_cache_layout(NUM_LAYERS + mtp_mla, NUM_LAYERS + mtp_index, tp_size)
+    let model = |mtp_layers: u32| {
+        if mtp_layers > 0 {
+            ModelRole::TargetAndDraft
+        } else {
+            ModelRole::Target
+        }
+    };
+    mla_dsa_kv_cache_layout(
+        NUM_LAYERS + mtp_mla,
+        NUM_LAYERS + mtp_index,
+        tp_size,
+        model(mtp_mla),
+        model(mtp_index),
+    )
 }
 
 #[cfg(test)]

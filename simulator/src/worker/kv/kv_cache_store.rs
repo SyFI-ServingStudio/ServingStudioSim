@@ -2478,9 +2478,17 @@ mod tests {
         block: Option<u32>,
         resume_points: Option<PrefixResumePoints>,
     ) -> KvCacheStore {
-        let mut layout = KvCacheLayout::new().with_part(KvCachePart::per_token("gqa", 1));
+        let mut layout = KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "gqa",
+            1,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ));
         if state > 0 {
-            layout = layout.with_part(KvCachePart::per_request("gdn", state));
+            layout = layout.with_part(KvCachePart::per_request(
+                "gdn",
+                state,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         }
         let layout = layout.with_engine(EngineOverhead {
             block_tokens: block,
@@ -2782,8 +2790,16 @@ mod tests {
             Arc::new(
                 KvAccounting::resolve(
                     &KvCacheLayout::new()
-                        .with_part(KvCachePart::per_token("gqa", 1))
-                        .with_part(KvCachePart::per_request("gdn", STATE_TOKENS)),
+                        .with_part(KvCachePart::per_token(
+                            "gqa",
+                            1,
+                            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        ))
+                        .with_part(KvCachePart::per_request(
+                            "gdn",
+                            STATE_TOKENS,
+                            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                        )),
                     KvAccountingOptions {
                         resume_points: Some(PrefixResumePoints::ContextEnd),
                         state_retention: StateRetention::Latest { k: 2 },
@@ -2846,8 +2862,16 @@ mod tests {
                 Arc::new(
                     KvAccounting::resolve(
                         &KvCacheLayout::new()
-                            .with_part(KvCachePart::per_token("gqa", 1))
-                            .with_part(KvCachePart::per_request("gdn", STATE_TOKENS)),
+                            .with_part(KvCachePart::per_token(
+                                "gqa",
+                                1,
+                                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                            ))
+                            .with_part(KvCachePart::per_request(
+                                "gdn",
+                                STATE_TOKENS,
+                                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                            )),
                         KvAccountingOptions {
                             resume_points: Some(PrefixResumePoints::ContextEnd),
                             state_retention: StateRetention::Latest { k },
@@ -3026,8 +3050,17 @@ mod tests {
     #[test]
     fn a_sliding_window_holds_its_window_and_resumes_at_the_prompt_end() {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 1))
-            .with_part(KvCachePart::sliding_window("swa", 512, 4));
+            .with_part(KvCachePart::per_token(
+                "global",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                512,
+                4,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting = Arc::new(
             KvAccounting::resolve(
                 &layout,
@@ -3201,8 +3234,17 @@ mod tests {
     fn a_multi_token_advance_retains_and_evicts_like_one_token_advances() {
         let run = |chunks: &[u32]| {
             let layout = KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("global", 1))
-                .with_part(KvCachePart::sliding_window("swa", 64, 4));
+                .with_part(KvCachePart::per_token(
+                    "global",
+                    1,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
+                .with_part(KvCachePart::sliding_window(
+                    "swa",
+                    64,
+                    4,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ));
             let accounting = Arc::new(
                 KvAccounting::resolve(
                     &layout,

@@ -9,7 +9,11 @@ tokens, or holds one state per request. Each part's entry comes in three sizes:
 stored once (``one_copy``, the least the model needs), on one GPU of the KV
 partition (``per_gpu``), and over the partition (``partition``). A request of
 ``tokens`` context holds ``entries`` of each part, so each size is entries
-times the entry's.
+times the entry's. Each part also says how its bytes are stored
+(``precision``: a ``label`` and its ``tensors``) and which model keeps it
+(``model``: ``target``, ``draft``, or ``target_and_draft`` when an MTP draft
+layer is paged with the target's layers). A draft whose engine keeps its KV in
+a pool of its own (``separate_pool``) is listed but left out of every total.
 
 These are the model's own bytes, as the Models page's KV slider shows them.
 What an engine adds on top (vLLM's padded entries, block rounding, extra state
@@ -56,27 +60,39 @@ def sizes(kv: dict, tokens: int) -> dict:
     it holds and its bytes in the three sizes; their total; and, by how parts
     grow, what each further token adds (``per_token``), the windowed parts when
     full (``window``) and the state each request keeps (``per_request``), each
-    null when no part grows so. A part's ``share`` is of the per-GPU total."""
+    null when no part grows so. A part's ``share`` is of the per-GPU total; a
+    ``separate_pool`` part (a draft's own pool) is in none of these and has no
+    share."""
     per_token = window = per_request = None
     parts = []
-    for part in kv["layout"]["parts"]:
+    layout = kv["layout"]
+    listed = [(part, False) for part in layout["parts"]]
+    listed += [(part, True) for part in layout["separate_pool_parts"]]
+    for part, separate in listed:
         growth = part["growth"]
         entry = _entry(part)
+        counted = not separate
         if growth["kind"] == "per_token":
-            per_token = _plus(per_token, _times(entry, 1 / growth["tokens_per_entry"]))
+            if counted:
+                per_token = _plus(per_token, _times(entry, 1 / growth["tokens_per_entry"]))
             held = tokens
             entries = math.ceil(tokens / growth["tokens_per_entry"])
         elif growth["kind"] == "sliding_window":
-            window = _plus(window, _times(entry, growth["window_tokens"]))
+            if counted:
+                window = _plus(window, _times(entry, growth["window_tokens"]))
             held = entries = min(tokens, growth["window_tokens"])
         elif growth["kind"] == "per_request":
-            per_request = _plus(per_request, entry)
+            if counted:
+                per_request = _plus(per_request, entry)
             held, entries = None, 1
         else:
             raise RuntimeError(f"part {part['name']}: unknown growth {growth['kind']!r}")
         parts.append(
             {
                 "name": part["name"],
+                "model": part["model"],
+                "precision": part["precision"],
+                "separate_pool": separate,
                 "growth": growth,
                 "tokens_held": held,
                 "entries": entries,
@@ -86,9 +102,13 @@ def sizes(kv: dict, tokens: int) -> dict:
                 "prefix_reusable": part.get("prefix_reusable"),
             }
         )
-    total = {name: sum(p["bytes"][name] for p in parts) for name in SIZES}
+    counted = [part for part in parts if not part["separate_pool"]]
+    total = {name: sum(p["bytes"][name] for p in counted) for name in SIZES}
     for part in parts:
-        part["share"] = part["bytes"]["per_gpu"] / total["per_gpu"] if total["per_gpu"] else 0.0
+        if part["separate_pool"]:
+            part["share"] = None
+        else:
+            part["share"] = part["bytes"]["per_gpu"] / total["per_gpu"] if total["per_gpu"] else 0.0
     return {
         "parts": parts,
         "total": total,

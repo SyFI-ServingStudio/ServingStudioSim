@@ -59,7 +59,7 @@ use crate::arch::deepseek_v41_vllm::{
     DeepseekV41ReplayConfig, DeepseekV41Step, DeepseekV41VllmParallel, GraphMode, LayerInput,
     LayerKind, PlanNode,
 };
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision};
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -217,8 +217,20 @@ pub(crate) fn deepinfer_kv_cache_layout(
         let entries = BLOCK_TOKENS / u64::from(ratio);
         let (kv_page, index_page) = (align(entries * record, 32), align(entries * index_row, 32));
         block += n * (kv_page + index_page);
-        parts.push((kv_name, ratio, n * record, n * kv_page / entries));
-        parts.push((index_name, ratio, n * index_row, n * index_page / entries));
+        parts.push((
+            kv_name,
+            ratio,
+            n * record,
+            n * kv_page / entries,
+            KvPrecision::of(DType::Nvfp4E2m1),
+        ));
+        parts.push((
+            index_name,
+            ratio,
+            n * index_row,
+            n * index_page / entries,
+            KvPrecision::of(DType::Mxfp4E2m1),
+        ));
     }
     let stride = align(block, lcm_u64(BLOCK_ALIGN, record));
     let rounding = stride - block;
@@ -249,8 +261,9 @@ pub(crate) fn deepinfer_kv_cache_layout(
     let slots = u64::from(engine.max_num_seqs) * 6 / 5 + 1;
 
     let mut layout = KvCacheLayout::new();
-    for (name, ratio, bytes, padded) in parts.into_iter().filter(|part| part.2 > 0) {
-        layout = layout.with_part(KvCachePart::compressed(name, ratio, bytes).padded_to(padded));
+    for (name, ratio, bytes, padded, precision) in parts.into_iter().filter(|part| part.2 > 0) {
+        layout = layout
+            .with_part(KvCachePart::compressed(name, ratio, bytes, precision).padded_to(padded));
     }
     layout.with_engine(EngineOverhead {
         block_tokens: Some(BLOCK_TOKENS as u32),

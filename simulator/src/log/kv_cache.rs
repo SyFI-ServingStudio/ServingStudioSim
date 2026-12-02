@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::arch::kv_layout::{KvGrowth, RankPlacement};
+use crate::arch::kv_layout::{KvGrowth, ModelRole, RankPlacement};
 use crate::worker::kv::{KvCacheReport, KvOverhead, PartCharge, TiersReport};
 use crate::worker::GpuCluster;
 
@@ -211,10 +211,24 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         "copies",
         "prefix reuse",
         "ranks",
+        "stored as",
     ])];
-    for part in &layout.parts {
+    // A draft's own-pool parts follow the charged ones, marked as such.
+    let separate = layout.separate_pool_parts.iter().map(|part| (part, true));
+    for (part, own_pool) in layout
+        .parts
+        .iter()
+        .map(|part| (part, false))
+        .chain(separate)
+    {
+        let name = match (part.model, own_pool) {
+            (ModelRole::Target, _) => part.name.to_string(),
+            (ModelRole::Draft, false) => format!("{} (draft)", part.name),
+            (ModelRole::Draft, true) => format!("{} (draft, own pool, not charged)", part.name),
+            (ModelRole::TargetAndDraft, _) => format!("{} (target + draft)", part.name),
+        };
         rows.push(vec![
-            part.name.to_string(),
+            name,
             growth(part.growth),
             grouped_f(per_gpu(part.bytes_per_entry)),
             part.overhead
@@ -225,9 +239,10 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
                 .map_or(DASH.to_string(), |copies| copies.to_string()),
             if part.prefix_reusable { "yes" } else { "no" }.to_string(),
             placement(part.placement),
+            part.precision.label(),
         ]);
     }
-    write_table(out, &rows, &[L, L, R, R, R, L, L]);
+    write_table(out, &rows, &[L, L, R, R, R, L, L, L]);
     let _ = writeln!(
         out,
         "    engine: block {}, fixed {}",

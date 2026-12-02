@@ -250,7 +250,11 @@ impl KvAccounting {
     #[cfg(test)]
     pub(crate) fn tokens_for_test(capacity_tokens: u64) -> SharedKvAccounting {
         let layout =
-            KvCacheLayout::new().with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1));
+            KvCacheLayout::new().with_part(crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         Arc::new(Self::resolve(&layout, KvAccountingOptions::default(), capacity_tokens).unwrap())
     }
 
@@ -900,7 +904,11 @@ mod tests {
     }
 
     fn full_only(bytes_per_token: u64) -> KvCacheLayout {
-        KvCacheLayout::new().with_part(KvCachePart::per_token("kv", bytes_per_token))
+        KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "kv",
+            bytes_per_token,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ))
     }
 
     #[test]
@@ -925,9 +933,26 @@ mod tests {
     /// window, all with the same per-token bytes for easy arithmetic.
     fn swa_layout() -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 10))
-            .with_part(KvCachePart::sliding_window("swa", 512, 10))
-            .with_part(KvCachePart::sliding_window("sconv", 4, 20).padded_to(30))
+            .with_part(KvCachePart::per_token(
+                "global",
+                10,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                512,
+                10,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::sliding_window(
+                    "sconv",
+                    4,
+                    20,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(30),
+            )
     }
 
     #[test]
@@ -973,8 +998,19 @@ mod tests {
     /// mamba-aligned 1056-token engine block.
     fn gdn_layout() -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("gqa", 100))
-            .with_part(KvCachePart::per_request("gdn", 300_000).padded_to(316_800))
+            .with_part(KvCachePart::per_token(
+                "gqa",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::per_request(
+                    "gdn",
+                    300_000,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(316_800),
+            )
             .with_engine(EngineOverhead {
                 block_tokens: Some(1_056),
                 fixed_device_bytes: 0,
@@ -1011,7 +1047,7 @@ mod tests {
         );
         // A speculative block per draft is held; the estimate adds the align copy.
         let mut speculative = gdn_layout();
-        speculative.parts[1] = speculative.parts[1].with_copies(2);
+        speculative.parts[1] = speculative.parts[1].clone().with_copies(2);
         assert_eq!(
             cached(&speculative).held_while_running(2_000, 1),
             2_112 + 2 * 3_168

@@ -28,7 +28,9 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
     KV_BLOCK_TOKENS, POOL0_NULL_BLOCK_BYTES_PER_GPU,
 };
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{eval_compiled, pp_indices};
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, PipelineKvShares};
+use crate::arch::kv_layout::{
+    EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, PipelineKvShares,
+};
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -192,12 +194,19 @@ pub fn stage_kv_cache_layout(model: &ErgoModelCfg, counts: ErgoStageLayerCounts)
 
     let mut layout = KvCacheLayout::new();
     if global_bpt > 0 {
-        layout = layout.with_part(KvCachePart::per_token("target_global", global_bpt).sharded(1));
+        layout = layout.with_part(
+            KvCachePart::per_token("target_global", global_bpt, KvPrecision::FP8_E4M3).sharded(1),
+        );
     }
     if swa_bpt > 0 {
         layout = layout.with_part(
-            KvCachePart::sliding_window("target_swa", model.local_attention_window, swa_bpt)
-                .sharded(1),
+            KvCachePart::sliding_window(
+                "target_swa",
+                model.local_attention_window,
+                swa_bpt,
+                KvPrecision::BF16,
+            )
+            .sharded(1),
         );
     }
     layout.with_engine(EngineOverhead {

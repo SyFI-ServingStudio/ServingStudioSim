@@ -914,8 +914,16 @@ mod tests {
         use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
         let kv_layout = checkpoint_block.map(|block| {
             KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("kv", 1))
-                .with_part(KvCachePart::per_request("state", 1))
+                .with_part(KvCachePart::per_token(
+                    "kv",
+                    1,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
+                .with_part(KvCachePart::per_request(
+                    "state",
+                    1,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
                 .with_engine(EngineOverhead {
                     block_tokens: Some(block),
                     fixed_device_bytes: 0,
@@ -1877,8 +1885,16 @@ mod tests {
         as_session(&store, 0, 7, 0, 0.0);
         as_session(&store, 2, 7, 51, 10.0);
         let layout = crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1))
-            .with_part(crate::arch::kv_layout::KvCachePart::per_request("gdn", 10));
+            .with_part(crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(crate::arch::kv_layout::KvCachePart::per_request(
+                "gdn",
+                10,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let mut worker = chunked_worker_with(
             Rc::clone(&store),
             FakeModel {

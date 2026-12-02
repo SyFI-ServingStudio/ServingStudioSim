@@ -188,7 +188,11 @@ mod tests {
     use crate::arch::kv_layout::KvCachePart;
 
     fn per_token(bytes: u64) -> KvCacheLayout {
-        KvCacheLayout::new().with_part(KvCachePart::per_token("kv", bytes))
+        KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "kv",
+            bytes,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ))
     }
 
     fn spec() -> BalancedRetentionSpec {

@@ -279,9 +279,25 @@ mod tests {
     /// state, with a 16-token engine block and a 1000-byte fixed buffer.
     fn hybrid_layout() -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 100))
-            .with_part(KvCachePart::sliding_window("swa", 64, 100))
-            .with_part(KvCachePart::per_request("state", 1_000).padded_to(1_200))
+            .with_part(KvCachePart::per_token(
+                "global",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                64,
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::per_request(
+                    "state",
+                    1_000,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(1_200),
+            )
             .with_engine(EngineOverhead {
                 block_tokens: Some(16),
                 fixed_device_bytes: 1_000,
@@ -365,8 +381,17 @@ mod tests {
     #[test]
     fn a_layout_that_grows_per_token_reports_its_capacity_in_tokens() {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 100))
-            .with_part(KvCachePart::compressed("indexer", 4, 200));
+            .with_part(KvCachePart::per_token(
+                "global",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                200,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 1_000_000).unwrap();
         // L + 2 * ceil(L / 4) <= 10_000 units holds up to L = 6666.

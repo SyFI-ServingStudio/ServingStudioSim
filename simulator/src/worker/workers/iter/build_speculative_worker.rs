@@ -174,8 +174,13 @@ mod tests {
         }
 
         fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-            crate::arch::kv_layout::KvCacheLayout::new()
-                .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1024))
+            crate::arch::kv_layout::KvCacheLayout::new().with_part(
+                crate::arch::kv_layout::KvCachePart::per_token(
+                    "kv",
+                    1024,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ),
+            )
         }
 
         fn max_model_len(&self) -> u32 {
@@ -326,8 +331,13 @@ mod tests {
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
             fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new()
-                    .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1024))
+                crate::arch::kv_layout::KvCacheLayout::new().with_part(
+                    crate::arch::kv_layout::KvCachePart::per_token(
+                        "kv",
+                        1024,
+                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    ),
+                )
             }
             fn max_model_len(&self) -> u32 {
                 8192
@@ -440,8 +450,13 @@ mod tests {
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
             fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new()
-                    .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1024))
+                crate::arch::kv_layout::KvCacheLayout::new().with_part(
+                    crate::arch::kv_layout::KvCachePart::per_token(
+                        "kv",
+                        1024,
+                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    ),
+                )
             }
             fn max_model_len(&self) -> u32 {
                 8192
@@ -512,8 +527,13 @@ mod tests {
                 FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
             }
             fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-                crate::arch::kv_layout::KvCacheLayout::new()
-                    .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1024))
+                crate::arch::kv_layout::KvCacheLayout::new().with_part(
+                    crate::arch::kv_layout::KvCachePart::per_token(
+                        "kv",
+                        1024,
+                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    ),
+                )
             }
             fn max_model_len(&self) -> u32 {
                 8192
@@ -605,8 +625,16 @@ mod tests {
             }
             fn kv_cache_layout(&self) -> KvCacheLayout {
                 KvCacheLayout::new()
-                    .with_part(KvCachePart::per_token("kv", 1))
-                    .with_part(KvCachePart::per_request("state", 1))
+                    .with_part(KvCachePart::per_token(
+                        "kv",
+                        1,
+                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    ))
+                    .with_part(KvCachePart::per_request(
+                        "state",
+                        1,
+                        crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                    ))
                     .with_engine(EngineOverhead {
                         block_tokens: Some(4),
                         fixed_device_bytes: 0,

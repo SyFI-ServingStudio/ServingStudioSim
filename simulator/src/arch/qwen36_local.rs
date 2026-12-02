@@ -17,7 +17,9 @@ use serde::Deserialize;
 
 use crate::arch::config::ModelSpec;
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{hybrid_attention_state_layout, KvCacheLayout};
+use crate::arch::kv_layout::{
+    hybrid_attention_state_layout, KvCacheLayout, KvElements, KvPrecision,
+};
 use crate::op::Op;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::routing::RoutingDistribution;
@@ -650,8 +652,19 @@ fn kv_cache_layout(resolved: &Qwen36LocalResolved) -> KvCacheLayout {
         u64::from(resolved.gated_gqa.raw_cfg.kv_cache_block_size),
         u64::from(attention_page_bytes_per_token_per_layer(resolved).get()),
         u64::from(resolved.num_gqa_layers),
+        KvPrecision::of(resolved.gated_gqa.attention.kv_dtype()),
         u64::from(mamba_page_bytes_per_layer(resolved).get()),
         u64::from(resolved.num_gdn_layers),
+        KvPrecision::mixed(&[
+            (
+                "ssm state",
+                KvElements::of(resolved.gdn.raw_cfg.ssm_state_dtype),
+            ),
+            (
+                "conv window",
+                KvElements::of(resolved.gdn.raw_cfg.conv_state_dtype),
+            ),
+        ]),
     )
 }
 
