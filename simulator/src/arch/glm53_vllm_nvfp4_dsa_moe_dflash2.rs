@@ -585,6 +585,11 @@ pub fn build_dflash2(
     Ok(model)
 }
 
+/// The element type the draft's context KV is stored in.
+pub(crate) fn draft_kv_dtype(draft: &Dflash2DraftResolved) -> DType {
+    draft.context_kv.context_kv_append.kv_dtype
+}
+
 /// `layers * kv_heads * head_dim * 2 (K and V) * kv_dtype`, summed over the
 /// attention ranks.
 ///
@@ -610,11 +615,6 @@ pub fn build_dflash2(
 ///
 /// The draft is therefore a per-token part of the layout, not a sliding
 /// window.
-/// The element type the draft's context KV is stored in.
-pub(crate) fn draft_kv_dtype(draft: &Dflash2DraftResolved) -> DType {
-    draft.context_kv.context_kv_append.kv_dtype
-}
-
 pub(crate) fn draft_kv_bytes_per_token(draft: &Dflash2DraftResolved) -> Result<u64, BuildError> {
     let append = &draft.context_kv.context_kv_append;
     let per_rank_per_token = u64::from(draft.context_kv.raw_cfg.num_draft_layers)
