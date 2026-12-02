@@ -49,6 +49,9 @@ class PredictRequest(BaseModel):
     # Also analyze it and keep it for Read more: the answer names it by
     # `prediction_id` under `/analyzer/predictions/`.
     analyze: bool = False
+    # A drafting member's average share of drafted tokens a verify step
+    # accepts, 0 to 1 (default 0.5); refused on a member that does not draft.
+    accepted_draft_fraction: float | None = None
 
 
 class SimulateRequest(BaseModel):
@@ -71,6 +74,14 @@ UPLOAD_PER_MINUTE = 6
 PRESET_DOC = (
     "A public preset's id, `{checkpoint directory}/{arch}`, from `/models`; name its "
     "member by each of the preset's axes as further query parameters."
+)
+ACCEPTED_DRAFT_FRACTION_DOC = (
+    "A speculative member only: the average share of its drafted tokens one verify step "
+    "accepts, 0 to 1 (default 0.5). Each case then gets `speculative`: `tokens_per_step` "
+    "= 1 + fraction x draft_tokens and `decode_tpot_ms` = the iteration's time / "
+    "tokens_per_step. It assumes every decode request in the batch accepts that share; the "
+    "time is the whole batch's, so prefill rows in the case raise it. Not POST /simulate's "
+    "`accept_rate`, which is a per-position conditional probability."
 )
 # How `GET /predict` reads each case field type from a query string.
 _SPELLINGS = {
@@ -218,9 +229,14 @@ def create_app(
         params = dict(request.query_params)
         return await answer(index.tree, f"{checkpoint}/{arch}", params)
 
-    @app.post(f"{PREFIX}/predict")
+    @app.post(
+        f"{PREFIX}/predict",
+        description="Each case's time on one member, per section and per tree node. "
+        "`accepted_draft_fraction`: " + ACCEPTED_DRAFT_FRACTION_DOC,
+    )
     async def predict(body: PredictRequest, request: Request) -> dict:
-        """Each case's time on one member, per section and per tree node."""
+        """Each case's time on one member, per section and per tree node; on a
+        speculative member, its ``speculative`` yield too."""
 
         request.state.note = {
             "preset": body.preset,
@@ -236,7 +252,12 @@ def create_app(
             if body.analyze:
                 timing.prune(runs_dir, KEEP_PREDICTIONS_S)
             result = timing.predict(
-                runs_dir, member, body.cases, sources.build_type, analyze=body.analyze
+                runs_dir,
+                member,
+                body.cases,
+                sources.build_type,
+                analyze=body.analyze,
+                fraction=body.accepted_draft_fraction,
             )
             return {"sim_commit": index.sim_commit, **result}
 
@@ -253,7 +274,12 @@ def create_app(
         openapi_extra={"parameters": case_parameters(index.case_fields)},
     )
     async def predict_query(
-        request: Request, response: Response, preset: str = Query(description=PRESET_DOC)
+        request: Request,
+        response: Response,
+        preset: str = Query(description=PRESET_DOC),
+        accepted_draft_fraction: float | None = Query(
+            None, ge=0, le=1, description=ACCEPTED_DRAFT_FRACTION_DOC
+        ),
     ) -> Any:
         """``POST /predict`` with one case, spelled in the query string, and no
         ``analyze``: a link an agent can fetch. Besides ``preset``, the query
@@ -263,13 +289,15 @@ def create_app(
         ``int_pair_list`` as ``0:2048,128:64``; a group field describes every
         group alike. The answer is ``POST /predict``'s for that one case, plus
         ``request``, the ``POST`` body it equals. Example:
-        ``/predict?preset=Llama-3.1-8B/llama3_dense_tp&tp_size=2&decode_count=32&average_decode_length=4096``."""
+        ``/predict?preset=Llama-3.1-8B/llama3_dense_tp&tp_size=2&decode_count=32&average_decode_length=4096``.
+        A speculative member also takes ``accepted_draft_fraction``, as ``POST``."""
         query = dict(request.query_params)
         query.pop("preset")
+        query.pop("accepted_draft_fraction", None)
         etag = (
             '"'
             + hashlib.sha256(
-                json.dumps([served, preset, sorted(query.items())]).encode()
+                json.dumps([served, preset, sorted(query.items()), accepted_draft_fraction]).encode()
             ).hexdigest()[:32]
             + '"'
         )
@@ -300,8 +328,12 @@ def create_app(
                 )
             fields = index.case_fields[member.predict["selector"]]
             case = timing.query_case(member.predict, fields, query)
-            result = timing.predict(runs_dir, member, [case], sources.build_type)
+            result = timing.predict(
+                runs_dir, member, [case], sources.build_type, fraction=accepted_draft_fraction
+            )
             body = {"preset": preset, "params": member.params, "cases": [case]}
+            if accepted_draft_fraction is not None:
+                body["accepted_draft_fraction"] = accepted_draft_fraction
             return {"sim_commit": index.sim_commit, **result, "request": body}
 
         with limited(predict_limit, request):

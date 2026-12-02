@@ -170,7 +170,7 @@ from the tree rather than deriving them from parallel sizes.
 | `selector` | Case | Each group |
 | --- | --- | --- |
 | `iter` | `{"groups": [...]}` | `prefill_chunk_pairs` `[[prefix_len, append_len], ...]`, plus either `decode_kv_lens` `[kv_len, ...]` or `decode_count` with `average_decode_length` |
-| `speculative_iter` | `{"groups": [...]}` | `prefill_chunk_pairs`, plus `decode_requests` `[[kv_len, query_width], ...]` |
+| `speculative_iter` | `{"groups": [...]}` | `prefill_chunk_pairs`, plus either `decode_requests` `[[kv_len, query_width], ...]` or `decode_count` with `average_decode_length` (each request `[average_decode_length, query_width]`) |
 | `attn` | `{"groups": [...]}` | as for `iter` |
 | `ffn` | `{"tokens_per_group": [n, ...]}` | one token count per group |
 
@@ -210,8 +210,11 @@ A request with 4096 tokens of context before the step is `[4104, 8]`:
 
 ```json
 [{"groups": [{"decode_requests": [[4096, 8], [4096, 8], [6000, 8], [2000, 8]]}]},
- {"groups": [{"prefill_chunk_pairs": [[0, 2048]], "decode_requests": [[4096, 8]]}]}]
+ {"groups": [{"prefill_chunk_pairs": [[0, 2048]], "decode_count": 8, "average_decode_length": 4096}]}]
 ```
+
+The draft count is the preset's (`query_width - 1`); a prediction cannot change
+it.
 
 **Attention side** (`Qwen3-235B-A22B/qwen3_attn_tp`, `attn_tp_size: 4`;
 `attn`, 1 group):
@@ -250,7 +253,8 @@ jq -c '.cases | to_entries[] | .key as $c | .value.sections[] | [$c, .section, .
 The answer has `sim_commit`, `cases`, one entry per case in request order,
 and `kernel_time_share`, pooled over all the cases: each kernel position's
 time on the critical path with its layers summed, largest first, and the sums
-by kernel kind. Each case's `sections` gives, per section:
+by kernel kind. On a speculative member each case also has `speculative`
+(below). Each case's `sections` gives, per section:
 
 - `total_ms` and `energy_j`, the section's time and modeled energy;
 - `nodes`, the case's cost tree as the Analyzer reads it (`analyze
@@ -291,6 +295,24 @@ Errors carry `detail`:
 curl -s -X POST "$API/predict" -H 'content-type: application/json' \
   -d '{"preset": "Llama-3.1-8B/llama3_dense_tp", "params": {"tp_size": 3}, "cases": [{"groups": [{"decode_kv_lens": [1024]}]}]}'
 # {"detail":{"message":"Llama-3.1-8B/llama3_dense_tp has no member {'tp_size': '3'}: tp_size is one of ['1', '2', '4', '8']","axes":[{"name":"tp_size","values":[1,2,4,8]}],"derived":{},"constraints":[]}}
+```
+
+### Speculative decode TPOT
+
+A speculative member's request takes `accepted_draft_fraction`: the average
+share of the drafted tokens one verify step accepts, 0 to 1, default 0.5 (not
+`POST /simulate`'s `accept_rate`, which is a per-position conditional
+probability). Each case then has `speculative`: `draft_tokens` (the preset's),
+`accepted_draft_fraction`, `tokens_per_step` = 1 + fraction × `draft_tokens`
+(the accepted drafts plus the token the step samples), and `decode_tpot_ms` =
+the case's time / `tokens_per_step` (null for a case with no decode). It
+assumes every decode request accepts that share, and the time is the whole
+batch's, so prefill rows in the case raise it. A member that does not draft
+answers 400 to the field.
+
+```bash
+curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&max_model_len=131072&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \
+  | jq '.cases[0].speculative'
 ```
 
 ### One case as a link
@@ -376,7 +398,8 @@ What a time is depends on the selector:
 - `speculative_iter`: one verify iteration of the target model together with
   the proposer pass the tree shows (a root child such as `unified.dflash2` or
   `MTP layer N`). Report the proposer's `total_ms` beside the case total, so
-  the verify and draft costs read separately.
+  the verify and draft costs read separately, and `speculative.decode_tpot_ms`
+  with the `accepted_draft_fraction` it assumed.
 - `attn`: one layer of attention on one attention shard (`layer` 0). Every
   layer sees the same batch, so the attention work of an iteration is this
   time times the layer count, which the root label states (`94 layers`).

@@ -632,7 +632,7 @@ def test_get_predict_costs_one_case_and_names_the_post_it_equals(
 ) -> None:
     ran = []
 
-    def fake(runs_dir, member, cases, build_type="release", *, analyze=False):
+    def fake(runs_dir, member, cases, build_type="release", *, analyze=False, fraction=None):
         ran.append((member.params, cases, analyze))
         return {"cases": [{"sections": []}], "kernel_time_share": {}}
 
@@ -663,6 +663,102 @@ def test_get_predict_costs_one_case_and_names_the_post_it_equals(
     post = {"preset": PRESET, "params": {"tp_size": 1}, "cases": [case]}
     assert client.post(f"{PREFIX}/predict", json=post).status_code == 200
     assert client.get(f"{PREFIX}/predict", params={**query, "decode_count": "9"}).status_code == 429
+
+
+def test_tokens_per_step_counts_the_accepted_drafts_and_the_sampled_token() -> None:
+    for fraction, tokens in [(0.5, 5.0), (1.0, 9.0), (0.0, 1.0), (0.25, 3.0)]:
+        answer = predict.speculative(8, fraction, 10.0)
+        assert answer == {
+            "draft_tokens": 8,
+            "accepted_draft_fraction": fraction,
+            "tokens_per_step": tokens,
+            "decode_tpot_ms": 10.0 / tokens,
+        }
+    # A case with no decode request has no decode TPOT.
+    assert predict.speculative(8, 0.5, None)["decode_tpot_ms"] is None
+
+
+def _speculative_member(draft_tokens: int = 8) -> Member:
+    member = _member(1)
+    member.predict = {"selector": "speculative_iter", "groups": 1, "query_width": draft_tokens + 1}
+    member.missing = {}
+    return member
+
+
+def test_only_a_drafting_member_takes_an_accepted_draft_fraction() -> None:
+    drafting = _speculative_member()
+    assert predict.draft_tokens(drafting) == 8
+    assert predict.accepted_draft_fraction(drafting, None) == 0.5
+    assert predict.accepted_draft_fraction(drafting, 1) == 1.0
+    for bad in (-0.1, 1.5, "0.5", True):
+        with pytest.raises(predict.BadCases, match="accepted_draft_fraction"):
+            predict.accepted_draft_fraction(drafting, bad)
+    plain = _member(1)
+    plain.predict = {"selector": "iter", "groups": 2}
+    assert predict.draft_tokens(plain) is None
+    assert predict.accepted_draft_fraction(plain, None) is None
+    with pytest.raises(predict.BadCases, match="does not draft"):
+        predict.accepted_draft_fraction(plain, 0.5)
+
+
+def test_a_drafting_members_cases_get_their_speculative_yield(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_one(*args, **kwargs):
+        return True
+
+    def read(member, cases, log_dir):
+        return {
+            "cases": [{"sections": [{"total_ms": 20.0}]} for _ in cases],
+            "kernel_time_share": {},
+        }
+
+    monkeypatch.setattr(predict.launcher, "run_one", run_one)
+    monkeypatch.setattr(predict, "_read", read)
+    monkeypatch.setattr(predict, "_write_config", lambda *args: tmp_path / "config.json")
+    cases = [
+        {"groups": [{"decode_count": 8, "average_decode_length": 4096}]},
+        {"groups": [{"prefill_chunk_pairs": [[0, 512]]}]},
+    ]
+    member = _speculative_member()
+    default, high = (
+        predict.predict(tmp_path, member, cases, fraction=fraction)["cases"]
+        for fraction in (None, 0.8)
+    )
+    assert default[0]["speculative"] == predict.speculative(8, 0.5, 20.0)
+    assert default[0]["speculative"]["decode_tpot_ms"] == 4.0
+    assert high[0]["speculative"]["tokens_per_step"] == pytest.approx(7.4)
+    # Prefill only: the yield, but no decode TPOT.
+    assert default[1]["speculative"]["decode_tpot_ms"] is None
+    # A member that does not draft answers as before, and refuses a fraction.
+    plain = _member(1)
+    plain.predict, plain.missing = {"selector": "iter", "groups": 1}, {}
+    assert "speculative" not in predict.predict(tmp_path, plain, cases[:1])["cases"][0]
+    with pytest.raises(predict.BadCases, match="does not draft"):
+        predict.predict(tmp_path, plain, cases[:1], fraction=0.5)
+
+
+def test_get_predict_passes_the_accepted_draft_fraction(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = []
+
+    def fake(runs_dir, member, cases, build_type="release", *, analyze=False, fraction=None):
+        seen.append(fraction)
+        return {"cases": [{"sections": []}], "kernel_time_share": {}}
+
+    monkeypatch.setattr(predict, "predict", fake)
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    query = {"preset": PRESET, "tp_size": "1", "decode_count": "8", "average_decode_length": "1024"}
+    answer = client.get(f"{PREFIX}/predict", params={**query, "accepted_draft_fraction": "0.8"})
+    assert answer.status_code == 200 and seen == [0.8]
+    assert answer.json()["request"]["accepted_draft_fraction"] == 0.8
+    plain = client.get(f"{PREFIX}/predict", params=query)
+    assert seen[-1] is None and "accepted_draft_fraction" not in plain.json()["request"]
+    bad = {**query, "accepted_draft_fraction": "2"}
+    assert client.get(f"{PREFIX}/predict", params=bad).status_code == 422
 
 
 # One part of each growth: a compressed per-token part split over 4 GPUs, a

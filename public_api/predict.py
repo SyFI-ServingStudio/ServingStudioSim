@@ -32,6 +32,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pyarrow.parquet as pq
 
@@ -41,6 +42,8 @@ from profiling.gpu_policy import GPU_DISABLED_MARKER
 from public_api.deployments import Member
 
 MAX_CASES = 64
+# A drafting member's default share of drafted tokens a verify step accepts.
+DEFAULT_ACCEPTED_DRAFT_FRACTION = 0.5
 
 
 class Refused(ValueError):
@@ -161,6 +164,60 @@ def query_case(shape: dict, fields: dict, query: dict[str, str]) -> dict:
     return {"groups": [values] * shape["groups"]}
 
 
+def draft_tokens(member: Member) -> int | None:
+    """The drafts a speculative member verifies per decode request (its
+    preset's ``draft_tokens``); None for a member that does not draft."""
+    shape = member.predict or {}
+    if shape.get("selector") != "speculative_iter":
+        return None
+    return shape["query_width"] - 1
+
+
+def accepted_draft_fraction(member: Member, fraction: float | None) -> float | None:
+    """The share of drafted tokens a verify step accepts on ``member``:
+    ``fraction``, else :data:`DEFAULT_ACCEPTED_DRAFT_FRACTION`, for a member
+    that drafts; None for one that does not, which refuses a ``fraction``."""
+    if draft_tokens(member) is None:
+        if fraction is not None:
+            raise BadCases(
+                f"{member.preset} does not draft: accepted_draft_fraction applies "
+                "only to a speculative member"
+            )
+        return None
+    if fraction is None:
+        return DEFAULT_ACCEPTED_DRAFT_FRACTION
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+        raise BadCases(f"accepted_draft_fraction {fraction!r} is not a number")
+    if not 0.0 <= fraction <= 1.0:
+        raise BadCases(f"accepted_draft_fraction {fraction} must be in [0, 1]")
+    return float(fraction)
+
+
+def speculative(draft_tokens: int, fraction: float, iteration_ms: float | None) -> dict:
+    """What one verify step yields a decode request that accepts ``fraction``
+    of its ``draft_tokens`` drafts on average: ``tokens_per_step``, the
+    accepted drafts plus the token the step samples itself, and
+    ``decode_tpot_ms``, the step's ``iteration_ms`` over them (None for a case
+    with no decode request)."""
+    tokens_per_step = 1.0 + fraction * draft_tokens
+    return {
+        "draft_tokens": draft_tokens,
+        "accepted_draft_fraction": fraction,
+        "tokens_per_step": tokens_per_step,
+        "decode_tpot_ms": None if iteration_ms is None else iteration_ms / tokens_per_step,
+    }
+
+
+def _has_decode(case: Any) -> bool:
+    """Whether a ``speculative_iter`` case has a decode request in any group."""
+    groups = case.get("groups", []) if isinstance(case, dict) else []
+    return any(
+        isinstance(group, dict)
+        and (group.get("decode_requests") or (group.get("decode_count") or 0) > 0)
+        for group in groups
+    )
+
+
 def prune(runs_dir: Path, keep_seconds: float) -> None:
     """Remove the predictions older than ``keep_seconds``."""
     cutoff = time.time() - keep_seconds
@@ -176,11 +233,16 @@ def predict(
     build_type: str = "release",
     *,
     analyze: bool = False,
+    fraction: float | None = None,
 ) -> dict:
     """Cost ``cases`` on ``member``: per case, its sections' times. With
     ``analyze``, the prediction is also analyzed (without plots) and kept in
     ``runs_dir`` for the Analyzer, and its ``prediction_id`` returned; without,
-    it is removed once read."""
+    it is removed once read.
+
+    On a member that drafts, each case also gets ``speculative``
+    (:func:`speculative`) at the accepted draft ``fraction``
+    (:func:`accepted_draft_fraction`); a member that does not refuses one."""
     if member.error or member.predict is None:
         raise NotPredictable(f"{member.preset} {member.params} does not build: {member.error}")
     if member.missing:
@@ -188,6 +250,7 @@ def predict(
             f"{member.preset} {member.params} lacks profile.db rows: "
             + ", ".join(f"{kind} {count}" for kind, count in sorted(member.missing.items()))
         )
+    fraction = accepted_draft_fraction(member, fraction)
     if not isinstance(cases, list) or not cases:
         raise BadCases("cases must be a non-empty list")
     if len(cases) > MAX_CASES:
@@ -212,6 +275,13 @@ def predict(
         except BaseException:
             shutil.rmtree(log_dir, ignore_errors=True)
             raise
+    if fraction is not None:
+        drafts = draft_tokens(member)
+        for case, out in zip(cases, prediction["cases"], strict=True):
+            iteration_ms = sum(section["total_ms"] for section in out["sections"])
+            out["speculative"] = speculative(
+                drafts, fraction, iteration_ms if _has_decode(case) else None
+            )
     if analyze:
         meta = json.loads((log_dir / "prediction.meta.json").read_text())
         prediction["prediction_id"] = meta["prediction_id"]
