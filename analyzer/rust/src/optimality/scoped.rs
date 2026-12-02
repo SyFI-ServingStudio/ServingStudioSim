@@ -34,7 +34,10 @@ use super::grid_peaks;
 use super::pipeline;
 use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
-use super::{FOLD_RUNGS, UNLOCKED_ITERATION_REPLICATION_FACTOR};
+use super::{
+    FLOORS_TARGET_SAMPLED_ITERS, FLOORS_TARGET_SAMPLED_PREFILL_ITERS, FOLD_RUNGS,
+    UNLOCKED_ITERATION_REPLICATION_FACTOR,
+};
 
 type WorkerKey = (String, u16);
 type OccurrenceKey = (String, u16, String);
@@ -341,8 +344,9 @@ pub(crate) async fn compute_scoped(
     .await;
     let semantic_provenance;
     match semantic_result {
-        // R6/R7 need no weight here: `compute_saturated_run_labels` already scaled
-        // the workload it labels by the stride.
+        // R6/R7 need no weight here: the labels already cover the whole run
+        // (saturated labels scale the workload by the stride; locked labels
+        // anchor their sampled shapes to the exact iteration count).
         Ok(floors) => {
             rungs.insert(
                 "r6_segmented_necessary".to_owned(),
@@ -1197,14 +1201,22 @@ async fn compute_semantic_floors(
         .context("raw/params.json is required to prove semantic model.work scope")?;
     let root = repo_root().context("repository root is required for location maps")?;
     let maps = load_location_maps(&root)?;
-    // Unlocked rungs R3..R5 assume a saturated batch, so R6/R7 label the same
-    // replicated workload the run-level unlocked ladder does (weight reads amortised).
-    let replication_factor = if lock_batch_size {
-        1
+    // R6/R7 label the same workload the run-level ladder of this mode does:
+    // unlocked rungs R3..R5 assume a saturated batch, so the replicated workload
+    // (weight reads amortised); locked rungs keep each iteration, so the
+    // occurrence-weighted iteration shapes.
+    let labels = if lock_batch_size {
+        floors::compute_batch_locked_run_labels(
+            ctx,
+            log_dir,
+            FLOORS_TARGET_SAMPLED_ITERS,
+            FLOORS_TARGET_SAMPLED_PREFILL_ITERS,
+        )
+        .await?
     } else {
-        UNLOCKED_ITERATION_REPLICATION_FACTOR
+        floors::compute_saturated_run_labels(ctx, log_dir, UNLOCKED_ITERATION_REPLICATION_FACTOR)
+            .await?
     };
-    let labels = floors::compute_saturated_run_labels(ctx, log_dir, replication_factor).await?;
     // A pipeline stage's label is its own share of the model, mapped through its
     // part of the whole-pipeline map.
     let stages = pipeline::pipeline_stages(manifests)?;
@@ -1265,6 +1277,7 @@ async fn compute_semantic_floors(
             let labeler_error = labels
                 .errors
                 .get(&floors::saturated_worker_key(pool_tag, *worker_id))
+                .or_else(|| labels.errors.get(&format!("{pool_tag}/{worker_id}")))
                 .or_else(|| labels.errors.get(pool_tag))
                 .map(|error| format!(": {error}"))
                 .unwrap_or_default();
