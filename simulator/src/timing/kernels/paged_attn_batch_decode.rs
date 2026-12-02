@@ -33,7 +33,13 @@ const MAX_HEADS_PER_CTA: u32 = 8;
 /// Batch knots past the split edges: the largest decode batches a step sees.
 const BATCH_TAIL: [u32; 9] = [16, 24, 32, 48, 64, 96, 128, 192, 256];
 /// Longest-context knots; the split is linear in the context between them.
+/// Extended to 1M (`1048576`) for full-causal global attention so long-context
+/// traces never extrapolate; sliding-window configs keep the `<= 131072` prefix
+/// to preserve existing DB rows without profiling unreachable 1M SWA points.
 const CONTEXT_KNOTS: [u32; 8] = [1, 256, 1024, 4096, 16384, 32768, 65536, 131072];
+const CONTEXT_KNOTS_GLOBAL: [u32; 11] = [
+    1, 256, 1024, 4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
+];
 const FILL_KNOTS: [f64; 4] = [0.0, 0.25, 0.5, 1.0];
 /// Profiling cap on one batch's KV bytes (the runner's `_MAX_KV_BYTES`).
 const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
@@ -51,6 +57,16 @@ pub struct PagedAttnBatchDecodeKernelConfig {
     #[kv_dtype]
     pub kv_dtype: DType,
     pub o_dtype: DType,
+    /// Sliding window including the query token itself. Unset (`None`) means
+    /// full causal attention (absent from serialized config and profiler keys
+    /// so existing identities and profile rows are unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sliding_window: Option<u32>,
+    /// Uniform query tokens per decode request (`q_len_per_req`). Unset (`None`)
+    /// means 1-token decode (absent from serialized config and profiler keys so
+    /// existing identities and profile rows are unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q_len: Option<u32>,
 }
 
 impl PagedAttnBatchDecodeKernelConfig {
@@ -60,9 +76,32 @@ impl PagedAttnBatchDecodeKernelConfig {
         self.num_qo_heads.get() / group.min(MAX_HEADS_PER_CTA)
     }
 
+    fn effective_q_len(&self) -> u32 {
+        self.q_len.unwrap_or(1)
+    }
+
     fn kv_bytes_per_token(&self) -> f64 {
         2.0 * f64::from(self.num_kv_heads.get() * self.head_dim.get())
             * f64::from(self.kv_dtype.size_bytes())
+    }
+
+    /// Context-length knots; identical to `CONTEXT_KNOTS` when `q_len` is 1,
+    /// otherwise raised to at least `q_len` so every cell satisfies
+    /// `max_kv_len >= q_len`.
+    fn context_axis(&self) -> Vec<f64> {
+        let base: &[u32] = if self.sliding_window.is_none() {
+            &CONTEXT_KNOTS_GLOBAL
+        } else {
+            &CONTEXT_KNOTS
+        };
+        let q = self.effective_q_len();
+        if q == 1 {
+            return Axis::values(base.iter().copied());
+        }
+        let mut knots: Vec<u32> = base.iter().map(|&k| k.max(q)).collect();
+        knots.sort_unstable();
+        knots.dedup();
+        Axis::values(knots)
     }
 
     /// Batch knots: both sides of every step in the split count (each batch
@@ -128,9 +167,10 @@ impl SweepCoords for PagedAttnBatchDecodeKernelInput {
 }
 
 /// Total context of the canonical batch at a grid cell.
-fn total_kv_len(batch: f64, max_kv_len: f64, fill: f64) -> u64 {
+fn total_kv_len_for_q(batch: f64, max_kv_len: f64, fill: f64, q_len: u32) -> u64 {
+    let q = f64::from(q_len);
     let others = batch - 1.0;
-    (max_kv_len + others + (fill * others * (max_kv_len - 1.0)).round()) as u64
+    (max_kv_len + others * q + (fill * others * (max_kv_len - q).max(0.0)).round()) as u64
 }
 
 pub struct PagedAttnBatchDecodeSpec;
@@ -141,6 +181,22 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
 
     const KIND: KernelKind = "paged_attn_batch_decode";
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        if let Some(window) = config.sliding_window {
+            anyhow::ensure!(
+                window > 0,
+                "sliding_window {window}: leave unset for full causal attention"
+            );
+        }
+        if let Some(q_len) = config.q_len {
+            anyhow::ensure!(
+                q_len > 1,
+                "q_len {q_len}: leave unset for 1-token decode; set only for q_len > 1"
+            );
+        }
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(
             config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
@@ -148,7 +204,7 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
         );
         SweepGrid::new(vec![
             config.batch_axis(),
-            Axis::values(CONTEXT_KNOTS),
+            config.context_axis(),
             FILL_KNOTS.to_vec(),
         ])
     }
@@ -159,8 +215,9 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         let per_token = config.kv_bytes_per_token();
+        let q_len = config.effective_q_len();
         grid.expand_3d(|batch, max_kv_len, fill| {
-            total_kv_len(batch, max_kv_len, fill) as f64 * per_token > MAX_KV_BYTES
+            total_kv_len_for_q(batch, max_kv_len, fill, q_len) as f64 * per_token > MAX_KV_BYTES
         })
     }
 
@@ -169,9 +226,10 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
+        let q_len = config.effective_q_len();
         // A single request has no room to fill: its cells share one row.
         grid.expand_3d(|batch, max_kv_len, fill| {
-            ArgsPayload::new()
+            let mut payload = ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_qo_heads", config.num_qo_heads.get())
                 .with("num_kv_heads", config.num_kv_heads.get())
@@ -181,7 +239,17 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
                 .with("o_dtype", config.o_dtype.as_str())
                 .with("batch_size", batch as u32)
                 .with("max_kv_len", max_kv_len as u32)
-                .with("total_kv_len", total_kv_len(batch, max_kv_len, fill))
+                .with(
+                    "total_kv_len",
+                    total_kv_len_for_q(batch, max_kv_len, fill, q_len),
+                );
+            if let Some(window) = config.sliding_window {
+                payload = payload.with("sliding_window", window);
+            }
+            if let Some(q) = config.q_len {
+                payload = payload.with("q_len", q);
+            }
+            payload
         })
     }
 }
@@ -205,6 +273,8 @@ mod tests {
             q_dtype: DType::Fp8E4m3,
             kv_dtype: DType::Fp8E4m3,
             o_dtype: DType::Bf16,
+            sliding_window: None,
+            q_len: None,
         }
     }
 
@@ -316,9 +386,59 @@ mod tests {
         let mask = PagedAttnBatchDecodeSpec::infeasible_mask(&cfg, &grid);
         let cells = grid.expand_3d(|b, l, f| (b, l, f));
         for (&masked, (batch, max_kv_len, fill)) in mask.iter().zip(cells) {
-            let bytes = total_kv_len(batch, max_kv_len, fill) as f64 * 2048.0;
+            let bytes = total_kv_len_for_q(batch, max_kv_len, fill, 1) as f64 * 2048.0;
             assert_eq!(masked, bytes > MAX_KV_BYTES);
         }
         assert!(mask.iter().any(|&m| m) && mask.iter().any(|&m| !m));
+    }
+
+    #[test]
+    fn optional_sliding_window_and_q_len_key_only_when_set() {
+        let base = config();
+        assert!(PagedAttnBatchDecodeSpec::validate_config(&base).is_ok());
+        assert!(serde_json::to_value(&base)
+            .unwrap()
+            .get("sliding_window")
+            .is_none());
+        assert!(serde_json::to_value(&base).unwrap().get("q_len").is_none());
+
+        let mut swa_spec = PagedAttnBatchDecodeKernelConfig {
+            backends: vec!["flashinfer_trtllm_gen"],
+            gpu_name: "NVIDIA B200".to_string(),
+            num_qo_heads: 8.into(),
+            num_kv_heads: 1.into(),
+            head_dim: 128.into(),
+            q_dtype: DType::Bf16,
+            kv_dtype: DType::Bf16,
+            o_dtype: DType::Bf16,
+            sliding_window: Some(512),
+            q_len: Some(9),
+        };
+        assert!(PagedAttnBatchDecodeSpec::validate_config(&swa_spec).is_ok());
+        let grid = PagedAttnBatchDecodeSpec::sweep_grid(&swa_spec);
+        let payloads = PagedAttnBatchDecodeSpec::enumerate(&swa_spec, &grid, "flashinfer_trtllm_gen");
+        let fields = payloads[0].fields();
+        assert_eq!(fields.len(), 12);
+        assert_eq!(fields.get("q_dtype"), Some(&Value::from("bf16")));
+        assert_eq!(fields.get("kv_dtype"), Some(&Value::from("bf16")));
+        assert_eq!(fields.get("sliding_window"), Some(&Value::from(512)));
+        assert_eq!(fields.get("q_len"), Some(&Value::from(9)));
+        // Every cell satisfies max_kv_len >= q_len and total_kv_len >= max_kv_len + (batch-1)*q_len.
+        for payload in &payloads {
+            let f = payload.fields();
+            let b = f["batch_size"].as_u64().unwrap();
+            let max_kv = f["max_kv_len"].as_u64().unwrap();
+            let total_kv = f["total_kv_len"].as_u64().unwrap();
+            assert!(max_kv >= 9);
+            assert!(total_kv >= max_kv + (b - 1) * 9);
+            assert!(total_kv <= b * max_kv);
+        }
+
+        // Canonicalization: explicit default values are rejected.
+        swa_spec.sliding_window = Some(0);
+        assert!(PagedAttnBatchDecodeSpec::validate_config(&swa_spec).is_err());
+        swa_spec.sliding_window = None;
+        swa_spec.q_len = Some(1);
+        assert!(PagedAttnBatchDecodeSpec::validate_config(&swa_spec).is_err());
     }
 }

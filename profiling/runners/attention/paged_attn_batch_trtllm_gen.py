@@ -30,6 +30,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -38,6 +39,21 @@ from profiling.runners.metrics import ComputeMetrics
 BACKEND = "flashinfer_trtllm_gen"
 _DECODE = "paged_attn_batch_decode"
 _PREFILL = "paged_attn_batch_prefill"
+_DECODE_DTYPES = frozenset(
+    {
+        ("fp8_e4m3", "fp8_e4m3", "bf16"),
+        ("bf16", "fp8_e4m3", "bf16"),
+        ("bf16", "bf16", "bf16"),
+    }
+)
+# TRTLLM-gen context attention does not accept BF16 Q over FP8 KV directly;
+# vLLM dequantizes FP8 KV to BF16 before calling trtllm_batch_context_with_kv_cache.
+_PREFILL_DTYPES = frozenset(
+    {
+        ("fp8_e4m3", "fp8_e4m3", "bf16"),
+        ("bf16", "bf16", "bf16"),
+    }
+)
 _PAGE_SIZE = 32
 _NULL_PAGE = 0
 # vLLM's VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE default.
@@ -61,15 +77,44 @@ class _Geometry:
     num_qo_heads: int
     num_kv_heads: int
     head_dim: int
+    q_dtype: DType
+    kv_dtype: DType
+    o_dtype: DType
 
     @property
     def kv_bytes_per_token(self) -> int:
-        return 2 * self.num_kv_heads * self.head_dim  # FP8 K and V
+        return int(2 * self.num_kv_heads * self.head_dim * self.kv_dtype.size_bytes())
+
+    @property
+    def q_bytes_per_element(self) -> int:
+        return int(self.q_dtype.size_bytes())
+
+    @property
+    def o_bytes_per_element(self) -> int:
+        return int(self.o_dtype.size_bytes())
 
 
 def _positive(name: str, value: object) -> None:
     if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+def _validate_sliding_window(sliding_window: object) -> int:
+    if sliding_window is None:
+        return 0
+    if type(sliding_window) is not int or sliding_window < 0:
+        raise ValueError(
+            f"sliding_window must be a non-negative integer or None, got {sliding_window!r}"
+        )
+    return sliding_window
+
+
+def _validate_q_len(q_len: object) -> int:
+    if q_len is None:
+        return 1
+    _positive("q_len", q_len)
+    assert isinstance(q_len, int)
+    return q_len
 
 
 def _validate_geometry(
@@ -89,11 +134,36 @@ def _validate_geometry(
         _positive(name, value)
     if num_qo_heads % num_kv_heads:
         raise ValueError("num_qo_heads must be a multiple of num_kv_heads")
-    if (str(q_dtype), str(kv_dtype), str(o_dtype)) != ("fp8_e4m3", "fp8_e4m3", "bf16"):
+    triple = (str(q_dtype), str(kv_dtype), str(o_dtype))
+    allowed = _DECODE_DTYPES if kind == _DECODE else _PREFILL_DTYPES
+    if triple not in allowed:
+        supported = ", ".join(f"{q}/{kv}->{o}" for q, kv, o in sorted(allowed))
         raise ProfilerNotImplemented(
-            f"{kind}:{BACKEND} supports fp8_e4m3 queries over an fp8_e4m3 cache with bf16 output"
+            f"{kind}:{BACKEND} supports ({supported}), got {triple[0]}/{triple[1]}->{triple[2]}"
         )
-    return _Geometry(num_qo_heads, num_kv_heads, head_dim)
+    return _Geometry(
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        DType(triple[0]),
+        DType(triple[1]),
+        DType(triple[2]),
+    )
+
+
+def _windowed_causal_interactions(prefix: int, append: int, sliding_window: int) -> int:
+    """Exact count of attended (query, key) pairs for one request with causal + SWA."""
+    if sliding_window <= 0:
+        return append * prefix + append * (append + 1) // 2
+    # Query i (0 <= i < append) sits at position p_i = prefix + i and attends to
+    # min(prefix + i + 1, sliding_window) keys.
+    first = prefix + 1
+    if first >= sliding_window:
+        return append * sliding_window
+    ramp = min(append, sliding_window - first)
+    ramp_sum = ramp * first + ramp * (ramp - 1) // 2
+    flat = append - ramp
+    return ramp_sum + flat * sliding_window
 
 
 @dataclass(frozen=True)
@@ -102,12 +172,22 @@ class _DecodeShape:
     batch_size: int
     max_kv_len: int
     total_kv_len: int
+    sliding_window: int = 0
+    q_len: int = 1
+
+    @property
+    def window_left(self) -> int:
+        return self.sliding_window - 1 if self.sliding_window > 0 else -1
+
+    @property
+    def query_tokens(self) -> int:
+        return self.batch_size * self.q_len
 
     @property
     def lengths(self) -> list[int]:
         """Canonical batch: one request at max_kv_len, the rest sharing the remainder.
 
-        A decode request reads at least its own token, so every share is >= 1.
+        Each decode request holds at least its own q_len query tokens, so every share is >= q_len.
         """
         tails = self.batch_size - 1
         if not tails:
@@ -115,6 +195,22 @@ class _DecodeShape:
         rest = self.total_kv_len - self.max_kv_len
         base, extra = divmod(rest, tails)
         return [self.max_kv_len] + [base + (1 if i < extra else 0) for i in range(tails)]
+
+    @property
+    def interactions(self) -> int:
+        """Total attended (query, key) pairs across all requests and q_len query positions."""
+        return sum(
+            _windowed_causal_interactions(length - self.q_len, self.q_len, self.sliding_window)
+            for length in self.lengths
+        )
+
+    @property
+    def effective_kv_lengths(self) -> list[int]:
+        """Distinct KV positions read per request (capped by sliding_window + q_len - 1)."""
+        if self.sliding_window <= 0:
+            return self.lengths
+        cap = self.sliding_window + self.q_len - 1
+        return [min(length, cap) for length in self.lengths]
 
 
 def validate_decode_args(
@@ -127,6 +223,8 @@ def validate_decode_args(
     batch_size: int,
     max_kv_len: int,
     total_kv_len: int,
+    sliding_window: int | None = None,
+    q_len: int | None = None,
 ) -> _DecodeShape:
     geometry = _validate_geometry(
         _DECODE, num_qo_heads, num_kv_heads, head_dim, q_dtype, kv_dtype, o_dtype
@@ -137,21 +235,37 @@ def validate_decode_args(
         ("total_kv_len", total_kv_len),
     ):
         _positive(name, value)
-    if not max_kv_len + batch_size - 1 <= total_kv_len <= batch_size * max_kv_len:
+    sw = _validate_sliding_window(sliding_window)
+    ql = _validate_q_len(q_len)
+    if max_kv_len < ql:
+        raise ValueError(f"max_kv_len ({max_kv_len}) must be >= q_len ({ql})")
+    min_total = max_kv_len + (batch_size - 1) * ql
+    max_total = batch_size * max_kv_len
+    if not min_total <= total_kv_len <= max_total:
         raise ValueError(
-            "total_kv_len must lie in [max_kv_len + batch_size - 1, batch_size * max_kv_len]"
+            f"total_kv_len must lie in [{min_total}, {max_total}] "
+            f"(max_kv_len + (batch_size - 1) * q_len .. batch_size * max_kv_len)"
         )
     if batch_size > _MAX_REQUESTS:
         raise ProfilerNotImplemented(f"{_DECODE} supports batch_size <= {_MAX_REQUESTS}")
+    if batch_size * ql > _MAX_QUERY_TOKENS:
+        raise ProfilerNotImplemented(
+            f"{_DECODE} supports batch_size * q_len <= {_MAX_QUERY_TOKENS}"
+        )
     if total_kv_len * geometry.kv_bytes_per_token > _MAX_KV_BYTES:
         raise ProfilerNotImplemented(f"{_DECODE} caps the batch's KV at {_MAX_KV_BYTES} bytes")
-    return _DecodeShape(geometry, batch_size, max_kv_len, total_kv_len)
+    return _DecodeShape(geometry, batch_size, max_kv_len, total_kv_len, sw, ql)
 
 
 @dataclass(frozen=True)
 class _PrefillShape:
     geometry: _Geometry
     requests: tuple[tuple[int, int], ...]  # (cached prefix, new tokens)
+    sliding_window: int = 0
+
+    @property
+    def window_left(self) -> int:
+        return self.sliding_window - 1 if self.sliding_window > 0 else -1
 
     @property
     def num_seqs(self) -> int:
@@ -176,7 +290,18 @@ class _PrefillShape:
     @property
     def interactions(self) -> int:
         """Σ over query tokens of the keys each one attends to."""
-        return sum(a * p + a * (a + 1) // 2 for p, a in self.requests)
+        return sum(
+            _windowed_causal_interactions(p, a, self.sliding_window) for p, a in self.requests
+        )
+
+    @property
+    def effective_kv_lengths(self) -> list[int]:
+        """Distinct KV positions read per request under sliding window."""
+        if self.sliding_window <= 0:
+            return self.lengths
+        return [
+            min(p + a, a + self.sliding_window - 1) for p, a in self.requests
+        ]
 
 
 def validate_prefill_args(
@@ -187,10 +312,12 @@ def validate_prefill_args(
     kv_dtype: object,
     o_dtype: object,
     requests: tuple[tuple[int, int], ...],
+    sliding_window: int | None = None,
 ) -> _PrefillShape:
     geometry = _validate_geometry(
         _PREFILL, num_qo_heads, num_kv_heads, head_dim, q_dtype, kv_dtype, o_dtype
     )
+    sw = _validate_sliding_window(sliding_window)
     if not requests:
         raise ValueError("requests must hold at least one (prefix, new tokens) pair")
     for pair in requests:
@@ -199,7 +326,7 @@ def validate_prefill_args(
         prefix, new = pair
         if prefix < 0 or new <= 0:
             raise ValueError("each request needs a non-negative prefix and new tokens")
-    shape = _PrefillShape(geometry, tuple(requests))
+    shape = _PrefillShape(geometry, tuple(requests), sw)
     if shape.num_seqs > _MAX_REQUESTS or shape.query_tokens > _MAX_QUERY_TOKENS:
         raise ProfilerNotImplemented(
             f"{_PREFILL} supports up to {_MAX_REQUESTS} requests and {_MAX_QUERY_TOKENS} new tokens"
@@ -234,6 +361,14 @@ def _workspace(torch: Any, device: Any) -> Any:
     return _WORKSPACE[device]
 
 
+def _torch_dtype(torch: Any, dtype: DType) -> Any:
+    if dtype == DType.FP8_E4M3:
+        return torch.float8_e4m3fn
+    if dtype == DType.BF16:
+        return torch.bfloat16
+    raise ProfilerNotImplemented(f"unsupported dtype {dtype}")
+
+
 def _build_workload(
     torch: Any, geometry: _Geometry, lengths: list[int], tokens: int, device: Any
 ) -> _Workload:
@@ -250,13 +385,18 @@ def _build_workload(
         cursor += count
 
     hkv, hq, dim = geometry.num_kv_heads, geometry.num_qo_heads, geometry.head_dim
+    kv_torch_dtype = _torch_dtype(torch, geometry.kv_dtype)
+    q_torch_dtype = _torch_dtype(torch, geometry.q_dtype)
+    o_torch_dtype = _torch_dtype(torch, geometry.o_dtype)
     raw_cache = torch.empty(
         (num_pages, hkv, _PAGE_SIZE, 2 * dim), dtype=torch.bfloat16, device=device
     )
-    raw_cache = raw_cache.normal_(std=0.5).to(torch.float8_e4m3fn)
+    raw_cache = raw_cache.normal_(std=0.5)
+    if kv_torch_dtype != torch.bfloat16:
+        raw_cache = raw_cache.to(kv_torch_dtype)
     kv_cache = (raw_cache[..., :dim], raw_cache[..., dim:])
     q = (torch.randn((tokens, hq, dim), generator=generator) * 0.5).to(
-        device=device, dtype=torch.float8_e4m3fn
+        device=device, dtype=q_torch_dtype
     )
     return _Workload(
         q=q,
@@ -265,12 +405,17 @@ def _build_workload(
         block_table=block_table.to(device),
         seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
         page_counts=page_counts,
-        out=torch.empty((tokens, hq, dim), dtype=torch.bfloat16, device=device),
+        out=torch.empty((tokens, hq, dim), dtype=o_torch_dtype, device=device),
     )
 
 
 def _check_rows(
-    torch: Any, kind: str, geometry: _Geometry, work: _Workload, picks: list[tuple]
+    torch: Any,
+    kind: str,
+    geometry: _Geometry,
+    work: _Workload,
+    picks: list[tuple],
+    window: int = 0,
 ) -> dict:
     """Compare output rows with the float32 reference.
 
@@ -297,7 +442,7 @@ def _check_rows(
             keys,
             values,
             softmax_scale=geometry.head_dim**-0.5,
-            window=0,
+            window=window,
         )
         got = work.out[rows].float()
         if not torch.isfinite(got).all():
@@ -331,15 +476,17 @@ def build_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workloa
     """Workload plus a closure making vLLM's trtllm_batch_decode_with_kv_cache call."""
     decode, _ = _import_flashinfer(_DECODE)
     geometry = shape.geometry
-    work = _build_workload(torch, geometry, shape.lengths, shape.batch_size, device)
+    work = _build_workload(torch, geometry, shape.lengths, shape.query_tokens, device)
     workspace = _workspace(torch, device)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     max_seq_len = max(shape.max_kv_len, _SPLIT_TOKENS * sms)
     bmm1_scale = geometry.head_dim**-0.5
+    window_left = shape.window_left
+    q_len = shape.q_len
 
     def run() -> Any:
-        # FlashInferImpl.forward's decode call (flashinfer.py): one query token
-        # per request, no sinks, full attention, no counter buffer.
+        # FlashInferImpl.forward's decode call (flashinfer.py): uniform q_len_per_req
+        # (1 for standard decode, K+1 for speculative verify), optional sliding window.
         return decode.trtllm_batch_decode_with_kv_cache(
             query=work.q,
             kv_cache=work.kv_cache,
@@ -349,13 +496,13 @@ def build_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workloa
             max_seq_len=max_seq_len,
             bmm1_scale=bmm1_scale,
             bmm2_scale=1.0,
-            window_left=-1,
+            window_left=window_left,
             sinks=None,
             o_sf_scale=None,
             out=work.out,
             kv_layout="HND",
             backend="trtllm-gen",
-            q_len_per_req=1,
+            q_len_per_req=q_len,
             max_q_len=None,
             cum_seq_lens_q=None,
             kv_cache_sf=None,
@@ -381,10 +528,11 @@ def build_prefill(torch: Any, shape: _PrefillShape, device: Any) -> tuple[_Workl
     cum_q, cum_kv = cum_q.to(device), cum_kv.to(device)
     max_q_len, max_kv_len = max(appends), max(shape.lengths)
     bmm1_scale = geometry.head_dim**-0.5
+    window_left = shape.window_left
 
     def run() -> Any:
-        # FlashInferImpl.forward's prefill call (flashinfer.py): FP8 query over
-        # the FP8 cache directly, no sinks, full causal attention.
+        # FlashInferImpl.forward's prefill call (flashinfer.py): FP8/FP8 or BF16/BF16,
+        # no sinks, full causal (window_left=-1) or sliding-window attention.
         return prefill.trtllm_batch_context_with_kv_cache(
             query=work.q,
             kv_cache=work.kv_cache,
@@ -398,7 +546,7 @@ def build_prefill(torch: Any, shape: _PrefillShape, device: Any) -> tuple[_Workl
             batch_size=shape.num_seqs,
             cum_seq_lens_q=cum_q,
             cum_seq_lens_kv=cum_kv,
-            window_left=-1,
+            window_left=window_left,
             sinks=None,
             o_sf_scale=None,
             out=work.out,
@@ -410,12 +558,15 @@ def build_prefill(torch: Any, shape: _PrefillShape, device: Any) -> tuple[_Workl
 
 def check_decode(torch: Any, shape: _DecodeShape, work: _Workload) -> dict:
     lengths = shape.lengths
+    q_len = shape.q_len
     nonempty = [r for r, length in enumerate(lengths) if length]
-    picks = [
-        (r, torch.tensor([r]), torch.tensor([lengths[r] - 1]))
-        for r in (nonempty[i] for i in _spread(torch, len(nonempty), _CHECK_MAX_REQUESTS))
-    ]
-    return _check_rows(torch, _DECODE, shape.geometry, work, picks)
+    picks = []
+    for r in (nonempty[i] for i in _spread(torch, len(nonempty), _CHECK_MAX_REQUESTS)):
+        local = torch.tensor(_spread(torch, q_len, _CHECK_ROWS_PER_REQUEST))
+        rows = r * q_len + local
+        positions = (lengths[r] - q_len) + local
+        picks.append((r, rows, positions))
+    return _check_rows(torch, _DECODE, shape.geometry, work, picks, window=shape.sliding_window)
 
 
 def check_prefill(torch: Any, shape: _PrefillShape, work: _Workload) -> dict:
@@ -426,7 +577,7 @@ def check_prefill(torch: Any, shape: _PrefillShape, work: _Workload) -> dict:
     for r in _spread(torch, shape.num_seqs, _CHECK_MAX_REQUESTS):
         local = torch.tensor(_spread(torch, appends[r], _CHECK_ROWS_PER_REQUEST))
         picks.append((r, starts[r] + local, shape.prefixes[r] + local))
-    return _check_rows(torch, _PREFILL, shape.geometry, work, picks)
+    return _check_rows(torch, _PREFILL, shape.geometry, work, picks, window=shape.sliding_window)
 
 
 def _kv_bytes(geometry: _Geometry, lengths: list[int]) -> int:
@@ -443,8 +594,9 @@ def _metrics(
 ) -> ComputeMetrics:
     seconds = time_ms / 1000.0
     flops = 4.0 * geometry.num_qo_heads * geometry.head_dim * interactions
-    # FP8 query in, bf16 output out, every request's K and V once.
-    io_bytes = tokens * geometry.num_qo_heads * geometry.head_dim * (1 + 2) + kv_bytes
+    # Query in, output out, every request's effective K and V once.
+    q_o_bytes = geometry.q_bytes_per_element + geometry.o_bytes_per_element
+    io_bytes = tokens * geometry.num_qo_heads * geometry.head_dim * q_o_bytes + kv_bytes
     return ComputeMetrics(
         time_ms=float(time_ms),
         tflops=float(flops / seconds / 1e12),
@@ -497,9 +649,9 @@ def profile_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
     geometry = shape.geometry
     return _metrics(
         geometry,
-        shape.total_kv_len,
-        shape.batch_size,
-        _kv_bytes(geometry, shape.lengths),
+        shape.interactions,
+        shape.query_tokens,
+        _kv_bytes(geometry, shape.effective_kv_lengths),
         time_ms,
         energy_j,
     )
@@ -515,7 +667,7 @@ def profile_paged_attn_batch_prefill(**kwargs: Any) -> ComputeMetrics:
         geometry,
         shape.interactions,
         shape.query_tokens,
-        _kv_bytes(geometry, shape.lengths),
+        _kv_bytes(geometry, shape.effective_kv_lengths),
         time_ms,
         energy_j,
     )

@@ -187,10 +187,43 @@ impl Deployment for PdDeployment {
                     cost,
                 ))
             }
+            (
+                IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. },
+                IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. },
+            ) => {
+                let prefill_model = {
+                    let _scope =
+                        bridge.with_backend_overrides("prefill", cfg.backends.get("prefill"));
+                    Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe(
+                        &pg.arch, &pg.gpu, MODEL_NAME, bridge,
+                    )?)
+                };
+                let decode_model = {
+                    let _scope =
+                        bridge.with_backend_overrides("decode", cfg.backends.get("decode"));
+                    Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe(
+                        &dg.arch, &dg.gpu, MODEL_NAME, bridge,
+                    )?)
+                };
+                Ok(assemble_pd_flow(
+                    prefill_model,
+                    decode_model,
+                    store,
+                    prefill_wc,
+                    decode_wc,
+                    log_dir,
+                    pg.gpu.clone(),
+                    dg.gpu.clone(),
+                    prefill_cfg,
+                    decode_cfg,
+                    cost,
+                ))
+            }
             (p, d) => bail!(
                 "pd: unsupported prefill/decode arch pairing \
                  (got prefill={p:?}, decode={d:?}); wired pairs: \
-                 dense_tp→dense_tp, dense_tp→dp_attn_tp_ffn"
+                 dense_tp→dense_tp, dense_tp→dp_attn_tp_ffn, \
+                 ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe"
             ),
         }
     }

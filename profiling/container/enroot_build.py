@@ -189,6 +189,9 @@ class Stage:
         if self.rootfs.exists():
             run(["enroot", "remove", "-f", container])
         run(["enroot", "create", "-n", container, str(base)])
+        # Strip any OCI ENTRYPOINT baked into /etc/rc by enroot import so RUN
+        # commands invoke /bin/sh directly and the exported image honors ENTRYPOINT [].
+        (self.rootfs / "etc" / "rc").unlink(missing_ok=True)
         environment = self.rootfs / "etc" / "environment"
         if environment.exists():
             for line in environment.read_text().splitlines():

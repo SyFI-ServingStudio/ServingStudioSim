@@ -33,6 +33,9 @@ pub mod deepseek_v41_prologue_tp;
 pub mod dflash2_checkpoint;
 pub mod dflash2_context_kv_local;
 pub mod dflash2_draft_layer_local;
+pub mod ergo_attn_tp;
+pub mod ergo_dense_mlp_tp;
+pub mod ergo_mega_moe_ep;
 pub mod dflash2_selector_local;
 pub mod engine_prep_local;
 pub mod fp8_attn_block_tp;
@@ -391,4 +394,16 @@ pub use vllm_qwen35_gated_gqa_local::{
 pub use vllm_qwen35_gdn_local::{
     VllmQwen35GdnLocalWorklet, VllmQwen35GdnLocalWorkletConfig, VllmQwen35GdnLocalWorkletInput,
     VllmQwen35GdnLocalWorkletResolved,
+};
+pub use ergo_attn_tp::{
+    split_balanced_decode, ErgoAttnTpWorklet, ErgoAttnTpWorkletConfig, ErgoAttnTpWorkletInput,
+    ErgoAttnTpWorkletResolved,
+};
+pub use ergo_dense_mlp_tp::{
+    ErgoDenseMlpTpWorklet, ErgoDenseMlpTpWorkletConfig, ErgoDenseMlpTpWorkletInput,
+    ErgoDenseMlpTpWorkletResolved,
+};
+pub use ergo_mega_moe_ep::{
+    ErgoMegaMoeEpWorklet, ErgoMegaMoeEpWorkletConfig, ErgoMegaMoeEpWorkletInput,
+    ErgoMegaMoeEpWorkletResolved,
 };

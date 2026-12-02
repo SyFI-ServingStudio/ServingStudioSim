@@ -32,7 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -59,6 +59,22 @@ class PagedAttnBatchDecodeArgs(KernelArgs):
     )
     max_kv_len: int = arg(unit="tokens", doc="Context of the longest request, its query included.")
     total_kv_len: int = arg(unit="tokens", doc="Context tokens summed over the batch.")
+    sliding_window: int | None = optional_arg(
+        unit="tokens",
+        absent=0,
+        doc=(
+            "Sliding window including the query token itself; absent or 0 means full causal "
+            "attention (window_left=-1). Positive W passes window_left=W-1."
+        ),
+    )
+    q_len: int | None = optional_arg(
+        unit="tokens",
+        absent=1,
+        doc=(
+            "Uniform query tokens per decode request (q_len_per_req); absent or 1 means "
+            "standard 1-token decode. Speculative verification passes K+1 (e.g. 9)."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -107,11 +123,11 @@ DOC = KernelDoc(
 )
 
 
-# trtllm-gen decode cubins ship for sm_100f; vLLM routes FP8 queries over an
-# FP8 cache to them (flashinfer.py use_trtllm_attention).
+# trtllm-gen decode cubins ship for sm_100f; vLLM routes FP8 or BF16 queries over
+# FP8 or BF16 caches to them (flashinfer.py use_trtllm_attention).
 _SUPPORT = BackendSupport(
-    compute=frozenset({DType.FP8_E4M3}),
-    kv=frozenset({DType.FP8_E4M3}),
+    compute=frozenset({DType.FP8_E4M3, DType.BF16}),
+    kv=frozenset({DType.FP8_E4M3, DType.BF16}),
     sm_targets=frozenset({"sm_100f"}),
 )
 

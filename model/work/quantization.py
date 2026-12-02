@@ -53,7 +53,7 @@ _LAYER_PREFIX = re.compile(r"^model\.(?:language_model\.)?layers\.\d+\.")
 _MODEL_PREFIX = re.compile(r"^model\.")
 _LAYER_INDEX = re.compile(r"^model\.(?:language_model\.)?layers\.(\d+)\.(.+)$")
 
-_SUPPORTED_QUANT_METHODS = ("fp8", "modelopt", "modelopt_mixed")
+_SUPPORTED_QUANT_METHODS = ("fp8", "modelopt", "modelopt_mixed", "mxfp4")
 # A ModelOpt MIXED_PRECISION export that vLLM loads as ``modelopt_mixed``
 # (Kimi-K3.1-Pro NVFP4) names a layer three ways; all are one checkpoint path.
 _MIXED_KEY_ALIASES = re.compile(r"^(?:language_model\.model\.|model\.)?layers\.(?=\d+\.)")
@@ -410,6 +410,21 @@ def parse_quantization_config(
         raise ValueError(
             f"unsupported quant_method {method!r}; model.work knows "
             f"{_SUPPORTED_QUANT_METHODS} — extend quantization.py before using this config"
+        )
+    if method == "mxfp4":
+        # Standalone MXFP4 checkpoint (e.g. Ergo): routed experts (`mlp.experts`) are
+        # stored as packed E2M1 (0.5 B/elem) with one E8M0 scale byte per 32 elements
+        # along K (0.53125 B/elem total) and multiply FP8 activations on SM100 mixed
+        # FP8xFP4 tensor cores (DeepGEMM MegaMoE). All other linear layers stay at the
+        # master dtype.
+        group_size = int(quant.get("block_size", 32))
+        return QuantScheme(
+            bytes_per_weight=0.5,
+            compute_dtype="fp8",
+            block_shape=(1, group_size),
+            scale_dtype_bytes=1.0,
+            not_converted=frozenset(),
+            converted_prefixes=frozenset({"mlp.experts"}),
         )
     if method == "modelopt_mixed" and quant.get("quant_algo") != "MIXED_PRECISION":
         raise ValueError("quant_method 'modelopt_mixed' requires quant_algo='MIXED_PRECISION'")

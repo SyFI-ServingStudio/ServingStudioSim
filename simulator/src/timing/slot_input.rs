@@ -40,7 +40,8 @@ use crate::timing::kernels::{
     P2pInterKernelInput, P2pIntraKernelInput, PackedKvCacheGatherKernelInput,
     QKvRmsNormKernelInput, QnormRopeKvInsertKernelInput, RelBiasAttentionKernelInput,
     ResidualRmsNormKernelInput, RmsNormKernelInput, RsSconvAgResidualRmsNormKernelInput,
-    SingleGemmKernelInput, VllmFusedMoeKernelInput, VllmMlaRopeKernelInput,
+    SandwichGatedResidualRmsNormKernelInput, SingleGemmKernelInput, VllmFusedMoeKernelInput,
+    VllmMlaRopeKernelInput,
 };
 
 use crate::timing::kernels::BatchedGemmStaticFp8QuantKernelInput;
@@ -57,6 +58,7 @@ use crate::timing::kernels::HadamardFp8QuantKernelInput;
 use crate::timing::kernels::HadamardFp8QuantWeightScaleKernelInput;
 use crate::timing::kernels::IndexedRowCopyKernelInput;
 use crate::timing::kernels::MegaMoeKernelInput;
+use crate::timing::kernels::MegaMoeRelu2PostnormKernelInput;
 use crate::timing::kernels::MoeSinkGateSelectKernelInput;
 use crate::timing::kernels::QPadKvRopeMxfp8InsertKernelInput;
 use crate::timing::kernels::SconvQkvrPrepKernelInput;
@@ -98,6 +100,7 @@ use crate::timing::kernels::{
     FusedSampleKernelInput, GemmFp32AccumulateKernelInput,
 };
 use crate::timing::kernels::{PleGateKernelInput, PleNgramIdsKernelInput, PleShortConvKernelInput};
+use crate::timing::kernels::{CuteGemmRsKernelInput, FusedAgGemmKernelInput};
 
 /// The prefill aggregating leaf's input: the full `(prefix_len, append_len)`
 /// fan-out the attention op summed into one slot (many prefill requests fold to a
@@ -208,6 +211,7 @@ log_inputs! {
     DsaFp32SplitStateUpdate => DsaFp32SplitStateUpdateKernelInput,
     Nvfp4FusedMoe => Nvfp4FusedMoeKernelInput,
     MegaMoe => MegaMoeKernelInput,
+    MegaMoeRelu2Postnorm => MegaMoeRelu2PostnormKernelInput,
     MegaGate => MegaGateKernelInput,
     MegaMhc => MegaMhcKernelInput,
     EngramGate => EngramGateKernelInput,
@@ -331,7 +335,10 @@ log_inputs! {
     AllReduce   => AllReduceKernelInput,
     AllReduceFusion => AllReduceFusionKernelInput,
     AllReduceResidualRmsNorm => AllReduceResidualRmsNormKernelInput,
+    CuteGemmRs => CuteGemmRsKernelInput,
+    FusedAgGemm => FusedAgGemmKernelInput,
     RsSconvAgResidualRmsNorm => RsSconvAgResidualRmsNormKernelInput,
+    SandwichGatedResidualRmsNorm => SandwichGatedResidualRmsNormKernelInput,
     P2pIntra    => P2pIntraKernelInput,
     P2pInter    => P2pInterKernelInput,
 }

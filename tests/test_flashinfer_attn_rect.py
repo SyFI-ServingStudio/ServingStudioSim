@@ -144,12 +144,13 @@ def test_one_request_keeps_the_key_rows_had_before_the_batch_axis():
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"q_dtype": "bf16", "kv_dtype": "bf16"},  # FA4 rows are fp8 q and KV
+        {"q_dtype": "bf16", "kv_dtype": "fp8_e4m3"},  # mixed Q/KV dtypes unsupported on FA4
+        {"q_dtype": "fp8_e4m3", "kv_dtype": "bf16"},
         {"o_dtype": "fp8_e4m3"},
         {"head_dim": 120},
     ],
 )
-def test_fa4_backends_refuse_what_the_fp8_paged_call_does_not_take(overrides):
+def test_fa4_backends_refuse_unsupported_dtype_or_head_dim(overrides):
     from profiling.runners.attention import fa4_block_rect
     from profiling.runners.exceptions import ProfilerNotImplemented
 
@@ -157,3 +158,6 @@ def test_fa4_backends_refuse_what_the_fp8_paged_call_does_not_take(overrides):
     with pytest.raises(ProfilerNotImplemented):
         fa4_block_rect._validate(**spec)
     assert fa4_block_rect._validate(**_rect_spec(q_dtype="fp8_e4m3", kv_dtype="fp8_e4m3")) == 1
+    assert fa4_block_rect._validate(**_rect_spec(q_dtype="bf16", kv_dtype="bf16", num_requests=8)) == 8
+    assert DType.BF16 in rect_kernel._FA4_SUPPORT.compute
+    assert DType.BF16 in rect_kernel._FA4_SUPPORT.kv

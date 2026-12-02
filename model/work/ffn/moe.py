@@ -36,6 +36,9 @@ class MoE:
     # always-on sink experts (256 routed + 2 sink = 258 logits); the sink logits
     # weight the shared-expert outputs per token instead of selecting experts.
     router_extra_logits: int = 0
+    # True = 3-matrix gated FFN (SwiGLU: gate_up = 2*I, down = I);
+    # False = 2-matrix non-gated FFN (e.g. Ergo ReLU²: up = I, down = I).
+    gated: bool = True
 
     def _module(self, path: str) -> str:
         return f"{self.module_prefix}.{path}" if self.module_prefix else path
@@ -43,6 +46,9 @@ class MoE:
     def matmul_groups(self) -> list[MatmulGroup]:
         if self.shared_gate and self.shared_intermediate <= 0:
             raise ValueError("shared_gate requires shared_intermediate > 0")
+        up_mult = 2 if self.gated else 1
+        expert_up_name = "expert_gate_up" if self.gated else "expert_up"
+        expert_up_mod = "mlp.experts.gate_up_proj" if self.gated else "mlp.experts.up_proj"
         groups = [
             # `mlp.gate` is the router matrix, and both GLM-5.2-FP8 and
             # Qwen3-235B-FP8 leave it at the master dtype.
@@ -54,14 +60,14 @@ class MoE:
                 module=self._module("mlp.gate"),
             ),
             MatmulGroup(
-                "expert_gate_up",
-                n=2 * self.moe_intermediate,
+                expert_up_name,
+                n=up_mult * self.moe_intermediate,
                 k=self.hidden,
                 activated_mult=self.top_k,
                 total_count=self.num_experts,
                 bucket="expert",
                 routed=True,
-                module=self._module("mlp.experts.gate_up_proj"),
+                module=self._module(expert_up_mod),
             ),
             MatmulGroup(
                 "expert_down",
@@ -75,13 +81,19 @@ class MoE:
             ),
         ]
         if self.shared_intermediate > 0:
+            shared_up_name = "shared_gate_up" if self.gated else "shared_up"
+            shared_up_mod = (
+                f"mlp.{self.shared_module}.gate_up_proj"
+                if self.gated
+                else f"mlp.{self.shared_module}.up_proj"
+            )
             groups.append(
                 MatmulGroup(
-                    "shared_gate_up",
-                    n=2 * self.shared_intermediate,
+                    shared_up_name,
+                    n=up_mult * self.shared_intermediate,
                     k=self.hidden,
                     bucket="shared_expert",
-                    module=self._module(f"mlp.{self.shared_module}.gate_up_proj"),
+                    module=self._module(shared_up_mod),
                 )
             )
             groups.append(

@@ -39,6 +39,10 @@ pub struct ElementwiseKernelInput {
 
 pub struct ElementwiseSpec;
 
+/// Physical upper bound on one elementwise buffer pair (`input + output`)
+/// that can be allocated on a single GPU during profiling (128 GiB).
+const MAX_ELEMENTWISE_TOTAL_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+
 impl KernelSpec for ElementwiseSpec {
     type Config = ElementwiseKernelConfig;
     type Input = ElementwiseKernelInput;
@@ -46,7 +50,23 @@ impl KernelSpec for ElementwiseSpec {
     const KIND: KernelKind = "elementwise";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        SweepGrid::new(vec![Axis::token_axis()])
+        // Keep all existing `Axis::token_axis()` knots (32..=65536) intact and
+        // extend down to 1 (small decode batches) and up to 16M (long-context
+        // `prefill_kv_dequant`); `infeasible_mask` caps total bytes at 128 GiB.
+        SweepGrid::new(vec![Axis::chain([
+            Axis::pow2(0, 4),
+            Axis::token_axis(),
+            Axis::pow2(17, 24),
+        ])])
+    }
+
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        let bytes_per_token =
+            config.input_bytes_per_token.get() as u64 + config.output_bytes_per_token.get() as u64;
+        grid.expand_1d(|num_tokens| {
+            let tokens = num_tokens as u64;
+            tokens > 1 && bytes_per_token.saturating_mul(tokens) > MAX_ELEMENTWISE_TOTAL_BYTES
+        })
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -147,14 +167,14 @@ mod tests {
         // Rust-side only; the wire carries the folded TOTAL bytes.
         assert_eq!(fields.len(), 3);
         assert_eq!(fields.get("backend"), Some(&Value::from("triton")));
-        // First token-axis point is 32 (see Axis::token_axis): 8192*32, 4096*32.
+        // First token-axis point is 1 (extended down from 32): 8192*1, 4096*1.
         assert_eq!(
             fields.get("input_size_bytes"),
-            Some(&Value::from(8192_u64 * 32))
+            Some(&Value::from(8192_u64))
         );
         assert_eq!(
             fields.get("output_size_bytes"),
-            Some(&Value::from(4096_u64 * 32))
+            Some(&Value::from(4096_u64))
         );
         assert_eq!(first.backend(), Some("triton"));
     }
