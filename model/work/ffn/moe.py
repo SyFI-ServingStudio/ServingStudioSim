@@ -1,10 +1,11 @@
 """Mixture-of-experts FFN: a router + top_k routed experts (+ optional shared expert).
 
 Each token flows through ``top_k`` of ``num_experts`` routed experts (``activated_mult
-= top_k``, ``total_count = num_experts`` — the routed groups are ``routed=True`` so only
-the hit subset is loaded from HBM, per the balls-in-bins model in
-``MatmulGroup.loaded_instances``). An always-on shared expert (Qwen2-MoE / DeepSeek
-style; ``shared_intermediate > 0``) adds two dense groups every token.
+= top_k``, ``total_count = num_experts``). The routed groups are ``routed=True``: which
+experts a step reads is a run fact, so their weight bytes come from the simulator's
+routed MoE leaves, not from here (``Segment.routed``). An always-on shared expert
+(Qwen2-MoE / DeepSeek style; ``shared_intermediate > 0``) adds two dense groups every
+token.
 """
 
 from __future__ import annotations

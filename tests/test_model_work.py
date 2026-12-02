@@ -444,17 +444,45 @@ def test_qwen3_235b_matches_model_card():
     assert label.params["activated"]["layers"] == pytest.approx(21e9, rel=0.03)
 
 
-def test_moe_expert_loading_is_balls_in_bins():
-    from model.work.core import MatmulGroup
+def _routed_group(model, row: str):
+    """The ``(stack, group)`` behind semantic row ``row``."""
+    for stack in model.layers:
+        prefix = f"{stack.tag}." if stack.tag else ""
+        mixer = stack.mixer.matmul_groups() if stack.mixer is not None else []
+        for group in (
+            *stack.attn.matmul_groups(),
+            *stack.ffn.matmul_groups(),
+            *stack.extra_matmuls,
+            *mixer,
+        ):
+            if f"{prefix}{group.name}" == row:
+                return stack, group
+    raise KeyError(row)
+
+
+def _routed_expert_bytes(model, label) -> float:
+    """Every routed expert of ``label``'s routed rows read once at its stored
+    precision: the weight bytes ``model.work`` leaves to the run's MoE leaves."""
+    total = 0.0
+    for segment in label.segments:
+        if segment.routed:
+            stack, group = _routed_group(model, segment.name)
+            total += stack.count * group.total_count * model.weight_bytes_per_instance(group)
+    return total
+
+
+def test_routed_expert_rows_carry_flops_but_no_weight_bytes():
+    """Which experts a step reads is a run fact: the label keeps a routed row's
+    top-k FLOPs and leaves its weight bytes to the simulator's MoE leaves."""
     from model.work.ffn.moe import MoE
 
     expert = next(g for g in MoE(4096, 1536, 128, 8).matmul_groups() if g.name == "expert_gate_up")
     assert expert.routed and expert.total_count == 128 and expert.activated_mult == 8
-    assert expert.loaded_instances(1) < 8.0  # 8 draws -> a few collisions, <8 distinct
-    assert 40 < expert.loaded_instances(8) < 60  # 64 draws -> ~50 distinct
-    assert expert.loaded_instances(8192) == pytest.approx(128, abs=1e-6)  # all experts loaded
-    # a non-routed group loads all instances regardless of batch size
-    assert MatmulGroup("x", 100, 100, total_count=4).loaded_instances(1) == 4.0
+    label = load_model(QWEN3_235B_A22B).label(Workload.causal_lm(decode=[4096], sampled=1))
+    routed = {segment.name: segment for segment in label.segments if segment.routed}
+    assert set(routed) == {"expert_gate_up", "expert_down"}
+    assert all(segment.bytes == 0.0 and segment.flops > 0.0 for segment in routed.values())
+    assert routed["expert_gate_up"].flops == 2 * 8 * 2 * 1536 * 4096
 
 
 def test_moe_flops_use_top_k():
@@ -1010,20 +1038,15 @@ def _qwen36_bf16_matrix_bytes(n: int, k: int) -> int:
     return 2 * n * k
 
 
-def _qwen36_expected_loaded_experts(tokens: int) -> float:
-    return 256 * (1 - (255 / 256) ** (8 * tokens))
-
-
 def _qwen36_expected_weight_bytes(tokens: int) -> float:
     # G/F include their mechanism-specific learned vectors and external norms.
     gdn = 33_898_880
     gated_gqa = 27_278_848
-    fixed_moe = 4_199_168
-    routed_expert = 3_146_496
+    fixed_moe = 4_199_168  # router and shared expert; routed experts are the run's
     return (
         30 * gdn
         + 10 * gated_gqa
-        + 40 * (fixed_moe + _qwen36_expected_loaded_experts(tokens) * routed_expert)
+        + 40 * fixed_moe
         + 4096 * min(tokens, 248_320)
         + 2 * 2048 * 248_320
         + 4096
@@ -1424,8 +1447,7 @@ def test_qwen36_moe_prefill_and_decode_work_goldens(qwen36_moe):
     }
     assert prefill.flops_total == 638_498_897_920
     assert prefill.bytes["kv"] == 64_880_640 + 2_621_440 == 67_502_080
-    assert prefill.bytes["weights"] == pytest.approx(_qwen36_expected_weight_bytes(128), rel=1e-14)
-    assert prefill.bytes["weights"] == pytest.approx(34_109_960_070.600513, rel=1e-14)
+    assert prefill.bytes["weights"] == _qwen36_expected_weight_bytes(128) == 2_475_368_704
 
     decode = qwen36_moe.label(Workload.causal_lm(decode=[4096], sampled=1))
     assert decode.flops == {
@@ -1437,8 +1459,7 @@ def test_qwen36_moe_prefill_and_decode_work_goldens(qwen36_moe):
     }
     assert decode.flops_total == 6_657_966_080
     assert decode.bytes["kv"] == 129_761_280 + 83_886_080 == 213_647_360
-    assert decode.bytes["weights"] == pytest.approx(_qwen36_expected_weight_bytes(1), rel=1e-14)
-    assert decode.bytes["weights"] == pytest.approx(3_468_068_334.75965, rel=1e-14)
+    assert decode.bytes["weights"] == _qwen36_expected_weight_bytes(1) == 2_474_848_512
 
 
 def test_qwen36_moe_weight_formulas_and_precision_exclusions(qwen36_moe):
@@ -1859,9 +1880,12 @@ def test_glm52_fp8_weight_bytes_are_half_the_bf16_checkpoint():
         + converted / (128 * 128) * 4  # one FP32 scale per 128x128 block
         + (not_converted + norm_params + embed_and_head) * GLM_BF16_BYTES
     )
-    assert fp8_label.bytes["weights"] == pytest.approx(predicted)
-    assert fp8_label.bytes["weights"] == pytest.approx(745.58e9, rel=1e-3)
-    fp8_ratio = fp8_label.bytes["weights"] / bf16_label.bytes["weights"]
+    # The label leaves routed experts to the run; every one is read under FULL_LOAD.
+    fp8_weights = fp8_label.bytes["weights"] + _routed_expert_bytes(fp8, fp8_label)
+    bf16_weights = bf16_label.bytes["weights"] + _routed_expert_bytes(bf16, bf16_label)
+    assert fp8_weights == pytest.approx(predicted)
+    assert fp8_weights == pytest.approx(745.58e9, rel=1e-3)
+    fp8_ratio = fp8_weights / bf16_weights
     assert fp8_ratio == pytest.approx(0.5015, abs=1e-4)
 
     # Quantization changes stored bytes, never parameter counts or FLOPs.
@@ -1894,13 +1918,15 @@ def test_glm52_nvfp4_hand_derived_weight_and_work_goldens():
     bf16_label = bf16.label(FULL_LOAD)
 
     routed_elements = 75 * GLM_EXPERT_PARAMS
+    # Stored bytes with every routed expert read once (the label leaves them to the run).
+    bf16_weights = bf16_label.bytes["weights"] + _routed_expert_bytes(bf16, bf16_label)
+    nvfp4_weights = nvfp4_label.bytes["weights"] + _routed_expert_bytes(nvfp4, nvfp4_label)
     expected_weights = (
-        bf16_label.bytes["weights"]
-        - routed_elements * GLM_BF16_BYTES
-        + routed_elements * (0.5 + 1 / 16)
+        bf16_weights - routed_elements * GLM_BF16_BYTES + routed_elements * (0.5 + 1 / 16)
     )
-    assert nvfp4_label.bytes["weights"] == pytest.approx(expected_weights)
-    assert nvfp4_label.bytes["weights"] == pytest.approx(444_888_882_432.0)
+    assert nvfp4_weights == pytest.approx(expected_weights)
+    assert nvfp4_weights == pytest.approx(444_888_882_432.0)
+    assert nvfp4_label.bytes["weights"] == bf16_label.bytes["weights"]
     assert nvfp4_label.params == bf16_label.params
     assert nvfp4_label.flops == bf16_label.flops
     assert gpu_peak_tflops("B200", "fp4") == 9000
@@ -2247,7 +2273,9 @@ def test_qwen3_moe_fp8_quantizes_experts_but_not_the_router():
     assert fp8_label.flops == bf16_label.flops
     # lm_head and the embedding table stay BF16 in this checkpoint too, so the
     # ratio sits just above the 0.5 a fully converted model would reach.
-    ratio = fp8_label.bytes["weights"] / bf16_label.bytes["weights"]
+    ratio = (fp8_label.bytes["weights"] + _routed_expert_bytes(fp8, fp8_label)) / (
+        bf16_label.bytes["weights"] + _routed_expert_bytes(bf16, bf16_label)
+    )
     assert 0.50 < ratio < 0.52
 
     # modules_to_not_convert is an exclusion list over the Linear modules the
@@ -3234,16 +3262,13 @@ def test_dsv41_weight_bytes_reconcile_with_the_checkpoint(dsv41):
     assert (40 * V41_E + 3 * 128) * V41_EXPERT // 2 == 278_585_671_680
     # 196.9 GB quoted for engram = both FP8 tables plus both wkv, values only.
     assert sum(V41_ENGRAM_ROWS) * 256 + 2 * V41_ENGRAM_WKV == 196_928_422_400
-    # A 2048-token batch hits every expert, so its weight floor reads all of them.
     label = dsv41.label(Workload.causal_lm(prefill=[(2048, 0)], sampled=1))
     by_name = {segment.name: segment for segment in label.segments}
-    experts = sum(
-        segment.bytes_total
-        for name, segment in by_name.items()
-        if name.endswith(("expert_gate_up", "expert_down")) and "shared" not in name
-    )
-    loaded = V41_E * (1 - (1 - 1 / V41_E) ** (2048 * V41_K))
-    assert experts == pytest.approx(40 * loaded * expert_bytes, rel=1e-12)
+    # Routed experts are read as the run routes them; the model gives one's bytes.
+    routed = [segment for segment in label.segments if segment.routed]
+    assert sum(segment.count for segment in routed) == 2 * 40
+    assert all(segment.bytes == 0.0 for segment in routed)
+    assert _routed_expert_bytes(dsv41, label) == 40 * V41_E * expert_bytes
     # FP8 32x32 blocks with one E8M0 byte each; FP32 mixing; gathered engram rows.
     assert by_name["l0_swa.wq_a"].bytes == V41_Q * V41_H + (V41_Q // 32) * (V41_H // 32)
     assert by_name["l0_swa.wo_a"].bytes == V41_OG * (V41_OL * 4096 + 32 * 128)
@@ -3499,11 +3524,11 @@ def test_dspark_stage_flop_and_byte_goldens(dsv41):
     assert seg["dspark_draft.expert_gate_up"].flops_total == (
         V41_DS_L * 2 * rows * V41_DS_K * 2 * V41_I * V41_H
     )
-    loaded = V41_DS_E * (1 - (1 - 1 / V41_DS_E) ** (rows * V41_DS_K))
+    # One MXFP4 gate|up expert; which ones a step reads is the run's routing.
     expert_bytes = 2 * V41_I * V41_H // 2 + 2 * V41_I * V41_H // 32
-    assert seg["dspark_draft.expert_gate_up"].bytes_total == pytest.approx(
-        V41_DS_L * loaded * expert_bytes, rel=1e-12
-    )
+    assert seg["dspark_draft.expert_gate_up"].bytes_total == 0.0
+    _stack, gate_up = _routed_group(dsv41, "dspark_draft.expert_gate_up")
+    assert dsv41.weight_bytes_per_instance(gate_up) == expert_bytes
     assert seg["dspark_draft.mhc_ffn.fn"].flops_total == V41_DS_L * 2 * rows * V41_MIX * 4 * V41_H
     # Each block query sees min(128, context) context keys plus the 5 block keys.
     pairs = 5 * ((16 + 5) + (100 + 5) + (128 + 5))
@@ -3901,7 +3926,7 @@ def test_inkling_saturated_weight_bytes_reconcile_with_the_checkpoint(inkling):
     """With every expert hit, every table row gathered and every context past the
     relative extent, the label reads each text-path tensor once at its stored
     precision — exactly the checkpoint bytes less the bytes no forward needs."""
-    tokens = 300_000  # > vocab, and enough top-6 draws to hit all 256 experts
+    tokens = 300_000  # > vocab; every routed expert read once is added below
     workload = Workload(
         matmul_tokens=tokens,
         head_positions=tokens,
@@ -3910,7 +3935,8 @@ def test_inkling_saturated_weight_bytes_reconcile_with_the_checkpoint(inkling):
         attention_step_count_by_phase={"prefill": 0, "decode": tokens},
         attention_tokens_by_phase={"prefill": 0, "decode": tokens},
     )
-    weights = inkling.label(workload).bytes["weights"]
+    label = inkling.label(workload)
+    weights = label.bytes["weights"] + _routed_expert_bytes(inkling, label)
     assert weights == INK_SMALL_TEXT_BYTES - INK_SMALL_UNREAD_BYTES
 
 
@@ -3996,12 +4022,15 @@ def test_inkling_decode_byte_goldens(inkling):
     assert rows["global_nvfp4_moe.rel_logits"] == INK_DREL * INK_REL_EXTENT * 2
     assert rows["local_dense.rel_logits"] == INK_DREL * INK_WINDOW * 2
     # NVFP4: half a byte per weight plus one FP8 scale per 16; BF16 elsewhere.
+    # One routed expert's bytes; which experts a step reads is the run's routing.
     expert = 3 * INK_I * INK_H
-    hit = INK_E * (1 - (1 - 1 / INK_E) ** INK_TOPK)
-    nvfp4 = rows["local_nvfp4_moe.expert_gate_up"] + rows["local_nvfp4_moe.expert_down"]
-    assert nvfp4 == pytest.approx(hit * expert * (0.5 + 1 / 16))
-    bf16 = rows["local_bf16_moe.expert_gate_up"] + rows["local_bf16_moe.expert_down"]
-    assert bf16 == pytest.approx(hit * expert * 2)
+    for stack, per_weight in (("local_nvfp4_moe", 0.5 + 1 / 16), ("local_bf16_moe", 2)):
+        rows_ = (f"{stack}.expert_gate_up", f"{stack}.expert_down")
+        assert rows[rows_[0]] == rows[rows_[1]] == 0.0
+        groups = [_routed_group(inkling, row)[1] for row in rows_]
+        assert sum(inkling.weight_bytes_per_instance(g) for g in groups) == pytest.approx(
+            expert * per_weight
+        )
     assert rows["local_nvfp4_moe.shared_gate_up"] == 2 * INK_I * INK_SINKS * INK_H * 2
     assert rows["local_nvfp4_moe.router"] == (INK_E + INK_SINKS) * INK_H * 2
     assert rows["local_nvfp4_moe.router_bias"] == INK_E * 4
@@ -4327,10 +4356,9 @@ def test_mimo_flop_and_byte_goldens(mimo, prefill, decode, sampled):
     ga_qkv = MIMO_GA_QKV + 106 * 32 * 4
     swa_qkv = MIMO_SWA_QKV + 116 * 32 * 4
     dense = MIMO_DENSE + (256 * 32 + 32 * 128) * 4  # gate|up 32768x4096, down 4096x16384
-    # MXFP4 experts: half a byte per weight + one E8M0 byte per 32, only hit experts
-    # (uniform balls-in-bins over tokens·top_k draws).
-    hit = 256 * (1 - (255 / 256) ** (8 * tokens))
-    experts = 47 * hit * MIMO_EXPERT * (1 / 2 + 1 / 32)
+    # MXFP4 experts: half a byte per weight + one E8M0 byte per 32, every one read
+    # once here (the label leaves routed experts to the run).
+    experts = 47 * 256 * MIMO_EXPERT * (1 / 2 + 1 / 32)
     expected_weights = (
         9 * ga_qkv + 39 * swa_qkv + 48 * 2 * MIMO_O  # BF16 o_proj (ignored_layers)
         + dense + experts
@@ -4339,7 +4367,8 @@ def test_mimo_flop_and_byte_goldens(mimo, prefill, decode, sampled):
         + 2 * 4096 * min(tokens, MIMO_V)  # embedding rows gathered
         + 2 * MIMO_TABLE  # BF16 lm_head
     )
-    assert label.bytes["weights"] == pytest.approx(expected_weights, rel=1e-12)
+    weights = label.bytes["weights"] + _routed_expert_bytes(mimo, label)
+    assert weights == pytest.approx(expected_weights, rel=1e-12)
     assert sum(segment.flops_total for segment in label.segments) == sum(label.flops.values())
 
 
@@ -4803,15 +4832,12 @@ def test_qf_decode_byte_goldens(qf):
     label = qf.label(Workload.causal_lm(decode=[4096] * 256))
     tokens = 256
     # Weights read once: every BF16 matrix and vector of the body except the
-    # experts, the PLE table, embedding and head; the hit experts (balls in bins
-    # over 2,560 draws into 512) in NVFP4; the gathered embedding and PLE rows; the
-    # BF16 head.
+    # experts, the PLE table, embedding and head; the gathered embedding and PLE
+    # rows; the BF16 head. Routed experts are read as the run routes them.
     dense = QF_BODY_PARAMS - 48 * 512 * QF_EXPERT - QF_PLE_TABLE - 2 * QF_TABLE
     assert dense == 3_676_300_160
-    hit = 512 * (1 - (511 / 512) ** (10 * tokens))
     expected_weights = (
         2 * dense
-        + 48 * hit * QF_EXPERT * (0.5 + 1 / 16)
         + 2 * QF_H * tokens
         + tokens * 16 * 160  # FP8 PLE rows
         + 2 * QF_TABLE
@@ -4834,8 +4860,9 @@ def test_qf_decode_byte_goldens(qf):
 def test_qf_prefill_byte_goldens(qf):
     tokens = 8192
     label = qf.label(Workload.causal_lm(prefill=[(tokens, 0)]))
-    # Weights read once, as for decode, but 81,920 routed draws hit all 512 experts
-    # of every layer; one embedding row, 16 FP8 PLE rows (160 wide) per token.
+    # Weights read once, as for decode, plus every NVFP4 expert of every layer read
+    # once (added to the label, which leaves routed experts to the run); one
+    # embedding row, 16 FP8 PLE rows (160 wide) per token.
     dense = QF_BODY_PARAMS - 48 * 512 * QF_EXPERT - QF_PLE_TABLE - 2 * QF_TABLE
     expected_weights = (
         2 * dense
@@ -4845,7 +4872,8 @@ def test_qf_prefill_byte_goldens(qf):
         + 2 * QF_TABLE
     )
     assert expected_weights == 76_634_638_080
-    assert label.bytes["weights"] == pytest.approx(expected_weights, rel=1e-12)
+    weights = label.bytes["weights"] + _routed_expert_bytes(qf, label)
+    assert weights == pytest.approx(expected_weights, rel=1e-12)
     # A fresh request reads no state and no cached keys. GDN writes its FP32 state
     # (48x128x128) and BF16 conv state (10240x4) once; QSA appends every token's
     # K/V (2 heads x 256 x 2, BF16) and one 128-wide BF16 index entry per completed

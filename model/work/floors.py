@@ -77,12 +77,20 @@ A model whose work is not linear in those sums (GLM-5.3's kpool DSA caps every
 query at its own top-k) has its simulator log each request; its totals then also
 carry ``request_geometry`` (``"prefill:<prefix>:<append>"`` / ``"decode:<kv_len>"``
 -> count), which becomes exact causal interactions checked against the scalars.
+
+**Routed experts.** A routed-expert matmul row (``Segment.routed``) is sent with
+zero work. Which experts a step reads is the router's choice, and nothing inside
+a routed expert call is unnecessary, so Rust takes that work from the
+simulator's routed MoE leaves themselves (their R5 contribution in the same
+batch mode, kinds declaring ``KernelDoc.routed_experts``) and adds it to both
+floors. The row stays in the label so location maps still name it.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace as replace_dataclass
 from functools import cache
 from pathlib import Path
 
@@ -95,6 +103,17 @@ from .core import (
     gpu_peak_tflops,
 )
 from .registry import load_model
+
+
+def _floor_label(model, workload, **kwargs):
+    """``model.label(workload)`` with routed-expert rows at zero work: the floors
+    take their work from the routed MoE leaves (see the module docstring)."""
+    label = model.label(workload, **kwargs)
+    label.segments = [
+        replace_dataclass(segment, flops=0.0, bytes=0.0) if segment.routed else segment
+        for segment in label.segments
+    ]
+    return label
 
 
 @cache
@@ -771,7 +790,7 @@ def _peak_resolver(spec: dict):
 def _segment_dtypes(model, totals: dict, default_dtype: str) -> dict[str, str]:
     """Segment name -> compute dtype. Independent of workload size, but the set of
     segment names is not, so it is resolved for the same totals as the work."""
-    label = model.label(_aggregate_workload(totals, model))
+    label = _floor_label(model, _aggregate_workload(totals, model))
     return {segment.name: segment.compute_dtype or default_dtype for segment in label.segments}
 
 
@@ -780,7 +799,7 @@ def _label_payload(model, totals: dict, spec: dict, label=None) -> dict:
     peak = _peak_resolver(spec)
     bandwidth_gbps = gpu_mem_bandwidth_gbps(spec["gpu"])
     if label is None:
-        label = model.label(_aggregate_workload(totals, model))
+        label = _floor_label(model, _aggregate_workload(totals, model))
     segment_work = {
         segment.name: (segment.flops_total, segment.bytes_total) for segment in label.segments
     }
@@ -849,9 +868,9 @@ _PREFILL_FIELDS = frozenset(
 _DECODE_FIELDS = frozenset({"decode_passes", "decode_kv"})
 _GEOMETRY_PROBE = 1_048_576
 
-#: (routed matmul_tokens or None, past-vocab, prefill present, decode present) —
-#: every nonlinearity the affine secant is not allowed to span.
-_BasisKey = tuple[int | None, bool, bool, bool]
+#: (past-vocab, prefill present, decode present) — every nonlinearity the affine
+#: secant is not allowed to span.
+_BasisKey = tuple[bool, bool, bool]
 
 
 def _mode_presence(totals: dict) -> tuple[bool, bool]:
@@ -885,7 +904,7 @@ def _field_is_present(field_name: str, prefill_present: bool, decode_present: bo
 
 
 def _segment_work(model, totals: dict) -> dict[str, tuple[float, float]]:
-    label = model.label(_aggregate_workload(totals, model))
+    label = _floor_label(model, _aggregate_workload(totals, model))
     return {segment.name: (segment.flops_total, segment.bytes_total) for segment in label.segments}
 
 
@@ -899,7 +918,7 @@ def _scalar_segment_work(model, totals: dict) -> dict[str, tuple[float, float]]:
     attention rows, from its scalars alone. Those rows are the only ones that
     refuse a collapsed aggregate, so with them left out it is an ordinary label."""
     scalars = {name: value for name, value in totals.items() if name != "request_geometry"}
-    label = model.label(_aggregate_workload(scalars), geometry_attention=False)
+    label = _floor_label(model, _aggregate_workload(scalars), geometry_attention=False)
     return {segment.name: (segment.flops_total, segment.bytes_total) for segment in label.segments}
 
 
@@ -923,19 +942,10 @@ def _subtract_segment_work(
     }
 
 
-def _has_routed_matmul(model) -> bool:
-    return any(
-        group.routed
-        for stack in model.layers
-        for group in (*stack.attn.matmul_groups(), *stack.ffn.matmul_groups())
-    )
-
-
-def _basis_key(model, totals: dict, has_routed_matmul: bool) -> tuple[int | None, bool, bool, bool]:
+def _basis_key(model, totals: dict) -> _BasisKey:
     matmul_tokens = int(totals["matmul_tokens"])
     prefill_present, decode_present = _mode_presence(totals)
     return (
-        matmul_tokens if has_routed_matmul else None,
         matmul_tokens >= model.vocab,
         prefill_present,
         decode_present,
@@ -943,14 +953,14 @@ def _basis_key(model, totals: dict, has_routed_matmul: bool) -> tuple[int | None
 
 
 def _workload_basis(
-    model, totals: dict, has_routed_matmul: bool, segment_work=_segment_work
+    model, totals: dict, segment_work=_segment_work
 ) -> dict[str, dict[str, tuple[float, float]] | dict[str, int]]:
     """Affine semantic-work basis, with nonlinear dimensions pinned in the key.
 
     Current model specs are affine in the eight compressed workload scalars except
-    routed-expert weight loading, the embedding-table cap, and sparse attention's
-    selected-key cap. Routed token counts are therefore pinned exactly; dense token
-    counts use one basis on each side of the vocab cap. The shapes using a basis
+    the embedding-table cap and sparse attention's selected-key cap (routed-expert
+    rows carry no work here, see :func:`_floor_label`). Token counts use one basis
+    on each side of the vocab cap. The shapes using a basis
     are independently checked below.
 
     The geometry origin is deliberately NOT zero, and it carries exactly the modes
@@ -977,15 +987,11 @@ def _workload_basis(
         if _field_is_present(field_name, prefill_present, decode_present):
             base_totals[field_name] = _GEOMETRY_PROBE
     matmul_tokens = int(totals["matmul_tokens"])
-    if has_routed_matmul:
-        base_totals["matmul_tokens"] = matmul_tokens
-    elif matmul_tokens >= model.vocab:
+    if matmul_tokens >= model.vocab:
         base_totals["matmul_tokens"] = model.vocab
     base = segment_work(model, base_totals)
     coefficients = {}
     for field_name in _WORKLOAD_FIELDS:
-        if has_routed_matmul and field_name == "matmul_tokens":
-            continue
         if not _field_is_present(field_name, prefill_present, decode_present):
             continue
         probe = _GEOMETRY_PROBE if field_name in _LARGE_GEOMETRY_FIELDS else 1
@@ -1114,7 +1120,6 @@ def _validated_basis(
     model,
     shapes: _ShapeColumns,
     rows: np.ndarray,
-    has_routed_matmul: bool,
     basis_cache: dict[_BasisKey, dict | None],
     default_dtype: str,
 ) -> dict | None:
@@ -1130,7 +1135,7 @@ def _validated_basis(
     still reduced one shape at a time.
     """
     totals = shapes.totals(int(rows[0]))
-    basis_key = _basis_key(model, totals, has_routed_matmul)
+    basis_key = _basis_key(model, totals)
     split = bool(totals.get("request_geometry"))
     if (
         totals.get("speculative_geometry")
@@ -1145,7 +1150,7 @@ def _validated_basis(
         basis_cache[basis_key] = None
     if basis_key not in basis_cache:
         scalar_work = _scalar_segment_work if split else _segment_work
-        candidate = _workload_basis(model, totals, has_routed_matmul, scalar_work)
+        candidate = _workload_basis(model, totals, scalar_work)
         candidate["split"] = split
 
         def reconstructed(row_totals: dict) -> dict[str, tuple[float, float]] | None:
@@ -1347,7 +1352,7 @@ def _learn_stage_rows(model, shapes: _ShapeColumns, rows: np.ndarray, names, vie
     name is new. A validated basis spans exactly its members' direct-label names."""
     if all(view.knows(names) for view in views):
         return
-    segments = model.label(_aggregate_workload(shapes.totals(int(rows[0])), model)).segments
+    segments = _floor_label(model, _aggregate_workload(shapes.totals(int(rows[0])), model)).segments
     for view in views:
         view.learn(segments)
 
@@ -1367,7 +1372,7 @@ def _direct_group_stage_views(
     works = []
     dtypes: dict[str, str] = {}
     for row in rows:
-        segments = model.label(_aggregate_workload(shapes.totals(int(row)), model)).segments
+        segments = _floor_label(model, _aggregate_workload(shapes.totals(int(row)), model)).segments
         for view in views:
             view.learn(segments)
         for segment in segments:
@@ -1413,7 +1418,7 @@ def _reduce_direct_group(
     default_dtype = spec["dtype"]
     for row in rows:
         occurrences = int(shapes.occurrences[row])
-        label = model.label(_aggregate_workload(shapes.totals(int(row)), model))
+        label = _floor_label(model, _aggregate_workload(shapes.totals(int(row)), model))
         payload = _payload_from_segment_work(
             {
                 segment.name: (segment.flops_total, segment.bytes_total)
@@ -1491,7 +1496,7 @@ def compute_floors(
                 model = _model_for_spec(spec)
                 _check_precision(model, spec)
                 _validate_speculative_totals(spec, totals)
-                label = model.label(_aggregate_workload(totals, model))
+                label = _floor_label(model, _aggregate_workload(totals, model))
                 entry = {
                     "model": model,
                     "segments": label.segments,
@@ -1511,7 +1516,7 @@ def compute_floors(
     return out
 
 
-def _rows_by_basis(model, shapes: _ShapeColumns, has_routed_matmul: bool) -> list[np.ndarray]:
+def _rows_by_basis(model, shapes: _ShapeColumns) -> list[np.ndarray]:
     """Shape rows grouped by `_basis_key`, groups in first-appearance order.
 
     Rows keep their input order inside a group, so every reduction sums in the
@@ -1521,14 +1526,8 @@ def _rows_by_basis(model, shapes: _ShapeColumns, has_routed_matmul: bool) -> lis
     matmul_tokens = counts["matmul_tokens"]
     prefill_present = (counts["prefill_pairs"] > 0) | (counts["prefill_tokens"] > 0)
     decode_present = (counts["decode_passes"] > 0) | (counts["decode_kv"] > 0)
-    # One integer per `_basis_key` tuple: the routed token count (or 0), then the
-    # three flags in the low bits.
-    key = (
-        (matmul_tokens if has_routed_matmul else np.zeros_like(matmul_tokens)) * 8
-        + (matmul_tokens >= model.vocab) * 4
-        + prefill_present * 2
-        + decode_present
-    )
+    # One integer per `_basis_key` tuple: its three flags as bits.
+    key = (matmul_tokens >= model.vocab) * 4 + prefill_present * 2 + decode_present
     _unique, first_rows, group_of_row = np.unique(key, return_index=True, return_inverse=True)
     group_of_row = group_of_row.reshape(-1)
     rows_in_group_order = np.argsort(group_of_row, kind="stable")
@@ -1606,16 +1605,14 @@ def _compose_locked(
     segmented_seconds = [0.0] * view_count
     segments_by_name: list[dict[str, dict]] = [{} for _ in range(view_count)]
     iteration_count = int(shapes.occurrences.sum())
-    has_routed_matmul = _has_routed_matmul(model)
     basis_cache: dict[_BasisKey, dict | None] = {}
     peak = _peak_resolver(spec)
     bandwidth_gbps = gpu_mem_bandwidth_gbps(spec["gpu"])
-    for rows in _rows_by_basis(model, shapes, has_routed_matmul):
+    for rows in _rows_by_basis(model, shapes):
         basis = _validated_basis(
             model,
             shapes,
             rows,
-            has_routed_matmul,
             basis_cache,
             spec["dtype"],
         )
@@ -1624,7 +1621,7 @@ def _compose_locked(
             geometry = _geometry_columns(model, shapes, rows, basis["geometry_names"])
             if geometry is None:
                 # Reduced one shape at a time after all; count it so.
-                key = _basis_key(model, shapes.totals(int(rows[0])), has_routed_matmul)
+                key = _basis_key(model, shapes.totals(int(rows[0])))
                 basis_cache[key] = basis = None
         if views is not None:
             group_results = (
