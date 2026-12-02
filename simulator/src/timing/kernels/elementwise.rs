@@ -19,7 +19,7 @@
 
 use crate::timing::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::timing::cache::CacheKind;
-use crate::timing::kernels::engine::{register_kernel, KernelSpec};
+use crate::timing::kernels::engine::{register_kernel, KernelSpec, OffGrid};
 use crate::timing::sweep::{Axis, SweepGrid};
 use crate::timing::{Dim, KernelConfig, SweepCoords};
 
@@ -39,9 +39,17 @@ pub struct ElementwiseKernelInput {
 
 pub struct ElementwiseSpec;
 
-/// Physical upper bound on one elementwise buffer pair (`input + output`)
-/// that can be allocated on a single GPU during profiling (128 GiB).
-const MAX_ELEMENTWISE_TOTAL_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+/// First point of `Axis::token_axis()`, the grid's lower edge.
+const MIN_GRID_TOKENS: u32 = 32;
+
+/// Largest input plus output one GPU can hold while profiling (128 GiB).
+const MAX_PROFILED_BYTES: u64 = 128 << 30;
+
+/// Bytes the profiler counts for `tokens`: input plus output.
+fn total_bytes(config: &ElementwiseKernelConfig, tokens: u32) -> u64 {
+    (config.input_bytes_per_token.get() as u64 + config.output_bytes_per_token.get() as u64)
+        * tokens as u64
+}
 
 impl KernelSpec for ElementwiseSpec {
     type Config = ElementwiseKernelConfig;
@@ -50,27 +58,32 @@ impl KernelSpec for ElementwiseSpec {
     const KIND: KernelKind = "elementwise";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // Keep all existing `Axis::token_axis()` knots (32..=65536) intact and
-        // extend down to 1 (small decode batches) and up to 16M (long-context
-        // `prefill_kv_dequant`); `infeasible_mask` caps total bytes at 128 GiB.
-        SweepGrid::new(vec![Axis::chain([
-            Axis::pow2(0, 4),
-            Axis::token_axis(),
-            Axis::pow2(17, 24),
-        ])])
-    }
-
-    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        let bytes_per_token =
-            config.input_bytes_per_token.get() as u64 + config.output_bytes_per_token.get() as u64;
-        grid.expand_1d(|num_tokens| {
-            let tokens = num_tokens as u64;
-            tokens > 1 && bytes_per_token.saturating_mul(tokens) > MAX_ELEMENTWISE_TOTAL_BYTES
-        })
+        SweepGrid::new(vec![Axis::token_axis()])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Below the grid the kernel is launch-bound: it costs the smallest
+    /// point. Above it the copy holds the largest point's bandwidth. Checked
+    /// against B200 rows measured at 1..16 and 2^17..2^24 tokens.
+    fn off_grid(
+        config: &Self::Config,
+        input: &Self::Input,
+        _backend: &'static str,
+    ) -> OffGrid<Self::Input> {
+        if input.num_tokens < MIN_GRID_TOKENS {
+            OffGrid::Edge
+        } else {
+            OffGrid::Bandwidth(total_bytes(config, input.num_tokens) as f64)
+        }
+    }
+
+    /// Cells whose input plus output exceed one GPU's memory (128 GiB) cannot
+    /// be profiled; the cache drops them and extrapolates there.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.expand_1d(|num_tokens| total_bytes(config, num_tokens as u32) > MAX_PROFILED_BYTES)
     }
 
     fn enumerate(
@@ -98,9 +111,12 @@ register_kernel!(ElementwiseKernel, ElementwiseSpec);
 
 #[cfg(test)]
 mod tests {
-    use super::{ElementwiseKernelConfig, ElementwiseKernelInput, ElementwiseSpec};
+    use super::{
+        ElementwiseKernelConfig, ElementwiseKernelInput, ElementwiseSpec, MIN_GRID_TOKENS,
+    };
     use crate::timing::cache::CacheKind;
-    use crate::timing::kernels::engine::{KernelConfig, KernelSpec};
+    use crate::timing::kernels::engine::{KernelConfig, KernelSpec, OffGrid};
+    use crate::timing::sweep::Axis;
     use crate::timing::SweepCoords;
     use serde_json::Value;
 
@@ -167,15 +183,55 @@ mod tests {
         // Rust-side only; the wire carries the folded TOTAL bytes.
         assert_eq!(fields.len(), 3);
         assert_eq!(fields.get("backend"), Some(&Value::from("triton")));
-        // First token-axis point is 1 (extended down from 32): 8192*1, 4096*1.
+        // First token-axis point is 32 (see Axis::token_axis): 8192*32, 4096*32.
         assert_eq!(
             fields.get("input_size_bytes"),
-            Some(&Value::from(8192_u64))
+            Some(&Value::from(8192_u64 * 32))
         );
         assert_eq!(
             fields.get("output_size_bytes"),
-            Some(&Value::from(4096_u64))
+            Some(&Value::from(4096_u64 * 32))
         );
         assert_eq!(first.backend(), Some("triton"));
+    }
+
+    fn off_grid(num_tokens: u32) -> OffGrid<ElementwiseKernelInput> {
+        ElementwiseSpec::off_grid(&config(), &ElementwiseKernelInput { num_tokens }, "triton")
+    }
+
+    #[test]
+    fn min_grid_tokens_is_the_token_axis_lower_edge() {
+        assert_eq!(Axis::token_axis()[0], f64::from(MIN_GRID_TOKENS));
+    }
+
+    #[test]
+    fn below_the_grid_costs_the_smallest_point() {
+        assert!(matches!(off_grid(1), OffGrid::Edge));
+        assert!(matches!(off_grid(16), OffGrid::Edge));
+    }
+
+    #[test]
+    fn above_the_grid_scales_by_total_bytes() {
+        // 8192 + 4096 bytes per token.
+        assert!(
+            matches!(off_grid(1 << 20), OffGrid::Bandwidth(b) if b == 12288.0 * f64::from(1u32 << 20))
+        );
+    }
+
+    #[test]
+    fn a_cell_past_one_gpus_memory_is_infeasible() {
+        let mut huge = config();
+        huge.input_bytes_per_token = (2u32 << 20).into();
+        let grid = ElementwiseSpec::sweep_grid(&huge);
+        let mask = ElementwiseSpec::infeasible_mask(&huge, &grid);
+        // 2 MiB + 4 KiB per token: 32768 tokens fit in 128 GiB, 65536 do not.
+        assert_eq!(mask.last(), Some(&true));
+        assert!(!mask[..mask.len() - 1].iter().any(|&m| m));
+        assert!(ElementwiseSpec::infeasible_mask(
+            &config(),
+            &ElementwiseSpec::sweep_grid(&config())
+        )
+        .iter()
+        .all(|&m| !m));
     }
 }

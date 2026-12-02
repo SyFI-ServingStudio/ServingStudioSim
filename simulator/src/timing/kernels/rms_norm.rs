@@ -11,7 +11,7 @@
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
-use crate::timing::kernels::engine::{register_kernel, KernelSpec};
+use crate::timing::kernels::engine::{register_kernel, KernelSpec, OffGrid};
 use crate::timing::sweep::{Axis, SweepGrid};
 use crate::timing::{Dim, KernelConfig, SweepCoords};
 
@@ -39,13 +39,25 @@ impl KernelSpec for RmsNormSpec {
     const KIND: KernelKind = "rms_norm";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // Keep all existing `Axis::token_axis()` knots (32..=65536) intact and
-        // extend down to 1 so small-batch decode steps never extrapolate.
-        SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
+        SweepGrid::new(vec![Axis::token_axis()])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Below the grid the norm is launch-bound: it costs the smallest point.
+    /// Above it the cache extrapolates.
+    fn off_grid(
+        _config: &Self::Config,
+        input: &Self::Input,
+        _backend: &'static str,
+    ) -> OffGrid<Self::Input> {
+        if f64::from(input.m) < Axis::token_axis()[0] {
+            OffGrid::Edge
+        } else {
+            OffGrid::Cache
+        }
     }
 
     fn enumerate(
@@ -151,5 +163,19 @@ mod tests {
         assert_eq!(fields.get("dtype"), Some(&Value::from("bf16")));
         assert!(fields.get("m").and_then(Value::as_u64).is_some());
         assert_eq!(first.backend(), Some("flashinfer"));
+    }
+
+    #[test]
+    fn below_the_grid_costs_the_smallest_point() {
+        use crate::timing::kernels::engine::OffGrid;
+        let cfg = RmsNormKernelConfig {
+            backends: vec!["flashinfer"],
+            gpu_name: "B200".to_string(),
+            hidden: 4096.into(),
+            dtype: DType::Bf16,
+        };
+        let off_grid = |m| RmsNormSpec::off_grid(&cfg, &RmsNormKernelInput { m }, "flashinfer");
+        assert!(matches!(off_grid(1), OffGrid::Edge));
+        assert!(matches!(off_grid(1 << 20), OffGrid::Cache));
     }
 }

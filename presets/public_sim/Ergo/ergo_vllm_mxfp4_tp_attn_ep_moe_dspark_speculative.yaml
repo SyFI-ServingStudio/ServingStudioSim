@@ -1,0 +1,26 @@
+# vLLM (amazon-fmr-ergo) Ergo MXFP4 + DSpark (8 draft tokens), chunked prefill
+# at 8192 tokens, on one B200 NVL8 node as case 01_tp8_ep8_diverse_100 of
+# presets/alignment/ergo_mxfp4_b200_tp8_ep8 ran it.
+# attn_gpu_memory_gb is the target KV pool per GPU that the case's workload pass
+# measured (--max-model-len 131072, 204800 blocks, 50.00 GiB).
+# gpu_time_multiplier (decode) and prefill_gpu_time_multiplier are that
+# capture's measured duty-cycle multipliers (the pack's campaign.yaml).
+deployment: unified
+pools:
+  main:
+    groups:
+      - replicas: ${replicas}
+        arch:
+          preset: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
+          max_model_len: 131072
+        worker:
+          type: speculative
+          max_batch_tokens: 8192
+          batch_policy: mix
+          draft_tokens: 8
+          acceptance_seed: 73
+          gpu_time_multiplier: 1.0145
+          prefill_gpu_time_multiplier: 1.0542
+          attn_gpu_memory_gb: 53.687091
+sweep:
+  replicas: [1]

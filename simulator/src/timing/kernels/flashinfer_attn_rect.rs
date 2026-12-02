@@ -47,11 +47,8 @@ pub struct FlashinferAttnRectKernelInput {
 pub const RECT_REQUEST_AXIS: [u32; 12] = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256];
 /// Query block per request: a speculative block is `1 + draft_tokens` >= 2.
 pub const RECT_Q_AXIS: [u32; 4] = [2, 4, 8, 16];
-/// Keys per request; work is linear in it. Extended to 65536 so draft attention
-/// over 32K+ context (`kv_len = 32768 + 8 = 32776`) never extrapolates.
-pub const RECT_KV_AXIS: [u32; 10] = [
-    128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
-];
+/// Keys per request; work is linear in it.
+pub const RECT_KV_AXIS: [u32; 8] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 
 pub struct FlashinferAttnRectSpec;
 
@@ -62,7 +59,7 @@ impl KernelSpec for FlashinferAttnRectSpec {
     const KIND: KernelKind = "flashinfer_attn_rect";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // 12 x 4 x 10 = 480 points per config.
+        // 12 x 4 x 8 = 384 points per config.
         let axis = |v: &[u32]| v.iter().map(|&x| f64::from(x)).collect::<Vec<_>>();
         SweepGrid::new(vec![
             axis(&RECT_REQUEST_AXIS),
@@ -143,7 +140,7 @@ mod tests {
         let cfg = config();
         let grid = FlashinferAttnRectSpec::sweep_grid(&cfg);
         let payloads = FlashinferAttnRectSpec::enumerate(&cfg, &grid, "fa2");
-        assert_eq!(payloads.len(), 480);
+        assert_eq!(payloads.len(), 384);
         let fields = payloads[0].fields();
         // Wire schema must stay aligned with Python FlashinferAttnRectArgs.
         assert_eq!(fields.len(), 10);

@@ -97,3 +97,8 @@ nvidia/Kimi-K3.1-Pro-NVFP4:
   name: Kimi K3.1 Pro NVFP4
   family: Kimi
   config: kimi_k31_pro_nvfp4
+# Amazon's Ergo: routed experts in MXFP4, attention and dense layers BF16.
+Amazon-FMR/Ergo:
+  name: Ergo MXFP4
+  family: Ergo
+  config: ergo_mxfp4
