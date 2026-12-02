@@ -75,6 +75,57 @@ impl Deployment for PpDeployment {
             bridge.with_backend_overrides(STAGE_POOL_TAG, cfg.backends.get(STAGE_POOL_TAG));
 
         match &g.arch {
+            sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
+                let pipeline = arch_build::ergo_vllm_mxfp4_pp(sel, &gpu_name, MODEL_NAME, bridge)?;
+                let layout = PipelineLayout {
+                    depth: pipeline.pp_size(),
+                    activation_bytes_per_token: pipeline.activation_bytes_per_token(),
+                    tier_bytes: tier_bytes(
+                        pipeline
+                            .stage_kv_cache_layouts()
+                            .map(TierBytes::of_layout)
+                            .collect(),
+                        &pipeline.pipeline_kv_shares().unique,
+                        &worker_config,
+                    )?,
+                };
+                let kv_cache_layout = pipeline.pipeline_kv_cache_layout();
+                let kv_shares = pipeline.pipeline_kv_shares();
+                let head_model = Arc::clone(&pipeline.stages()[0]);
+                let head_store = std::rc::Rc::clone(&store);
+                let head_log_dir = log_dir.clone();
+                let head_gpu = gpu_name.clone();
+                let head_config = worker_config.clone();
+                Ok(assemble_pp_flow(
+                    pipeline.stages(),
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name.clone(),
+                    PpStagePoolConfig {
+                        replicas: g.replicas,
+                        depth: layout.depth,
+                        placement,
+                    },
+                    build_activation_cost(&gpu_name, bridge)?,
+                    move |id, cluster| {
+                        build_pipeline_head_worker(
+                            id,
+                            STAGE_POOL_TAG,
+                            Arc::clone(&head_model),
+                            layout,
+                            &kv_cache_layout,
+                            &kv_shares,
+                            std::rc::Rc::clone(&head_store),
+                            head_config.clone(),
+                            head_log_dir.clone(),
+                            PP_STAGE_POOL,
+                            &head_gpu,
+                            std::rc::Rc::clone(cluster),
+                        )
+                    },
+                ))
+            }
             IterArchSel::Glm52VllmNvfp4PpDsaMoe {
                 pp_size,
                 max_model_len,

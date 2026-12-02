@@ -25,6 +25,7 @@ from profiling.kernels import (
     compressed_sparse_mla_decode,  # noqa: F401
     compressed_sparse_mla_prefill,  # noqa: F401
     compressed_sparse_mla_rope_cast,  # noqa: F401
+    cute_gemm_rs,  # noqa: F401
     deep_select_logits_topk,  # noqa: F401
     deep_select_topk,  # noqa: F401
     dsa_compressed_mqa_logits_prefill,  # noqa: F401
@@ -56,6 +57,7 @@ from profiling.kernels import (
     fp8_blockscale_grouped_gemm,  # noqa: F401
     fp8_per_token_group_quant,  # noqa: F401
     fp32_row_split_layer_norm,  # noqa: F401
+    fused_ag_gemm,  # noqa: F401
     fused_norm_rope_cast,  # noqa: F401
     fused_sample,  # noqa: F401
     gdn_causal_conv_decode,  # noqa: F401
@@ -90,6 +92,7 @@ from profiling.kernels import (
     mega_gate,  # noqa: F401
     mega_mhc,  # noqa: F401
     mega_moe,  # noqa: F401
+    mega_moe_relu2_postnorm,  # noqa: F401
     mhc_fused_post_pre_rms_norm,  # noqa: F401
     mhc_fused_sum_post_pre_rms_norm,  # noqa: F401
     mhc_post,  # noqa: F401
@@ -138,6 +141,7 @@ from profiling.kernels import (
     rms_norm_mxfp8,  # noqa: F401
     row_all_gather,  # noqa: F401
     rs_sconv_ag_residual_rms_norm,  # noqa: F401
+    sandwich_gated_residual_rms_norm,  # noqa: F401
     scaled_silu,  # noqa: F401
     sconv_qkvr_prep,  # noqa: F401
     sigmoid_gated_rms_norm,  # noqa: F401

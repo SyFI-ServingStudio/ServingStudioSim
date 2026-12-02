@@ -1,0 +1,442 @@
+{
+  "schema_version": 1,
+  "mapping_id": "ergo-vllm-mxfp4-tp-attn-ep-moe-dspark-v1",
+  "arch_types": [
+    "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"
+  ],
+  "locations": [
+    {
+      "location": "unified.prologue.embed_lookup",
+      "semantics": [
+        "embedding"
+      ]
+    },
+    {
+      "location": "unified.prologue.embed_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.prologue.l0_in_norm",
+      "semantics": [
+        "swa_dense.attn_pre_norm"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.wqkv_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.attn.wqkv_gemm",
+      "semantics": [
+        "swa_dense.qkv"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.wqkv_fused_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.attn.qk_norm_rope",
+      "semantics": [
+        "swa_dense.q_norm",
+        "swa_dense.k_norm"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.kv_append",
+      "semantics": [
+        "swa_dense.kv_cache_append"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.attn_decode",
+      "semantics": [
+        "swa_dense.attn.decode"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.attn_prefill",
+      "semantics": [
+        "swa_dense.attn.prefill"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.wo_gemm",
+      "semantics": [
+        "swa_dense.o"
+      ]
+    },
+    {
+      "location": "unified.layer_0.attn.wo_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.attn.wo_fused_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.attn.post_attn_norm",
+      "semantics": [
+        "swa_dense.attn_post_norm",
+        "swa_dense.attn_res_scale",
+        "swa_dense.mlp_pre_norm"
+      ]
+    },
+    {
+      "location": "unified.layer_0.dense_mlp.up_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.dense_mlp.up_proj",
+      "semantics": [
+        "swa_dense.up"
+      ]
+    },
+    {
+      "location": "unified.layer_0.dense_mlp.relu2",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.dense_mlp.down_proj",
+      "semantics": [
+        "swa_dense.down"
+      ]
+    },
+    {
+      "location": "unified.layer_0.dense_mlp.down_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.layer_0.dense_mlp.post_ffn_norm",
+      "semantics": [
+        "swa_dense.mlp_post_norm",
+        "swa_dense.mlp_res_scale"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.wqkv_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.wqkv_gemm",
+      "semantics": [
+        "swa_moe.qkv",
+        "swa_moe.attn_pre_norm"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.wqkv_fused_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.qk_norm_rope",
+      "semantics": [
+        "swa_moe.q_norm",
+        "swa_moe.k_norm"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.kv_append",
+      "semantics": [
+        "swa_moe.kv_cache_append"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.attn_decode",
+      "semantics": [
+        "swa_moe.attn.decode"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.attn_prefill",
+      "semantics": [
+        "swa_moe.attn.prefill"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.wo_gemm",
+      "semantics": [
+        "swa_moe.o"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.wo_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.wo_fused_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.swa_moe_layers.attn.post_attn_norm",
+      "semantics": [
+        "swa_moe.attn_post_norm",
+        "swa_moe.attn_res_scale",
+        "swa_moe.mlp_pre_norm"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.mega_moe.router",
+      "semantics": [
+        "swa_moe.router"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.mega_moe.topk",
+      "semantics": [
+        "swa_moe.router_bias"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.mega_moe.mega_moe",
+      "semantics": [
+        "swa_moe.expert_up",
+        "swa_moe.expert_down",
+        "swa_moe.shared_up",
+        "swa_moe.shared_down",
+        "swa_moe.moe_expert_output_norm"
+      ]
+    },
+    {
+      "location": "unified.swa_moe_layers.mega_moe.post_ffn_norm",
+      "semantics": [
+        "swa_moe.mlp_post_norm",
+        "swa_moe.mlp_res_scale"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.wqkv_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.wqkv_gemm",
+      "semantics": [
+        "global_moe.qkv",
+        "global_moe.attn_pre_norm"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.wqkv_fused_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.qk_norm_rope",
+      "semantics": [
+        "global_moe.q_norm",
+        "global_moe.k_norm"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.kv_append",
+      "semantics": [
+        "global_moe.kv_cache_append"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.attn_decode",
+      "semantics": [
+        "global_moe.attn.decode"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.attn_decode_tier0",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.attn_decode_tier1",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.prefill_kv_dequant",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.attn_prefill",
+      "semantics": [
+        "global_moe.attn.prefill"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.wo_gemm",
+      "semantics": [
+        "global_moe.o"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.attn.wo_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.wo_fused_rs",
+      "semantics": []
+    },
+    {
+      "location": "unified.global_moe_layers.attn.post_attn_norm",
+      "semantics": [
+        "global_moe.attn_post_norm",
+        "global_moe.attn_res_scale",
+        "global_moe.mlp_pre_norm"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.mega_moe.router",
+      "semantics": [
+        "global_moe.router"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.mega_moe.topk",
+      "semantics": [
+        "global_moe.router_bias"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.mega_moe.mega_moe",
+      "semantics": [
+        "global_moe.expert_up",
+        "global_moe.expert_down",
+        "global_moe.shared_up",
+        "global_moe.shared_down",
+        "global_moe.moe_expert_output_norm"
+      ]
+    },
+    {
+      "location": "unified.global_moe_layers.mega_moe.post_ffn_norm",
+      "semantics": [
+        "global_moe.mlp_post_norm",
+        "global_moe.mlp_res_scale"
+      ]
+    },
+    {
+      "location": "unified.aux_gather.row_all_gather",
+      "semantics": []
+    },
+    {
+      "location": "unified.epilogue.final_ag",
+      "semantics": []
+    },
+    {
+      "location": "unified.epilogue.lm_head",
+      "semantics": [
+        "lm_head",
+        "final_norm"
+      ]
+    },
+    {
+      "location": "unified.epilogue.batch_sharded_all_to_all",
+      "semantics": []
+    },
+    {
+      "location": "unified.epilogue.batch_sharded_sample",
+      "semantics": []
+    },
+    {
+      "location": "unified.epilogue.batch_sharded_gather",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.fc",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.hidden_norm",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.mask_embedding",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.embedding_all_reduce",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.embedding_all_reduce_large",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.input_norm",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.context_kv",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.context_kv_store",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.qkv_proj",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.qk_norm_rope",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.attention",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.o_proj",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.attn_all_reduce",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.attn_all_reduce_large",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.post_norm",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.gate_up",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.silu_and_mul",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.down",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.mlp_all_reduce",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.layers.mlp_all_reduce_large",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.final_norm",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.lm_head",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.markov.markov_w1_gather",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.markov.markov_w2",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.markov.bias_add",
+      "semantics": []
+    },
+    {
+      "location": "unified.draft.markov.greedy_argmax",
+      "semantics": []
+    }
+  ]
+}

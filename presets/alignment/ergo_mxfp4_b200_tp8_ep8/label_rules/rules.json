@@ -1,0 +1,1885 @@
+{
+ "schema_version": 2,
+ "note": "Generate the Amazon Ergo MXFP4 + DSpark label rules for TP8 attention / EP8 MoE (B200).\n\nUsage:\n  uv run python presets/alignment/ergo_mxfp4_b200_tp8_ep8/label_rules/make_rules.py       > presets/alignment/ergo_mxfp4_b200_tp8_ep8/label_rules/rules.json\n\nThe rules map every Ergo / DSpark nsys kernel from the Phase 0 capture\n(logs/20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys) to the exact\nCostTree leaf locations emitted by simulator/src/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs.\n\nEvery rule set is order-independent: ambiguous kernel families (nvjet_sm100_tst_*,\nsplitKreduce_kernel) are disambiguated by stream_role and immediate neighbours so no\nposition is claimed by two different operations and subsumptions() is empty.",
+ "rules": [
+  {
+   "name": "embedding_ergo_sp_reduce_scatter",
+   "operation": "prologue.embed_lookup",
+   "type": "model",
+   "role": "vocab-parallel token embedding lookup (fused Triton SP prep)",
+   "slot_suffixes": [
+    "prologue.embed_lookup"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "mnnvl_lamport_reduce_scatter_kernel<float,",
+   "operation": "prologue.embed_rs",
+   "type": "collective",
+   "role": "embedding FP32 TP reduce-scatter into sequence-parallel layout",
+   "slot_suffixes": [
+    "prologue.embed_rs"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "ncclDevKernel_ReduceScatter_f32",
+   "operation": "prologue.embed_rs",
+   "type": "collective",
+   "role": "embedding FP32 TP reduce-scatter into sequence-parallel layout",
+   "slot_suffixes": [
+    "prologue.embed_rs"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "triton_red_fused__fused_rms_norm__to_copy_ergo_sp_all_gather_linear",
+   "operation": "prologue.l0_in_norm",
+   "type": "model",
+   "role": "layer-0 input RMSNorm before first attention projection",
+   "slot_suffixes": [
+    "prologue.l0_in_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "mnnvl_lamport_all_gather",
+   "operation": "sp.all_gather",
+   "type": "collective",
+   "role": "sequence-parallel BF16 row all-gather (wqkv_ag, layer-0 up_ag, aux_gather, final_ag)",
+   "slot_suffixes": [
+    "wqkv_ag",
+    "up_ag",
+    "aux_gather.row_all_gather",
+    "epilogue.final_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "ncclDevKernel_AllGather",
+   "operation": "sp.all_gather",
+   "type": "collective",
+   "role": "sequence-parallel BF16 row all-gather (wqkv_ag, layer-0 up_ag, aux_gather, final_ag)",
+   "slot_suffixes": [
+    "wqkv_ag",
+    "up_ag",
+    "aux_gather.row_all_gather",
+    "epilogue.final_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "mnnvl_lamport_reduce_scatter_kernel<__nv_bfloat16",
+   "operation": "sp.reduce_scatter",
+   "type": "collective",
+   "role": "sequence-parallel BF16 reduce-scatter after attention o_proj and layer-0 dense down_proj",
+   "slot_suffixes": [
+    "attn.wo_rs",
+    "layer_0.dense_mlp.down_rs"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "ncclDevKernel_ReduceScatter_bf16",
+   "operation": "sp.reduce_scatter",
+   "type": "collective",
+   "role": "sequence-parallel BF16 reduce-scatter after attention o_proj and layer-0 dense down_proj",
+   "slot_suffixes": [
+    "attn.wo_rs",
+    "layer_0.dense_mlp.down_rs"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "c10d::symmetric_memory::barrier_kernel",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "concurrent"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "concurrent"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "symmetric_memory::barrier_kernel"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "symmetric_memory::barrier_kernel"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "nvjet_sm100_tst_"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "nvjet_sm100_tst_"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "<none>",
+   "before_name": "<none>"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "<none>",
+   "before_name": "cublasLt::splitKreduce_kernel<"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "cublasLt::splitKreduce_kernel<",
+   "before_name": "cublasLt::splitKreduce_kernel<"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "cublasLt::splitKreduce_kernel<",
+   "before_name": "<none>"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "nvjet_sm100_tst_"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "symmetric_memory::barrier_kernel"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+   "slot_suffixes": [
+    "attn.wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "<none>"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "mnnvl_lamport_all_gather",
+   "before_name": "_qk_norm_rope_kernel"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "mnnvl_lamport_all_gather",
+   "before_name": "triton_red_fused_0"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "mnnvl_lamport_all_gather",
+   "before_name": "cublasLt::splitKreduce_kernel<"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "ncclDevKernel_AllGather",
+   "before_name": "_qk_norm_rope_kernel"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "ncclDevKernel_AllGather",
+   "before_name": "triton_red_fused_0"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "_qk_norm_rope_kernel"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "attn.wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "triton_red_fused_0"
+  },
+  {
+   "name": "_qk_norm_rope_kernel",
+   "operation": "attn.qk_norm_rope",
+   "type": "attention",
+   "role": "QK RMSNorm + RoPE (fused SWA kernel and global-layer Triton reduction)",
+   "slot_suffixes": [
+    "attn.qk_norm_rope"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "triton_red_fused_0",
+   "operation": "attn.qk_norm_rope",
+   "type": "attention",
+   "role": "QK RMSNorm + RoPE (fused SWA kernel and global-layer Triton reduction)",
+   "slot_suffixes": [
+    "attn.qk_norm_rope"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "reshape_and_cache_flash_kernel",
+   "operation": "attn.kv_append",
+   "type": "attention",
+   "role": "KV cache append (BF16 on SWA layers, FP8 E4M3 on global layers)",
+   "slot_suffixes": [
+    "attn.kv_append"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_trtllm_prefill_attn_kvfp8_dequant",
+   "operation": "attn.prefill_kv_dequant",
+   "type": "attention",
+   "role": "global-layer FP8 KV cache dequantization ahead of BF16 prefill attention",
+   "slot_suffixes": [
+    "attn.prefill_kv_dequant"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "PersistentContext",
+   "operation": "attn.prefill",
+   "type": "attention",
+   "role": "TRT-LLM SM100 persistent-context prefill attention (global P64 and SWA P32)",
+   "slot_suffixes": [
+    "attn.attn_prefill"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "ForGen",
+   "operation": "attn.decode",
+   "type": "attention",
+   "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
+   "slot_suffixes": [
+    "attn.attn_decode",
+    "attn.attn_decode_tier0",
+    "attn.attn_decode_tier1"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "indexSelectSmallIndex",
+   "operation": "attn.decode",
+   "type": "attention",
+   "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
+   "slot_suffixes": [
+    "attn.attn_decode",
+    "attn.attn_decode_tier0",
+    "attn.attn_decode_tier1"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_balanced_decode_scatter_kernel",
+   "operation": "attn.decode",
+   "type": "attention",
+   "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
+   "slot_suffixes": [
+    "attn.attn_decode",
+    "attn.attn_decode_tier0",
+    "attn.attn_decode_tier1"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_balanced_decode_plan_kernel",
+   "operation": "attn.decode",
+   "type": "attention",
+   "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
+   "slot_suffixes": [
+    "attn.attn_decode",
+    "attn.attn_decode_tier0",
+    "attn.attn_decode_tier1"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "Sm100GemmRsAr",
+   "operation": "attn.wo_fused_rs",
+   "type": "attention",
+   "role": "fused CuTe-DSL SM100 attention o_proj GEMM + reduce-scatter",
+   "slot_suffixes": [
+    "attn.wo_fused_rs"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wo_gemm",
+   "type": "attention",
+   "role": "unfused attention o_proj BF16 GEMM (followed by SP reduce-scatter)",
+   "slot_suffixes": [
+    "attn.wo_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "PersistentContext"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wo_gemm",
+   "type": "attention",
+   "role": "unfused attention o_proj BF16 GEMM (followed by SP reduce-scatter)",
+   "slot_suffixes": [
+    "attn.wo_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "ForGen"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "attn.wo_gemm",
+   "type": "attention",
+   "role": "unfused attention o_proj BF16 GEMM (followed by SP reduce-scatter)",
+   "slot_suffixes": [
+    "attn.wo_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "_balanced_decode_scatter_kernel"
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "layer_0.dense_mlp.up_proj",
+   "type": "ffn",
+   "role": "layer-0 dense non-gated MLP up_proj BF16 GEMM",
+   "slot_suffixes": [
+    "layer_0.dense_mlp.up_proj"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "before_name": "triton_poi_fused__to_copy_pow_relu_0"
+  },
+  {
+   "name": "triton_poi_fused__to_copy_pow_relu_0",
+   "operation": "layer_0.dense_mlp.relu2",
+   "type": "ffn",
+   "role": "layer-0 dense MLP ReLU^2 activation",
+   "slot_suffixes": [
+    "layer_0.dense_mlp.relu2"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "nvjet_sm100_tst_",
+   "operation": "layer_0.dense_mlp.down_proj",
+   "type": "ffn",
+   "role": "layer-0 dense non-gated MLP down_proj BF16 GEMM",
+   "slot_suffixes": [
+    "layer_0.dense_mlp.down_proj"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary",
+   "after_name": "triton_poi_fused__to_copy_pow_relu_0"
+  },
+  {
+   "name": "_residual_norm_kernel",
+   "operation": "layer.post_norm",
+   "type": "model",
+   "role": "sandwich gated residual + RMSNorm after attention and FFN/MoE",
+   "slot_suffixes": [
+    "post_attn_norm",
+    "post_ffn_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "nvjet_sm100_tss_",
+   "operation": "mega_moe.router",
+   "type": "ffn",
+   "role": "MoE router FP32-output GEMM (nvjet_sm100_tss + FP32 splitKreduce)",
+   "slot_suffixes": [
+    "mega_moe.router"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float,",
+   "operation": "mega_moe.router",
+   "type": "ffn",
+   "role": "MoE router FP32-output GEMM (nvjet_sm100_tss + FP32 splitKreduce)",
+   "slot_suffixes": [
+    "mega_moe.router"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "primary"
+  },
+  {
+   "name": "vllm::moe::topkGating",
+   "operation": "mega_moe.topk",
+   "type": "ffn",
+   "role": "MoE top-8 routing + Mega-MoE input preparation",
+   "slot_suffixes": [
+    "mega_moe.topk"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_prepare_megamoe_inputs_kernel",
+   "operation": "mega_moe.topk",
+   "type": "ffn",
+   "role": "MoE top-8 routing + Mega-MoE input preparation",
+   "slot_suffixes": [
+    "mega_moe.topk"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "sm100_fp8_fp4_mega_moe_impl",
+   "operation": "mega_moe.fused",
+   "type": "ffn",
+   "role": "DeepGEMM SM100 FP8/MXFP4 Mega-MoE (NVLink dispatch + non-gated ReLU^2 FC1/FC2 + combine)",
+   "slot_suffixes": [
+    "mega_moe.mega_moe"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "nvjet_sm100_",
+   "operation": "epilogue.lm_head",
+   "type": "model",
+   "role": "target lm_head vocab-parallel logits GEMM",
+   "slot_suffixes": [
+    "epilogue.lm_head"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<",
+   "operation": "epilogue.lm_head",
+   "type": "model",
+   "role": "target lm_head vocab-parallel logits GEMM",
+   "slot_suffixes": [
+    "epilogue.lm_head"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "ncclDevKernel_AllGather",
+   "operation": "epilogue.batch_sharded_comm",
+   "type": "collective",
+   "role": "batch-sharded sampling logits all-gather / all-to-all redistribution",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_all_to_all",
+    "epilogue.batch_sharded_gather"
+   ],
+   "phase": "sample",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "ncclDevKernel_SendRecv",
+   "operation": "epilogue.batch_sharded_comm",
+   "type": "collective",
+   "role": "batch-sharded sampling logits all-gather / all-to-all redistribution",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_all_to_all",
+    "epilogue.batch_sharded_gather"
+   ],
+   "phase": "sample",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_compute_local_logits_stats_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_compute_cumulative_log_p_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_resample_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_compute_local_residual_mass_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_gumbel_sample_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_gumbel_combine_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_rejection_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_insert_resampled_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_get_num_sampled_and_rejected_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "_gather_draft_sampled_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "index_elementwise_kernel",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "gpu_kernel_impl_nocast<at::native::direct_copy",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "BinaryFunctor<bool, bool, bool",
+   "operation": "epilogue.batch_sharded_sample",
+   "type": "model",
+   "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
+   "slot_suffixes": [
+    "epilogue.batch_sharded_sample"
+   ],
+   "phase": "sample",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ]
+  },
+  {
+   "name": "vocab_parallel_embedding_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "nvjet_sm100_",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "vllm::rms_norm_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "vllm::rotary_embedding_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "reshape_and_cache_flash_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "FlashPrepareScheduler",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "FlashAttentionForwardSm100",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "FlashAttentionForwardCombine",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "triton_red_fused_",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "triton_per_fused_",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "triton_poi_fused_",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "_gumbel_sample_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "_gumbel_combine_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "indexSelectSmallIndex",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "CatArrayBatchedCopy",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "vectorized_gather_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "_prepare_dflash_inputs_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "_assign_rows_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "gpu_kernel_impl_nocast<at::native::direct_copy",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "gpu_kernel_impl_nocast<at::native::CUDAFunctor",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "index_elementwise_kernel",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "CUDAFunctorOnSelf_add<long>",
+   "operation": "dspark.draft",
+   "type": "model",
+   "role": "DSpark draft: FC + norm, 5-layer FlashAttn/SwiGLU proposer, lm_head and 8-step Markov",
+   "slot_suffixes": [
+    "draft.fc",
+    "draft.hidden_norm",
+    "draft.mask_embedding",
+    "draft.layers.input_norm",
+    "draft.layers.context_kv",
+    "draft.layers.context_kv_store",
+    "draft.layers.qkv_proj",
+    "draft.layers.qk_norm_rope",
+    "draft.layers.attention",
+    "draft.layers.o_proj",
+    "draft.layers.post_norm",
+    "draft.layers.gate_up",
+    "draft.layers.silu_and_mul",
+    "draft.layers.down",
+    "draft.final_norm",
+    "draft.lm_head",
+    "draft.markov.markov_w1_gather",
+    "draft.markov.markov_w2",
+    "draft.markov.bias_add",
+    "draft.markov.greedy_argmax"
+   ],
+   "phase": "draft",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "twoshotAllreduceKernel",
+   "operation": "dspark.collectives",
+   "type": "collective",
+   "role": "DSpark draft TP all-reduces and logits all-gather",
+   "slot_suffixes": [
+    "draft.embedding_all_reduce",
+    "draft.embedding_all_reduce_large",
+    "draft.layers.attn_all_reduce",
+    "draft.layers.attn_all_reduce_large",
+    "draft.layers.mlp_all_reduce",
+    "draft.layers.mlp_all_reduce_large"
+   ],
+   "phase": "draft",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "oneshotAllreduceFusionKernel",
+   "operation": "dspark.collectives",
+   "type": "collective",
+   "role": "DSpark draft TP all-reduces and logits all-gather",
+   "slot_suffixes": [
+    "draft.embedding_all_reduce",
+    "draft.embedding_all_reduce_large",
+    "draft.layers.attn_all_reduce",
+    "draft.layers.attn_all_reduce_large",
+    "draft.layers.mlp_all_reduce",
+    "draft.layers.mlp_all_reduce_large"
+   ],
+   "phase": "draft",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "ncclDevKernel_AllGather",
+   "operation": "dspark.collectives",
+   "type": "collective",
+   "role": "DSpark draft TP all-reduces and logits all-gather",
+   "slot_suffixes": [
+    "draft.embedding_all_reduce",
+    "draft.embedding_all_reduce_large",
+    "draft.layers.attn_all_reduce",
+    "draft.layers.attn_all_reduce_large",
+    "draft.layers.mlp_all_reduce",
+    "draft.layers.mlp_all_reduce_large"
+   ],
+   "phase": "draft",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  },
+  {
+   "name": "ncclDevKernel_SendRecv",
+   "operation": "dspark.collectives",
+   "type": "collective",
+   "role": "DSpark draft TP all-reduces and logits all-gather",
+   "slot_suffixes": [
+    "draft.embedding_all_reduce",
+    "draft.embedding_all_reduce_large",
+    "draft.layers.attn_all_reduce",
+    "draft.layers.attn_all_reduce_large",
+    "draft.layers.mlp_all_reduce",
+    "draft.layers.mlp_all_reduce_large"
+   ],
+   "phase": "draft",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys"
+  }
+ ]
+}

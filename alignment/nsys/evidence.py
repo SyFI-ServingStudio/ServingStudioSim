@@ -128,21 +128,34 @@ def kernel_category(name: str) -> str:
     lowered = name.lower()
     if "multimem_all_reduce" in lowered or "cross_device_reduce" in lowered:
         return "multimem_all_reduce"
+    if (
+        "mnnvl_lamport" in lowered
+        or "multimem_all_gather" in lowered
+        or "symmetric_memory::barrier" in lowered
+    ):
+        return "nvlink_collective"
     if "nccl" in lowered:
         return "nccl_collective"
-    if "fused_moe_kernel" in lowered:
+    if "fused_moe_kernel" in lowered or "mega_moe_impl" in lowered:
         return "fused_moe"
-    if "flashattn" in lowered or "flash" in lowered:
+    if (
+        "flashattn" in lowered
+        or "flash" in lowered
+        or "fmhasm100" in lowered
+        or "trtllm_prefill_attn" in lowered
+    ):
         return "attention"
     if "act_and_mul" in lowered or "silu" in lowered:
         return "activation"
-    if "fillfunctor" in lowered:
+    if "fillfunctor" in lowered or "_zero_kv_blocks_kernel" in lowered:
         return "fill"
     if (
         "moe_align" in lowered
         or "count_and_sort_expert" in lowered
         or "moe_sum" in lowered
         or "topkgating" in lowered
+        or "prepare_megamoe_inputs" in lowered
+        or "balanced_decode_scatter" in lowered
     ):
         return "moe_dispatch"
     if (
@@ -150,11 +163,34 @@ def kernel_category(name: str) -> str:
         or "rms" in lowered
         or "rsqrt" in lowered
         or "triton_red" in lowered
+        or "_residual_norm_kernel" in lowered
+        or "_qk_norm_rope_kernel" in lowered
+        or "rotary_embedding_kernel" in lowered
     ):
         return "norm_reduce"
     if "nvjet" in lowered or "cutlass" in lowered:
         return "gemm_or_cutlass"
-    if "memcpy" in lowered or "copy" in lowered:
+    if (
+        "_gumbel_sample" in lowered
+        or "_gumbel_combine" in lowered
+        or "_compute_local_logits_stats" in lowered
+        or "_resample_kernel" in lowered
+        or "_compute_local_residual_mass" in lowered
+        or "_rejection_kernel" in lowered
+        or "_combine_sampled_and_draft_tokens" in lowered
+        or "_insert_resampled_kernel" in lowered
+        or "_gather_draft_sampled" in lowered
+        or "_compute_cumulative_log_p" in lowered
+        or "_get_num_sampled_and_rejected" in lowered
+    ):
+        return "sampling"
+    if (
+        "memcpy" in lowered
+        or "copy" in lowered
+        or "indexselect" in lowered
+        or "vectorized_gather" in lowered
+        or "vocab_parallel_embedding" in lowered
+    ):
         return "copy_other"
     return "other"
 

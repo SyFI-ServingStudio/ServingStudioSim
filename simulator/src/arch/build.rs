@@ -3256,6 +3256,12 @@ pub fn build_iter_model(
             name,
             bridge,
         )?),
+        sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
+            Box::new(ergo_vllm_mxfp4_pp(sel, gpu, name, bridge)?)
+        }
+        sel @ IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
+            Box::new(ergo_vllm_mxfp4_tp_attn_ep_moe(sel, gpu, name, bridge)?)
+        }
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
@@ -3263,7 +3269,8 @@ pub fn build_iter_model(
         | IterArchSel::DeepseekV41VllmDspark { .. }
         | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-        | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. } => {
+        | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
+        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
             bail!("timing-predict: use arch.speculative_iter for a speculative model")
         }
     })
@@ -3466,7 +3473,15 @@ pub fn build_speculative_iter_model(
             *draft_tokens,
         )),
         IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. } => Ok((
-            Box::new(kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(selector, gpu, name, bridge)?),
+            Box::new(kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
+                selector, gpu, name, bridge,
+            )?),
+            *draft_tokens,
+        )),
+        IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => Ok((
+            Box::new(ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
+                selector, gpu, name, bridge,
+            )?),
             *draft_tokens,
         )),
         _ => bail!("timing-predict speculative_iter requires a speculative architecture"),
@@ -3749,7 +3764,8 @@ fn build_arch(
                     | IterArchSel::DeepseekV41VllmDspark { .. }
                     | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
                     | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-                    | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. } => {
+                    | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
+                    | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
                         let (model, draft_tokens) = build_speculative_iter_model(
                             selector,
                             gpu,
@@ -5099,11 +5115,15 @@ pub fn kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
         bail!("{sel:?} is not kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark");
     };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!("Kimi-K3.1 rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed");
+        bail!(
+            "Kimi-K3.1 rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed"
+        );
     }
     let model = kimi::KimiK31ModelCfg::from_json(Path::new(&model_spec.model_config))?;
     let draft = kimi::KimiDsparkCfg::from_json(Path::new(
-        draft_config.as_deref().unwrap_or("model/config/kimi_k31_pro_dspark.json"),
+        draft_config
+            .as_deref()
+            .unwrap_or("model/config/kimi_k31_pro_dspark.json"),
     ))?;
     anyhow::ensure!(
         *draft_tokens == draft.block_size,
@@ -5140,4 +5160,201 @@ pub fn kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
     };
     kimi::build(name.to_string(), &model, &draft, parallel, &demand, bridge)
         .context("building Kimi-K3.1 TP-attention/EP + DSpark (often a missing profile.db row)")
+}
+
+/// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under vLLM (`deep_gemm_mega_moe`,
+/// sequence-parallel residual, FlashInfer + TRT-LLM attention) with DSpark
+/// proposer (`arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark`).
+pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModel> {
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
+    let IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark {
+        model: model_spec,
+        draft_config,
+        tp_size,
+        dp_size,
+        ep_fabric,
+        max_model_len,
+        max_batch_tokens,
+        draft_tokens,
+        fused_ag_min_rows,
+        fused_rs_min_rows,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not ergo_vllm_mxfp4_tp_attn_ep_moe_dspark");
+    };
+    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
+        bail!("Ergo rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed");
+    }
+    let model = ergo::ErgoModelCfg::from_json(Path::new(&model_spec.model_config))?;
+    let draft = ergo::ErgoDsparkCfg::from_json(Path::new(
+        draft_config
+            .as_deref()
+            .unwrap_or("model/config/ergo_dspark.json"),
+    ))?;
+    anyhow::ensure!(
+        *draft_tokens == draft.block_size,
+        "DSpark drafts its whole block: draft_tokens must be {}, got {draft_tokens}",
+        draft.block_size
+    );
+    let ep_fabric: Fabric = match ep_fabric.as_deref().unwrap_or("nvlink") {
+        "nvlink" => Fabric::Nvlink,
+        "infiniband" => Fabric::Infiniband,
+        other => bail!("ep_fabric must be nvlink or infiniband, got {other:?}"),
+    };
+    let ep_size = tp_size * dp_size;
+    let routed_layers = model.num_moe_layers();
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.num_experts_per_tok,
+        ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: routed_layers,
+    };
+    let demand = source.demand(0..routed_layers as usize, draft_tokens + 1)?;
+    let parallel = ergo::ErgoParallel {
+        tp_size: *tp_size,
+        dp_size: *dp_size,
+        gpu_name: gpu.to_string(),
+        ep_fabric,
+        max_model_len: *max_model_len,
+        max_batch_tokens: *max_batch_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        draft_tokens: *draft_tokens,
+        fused_ag_min_rows: *fused_ag_min_rows,
+        fused_rs_min_rows: *fused_rs_min_rows,
+        backends: Default::default(),
+    };
+    ergo::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
+        "building Ergo MXFP4 TP-attention/EP-MegaMoE + DSpark (often a missing profile.db row)",
+    )
+}
+
+/// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under vLLM WITHOUT speculative
+/// decoding (`k=0`, `IterwiseUnifiedModel`): supports `TP{8,4,2,1} x DP{1,2,4,8}`
+/// with `EP = TP * DP` and `deployment: pd`.
+pub fn ergo_vllm_mxfp4_tp_attn_ep_moe(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoNoSpecModel> {
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
+    let IterArchSel::ErgoVllmMxfp4TpAttnEpMoe {
+        model: model_spec,
+        tp_size,
+        dp_size,
+        ep_fabric,
+        max_model_len,
+        max_batch_tokens,
+        fused_ag_min_rows,
+        fused_rs_min_rows,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not ergo_vllm_mxfp4_tp_attn_ep_moe");
+    };
+    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
+        bail!("Ergo rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed");
+    }
+    let model = ergo::ErgoModelCfg::from_json(Path::new(&model_spec.model_config))?;
+    let ep_fabric: Fabric = match ep_fabric.as_deref().unwrap_or("nvlink") {
+        "nvlink" => Fabric::Nvlink,
+        "infiniband" => Fabric::Infiniband,
+        other => bail!("ep_fabric must be nvlink or infiniband, got {other:?}"),
+    };
+    let ep_size = tp_size * dp_size;
+    let routed_layers = model.num_moe_layers();
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.num_experts_per_tok,
+        ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: routed_layers,
+    };
+    let demand = source.demand(0..routed_layers as usize, 1)?;
+    let parallel = ergo::ErgoParallel {
+        tp_size: *tp_size,
+        dp_size: *dp_size,
+        gpu_name: gpu.to_string(),
+        ep_fabric,
+        max_model_len: *max_model_len,
+        max_batch_tokens: *max_batch_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        draft_tokens: 0,
+        fused_ag_min_rows: *fused_ag_min_rows,
+        fused_rs_min_rows: *fused_rs_min_rows,
+        backends: Default::default(),
+    };
+    ergo::build_nospec(name.to_string(), &model, parallel, &demand, bridge)
+        .context("building Ergo MXFP4 TP-attention/EP-MegaMoE non-speculative (often a missing profile.db row)")
+}
+
+pub fn ergo_vllm_mxfp4_pp(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_vllm_mxfp4_pp::ErgoVllmMxfp4PpModel> {
+    use crate::arch::ergo_vllm_mxfp4_pp as ergo_pp;
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModelCfg;
+    let IterArchSel::ErgoVllmMxfp4Pp {
+        model: model_spec,
+        pp_size,
+        max_model_len,
+        max_batch_tokens,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not ergo_vllm_mxfp4_pp");
+    };
+    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
+        bail!("Ergo rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed");
+    }
+    let model = ErgoModelCfg::from_json(Path::new(&model_spec.model_config))?;
+    let routed_layers = model.num_moe_layers();
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.num_experts_per_tok,
+        ep_size: 1,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: routed_layers,
+    };
+    let demand = source.demand(0..routed_layers as usize, 1)?;
+    let parallel = ergo_pp::ErgoPpParallel {
+        pp_size: *pp_size,
+        gpu_name: gpu.to_string(),
+        max_model_len: *max_model_len,
+        max_batch_tokens: *max_batch_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        backends: Default::default(),
+    };
+    ergo_pp::build(name.to_string(), &model, parallel, &demand, bridge)
+        .context("building Ergo MXFP4 PP (often a missing profile.db row)")
 }

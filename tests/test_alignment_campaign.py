@@ -71,6 +71,22 @@ HOST_ROOT = PACK_ROOT / "hosts"
 #: positions, copied unchanged from that pack's own captured workload pass
 #: (`spec_decode_metrics.json`, replay Prometheus delta over diverse_100).
 CAPTURED_SPEC_METRICS = {
+    "ergo_mxfp4_b200_tp8_ep8": {
+        "schema_version": 1,
+        "num_drafts": 29221,
+        "draft_tokens": 233768,
+        "accepted_tokens": 106129,
+        "accepted_tokens_per_position": {
+            "0": 22155,
+            "1": 17437,
+            "2": 14267,
+            "3": 12286,
+            "4": 11128,
+            "5": 10253,
+            "6": 9558,
+            "7": 9045,
+        },
+    },
     "kimi_k31_pro_nvfp4_b200x2_tp8dp2_ep16": {
         "schema_version": 1,
         "num_drafts": 30990,

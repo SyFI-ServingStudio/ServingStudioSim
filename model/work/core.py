@@ -718,6 +718,10 @@ class Model:
     #: are parameters, but no token gathers them and no logit is kept from them, so
     #: they add to the parameter counts only. ``None`` means the tables hold ``vocab``.
     param_vocab: int | None = None
+    #: Override bytes/element for the token-embedding table when it is stored in a
+    #: higher precision than ``master_dtype`` (e.g. Ergo keeps ``embed_tokens`` in FP32
+    #: while its master dtype is BF16). ``None`` uses ``weight_dtype_bytes``.
+    embedding_dtype_bytes: float | None = None
 
     def __post_init__(self) -> None:
         # Builders pass the config's own spelling ("bfloat16"); segments and the
@@ -1099,13 +1103,18 @@ class Model:
         # is therefore silent about it in some checkpoints (Qwen3-235B-FP8 omits it,
         # GLM-5.2-FP8 lists it) — but neither one's index carries a
         # `model.embed_tokens.weight_scale_inv`, so the list is not the authority here.
+        embed_bytes_per_elem = (
+            self.weight_dtype_bytes
+            if self.embedding_dtype_bytes is None
+            else self.embedding_dtype_bytes
+        )
         segments.append(
             Segment(
                 name=EMBEDDING_SEGMENT,
                 bucket="embedding",
                 byte_kind="weights",
                 flops=0.0,
-                bytes=min(wl.matmul_tokens, self.vocab) * self.hidden * self.weight_dtype_bytes,
+                bytes=min(wl.matmul_tokens, self.vocab) * self.hidden * embed_bytes_per_elem,
                 count=1,
                 compute_dtype=self.master_dtype,
             )

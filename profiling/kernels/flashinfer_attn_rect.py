@@ -140,11 +140,11 @@ _BACKEND_DOCS = {
 
 
 _FA4_RUNNER_MODULE = "profiling.runners.attention.fa4_block_rect"
-# FA4's SM100 forward is built for sm_100f. The draft attends fp8 queries over an
-# fp8 KV cache (kv_cache_scheme fp8; QuantFP8 on the query) with a bf16 output.
+# FA4's SM100 forward is built for sm_100f. Draft models attend either fp8 or
+# bf16 queries over a matching paged KV cache with a bf16 output.
 _FA4_SUPPORT = BackendSupport(
-    compute=frozenset({DType.FP8_E4M3}),
-    kv=frozenset({DType.FP8_E4M3}),
+    compute=frozenset({DType.BF16, DType.FP8_E4M3}),
+    kv=frozenset({DType.BF16, DType.FP8_E4M3}),
     sm_targets=frozenset({"sm_100f"}),
 )
 _FA4_BACKEND_DOCS = {

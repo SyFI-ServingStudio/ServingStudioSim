@@ -36,3 +36,33 @@ class DenseSwiGLU:
                 module=self._module("mlp.down_proj"),
             ),
         ]
+
+
+@dataclass
+class DenseNonGated:
+    """Two-matrix non-gated dense FFN (e.g. ReLU² / GELU): up (hidden -> intermediate) then down."""
+
+    hidden: int
+    intermediate: int
+    module_prefix: str = ""
+
+    def _module(self, path: str) -> str:
+        return f"{self.module_prefix}.{path}" if self.module_prefix else path
+
+    def matmul_groups(self) -> list[MatmulGroup]:
+        return [
+            MatmulGroup(
+                "up",
+                n=self.intermediate,
+                k=self.hidden,
+                bucket="dense_ffn",
+                module=self._module("mlp.up_proj"),
+            ),
+            MatmulGroup(
+                "down",
+                n=self.hidden,
+                k=self.intermediate,
+                bucket="dense_ffn",
+                module=self._module("mlp.down_proj"),
+            ),
+        ]

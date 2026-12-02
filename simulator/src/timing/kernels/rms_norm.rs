@@ -39,7 +39,9 @@ impl KernelSpec for RmsNormSpec {
     const KIND: KernelKind = "rms_norm";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        SweepGrid::new(vec![Axis::token_axis()])
+        // Keep all existing `Axis::token_axis()` knots (32..=65536) intact and
+        // extend down to 1 so small-batch decode steps never extrapolate.
+        SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
