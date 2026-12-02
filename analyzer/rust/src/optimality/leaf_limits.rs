@@ -106,6 +106,7 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
             achievable_peaks.source
         ));
     }
+    caveats.extend(prepare::cross_node_communication_caveat(manifests.values()));
     let compute_dtypes = ComputeDtypeFields::for_repo(repository_root.as_deref());
     let (_, plans) = prepare::build_section_fold_plans(
         &manifests,
@@ -241,8 +242,8 @@ fn definitions() -> Value {
         "bound": "compute | memory | network: the resource the hardware limit divides by; locked classifies the leaf's current FLOPs/byte against the GPU ridge, unlocked uses the class R3 chose from the config's large-grid peaks; a fused leaf reads network when its network bytes at the one-way interconnect outlast its local work",
         "per_config_best_ms": "unlocked only: the work at the config's best grid rate (R3)",
         "sustained_ms": "R4a: compute at the sustained back-to-back GEMM rate of its dtype class, memory at the sustained large-copy rate (gpu/spec.json sustained); network at the burst rate (no sustained link rate is measured)",
-        "burst_ms": "R4b: compute at the best measured single_gemm of its dtype class, memory at the best >= 1 GiB copy, network at the best bus bandwidth any grid config of the kind reached on this GPU",
-        "hardware_ms": "R5: compute or memory at the gpu/spec.json peak, network at the one-way interconnect (half the bidirectional interconnect_bandwidth_gbps)",
+        "burst_ms": "R4b: compute at the best measured single_gemm of its dtype class, memory at the best >= 1 GiB copy, network at the best grid bus bandwidth among the configs of the kind in this run's manifests",
+        "hardware_ms": "R5: compute or memory at the gpu/spec.json peak, network at the one-way interconnect (half the bidirectional interconnect_bandwidth_gbps); a cross-node communication leaf (p2p_inter, NIC fabrics) at its burst rate, since gpu/spec.json has no inter-node bandwidth",
         "fused": "a leaf whose kind fuses communication into compute is a local leaf: every limit is its FLOPs or HBM bytes at that rate, but never below network_bytes at the one-way interconnect (limit = max(local limit, network_bytes / link)), capped by the limit above",
         "monotone": "each limit is capped at the one above it: ms >= per_config_best_ms >= sustained_ms >= burst_ms >= hardware_ms (locked: ms >= sustained_ms)",
     })

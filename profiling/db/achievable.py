@@ -1,7 +1,7 @@
 """Achievable hardware peaks: the best rates a real kernel reaches on one GPU.
 
-The optimality analyzer's achievable-limit rung sits between the profiled
-kernels (R4) and the spec sheet (R5). It prices a compute-bound leaf at the
+The optimality analyzer's achievable-limit rung (R4b) sits between the
+sustained limit (R4a) and the spec sheet (R5). It prices a compute-bound leaf at the
 fastest measured GEMM of the same compute dtype and a bandwidth-bound leaf at
 the fastest measured large copy. This module reads those two rates from
 ``profile.db``:

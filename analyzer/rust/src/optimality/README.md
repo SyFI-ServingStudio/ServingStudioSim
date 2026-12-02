@@ -13,8 +13,8 @@ each successive gap is an attributable source of sub-optimality:
 | R2 Balanced        | real times, rank `Max`→mean, stream `Parallel` kept | **imbalance** (DP/EP straggler) |
 | R3 per-config best | unlocked: selected grid-peak throughput; locked: R2 unchanged | **batching** |
 | R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained`; network: the R4b rate | **kernel gap** |
-| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s | **power gap** (power-capped clocks) |
-| R5 hardware limit  | active regime's work unit / matching GPU-spec peak; network: one-way interconnect (half the bidirectional `interconnect_bandwidth_gbps`) | **hardware gap** (best measured ↔ spec) |
+| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s over the configs in this run's manifests | **power gap** (power-capped clocks) |
+| R5 hardware limit  | active regime's work unit / matching GPU-spec peak; network: one-way interconnect (half the bidirectional `interconnect_bandwidth_gbps`); cross-node (`p2p_inter`, NIC fabrics): R4b, as `gpu/spec.json` has no inter-node bandwidth (caveat) | **hardware gap** (best measured ↔ spec) |
 | R6 segmented necessary | sum of per-location semantic rooflines | **redundant work** |
 | R7 scope-fused necessary | fused semantic roofline within the allowed batch boundary | **fusion** |
 
@@ -129,6 +129,9 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   batched `kernel-query peak` call (including maximum grid arithmetic intensity,
   used with the GPU ridge point to select one throughput basis), caches it as
   `raw/kernel_grid_peaks.json`. Absent + un-generatable → R3 = R2 with a caveat.
+  Every `analyze run` consumer (both batch modes, `kernel-limits`) loads or
+  generates it; generation is serialized per process, so the concurrent subjects
+  query once and read the same file.
 - `achievable.rs` — the R4b ceiling. Runs `python -m profiling.db.achievable` once
   in the owning checkout for the run's GPU (best `single_gemm` TFLOP/s per dtype,
   best elementwise copy GB/s at ≥1 GiB, outliers excluded) and caches it as
@@ -217,9 +220,9 @@ saturated-batch basis as unlocked R3..R5; locked mode labels the actual batch.
 - R3 is not a roofline of the current point. It approximates large-batch
   operation: if any fitted point's algorithmic intensity reaches the GPU-spec
   ridge, the config uses only its peak TFLOP/s; otherwise it uses only peak GB/s.
-- `analyze run --lock-batch-size` disables that counterfactual (`R3 = R2`) and
-  skips grid-peak generation; it still reads a cached sidecar for each
-  communication kind's best bus bandwidth (its R4a/R4b rate). R5 then classifies every observed leaf separately
+- `analyze run --lock-batch-size` disables that counterfactual (`R3 = R2`); it
+  still loads (or generates) the grid-peaks sidecar for each communication kind's
+  best bus bandwidth (its R4a/R4b rate) and each fused kind's network bytes. R5 then classifies every observed leaf separately
   from its current `FLOPs / bytes` versus the GPU ridge point. R6/R7 remain available,
   but they preserve fixed iteration boundaries rather than assuming global rebatching.
 - Unlocked output uses `optimality_report.json` and

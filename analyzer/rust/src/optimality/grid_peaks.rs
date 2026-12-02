@@ -77,9 +77,9 @@ impl GridPeakCatalog {
         self.rates_by_config_key.is_empty()
     }
 
-    /// The best grid bandwidth any queried config of `kind` reached (`0` = none):
-    /// a communication kind's best measured bus bandwidth on this GPU, its R4b
-    /// burst rate.
+    /// The best grid bandwidth among the queried configs of `kind` — the configs
+    /// in this run's manifests, not every profiled config (`0` = none): a
+    /// communication kind's R4b burst rate.
     pub fn best_gbps_of_kind(&self, kind: &str) -> f64 {
         let prefix = config_key(kind, &Value::Null);
         let prefix = &prefix[..prefix.len() - "null".len()];
@@ -105,14 +105,31 @@ fn config_key(kind: &str, config: &Value) -> String {
 /// enumeration re-reads nothing. Generation needs a built simulator + `.venv` +
 /// a populated `profile.db` (all present when analyzing from the repo); a run's
 /// own configs are already in `profile.db`, so the peak queries are cache reads.
+///
+/// `analyze run` runs every subject that needs the sidecar (both optimality
+/// batch modes, kernel limits) concurrently. Load-then-generate is serialized
+/// per process, so on a fresh run the first caller generates and the others
+/// read its file: every subject sees the same catalog and the kernel-query
+/// subprocess runs once.
 pub(crate) fn load_or_generate(
     log_dir: &Path,
     manifests: &BTreeMap<(String, u16), ManifestDoc>,
 ) -> GridPeakCatalog {
+    load_or_generate_with(log_dir, || generate(log_dir, manifests))
+}
+
+fn load_or_generate_with(
+    log_dir: &Path,
+    generate: impl FnOnce() -> Result<GridPeakCatalog>,
+) -> GridPeakCatalog {
+    static GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _generation = GENERATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(peaks) = load(log_dir) {
         return peaks;
     }
-    match generate(log_dir, manifests) {
+    match generate() {
         Ok(peaks) => peaks,
         Err(e) => GridPeakCatalog {
             rates_by_config_key: HashMap::new(),
@@ -303,4 +320,45 @@ struct SidecarEntry {
     network_bytes_per_byte: Option<f64>,
     #[serde(default)]
     error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// `analyze run` starts both optimality modes and kernel limits at once: on
+    /// a fresh run exactly one of them generates the sidecar and every caller
+    /// gets the same non-empty catalog.
+    #[test]
+    fn concurrent_callers_generate_the_sidecar_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let generations = AtomicUsize::new(0);
+        let generate = || {
+            generations.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let doc = json!({"configs": [{
+                "kind": "all_reduce", "config": {"num_gpus": 8},
+                "peak_tflops": 0.0, "peak_gbps": 700.0,
+                "max_arithmetic_intensity_flops_per_byte": 0.0,
+                "network_bytes_per_flop": 0.0, "network_bytes_per_byte": 0.0,
+            }]});
+            write_json(&resolve_artifact_path(dir.path(), SIDECAR), &doc)?;
+            Ok(load(dir.path()).expect("sidecar just written"))
+        };
+        let catalogs = std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|_| scope.spawn(|| load_or_generate_with(dir.path(), generate)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(generations.load(Ordering::SeqCst), 1);
+        for catalog in catalogs {
+            assert_eq!(catalog.best_gbps_of_kind("all_reduce"), 700.0);
+        }
+    }
 }

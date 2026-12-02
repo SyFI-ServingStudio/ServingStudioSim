@@ -113,18 +113,25 @@ pub async fn run_optimality(
     };
     let hardware_bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
 
-    let grid_peak_catalog = if lock_batch_size {
-        // Locked R3 is the observed time; the cached sidecar still gives each
-        // communication kind's best bus bandwidth (its R4b) without a fresh query.
-        grid_peaks::load_cached(log_dir)
-    } else {
-        grid_peaks::load_or_generate(log_dir, &manifests_by_worker)
-    };
-    if !lock_batch_size && grid_peak_catalog.is_empty() {
-        caveats.push(format!(
-            "grid-peaks sidecar {}: batching headroom not computed (R3 = R2)",
-            grid_peak_catalog.source
-        ));
+    // Both modes read the same sidecar: unlocked R3 is each config's grid peak,
+    // and in either mode it gives each communication kind's best bus bandwidth
+    // (its R4b) and each fused kind's network bytes.
+    let grid_peak_catalog = grid_peaks::load_or_generate(log_dir, &manifests_by_worker);
+    if grid_peak_catalog.is_empty() {
+        caveats.push(if lock_batch_size {
+            format!(
+                "grid-peaks sidecar {}: communication R4a/R4b fall back to R3 and fused \
+                 communication leaves have no network floor",
+                grid_peak_catalog.source
+            )
+        } else {
+            format!(
+                "grid-peaks sidecar {}: batching headroom not computed (R3 = R2); \
+                 communication R4a/R4b fall back to R3 and fused communication leaves \
+                 have no network floor",
+                grid_peak_catalog.source
+            )
+        });
     }
 
     // R4b reads the run GPU's best measured GEMM / large-copy rates; it does not
@@ -160,6 +167,9 @@ pub async fn run_optimality(
         &compute_dtypes,
     );
     let kernel_locations_by_worker = prepare::kernel_locations_by_worker(&manifests_by_worker);
+    caveats.extend(prepare::cross_node_communication_caveat(
+        manifests_by_worker.values(),
+    ));
 
     // Exact per-worker busy + span (all rows).
     let mut workers = fold::read_exact_worker_totals(ctx, &gpu_count_by_worker).await?;
@@ -466,7 +476,7 @@ fn definitions(lock_batch_size: bool) -> Value {
             "busy": "Σ total_time_ms × G — no scheduler idle; gap vs real = idle",
             "balanced": "real slot times, Max folded to mean — perfect load balance; gap = imbalance",
             "per_config_best": per_config_best,
-            "network": "communication leaves are limited like local ones, by their bytes moved per GPU: R3 at the config's grid bus bandwidth, R4a and R4b at the best bus bandwidth any grid config of the kind reached on this GPU (no sustained link rate is measured, so R4a = R4b for them), R5 at the one-way interconnect (half gpu/spec.json's bidirectional interconnect_bandwidth_gbps); necessary work counts none of them",
+            "network": "communication leaves are limited like local ones, by their bytes moved per GPU: R3 at the config's grid bus bandwidth, R4a and R4b at the best grid bus bandwidth among the configs of the kind in this run's manifests (no sustained link rate is measured, so R4a = R4b for them), R5 at the one-way interconnect (half gpu/spec.json's bidirectional interconnect_bandwidth_gbps), except cross-node leaves (p2p_inter, NIC fabrics), whose R5 is their R4b because gpu/spec.json has no inter-node bandwidth; necessary work counts none of them",
             "sustained_limit": "R4a: active compute work / the back-to-back (power-capped) GEMM TFLOP/s of the leaf's dtype class, or active memory work / the back-to-back large-copy GB/s, from gpu/spec.json sustained; capped at achievable_limit's rate; same regime as hardware_limit; gap vs per_config_best = kernel_gap",
             "achievable_limit": "R4b: active compute work / the best measured single_gemm TFLOP/s of the leaf's dtype class, or active memory work / the best measured elementwise copy GB/s at >= 1 GiB, each capped at the spec peak; gap vs sustained_limit = power_gap (short profiled kernels hold clocks a continuous workload cannot)",
             "hardware_limit": "active compute or memory work unit / matching gpu-spec peak; unlocked reuses the R3 grid regime, locked uses each current operating point; gap vs achievable_limit = hardware_gap (best measured kernel vs spec sheet)",

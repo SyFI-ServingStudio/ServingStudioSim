@@ -4,7 +4,9 @@
 //! the mean-fold weight `α` per slot, the slot→location map, and each slot's rate
 //! ceilings. No folding happens here — this is all input precompute.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde_json::Value;
 
 use crate::trace::manifest::{Manifest, ManifestDoc};
 
@@ -131,6 +133,8 @@ pub(super) fn build_section_fold_plans(
             let mut network_bytes_per_byte_by_slot = Vec::with_capacity(num_slots);
             for leaf in &manifest.slots {
                 let is_communication = is_communication_kind(&leaf.kind);
+                let is_cross_node =
+                    is_cross_node_communication(&leaf.kind, &leaf.kernel_config);
                 let location_id =
                     *location_id_by_name
                         .entry(leaf.name.clone())
@@ -166,9 +170,13 @@ pub(super) fn build_section_fold_plans(
                 hardware_peak_tflops_by_slot.push(hardware_peak_tflops);
                 // A communication leaf's resource is the link: its bytes (moved
                 // per GPU) at the one-way interconnect for R5, and at the best bus
-                // bandwidth any grid config of its kind reached for R4b. No
+                // bandwidth among this run's configs of its kind for R4b. No
                 // sustained link rate is measured, so R4a uses that burst rate.
-                let hardware_bandwidth_gbps = if is_communication {
+                // gpu/spec.json has no inter-node bandwidth, so a cross-node
+                // leaf's R5 is that measured R4b rate.
+                let hardware_bandwidth_gbps = if is_cross_node {
+                    grid_peak_catalog.best_gbps_of_kind(&leaf.kind)
+                } else if is_communication {
                     gpu_spec.interconnect_one_way_gbps
                 } else {
                     gpu_spec.mem_bandwidth_gbps
@@ -327,9 +335,126 @@ pub(super) fn is_communication_kind(kind: &str) -> bool {
         || kind.starts_with("comm")
 }
 
+/// A communication leaf that leaves the node: the `p2p_inter` kind or backend
+/// (the cross-NVLink-domain NIC leg: PD KV transfer, cross-node PP, inter-domain
+/// MoE dispatch), or a collective configured on a NIC fabric. Its link is not
+/// the GPU's scale-up interconnect, and gpu/spec.json has no inter-node
+/// bandwidth, so its R5 is its measured R4b.
+pub(super) fn is_cross_node_communication(kind: &str, config: &Value) -> bool {
+    if !is_communication_kind(kind) {
+        return false;
+    }
+    kind == "p2p_inter"
+        || config
+            .get("backends")
+            .and_then(Value::as_array)
+            .is_some_and(|backends| backends.iter().any(|backend| backend == "p2p_inter"))
+        || config
+            .get("fabric")
+            .and_then(Value::as_str)
+            .is_some_and(|fabric| matches!(fabric, "infiniband" | "roce" | "ethernet"))
+}
+
+/// The caveat every fold consumer reports when the manifests hold cross-node
+/// communication leaves, naming their kinds.
+pub(super) fn cross_node_communication_caveat<'a>(
+    manifests: impl IntoIterator<Item = &'a ManifestDoc>,
+) -> Option<String> {
+    let kinds: BTreeSet<&str> = manifests
+        .into_iter()
+        .flat_map(|doc| &doc.sections)
+        .flat_map(|section| &section.manifest.slots)
+        .filter(|leaf| is_cross_node_communication(&leaf.kind, &leaf.kernel_config))
+        .map(|leaf| leaf.kind.as_str())
+        .collect();
+    (!kinds.is_empty()).then(|| {
+        format!(
+            "cross-node communication ({}): gpu/spec.json has no inter-node bandwidth, so \
+             their R5 hardware limit is their R4b (best measured bus bandwidth) and their \
+             hardware gap is zero",
+            kinds.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cap_at_spec, is_communication_kind, r3_uses_compute_throughput, sustained_rate};
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{
+        build_section_fold_plans, cap_at_spec, cross_node_communication_caveat,
+        is_communication_kind, is_cross_node_communication, r3_uses_compute_throughput,
+        sustained_rate,
+    };
+    use crate::optimality::achievable::AchievablePeaks;
+    use crate::optimality::compute_dtype::ComputeDtypeFields;
+    use crate::optimality::grid_peaks::{GridPeakCatalog, GridPeakRates};
+    use crate::optimality::spec::GpuSpec;
+    use crate::trace::manifest::{FlatCostNode, LeafDesc, Manifest, ManifestDoc, ManifestSection};
+
+    #[test]
+    fn cross_node_communication_r5_is_its_measured_rate() {
+        let leaf = |name: &str, kind: &str, config| LeafDesc {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            kernel_config: config,
+        };
+        let doc = ManifestDoc {
+            sections: vec![ManifestSection {
+                section: "iter".to_owned(),
+                manifest: Manifest {
+                    slots: vec![
+                        leaf("kv_send", "p2p_inter", json!({"fabric": "infiniband"})),
+                        leaf("tp_ar", "all_reduce", json!({"fabric": "nvlink"})),
+                        leaf("dp_ar", "all_reduce", json!({"fabric": "roce"})),
+                    ],
+                    nodes: vec![
+                        FlatCostNode::Sum { children: 1..4 },
+                        FlatCostNode::Leaf(0),
+                        FlatCostNode::Leaf(1),
+                        FlatCostNode::Leaf(2),
+                    ],
+                    node_labels: vec![None; 4],
+                },
+            }],
+        };
+        let rates = |gbps| GridPeakRates {
+            gbps,
+            ..GridPeakRates::default()
+        };
+        let catalog = GridPeakCatalog::for_test(&[
+            ("p2p_inter", json!({"fabric": "infiniband"}), rates(45.0)),
+            ("all_reduce", json!({"fabric": "nvlink"}), rates(360.0)),
+        ]);
+        let mut spec = GpuSpec::default();
+        spec.interconnect_one_way_gbps = 450.0;
+        let manifests = BTreeMap::from([(("main".to_owned(), 0), doc)]);
+        let (_, plans) = build_section_fold_plans(
+            &manifests,
+            &catalog,
+            &AchievablePeaks::for_test(&[], 0.0),
+            &spec,
+            &ComputeDtypeFields::default(),
+        );
+        let plan = &plans[&("main".to_owned(), 0, "iter".to_owned())];
+        // NIC leaves: R5 = R4b, the kind's best measured bus bandwidth.
+        assert_eq!(plan.hardware_peak_gbps_by_slot[0], 45.0);
+        assert_eq!(plan.achievable_peak_gbps_by_slot[0], 45.0);
+        // NVLink stays at the one-way interconnect.
+        assert_eq!(plan.hardware_peak_gbps_by_slot[1], 450.0);
+        let caveat = cross_node_communication_caveat(manifests.values()).unwrap();
+        assert!(caveat.contains("(all_reduce, p2p_inter)"), "{caveat}");
+        assert!(is_cross_node_communication(
+            "send",
+            &json!({"backends": ["p2p_inter"]})
+        ));
+        assert!(!is_cross_node_communication(
+            "mega_moe",
+            &json!({"fabric": "infiniband"})
+        ));
+    }
 
     #[test]
     fn sustained_rates_sit_between_kernel_and_peak() {

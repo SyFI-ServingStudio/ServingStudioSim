@@ -284,7 +284,9 @@ by kernel kind. On a speculative member each case also has `speculative`
   measured grid, by flag: `extrapolated` (outside the grid), `jit` or
   `no_coverage`;
 - `limits`, each kernel leaf's distance to its limits, as arrays indexed by
-  slot like `slot_backend` (absent when the Analyzer could not run). `ms` is
+  slot like `slot_backend` (absent when the Analyzer gave none; the answer's
+  top-level `limits_unavailable` then says why, e.g. more than 1,024 cost-log
+  rows). `ms` is
   one call's predicted time, `flops` its FLOPs, `local_bytes` its HBM bytes
   and `network_bytes` the bytes the leaf sends per GPU over the interconnect
   (each 0 where it does not apply). A kernel that fuses communication into its
@@ -299,7 +301,8 @@ by kernel kind. On a speculative member each case also has `speculative`
   the network, the burst rate), `burst_ms` (the best measured kernel of that
   kind of work: GEMM of the precision, large copy, or the collective's best
   bus bandwidth) and `hardware_ms` (the spec sheet: compute or HBM peak, or
-  the one-way interconnect). `unlocked` adds `per_config_best_ms`. Each value
+  the one-way interconnect; for a cross-node transfer, which the spec sheet
+  has no bandwidth for, the burst rate). `unlocked` adds `per_config_best_ms`. Each value
   is at most the one before it, and `ms / hardware_ms` is the leaf's gap to
   the hardware. Values carry four significant digits.
 

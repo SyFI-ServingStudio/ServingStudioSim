@@ -186,7 +186,7 @@ fn cost_log_coverage_from_run_meta(json: &Value) -> CostLogCoverage {
 /// covers the one worker it folds per pool. Callers that need the run's GPU
 /// identity should try [`read_run_meta`] first and fall back here; without the
 /// fallback a prediction has no hardware peaks at all, which silently collapses
-/// the R5 hardware limit onto R4 and leaves the R6/R7 floors unattributed.
+/// the R5 hardware limit onto R4b and leaves the R6/R7 floors unattributed.
 pub fn read_prediction_gpu(log_dir: &Path) -> Option<(usize, String)> {
     let path = resolve_artifact_path(log_dir, "prediction.meta.json");
     let text = fs::read_to_string(path).ok()?;

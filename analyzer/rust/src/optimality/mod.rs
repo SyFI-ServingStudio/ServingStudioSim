@@ -19,7 +19,7 @@
 //! | R3 per-config best | work / grid-peak rate | **batching** (small-batch loss)|
 //! | R4a sustained limit | active work unit / back-to-back GEMM or large copy (`gpu/spec.json` `sustained`); network: the burst rate (no sustained link rate is measured) | **kernel gap** |
 //! | R4b achievable peak | active work unit / best measured GEMM or large copy (`profile.db`); network: the kind's best grid bus bandwidth | **power gap** (power-capped clocks) |
-//! | R5 hardware limit  | active work unit / matching spec peak; network: one-way `interconnect_bandwidth_gbps` | **hardware gap** (achievable↔spec) |
+//! | R5 hardware limit  | active work unit / matching spec peak; network: one-way `interconnect_bandwidth_gbps` (cross-node: R4b) | **hardware gap** (achievable↔spec) |
 //! | R6 segmented necessary | Σ per-location semantic rooflines; communication is unnecessary (an ideal single device moves nothing) | **redundant work** (incl. all communication at link peak) |
 //! | R7 scope-fused necessary | one roofline over this scope's semantic work | **fusion** |
 //!

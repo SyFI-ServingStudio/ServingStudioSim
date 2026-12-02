@@ -34,7 +34,10 @@ use super::grid_peaks;
 use super::pipeline;
 use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
-use super::{FOLD_RUNGS, UNLOCKED_ITERATION_REPLICATION_FACTOR};
+use super::{
+    FLOORS_TARGET_SAMPLED_ITERS, FLOORS_TARGET_SAMPLED_PREFILL_ITERS, FOLD_RUNGS,
+    UNLOCKED_ITERATION_REPLICATION_FACTOR,
+};
 
 type WorkerKey = (String, u16);
 type OccurrenceKey = (String, u16, String);
@@ -194,6 +197,8 @@ struct ScopeFoldPlans {
     bandwidth_gbps_by_worker: HashMap<WorkerKey, f64>,
     grid_peaks_source: String,
     achievable_peaks_sources: BTreeSet<String>,
+    /// Inputs a plan fell back on, as the whole-run ladder words them.
+    caveats: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -341,8 +346,9 @@ pub(crate) async fn compute_scoped(
     .await;
     let semantic_provenance;
     match semantic_result {
-        // R6/R7 need no weight here: `compute_saturated_run_labels` already scaled
-        // the workload it labels by the stride.
+        // R6/R7 need no weight here: the labels already cover the whole run
+        // (saturated labels scale the workload by the stride; locked labels
+        // anchor their sampled shapes to the exact iteration count).
         Ok(floors) => {
             rungs.insert(
                 "r6_segmented_necessary".to_owned(),
@@ -416,9 +422,10 @@ pub(crate) async fn compute_scoped(
             "batch_size_locked": lock_batch_size,
             "grid_peaks_source": plans.grid_peaks_source,
             "achievable_peaks_sources": plans.achievable_peaks_sources,
+            "caveats": plans.caveats,
             "communication_leaves": {
                 "leaves": measured.communication_leaves,
-                "definition": "selected leaves the whole-run ladder classifies as communication; their resource is the network: each rung limits their bytes (moved per GPU) by a link rate, R4a/R4b at the kind's best measured bus bandwidth and R5 at the one-way interconnect, and R6/R7 count them as unnecessary work"
+                "definition": "selected leaves the whole-run ladder classifies as communication; their resource is the network: each rung limits their bytes (moved per GPU) by a link rate, R4a/R4b at the kind's best measured bus bandwidth and R5 at the one-way interconnect (cross-node: at R4b), and R6/R7 count them as unnecessary work"
             },
             "fused_communication_leaves": fused_communication,
             "cost_log_sampling": coverage.sampling_note(),
@@ -1047,6 +1054,7 @@ fn build_scope_fold_plans(
         bandwidth_gbps_by_worker: HashMap::new(),
         grid_peaks_source: grid_peak_catalog.source.clone(),
         achievable_peaks_sources: BTreeSet::new(),
+        caveats: Vec::new(),
     };
     let workers = selection
         .occurrences
@@ -1058,6 +1066,13 @@ fn build_scope_fold_plans(
             continue;
         };
         let hardware_ref = hardware.by_worker.get(&worker).and_then(Option::as_ref);
+        if hardware_ref.is_none() {
+            let (pool_tag, worker_id) = &worker;
+            plans.caveats.push(format!(
+                "no gpu/spec.json entry for worker {pool_tag}/{worker_id}'s GPU; R3 defaults \
+                 to its bandwidth basis and R5 hardware limit collapses onto R4b — add an alias"
+            ));
+        }
         let gpu_spec = hardware_ref.map(|value| value.spec).unwrap_or_default();
         let gpu_name = hardware_ref
             .map(|value| value.requested_name.clone())
@@ -1066,6 +1081,9 @@ fn build_scope_fold_plans(
         plans
             .achievable_peaks_sources
             .insert(achievable_peaks.source.clone());
+        plans
+            .caveats
+            .extend(prepare::cross_node_communication_caveat([manifest_doc]));
         let single = BTreeMap::from([(worker.clone(), manifest_doc.clone())]);
         let (_, by_section) = prepare::build_section_fold_plans(
             &single,
@@ -1097,8 +1115,8 @@ fn ladder_definitions(lock_batch_size: bool) -> [(&'static str, String); LADDER_
             },
         ),
         ("r4a_sustained_limit", "each local leaf's work at the GPU's sustained back-to-back GEMM / copy rate; each communication leaf's bytes at its R4b link rate (no sustained link rate is measured); R3 - R4a is kernel gap"),
-        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; each communication leaf's bytes at the best bus bandwidth any profiled config of its kind reached on this GPU (raw/kernel_grid_peaks.json); R4a - R4b is power gap"),
-        ("r5_hardware_limit", "each local leaf's work at the gpu/spec.json compute / HBM peak; each communication leaf's bytes at the one-way interconnect bandwidth (half the spec's bidirectional interconnect_bandwidth_gbps); R4b - R5 is hardware gap"),
+        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; each communication leaf's bytes at the best grid bus bandwidth among the configs of its kind in this run's manifests (raw/kernel_grid_peaks.json); R4a - R4b is power gap"),
+        ("r5_hardware_limit", "each local leaf's work at the gpu/spec.json compute / HBM peak; each communication leaf's bytes at the one-way interconnect bandwidth (half the spec's bidirectional interconnect_bandwidth_gbps), a cross-node one (p2p_inter, NIC fabrics) at its R4b rate since the spec has no inter-node bandwidth; R4b - R5 is hardware gap"),
     ]
     .map(|(name, definition)| (name, definition.to_owned()))
 }
@@ -1197,14 +1215,22 @@ async fn compute_semantic_floors(
         .context("raw/params.json is required to prove semantic model.work scope")?;
     let root = repo_root().context("repository root is required for location maps")?;
     let maps = load_location_maps(&root)?;
-    // Unlocked rungs R3..R5 assume a saturated batch, so R6/R7 label the same
-    // replicated workload the run-level unlocked ladder does (weight reads amortised).
-    let replication_factor = if lock_batch_size {
-        1
+    // R6/R7 label the same workload the run-level ladder of this mode does:
+    // unlocked rungs R3..R5 assume a saturated batch, so the replicated workload
+    // (weight reads amortised); locked rungs keep each iteration, so the
+    // occurrence-weighted iteration shapes.
+    let labels = if lock_batch_size {
+        floors::compute_batch_locked_run_labels(
+            ctx,
+            log_dir,
+            FLOORS_TARGET_SAMPLED_ITERS,
+            FLOORS_TARGET_SAMPLED_PREFILL_ITERS,
+        )
+        .await?
     } else {
-        UNLOCKED_ITERATION_REPLICATION_FACTOR
+        floors::compute_saturated_run_labels(ctx, log_dir, UNLOCKED_ITERATION_REPLICATION_FACTOR)
+            .await?
     };
-    let labels = floors::compute_saturated_run_labels(ctx, log_dir, replication_factor).await?;
     // A pipeline stage's label is its own share of the model, mapped through its
     // part of the whole-pipeline map.
     let stages = pipeline::pipeline_stages(manifests)?;
@@ -1265,6 +1291,7 @@ async fn compute_semantic_floors(
             let labeler_error = labels
                 .errors
                 .get(&floors::saturated_worker_key(pool_tag, *worker_id))
+                .or_else(|| labels.errors.get(&format!("{pool_tag}/{worker_id}")))
                 .or_else(|| labels.errors.get(pool_tag))
                 .map(|error| format!(": {error}"))
                 .unwrap_or_default();
@@ -1609,6 +1636,23 @@ mod tests {
         assert_eq!(occurrence.ancestor_scale, 1.0);
         let slots = selected_leaf_slots(&sample_manifest(), occurrence.node_idx);
         assert_eq!(slots, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_worker_without_a_gpu_spec_is_a_caveat() {
+        let manifests = BTreeMap::from([(("predict".to_owned(), 0), sample_doc())]);
+        let selector = Selector::parse(Some("iter/1"), None).unwrap();
+        let selection = resolve_selection(&selector, &manifests).unwrap();
+        let hardware = HardwareInputs {
+            by_worker: HashMap::from([(("predict".to_owned(), 0), None)]),
+            gpu_counts: HashMap::new(),
+            defaulted_gpu_count: false,
+            params: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let plans = build_scope_fold_plans(dir.path(), &selection, &manifests, &hardware);
+        assert_eq!(plans.caveats.len(), 1);
+        assert!(plans.caveats[0].contains("no gpu/spec.json entry for worker predict/0"));
     }
 
     /// The whole-run fold plan of `manifest` on the test GPU with the given grid
