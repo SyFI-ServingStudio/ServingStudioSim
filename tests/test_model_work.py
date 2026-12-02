@@ -1820,8 +1820,8 @@ QWEN3_235B_A22B_FP8 = (
     Path(__file__).resolve().parents[1] / "model" / "config" / "qwen3_235b_fp8.json"
 )
 
-# Enough tokens that balls-in-bins loads every routed expert, so weight bytes are
-# the whole checkpoint rather than the hit subset.
+# A large prefill: the checkpoint-reconcile tests add every routed expert's
+# weights (`_routed_expert_bytes`), which the label leaves to the run.
 FULL_LOAD = Workload.causal_lm(prefill=[(1_000_000, 0)], sampled=1)
 
 

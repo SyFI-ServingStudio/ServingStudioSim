@@ -15,8 +15,18 @@ each successive gap is an attributable source of sub-optimality:
 | R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained`; network: the R4b rate | **kernel gap** |
 | R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s over the configs in this run's manifests | **power gap** (power-capped clocks) |
 | R5 hardware limit  | active regime's work unit / matching GPU-spec peak; network: one-way interconnect (half the bidirectional `interconnect_bandwidth_gbps`); cross-node (`p2p_inter`, NIC fabrics): R4b, as `gpu/spec.json` has no inter-node bandwidth (caveat) | **hardware gap** (best measured ↔ spec) |
-| R6 segmented necessary | sum of per-location semantic rooflines | **redundant work** |
+| R6 segmented necessary | sum of per-location semantic rooflines + routed-expert leaves' own R5 | **redundant work** |
 | R7 scope-fused necessary | fused semantic roofline within the allowed batch boundary | **fusion** |
+
+A routed-expert leaf (its kind's DOC declares `routed_experts`;
+`prepare::mark_routed_experts`) is the exception to "R6/R7 come from
+`model.work`": the labeler sends routed rows with zero work, and the fold keeps
+each such leaf's R5 contribution (`fold::RoutedWork`, split by compute/memory;
+for a fused dispatch/combine kind only the local part, `LeafLimits::routed_share`)
+as necessary work. It is anchored like R5 (`KernelRungs::routed`) and added to
+its location (`KernelNecessaryWork::add_routed`) and to both floors at every
+scope (`Floors::add_routed`, scoped `routed_gpu_s`). Without the kind vocabulary
+R6/R7 are withheld.
 
 A communication leaf (`prepare::is_communication_kind`, the one list) is an
 ordinary leaf whose resource is the network: its bytes moved per GPU are divided
