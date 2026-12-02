@@ -31,6 +31,16 @@ pub const FFN_ROWS: [u32; 14] = [
 ];
 /// lm_head rows (decode rows or one per prefill chunk, per DP group).
 pub const HEAD_ROWS: [u32; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+/// Ergo GQA projection rows of one DP group (decode rows through the largest chunk, CP-gathered).
+pub const GQA_ROWS: [u32; 16] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+];
+/// Ergo decode query rows per rank (CP-gathered decode rows of several groups).
+pub const DECODE_ROWS: [u32; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+/// Ergo attention context per rank (the request's tokens, or its CP stripe), up to 1M.
+pub const GQA_CONTEXT: [u32; 12] = [
+    128, 512, 1024, 2048, 4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576,
+];
 /// Per-rank collective message sizes, in bytes.
 pub const COMM_BYTES: [u64; 5] = [16384, 262144, 1048576, 4194304, 16777216];
 
@@ -69,6 +79,11 @@ pub fn comm_bytes_grid() -> SweepGrid {
 /// DSA grid: `rows x DSA_CONTEXT`.
 pub fn dsa_grid(rows: &[u32]) -> SweepGrid {
     SweepGrid::new(vec![axis(rows), axis(&DSA_CONTEXT)])
+}
+
+/// Ergo GQA grid: `rows x GQA_CONTEXT` (no mask: a CP stripe can be shorter than the chunk).
+pub fn gqa_grid(rows: &[u32]) -> SweepGrid {
+    SweepGrid::new(vec![axis(rows), axis(&GQA_CONTEXT)])
 }
 
 /// Row-major mask of the 2D cells whose rows exceed the context (a chunk

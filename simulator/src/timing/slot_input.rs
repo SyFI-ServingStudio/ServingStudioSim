@@ -51,7 +51,8 @@ use crate::timing::kernels::QPadKvRopeMxfp8InsertKernelInput;
 use crate::timing::kernels::SconvQkvrPrepKernelInput;
 use crate::timing::kernels::{
     AllGatherKernelInput, DenseFfnPartialKernelInput, DsaDecodeKernelInput, DsaPrefillKernelInput,
-    EmbedKernelInput, KdaDecodeKernelInput, KdaPrefillKernelInput, LmHeadKernelInput,
+    EmbedKernelInput, GqaDecodeKernelInput, GqaPrefillKernelInput, GqaProjKernelInput,
+    KdaDecodeKernelInput, KdaPrefillKernelInput, LmHeadKernelInput,
     MhcPostKernelInput, MhcPreKernelInput, MoePartialKernelInput, MoeRouterKernelInput,
     ReduceScatterKernelInput,
 };
@@ -272,6 +273,9 @@ log_inputs! {
     NeuronDsaDecode => DsaDecodeKernelInput,
     NeuronDsaPrefill => DsaPrefillKernelInput,
     NeuronEmbed => EmbedKernelInput,
+    NeuronGqaDecode => GqaDecodeKernelInput,
+    NeuronGqaPrefill => GqaPrefillKernelInput,
+    NeuronGqaProj => GqaProjKernelInput,
     NeuronKdaDecode => KdaDecodeKernelInput,
     NeuronKdaPrefill => KdaPrefillKernelInput,
     NeuronLmHead => LmHeadKernelInput,

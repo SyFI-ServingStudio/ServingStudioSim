@@ -16,7 +16,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 use crate::arch::config::{
-    AttnArchSel, FfnArchSel, Glm53NeuronSpec, IterArchSel, ModelSpec, RoutingKind,
+    AttnArchSel, ErgoNeuronSpec, FfnArchSel, Glm53NeuronSpec, IterArchSel, ModelSpec, RoutingKind,
 };
 use crate::arch::contract::SpeculativeUnifiedModel;
 use crate::arch::glm53_flash_neuron_fp8::{
@@ -2409,6 +2409,83 @@ fn glm53_neuron_core(
     )
 }
 
+/// Amazon Ergo FP8 on Trainium2 (the planned ergo-trn2 engine).
+pub fn ergo_neuron_fp8(
+    model_spec: &ModelSpec,
+    spec: &ErgoNeuronSpec,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_neuron_fp8::ErgoNeuronFp8Model> {
+    use crate::arch::ergo_neuron_fp8::{
+        ErgoModelCfg, ErgoNeuronCore, ErgoNeuronFp8Model, ErgoNeuronImpls, ErgoNeuronParallel,
+    };
+    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
+        bail!("ergo_neuron_fp8 rejects num_layers/sim_num_layers overrides");
+    }
+    ensure!(
+        spec.host_time_scale > 0.0 && spec.host_time_scale.is_finite(),
+        "host_time_scale must be positive"
+    );
+    let model_cfg = ErgoModelCfg::from_json(Path::new(&model_spec.model_config))
+        .context("loading the Ergo config")?;
+    let host = spec.host_time_scale as f32;
+    let d = ErgoNeuronParallel::default_for(gpu);
+    let parallel = ErgoNeuronParallel {
+        gpu_name: gpu.to_string(),
+        max_model_len: spec.max_model_len,
+        world: spec.world,
+        attn_tp: spec.attn_tp,
+        global_cp: spec.global_cp,
+        moe_dispatch: spec.moe_dispatch,
+        a2a_factor: spec.a2a_factor as f32,
+        region_granularity: spec.region_granularity,
+        block_layers: spec.block_layers,
+        spmd_padding: spec.spmd_padding,
+        prefill_buckets: spec.prefill_buckets.clone(),
+        decode_buckets: spec.decode_buckets.clone(),
+        context_buckets: spec.context_buckets.clone(),
+        region_device_factor: spec
+            .region_device_factor
+            .map_or(d.region_device_factor, |f| f as f32),
+        prefill_device_factor: spec
+            .prefill_device_factor
+            .map_or(d.prefill_device_factor, |f| f as f32),
+        region_host_ms: host
+            * spec
+                .region_host_ms
+                .map_or(spec.region_granularity.region_host_ms(), |x| x as f32),
+        region_gap_ms: spec.region_gap_ms as f32,
+        forward_overhead_ms: host * spec.forward_overhead_ms as f32,
+        step_overhead_ms: host * spec.step_overhead_ms as f32,
+        hbm_per_core_gb: spec.hbm_per_core_gb,
+        hbm_reserve_gb: spec.hbm_reserve_gb,
+        expert_scale_overhead: spec.expert_scale_overhead,
+        embed_on_host: spec.embed_on_host,
+        kv_split: spec.kv_split,
+        impls: ErgoNeuronImpls {
+            proj: spec.proj_impls.clone(),
+            decode: spec.decode_impls.clone(),
+            prefill: spec.prefill_impls.clone(),
+            moe: spec.moe_impls.clone(),
+            dense: spec.dense_ffn_impls.clone(),
+            lm_head: spec.lm_head_impls.clone(),
+            embed: spec.embed_impls.clone(),
+        },
+        kind_time_scale: spec
+            .kind_time_scale
+            .iter()
+            .map(|e| Glm53NeuronKindTimeScale::parse(e))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    Ok(ErgoNeuronFp8Model {
+        core: ErgoNeuronCore::build(name.to_string(), &model_cfg, parallel, bridge).context(
+            "building Ergo FP8 on Trainium2 (often a missing Neuron profile.db row: run \
+             tools/neuron-bench-import/ergo_rows.py)",
+        )?,
+    })
+}
+
 /// GLM-5.3-Flash FP8 on Trainium2 (glm5-trn2 seed engine), no MTP.
 pub fn glm53_flash_neuron_fp8(
     model_spec: &ModelSpec,
@@ -2947,6 +3024,9 @@ pub fn build_iter_model(
         }
         IterArchSel::Glm53FlashNeuronFp8 { model, neuron } => {
             Box::new(glm53_flash_neuron_fp8(model, neuron, gpu, name, bridge)?)
+        }
+        IterArchSel::ErgoNeuronFp8 { model, neuron } => {
+            Box::new(ergo_neuron_fp8(model, neuron, gpu, name, bridge)?)
         }
     })
 }

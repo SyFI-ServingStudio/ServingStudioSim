@@ -480,6 +480,11 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(default = false)]
         wave_first_token_from_decode: bool,
+        /// Host-DRAM prefix-cache tier per GPU (GB; None = no host tier): KV
+        /// that leaves (or never fits) the HBM prefix cache moves there and is
+        /// reloaded on a hit (reload time not modeled, tokens counted).
+        #[serde(default)]
+        prefix_host_tier_gb: Option<f64>,
     },
     /// Chunked prefill with a speculating decode engine: one verify pass per
     /// iteration submits `draft_tokens + 1` rows per resident decode, fewer for a
@@ -701,6 +706,17 @@ impl IterWorkerSel {
                 *wave_first_token_from_decode,
             )),
             _ => None,
+        }
+    }
+
+    /// The host-DRAM prefix tier per GPU in bytes (chunked selector only).
+    pub(crate) fn prefix_host_tier_bytes(&self) -> u64 {
+        match self {
+            Self::ChunkedPrefill {
+                prefix_host_tier_gb: Some(gb),
+                ..
+            } => (gb * 1e9) as u64,
+            _ => 0,
         }
     }
 

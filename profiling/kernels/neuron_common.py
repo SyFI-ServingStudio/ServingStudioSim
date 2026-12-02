@@ -43,6 +43,17 @@ GLM_IMPLS: dict[str, tuple[str, ...]] = {
     "embed": ("torch",),
 }
 
+# Ergo (Amazon-FMR/Ergo) on Trainium2: `est` = estimated rows (tools/neuron-bench-import/ergo_rows.py);
+# `nki` / `torch` = measured rows of the ergo-trn2 kernel benches as they land.
+ERGO_IMPLS: dict[str, tuple[str, ...]] = {
+    "gqa_proj": ("est", "nki", "torch"),
+    "gqa_decode": ("est", "nki", "torch"),
+    "gqa_prefill": ("est", "nki", "torch"),
+}
+for _k, _v in {"moe_partial": ("est", "nki"), "dense_ffn_partial": ("est", "nki"),
+               "lm_head": ("est",), "embed": ("est",)}.items():
+    GLM_IMPLS[_k] = GLM_IMPLS[_k] + _v
+
 
 def neuron_backend(impl: str) -> str:
     return NEURON_PREFIX + impl

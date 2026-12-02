@@ -1,0 +1,33 @@
+{
+ "kinds": {
+  "all_gather:neuron_cc": {
+   "derived:ergo-scale": 10
+  },
+  "dense_ffn_partial:neuron_est": {
+   "fit:moe-j17": 42,
+   "est:roofline": 56
+  },
+  "embed:neuron_est": {
+   "est:roofline": 70
+  },
+  "gqa_decode:neuron_est": {
+   "fit:attn-j10-j15": 1320
+  },
+  "gqa_prefill:neuron_est": {
+   "fit:attn-j10-j15": 840
+  },
+  "gqa_proj:neuron_est": {
+   "fit:attn-j10": 80
+  },
+  "lm_head:neuron_est": {
+   "est:roofline": 55
+  },
+  "moe_partial:neuron_est": {
+   "fit:moe-j14-j17+est": 28
+  },
+  "reduce_scatter:neuron_cc": {
+   "derived:ergo-scale": 10
+  }
+ },
+ "bench": []
+}

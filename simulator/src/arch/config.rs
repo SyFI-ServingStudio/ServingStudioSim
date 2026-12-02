@@ -31,6 +31,7 @@ use serde::Deserialize;
 use schema_derive::{ParamStruct, ProviderSchema};
 
 use super::glm52_model_cfg::Glm52MtpMode;
+use super::ergo_neuron_fp8::MoeDispatch as ErgoMoeDispatch;
 use super::glm53_flash_neuron_fp8::RegionGranularity as Glm53NeuronRegionGranularity;
 use super::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
 
@@ -347,6 +348,144 @@ pub struct Glm53NeuronSpec {
     #[serde(default = "default_glm53_neuron_torch")]
     pub embed_impls: Vec<String>,
     /// What-if device scales, `kind=factor` or `kind@min_rows=factor`.
+    #[serde(default)]
+    pub kind_time_scale: Vec<String>,
+}
+
+// ── Ergo FP8 on Trainium2 (ergo-trn2 engine, planned) ─────────────────────────
+
+const ERGO_NEURON_MOE_DISPATCH: [&str; 2] = ErgoMoeDispatch::CHOICES;
+
+const fn default_ergo_world() -> u32 {
+    64
+}
+const fn default_ergo_max_model_len() -> u32 {
+    1_048_576
+}
+const fn default_ergo_global_cp() -> u32 {
+    8
+}
+const fn default_ergo_a2a_factor() -> f64 {
+    1.5
+}
+const fn default_ergo_region_gap_ms() -> f64 {
+    0.05
+}
+const fn default_ergo_host_time_scale() -> f64 {
+    0.28
+}
+const fn default_ergo_hbm_reserve_gb() -> f64 {
+    2.5
+}
+/// Per-output-channel fp32 scales (docs/INTERFACES.md "Expert weight format"):
+/// 48 KiB per 64 MiB expert.
+const fn default_ergo_expert_scale_overhead() -> f64 {
+    48.0 / 65536.0
+}
+fn default_ergo_decode_buckets() -> Vec<u32> {
+    vec![8]
+}
+fn default_ergo_est() -> Vec<String> {
+    vec!["est".to_string()]
+}
+
+/// The serving knobs of the (planned) ergo-trn2 engine for Amazon Ergo with FP8
+/// experts on Trainium2 LNC2 cores. See `arch/ergo_neuron_fp8.rs`; host
+/// constants default to the glm5-trn2 R18 fit.
+#[derive(Debug, Clone, Deserialize, ParamStruct)]
+pub struct ErgoNeuronSpec {
+    #[serde(default = "default_ergo_max_model_len")]
+    #[param(default = 1048576, cache_key)]
+    pub max_model_len: u32,
+    #[serde(default = "default_ergo_world")]
+    #[param(default = 64, cache_key)]
+    pub world: u32,
+    #[serde(default = "default_glm53_neuron_attn_tp")]
+    #[param(default = 8, cache_key)]
+    pub attn_tp: u32,
+    /// DP groups a global layer's KV is striped over (context parallel).
+    #[serde(default = "default_ergo_global_cp")]
+    #[param(default = 8, cache_key)]
+    pub global_cp: u32,
+    #[serde(default)]
+    #[param(string, default = "all_gather", choices = ERGO_NEURON_MOE_DISPATCH, cache_key)]
+    pub moe_dispatch: ErgoMoeDispatch,
+    /// All-to-all time over an all-gather of the same per-rank bytes (estimate).
+    #[serde(default = "default_ergo_a2a_factor")]
+    #[param(default = 1.5)]
+    pub a2a_factor: f64,
+    #[serde(default)]
+    #[param(string, default = "layer", choices = GLM53_NEURON_REGION_GRANULARITIES, cache_key)]
+    pub region_granularity: Glm53NeuronRegionGranularity,
+    #[serde(default = "default_glm53_neuron_block_layers")]
+    #[param(default = 4, cache_key)]
+    pub block_layers: u32,
+    #[serde(default = "default_glm53_neuron_true")]
+    #[param(default = true, cache_key)]
+    pub spmd_padding: bool,
+    /// f_g on decode-side compute leaves; omitted = the GLM R18 fit (1.1052).
+    #[serde(default)]
+    pub region_device_factor: Option<f64>,
+    /// f_g on prefill compute leaves; omitted = the GLM R18 fit (1.53).
+    #[serde(default)]
+    pub prefill_device_factor: Option<f64>,
+    #[serde(default)]
+    pub region_host_ms: Option<f64>,
+    #[serde(default = "default_ergo_region_gap_ms")]
+    #[param(default = 0.05)]
+    pub region_gap_ms: f64,
+    #[serde(default = "default_glm53_neuron_forward_overhead_ms")]
+    #[param(default = 2.0)]
+    pub forward_overhead_ms: f64,
+    #[serde(default = "default_glm53_neuron_step_overhead_ms")]
+    #[param(default = 0.12)]
+    pub step_overhead_ms: f64,
+    /// Scales every host constant (GLM R18 fit: 0.28).
+    #[serde(default = "default_ergo_host_time_scale")]
+    #[param(default = 0.28)]
+    pub host_time_scale: f64,
+    #[serde(default = "default_glm53_neuron_prefill_buckets")]
+    pub prefill_buckets: Vec<u32>,
+    #[serde(default = "default_ergo_decode_buckets")]
+    pub decode_buckets: Vec<u32>,
+    /// Compiled context buckets; empty = bucket-free paged kernels.
+    #[serde(default)]
+    pub context_buckets: Vec<u32>,
+    #[serde(default = "default_glm53_neuron_hbm_per_core_gb")]
+    #[param(default = 25.769803776)]
+    pub hbm_per_core_gb: f64,
+    #[serde(default = "default_ergo_hbm_reserve_gb")]
+    #[param(default = 2.5)]
+    pub hbm_reserve_gb: f64,
+    /// Expert block-scale bytes per FP8 weight byte (1/32 = MXFP4 blocks kept).
+    #[serde(default = "default_ergo_expert_scale_overhead")]
+    #[param(default = 0.000732421875)]
+    pub expert_scale_overhead: f64,
+    #[serde(default)]
+    #[param(default = false)]
+    pub embed_on_host: bool,
+    /// attn_tp > 8: split a KV head's global KV by context over its ranks
+    /// instead of replicating it.
+    #[serde(default = "default_glm53_neuron_true")]
+    #[param(default = true, cache_key)]
+    pub kv_split: bool,
+    #[serde(default = "default_ergo_est")]
+    pub proj_impls: Vec<String>,
+    #[serde(default = "default_ergo_est")]
+    pub decode_impls: Vec<String>,
+    #[serde(default = "default_ergo_est")]
+    pub prefill_impls: Vec<String>,
+    #[serde(default = "default_ergo_est")]
+    pub moe_impls: Vec<String>,
+    #[serde(default = "default_ergo_est")]
+    pub dense_ffn_impls: Vec<String>,
+    #[serde(default = "default_ergo_est")]
+    pub lm_head_impls: Vec<String>,
+    #[serde(default = "default_ergo_est")]
+    pub embed_impls: Vec<String>,
+    /// What-if device scales, `kind=factor` or `kind@min_rows=factor` (kinds:
+    /// gqa_proj, attn, attn_local, attn_global, moe_partial, shared_expert,
+    /// dense_ffn_partial, lm_head, embed, all_gather, reduce_scatter, all_to_all).
     #[serde(default)]
     pub kind_time_scale: Vec<String>,
 }
@@ -1582,6 +1721,15 @@ pub enum IterArchSel {
         #[param(default = 3, cache_key)]
         draft_tokens: u32,
     },
+    /// Amazon Ergo (FP8 experts, BF16 rest) on AWS Trainium2 LNC2 cores, the
+    /// planned ergo-trn2 engine: attention DP x TP, CP for global layers, EP
+    /// over the replica (all-gather or all-to-all dispatch). No MTP.
+    ErgoNeuronFp8 {
+        #[serde(flatten)]
+        model: ModelSpec,
+        #[serde(flatten)]
+        neuron: ErgoNeuronSpec,
+    },
 }
 
 impl IterArchSel {
@@ -1620,7 +1768,8 @@ impl IterArchSel {
             | Self::Qwen35VllmNvfp4GdnDense { model, .. }
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
             | Self::Glm53FlashNeuronFp8 { model, .. }
-            | Self::Glm53FlashNeuronFp8Speculative { model, .. } => model,
+            | Self::Glm53FlashNeuronFp8Speculative { model, .. }
+            | Self::ErgoNeuronFp8 { model, .. } => model,
         }
     }
 
@@ -1650,6 +1799,7 @@ impl IterArchSel {
             }
             Self::Glm53FlashNeuronFp8 { neuron, .. }
             | Self::Glm53FlashNeuronFp8Speculative { neuron, .. } => Ok(neuron.max_model_len),
+            Self::ErgoNeuronFp8 { neuron, .. } => Ok(neuron.max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,

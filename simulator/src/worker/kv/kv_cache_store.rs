@@ -928,6 +928,7 @@ mod tests {
         PrefixCacheBudget {
             max_retained_units,
             policy,
+            host_units: 0,
         }
     }
 
