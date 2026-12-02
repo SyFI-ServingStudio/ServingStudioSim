@@ -50,28 +50,33 @@ link to each.
 
 ## 1. Find a deployment
 
-`/models` lists every checkpoint with its presets, one per arch type. A preset
-has `axes` (each swept parameter and its values) and `members`, one per
-combination the preset publishes; not every combination of axis values is a
-member, so pick from the list. List the members:
+`/models` lists every checkpoint with its presets, one per arch type. A
+preset is described by its parameters, not member by member:
+
+- `axes`: each swept parameter and its `values`.
+- `derived`: names computed from the axes, `{name: expression}`, and
+  `constraints`: expressions every member satisfies, Python syntax over the
+  axis names, a row's fields and the derived names (`ep_size == 8 or
+  attn_tp_size == 4`). The members are every combination of axis values the
+  constraints keep; `configurations` counts them and `predictable` counts
+  those that can be timed.
+- `default`: the `params` of the first member that can be timed.
 
 ```bash
-curl -s "$API/models" | jq -r '.checkpoints[] | .presets[] | .id as $id | .gpu as $g | .members[]
-  | [$id, $g, (.params | tojson), .gpus_per_replica, (.predict | tojson), (.missing | tojson), .error] | @tsv'
+curl -s "$API/models" | jq -r '.checkpoints[] | .presets[] | [.id, .gpu, .configurations, .predictable,
+  (.axes | map("\(.name)=\(.values | map(tostring) | join("|"))") | join(" ")),
+  (.constraints | join("; ")), (.default | tojson)] | @tsv'
 ```
 
-Each member gives:
-
-- `params`: its axis values. A prediction names the member by these, exactly.
-- `gpus_per_replica`: the GPUs one replica of this deployment occupies.
-- `predict`: the case shape it accepts. `selector` is `iter`,
-  `speculative_iter`, `attn` or `ffn`; `groups` is how many groups each case
-  must have; `max_model_len` is the longest request a case may hold (every
-  member but an FFN side, which holds no context); a speculative member also
-  gives `query_width`.
-- `missing`: profile.db rows its kernels lack, `{kind: count}`. Only a member
-  with an empty `missing` can be predicted.
-- `error`: why the member does not build, or null.
+One member's details are its tree (step 2), named by each axis in the query:
+`params`, `gpus_per_replica` (the GPUs one replica occupies), `predict` (the
+case shape it accepts: `selector` is `iter`, `speculative_iter`, `attn` or
+`ffn`; `groups` is how many groups each case must have; `max_model_len` is the
+longest request a case may hold, on every member but an FFN side, which holds
+no context; a speculative member also gives `query_width`), `missing`
+(profile.db rows its kernels lack, `{kind: count}`; only a member with an
+empty `missing` can be predicted) and `error` (why it does not build, or
+null).
 
 Read the preset's `gpu` and `axes` too. For an MoE preset, the `workload`
 axis's `rows` show what each workload binds: `routing`, and the capture it
@@ -153,14 +158,14 @@ needs), `per_gpu` (on one GPU of the KV partition, `attention_shards` GPUs)
 and `partition` (over it, copies included). `per_token`, `window` and
 `per_request` split the total by how parts grow. These are the model's own
 bytes; what vLLM adds and how many requests fit a memory budget are a
-simulation member's (`/simulations/presets`). For a pipeline-parallel member
+simulation configuration's (`/simulations/presets/{preset id}`). For a pipeline-parallel member
 with unequal stages, `per_gpu` is the average stage's.
 
 ## 3. Build the cases
 
 `cases` is a list of 1 to 64 cases. Each case's form depends on the member's
 `predict.selector`, and its group count must equal `predict.groups`; read both
-from `/models` or the tree rather than deriving them from parallel sizes.
+from the tree rather than deriving them from parallel sizes.
 
 | `selector` | Case | Each group |
 | --- | --- | --- |
@@ -230,7 +235,7 @@ speculative `kv_len` must also be at least `query_width`.
 ## 4. Predict
 
 Post the preset id, the member's `params`, and the cases. Each `params` value
-must equal the member's value; a number given as a string also matches.
+must equal one of its axis's values; a number given as a string also matches.
 
 ```bash
 curl -s -X POST "$API/predict" -H 'content-type: application/json' -d '{
@@ -277,7 +282,7 @@ Errors carry `detail`:
 
 | Status | Cause | `detail` |
 | --- | --- | --- |
-| 400 | `params` miss an axis, name an unknown one, or match no member | `{message, choices}`; `choices` lists every member's `params` |
+| 400 | `params` miss an axis, name an unknown one, give a value off an axis, or a combination the constraints drop | `{message, axes, derived, constraints}`; the message names the axis or the constraints |
 | 400 | Bad cases: empty, more than 64, wrong group count, unknown field, a length past `max_model_len`, a wrong query width | the simulator's message, naming the case; for a length past `max_model_len`, `{message, too_long: {max_model_len, pool: null, requests: null, total: null}}` |
 | 404 | Unknown preset id | `no public preset '...'` |
 | 409 | The member does not build, lacks profile.db rows, or a case needs a row nobody measured | the build error or the missing rows; the service never profiles, so report it and pick another member or shape |
@@ -285,7 +290,7 @@ Errors carry `detail`:
 ```bash
 curl -s -X POST "$API/predict" -H 'content-type: application/json' \
   -d '{"preset": "Llama-3.1-8B/llama3_dense_tp", "params": {"tp_size": 3}, "cases": [{"groups": [{"decode_kv_lens": [1024]}]}]}'
-# {"detail":{"message":"Llama-3.1-8B/llama3_dense_tp has no member {'tp_size': '3'}","choices":[{"tp_size":1},{"tp_size":2},{"tp_size":4},{"tp_size":8}]}}
+# {"detail":{"message":"Llama-3.1-8B/llama3_dense_tp has no member {'tp_size': '3'}: tp_size is one of ['1', '2', '4', '8']","axes":[{"name":"tp_size","values":[1,2,4,8]}],"derived":{},"constraints":[]}}
 ```
 
 ### One case as a link

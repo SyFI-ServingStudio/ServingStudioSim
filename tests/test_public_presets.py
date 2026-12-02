@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -12,12 +13,13 @@ import yaml
 
 from launcher.corpus import ROUTING_FILES
 from profiling.perf_api import DB_PATH
-from public_api import predict
+from public_api import predict, sim_preset
 from public_api import preset as public_preset
-from public_api.deployments import DeploymentIndex
+from public_api.deployments import DeploymentIndex, _axes
 from public_api.sources import Sources
 
 PRESETS = public_preset.preset_paths()
+SIM_PRESETS = sim_preset.sim_preset_paths()
 
 # The checks run one simulator process per member; use the host's cores.
 JOBS = min(64, os.cpu_count() or 8)
@@ -47,6 +49,30 @@ def _routing_tags(sim_bin) -> set[str]:
 
 def test_there_are_public_presets():
     assert PRESETS
+
+
+def _space_matches_members(preset: dict, labels: list[dict]) -> None:
+    """The members are exactly the axes' product that the constraints keep, as
+    `/models` and `/simulations/presets` describe a preset to their readers."""
+    axes = _axes(preset)
+    space = public_preset.space(preset)
+    members = {json.dumps(label, sort_keys=True) for label in labels}
+    for values in itertools.product(*(axis["values"] for axis in axes)):
+        combination = dict(zip((axis["name"] for axis in axes), values, strict=True))
+        dropped = public_preset.failed_constraints(axes, space, combination)
+        assert (json.dumps(combination, sort_keys=True) in members) == (not dropped), combination
+
+
+@pytest.mark.parametrize("path", PRESETS, ids=_ids(PRESETS))
+def test_a_presets_axes_and_constraints_give_its_members(path):
+    preset = public_preset.load(path)
+    _space_matches_members(preset, [m["labels"] for m in public_preset.members(preset)])
+
+
+@pytest.mark.parametrize("path", SIM_PRESETS, ids=_ids(SIM_PRESETS))
+def test_a_sim_presets_axes_and_constraints_give_its_members(path):
+    preset = sim_preset.load(path)
+    _space_matches_members(preset, [m["labels"] for m in sim_preset.members(preset)])
 
 
 @pytest.mark.parametrize("path", PRESETS, ids=_ids(PRESETS))

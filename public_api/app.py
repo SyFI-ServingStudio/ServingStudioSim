@@ -186,7 +186,7 @@ def create_app(
         except UnknownDeployment as error:
             raise HTTPException(404, f"no public preset {error.args[0]!r}") from None
         except BadMember as error:
-            raise HTTPException(400, {"message": str(error), "choices": error.choices}) from None
+            raise HTTPException(400, {"message": str(error), **error.space}) from None
         except (BadQuery, timing.BadCases, workloads.BadWorkload, attention.BadTokens) as error:
             # A request too long for its pool or arch also gives the limit.
             too_long = getattr(error, "too_long", None)
@@ -206,7 +206,10 @@ def create_app(
 
     @app.get(f"{PREFIX}/models")
     async def models() -> dict:
-        """Every checkpoint with its public presets, their axes and members."""
+        """Every checkpoint with its public presets, each described by its
+        parameters: axes, derived names and constraints, how many
+        configurations they make and the one to open on. One configuration's
+        details are its ``tree``."""
         return await answer(index.catalog)
 
     @app.get(f"{PREFIX}/models/{{checkpoint}}/{{arch}}/tree")
@@ -375,9 +378,23 @@ def create_app(
 
     @app.get(f"{PREFIX}/simulations/presets")
     async def simulation_presets() -> dict:
-        """Every sim preset: its deployment, pools, axes, the captures its
-        members replay, and per member what it runs and why it cannot."""
+        """Every sim preset, described by its parameters: its deployment,
+        pools, axes, derived names and constraints, the captures its
+        configurations replay, how many configurations there are and the one
+        to open on. One configuration's details are
+        ``/simulations/presets/{checkpoint}/{name}``'s."""
         return await answer(need_simulations().presets)
+
+    @app.get(f"{PREFIX}/simulations/presets/{{checkpoint}}/{{name}}")
+    async def simulation_configuration(checkpoint: str, name: str, request: Request) -> dict:
+        """One configuration of a sim preset; the query names each axis, e.g.
+        ``?prefill_tp=2&prefill_replicas=1&decode_tp=1&decode_replicas=4``. Its
+        GPUs, per pool its replicas, arch params, ``max_model_len``, GPUs per
+        replica, worker and ``kv_cache``, and why it cannot run each capture it
+        cannot (``unavailable``). A combination the preset's constraints drop
+        answers 400 naming them."""
+        params = dict(request.query_params)
+        return await answer(need_simulations().sims.configuration, f"{checkpoint}/{name}", params)
 
     @app.post(f"{PREFIX}/simulate", status_code=202)
     async def start_simulation(body: SimulateRequest, request: Request) -> dict:

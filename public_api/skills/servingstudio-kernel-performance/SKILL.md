@@ -127,8 +127,7 @@ jq -r '.sections[] | .slots[] | [.kernel, (.backends | join(",")), .config, .nam
 A deployment runs on its preset's one `gpu`. Slots repeat per layer kind and
 rank, so the slot list is long; the first jq gives the kinds once. The tree's
 `missing` maps a kind to the rows the deployment needs and lacks; empty means
-every kernel it calls is measured (`/models` gives the same `missing` per
-member). `configs` maps each slot's `config` id to its kind, identity and
+every kernel it calls is measured. `configs` maps each slot's `config` id to its kind, identity and
 missing rows. `/kernels/{kind}/configs/{config}` serves one config's cells and
 how many each backend measured, so a slot leads to its measurements.
 

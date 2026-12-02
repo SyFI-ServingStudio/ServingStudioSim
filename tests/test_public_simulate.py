@@ -383,7 +383,9 @@ def _independent(rows) -> str:
 # -- presets -------------------------------------------------------------------
 
 
-def test_presets_list_members_captures_and_what_cannot_run(client: TestClient) -> None:
+def test_presets_list_axes_captures_and_a_configuration_says_what_it_runs(
+    client: TestClient,
+) -> None:
     answer = client.get(f"{PREFIX}/simulations/presets").json()
 
     assert answer["sim_commit"] == "abc123"
@@ -401,15 +403,36 @@ def test_presets_list_members_captures_and_what_cannot_run(client: TestClient) -
         "gpu": "NVIDIA H200",
         "worker": "barebone",
     }
-    members = {json.dumps(m["params"], sort_keys=True): m for m in dense["members"]}
-    assert len(members) == 4
-    lacking = members[json.dumps({"replicas": 2, "tp_size": 2})]
+    # The list describes a preset by its parameters, never member by member.
+    assert "members" not in dense
+    assert dense["axes"] == [
+        {"name": "tp_size", "values": [1, 2]},
+        {"name": "replicas", "values": [1, 2]},
+    ]
+    assert dense["derived"] == {} and dense["constraints"] == []
+    assert dense["configurations"] == 4
+    assert dense["default"] == {"tp_size": 1, "replicas": 1}
+
+    def configuration(preset: str, **params) -> dict:
+        answer = client.get(f"{PREFIX}/simulations/presets/{preset}", params=params)
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    lacking = configuration("Llama/dense_barebone", tp_size=2, replicas=2)
+    assert lacking["preset"] == "Llama/dense_barebone"
+    assert lacking["params"] == {"tp_size": 2, "replicas": 2}
     assert lacking["gpus"] == 4
     # `arch_params` leave the limit to the model; the pool still states it.
     assert "max_model_len" not in lacking["pools"]["main"]["arch_params"]
     assert lacking["pools"]["main"]["max_model_len"] == 131072
     assert lacking["unavailable"] == {DENSE_TRACE: {"missing": {"layer.qkv": 1}}}
-    assert members[json.dumps({"replicas": 1, "tp_size": 1})]["unavailable"] == {}
+    assert configuration("Llama/dense_barebone", tp_size=1, replicas=1)["unavailable"] == {}
+    bad = client.get(
+        f"{PREFIX}/simulations/presets/Llama/dense_barebone", params={"tp_size": 4, "replicas": 1}
+    )
+    assert bad.status_code == 400
+    assert bad.json()["detail"]["axes"] == dense["axes"]
+    assert client.get(f"{PREFIX}/simulations/presets/Llama/nope").status_code == 404
 
     # An MoE arch offers its capture rows, never the uniform one.
     spec = presets["GLM/spec_speculative"]
@@ -430,8 +453,8 @@ def test_presets_list_members_captures_and_what_cannot_run(client: TestClient) -
             "facts": facts,
         }
     ]
-    pd = presets["Llama/dense_pd"]
-    assert [m["gpus"] for m in pd["members"]] == [3, 5]
+    gpus = [configuration("Llama/dense_pd", decode_replicas=n)["gpus"] for n in (1, 2)]
+    assert gpus == [3, 5]
 
 
 def test_a_capture_too_long_for_a_member_is_that_captures_misfit(sims) -> None:

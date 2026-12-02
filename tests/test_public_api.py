@@ -149,8 +149,10 @@ def _index() -> DeploymentIndex:
         checkpoint=CHECKPOINT,
         arch="dense",
         gpu="NVIDIA H200",
-        axes=[{"name": "tp_size", "values": [1, 2]}],
+        # tp 4 is an axis value the constraint drops: no member has it.
+        axes=[{"name": "tp_size", "values": [1, 2, 4]}],
         members=members,
+        space={"derived": {"tp": "tp_size"}, "constraints": ["tp <= 2"]},
     )
     index.configs[GEMM_CONFIG] = Config(
         id=GEMM_CONFIG,
@@ -454,16 +456,29 @@ def test_models_list_presets_and_a_tree_is_named_by_its_axes(client: TestClient)
     [preset] = checkpoint["presets"]
     assert preset["id"] == PRESET
     assert preset["arch_name"] == "TP"
-    assert [m["missing"] for m in preset["members"]] == [{}, {"single_gemm": 1}]
+    # Described by its parameters: no member list.
+    assert "members" not in preset
+    assert preset["axes"] == [{"name": "tp_size", "values": [1, 2, 4]}]
+    assert preset["derived"] == {"tp": "tp_size"}
+    assert preset["constraints"] == ["tp <= 2"]
+    assert preset["configurations"] == 2
+    assert preset["predictable"] == 1
+    assert preset["default"] == {"tp_size": 1}
 
     tree = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 1}).json()
     assert tree["configs"][GEMM_CONFIG]["identity"] == GEMM_IDENTITY
     assert tree["configs"][GEMM_CONFIG]["missing"] == 0
     lacking = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 2}).json()
     assert lacking["configs"][GEMM_CONFIG]["missing"] == 1
-    bad = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 4})
-    assert bad.status_code == 400
-    assert bad.json()["detail"]["choices"] == [{"tp_size": 1}, {"tp_size": 2}]
+    assert lacking["missing"] == {"single_gemm": 1}
+    # A combination the constraints drop names them; a value off the axis names the axis.
+    dropped = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 4})
+    assert dropped.status_code == 400
+    assert "['tp <= 2']" in dropped.json()["detail"]["message"]
+    assert dropped.json()["detail"]["constraints"] == ["tp <= 2"]
+    off_axis = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 8})
+    assert off_axis.status_code == 400
+    assert "tp_size is one of ['1', '2', '4']" in off_axis.json()["detail"]["message"]
     assert client.get(f"{PREFIX}/models/Nope/dense/tree").status_code == 404
 
 

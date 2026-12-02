@@ -14,7 +14,7 @@ times the entry's.
 These are the model's own bytes, as the Models page's KV slider shows them.
 What an engine adds on top (vLLM's padded entries, block rounding, extra state
 copies) and how many requests fit a memory budget are a simulation member's
-(``/simulations/presets``), not this route's. A pipeline-parallel member's
+(``/simulations/presets/{checkpoint}/{name}``), not this route's. A pipeline-parallel member's
 layout spans its stages as one partition, so ``per_gpu`` spreads the layers
 evenly over them; with unequal stages the stage with the most layers holds
 more, as a sim member's ``kv_cache`` reports it for that stage.

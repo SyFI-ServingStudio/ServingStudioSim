@@ -13,7 +13,7 @@ description: >-
 A ServingStudio simulation replays a stream of requests through one deployment
 and reports what a client would see: time to first token (TTFT), time per
 output token (TPOT), end-to-end latency, and throughput. A deployment is one
-member of a sim preset: a checkpoint, a deployment shape (`unified` or `pd`),
+configuration of a sim preset: a checkpoint, a deployment shape (`unified` or `pd`),
 its pools of GPUs, the worker each pool runs (the scheduler: batching, chunked
 prefill, speculative decoding) and one value of each parameter the preset
 sweeps, such as `replicas` or `tp_size`. Every kernel time comes from
@@ -53,21 +53,47 @@ minute per client; a refused request does not count.
 
 ## 1. Find a deployment
 
-`/simulations/presets` lists every sim preset with its `axes` and `members`:
+`/simulations/presets` lists every sim preset, described by its parameters
+rather than member by member:
 
 ```bash
 curl -s "$API/simulations/presets" > presets.json
-jq -r '.presets[] | .id as $id | ([.pools[].gpu] | unique | join("+")) as $g | .members[]
-  | [$id, $g, (.params | tojson), .gpus, (.unavailable | keys | join(","))] | @tsv' presets.json
+jq -r '.presets[] | [.id, ([.pools[].gpu] | unique | join("+")), .configurations,
+  (.axes | map("\(.name)=\(.values | map(tostring) | join("|"))") | join(" ")),
+  (.constraints | join("; "))] | @tsv' presets.json
 ```
 
 A preset gives its `deployment`, its `pools` (per role, the arch preset, arch,
-GPU and worker type) and `captures`, the recorded workloads its members can
-replay. A capture's `routing` says how it routes experts (`popularity`,
-`corpus`, or null for a dense model, which can replay any published trace,
-including one recorded on another model). Each member gives:
+GPU and worker type), `captures` (the recorded workloads its configurations
+can replay) and the space of its configurations:
 
-- `params`: its axis values. A simulation names the member by these, exactly.
+- `axes`: each swept parameter and its `values`. An axis can carry `rows`,
+  what each of its values sets: `server: ep4_ctx128k` is `ep_size` 4 with
+  `max_model_len` 131072.
+- `derived`: names computed from the axes, `{name: expression}`, and
+  `constraints`: expressions every configuration satisfies. Expressions are
+  Python syntax over the axis names, a row's fields and the derived names
+  (`prefill_tp * prefill_replicas <= 8`). The configurations are every
+  combination of axis values the constraints keep; `configurations` counts
+  them.
+- `default`: the `params` of a configuration that runs the preset's first
+  capture, a good place to start.
+
+A capture's `routing` says how it routes experts (`popularity`, `corpus`, or
+null for a dense model, which can replay any published trace, including one
+recorded on another model).
+
+One configuration's details come from
+`GET /simulations/presets/{preset id}` with each axis in the query:
+
+```bash
+curl -s "$API/simulations/presets/Llama-3.1-8B/llama3_dense_tp_pd?prefill_tp=1&prefill_replicas=1&decode_tp=1&decode_replicas=4" | jq .
+```
+
+It answers:
+
+- `params`: its axis values. A simulation names the configuration by these,
+  exactly.
 - `gpus`: the GPUs it occupies, every pool and replica included.
 - `pools`: per role, `replicas`, the arch preset's `arch_params`,
   `max_model_len` (the longest request the pool serves; `arch_params` may leave
@@ -78,27 +104,20 @@ including one recorded on another model). Each member gives:
   concurrency" for one partition, `result.request_parts` what one request of
   `max_model_len` holds per part, and `layout` the arch's declared parts;
   bytes are over `attention_shards` GPUs.
-- `unavailable`: per capture, why the member cannot run it: `{"error": ...}`
-  when it does not build, `{"missing": {<kernel role>: <rows>}}` when
-  profile.db lacks rows, or `{"misfit": {"reason", "max_model_len", ...}}`
-  when the capture's requests do not fit its pools' `max_model_len` (that
-  blocks a replay only; the capture still serves as routing). A member can run
-  a capture missing from this map.
-- `error`: why the member does not build, or null.
+- `unavailable`: per capture, why the configuration cannot run it:
+  `{"error": ...}` when it does not build, `{"missing": {<kernel role>:
+  <rows>}}` when profile.db lacks rows, or `{"misfit": {"reason",
+  "max_model_len", ...}}` when the capture's requests do not fit its pools'
+  `max_model_len` (that blocks a replay only; the capture still serves as
+  routing). A configuration can run a capture missing from this map.
+- `error`: why it does not build, or null.
 
-An axis can carry `rows`, what each of its values sets: `server: ep4_ctx128k`
-is `ep_size` 4 with `max_model_len` 131072. The members that can replay one
-capture:
-
-```bash
-jq '.presets[] | select(.id == "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_chunked_prefill")
-  | {deployment, pools, axes, captures}' presets.json
-jq -c '.presets[] | select(.id == "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_chunked_prefill")
-  | .members[] | select(.error == null and (.unavailable | has("diverse_100") | not)) | .params' presets.json
-```
+A combination that misses an axis, gives a value off an axis, or that the
+constraints drop answers 400 with `{message, axes, derived, constraints}`; the
+message names the axis or the constraints that refuse it.
 
 A worker of type `speculative` drafts `draft_tokens` per request per step; its
-member needs an `accept_rate` (step 2).
+configuration needs an `accept_rate` (step 2).
 
 ## 2. Choose the workload
 
@@ -109,7 +128,7 @@ describes the three sources:
 curl -s "$API/workloads" | jq '.sources | map_values(.summary)'
 ```
 
-**Routing.** An MoE model's experts are routed as one of the member's captures
+**Routing.** An MoE model's experts are routed as one of the configuration's captures
 routes them, whatever the source: `workload.capture` names the capture, the
 preset's first by default. The service never falls back to a synthetic
 routing, and the answer states the routing it used (step 4). A dense model
@@ -120,7 +139,7 @@ capture's recorded trace, and its routing is the capture's own. Each capture's
 `facts` say what it holds: `requests`, mean `prompt_tokens` and
 `output_tokens`, `rate`, its recorded requests per second, and
 `input_file_tags`. A capture tagged `speculative` carries the acceptance it
-recorded, per request, so a speculative member needs no `accept_rate` on it.
+recorded, per request, so a speculative configuration needs no `accept_rate` on it.
 A capture whose `rate` is null had every request arrive at once; it takes a
 concurrency, not a rate:
 
@@ -192,7 +211,7 @@ cannot; the answer gives `workload_id`, the `input_file_format` and
 expires. An upload
 tagged `speculative` carries each request's acceptance in its `accept_rate`
 column (one probability, or a JSON list of `draft_tokens` of them); a
-speculative member then takes no `accept_rate` in the simulation.
+speculative configuration then takes no `accept_rate` in the simulation.
 
 **Knobs for every source.** Every request of the source runs.
 
@@ -208,8 +227,9 @@ speculative member then takes no `accept_rate` in the simulation.
 
 ## 3. Start the simulation
 
-Post the preset id, the member's `params`, and the workload. Each `params`
-value must equal the member's value; a number given as a string also matches.
+Post the preset id, the configuration's `params`, and the workload. Each
+`params` value must equal one of its axis's values; a number given as a string
+also matches.
 
 ```bash
 SIM=$(curl -s -X POST "$API/simulate" -H 'content-type: application/json' -d '{
@@ -228,7 +248,7 @@ The answer is 202 with `simulation_id`, `status` (`queued`) and `routing`:
 `capture` (null for a dense model) and `label`, such as "requests from your
 workload, routing from capture c32_long".
 
-A speculative member, with one acceptance per draft position:
+A speculative configuration, with one acceptance per draft position:
 
 ```json
 {"preset": "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dsa_moe_speculative",
@@ -241,10 +261,10 @@ The request is checked before it queues:
 
 | Status | Cause | `detail` |
 | --- | --- | --- |
-| 400 | `params` miss an axis, name an unknown one, or match no member | `{message, choices}`; `choices` lists every member's `params` |
-| 400 | A bad workload: an unknown capture or upload, a generator argument tracegen rejects, a trace the simulator cannot read, more than 2000 requests, a request longer than a pool's `max_model_len` (prefix + input + output; a capture's own requests included, which `/simulations/presets` lists as its `misfit`), a missing or wrong `accept_rate` (both the request's and an upload's column, or a list that is not `draft_tokens` long) | the reason, naming the request or argument; for a request too long, `{message, too_long: {pool, max_model_len, requests, total}}`, `pool` naming the pool whose limit it broke |
+| 400 | `params` miss an axis, name an unknown one, give a value off an axis, or a combination the constraints drop | `{message, axes, derived, constraints}`; the message names the axis or the constraints |
+| 400 | A bad workload: an unknown capture or upload, a generator argument tracegen rejects, a trace the simulator cannot read, more than 2000 requests, a request longer than a pool's `max_model_len` (prefix + input + output; a capture's own requests included, which the configuration's `unavailable` gives as its `misfit`), a missing or wrong `accept_rate` (both the request's and an upload's column, or a list that is not `draft_tokens` long) | the reason, naming the request or argument; for a request too long, `{message, too_long: {pool, max_model_len, requests, total}}`, `pool` naming the pool whose limit it broke |
 | 404 | Unknown preset id | `no public preset '...'` |
-| 409 | The member does not build or lacks profile.db rows for that capture | the reason; pick another member or capture |
+| 409 | The configuration does not build or lacks profile.db rows for that capture | the reason; pick another configuration or capture |
 | 413 | An upload over `max_bytes` | the limit |
 | 429 | The client's rate limit (`Retry-After` header) or 32 simulations already waiting | the limit |
 
@@ -302,7 +322,7 @@ admission and, for speculative workers, drafting with acceptance drawn from
 not a model of real traffic; it tells how the deployment responds to the shape
 you asked for, so say which shape you simulated.
 
-When you answer, name the preset, the member's `params`, the GPUs, the
+When you answer, name the preset, the configuration's `params`, the GPUs, the
 workload (its source, the generator arguments or upload, its request count,
 the `load`, `accept_rate`), the
 `routing.label`, and the numbers from `summary` you quote, with `requests`
