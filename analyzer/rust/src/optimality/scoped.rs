@@ -197,6 +197,8 @@ struct ScopeFoldPlans {
     bandwidth_gbps_by_worker: HashMap<WorkerKey, f64>,
     grid_peaks_source: String,
     achievable_peaks_sources: BTreeSet<String>,
+    /// Inputs a plan fell back on, as the whole-run ladder words them.
+    caveats: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -420,6 +422,7 @@ pub(crate) async fn compute_scoped(
             "batch_size_locked": lock_batch_size,
             "grid_peaks_source": plans.grid_peaks_source,
             "achievable_peaks_sources": plans.achievable_peaks_sources,
+            "caveats": plans.caveats,
             "communication_leaves": {
                 "leaves": measured.communication_leaves,
                 "definition": "selected leaves the whole-run ladder classifies as communication; their resource is the network: each rung limits their bytes (moved per GPU) by a link rate, R4a/R4b at the kind's best measured bus bandwidth and R5 at the one-way interconnect, and R6/R7 count them as unnecessary work"
@@ -1051,6 +1054,7 @@ fn build_scope_fold_plans(
         bandwidth_gbps_by_worker: HashMap::new(),
         grid_peaks_source: grid_peak_catalog.source.clone(),
         achievable_peaks_sources: BTreeSet::new(),
+        caveats: Vec::new(),
     };
     let workers = selection
         .occurrences
@@ -1062,6 +1066,13 @@ fn build_scope_fold_plans(
             continue;
         };
         let hardware_ref = hardware.by_worker.get(&worker).and_then(Option::as_ref);
+        if hardware_ref.is_none() {
+            let (pool_tag, worker_id) = &worker;
+            plans.caveats.push(format!(
+                "no gpu/spec.json entry for worker {pool_tag}/{worker_id}'s GPU; R3 defaults \
+                 to its bandwidth basis and R5 hardware limit collapses onto R4b — add an alias"
+            ));
+        }
         let gpu_spec = hardware_ref.map(|value| value.spec).unwrap_or_default();
         let gpu_name = hardware_ref
             .map(|value| value.requested_name.clone())
@@ -1622,6 +1633,23 @@ mod tests {
         assert_eq!(occurrence.ancestor_scale, 1.0);
         let slots = selected_leaf_slots(&sample_manifest(), occurrence.node_idx);
         assert_eq!(slots, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_worker_without_a_gpu_spec_is_a_caveat() {
+        let manifests = BTreeMap::from([(("predict".to_owned(), 0), sample_doc())]);
+        let selector = Selector::parse(Some("iter/1"), None).unwrap();
+        let selection = resolve_selection(&selector, &manifests).unwrap();
+        let hardware = HardwareInputs {
+            by_worker: HashMap::from([(("predict".to_owned(), 0), None)]),
+            gpu_counts: HashMap::new(),
+            defaulted_gpu_count: false,
+            params: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let plans = build_scope_fold_plans(dir.path(), &selection, &manifests, &hardware);
+        assert_eq!(plans.caveats.len(), 1);
+        assert!(plans.caveats[0].contains("no gpu/spec.json entry for worker predict/0"));
     }
 
     /// The whole-run fold plan of `manifest` on the test GPU with the given grid
