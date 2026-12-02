@@ -51,7 +51,8 @@ The cases file is a top-level JSON array:
   (each request `[average_decode_length, draft_tokens + 1]`).
 - `ffn`: each case contains `tokens_per_group`, one value per expected DP group.
 
-Do not mix exact decode lengths with the average-length shorthand. The number of
+Do not mix exact decode lengths with the average-length shorthand. A group holds
+at most 65536 decode requests in either form (`MAX_DECODE_REQUESTS`). The number of
 groups must match the selected architecture; use the validation error rather
 than guessing the parallel degree.
 

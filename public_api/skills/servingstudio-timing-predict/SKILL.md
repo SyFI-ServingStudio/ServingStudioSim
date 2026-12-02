@@ -182,6 +182,7 @@ from the tree rather than deriving them from parallel sizes.
 | `attn` | `{"groups": [...]}` | as for `iter` |
 | `ffn` | `{"tokens_per_group": [n, ...]}` | one token count per group |
 
+A group holds at most 65536 decode requests, by list or by `decode_count`.
 A prefill pair is the tokens already in the KV cache and the tokens this
 iteration computes; `[0, 2048]` is a fresh 2048-token prompt. A decode KV
 length is the context the new token attends to. A group may hold only
@@ -314,7 +315,7 @@ Errors carry `detail`:
 | Status | Cause | `detail` |
 | --- | --- | --- |
 | 400 | `params` miss an axis, name an unknown one, give a value off an axis, or a combination the constraints drop | `{message, axes, derived, constraints}`; the message names the axis or the constraints |
-| 400 | Bad cases: empty, more than 64, wrong group count, unknown field, a length past `max_model_len`, a wrong query width | the simulator's message, naming the case; for a length past `max_model_len`, `{message, too_long: {max_model_len, pool: null, requests: null, total: null}}` |
+| 400 | Bad cases: empty, more than 64, more than 65536 decode requests in a group, wrong group count, unknown field, a length past `max_model_len`, a wrong query width | the simulator's message, naming the case; for a length past `max_model_len`, `{message, too_long: {max_model_len, pool: null, requests: null, total: null}}` |
 | 404 | Unknown preset id | `no public preset '...'` |
 | 409 | The member does not build, lacks profile.db rows, or a case needs a row nobody measured | the build error or the missing rows; the service never profiles, so report it and pick another member or shape |
 

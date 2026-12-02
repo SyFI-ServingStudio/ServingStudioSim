@@ -42,6 +42,10 @@ from profiling.gpu_policy import GPU_DISABLED_MARKER
 from public_api.deployments import Member
 
 MAX_CASES = 64
+# The simulator's `MAX_DECODE_REQUESTS` (simulator/src/timing_predict.rs): the
+# most decode requests one group holds. Checked here too, so a huge
+# `decode_count` is refused before the binary starts.
+MAX_DECODE_REQUESTS = 65_536
 # A drafting member's default share of drafted tokens a verify step accepts.
 DEFAULT_ACCEPTED_DRAFT_FRACTION = 0.5
 
@@ -208,6 +212,27 @@ def speculative(draft_tokens: int, fraction: float, iteration_ms: float | None) 
     }
 
 
+def _check_decode_requests(cases: list) -> None:
+    """Refuse a group of more than :data:`MAX_DECODE_REQUESTS` decode requests,
+    by ``decode_count`` or by list. Other malformed input is the simulator's to
+    refuse."""
+    for index, case in enumerate(cases):
+        groups = case.get("groups") if isinstance(case, dict) else None
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            count = group.get("decode_count")
+            sizes = [count] if isinstance(count, int) and not isinstance(count, bool) else []
+            for name in ("decode_kv_lens", "decode_requests"):
+                if isinstance(group.get(name), list):
+                    sizes.append(len(group[name]))
+            if any(size > MAX_DECODE_REQUESTS for size in sizes):
+                raise BadCases(
+                    f"case {index}: {max(sizes)} decode requests in one group; "
+                    f"at most {MAX_DECODE_REQUESTS}"
+                )
+
+
 def _has_decode(case: Any) -> bool:
     """Whether a ``speculative_iter`` case has a decode request in any group."""
     groups = case.get("groups", []) if isinstance(case, dict) else []
@@ -255,6 +280,7 @@ def predict(
         raise BadCases("cases must be a non-empty list")
     if len(cases) > MAX_CASES:
         raise BadCases(f"at most {MAX_CASES} cases per request")
+    _check_decode_requests(cases)
     with tempfile.TemporaryDirectory(prefix="public-predict-") as directory:
         scratch = Path(directory)
         log_dir = runs_dir / uuid.uuid4().hex if analyze else scratch / "out"

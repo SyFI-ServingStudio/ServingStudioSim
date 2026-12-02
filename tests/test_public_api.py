@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
@@ -663,6 +664,34 @@ def test_get_predict_costs_one_case_and_names_the_post_it_equals(
     post = {"preset": PRESET, "params": {"tp_size": 1}, "cases": [case]}
     assert client.post(f"{PREFIX}/predict", json=post).status_code == 200
     assert client.get(f"{PREFIX}/predict", params={**query, "decode_count": "9"}).status_code == 429
+
+
+def test_a_huge_decode_count_is_refused_before_the_simulator_runs(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_one(*args, **kwargs):
+        raise AssertionError("the simulator ran")
+
+    monkeypatch.setattr(predict.launcher, "run_one", run_one)
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    query = {"preset": PRESET, "tp_size": "1", "average_decode_length": "1024"}
+    for count in ("4294967295", str(predict.MAX_DECODE_REQUESTS + 1)):
+        answer = client.get(f"{PREFIX}/predict", params={**query, "decode_count": count})
+        assert answer.status_code == 400
+        assert f"at most {predict.MAX_DECODE_REQUESTS}" in answer.json()["detail"]
+    listed = [{"groups": [{"decode_kv_lens": [8] * (predict.MAX_DECODE_REQUESTS + 1)}] * 2}]
+    answer = client.post(
+        f"{PREFIX}/predict", json={"preset": PRESET, "params": {"tp_size": 1}, "cases": listed}
+    )
+    assert answer.status_code == 400
+
+
+def test_the_decode_request_bound_is_the_simulators() -> None:
+    source = (Path(__file__).parents[1] / "simulator/src/timing_predict.rs").read_text()
+    (bound,) = re.findall(r"pub const MAX_DECODE_REQUESTS: u32 = ([\d_]+);", source)
+    assert int(bound) == predict.MAX_DECODE_REQUESTS
 
 
 def test_tokens_per_step_counts_the_accepted_drafts_and_the_sampled_token() -> None:
