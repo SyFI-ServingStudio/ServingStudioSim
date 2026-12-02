@@ -39,10 +39,9 @@ const WAVE_KNOTS: u32 = 8;
 /// prompts.
 const TILE_TAIL: [u32; 3] = [64, 96, 128];
 const SEQ_KNOTS: [u32; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 32, 64];
+/// Cached-prefix knots; the time is linear in the prefix between them, and the
+/// cache extends that line past the last one.
 const PREFIX_KNOTS: [u32; 6] = [0, 512, 2048, 8192, 32768, 131072];
-const PREFIX_KNOTS_GLOBAL: [u32; 9] = [
-    0, 512, 2048, 8192, 32768, 131072, 262144, 524288, 1048576,
-];
 /// Profiling cap on one batch's KV bytes (the runner's `_MAX_KV_BYTES`).
 const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
 
@@ -170,15 +169,10 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
             config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
             "num_qo_heads must be a multiple of num_kv_heads"
         );
-        let prefix_axis = if config.sliding_window.is_none() {
-            Axis::values(PREFIX_KNOTS_GLOBAL)
-        } else {
-            Axis::values(PREFIX_KNOTS)
-        };
         SweepGrid::new(vec![
             Axis::values(SEQ_KNOTS),
             config.tile_axis(),
-            prefix_axis,
+            Axis::values(PREFIX_KNOTS),
         ])
     }
 

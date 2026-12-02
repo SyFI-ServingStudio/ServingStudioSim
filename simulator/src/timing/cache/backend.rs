@@ -47,24 +47,31 @@ impl BackendCache {
             .all(|(&x, &(lo, hi))| (lo..=hi).contains(&x))
     }
 
-    /// The answer past the grid that holds the nearest grid point's bandwidth:
-    /// clamp `sweep` into the grid, read that point, and scale all its metrics
-    /// by the input's logical `bytes` over the point's own, so the input runs
-    /// at the edge's bandwidth. Flagged `EXTRAPOLATED`. Falls back to the
-    /// cache's own extrapolation when the edge reports no bytes.
-    pub(crate) fn eval_at_edge_bandwidth(&self, sweep: &[f64], bytes: f64) -> LeafMetrics {
+    /// The answer past the grid that is the nearest grid point's: clamp
+    /// `sweep` into the grid and read that point. Flagged `EXTRAPOLATED`.
+    pub(crate) fn eval_at_edge(&self, sweep: &[f64]) -> LeafMetrics {
         let clamped: Vec<f64> = sweep
             .iter()
             .zip(&self.bounds)
             .map(|(&x, &(lo, hi))| x.clamp(lo, hi))
             .collect();
         let mut edge = self.cache.eval(&clamped);
+        edge.coverage |= CoverageFlags::EXTRAPOLATED;
+        edge
+    }
+
+    /// The answer past the grid that holds the nearest grid point's bandwidth:
+    /// clamp `sweep` into the grid, read that point, and scale all its metrics
+    /// by the input's logical `bytes` over the point's own, so the input runs
+    /// at the edge's bandwidth. Flagged `EXTRAPOLATED`. Falls back to the
+    /// cache's own extrapolation when the edge reports no bytes.
+    pub(crate) fn eval_at_edge_bandwidth(&self, sweep: &[f64], bytes: f64) -> LeafMetrics {
+        let mut edge = self.eval_at_edge(sweep);
         let edge_bytes = f64::from(edge.m.bytes);
         if !(edge_bytes > 0.0 && edge_bytes.is_finite() && bytes.is_finite() && bytes >= 0.0) {
             return self.cache.eval(sweep);
         }
         edge.m.scale((bytes / edge_bytes) as f32);
-        edge.coverage |= CoverageFlags::EXTRAPOLATED;
         edge
     }
 

@@ -193,6 +193,9 @@ pub trait KernelSpec: 'static {
 pub enum OffGrid<I> {
     /// Extend the cache's interpolant.
     Cache,
+    /// The nearest grid point's metrics. A spec picks it where its kernel's
+    /// time measured flat past that edge (launch-bound small shapes).
+    Edge,
     /// Hold the nearest grid point's achieved bandwidth, given the input's
     /// logical bytes. The bytes must be counted the way the profiler counts
     /// them for that backend, since the grid point's bandwidth comes from the
@@ -406,6 +409,7 @@ impl<S: KernelSpec> Kernel<S> {
         }
         match S::off_grid(&self.config, input, self.config.backends()[index]) {
             OffGrid::Cache => backend_cache.eval(coords),
+            OffGrid::Edge => backend_cache.eval_at_edge(coords),
             OffGrid::Bandwidth(bytes) => backend_cache.eval_at_edge_bandwidth(coords, bytes),
             OffGrid::Launches(launches) => {
                 let mut total = LeafMetrics::ZERO;

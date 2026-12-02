@@ -32,14 +32,9 @@ use crate::timing::{Coords, Dim, KernelConfig, SweepCoords};
 const MAX_HEADS_PER_CTA: u32 = 8;
 /// Batch knots past the split edges: the largest decode batches a step sees.
 const BATCH_TAIL: [u32; 9] = [16, 24, 32, 48, 64, 96, 128, 192, 256];
-/// Longest-context knots; the split is linear in the context between them.
-/// Extended to 1M (`1048576`) for full-causal global attention so long-context
-/// traces never extrapolate; sliding-window configs keep the `<= 131072` prefix
-/// to preserve existing DB rows without profiling unreachable 1M SWA points.
+/// Longest-context knots; the split is linear in the context between them,
+/// and the cache extends that line past the last one.
 const CONTEXT_KNOTS: [u32; 8] = [1, 256, 1024, 4096, 16384, 32768, 65536, 131072];
-const CONTEXT_KNOTS_GLOBAL: [u32; 11] = [
-    1, 256, 1024, 4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
-];
 const FILL_KNOTS: [f64; 4] = [0.0, 0.25, 0.5, 1.0];
 /// Profiling cap on one batch's KV bytes (the runner's `_MAX_KV_BYTES`).
 const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
@@ -89,11 +84,7 @@ impl PagedAttnBatchDecodeKernelConfig {
     /// otherwise raised to at least `q_len` so every cell satisfies
     /// `max_kv_len >= q_len`.
     fn context_axis(&self) -> Vec<f64> {
-        let base: &[u32] = if self.sliding_window.is_none() {
-            &CONTEXT_KNOTS_GLOBAL
-        } else {
-            &CONTEXT_KNOTS
-        };
+        let base: &[u32] = &CONTEXT_KNOTS;
         let q = self.effective_q_len();
         if q == 1 {
             return Axis::values(base.iter().copied());
@@ -416,7 +407,8 @@ mod tests {
         };
         assert!(PagedAttnBatchDecodeSpec::validate_config(&swa_spec).is_ok());
         let grid = PagedAttnBatchDecodeSpec::sweep_grid(&swa_spec);
-        let payloads = PagedAttnBatchDecodeSpec::enumerate(&swa_spec, &grid, "flashinfer_trtllm_gen");
+        let payloads =
+            PagedAttnBatchDecodeSpec::enumerate(&swa_spec, &grid, "flashinfer_trtllm_gen");
         let fields = payloads[0].fields();
         assert_eq!(fields.len(), 12);
         assert_eq!(fields.get("q_dtype"), Some(&Value::from("bf16")));
