@@ -85,6 +85,7 @@ DOC = KernelDoc(
     ),
     # Neither measured backend has a separate PyTorch reference module.
     reference=None,
+    routed_experts=True,
 )
 
 
