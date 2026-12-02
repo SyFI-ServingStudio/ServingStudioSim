@@ -43,6 +43,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork, ep_exchange_bytes, mxfp8_row_bytes
 
 KIND = "mega_moe_relu2_postnorm"
 
@@ -142,6 +143,23 @@ DOC = KernelDoc(
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",
     fuses_communication=True,
 )
+
+
+def work(args: MegaMoeRelu2PostnormArgs) -> KernelWork:
+    """The bytes the busiest GPU sends over NVLink: MXFP8 rows dispatched to
+    the expert GPUs and bf16 results combined back. The row's own FLOP/s and
+    HBM GB/s already give the local work."""
+
+    return KernelWork(
+        network_bytes=ep_exchange_bytes(
+            args.per_slot_rows,
+            args.ep_size,
+            args.num_tokens,
+            args.top_k,
+            dispatch_bytes_per_row=mxfp8_row_bytes(args.hidden_size),
+            combine_bytes_per_row=2.0 * args.hidden_size,
+        )
+    )
 
 
 register(

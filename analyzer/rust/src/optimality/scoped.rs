@@ -32,9 +32,9 @@ use super::floors::{self, SemanticWork};
 use super::fold;
 use super::grid_peaks;
 use super::pipeline;
-use super::FOLD_RUNGS;
 use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
+use super::{FOLD_RUNGS, UNLOCKED_ITERATION_REPLICATION_FACTOR};
 
 type WorkerKey = (String, u16);
 type OccurrenceKey = (String, u16, String);
@@ -330,8 +330,15 @@ pub(crate) async fn compute_scoped(
     let mut omitted_rungs = Vec::new();
     let fused_communication = fused_communication_leaves(&selection, &manifests);
 
-    let semantic_result =
-        compute_semantic_floors(ctx, log_dir, &selection, &manifests, &hardware).await;
+    let semantic_result = compute_semantic_floors(
+        ctx,
+        log_dir,
+        &selection,
+        &manifests,
+        &hardware,
+        lock_batch_size,
+    )
+    .await;
     let semantic_provenance;
     match semantic_result {
         // R6/R7 need no weight here: `compute_saturated_run_labels` already scaled
@@ -1098,7 +1105,7 @@ fn ladder_definitions(lock_batch_size: bool) -> [(&'static str, String); LADDER_
 
 /// Selected leaves whose kernel kind fuses communication into compute, as the
 /// kind's DOC declares it (`KernelDoc.fuses_communication`). They stay local
-/// kernels in every rung, so their gap includes the network time they carry.
+/// kernels in every rung, bounded below by their network bytes at the link.
 fn fused_communication_leaves(
     selection: &Selection,
     manifests: &BTreeMap<WorkerKey, ManifestDoc>,
@@ -1125,7 +1132,7 @@ fn fused_communication_leaves(
     json!({
         "status": "declared",
         "leaves": leaves,
-        "definition": "selected leaves whose kernel kind moves data between GPUs inside a compute launch (KernelDoc.fuses_communication); every rung keeps them local, so their gap includes that network time"
+        "definition": "selected leaves whose kernel kind moves data between GPUs inside a compute launch (KernelDoc.fuses_communication); every rung keeps them local: each limit is their FLOPs or HBM bytes at that rate, never below their network bytes at the one-way interconnect"
     })
 }
 
@@ -1182,6 +1189,7 @@ async fn compute_semantic_floors(
     selection: &Selection,
     manifests: &BTreeMap<WorkerKey, ManifestDoc>,
     hardware: &HardwareInputs,
+    lock_batch_size: bool,
 ) -> Result<SemanticFloors> {
     let params = hardware
         .params
@@ -1189,7 +1197,14 @@ async fn compute_semantic_floors(
         .context("raw/params.json is required to prove semantic model.work scope")?;
     let root = repo_root().context("repository root is required for location maps")?;
     let maps = load_location_maps(&root)?;
-    let labels = floors::compute_saturated_run_labels(ctx, log_dir, 1).await?;
+    // Unlocked rungs R3..R5 assume a saturated batch, so R6/R7 label the same
+    // replicated workload the run-level unlocked ladder does (weight reads amortised).
+    let replication_factor = if lock_batch_size {
+        1
+    } else {
+        UNLOCKED_ITERATION_REPLICATION_FACTOR
+    };
+    let labels = floors::compute_saturated_run_labels(ctx, log_dir, replication_factor).await?;
     // A pipeline stage's label is its own share of the model, mapped through its
     // part of the whole-pipeline map.
     let stages = pipeline::pipeline_stages(manifests)?;
@@ -1197,7 +1212,7 @@ async fn compute_semantic_floors(
     let mut mapping_ids = BTreeSet::new();
     let mut semantic_names = BTreeSet::new();
     let mut common_hardware: Option<(String, String, String, GpuSpec)> = None;
-    let mut total_flops = 0.0;
+    let mut total_compute_s = 0.0;
     let mut total_bytes = 0.0;
     let mut segmented_gpu_s = 0.0;
 
@@ -1262,18 +1277,14 @@ async fn compute_semantic_floors(
             .labels
             .first()
             .context("model.work returned no worker label")?;
-        let peak_tflops = hardware_ref.spec.peak_tflops(&pool_spec.dtype);
-        let bandwidth_gbps = hardware_ref.spec.mem_bandwidth_gbps;
-        if peak_tflops <= 0.0 || bandwidth_gbps <= 0.0 {
-            bail!("selected semantic scope has no positive hardware peak or bandwidth");
-        }
-        let (occurrence_segmented_gpu_s, _) = semantic_floor_values(
+        let (occurrence_segmented_gpu_s, occurrence_compute_s, _) = semantic_floor_values(
             &label.label.segments,
             &selected,
             hardware_ref.spec,
             &pool_spec.dtype,
         )?;
         segmented_gpu_s += occurrence_segmented_gpu_s;
+        total_compute_s += occurrence_compute_s;
         for semantic in selected {
             semantic_names.insert(semantic.clone());
             let matching = label
@@ -1294,17 +1305,16 @@ async fn compute_semantic_floors(
             {
                 bail!("model.work semantic segment {semantic:?} has invalid work");
             }
-            total_flops += segment.flops;
             total_bytes += segment.bytes;
         }
     }
-    let (_, dtype, _, spec) = common_hardware.context("selected semantic scope has no workers")?;
-    let peak_tflops = spec.peak_tflops(&dtype);
-    if peak_tflops <= 0.0 || spec.mem_bandwidth_gbps <= 0.0 {
+    let (_, _, _, spec) = common_hardware.context("selected semantic scope has no workers")?;
+    if spec.mem_bandwidth_gbps <= 0.0 {
         bail!("selected semantic scope has no positive fused hardware ceiling");
     }
-    let r7 =
-        (total_flops / (peak_tflops * 1e12)).max(total_bytes / (spec.mem_bandwidth_gbps * 1e9));
+    // One roofline over the scope: each row's FLOPs at its own dtype's peak,
+    // all bytes at HBM bandwidth.
+    let r7 = total_compute_s.max(total_bytes / (spec.mem_bandwidth_gbps * 1e9));
     Ok(SemanticFloors {
         r6_gpu_s: segmented_gpu_s,
         r7_gpu_s: r7,
@@ -1474,17 +1484,20 @@ fn report_slug(selector: &Selector, signature: &NodeSignature) -> String {
     format!("{}{}", slug.trim_matches('_'), suffix)
 }
 
+/// `(segmented R6, compute seconds, bytes)` of the selected semantics. Each row
+/// runs at the peak of its own `compute_dtype` (an MXFP4 MoE's FP8 experts
+/// beside its BF16 attention), like the whole-run ladder; `fallback_dtype`, the
+/// pool's model dtype, only covers rows from labelers that predate it.
 fn semantic_floor_values(
     segments: &[SemanticWork],
     selected: &BTreeSet<String>,
     spec: GpuSpec,
-    dtype: &str,
-) -> Result<(f64, f64)> {
-    let peak = spec.peak_tflops(dtype);
-    if peak <= 0.0 || spec.mem_bandwidth_gbps <= 0.0 {
-        bail!("semantic hardware spec has no positive compute peak or bandwidth");
+    fallback_dtype: &str,
+) -> Result<(f64, f64, f64)> {
+    if spec.mem_bandwidth_gbps <= 0.0 {
+        bail!("semantic hardware spec has no positive bandwidth");
     }
-    let mut flops = 0.0;
+    let mut compute_s = 0.0;
     let mut bytes = 0.0;
     let mut segmented = 0.0;
     for name in selected {
@@ -1497,20 +1510,24 @@ fn semantic_floor_values(
             [] => bail!("semantic segment {name:?} is missing"),
             _ => bail!("semantic segment {name:?} is ambiguous"),
         };
-        flops += segment.flops;
+        let dtype = segment.compute_dtype.as_deref().unwrap_or(fallback_dtype);
+        let peak = spec.peak_tflops(dtype);
+        if peak <= 0.0 {
+            bail!("semantic hardware spec has no positive {dtype} compute peak for {name:?}");
+        }
+        let segment_compute_s = segment.flops / (peak * 1e12);
+        compute_s += segment_compute_s;
         bytes += segment.bytes;
-        segmented +=
-            (segment.flops / (peak * 1e12)).max(segment.bytes / (spec.mem_bandwidth_gbps * 1e9));
+        segmented += segment_compute_s.max(segment.bytes / (spec.mem_bandwidth_gbps * 1e9));
     }
-    let fused = (flops / (peak * 1e12)).max(bytes / (spec.mem_bandwidth_gbps * 1e9));
-    Ok((segmented, fused))
+    Ok((segmented, compute_s, bytes))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::grid_peaks::GridPeakRates;
     use super::*;
     use crate::trace::manifest::LeafDesc;
-    use super::super::grid_peaks::GridPeakRates;
 
     fn sample_manifest() -> Manifest {
         Manifest {
@@ -1596,7 +1613,10 @@ mod tests {
 
     /// The whole-run fold plan of `manifest` on the test GPU with the given grid
     /// peaks; the tests fold it batch locked, so R3 = R2.
-    fn plan_with(manifest: Manifest, grid_peaks: &[(&str, Value, GridPeakRates)]) -> SectionFoldPlan {
+    fn plan_with(
+        manifest: Manifest,
+        grid_peaks: &[(&str, Value, GridPeakRates)],
+    ) -> SectionFoldPlan {
         let doc = ManifestDoc {
             sections: vec![ManifestSection {
                 section: "iter".to_owned(),
@@ -1678,6 +1698,40 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_leaf_is_local_work_bounded_below_by_its_network_bytes() {
+        // 1 TFLOP of bf16 GEMM (~1 ms at H200's peak) fused with a gather.
+        let fused = |network_bytes_per_flop: f64| {
+            let mut manifest = sample_manifest();
+            manifest.slots[2].kind = "fused_ag_gemm".to_owned();
+            manifest.slots[2].kernel_config = json!({"dtype": "bf16"});
+            let rates = GridPeakRates {
+                network_bytes_per_flop,
+                ..GridPeakRates::default()
+            };
+            let plan = plan_with(
+                manifest,
+                &[("fused_ag_gemm", json!({"dtype": "bf16"}), rates)],
+            );
+            let bandwidth = test_spec().mem_bandwidth_gbps;
+            fold::leaf_limits(&plan, 2, 10.0, 1e12, 1e9, bandwidth, true)
+        };
+        let spec = test_spec();
+        let compute_ms = 1e12 / spec.peak_tflops("bf16") / 1e9;
+        // 0.9 GB on the wire is 2 ms at the 450 GB/s one-way link: it binds.
+        let network_bound = fused(0.9e-3);
+        assert_close(network_bound.network_bytes, 0.9e9);
+        assert_close(network_bound.local_bytes, 1e9);
+        assert_close(network_bound.hardware_ms, 2.0);
+        assert_eq!(network_bound.bound, fold::LeafBound::Network);
+        // 9 MB is 0.02 ms: the local compute limit stands.
+        let compute_bound = fused(0.9e-5);
+        assert_close(compute_bound.hardware_ms, compute_ms);
+        assert_eq!(compute_bound.bound, fold::LeafBound::Compute);
+        // Without a ratio (any other local kind) there is no network floor.
+        assert_close(fused(0.0).network_bytes, 0.0);
+    }
+
+    #[test]
     fn scoped_uses_the_whole_run_communication_classifier() {
         // `all_reduce_fusion` was missing from scoped's former private list,
         // which charged its bus bytes to HBM as local work.
@@ -1712,11 +1766,35 @@ mod tests {
         }];
         let selected = BTreeSet::from(["q_norm".to_owned()]);
         let spec = test_spec();
-        let (segmented, fused) = semantic_floor_values(&segments, &selected, spec, "bf16").unwrap();
+        let (segmented, compute_s, bytes) =
+            semantic_floor_values(&segments, &selected, spec, "bf16").unwrap();
+        let fused = compute_s.max(bytes / (spec.mem_bandwidth_gbps * 1e9));
         assert!(segmented >= fused);
         let missing = BTreeSet::from(["k_norm".to_owned()]);
         let error = semantic_floor_values(&segments, &missing, spec, "bf16").unwrap_err();
         assert!(error.to_string().contains("missing"));
+    }
+
+    #[test]
+    fn each_semantic_row_runs_at_its_own_dtype_peak() {
+        // Catches an FP8 MoE row timed at the pool's BF16 peak, which put a
+        // scope's R6 above its R5.
+        let spec = test_spec();
+        let row = |dtype: Option<&str>| SemanticWork {
+            name: "experts".to_owned(),
+            flops: 1e12,
+            bytes: 0.0,
+            necessary_gpu_s: 0.0,
+            compute_dtype: dtype.map(str::to_owned),
+        };
+        let selected = BTreeSet::from(["experts".to_owned()]);
+        let (fp8, _, _) =
+            semantic_floor_values(&[row(Some("fp8"))], &selected, spec, "bf16").unwrap();
+        let (fallback, _, _) =
+            semantic_floor_values(&[row(None)], &selected, spec, "bf16").unwrap();
+        assert_close(fp8, 1.0 / spec.peak_tflops("fp8"));
+        assert_close(fallback, 1.0 / spec.peak_tflops("bf16"));
+        assert!(fp8 < fallback);
     }
 
     #[test]

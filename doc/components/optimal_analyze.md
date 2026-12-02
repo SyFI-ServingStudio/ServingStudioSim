@@ -154,11 +154,53 @@ atomics/index kernels that build the send layout, wrapped around a tiny
 metadata exchange. A new comm kind must be added to that list in the same change
 that introduces it.
 
+`sparse_mla_shard_q` is on the list too: each call is one Triton kernel that
+only stores query or output rows into the peers' symmetric-memory buffers
+between two barriers, with no arithmetic of its own.
+
+### Fused communication and compute leaves
+
 A kernel that fuses communication into compute (`fused_ag_gemm`,
-`cute_gemm_rs`, `mega_moe*`, …) stays a local leaf; its kind's DOC declares
-`fuses_communication`, and the scoped report lists such leaves. Their logged
-FLOPs and bytes are what the kernel reports, which for the GEMM+collective
-kinds is the wire traffic alone, so their R4a–R5 understate the local work.
+`cute_gemm_rs`, `mega_moe`, `mega_moe_relu2_postnorm`,
+`rs_sconv_ag_residual_rms_norm`, `moe_ep_quantize_and_all_gather`,
+`moe_alltoall_prepare`) stays a **local** leaf; its kind's DOC declares
+`fuses_communication`, and the scoped report lists such leaves. A profile row
+stores one metric family, so such a row holds only half its work: the fused
+GEMM + collective rows are communication rows (bus bandwidth only, no FLOPs),
+the mega-MoE rows are compute rows (no network bytes). Each such kind module
+therefore defines `work(args) -> KernelWork` (`profiling/db/work.py`), the
+missing half derived from the row's arguments:
+
+| Kind | Added from its arguments |
+|---|---|
+| `fused_ag_gemm` | FLOPs `2·m·n·k`; HBM bytes: gathered activations, weight and output once each |
+| `cute_gemm_rs` | FLOPs `2·m·n·k`; HBM bytes: activations, weight and this GPU's output shard |
+| `mega_moe`, `mega_moe_relu2_postnorm` | network bytes of the busiest GPU's busier direction: the remote `(ep−1)/ep` share of the MXFP8 rows dispatched to it (and of its own `num_tokens·top_k`) plus the bf16 results combined back |
+| `rs_sconv_ag_residual_rms_norm`, `moe_ep_quantize_and_all_gather`, `moe_alltoall_prepare` | HBM bytes of the local read / write (no FLOPs) |
+
+The simulator-facing `get_<kind>_times` facade turns each such row into
+`FusedMetrics` (FLOP/s, HBM GB/s and bus GB/s); the stored row is unchanged.
+The leaf then logs FLOPs and HBM bytes like any local kernel. Its network
+bytes ride through the fitted cache as one ratio per kernel config,
+`network_bytes_per_flop` (or `network_bytes_per_byte` for a kind without
+FLOPs): `Σ network / Σ FLOPs` over the profiled grid, exported by
+`kernel-query peak` into `raw/kernel_grid_peaks.json`. For the fused GEMMs it
+is exact (both scale with `m`); for a MoE layer it holds while routed rows
+scale with tokens. A sidecar without these fields is regenerated.
+
+Every rung of a fused leaf is its local limit at that rung's rate, never
+below its network bytes at the one-way interconnect, and capped by the rung
+above:
+
+```text
+network_l = FLOPs_l × network_bytes_per_flop + bytes_l × network_bytes_per_byte
+t_rung_l  = min(t_above_l, max(local_rung_l, network_l / (interconnect_bandwidth_GB/s / 2)))
+```
+
+The link floor uses the spec link at every rung: no sustained or burst link
+rate is measured apart from the fused kernel's compute. `kernel-limits`
+reports `network_bytes` for these leaves and `bound = network` where the
+floor binds at R5.
 
 R6 and R7 count communication as unnecessary work: an ideal single device moves
 nothing, so every communication leaf's R5 time sits in `excess_over_necessary`.
@@ -357,6 +399,15 @@ For a communication leaf:
 ```text
 t5_l = min(tB_l, bytes_l / (interconnect_bandwidth_GB/s / 2))
 ```
+
+A fused communication + compute leaf takes the larger of its local R5 and its
+network bytes at the one-way interconnect (see "Fused communication and compute
+leaves").
+
+The compute peak is the dtype of the kind's `#[compute_dtype]` field, except
+that a mixed-precision MMA runs at its wider operand's rate: when the config
+also names a wider `activation_dtype` (DeepGEMM's mega MoE: MXFP8 activations
+on MXFP4 weights, `kind::mxf8f6f4`), the peak is the FP8 one, not FP4.
 
 The dtype peak is selected from the leaf config (`dtype`, `q_dtype`,
 `input_dtype`, then `kv_dtype`; default `bf16`). Because the achievable rates

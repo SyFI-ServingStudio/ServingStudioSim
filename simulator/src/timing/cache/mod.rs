@@ -53,6 +53,14 @@ pub struct PeakRates {
     pub tflops: f64,
     pub gbps: f64,
     pub max_arithmetic_intensity_flops_per_byte: f64,
+    /// Network bytes per FLOP of a kind that fuses communication into compute
+    /// (`Σ network bytes / Σ FLOPs` over the profiled samples); `0` for every
+    /// other kind. Its leaves log FLOPs and HBM bytes like a local kernel, and
+    /// the optimality analyzer recovers their network bytes as FLOPs × this.
+    pub network_bytes_per_flop: f64,
+    /// The same per HBM byte, for a fused kind that does no FLOPs (a
+    /// reduce-scatter fused with a norm, a quantize fused with a gather).
+    pub network_bytes_per_byte: f64,
 }
 
 impl PeakRates {
@@ -65,6 +73,12 @@ impl PeakRates {
             max_arithmetic_intensity_flops_per_byte: self
                 .max_arithmetic_intensity_flops_per_byte
                 .max(other.max_arithmetic_intensity_flops_per_byte),
+            network_bytes_per_flop: self
+                .network_bytes_per_flop
+                .max(other.network_bytes_per_flop),
+            network_bytes_per_byte: self
+                .network_bytes_per_byte
+                .max(other.network_bytes_per_byte),
         }
     }
 }
