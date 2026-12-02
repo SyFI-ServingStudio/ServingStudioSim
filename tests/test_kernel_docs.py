@@ -143,4 +143,8 @@ def test_kind_vocabulary_names_every_kind_by_its_doc() -> None:
     assert sorted(vocabulary["kinds"]) == sorted(KINDS)
     for kind, entry in vocabulary["kinds"].items():
         doc = kernel_doc(kind)
-        assert entry == {"title": doc.title, "category": doc.category}
+        assert entry == {
+            "title": doc.title,
+            "category": doc.category,
+            "fuses_communication": doc.fuses_communication,
+        }

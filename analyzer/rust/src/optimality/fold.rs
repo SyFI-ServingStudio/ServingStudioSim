@@ -266,84 +266,15 @@ async fn accumulate_fold_query(
             leaf_rungs_by_slot.clear();
             leaf_rungs_by_slot.resize(num_slots, [0.0; 6]);
             for (slot, value_index) in (start..end).enumerate().take(num_slots) {
-                let observed_time_ms = times.value(value_index) as f64;
-                let leaf_flops = flops.value(value_index) as f64;
-                let leaf_bytes = bytes.value(value_index) as f64;
-                let is_communication = fold_plan.is_communication_by_slot[slot];
-                let uses_compute_throughput = if lock_batch_size {
-                    current_point_uses_compute_throughput(
-                        leaf_flops,
-                        leaf_bytes,
-                        is_communication,
-                        fold_plan.hardware_peak_tflops_by_slot[slot],
-                        hardware_bandwidth_gbps,
-                    )
-                } else {
-                    fold_plan.r3_uses_compute_throughput_by_slot[slot]
-                };
-                let per_config_best_ms = leaf_per_config_best_ms(
+                leaf_rungs_by_slot[slot] = leaf_rungs_ms(
+                    fold_plan,
+                    slot,
+                    times.value(value_index) as f64,
+                    flops.value(value_index) as f64,
+                    bytes.value(value_index) as f64,
+                    hardware_bandwidth_gbps,
                     lock_batch_size,
-                    observed_time_ms,
-                    leaf_flops,
-                    leaf_bytes,
-                    uses_compute_throughput,
-                    fold_plan.grid_peak_tflops_by_slot[slot],
-                    fold_plan.grid_peak_gbps_by_slot[slot],
                 );
-                // R4a, R4b and R5 reuse the basis R3 chose (or the locked
-                // current point): the same work at the sustained back-to-back
-                // GEMM / copy rate, at the best measured one, then at the spec
-                // peak. Each is bounded by the rung above it.
-                let sustained_limit_ms = if is_communication {
-                    0.0
-                } else {
-                    leaf_selected_throughput_ms(
-                        per_config_best_ms,
-                        leaf_flops,
-                        leaf_bytes,
-                        uses_compute_throughput,
-                        fold_plan.sustained_peak_tflops_by_slot[slot],
-                        fold_plan.sustained_peak_gbps_by_slot[slot],
-                    )
-                };
-                let achievable_limit_ms = if is_communication {
-                    0.0
-                } else {
-                    leaf_selected_throughput_ms(
-                        sustained_limit_ms,
-                        leaf_flops,
-                        leaf_bytes,
-                        uses_compute_throughput,
-                        fold_plan.achievable_peak_tflops_by_slot[slot],
-                        fold_plan.achievable_peak_gbps_by_slot[slot],
-                    )
-                };
-                let hardware_limit_ms = if is_communication {
-                    0.0
-                } else {
-                    leaf_selected_throughput_ms(
-                        achievable_limit_ms,
-                        leaf_flops,
-                        leaf_bytes,
-                        uses_compute_throughput,
-                        fold_plan.hardware_peak_tflops_by_slot[slot],
-                        hardware_bandwidth_gbps,
-                    )
-                };
-                // R2 real, R3 per-config-best, R4 drop-comm, R4a sustained,
-                // R4b achievable peak, R5 hardware.
-                leaf_rungs_by_slot[slot] = [
-                    observed_time_ms,
-                    per_config_best_ms,
-                    if is_communication {
-                        0.0
-                    } else {
-                        per_config_best_ms
-                    },
-                    sustained_limit_ms,
-                    achievable_limit_ms,
-                    hardware_limit_ms,
-                ];
             }
             let row_rungs_ms = balanced_fold.fold(
                 &fold_plan.manifest,
@@ -368,6 +299,95 @@ async fn accumulate_fold_query(
         }
     }
     Ok(sampled_rows)
+}
+
+/// One leaf's `[R2, R3, R4, R4a, R4b, R5]` (ms) for one row: the per-leaf
+/// substitution every rung folds. The whole-run, exact-iteration and scoped
+/// ladders all call this, so a rung means the same at every scope.
+pub(super) fn leaf_rungs_ms(
+    fold_plan: &SectionFoldPlan,
+    slot: usize,
+    observed_time_ms: f64,
+    leaf_flops: f64,
+    leaf_bytes: f64,
+    hardware_bandwidth_gbps: f64,
+    lock_batch_size: bool,
+) -> [f64; 6] {
+    let is_communication = fold_plan.is_communication_by_slot[slot];
+    let uses_compute_throughput = if lock_batch_size {
+        current_point_uses_compute_throughput(
+            leaf_flops,
+            leaf_bytes,
+            is_communication,
+            fold_plan.hardware_peak_tflops_by_slot[slot],
+            hardware_bandwidth_gbps,
+        )
+    } else {
+        fold_plan.r3_uses_compute_throughput_by_slot[slot]
+    };
+    let per_config_best_ms = leaf_per_config_best_ms(
+        lock_batch_size,
+        observed_time_ms,
+        leaf_flops,
+        leaf_bytes,
+        uses_compute_throughput,
+        fold_plan.grid_peak_tflops_by_slot[slot],
+        fold_plan.grid_peak_gbps_by_slot[slot],
+    );
+    // R4a, R4b and R5 reuse the basis R3 chose (or the locked
+    // current point): the same work at the sustained back-to-back
+    // GEMM / copy rate, at the best measured one, then at the spec
+    // peak. Each is bounded by the rung above it.
+    let sustained_limit_ms = if is_communication {
+        0.0
+    } else {
+        leaf_selected_throughput_ms(
+            per_config_best_ms,
+            leaf_flops,
+            leaf_bytes,
+            uses_compute_throughput,
+            fold_plan.sustained_peak_tflops_by_slot[slot],
+            fold_plan.sustained_peak_gbps_by_slot[slot],
+        )
+    };
+    let achievable_limit_ms = if is_communication {
+        0.0
+    } else {
+        leaf_selected_throughput_ms(
+            sustained_limit_ms,
+            leaf_flops,
+            leaf_bytes,
+            uses_compute_throughput,
+            fold_plan.achievable_peak_tflops_by_slot[slot],
+            fold_plan.achievable_peak_gbps_by_slot[slot],
+        )
+    };
+    let hardware_limit_ms = if is_communication {
+        0.0
+    } else {
+        leaf_selected_throughput_ms(
+            achievable_limit_ms,
+            leaf_flops,
+            leaf_bytes,
+            uses_compute_throughput,
+            fold_plan.hardware_peak_tflops_by_slot[slot],
+            hardware_bandwidth_gbps,
+        )
+    };
+    // R2 real, R3 per-config-best, R4 drop-comm, R4a sustained,
+    // R4b achievable peak, R5 hardware.
+    [
+        observed_time_ms,
+        per_config_best_ms,
+        if is_communication {
+            0.0
+        } else {
+            per_config_best_ms
+        },
+        sustained_limit_ms,
+        achievable_limit_ms,
+        hardware_limit_ms,
+    ]
 }
 
 fn sql_string_literal(value: &str) -> String {

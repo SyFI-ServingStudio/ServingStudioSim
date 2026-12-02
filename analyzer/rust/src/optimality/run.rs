@@ -12,7 +12,8 @@ use datafusion::prelude::SessionContext;
 use serde_json::{json, Value};
 
 use crate::io::{
-    read_cost_manifests, read_prediction_gpu, read_run_meta, read_worker_gpu_counts, SCHEMA_VERSION,
+    read_cost_manifests, read_prediction_gpu, read_run_meta, resolve_worker_gpu_counts,
+    SCHEMA_VERSION,
 };
 use crate::kernel_query::owning_repo_root;
 use crate::session::{register_cost_log, require_columns, COST_LOG_TABLE};
@@ -73,17 +74,9 @@ pub async fn run_optimality(
     // all, which collapses R5 onto R4 and leaves R6/R7 unattributed.
     let prediction_gpu = read_prediction_gpu(log_dir);
 
-    // G_worker from run_meta — READ, never inferred. Absent → single-GPU degrade.
-    let worker_gpu_counts = read_worker_gpu_counts(log_dir).or_else(|| {
-        // A prediction folds exactly one worker per pool, so its single
-        // `gpu_count` describes every worker the manifest names.
-        prediction_gpu.as_ref().map(|(gpu_count, _)| {
-            manifests_by_worker
-                .keys()
-                .map(|(pool_tag, worker_id)| (pool_tag.clone(), *worker_id, *gpu_count))
-                .collect()
-        })
-    });
+    // G_worker from run_meta or prediction.meta — READ, never inferred. Absent →
+    // single-GPU degrade.
+    let worker_gpu_counts = resolve_worker_gpu_counts(log_dir, manifests_by_worker.keys());
     let has_worker_gpu_counts = worker_gpu_counts.is_some();
     if !has_worker_gpu_counts {
         caveats.push(

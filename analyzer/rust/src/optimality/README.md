@@ -159,18 +159,29 @@ to the same node. No-match and ambiguous selectors are errors.
 
 The command recursively includes every descendant leaf, including leaves below
 `Scale` nodes, and writes only
-`reports/optimality_scoped_<slug>.json`. The report contains `selection`,
-`rungs`, `omitted_rungs`, and `provenance`. `rungs` can contain only the
-subtree-defined values `r0_measured`, `r5_hardware_limit`,
-`r6_segmented_necessary`, and `r7_scope_fused_necessary`, all in GPU·seconds.
-`r0_measured` is the CostTree wall fold of the selected node times its
-physical-GPU count. R5 is the balanced leaf fold of
-`max(FLOPs / hardware TFLOP/s, bytes / HBM GB/s)`; communication leaves make
-R5 undefined. R6 and R7 require an exact semantic location map plus a
-reconciling `model.work` label for every selected worker. Cluster-level values
-such as idle, imbalance, communication, balanced, busy, and ignore-network are
-omitted with machine-readable `{rung, reason}` entries rather than being
-reported under a subtree label.
+`reports/optimality_scoped_<slug>.json` (`--batch-locked`, or `mode=batch_locked`
+on the service routes, selects the locked ladder). The report contains
+`selection`, `rungs`, `omitted_rungs`, and `provenance`. `rungs` is the
+whole-run ladder for the subtree, all in GPU·seconds: `r0_measured` (the
+selected node's CostTree wall fold times its physical-GPU count, read from
+`run_meta.json` workers or a prediction's `prediction.meta.json` `gpu_count`),
+`r1_busy` (= R0: a subtree runs inside one iteration, so it holds no scheduler
+idle), then `r2_balanced`, `r3_per_config_best`, `r4_ignore_network`,
+`r4a_sustained_limit`, `r4b_achievable_limit` and `r5_hardware_limit`, which
+are the whole-run per-leaf substitution (`fold::leaf_rungs_ms`) folded from the
+selected node with the same `BalancedFold`, so a rung means the same at every
+scope. Communication leaves (`prepare::is_communication_kind`, the one list)
+count as zero from R4 down: R3 - R4 is the scope's communication and R5 is a
+network-free bound. Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
+locked R3 = R2. `r6_segmented_necessary` and `r7_scope_fused_necessary` require
+an exact semantic location map plus a reconciling `model.work` label for every
+selected worker; a location map lists only non-communication leaves, so
+semantic selection skips communication. When they cannot be established they
+appear in `omitted_rungs` with the reason. `provenance.communication_leaves`
+lists the zeroed leaves, and `provenance.fused_communication_leaves` lists the
+selected leaves whose kind's DOC declares `fuses_communication` (a GEMM fused
+with an all-gather, a MoE layer that dispatches its own tokens): they stay local
+kernels, so their gap includes the network time they carry.
 
 ## Cost model notes
 

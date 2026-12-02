@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use datafusion::prelude::SessionContext;
@@ -18,7 +17,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::io::{
-    read_cost_manifests, read_run_meta, read_worker_gpu_counts, report_path, write_json,
+    read_cost_manifests, read_run_meta, report_path, resolve_worker_gpu_counts, write_json,
     SCHEMA_VERSION,
 };
 use crate::kernel_query::repo_root;
@@ -27,9 +26,13 @@ use crate::trace::manifest::{
     node_time, BalancedFold, FlatCostNode, Manifest, ManifestDoc, ManifestSection,
 };
 
+use super::achievable;
 use super::compute_dtype::ComputeDtypeFields;
 use super::floors::{self, SemanticWork};
+use super::fold;
+use super::grid_peaks;
 use super::pipeline;
+use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
 
 type WorkerKey = (String, u16);
@@ -108,18 +111,11 @@ struct ScopeRow {
     slot_bytes: Vec<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct RowRungs {
-    r0_gpu_s: f64,
-    r5_gpu_s: Option<f64>,
-}
-
 #[derive(Clone, Debug)]
 struct HardwareRef {
     requested_name: String,
     canonical_name: String,
     spec: GpuSpec,
-    compute_dtypes: Arc<ComputeDtypeFields>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,13 +173,26 @@ struct LocationRule {
     semantics: Vec<String>,
 }
 
+/// `[R0, R1, R2, R3, R4, R4a, R4b, R5]`, the whole-run ladder's rungs.
+const LADDER_RUNGS: usize = 8;
+
 #[derive(Clone, Debug, Default)]
 struct MeasuredScope {
-    r0_gpu_s: f64,
-    r5_gpu_s: f64,
-    r5_available: bool,
-    r5_reason: Option<String>,
+    /// GPU-seconds per rung, in [`LADDER_RUNGS`] order.
+    rungs_gpu_s: [f64; LADDER_RUNGS],
+    /// Communication leaves in the scope (the whole-run classifier); R4 and
+    /// below count them as zero.
+    communication_leaves: BTreeSet<String>,
     rows: u64,
+}
+
+/// The selected workers' fold plans: the same per-slot rate ceilings the
+/// whole-run ladder folds, keyed `(pool_tag, worker_id, section)`.
+struct ScopeFoldPlans {
+    by_section: HashMap<OccurrenceKey, SectionFoldPlan>,
+    bandwidth_gbps_by_worker: HashMap<WorkerKey, f64>,
+    grid_peaks_source: String,
+    achievable_peaks_sources: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +236,7 @@ struct SelectorReport {
 struct RungReport {
     value_gpu_seconds: f64,
     unit: &'static str,
-    definition: &'static str,
+    definition: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,8 +251,9 @@ pub(crate) async fn run_scoped(
     log_dir: &Path,
     path: Option<&str>,
     label: Option<&str>,
+    lock_batch_size: bool,
 ) -> Result<()> {
-    let (report, slug) = compute_scoped(ctx, log_dir, path, label).await?;
+    let (report, slug) = compute_scoped(ctx, log_dir, path, label, lock_batch_size).await?;
     write_json(
         &report_path(log_dir, &format!("optimality_scoped_{slug}.json")),
         &report,
@@ -258,6 +268,7 @@ pub(crate) async fn compute_scoped(
     log_dir: &Path,
     path: Option<&str>,
     label: Option<&str>,
+    lock_batch_size: bool,
 ) -> Result<(ScopedReport, String)> {
     let selector = Selector::parse(path, label)?;
     let registered = crate::session::register_cost_log(ctx, log_dir).await?;
@@ -284,41 +295,39 @@ pub(crate) async fn compute_scoped(
     let manifests = read_cost_manifests(log_dir)?;
     let selection = resolve_selection(&selector, &manifests)?;
     let hardware = load_hardware_inputs(log_dir, &selection);
-    let mut measured = measure_scope(ctx, &selection, &manifests, &hardware).await?;
+    let plans = build_scope_fold_plans(log_dir, &selection, &manifests, &hardware, lock_batch_size);
+    let mut measured = measure_scope(
+        ctx,
+        &selection,
+        &manifests,
+        &hardware,
+        &plans,
+        lock_batch_size,
+    )
+    .await?;
     // A sampled cost log (`io.cost_log_mode: stride`) holds 1 in N iterations;
     // every GPU-second rung below sums logged rows, so each stands for N.
     let coverage = crate::io::read_cost_log_coverage(log_dir);
-    measured.r0_gpu_s *= coverage.weight();
-    measured.r5_gpu_s *= coverage.weight();
+    for value in &mut measured.rungs_gpu_s {
+        *value *= coverage.weight();
+    }
 
     let mut rungs = BTreeMap::new();
-    rungs.insert(
-        "r0_measured".to_owned(),
-        RungReport {
-            value_gpu_seconds: measured.r0_gpu_s,
-            unit: "GPU-seconds",
-            definition: "selected CostTree node wall fold multiplied by its worker GPU count",
-        },
-    );
-
-    let mut omitted_rungs = undefined_scope_omissions();
-    if measured.r5_available {
+    for ((name, definition), value) in ladder_definitions(lock_batch_size)
+        .into_iter()
+        .zip(measured.rungs_gpu_s)
+    {
         rungs.insert(
-            "r5_hardware_limit".to_owned(),
+            name.to_owned(),
             RungReport {
-                value_gpu_seconds: measured.r5_gpu_s,
+                value_gpu_seconds: value,
                 unit: "GPU-seconds",
-                definition: "balanced selected-leaf fold of hardware compute/memory limits",
+                definition,
             },
         );
-    } else {
-        omitted_rungs.push(OmittedRung {
-            rung: "r5_hardware_limit",
-            reason: measured
-                .r5_reason
-                .unwrap_or_else(|| "hardware limit could not be established".to_owned()),
-        });
     }
+    let mut omitted_rungs = Vec::new();
+    let fused_communication = fused_communication_leaves(&selection, &manifests);
 
     let semantic_result =
         compute_semantic_floors(ctx, log_dir, &selection, &manifests, &hardware).await;
@@ -333,7 +342,8 @@ pub(crate) async fn compute_scoped(
                     value_gpu_seconds: floors.r6_gpu_s,
                     unit: "GPU-seconds",
                     definition:
-                        "sum of per-semantic model.work hardware rooflines in the selected scope",
+                        "sum of per-semantic model.work hardware rooflines in the selected scope"
+                            .to_owned(),
                 },
             );
             rungs.insert(
@@ -341,7 +351,8 @@ pub(crate) async fn compute_scoped(
                 RungReport {
                     value_gpu_seconds: floors.r7_gpu_s,
                     unit: "GPU-seconds",
-                    definition: "one hardware roofline over selected model.work FLOPs and bytes",
+                    definition: "one hardware roofline over selected model.work FLOPs and bytes"
+                        .to_owned(),
                 },
             );
             semantic_provenance = json!({
@@ -391,11 +402,18 @@ pub(crate) async fn compute_scoped(
             "hardware": {
                 "source": "gpu/spec.json",
                 "gpu_names": hardware_gpu_names(&hardware),
-                "gpu_count_source": if hardware.defaulted_gpu_count { "default_one" } else { "run_meta.workers[].gpu_ids" }
+                "gpu_count_source": if hardware.defaulted_gpu_count { "default_one" } else { "run_meta.workers[].gpu_ids or prediction.meta.gpu_count" }
             },
             "semantic": semantic_provenance,
+            "batch_size_locked": lock_batch_size,
+            "grid_peaks_source": plans.grid_peaks_source,
+            "achievable_peaks_sources": plans.achievable_peaks_sources,
+            "communication_leaves": {
+                "leaves": measured.communication_leaves,
+                "definition": "selected leaves the whole-run ladder classifies as communication; R4 and below count them as zero, so R3 - R4 is the scope's communication and R5 is a network-free bound"
+            },
+            "fused_communication_leaves": fused_communication,
             "cost_log_sampling": coverage.sampling_note(),
-            "global_rungs": "omitted because scheduler and cluster context are undefined for a CostTree subtree"
         }),
     };
 
@@ -790,14 +808,18 @@ fn load_hardware_inputs(log_dir: &Path, selection: &Selection) -> HardwareInputs
     let params = read_params(log_dir);
     let run_gpu_name =
         read_run_meta(log_dir).and_then(|(_, name)| (!name.trim().is_empty()).then_some(name));
-    let mut gpu_counts = read_worker_gpu_counts(log_dir)
+    let workers = selection
+        .occurrences
+        .iter()
+        .map(|occurrence| occurrence.worker.clone())
+        .collect::<BTreeSet<_>>();
+    let mut gpu_counts = resolve_worker_gpu_counts(log_dir, &workers)
         .unwrap_or_default()
         .into_iter()
         .map(|(pool, worker, count)| ((pool, worker), count.max(1) as f64))
         .collect::<HashMap<_, _>>();
     let mut defaulted_gpu_count = false;
     let root = repo_root().ok();
-    let compute_dtypes = ComputeDtypeFields::for_repo(root.as_deref());
     let mut by_worker = HashMap::new();
     for occurrence in &selection.occurrences {
         let gpu_name = params
@@ -815,7 +837,6 @@ fn load_hardware_inputs(log_dir: &Path, selection: &Selection) -> HardwareInputs
                     requested_name: gpu_name.clone(),
                     canonical_name,
                     spec,
-                    compute_dtypes: compute_dtypes.clone(),
                 })
             }
         });
@@ -854,6 +875,8 @@ async fn measure_scope(
     selection: &Selection,
     manifests: &BTreeMap<WorkerKey, ManifestDoc>,
     hardware: &HardwareInputs,
+    plans: &ScopeFoldPlans,
+    lock_batch_size: bool,
 ) -> Result<MeasuredScope> {
     let predicates = selection
         .occurrences
@@ -872,10 +895,19 @@ async fn measure_scope(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, CAST(worker_id AS BIGINT) AS worker_id, CAST(section AS VARCHAR) AS section, slot_time_ms, slot_flops, slot_bytes FROM cost_log WHERE {predicates}"
     );
     let batches = collect(ctx, &sql).await?;
-    let mut result = MeasuredScope {
-        r5_available: true,
-        ..MeasuredScope::default()
-    };
+    let mut result = MeasuredScope::default();
+    for occurrence in &selection.occurrences {
+        let manifest = manifests
+            .get(&occurrence.worker)
+            .and_then(|doc| doc.section(&occurrence.section))
+            .with_context(|| format!("selected worker {:?} disappeared", occurrence.worker))?;
+        for slot in selected_leaf_slots(manifest, occurrence.node_idx) {
+            let leaf = &manifest.slots[slot];
+            if is_communication_kind(&leaf.kind) {
+                result.communication_leaves.insert(leaf.name.clone());
+            }
+        }
+    }
     for batch in batches {
         let pool_column = col(&batch, "pool_tag")?;
         let worker_column = col(&batch, "worker_id")?;
@@ -895,60 +927,42 @@ async fn measure_scope(
             }
             let worker = worker_value as u16;
             let section = value_string(section_column, row)?;
-            let Some(&occurrence_index) =
-                selection
-                    .occurrence_index
-                    .get(&(pool.clone(), worker, section.clone()))
-            else {
+            let key = (pool.clone(), worker, section.clone());
+            let Some(&occurrence_index) = selection.occurrence_index.get(&key) else {
                 continue;
             };
             let occurrence = &selection.occurrences[occurrence_index];
-            let manifest_doc = manifests
-                .get(&occurrence.worker)
-                .with_context(|| format!("selected worker {:?} disappeared", occurrence.worker))?;
-            let manifest = manifest_doc.section(&occurrence.section).with_context(|| {
-                format!("selected section {:?} disappeared", occurrence.section)
-            })?;
+            let fold_plan = plans
+                .by_section
+                .get(&key)
+                .with_context(|| format!("no fold plan for selected section {key:?}"))?;
             let scope_row = ScopeRow {
                 slot_time_ms: value_f32_list(times_column, row)?,
                 slot_flops: value_f32_list(flops_column, row)?,
                 slot_bytes: value_f32_list(bytes_column, row)?,
             };
-            validate_row(manifest, &scope_row)?;
+            validate_row(&fold_plan.manifest, &scope_row)?;
             let gpu_count = hardware
                 .gpu_counts
                 .get(&occurrence.worker)
                 .copied()
                 .unwrap_or(1.0);
-            let hardware_ref = hardware
-                .by_worker
+            let bandwidth_gbps = plans
+                .bandwidth_gbps_by_worker
                 .get(&occurrence.worker)
-                .and_then(|value| value.as_ref());
-            let row_rungs = compute_row_rungs(
-                manifest,
+                .copied()
+                .unwrap_or(0.0);
+            let row_rungs = fold_row_rungs(
+                fold_plan,
                 occurrence.node_idx,
                 occurrence.ancestor_scale,
                 &scope_row,
                 gpu_count,
-                hardware_ref,
-            )?;
-            result.r0_gpu_s += row_rungs.r0_gpu_s;
-            match row_rungs.r5_gpu_s {
-                Some(value) if result.r5_available => result.r5_gpu_s += value,
-                Some(_) => {}
-                None => {
-                    result.r5_available = false;
-                    if result.r5_reason.is_none() {
-                        result.r5_reason = Some(if hardware_ref.is_none() {
-                            format!(
-                                "no gpu/spec.json entry for selected worker {}/{}",
-                                occurrence.worker.0, occurrence.worker.1
-                            )
-                        } else {
-                            "selected subtree contains a communication leaf; R5 is not a local hardware fold".to_owned()
-                        });
-                    }
-                }
+                bandwidth_gbps,
+                lock_batch_size,
+            );
+            for (total, value) in result.rungs_gpu_s.iter_mut().zip(row_rungs) {
+                *total += value;
             }
             result.rows += 1;
         }
@@ -957,6 +971,167 @@ async fn measure_scope(
         bail!("CostTree selector matched manifests but no matching cost_log rows");
     }
     Ok(result)
+}
+
+/// One row's `[R0..R5]` (GPU-seconds) for the selected node: the whole-run
+/// per-leaf substitution ([`fold::leaf_rungs_ms`]) folded from the selected
+/// node with the whole-run [`BalancedFold`]. R0 is the node's CostTree wall
+/// fold; R1 equals it, since a subtree runs inside one iteration and holds no
+/// scheduler idle.
+fn fold_row_rungs(
+    fold_plan: &SectionFoldPlan,
+    node_idx: usize,
+    ancestor_scale: f64,
+    row: &ScopeRow,
+    gpu_count: f64,
+    hardware_bandwidth_gbps: f64,
+    lock_batch_size: bool,
+) -> [f64; LADDER_RUNGS] {
+    let manifest = &fold_plan.manifest;
+    let slot_ns = row
+        .slot_time_ms
+        .iter()
+        .map(|value| (value * 1e6).round() as i64)
+        .collect::<Vec<_>>();
+    let r0_ms = ancestor_scale * node_time(manifest, node_idx, &slot_ns) as f64 / 1e6;
+    let leaf_rungs = (0..manifest.slots.len())
+        .map(|slot| {
+            fold::leaf_rungs_ms(
+                fold_plan,
+                slot,
+                row.slot_time_ms[slot],
+                row.slot_flops[slot],
+                row.slot_bytes[slot],
+                hardware_bandwidth_gbps,
+                lock_batch_size,
+            )
+        })
+        .collect::<Vec<_>>();
+    let folded_ms = BalancedFold::<6>::default().fold(
+        manifest,
+        node_idx,
+        ancestor_scale,
+        &|slot| leaf_rungs[slot],
+        &mut |_, _| {},
+    );
+    let to_gpu_s = |ms: f64| ms * gpu_count / 1e3;
+    let mut rungs = [to_gpu_s(r0_ms); LADDER_RUNGS];
+    for (index, value) in folded_ms.into_iter().enumerate() {
+        rungs[2 + index] = to_gpu_s(value);
+    }
+    rungs
+}
+
+/// Each selected worker's fold plan, built exactly as the whole-run ladder
+/// builds it: grid peaks for unlocked R3 (`raw/kernel_grid_peaks.json`), the
+/// GPU's sustained and achievable rates for R4a/R4b, and its spec for R5.
+fn build_scope_fold_plans(
+    log_dir: &Path,
+    selection: &Selection,
+    manifests: &BTreeMap<WorkerKey, ManifestDoc>,
+    hardware: &HardwareInputs,
+    lock_batch_size: bool,
+) -> ScopeFoldPlans {
+    let grid_peak_catalog = if lock_batch_size {
+        grid_peaks::GridPeakCatalog::batch_locked()
+    } else {
+        grid_peaks::load_cached(log_dir)
+    };
+    let root = repo_root().ok();
+    let compute_dtypes = ComputeDtypeFields::for_repo(root.as_deref());
+    let mut plans = ScopeFoldPlans {
+        by_section: HashMap::new(),
+        bandwidth_gbps_by_worker: HashMap::new(),
+        grid_peaks_source: grid_peak_catalog.source.clone(),
+        achievable_peaks_sources: BTreeSet::new(),
+    };
+    let workers = selection
+        .occurrences
+        .iter()
+        .map(|occurrence| occurrence.worker.clone())
+        .collect::<BTreeSet<_>>();
+    for worker in workers {
+        let Some(manifest_doc) = manifests.get(&worker) else {
+            continue;
+        };
+        let hardware_ref = hardware.by_worker.get(&worker).and_then(Option::as_ref);
+        let gpu_spec = hardware_ref.map(|value| value.spec).unwrap_or_default();
+        let gpu_name = hardware_ref
+            .map(|value| value.requested_name.clone())
+            .unwrap_or_default();
+        let achievable_peaks = achievable::load_cached(log_dir, &gpu_name);
+        plans
+            .achievable_peaks_sources
+            .insert(achievable_peaks.source.clone());
+        let single = BTreeMap::from([(worker.clone(), manifest_doc.clone())]);
+        let (_, by_section) = prepare::build_section_fold_plans(
+            &single,
+            &grid_peak_catalog,
+            &achievable_peaks,
+            &gpu_spec,
+            &compute_dtypes,
+        );
+        plans.by_section.extend(by_section);
+        plans
+            .bandwidth_gbps_by_worker
+            .insert(worker, gpu_spec.mem_bandwidth_gbps);
+    }
+    plans
+}
+
+/// Rung names and definitions, in [`LADDER_RUNGS`] order.
+fn ladder_definitions(lock_batch_size: bool) -> [(&'static str, String); LADDER_RUNGS] {
+    [
+        ("r0_measured", "selected CostTree node's wall fold (rank Max = slowest rank) times its worker GPU count"),
+        ("r1_busy", "equal to R0: a CostTree subtree runs inside one iteration, so it holds no scheduler idle"),
+        ("r2_balanced", "balanced fold of the observed leaf times (rank Max = mean, stream Parallel = max); R1 - R2 is rank imbalance inside the scope"),
+        (
+            "r3_per_config_best",
+            if lock_batch_size {
+                "equal to R2: the batch size is locked at each leaf's observed operating point"
+            } else {
+                "each leaf at its kernel config's best profiled grid throughput (raw/kernel_grid_peaks.json); R2 - R3 is batching"
+            },
+        ),
+        ("r4_ignore_network", "R3 with communication leaves set to zero; R3 - R4 is the scope's communication"),
+        ("r4a_sustained_limit", "each local leaf's work at the GPU's sustained back-to-back GEMM / copy rate; R4 - R4a is kernel gap"),
+        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; R4a - R4b is power gap"),
+        ("r5_hardware_limit", "each local leaf's work at the gpu/spec.json peak; communication counts as zero, so this is a network-free bound; R4b - R5 is hardware gap"),
+    ]
+    .map(|(name, definition)| (name, definition.to_owned()))
+}
+
+/// Selected leaves whose kernel kind fuses communication into compute, as the
+/// kind's DOC declares it (`KernelDoc.fuses_communication`). They stay local
+/// kernels in every rung, so their gap includes the network time they carry.
+fn fused_communication_leaves(
+    selection: &Selection,
+    manifests: &BTreeMap<WorkerKey, ManifestDoc>,
+) -> Value {
+    let vocabulary = match repo_root().and_then(|root| crate::kernel_kinds::kernel_kinds(&root)) {
+        Ok(vocabulary) => vocabulary,
+        Err(error) => return json!({"status": "unavailable", "reason": format!("{error:#}")}),
+    };
+    let mut leaves = BTreeMap::new();
+    for occurrence in &selection.occurrences {
+        let Some(manifest) = manifests
+            .get(&occurrence.worker)
+            .and_then(|doc| doc.section(&occurrence.section))
+        else {
+            continue;
+        };
+        for slot in selected_leaf_slots(manifest, occurrence.node_idx) {
+            let leaf = &manifest.slots[slot];
+            if vocabulary["kinds"][&leaf.kind]["fuses_communication"] == json!(true) {
+                leaves.insert(leaf.name.clone(), leaf.kind.clone());
+            }
+        }
+    }
+    json!({
+        "status": "declared",
+        "leaves": leaves,
+        "definition": "selected leaves whose kernel kind moves data between GPUs inside a compute launch (KernelDoc.fuses_communication); every rung keeps them local, so their gap includes that network time"
+    })
 }
 
 fn sql_quote(value: &str) -> String {
@@ -986,72 +1161,6 @@ fn validate_row(manifest: &Manifest, row: &ScopeRow) -> Result<()> {
     Ok(())
 }
 
-fn compute_row_rungs(
-    manifest: &Manifest,
-    node_idx: usize,
-    ancestor_scale: f64,
-    row: &ScopeRow,
-    gpu_count: f64,
-    hardware: Option<&HardwareRef>,
-) -> Result<RowRungs> {
-    let slot_ns = row
-        .slot_time_ms
-        .iter()
-        .map(|value| (value * 1e6).round() as i64)
-        .collect::<Vec<_>>();
-    let r0_ms = ancestor_scale * node_time(manifest, node_idx, &slot_ns) as f64 / 1e6;
-    let leaf_slots = selected_leaf_slots(manifest, node_idx);
-    let has_communication = leaf_slots.iter().any(|slot| {
-        manifest
-            .slots
-            .get(*slot)
-            .is_some_and(|leaf| is_communication_kind(&leaf.kind))
-    });
-    let Some(hardware) = hardware else {
-        return Ok(RowRungs {
-            r0_gpu_s: r0_ms * gpu_count / 1e3,
-            r5_gpu_s: None,
-        });
-    };
-    if has_communication {
-        return Ok(RowRungs {
-            r0_gpu_s: r0_ms * gpu_count / 1e3,
-            r5_gpu_s: None,
-        });
-    }
-    let mut leaf_r5_ms = vec![0.0; manifest.slots.len()];
-    for slot in leaf_slots {
-        let leaf = &manifest.slots[slot];
-        let peak_tflops = hardware.spec.peak_tflops(
-            hardware
-                .compute_dtypes
-                .dtype(&leaf.kind, &leaf.kernel_config),
-        );
-        let bandwidth_gbps = hardware.spec.mem_bandwidth_gbps;
-        if peak_tflops <= 0.0 || bandwidth_gbps <= 0.0 {
-            return Ok(RowRungs {
-                r0_gpu_s: r0_ms * gpu_count / 1e3,
-                r5_gpu_s: None,
-            });
-        }
-        let compute_ms = row.slot_flops[slot] / (peak_tflops * 1e12) * 1e3;
-        let memory_ms = row.slot_bytes[slot] / (bandwidth_gbps * 1e9) * 1e3;
-        // Do not let a stale/coarse hardware catalog exceed the measured leaf.
-        leaf_r5_ms[slot] = compute_ms.max(memory_ms).min(row.slot_time_ms[slot]);
-    }
-    let [r5_ms] = BalancedFold::<1>::default().fold(
-        manifest,
-        node_idx,
-        ancestor_scale,
-        &|slot| [leaf_r5_ms[slot]],
-        &mut |_, _| {},
-    );
-    Ok(RowRungs {
-        r0_gpu_s: r0_ms * gpu_count / 1e3,
-        r5_gpu_s: Some(r5_ms * gpu_count / 1e3),
-    })
-}
-
 /// Slots of every leaf under `node_idx`, in tree order.
 fn selected_leaf_slots(manifest: &Manifest, node_idx: usize) -> Vec<usize> {
     fn collect(manifest: &Manifest, node_idx: usize, slots: &mut Vec<usize>) {
@@ -1070,27 +1179,6 @@ fn selected_leaf_slots(manifest: &Manifest, node_idx: usize) -> Vec<usize> {
     let mut slots = Vec::new();
     collect(manifest, node_idx, &mut slots);
     slots
-}
-
-fn is_communication_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "all_reduce"
-            | "all_gather"
-            | "reduce_scatter"
-            | "all_to_all"
-            | "moe_ep_all_gather"
-            | "moe_ep_quantized_all_gather"
-            | "row_all_gather"
-            | "moe_ep_reduce_scatter"
-            | "broadcast"
-            | "gather"
-            | "scatter"
-            | "send"
-            | "recv"
-    ) || kind.starts_with("p2p")
-        || kind.starts_with("nccl")
-        || kind.starts_with("comm")
 }
 
 async fn compute_semantic_floors(
@@ -1163,8 +1251,15 @@ async fn compute_semantic_floors(
 
         let selected = selected_semantics(map, manifest_doc, occurrence)?;
         let composition = labels.workers.get(&occurrence.worker).with_context(|| {
+            let (pool_tag, worker_id) = &occurrence.worker;
+            let labeler_error = labels
+                .errors
+                .get(&floors::saturated_worker_key(pool_tag, *worker_id))
+                .or_else(|| labels.errors.get(pool_tag))
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default();
             format!(
-                "model.work label missing for selected worker {:?}",
+                "model.work label missing for selected worker {:?}{labeler_error}",
                 occurrence.worker
             )
         })?;
@@ -1327,7 +1422,16 @@ fn selected_semantics(
     let manifest = manifest_doc
         .section(&occurrence.section)
         .context("selected section missing while applying location map")?;
-    let leaf_names = descendant_leaves(manifest, occurrence.node_idx);
+    // Location maps hold only non-communication leaves (model/work/README.md);
+    // a communication leaf in the scope carries no semantic work. A location
+    // is a leaf name, which may fill several slots (one router GEMM shared by
+    // two layer kinds): like the whole-run ladder, it maps its semantics once.
+    let leaf_names = selected_leaf_slots(manifest, occurrence.node_idx)
+        .into_iter()
+        .map(|slot| &manifest.slots[slot])
+        .filter(|leaf| !is_communication_kind(&leaf.kind))
+        .map(|leaf| leaf.name.clone())
+        .collect::<BTreeSet<_>>();
     let mut semantics = BTreeSet::new();
     for location in leaf_names {
         let rule = rules
@@ -1340,36 +1444,6 @@ fn selected_semantics(
         }
     }
     Ok(semantics)
-}
-
-fn undefined_scope_omissions() -> Vec<OmittedRung> {
-    [
-        ("idle", "scheduler idle requires whole-run holding spans"),
-        (
-            "imbalance",
-            "cross-worker load imbalance requires a cluster or pool scope",
-        ),
-        (
-            "communication",
-            "communication attribution requires the run transfer context",
-        ),
-        ("balanced", "balanced R2 requires sibling worker timing"),
-        ("busy", "busy time is a whole-run scheduler measure"),
-        (
-            "per_config_best",
-            "batching requires a run-level batch distribution",
-        ),
-        (
-            "ignore_network",
-            "ignore-network is a whole-run communication counterfactual",
-        ),
-    ]
-    .into_iter()
-    .map(|(rung, reason)| OmittedRung {
-        rung,
-        reason: reason.to_owned(),
-    })
-    .collect()
 }
 
 fn report_slug(selector: &Selector, signature: &NodeSignature) -> String {
@@ -1439,8 +1513,6 @@ fn semantic_floor_values(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use crate::trace::manifest::LeafDesc;
 
@@ -1526,43 +1598,84 @@ mod tests {
         assert_eq!(slots, vec![1, 2]);
     }
 
-    #[test]
-    fn scoped_r0_and_r5_use_the_selected_scale_fold() {
-        let manifest = sample_manifest();
-        let row = ScopeRow {
+    /// The whole-run fold plan of `manifest` on the test GPU, batch locked so
+    /// R3 = R2 and the rates come from the spec alone.
+    fn locked_plan(manifest: Manifest) -> SectionFoldPlan {
+        let doc = ManifestDoc {
+            sections: vec![ManifestSection {
+                section: "iter".to_owned(),
+                manifest,
+            }],
+        };
+        let (_, mut plans) = prepare::build_section_fold_plans(
+            &BTreeMap::from([(("predict".to_owned(), 0), doc)]),
+            &grid_peaks::GridPeakCatalog::batch_locked(),
+            &achievable::AchievablePeaks::for_test(&[], 0.0),
+            &test_spec(),
+            &ComputeDtypeFields::default(),
+        );
+        plans
+            .remove(&("predict".to_owned(), 0, "iter".to_owned()))
+            .expect("iter plan")
+    }
+
+    fn sample_row() -> ScopeRow {
+        // q_norm and k_norm move 1 ms and 2 ms of bytes at H200's HBM peak.
+        ScopeRow {
             slot_time_ms: vec![1.0, 2.0, 3.0],
             slot_flops: vec![0.0, 0.0, 0.0],
             slot_bytes: vec![0.0, 4.8e9, 9.6e9],
-        };
-        let hardware = HardwareRef {
-            requested_name: "test".to_owned(),
-            canonical_name: "test".to_owned(),
-            spec: test_spec(),
-            compute_dtypes: Arc::default(),
-        };
-        let rungs = compute_row_rungs(&manifest, 2, 1.0, &row, 2.0, Some(&hardware)).unwrap();
-        assert!((rungs.r0_gpu_s - 0.020).abs() < 1e-12);
-        assert!((rungs.r5_gpu_s.unwrap() - 0.012).abs() < 1e-12);
+        }
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
     }
 
     #[test]
-    fn undefined_cluster_rungs_have_machine_readable_reasons() {
-        let omissions = undefined_scope_omissions();
-        let reasons = omissions
-            .iter()
-            .map(|omission| omission.rung)
-            .collect::<BTreeSet<_>>();
-        for rung in [
-            "idle",
-            "imbalance",
-            "communication",
-            "balanced",
-            "busy",
-            "ignore_network",
-        ] {
-            assert!(reasons.contains(rung));
-        }
-        assert!(omissions.iter().all(|omission| !omission.reason.is_empty()));
+    fn scoped_ladder_folds_the_selected_scale_node() {
+        let plan = locked_plan(sample_manifest());
+        let bandwidth = test_spec().mem_bandwidth_gbps;
+        // `layer` = Scale 2 over Sum(q_norm, k_norm), on 2 GPUs.
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
+        assert_close(rungs[0], 0.020);
+        assert_close(rungs[1], rungs[0]);
+        assert_close(rungs[2], 0.020);
+        assert_close(rungs[3], rungs[2]);
+        assert_close(rungs[4], rungs[3]);
+        assert_close(rungs[7], 0.012);
+        assert!(rungs.windows(2).all(|pair| pair[0] >= pair[1] - 1e-12));
+    }
+
+    #[test]
+    fn scoped_communication_is_r3_minus_r4_and_free_at_r5() {
+        let mut manifest = sample_manifest();
+        manifest.slots[2].kind = "all_reduce".to_owned();
+        let plan = locked_plan(manifest);
+        let bandwidth = test_spec().mem_bandwidth_gbps;
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
+        // The all-reduce's 3 ms (x2 scale x2 GPUs) leaves at R4 ...
+        assert_close(rungs[3] - rungs[4], 0.012);
+        // ... and R5 keeps only q_norm's 1 ms of HBM bytes.
+        assert_close(rungs[7], 0.004);
+        // A communication-only scope still has a ladder: zero local work.
+        let alone = fold_row_rungs(&plan, 5, 2.0, &sample_row(), 2.0, bandwidth, true);
+        assert_close(alone[3], 0.012);
+        assert_close(alone[4], 0.0);
+        assert_close(alone[7], 0.0);
+    }
+
+    #[test]
+    fn scoped_uses_the_whole_run_communication_classifier() {
+        // `all_reduce_fusion` was missing from scoped's former private list,
+        // which charged its bus bytes to HBM as local work.
+        let mut manifest = sample_manifest();
+        manifest.slots[2].kind = "all_reduce_fusion".to_owned();
+        let plan = locked_plan(manifest);
+        let bandwidth = test_spec().mem_bandwidth_gbps;
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
+        assert_close(rungs[3] - rungs[4], 0.012);
+        assert_close(rungs[7], 0.004);
     }
 
     #[test]

@@ -78,6 +78,7 @@ DOC = KernelDoc(
         "for BF16.",
     ),
     reference=None,
+    fuses_communication=True,
 )
 
 # Source evidence for BackendSupport:

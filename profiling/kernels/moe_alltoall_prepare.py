@@ -81,6 +81,7 @@ DOC = KernelDoc(
     ),
     # No separate PyTorch reference implements this multi-GPU metadata pass.
     reference=None,
+    fuses_communication=True,
 )
 
 

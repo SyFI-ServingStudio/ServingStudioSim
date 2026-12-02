@@ -18,7 +18,7 @@ const PROGRAM: &str = "import json; from profiling.db.doc import kind_vocabulary
 
 static VOCABULARY: OnceLock<Value> = OnceLock::new();
 
-pub(super) fn kernel_kinds(repo_root: &Path) -> Result<Value> {
+pub(crate) fn kernel_kinds(repo_root: &Path) -> Result<Value> {
     if let Some(vocabulary) = VOCABULARY.get() {
         return Ok(vocabulary.clone());
     }

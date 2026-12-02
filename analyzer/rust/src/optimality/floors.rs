@@ -373,7 +373,7 @@ pub(super) async fn compute_iteration_label(
     Ok(label)
 }
 
-fn saturated_worker_key(pool_tag: &str, worker_id: u16) -> String {
+pub(super) fn saturated_worker_key(pool_tag: &str, worker_id: u16) -> String {
     // `model.work.floors` resolves the model spec from the first slash-delimited
     // component, so this private key remains batchable with ordinary level keys.
     format!("{pool_tag}/__saturated_worker__/{worker_id}")

@@ -250,7 +250,7 @@ fn r3_uses_compute_throughput(
 /// dominated by the local atomics/index kernels that build the send layout
 /// (`computeCountAndIndice` and friends); it only wraps a tiny metadata exchange,
 /// so classifying it as communication would erase real local work.
-fn is_communication_kind(kind: &str) -> bool {
+pub(super) fn is_communication_kind(kind: &str) -> bool {
     matches!(
         kind,
         "all_reduce"
