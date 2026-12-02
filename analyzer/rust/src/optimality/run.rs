@@ -12,7 +12,8 @@ use datafusion::prelude::SessionContext;
 use serde_json::{json, Value};
 
 use crate::io::{
-    read_cost_manifests, read_prediction_gpu, read_run_meta, read_worker_gpu_counts, SCHEMA_VERSION,
+    read_cost_manifests, read_prediction_gpu, read_run_meta, resolve_worker_gpu_counts,
+    SCHEMA_VERSION,
 };
 use crate::kernel_query::owning_repo_root;
 use crate::session::{register_cost_log, require_columns, COST_LOG_TABLE};
@@ -23,7 +24,7 @@ use super::spec::{self, GpuSpec};
 use super::{achievable, floors, fold, grid_peaks, kernel, levels, location, prepare};
 use super::{
     bucket_keys, ms_to_s, ratio, rung_keys, BUCKET_KEYS, FLOORS_TARGET_SAMPLED_ITERS,
-    FLOORS_TARGET_SAMPLED_PREFILL_ITERS, KERNEL_RUNG_KEYS, RUNG_KEYS,
+    FLOORS_TARGET_SAMPLED_PREFILL_ITERS, FOLD_RUNGS, KERNEL_RUNG_KEYS, RUNG_KEYS,
     UNLOCKED_ITERATION_REPLICATION_FACTOR,
 };
 
@@ -70,20 +71,12 @@ pub async fn run_optimality(
     // A simulation records its GPUs in `run_meta.json`; a timing prediction runs
     // no scheduler and writes `prediction.meta.json` instead. Read whichever the
     // producer wrote — a prediction that resolves no GPU has no hardware peaks at
-    // all, which collapses R5 onto R4 and leaves R6/R7 unattributed.
+    // all, which collapses R5 onto R4b and leaves R6/R7 unattributed.
     let prediction_gpu = read_prediction_gpu(log_dir);
 
-    // G_worker from run_meta — READ, never inferred. Absent → single-GPU degrade.
-    let worker_gpu_counts = read_worker_gpu_counts(log_dir).or_else(|| {
-        // A prediction folds exactly one worker per pool, so its single
-        // `gpu_count` describes every worker the manifest names.
-        prediction_gpu.as_ref().map(|(gpu_count, _)| {
-            manifests_by_worker
-                .keys()
-                .map(|(pool_tag, worker_id)| (pool_tag.clone(), *worker_id, *gpu_count))
-                .collect()
-        })
-    });
+    // G_worker from run_meta or prediction.meta — READ, never inferred. Absent →
+    // single-GPU degrade.
+    let worker_gpu_counts = resolve_worker_gpu_counts(log_dir, manifests_by_worker.keys());
     let has_worker_gpu_counts = worker_gpu_counts.is_some();
     if !has_worker_gpu_counts {
         caveats.push(
@@ -113,7 +106,7 @@ pub async fn run_optimality(
         None => {
             caveats.push(format!(
                 "no gpu/spec.json entry for gpu_name {gpu_name:?}; R3 defaults to its \
-                 bandwidth basis and R5 hardware limit collapses onto R4 — add an alias"
+                 bandwidth basis and R5 hardware limit collapses onto R4b — add an alias"
             ));
             (None, GpuSpec::default())
         }
@@ -121,7 +114,9 @@ pub async fn run_optimality(
     let hardware_bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
 
     let grid_peak_catalog = if lock_batch_size {
-        grid_peaks::GridPeakCatalog::batch_locked()
+        // Locked R3 is the observed time; the cached sidecar still gives each
+        // communication kind's best bus bandwidth (its R4b) without a fresh query.
+        grid_peaks::load_cached(log_dir)
     } else {
         grid_peaks::load_or_generate(log_dir, &manifests_by_worker)
     };
@@ -210,7 +205,7 @@ pub async fn run_optimality(
 
     // Sampled fold for R2..R5 + per-(location, worker) raw contributions.
     let sample_stride = fold::choose_stride(ctx).await?;
-    let mut sampled_rungs_by_location_worker: HashMap<(u32, usize), [f64; 6]> = HashMap::new();
+    let mut sampled_rungs_by_location_worker: HashMap<(u32, usize), [f64; FOLD_RUNGS]> = HashMap::new();
     let sampled_row_count = fold::accumulate_fold(
         ctx,
         // Under a sampled cost log, sample only logged iterations.
@@ -462,7 +457,7 @@ fn definitions(lock_batch_size: bool) -> Value {
     } else {
         "model/work labeler bounds below R5: segmented necessary work sums per-location rooflines; scope-fused necessary work adds FLOPs/bytes first and applies one roofline at that scope"
     };
-    let buckets = "idle, imbalance, batching, communication, kernel_gap, power_gap, hardware_gap, then R5 split into excess_over_necessary, fusion, hardware_necessary when labeler bounds are available; sum to Real";
+    let buckets = "idle, imbalance, batching, kernel_gap, power_gap, hardware_gap, then R5 split into excess_over_necessary, fusion, hardware_necessary when labeler bounds are available; sum to Real";
     json!({
         "scope": "per-worker CostTree manifest re-folded with per-rung leaf substitutions; \
                   unit GPU-seconds = wall time × the worker's run_meta gpu_ids count",
@@ -471,8 +466,8 @@ fn definitions(lock_batch_size: bool) -> Value {
             "busy": "Σ total_time_ms × G — no scheduler idle; gap vs real = idle",
             "balanced": "real slot times, Max folded to mean — perfect load balance; gap = imbalance",
             "per_config_best": per_config_best,
-            "ignore_network": "per_config_best with comm leaves dropped; gap = communication",
-            "sustained_limit": "R4a: active compute work / the back-to-back (power-capped) GEMM TFLOP/s of the leaf's dtype class, or active memory work / the back-to-back large-copy GB/s, from gpu/spec.json sustained; capped at achievable_limit's rate; same regime as hardware_limit; gap vs ignore_network = kernel_gap",
+            "network": "communication leaves are limited like local ones, by their bytes moved per GPU: R3 at the config's grid bus bandwidth, R4a and R4b at the best bus bandwidth any grid config of the kind reached on this GPU (no sustained link rate is measured, so R4a = R4b for them), R5 at the one-way interconnect (half gpu/spec.json's bidirectional interconnect_bandwidth_gbps); necessary work counts none of them",
+            "sustained_limit": "R4a: active compute work / the back-to-back (power-capped) GEMM TFLOP/s of the leaf's dtype class, or active memory work / the back-to-back large-copy GB/s, from gpu/spec.json sustained; capped at achievable_limit's rate; same regime as hardware_limit; gap vs per_config_best = kernel_gap",
             "achievable_limit": "R4b: active compute work / the best measured single_gemm TFLOP/s of the leaf's dtype class, or active memory work / the best measured elementwise copy GB/s at >= 1 GiB, each capped at the spec peak; gap vs sustained_limit = power_gap (short profiled kernels hold clocks a continuous workload cannot)",
             "hardware_limit": "active compute or memory work unit / matching gpu-spec peak; unlocked reuses the R3 grid regime, locked uses each current operating point; gap vs achievable_limit = hardware_gap (best measured kernel vs spec sheet)",
             "necessary_work": necessary_work,
@@ -481,7 +476,7 @@ fn definitions(lock_batch_size: bool) -> Value {
         "sampling": "R0/R1 exact over all rows; R2..R5 folded over 1-in-sample_stride iterations \
                      and anchored to the exact R1 by their sampled ratio",
         "kernel_level": "per manifest location (name); Max siblings + DP replicas pool; \
-                         single-leaf so no idle/imbalance — only batching/communication/kernel/hw",
+                         single-leaf so no idle/imbalance — only batching/kernel/power/hw gaps",
         "kernel_ladders": "the analyzer emits complete worker/pool/cluster ladders: R0/R1 reuse \
                            the attributable R2 kernel baseline plus aggregate idle/imbalance; \
                            R2..R6 carry per-location values; R7 is aggregate-only; unlocked parents \

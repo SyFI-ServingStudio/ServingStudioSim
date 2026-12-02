@@ -917,3 +917,17 @@ def test_the_get_routes_document_their_query_in_openapi(db: Path, tmp_path: Path
     assert attention_get["summary"] == "One request's KV cache at a context length"
     # POST /predict keeps its body.
     assert "requestBody" in paths[f"{PREFIX}/predict"]["post"]
+
+
+def test_leaf_limits_are_keyed_like_the_cost_log_rows(tmp_path):
+    payloads = tmp_path / "payloads"
+    payloads.mkdir()
+    row = {"pool_tag": "predict", "worker_id": 0, "iter_id": 1, "section": "iter", "layer": 0}
+    columns = {"ms": [0.5], "locked": {"bound": ["memory"], "hardware_ms": [0.25]}}
+    (payloads / "kernel_limits_leaves.json").write_text(
+        json.dumps({"available": True, "rows": [{**row, **columns}]})
+    )
+    assert predict._leaf_limits(tmp_path) == {(1, "iter", 0): columns}
+    (payloads / "kernel_limits_leaves.json").write_text(json.dumps({"available": False}))
+    assert predict._leaf_limits(tmp_path) == {}
+    assert predict._leaf_limits(tmp_path / "missing") == {}

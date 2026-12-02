@@ -53,8 +53,11 @@ def _integer(value, name, minimum=0):
     return value
 
 
-def aggregate_workload(totals: dict, proposer: str = "mtp") -> Workload:
-    if proposer not in PROPOSER_STAGES:
+def aggregate_workload(totals: dict, proposer: str | None = "mtp") -> Workload:
+    """The target's verify workload from per-stage geometry, plus the stage
+    workloads ``proposer``'s draft stacks run. ``None`` builds the target only:
+    a work model that leaves its draft unmodeled has no stage to feed."""
+    if proposer is not None and proposer not in PROPOSER_STAGES:
         raise ValueError(f"unknown speculative proposer {proposer!r}")
     geometries = totals.get("speculative_geometry")
     if not geometries:
@@ -143,6 +146,8 @@ def aggregate_workload(totals: dict, proposer: str = "mtp") -> Workload:
             actual, expected, rel_tol=1e-10, abs_tol=1e-8
         ):
             raise ValueError(f"speculative geometry disagrees with {name}: {actual} != {expected}")
+    if proposer is None:
+        return result
     if proposer == "dflash2":
         stages = _dflash2_stages(result, endpoints, depth)
     elif proposer == "dspark":

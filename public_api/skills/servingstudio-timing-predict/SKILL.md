@@ -281,7 +281,22 @@ by kernel kind. On a speculative member each case also has `speculative`
   decode-only batch);
 - `coverage`, the slot indices whose time did not come from inside the
   measured grid, by flag: `extrapolated` (outside the grid), `jit` or
-  `no_coverage`.
+  `no_coverage`;
+- `limits`, each kernel leaf's distance to its limits, as arrays indexed by
+  slot like `slot_backend` (absent when the Analyzer could not run). `ms` is
+  one call's predicted time, `flops` its FLOPs, `local_bytes` its HBM bytes
+  and `network_bytes` the bytes a communication leaf moves per GPU (each 0
+  where it does not apply; a kernel that fuses a collective into a GEMM is a
+  local leaf). `locked` (the batch as given) and `unlocked` (the kernel's
+  config at its best batch) each hold `bound` (`compute`, `memory` or
+  `network`) and the time that work takes at three rates:
+  `sustained_ms` (what the GPU holds back to back under its power cap; for
+  the network, the burst rate), `burst_ms` (the best measured kernel of that
+  kind of work: GEMM of the precision, large copy, or the collective's best
+  bus bandwidth) and `hardware_ms` (the spec sheet: compute or HBM peak, or
+  the one-way interconnect). `unlocked` adds `per_config_best_ms`. Each value
+  is at most the one before it, and `ms / hardware_ms` is the leaf's gap to
+  the hardware. Values carry four significant digits.
 
 Where the time goes:
 

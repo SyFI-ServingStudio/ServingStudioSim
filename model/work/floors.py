@@ -151,6 +151,11 @@ _FP4_ARCHS = frozenset(
     }
 )
 
+#: Arch types that run an MXFP4 checkpoint's routed experts as FP8 activations x
+#: FP4 weights (``quant_method: mxfp4``, whose compute dtype is fp8); their model
+#: config must declare that scheme (:func:`_check_precision`).
+_MXFP4_FP8_COMPUTE_ARCHS = frozenset({"ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"})
+
 #: Speculative arch types: their cost log carries per-stage request geometry.
 _SPECULATIVE_ARCHS = frozenset(
     {
@@ -341,6 +346,8 @@ def _pool_specs(log_dir: Path) -> dict[str, dict]:
         arch = group["arch"]
         arch_type = arch.get("type", "")
         arch_quant_dtype = "fp4" if arch_type in _FP4_ARCHS else None
+        if arch_type in _MXFP4_FP8_COMPUTE_ARCHS:
+            arch_quant_dtype = "fp8"
         if arch.get("fp8"):
             arch_quant_dtype = "fp8"
         specs[pool_tag] = {
@@ -449,6 +456,10 @@ def _aggregate_workload(totals: dict, model=None) -> Workload:
         if model is None:
             return aggregate_workload(totals)
         stages = {stack.stage for stack in model.layers if stack.stage is not None}
+        if not stages:
+            # A work model that leaves its draft unmodeled (its draft locations map
+            # to no semantics) labels only the target, which reads no stage.
+            return aggregate_workload(totals, None)
         return aggregate_workload(totals, proposer_for(stages))
     matmul_tokens = int(totals["matmul_tokens"])
     sampled = int(totals["decode_passes"]) + int(totals["prefill_requests"])

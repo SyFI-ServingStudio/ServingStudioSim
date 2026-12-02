@@ -393,6 +393,26 @@ pub fn read_worker_gpu_counts(log_dir: &Path) -> Option<Vec<(String, u16, usize)
     (!rows.is_empty()).then_some(rows)
 }
 
+/// Physical GPU count of each worker the caller folds, from whichever producer
+/// wrote the run: a simulation's `run_meta.json` roster, else a timing
+/// prediction's single `prediction.meta.json` `gpu_count` (a prediction folds one
+/// worker per pool, so that count describes every worker its manifests name).
+/// `None` when neither sidecar names a GPU count.
+pub fn resolve_worker_gpu_counts<'a>(
+    log_dir: &Path,
+    workers: impl IntoIterator<Item = &'a (String, u16)>,
+) -> Option<Vec<(String, u16, usize)>> {
+    read_worker_gpu_counts(log_dir).or_else(|| {
+        let (gpu_count, _) = read_prediction_gpu(log_dir)?;
+        Some(
+            workers
+                .into_iter()
+                .map(|(pool_tag, worker_id)| (pool_tag.clone(), *worker_id, gpu_count))
+                .collect(),
+        )
+    })
+}
+
 pub fn report_path(log_dir: &Path, name: &str) -> PathBuf {
     log_dir.join(REPORTS_DIR).join(name)
 }

@@ -87,6 +87,7 @@ DOC = KernelDoc(
         "default dispatch.",
     ),
     reference=None,
+    fuses_communication=True,
 )
 
 # Source evidence for BackendSupport:

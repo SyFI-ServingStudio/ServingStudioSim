@@ -99,6 +99,7 @@ DOC = KernelDoc(
         "to a power of two), so num_gpus is at most 8.",
     ),
     reference="profiling.runners.comm.rs_sconv_ag_residual_rms_norm_reference",
+    fuses_communication=True,
 )
 
 

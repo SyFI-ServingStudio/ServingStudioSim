@@ -1,10 +1,11 @@
-//! Hardware peaks from `gpu/spec.json` — the R5 "hardware limit" rung — and the
-//! entry's measured `sustained` rates, the R4a "sustained limit" rung.
+//! Hardware peaks from `gpu/spec.json` — the R5 "hardware limit" rung (compute,
+//! HBM, and the one-way interconnect for communication leaves) — and the entry's
+//! measured `sustained` rates, the R4a "sustained limit" rung.
 //! [`DtypeClass`] also keys R4a's and R4b's measured GEMM rates.
 //!
 //! R5 divides each leaf's active throughput unit by the matching spec-sheet
 //! peak. Unlocked analysis reuses R3's grid regime; locked-batch analysis uses
-//! the leaf's current operating-point regime. The R4→R5 gap is therefore the
+//! the leaf's current operating-point regime. The R4b→R5 gap is therefore the
 //! profiled↔hardware maturity gap under the chosen batching assumption.
 //!
 //! The catalog JSON is parsed in exactly one place: [`crate::hardware::resolve_gpu`].
@@ -36,6 +37,9 @@ pub(crate) struct GpuSpec {
     /// not measured).
     sustained_tflops_by_class: [f64; DtypeClass::COUNT],
     pub sustained_copy_gbps: f64,
+    /// One-way interconnect GB/s (the catalog's bidirectional
+    /// `interconnect_bandwidth_gbps` halved): a communication leaf's R5 rate.
+    pub interconnect_one_way_gbps: f64,
 }
 
 /// The tensor-core precision a dtype string runs at. R5 picks its spec-sheet
@@ -139,6 +143,7 @@ pub(crate) fn load_gpu_spec(repo_root: &Path, gpu_name: &str) -> Option<(String,
         mem_bandwidth_gbps: resolved.mem_bandwidth_gbps.unwrap_or(0.0),
         sustained_tflops_by_class,
         sustained_copy_gbps: resolved.sustained_copy_gbps.unwrap_or(0.0),
+        interconnect_one_way_gbps: resolved.one_way_gbps().unwrap_or(0.0),
     };
     Some((resolved.canonical_name, spec))
 }

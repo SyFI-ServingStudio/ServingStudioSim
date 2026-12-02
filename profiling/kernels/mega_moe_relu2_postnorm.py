@@ -140,6 +140,7 @@ DOC = KernelDoc(
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",
+    fuses_communication=True,
 )
 
 

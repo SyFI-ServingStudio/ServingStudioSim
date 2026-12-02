@@ -268,7 +268,11 @@ class KernelDoc:
     ``reference`` is the module path of a PyTorch reference implementation, or
     None when a measured backend is itself the reference. ``view`` declares a
     chart over several of the kind's configs (:class:`ConfigView`), for a kind
-    whose Rust config carries both of its fields.
+    whose Rust config carries both of its fields. ``fuses_communication`` marks a
+    kind that moves data between GPUs inside a launch that also computes (a GEMM
+    fused with an all-gather, a MoE layer that dispatches and combines its own
+    tokens): optimality keeps it a local kernel, and its measured time, hence its
+    distance to the hardware limit, includes that network time.
     """
 
     title: str
@@ -282,6 +286,7 @@ class KernelDoc:
     caveats: tuple[str, ...] = ()
     reference: str | None = None
     view: ConfigView | None = None
+    fuses_communication: bool = False
 
     def __post_init__(self) -> None:
         # A one-item tuple without its trailing comma is a bare string, which
@@ -304,7 +309,8 @@ def kernel_doc(kernel_kind: str) -> KernelDoc | None:
 
 
 def kind_vocabulary() -> dict:
-    """Each registered kind's title and category, and the categories in order.
+    """Each registered kind's title, category and ``fuses_communication`` flag,
+    and the categories in order.
 
     What a view needs to name a kernel and group it by family. ``analyze
     serve`` serves it as ``GET /api/analyzer/v1/kernel-kinds``, so the UI groups
@@ -319,7 +325,11 @@ def kind_vocabulary() -> dict:
         "schema_version": 1,
         "categories": list(CATEGORIES),
         "kinds": {
-            kind: {"title": doc.title, "category": doc.category}
+            kind: {
+                "title": doc.title,
+                "category": doc.category,
+                "fuses_communication": doc.fuses_communication,
+            }
             for kind, doc in docs.items()
             if doc is not None
         },

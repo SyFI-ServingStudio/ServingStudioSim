@@ -66,6 +66,7 @@ DOC = KernelDoc(
         "needs happens after the gather and is not part of this measurement.",
     ),
     reference=None,
+    fuses_communication=True,
 )
 
 

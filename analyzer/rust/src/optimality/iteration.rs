@@ -372,11 +372,7 @@ async fn fold_exact_iteration(
         .map(|(name, spec)| (Some(name), spec))
         .unwrap_or((None, GpuSpec::default()));
     let hardware_bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
-    let grid_peak_catalog = if lock_batch_size {
-        grid_peaks::GridPeakCatalog::batch_locked()
-    } else {
-        grid_peaks::load_cached(log_dir)
-    };
+    let grid_peak_catalog = grid_peaks::load_cached(log_dir);
     let peaks_source = grid_peak_catalog.source.clone();
     // Read-only like the grid peaks: an exact-iteration request reuses the
     // sidecar `analyze run` wrote rather than spawning a profile.db query.

@@ -1,5 +1,5 @@
 //! Worker / pool / cluster tiers — turn the fold's per-worker accumulators into
-//! the named R0..R5 rung values (with R4a and R4b), then roll them up. Pool and cluster are sums of
+//! the named R0..R5 rung values (R4a and R4b between R3 and R5), then roll them up. Pool and cluster are sums of
 //! the worker tier, so they live here alongside it rather than in a third file.
 //! Also owns the level → payload JSON (`level_entry_json`) and the report-side rung
 //! object (`rung_report_json`).
@@ -12,7 +12,7 @@ use super::floors::{Floors, FloorsByLevel};
 use super::fold::WorkerFoldAccumulator;
 use super::{ms_to_s, ratio};
 
-/// Named R0..R5 GPU·ms values, R4a and R4b between R4 and R5. This is the additive hierarchy unit; keeping
+/// Named R0..R5 GPU·ms values, R4a and R4b between R3 and R5. This is the additive hierarchy unit; keeping
 /// fields named prevents the rung-order assumptions that a `[f64; 7]` leaks to
 /// every consumer.
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,7 +21,6 @@ pub(super) struct BaseRungs {
     pub(super) busy: f64,
     pub(super) balanced: f64,
     pub(super) per_config_best: f64,
-    pub(super) ignore_network: f64,
     pub(super) sustained_limit: f64,
     pub(super) achievable_limit: f64,
     pub(super) hardware_limit: f64,
@@ -33,7 +32,6 @@ impl BaseRungs {
         self.busy += other.busy;
         self.balanced += other.balanced;
         self.per_config_best += other.per_config_best;
-        self.ignore_network += other.ignore_network;
         self.sustained_limit += other.sustained_limit;
         self.achievable_limit += other.achievable_limit;
         self.hardware_limit += other.hardware_limit;
@@ -43,8 +41,7 @@ impl BaseRungs {
         self.busy = self.busy.min(self.real).max(0.0);
         self.balanced = self.balanced.min(self.busy).max(0.0);
         self.per_config_best = self.per_config_best.min(self.balanced).max(0.0);
-        self.ignore_network = self.ignore_network.min(self.per_config_best).max(0.0);
-        self.sustained_limit = self.sustained_limit.min(self.ignore_network).max(0.0);
+        self.sustained_limit = self.sustained_limit.min(self.per_config_best).max(0.0);
         self.achievable_limit = self.achievable_limit.min(self.sustained_limit).max(0.0);
         self.hardware_limit = self.hardware_limit.min(self.achievable_limit).max(0.0);
     }
@@ -85,16 +82,14 @@ pub(super) fn assemble_tiers(workers: &[WorkerFoldAccumulator]) -> TierAggregate
             worker_anchor_factors[worker_index] = anchor_factor;
             rungs.balanced = anchor_factor * worker.sampled_rungs_ms[0];
             rungs.per_config_best = anchor_factor * worker.sampled_rungs_ms[1];
-            rungs.ignore_network = anchor_factor * worker.sampled_rungs_ms[2];
-            rungs.sustained_limit = anchor_factor * worker.sampled_rungs_ms[3];
-            rungs.achievable_limit = anchor_factor * worker.sampled_rungs_ms[4];
-            rungs.hardware_limit = anchor_factor * worker.sampled_rungs_ms[5];
+            rungs.sustained_limit = anchor_factor * worker.sampled_rungs_ms[2];
+            rungs.achievable_limit = anchor_factor * worker.sampled_rungs_ms[3];
+            rungs.hardware_limit = anchor_factor * worker.sampled_rungs_ms[4];
         } else {
             // No sampled rows for this worker: leave R2..R5 = R1 (all lower buckets
             // 0) rather than 0 (which would over-attribute to imbalance).
             rungs.balanced = rungs.busy;
             rungs.per_config_best = rungs.busy;
-            rungs.ignore_network = rungs.busy;
             rungs.sustained_limit = rungs.busy;
             rungs.achievable_limit = rungs.busy;
             rungs.hardware_limit = rungs.busy;
@@ -205,17 +200,13 @@ fn level_entry_json(
     };
     let green_s = ms_to_s(rungs.hardware_limit);
 
-    // The seven buckets above the green floor are the same telescoping rung diffs.
+    // The six buckets above the green floor are the same telescoping rung diffs.
     let mut bucket_obj = serde_json::Map::new();
     for (bucket_key, bucket_gpu_ms) in [
         ("idle", idle),
         ("imbalance", rungs.busy - rungs.balanced),
         ("batching", rungs.balanced - rungs.per_config_best),
-        (
-            "communication",
-            rungs.per_config_best - rungs.ignore_network,
-        ),
-        ("kernel_gap", rungs.ignore_network - rungs.sustained_limit),
+        ("kernel_gap", rungs.per_config_best - rungs.sustained_limit),
         ("power_gap", rungs.sustained_limit - rungs.achievable_limit),
         (
             "hardware_gap",
@@ -232,7 +223,6 @@ fn level_entry_json(
         "busy": ms_to_s(rungs.busy),
         "balanced": ms_to_s(rungs.balanced),
         "per_config_best": ms_to_s(rungs.per_config_best),
-        "ignore_network": ms_to_s(rungs.ignore_network),
         "sustained_limit": ms_to_s(rungs.sustained_limit),
         "achievable_limit": ms_to_s(rungs.achievable_limit),
         "hardware_limit": ms_to_s(rungs.hardware_limit),
@@ -314,7 +304,6 @@ pub(super) fn rung_report_json(rungs: &BaseRungs, floor: Option<Floors>) -> Valu
         "busy": ms_to_s(rungs.busy),
         "balanced": ms_to_s(rungs.balanced),
         "per_config_best": ms_to_s(rungs.per_config_best),
-        "ignore_network": ms_to_s(rungs.ignore_network),
         "sustained_limit": ms_to_s(rungs.sustained_limit),
         "achievable_limit": ms_to_s(rungs.achievable_limit),
         "hardware_limit": ms_to_s(rungs.hardware_limit),
@@ -324,8 +313,7 @@ pub(super) fn rung_report_json(rungs: &BaseRungs, floor: Option<Floors>) -> Valu
         "idle": bucket_ms(rungs.real - rungs.busy),
         "imbalance": bucket_ms(rungs.busy - rungs.balanced),
         "batching": bucket_ms(rungs.balanced - rungs.per_config_best),
-        "communication": bucket_ms(rungs.per_config_best - rungs.ignore_network),
-        "kernel_gap": bucket_ms(rungs.ignore_network - rungs.sustained_limit),
+        "kernel_gap": bucket_ms(rungs.per_config_best - rungs.sustained_limit),
         "power_gap": bucket_ms(rungs.sustained_limit - rungs.achievable_limit),
         "hardware_gap": bucket_ms(rungs.achievable_limit - rungs.hardware_limit),
     });
@@ -363,8 +351,7 @@ mod tests {
             real: 10_000.0,
             busy: 9_000.0,
             balanced: 8_000.0,
-            per_config_best: 7_000.0,
-            ignore_network: 6_000.0,
+            per_config_best: 6_000.0,
             sustained_limit: 5_800.0,
             achievable_limit: 5_500.0,
             hardware_limit: 5_000.0,

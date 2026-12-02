@@ -2192,6 +2192,8 @@ def test_every_public_arch_on_an_fp4_checkpoint_is_labeled_fp4():
             "quant_algo"
         ) == "NVFP4"
         assert (preset["arch"]["type"] in work_floors._FP4_ARCHS) == fp4, path.name
+        mxfp4 = (raw.get("quantization_config") or {}).get("quant_method") == "mxfp4"
+        assert (preset["arch"]["type"] in work_floors._MXFP4_FP8_COMPUTE_ARCHS) == mxfp4, path.name
 
 
 def test_vllm_location_map_covers_every_non_communication_leaf():
