@@ -197,9 +197,14 @@ def test_every_attention_member_declares_its_kv_cache(index):
             )
             # Each entry comes in three sizes the page reads as given: over the
             # partition, stored once, and on one of the partition's GPUs. Every
-            # part, a draft's own-pool part too, says how it is stored and
-            # whose it is.
-            for part in parts + kv["layout"]["separate_pool_parts"]:
+            # part says how it is stored, whose it is and where the engine
+            # keeps it.
+            for part in parts:
+                assert part["overhead"]["stored_in"] in (
+                    "shared_pool",
+                    "own_pool",
+                    "preallocated_slots",
+                ), (preset.id, member.params, part["name"])
                 assert part["precision"]["label"] and part["precision"]["tensors"], (
                     preset.id,
                     member.params,

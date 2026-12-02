@@ -26,7 +26,9 @@ use crate::arch::contract::{
     split_short_appends, IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel,
     UnifiedArchInput,
 };
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::arch::kv_layout::{
+    EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
+};
 use crate::common::Fabric;
 use crate::op::spec::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
 use crate::op::Op;
@@ -957,7 +959,7 @@ struct MultiStep {
 ///
 /// Live vLLM `--draft-kv-pool` isolates the 5 DSpark draft layers in separate
 /// Pool 1 (`7.61 GiB/GPU`), outside Pool 0's `50.00 GiB/GPU` budget, so
-/// [`kv_cache_layout`] lists `dspark_draft` as a separate-pool part, never
+/// [`kv_cache_layout`] adds `dspark_draft`, stored in its own pool and never
 /// charged against Pool 0.
 /// `fixed_device_bytes` reserves ONLY 1 Pool 0 null block (`256 KiB/GPU * tp`),
 /// and `block_tokens = 32` matches vLLM Pool 0's `256 KiB/block/GPU` geometry.
@@ -992,15 +994,17 @@ pub fn kv_cache_layout_for(model: &ErgoModelCfg, tp_size: u16) -> KvCacheLayout 
         })
 }
 
-/// [`kv_cache_layout_for`] plus the DSpark draft's KV, listed in its own pool:
-/// `num_hidden_layers` BF16 sliding-window GQA layers, KV heads split by TP.
+/// [`kv_cache_layout_for`] plus the DSpark draft's KV: `num_hidden_layers`
+/// BF16 sliding-window GQA layers, KV heads split by TP. vLLM
+/// `--draft-kv-pool` keeps it in Pool 1, a pool of its own, so it is stored
+/// in [`PartStorage::OwnPool`] and never charged against Pool 0.
 pub fn kv_cache_layout(model: &ErgoModelCfg, draft: &ErgoDsparkCfg, tp_size: u16) -> KvCacheLayout {
     let draft_bpt = u64::from(draft.num_hidden_layers)
         * 2
         * u64::from(draft.num_key_value_heads)
         * u64::from(draft.head_dim)
         * 2; // BF16 = 2 B/elem
-    kv_cache_layout_for(model, tp_size).with_separate_pool_part(
+    kv_cache_layout_for(model, tp_size).with_part(
         KvCachePart::sliding_window(
             "dspark_draft",
             draft.sliding_window,
@@ -1008,6 +1012,7 @@ pub fn kv_cache_layout(model: &ErgoModelCfg, draft: &ErgoDsparkCfg, tp_size: u16
             KvPrecision::BF16,
         )
         .held_by(ModelRole::Draft)
+        .stored_in(PartStorage::OwnPool)
         .sharded(u32::from(tp_size)),
     )
 }
@@ -2034,8 +2039,18 @@ mod tests {
         let m = load_target();
         let d = load_draft();
         let layout = kv_cache_layout(&m, &d, 8);
-        // Pool 0 holds target_global + target_swa only (dspark_draft is in isolated Pool 1).
-        assert_eq!(layout.parts.len(), 2);
+        // Pool 0 holds target_global + target_swa only; dspark_draft is listed
+        // but kept in its own Pool 1.
+        assert_eq!(
+            layout
+                .pool_parts()
+                .map(|part| part.name)
+                .collect::<Vec<_>>(),
+            ["target_global", "target_swa"]
+        );
+        let draft = &layout.parts[2];
+        assert_eq!(draft.name, "dspark_draft");
+        assert_eq!(draft.overhead.stored_in, PartStorage::OwnPool);
         // Global: 16 layers x 2 x 1 KV head/GPU x 128 x 1B = 4,096 B/tok/GPU
         assert_eq!(layout.parts[0].name, "target_global");
         assert_eq!(layout.parts[0].per_gpu_bytes_per_entry(), 4096.0);

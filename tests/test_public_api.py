@@ -763,7 +763,7 @@ def test_get_predict_passes_the_accepted_draft_fraction(
 
 # One part of each growth: a compressed per-token part split over 4 GPUs, a
 # sliding window kept whole on each, and one state per request; and a draft's
-# window the engine keeps in a pool of its own.
+# window the engine keeps in a pool of its own, which counts like any other.
 FP8 = {"label": "fp8 e4m3", "tensors": [{"dtype": "fp8_e4m3"}]}
 BF16 = {"label": "bf16", "tensors": [{"dtype": "bf16"}]}
 FP32 = {"label": "fp32", "tensors": [{"dtype": "fp32"}]}
@@ -781,6 +781,11 @@ KV = {
                 "per_gpu_bytes_per_entry": 100.0,
                 "placement": {"shards": 4, "replicas": 1},
                 "prefix_reusable": True,
+                "overhead": {
+                    "padded_bytes_per_entry": None,
+                    "copies": None,
+                    "stored_in": "shared_pool",
+                },
             },
             {
                 "name": "swa",
@@ -792,6 +797,11 @@ KV = {
                 "per_gpu_bytes_per_entry": 10.0,
                 "placement": {"shards": 1, "replicas": 4},
                 "prefix_reusable": True,
+                "overhead": {
+                    "padded_bytes_per_entry": None,
+                    "copies": None,
+                    "stored_in": "shared_pool",
+                },
             },
             {
                 "name": "state",
@@ -803,9 +813,12 @@ KV = {
                 "per_gpu_bytes_per_entry": 1000.0,
                 "placement": {"shards": 1, "replicas": 4},
                 "prefix_reusable": False,
+                "overhead": {
+                    "padded_bytes_per_entry": 6000,
+                    "copies": 2,
+                    "stored_in": "shared_pool",
+                },
             },
-        ],
-        "separate_pool_parts": [
             {
                 "name": "draft_swa",
                 "model": "draft",
@@ -816,6 +829,11 @@ KV = {
                 "per_gpu_bytes_per_entry": 20.0,
                 "placement": {"shards": 4, "replicas": 1},
                 "prefix_reusable": True,
+                "overhead": {
+                    "padded_bytes_per_entry": None,
+                    "copies": None,
+                    "stored_in": "own_pool",
+                },
             },
         ],
         "engine": {"block_tokens": None, "fixed_device_bytes": 0},
@@ -826,25 +844,25 @@ KV = {
 def test_a_requests_kv_cache_is_each_parts_entries_times_its_entry() -> None:
     sizes = attention.sizes(KV, 1001)
     c4, swa, state, draft = sizes["parts"]
-    assert (c4["model"], c4["precision"]["label"], c4["separate_pool"]) == (
-        "target",
-        "fp8 e4m3",
-        False,
-    )
+    assert (c4["model"], c4["precision"]["label"]) == ("target", "fp8 e4m3")
+    # Where the engine keeps a part is the only engine field passed on.
+    assert c4["overhead"] == {"stored_in": "shared_pool"}
+    assert state["overhead"] == {"stored_in": "shared_pool"}
     # A compressed part rounds its entries up; a window holds at most its tokens.
     assert (c4["tokens_held"], c4["entries"]) == (1001, 251)
     assert c4["bytes"] == {"one_copy": 100400, "per_gpu": 25100.0, "partition": 100400}
     assert (swa["tokens_held"], swa["entries"]) == (128, 128)
     assert swa["bytes"] == {"one_copy": 1280, "per_gpu": 1280.0, "partition": 5120}
     assert (state["tokens_held"], state["entries"]) == (None, 1)
-    assert sizes["total"] == {"one_copy": 102680, "per_gpu": 27380.0, "partition": 109520}
-    assert sizes["per_token"] == {"one_copy": 100, "per_gpu": 25.0, "partition": 100}
-    assert sizes["window"] == {"one_copy": 1280, "per_gpu": 1280.0, "partition": 5120}
-    assert sizes["per_request"] == {"one_copy": 1000, "per_gpu": 1000.0, "partition": 4000}
-    assert sum(p["share"] for p in sizes["parts"][:3]) == pytest.approx(1.0)
-    # The draft's own pool is listed, sized, and left out of every total.
-    assert (draft["model"], draft["separate_pool"], draft["share"]) == ("draft", True, None)
+    # The draft's window counts like any other part, though its engine keeps
+    # it in a pool of its own.
+    assert (draft["model"], draft["overhead"]) == ("draft", {"stored_in": "own_pool"})
     assert draft["bytes"] == {"one_copy": 5120, "per_gpu": 1280.0, "partition": 5120}
+    assert sizes["total"] == {"one_copy": 107800, "per_gpu": 28660.0, "partition": 114640}
+    assert sizes["per_token"] == {"one_copy": 100, "per_gpu": 25.0, "partition": 100}
+    assert sizes["window"] == {"one_copy": 6400, "per_gpu": 2560.0, "partition": 10240}
+    assert sizes["per_request"] == {"one_copy": 1000, "per_gpu": 1000.0, "partition": 4000}
+    assert sum(p["share"] for p in sizes["parts"]) == pytest.approx(1.0)
     # Below the window it holds every token.
     assert attention.sizes(KV, 100)["parts"][1]["entries"] == 100
 
@@ -869,9 +887,9 @@ def test_get_attention_sizes_one_members_kv_cache_at_a_length(db: Path, tmp_path
     )
     assert document["kv_cache"]["attention_shards"] == 4
     assert document["kv_cache"]["total"] == {
-        "one_copy": 102680,
-        "per_gpu": 27380.0,
-        "partition": 109520,
+        "one_copy": 107800,
+        "per_gpu": 28660.0,
+        "partition": 114640,
     }
     assert answer.headers["cache-control"] == "public, max-age=3600"
     assert get(tp_size=1, tokens=4097).status_code == 400
