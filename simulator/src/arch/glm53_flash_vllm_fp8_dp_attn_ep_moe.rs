@@ -1948,7 +1948,12 @@ impl Glm53FlashDpAttnEpModel {
         if prefill_chunk_pairs.is_empty() && segments.is_empty() && decode_kv_lens.is_empty() {
             return 0.0;
         }
-        let dsa = dsa_with_segments(prefill_chunk_pairs, segments, decode_kv_lens);
+        let dsa = dsa_with_segments(
+            prefill_chunk_pairs,
+            segments,
+            decode_kv_lens,
+            self.verify_width,
+        );
         let mut slots = vec![LeafMetrics::ZERO; model.probe_slots];
         let mut scratch = Vec::new();
         let mut evaluator = Evaluator::new(&mut slots);
@@ -2194,11 +2199,11 @@ fn normalize_input(
                 },
             )
         } else {
-            let (kda, dsa) = attention_inputs(&own_pairs, &group.decode_kv_lens);
+            let (kda, dsa) = attention_inputs(&own_pairs, &group.decode_kv_lens, verify_width);
             (if kda_idle { placeholder_kda() } else { kda }, dsa)
         };
         if !dsa_cp.is_empty() {
-            dsa = context_parallel_dsa(dsa_cp, rank, group, dsa)?;
+            dsa = context_parallel_dsa(dsa_cp, rank, group, dsa, verify_width)?;
         }
         ranks.push(RankBatch {
             rows: scheduled.max(verify_width),
@@ -2285,6 +2290,7 @@ fn context_parallel_dsa(
     rank: usize,
     group: &crate::arch::contract::ArchGroupInput,
     own: Glm53DsaAttnLocalWorkletInput,
+    verify_width: u32,
 ) -> std::result::Result<Glm53DsaAttnLocalWorkletInput, String> {
     let moved: Vec<usize> = dsa_cp
         .iter()
@@ -2311,7 +2317,12 @@ fn context_parallel_dsa(
     if moved.is_empty() && segments.is_empty() {
         return Ok(own);
     }
-    Ok(dsa_with_segments(&pairs, &segments, &group.decode_kv_lens))
+    Ok(dsa_with_segments(
+        &pairs,
+        &segments,
+        &group.decode_kv_lens,
+        verify_width,
+    ))
 }
 
 /// A rank's DSA input: its own chunks split the way vLLM's metadata does
@@ -2323,8 +2334,9 @@ fn dsa_with_segments(
     prefill_chunk_pairs: &[(u32, u32)],
     segments: &[(u32, u32)],
     decode_kv_lens: &[u32],
+    verify_width: u32,
 ) -> Glm53DsaAttnLocalWorkletInput {
-    let (_, mut dsa) = attention_inputs(prefill_chunk_pairs, decode_kv_lens);
+    let (_, mut dsa) = attention_inputs(prefill_chunk_pairs, decode_kv_lens, verify_width);
     dsa.prefill_chunk_pairs.extend_from_slice(segments);
     dsa
 }
@@ -2708,6 +2720,52 @@ mod tests {
         .unwrap();
         let rows: Vec<_> = eager.ranks.iter().map(|rank| rank.rows).collect();
         assert_eq!(rows, [3, 40, 1, 1]);
+    }
+
+    /// Regression (dpp/agentx/mbt8192_c512): a fresh 13,696-token prompt
+    /// chunked to `(2, 1)` by a spent token budget beside 8-row verifies runs
+    /// as a decode, billed one verify group; its context is billed at least
+    /// `verify_width` keys, so the DSA worklet (decode_next_n 8) accepts it.
+    #[test]
+    fn a_short_append_under_a_verify_is_billed_at_least_the_verify_width() {
+        let verify = ArchGroupInput {
+            batch_tokens: 8 + 1,
+            prefill_tokens: 1,
+            decode_tokens: 8,
+            prefill_chunk_pairs: vec![(2, 1)],
+            decode_kv_lens: vec![100],
+            total_kv_len: 0,
+        };
+        let batch = normalize_input(
+            &input(vec![
+                verify,
+                prefill(0, 8),
+                prefill(500, 1),
+                prefill(0, 8),
+            ]),
+            &[],
+            4,
+            1,
+            131072,
+            8,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(batch.ranks[0].dsa.decode_kv_lens, [100, 8]);
+        assert!(batch.ranks[0].dsa.prefill_chunk_pairs.is_empty());
+        // A long-context append keeps its own context.
+        assert_eq!(batch.ranks[2].dsa.decode_kv_lens, [501]);
+        assert!(batch
+            .ranks
+            .iter()
+            .flat_map(|rank| &rank.dsa.decode_kv_lens)
+            .all(|&kv| kv >= 8));
+        // The same probe path (`dsa_with_segments`) clamps too.
+        let dsa = dsa_with_segments(&[(2, 1)], &[], &[], 8);
+        assert_eq!(dsa.decode_kv_lens, [8]);
+        // Without a verify the context is unchanged.
+        let plain = dsa_with_segments(&[(2, 1)], &[], &[], 1);
+        assert_eq!(plain.decode_kv_lens, [3]);
     }
 
     #[test]
