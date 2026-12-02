@@ -53,8 +53,8 @@ GQA_ROWS = [1 << i for i in range(16)]
 DECODE_ROWS = [1 << i for i in range(11)]
 CHUNK = [128, 256, 512, 1024, 2048, 4096, 8192]
 GQA_CONTEXT = [128, 512, 1024, 2048, 4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-FFN_ROWS = [8 << i for i in range(14)]
-HEAD_ROWS = [1 << i for i in range(11)]
+FFN_ROWS = [1 << i for i in range(17)]  # FFN_ROWS_FINE
+HEAD_ROWS = [1 << i for i in range(11)]  # Rust HEAD_ROWS
 
 # ── Trainium2 LNC2 core (gpu/spec.json Trainium2-LNC2) ───────────────────────
 PEAK_BF16 = 158e12
@@ -131,18 +131,24 @@ LOC_PRE = {8: 0.29, 4: 0.15, 2: 0.08, 1: 0.04}          # ms per 1k tokens
 CP_PARTIAL_C = 0.03
 PROJ_C0 = {tq: DEC_C0[tq] - CP_PARTIAL_C for tq in DEC_C0}
 MOE_CALL, MOE_ITEM_DEC, MOE_ITEM_128 = 0.016, 0.143, 0.158  # j14 decode, j17 prefill tiles
+# per expert-TP width I_l: (t_call, t_item <= 32 rows, t_item 128-row tile) ms (INTERFACES j14/j17; 128-row tiles
+# measured at 4096 and 1024, others scaled by I_l with the 1024 point's overhead)
+MOE_ITEMS = {4096: (0.016, 0.143, 0.158), 2048: (0.020, 0.082, 0.105), 1024: (0.018, 0.051, 0.060),
+             512: (0.013, 0.0285, 0.037), 256: (0.018, 0.0213, 0.026), 64: (0.020, 0.0184, 0.020)}
 # BF16 shard calls (j17, T <= 32): I_l 128 -> 48 us, 512 -> 69 us, 2048 -> 166 us
 BF16_SMALL = {128: 0.048, 512: 0.069, 2048: 0.166}
 GEMM_TFS = 145e12   # plain BF16 GEMM on one LNC2 core (attention.md)
 DMA_BPS = 650e9     # HBM->SBUF with 8 KiB runs (INTERFACES.md j14)
 
 
-def _moe_routed_ms(n: int, local: int, samples: int = 300) -> float:
+def _moe_routed_ms(n: int, local: int, inter: int = 4096, samples: int = 300) -> float:
     """Busiest core of the world: 16 us + its items, uniform top-8 routing (Monte Carlo, fixed seed)."""
     import random
     rng = random.Random(1234 + n)
-    ranks = EXPERTS // local
+    samples = max(40, samples * 4 // local)
+    ranks = EXPERTS // local  # EP groups (an expert-TP group's ranks all run the group's experts)
     p = TOPK / EXPERTS
+    call, it_dec, it_128 = MOE_ITEMS[inter]
     tot = 0.0
     for _ in range(samples):
         worst = 0.0
@@ -155,10 +161,10 @@ def _moe_routed_ms(n: int, local: int, samples: int = 300) -> float:
                     r = max(0, int(rng.gauss(n * p, (n * p * (1 - p)) ** 0.5) + 0.5))
                 if r == 0:
                     continue
-                t += MOE_ITEM_DEC if r <= 32 else math.ceil(r / 128) * MOE_ITEM_128
+                t += it_dec if r <= 32 else math.ceil(r / 128) * it_128
             worst = max(worst, t)
         tot += worst
-    return MOE_CALL + tot / samples
+    return call + tot / samples
 
 
 _MOE_CACHE: dict = {}
@@ -205,9 +211,9 @@ def estimate(kind: str, a: dict) -> tuple[float, float, float]:
     if kind == "moe_partial":
         n, le, inter, sh = (a["num_tokens"], a["local_experts"], a["intermediate_size"],
                             a["shared_intermediate_size"])
-        key = (n, le)
+        key = (n, le, inter)
         if key not in _MOE_CACHE:
-            _MOE_CACHE[key] = _moe_routed_ms(n, le)
+            _MOE_CACHE[key] = _moe_routed_ms(n, le, inter)
         routed = _MOE_CACHE[key]
         own = math.ceil(n / WORLD)
         # router on own rows (fp32-exact BF16 GEMM) + shared-expert 1/world column shard over all rows (BF16)
@@ -275,11 +281,6 @@ def cells():
                         num_tokens=t, context_len=c, num_q_heads=qh, num_kv_heads=kvh,
                         head_dim=HD, window=win, dtype="bf16",
                     )
-        vl = -(-VOCAB // tp)
-        for n in HEAD_ROWS:
-            yield "lm_head", dict(num_tokens=n, hidden_size=H, vocab_size=vl, hc_mult=1, dtype="bf16")
-        for n in TOKENS:
-            yield "embed", dict(num_tokens=n, hidden_size=H, vocab_size=vl, hc_mult=1, dtype="bf16")
         inters = {DENSE_I // WORLD, -(-DENSE_I // tp), -(-SHARED_I // tp)}
         for inter in sorted(inters):
             for n in FFN_ROWS:
@@ -287,13 +288,19 @@ def cells():
                     num_tokens=n, hidden_size=H, intermediate_size=inter, dtype="bf16",
                     weight_dtype="bf16",
                 )
-    for sh in (SHARED_I // WORLD, 0):
-        for n in FFN_ROWS:
-            yield "moe_partial", dict(
-                num_tokens=n, hidden_size=H, num_experts=EXPERTS, top_k=TOPK,
-                local_experts=EXPERTS // WORLD, intermediate_size=MOE_I,
-                shared_intermediate_size=sh, dtype="bf16", weight_dtype="fp8_e4m3",
-            )
+    for vl in sorted({-(-VOCAB // t) for t in TPS + (WORLD,)}):
+        for n in HEAD_ROWS:
+            yield "lm_head", dict(num_tokens=n, hidden_size=H, vocab_size=vl, hc_mult=1, dtype="bf16")
+        for n in TOKENS:
+            yield "embed", dict(num_tokens=n, hidden_size=H, vocab_size=vl, hc_mult=1, dtype="bf16")
+    for etp in (1, 2, 4, 8, 16, 64):
+        for sh in (SHARED_I // WORLD, 0):
+            for n in FFN_ROWS:
+                yield "moe_partial", dict(
+                    num_tokens=n, hidden_size=H, num_experts=EXPERTS, top_k=TOPK,
+                    local_experts=EXPERTS // (WORLD // etp), intermediate_size=MOE_I // etp,
+                    shared_intermediate_size=sh, dtype="bf16", weight_dtype="fp8_e4m3",
+                )
 
 
 def comm_rows():

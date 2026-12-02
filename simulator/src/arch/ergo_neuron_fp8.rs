@@ -203,6 +203,10 @@ pub struct ErgoNeuronParallel {
     /// DP groups a global layer's KV is striped over (1 = no CP).
     pub global_cp: u32,
     pub moe_dispatch: MoeDispatch,
+    /// Expert TP: each expert's intermediate dim split over `moe_tp` ranks
+    /// (EP = world / moe_tp); the per-route fp32 partials are all-reduced over
+    /// the moe_tp group before the expert RMSNorm.
+    pub moe_tp: u32,
     /// All-to-all time over an all-gather of the same per-rank bytes.
     pub a2a_factor: f32,
     pub region_granularity: RegionGranularity,
@@ -229,6 +233,12 @@ pub struct ErgoNeuronParallel {
     /// attn_tp > 8: the attn_tp / 8 ranks sharing a KV head split its global
     /// KV by context (intra-group CP) instead of replicating it.
     pub kv_split: bool,
+    /// Pooled (CP) partitions: cut every prefill chunk into one sequence-
+    /// parallel piece per DP group of the partition.
+    pub prefill_split: bool,
+    /// lm_head (and embedding) vocab-sharded over the whole world (sampled rows
+    /// all-gathered over the world) instead of over the TP group.
+    pub lm_world: bool,
     pub impls: ErgoNeuronImpls,
     pub kind_time_scale: Vec<KindTimeScale>,
 }
@@ -242,6 +252,7 @@ impl ErgoNeuronParallel {
             attn_tp: 8,
             global_cp: 8,
             moe_dispatch: MoeDispatch::AllGather,
+            moe_tp: 1,
             a2a_factor: 1.5,
             region_granularity: RegionGranularity::Layer,
             block_layers: 4,
@@ -260,6 +271,8 @@ impl ErgoNeuronParallel {
             expert_scale_overhead: 48.0 / 65536.0,
             embed_on_host: false,
             kv_split: true,
+            prefill_split: false,
+            lm_world: true,
             impls: ErgoNeuronImpls::default(),
             kind_time_scale: Vec::new(),
         }
@@ -294,10 +307,19 @@ impl ErgoNeuronParallel {
             self.dp()
         );
         ensure!(
-            m.num_experts % self.world == 0,
-            "the world {} does not split {} experts (EP = world)",
-            self.world,
-            m.num_experts
+            self.moe_tp >= 1 && self.world % self.moe_tp == 0,
+            "moe_tp {} must divide the world {}",
+            self.moe_tp,
+            self.world
+        );
+        ensure!(
+            m.num_experts % (self.world / self.moe_tp) == 0
+                && m.moe_intermediate % self.moe_tp == 0,
+            "EP {} x expert TP {} does not split {} experts of width {}",
+            self.world / self.moe_tp,
+            self.moe_tp,
+            m.num_experts,
+            m.moe_intermediate
         );
         ensure!(self.a2a_factor > 0.0, "a2a_factor must be positive");
         for (name, b) in [
@@ -448,6 +470,8 @@ struct Kernels {
     rs_cp: Option<Comm>,
     ag_world: Comm,
     rs_world: Comm,
+    ag_etp: Option<Comm>,
+    rs_etp: Option<Comm>,
 }
 
 impl Kernels {
@@ -464,7 +488,7 @@ impl Kernels {
         let wfp8 = DType::Fp8E4m3;
         let qh = m.num_heads / tp;
         let kvh = p.kv_heads_local(m);
-        let vocab_local = m.vocab_size.div_ceil(tp);
+        let vocab_local = m.vocab_size.div_ceil(if p.lm_world { p.world } else { tp });
         let a2a = p.moe_dispatch == MoeDispatch::AllToAll;
         let proj = shaped::<GqaProjSpec, u32>(
             &n("gqa_proj"),
@@ -520,6 +544,7 @@ impl Kernels {
             )?)
         };
         let ep = p.world;
+        let moe_ep = p.world / p.moe_tp;
         let moe = shaped::<MoePartialSpec, u32>(
             &n("moe_partial"),
             MoePartialKernelConfig {
@@ -528,8 +553,8 @@ impl Kernels {
                 hidden_size: m.hidden,
                 num_experts: m.num_experts,
                 top_k: m.top_k,
-                local_experts: m.num_experts / ep,
-                intermediate_size: m.moe_intermediate,
+                local_experts: m.num_experts / moe_ep,
+                intermediate_size: m.moe_intermediate / p.moe_tp,
                 shared_intermediate_size: if a2a {
                     0
                 } else {
@@ -661,6 +686,16 @@ impl Kernels {
             rs_cp,
             ag_world: ag("all_gather_world", p.world, wf)?,
             rs_world: rs("reduce_scatter_world", p.world, wf)?,
+            ag_etp: if p.moe_tp > 1 {
+                Some(ag("all_gather_etp", p.moe_tp, ErgoNeuronParallel::cores_fabric(p.moe_tp))?)
+            } else {
+                None
+            },
+            rs_etp: if p.moe_tp > 1 {
+                Some(rs("reduce_scatter_etp", p.moe_tp, ErgoNeuronParallel::cores_fabric(p.moe_tp))?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -689,6 +724,10 @@ impl GroupShape {
 #[derive(Clone, Debug, Default)]
 struct ForwardShape {
     groups: Vec<GroupShape>,
+    /// Unpadded rows of the forward (real decode rows / prefill tokens): the
+    /// routed-expert cost follows the real routes (padding rows are masked out
+    /// of the router).
+    real: u32,
 }
 
 impl ForwardShape {
@@ -750,6 +789,8 @@ enum Op {
     FfnRsTp,
     A2aDispatch,
     A2aCombine,
+    /// Expert-TP all-reduce of the per-route fp32 partials (rs + ag).
+    EtpReduce,
     HeadAg,
     LmHead,
     Combine,
@@ -828,6 +869,7 @@ fn op_label(op: Op) -> &'static str {
         Op::FfnRsTp => "ffn_reduce_scatter_tp",
         Op::A2aDispatch => "a2a_dispatch",
         Op::A2aCombine => "a2a_combine",
+        Op::EtpReduce => "expert_tp_allreduce",
         Op::HeadAg => "head_all_gather_tp",
         Op::LmHead => "lm_head",
         Op::Combine => "combine_all_gather",
@@ -871,6 +913,7 @@ impl PlanBuilder<'_> {
         match op {
             Op::Embed => rows(&k.embed),
             Op::EmbedRs | Op::RsTp | Op::FfnRsTp => comm(&k.rs_tp),
+            Op::HeadAg if self.p.lm_world => (k.ag_world.kind(), k.ag_world.config()),
             Op::AgTp | Op::HeadAg | Op::FfnAgTp => comm(&k.ag_tp),
             Op::Proj => rows(&k.proj),
             Op::AgCp => comm(&k.ag_cp),
@@ -894,6 +937,7 @@ impl PlanBuilder<'_> {
                 None => rows(&k.dense),
             },
             Op::RsWorld => (k.rs_world.kind(), k.rs_world.config()),
+            Op::EtpReduce => comm(&k.rs_etp),
             Op::LmHead => rows(&k.lm_head),
             Op::Launch | Op::Step => (
                 "neuron_launch",
@@ -978,8 +1022,14 @@ impl PlanBuilder<'_> {
             if tp > 1 {
                 attn.push(Op::RsTp);
             }
+            let etp = self.p.moe_tp > 1 && ffn == Ffn::Moe;
             let ffn_ops: Vec<Op> = if !a2a {
-                vec![Op::AgWorld, Op::Ffn(ffn), Op::RsWorld]
+                let mut v = vec![Op::AgWorld, Op::Ffn(ffn)];
+                if etp {
+                    v.push(Op::EtpReduce);
+                }
+                v.push(Op::RsWorld);
+                v
             } else {
                 let mut v = Vec::new();
                 if tp > 1 {
@@ -990,7 +1040,11 @@ impl PlanBuilder<'_> {
                     v.push(Op::FfnRsTp);
                 }
                 if ffn == Ffn::Moe {
-                    v.extend([Op::A2aDispatch, Op::Ffn(Ffn::Moe), Op::A2aCombine]);
+                    v.extend([Op::A2aDispatch, Op::Ffn(Ffn::Moe)]);
+                    if etp {
+                        v.push(Op::EtpReduce);
+                    }
+                    v.push(Op::A2aCombine);
                 }
                 v
             };
@@ -1010,7 +1064,7 @@ impl PlanBuilder<'_> {
             });
         }
         let mut epi = Vec::new();
-        if tp > 1 {
+        if tp > 1 || self.p.lm_world {
             epi.push(self.leaf(scope, Op::HeadAg, f, Region::Head));
         }
         epi.push(self.leaf(scope, Op::LmHead, f, Region::Head));
@@ -1063,12 +1117,13 @@ fn build_plan(
     ];
     let tree = pb.b.finish(CostNode::Labeled {
         label: format!(
-            "{name} [Trainium2 LNC2, world {} = dp{} x attn tp{}, global cp{}, ep{} {:?}, {:?}]",
+            "{name} [Trainium2 LNC2, world {} = dp{} x attn tp{}, global cp{}, ep{} x etp{} {:?}, {:?}]",
             p.world,
             p.dp(),
             p.attn_tp,
             p.global_cp,
-            p.world,
+            p.world / p.moe_tp,
+            p.moe_tp,
             p.moe_dispatch,
             p.region_granularity,
         ),
@@ -1132,7 +1187,7 @@ pub fn memory_report(m: &ErgoModelCfg, p: &ErgoNeuronParallel) -> MemoryReport {
     let kvh = u64::from(p.kv_heads_local(m));
     let attn_weights = u64::from(m.num_layers) * ((qh + 2 * kvh) * hd * h + qh * hd * h) * BF16
         + u64::from(m.num_layers) * 6 * h * BF16;
-    let vocab_local = u64::from(m.vocab_size).div_ceil(tp);
+    let vocab_local = u64::from(m.vocab_size).div_ceil(if p.lm_world { world } else { tp });
     let embed = if p.embed_on_host {
         0
     } else {
@@ -1177,9 +1232,14 @@ fn kv_layout(
     KvCacheLayout::new()
         .with_part(global.sharded(cp))
         .with_part(
+            // The engine keeps the 4 window pages before every cached page boundary
+            // by reference (docs/DESIGN.md "Prefix cache and sliding layers"), so a
+            // hit resumes at any boundary: modeled as a window that does not pin
+            // resume positions (the hit stands; window bytes are not retained).
             KvCachePart::sliding_window("local_kv", m.window, mem.local_kv_per_token)
                 .placed(placement)
-                .sharded(cp),
+                .sharded(cp)
+                .not_prefix_reusable(),
         )
         .with_engine(EngineOverhead {
             block_tokens: None,
@@ -1298,9 +1358,20 @@ impl ErgoNeuronCore {
         let mut spmd = p.spmd_padding;
         let parts = self.kv_partitions() as usize;
         if target.len() == parts && dp > parts {
-            // Each partition's requests and chunks dealt over its cp DP groups.
+            // Each partition's requests and chunks dealt over its cp DP groups;
+            // with `prefill_split` every chunk is cut into one sequence-parallel
+            // piece per group (one long chunk uses the whole pooled partition).
             let per = dp / parts;
-            target = target.iter().flat_map(|g| spread_over_groups(g, per)).collect();
+            target = target
+                .iter()
+                .flat_map(|g| {
+                    let mut g = g.clone();
+                    if p.prefill_split && per > 1 {
+                        g.chunks = split_chunks(&g.chunks, per as u32);
+                    }
+                    spread_over_groups(&g, per)
+                })
+                .collect();
         } else if target.len() == 1 && dp > 1 {
             target = spread_over_groups(&target[0], dp);
             spmd = false;
@@ -1384,7 +1455,21 @@ impl ErgoNeuronCore {
                 })
                 .collect()
         };
-        [ForwardShape { groups: decode }, ForwardShape { groups: prefill }]
+        let real_decode = target.iter().map(|g| g.decode_reqs).sum();
+        let real_prefill = target
+            .iter()
+            .flat_map(|g| g.chunks.iter().map(|c| c.1))
+            .sum();
+        [
+            ForwardShape {
+                groups: decode,
+                real: real_decode,
+            },
+            ForwardShape {
+                groups: prefill,
+                real: real_prefill,
+            },
+        ]
     }
 
     fn eval_op(
@@ -1489,6 +1574,16 @@ impl ErgoNeuronCore {
                     ));
                 }
             }
+            Op::HeadAg if p.lm_world => {
+                let own = shape
+                    .groups
+                    .iter()
+                    .map(|g| g.sample_rows().div_ceil(tp))
+                    .max()
+                    .unwrap_or(0);
+                let all: u32 = shape.groups.iter().map(GroupShape::sample_rows).sum();
+                take(comm_eval(&world, u64::from(own) * row_bytes, all, &mut note));
+            }
             Op::AgTp | Op::HeadAg | Op::FfnAgTp => {
                 for g in &shape.groups {
                     let rows = if plan.op == Op::HeadAg {
@@ -1541,8 +1636,12 @@ impl ErgoNeuronCore {
                             Mixer::Local => g.context.min(m.window),
                             Mixer::Global => g.context.div_ceil(stripe),
                         };
-                        // Every rank reads its stripe for the rows of the cp groups.
-                        x.add(pair_eval(dec, g.decode_reqs * cp, c, &mut note));
+                        // Global: every rank reads its stripe for the rows of the cp groups.
+                        let rows = match mixer {
+                            Mixer::Local => g.decode_reqs,
+                            Mixer::Global => g.decode_reqs * cp,
+                        };
+                        x.add(pair_eval(dec, rows, c, &mut note));
                     }
                     for &(t, c) in &g.chunks {
                         let mut y = match mixer {
@@ -1568,11 +1667,11 @@ impl ErgoNeuronCore {
                 take(comm_eval(&world, u64::from(own) * row_bytes, gathered, &mut note));
             }
             Op::Ffn(ffn) => {
-                let r = match ffn {
-                    Ffn::Moe => &k.moe,
-                    Ffn::Dense => &k.dense,
+                let (r, n) = match ffn {
+                    Ffn::Moe => (&k.moe, if shape.real > 0 { shape.real } else { gathered }),
+                    Ffn::Dense => (&k.dense, gathered),
                 };
-                take(rows_eval(r, gathered, &mut note));
+                take(rows_eval(r, n, &mut note));
             }
             Op::GroupFfn(ffn) => {
                 let r = match (ffn, &k.shared) {
@@ -1605,9 +1704,24 @@ impl ErgoNeuronCore {
                 x.m.time_ms *= p.a2a_factor;
                 take(x);
             }
+            Op::EtpReduce => {
+                // The busiest EP group's routes x 8192 fp32, all-reduced over moe_tp.
+                let n = if shape.real > 0 { shape.real } else { gathered };
+                let ep = u64::from(p.world / p.moe_tp);
+                let routes = (u64::from(n) * u64::from(m.top_k)).div_ceil(ep) * 3 / 2 + 1;
+                let bytes = routes * u64::from(m.hidden) * FP32;
+                let mut x = comm_eval(&k.rs_etp, bytes, n, &mut note);
+                x.add(comm_eval(&k.ag_etp, bytes / u64::from(p.moe_tp), n, &mut note));
+                take(x);
+            }
             Op::LmHead => {
-                for g in &shape.groups {
-                    take(rows_eval(&k.lm_head, g.sample_rows(), &mut note));
+                if p.lm_world {
+                    let all: u32 = shape.groups.iter().map(GroupShape::sample_rows).sum();
+                    take(rows_eval(&k.lm_head, all, &mut note));
+                } else {
+                    for g in &shape.groups {
+                        take(rows_eval(&k.lm_head, g.sample_rows(), &mut note));
+                    }
                 }
             }
             Op::Combine => {
@@ -1739,6 +1853,21 @@ impl ErgoNeuronCore {
         }
         CostTree::aggregate(&self.cost_flat, slots, scratch)
     }
+}
+
+/// Each `(prefix, append)` chunk as `n` consecutive pieces (rounded up to 128).
+fn split_chunks(chunks: &[(u32, u32)], n: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(prefix, append) in chunks {
+        let piece = append.div_ceil(n).div_ceil(128).max(1) * 128;
+        let mut done = 0;
+        while done < append {
+            let t = piece.min(append - done);
+            out.push((prefix + done, t));
+            done += t;
+        }
+    }
+    out
 }
 
 fn spread_over_groups(one: &GroupStep, dp: usize) -> Vec<GroupStep> {

@@ -4,8 +4,8 @@
    "derived:ergo-scale": 10
   },
   "dense_ffn_partial:neuron_est": {
-   "fit:moe-j17": 42,
-   "est:roofline": 56
+   "fit:moe-j17": 51,
+   "est:roofline": 68
   },
   "embed:neuron_est": {
    "est:roofline": 70
@@ -23,7 +23,7 @@
    "est:roofline": 55
   },
   "moe_partial:neuron_est": {
-   "fit:moe-j14-j17+est": 28
+   "fit:moe-j14-j17+est": 204
   },
   "reduce_scatter:neuron_cc": {
    "derived:ergo-scale": 10

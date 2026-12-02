@@ -29,6 +29,20 @@ pub const DSA_CONTEXT: [u32; 5] = [2048, 4096, 8192, 16384, 32768];
 pub const FFN_ROWS: [u32; 14] = [
     8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 ];
+/// Ergo FFN rows (`neuron_est` / `neuron_nki` backends): FFN_ROWS down to 1 row (C1 decode).
+pub const FFN_ROWS_FINE: [u32; 17] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+];
+
+/// FFN_ROWS, or FFN_ROWS_FINE for the Ergo backends.
+pub fn ffn_grid(backends: &[&str]) -> SweepGrid {
+    if backends.iter().any(|b| *b == "neuron_est" || *b == "neuron_nki") {
+        grid_1d(FFN_ROWS_FINE)
+    } else {
+        grid_1d(FFN_ROWS)
+    }
+}
+
 /// lm_head rows (decode rows or one per prefill chunk, per DP group).
 pub const HEAD_ROWS: [u32; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
 /// Ergo GQA projection rows of one DP group (decode rows through the largest chunk, CP-gathered).

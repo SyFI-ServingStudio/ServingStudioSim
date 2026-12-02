@@ -42,7 +42,7 @@ impl KernelSpec for DenseFfnPartialSpec {
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         neuron_grid::assert_neuron(Self::KIND, &config.backends);
-        neuron_grid::grid_1d(neuron_grid::FFN_ROWS)
+        neuron_grid::ffn_grid(&config.backends)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {

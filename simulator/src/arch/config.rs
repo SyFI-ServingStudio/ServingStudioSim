@@ -362,6 +362,9 @@ const fn default_ergo_world() -> u32 {
 const fn default_ergo_max_model_len() -> u32 {
     1_048_576
 }
+const fn default_ergo_moe_tp() -> u32 {
+    1
+}
 const fn default_ergo_global_cp() -> u32 {
     8
 }
@@ -410,6 +413,10 @@ pub struct ErgoNeuronSpec {
     #[serde(default)]
     #[param(string, default = "all_gather", choices = ERGO_NEURON_MOE_DISPATCH, cache_key)]
     pub moe_dispatch: ErgoMoeDispatch,
+    /// Expert TP (EP = world / moe_tp).
+    #[serde(default = "default_ergo_moe_tp")]
+    #[param(default = 1, cache_key)]
+    pub moe_tp: u32,
     /// All-to-all time over an all-gather of the same per-rank bytes (estimate).
     #[serde(default = "default_ergo_a2a_factor")]
     #[param(default = 1.5)]
@@ -469,6 +476,15 @@ pub struct ErgoNeuronSpec {
     #[serde(default = "default_glm53_neuron_true")]
     #[param(default = true, cache_key)]
     pub kv_split: bool,
+    /// Pooled (CP) partitions: cut each prefill chunk into one sequence-parallel
+    /// piece per DP group (the worker's chunk is then the whole step's).
+    #[serde(default)]
+    #[param(default = false, cache_key)]
+    pub prefill_split: bool,
+    /// lm_head / embedding vocab-sharded over the world (else over attn_tp).
+    #[serde(default = "default_glm53_neuron_true")]
+    #[param(default = true, cache_key)]
+    pub lm_world: bool,
     #[serde(default = "default_ergo_est")]
     pub proj_impls: Vec<String>,
     #[serde(default = "default_ergo_est")]

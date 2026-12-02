@@ -2438,6 +2438,7 @@ pub fn ergo_neuron_fp8(
         attn_tp: spec.attn_tp,
         global_cp: spec.global_cp,
         moe_dispatch: spec.moe_dispatch,
+        moe_tp: spec.moe_tp,
         a2a_factor: spec.a2a_factor as f32,
         region_granularity: spec.region_granularity,
         block_layers: spec.block_layers,
@@ -2463,6 +2464,8 @@ pub fn ergo_neuron_fp8(
         expert_scale_overhead: spec.expert_scale_overhead,
         embed_on_host: spec.embed_on_host,
         kv_split: spec.kv_split,
+        prefill_split: spec.prefill_split,
+        lm_world: spec.lm_world,
         impls: ErgoNeuronImpls {
             proj: spec.proj_impls.clone(),
             decode: spec.decode_impls.clone(),
