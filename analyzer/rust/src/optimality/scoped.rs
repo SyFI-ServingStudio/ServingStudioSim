@@ -187,6 +187,9 @@ struct MeasuredScope {
     /// Communication leaves in the scope (the whole-run classifier); every rung
     /// limits their bytes by a link rate, and R6/R7 count them as unnecessary.
     communication_leaves: BTreeSet<String>,
+    /// The routed-expert calls' own work in the scope (GPU-seconds): their local
+    /// R5, which R6/R7 count as necessary as is.
+    routed_gpu_s: f64,
     rows: u64,
 }
 
@@ -199,6 +202,9 @@ struct ScopeFoldPlans {
     achievable_peaks_sources: BTreeSet<String>,
     /// Inputs a plan fell back on, as the whole-run ladder words them.
     caveats: Vec<String>,
+    /// Why routed-expert leaves could not be identified (R6/R7 are then
+    /// unavailable rather than missing their work).
+    routed_experts_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -335,15 +341,26 @@ pub(crate) async fn compute_scoped(
     let mut omitted_rungs = Vec::new();
     let fused_communication = fused_communication_leaves(&selection, &manifests);
 
-    let semantic_result = compute_semantic_floors(
-        ctx,
-        log_dir,
-        &selection,
-        &manifests,
-        &hardware,
-        lock_batch_size,
-    )
-    .await;
+    let semantic_result = match &plans.routed_experts_error {
+        Some(error) => Err(anyhow!("routed-expert kinds unavailable ({error})")),
+        None => compute_semantic_floors(
+            ctx,
+            log_dir,
+            &selection,
+            &manifests,
+            &hardware,
+            lock_batch_size,
+        )
+        .await
+        // model.work leaves routed-expert calls to the run: their own work,
+        // measured like R5 and stride-weighted like it, adds to both floors.
+        .map(|mut floors| {
+            let routed_gpu_s = measured.routed_gpu_s * coverage.weight();
+            floors.r6_gpu_s += routed_gpu_s;
+            floors.r7_gpu_s += routed_gpu_s;
+            floors
+        }),
+    };
     let semantic_provenance;
     match semantic_result {
         // R6/R7 need no weight here: the labels already cover the whole run
@@ -356,7 +373,7 @@ pub(crate) async fn compute_scoped(
                     value_gpu_seconds: floors.r6_gpu_s,
                     unit: "GPU-seconds",
                     definition:
-                        "sum of per-semantic model.work hardware rooflines in the selected scope"
+                        "sum of per-semantic model.work hardware rooflines in the selected scope, plus the routed-expert calls' own R5 (local work; KernelDoc.routed_experts)"
                             .to_owned(),
                 },
             );
@@ -365,7 +382,7 @@ pub(crate) async fn compute_scoped(
                 RungReport {
                     value_gpu_seconds: floors.r7_gpu_s,
                     unit: "GPU-seconds",
-                    definition: "one hardware roofline over selected model.work FLOPs and bytes"
+                    definition: "one hardware roofline over selected model.work FLOPs and bytes, plus the routed-expert calls' own R5 (local work; KernelDoc.routed_experts)"
                         .to_owned(),
                 },
             );
@@ -967,7 +984,7 @@ async fn measure_scope(
                 .get(&occurrence.worker)
                 .copied()
                 .unwrap_or(0.0);
-            let row_rungs = fold_row_rungs(
+            let (row_rungs, row_routed_gpu_s) = fold_row_rungs(
                 fold_plan,
                 occurrence.node_idx,
                 occurrence.ancestor_scale,
@@ -979,6 +996,7 @@ async fn measure_scope(
             for (total, value) in result.rungs_gpu_s.iter_mut().zip(row_rungs) {
                 *total += value;
             }
+            result.routed_gpu_s += row_routed_gpu_s;
             result.rows += 1;
         }
     }
@@ -989,10 +1007,11 @@ async fn measure_scope(
 }
 
 /// One row's `[R0..R5]` (GPU-seconds) for the selected node: the whole-run
-/// per-leaf substitution ([`fold::leaf_rungs_ms`]) folded from the selected
+/// per-leaf substitution ([`fold::leaf_limits`]) folded from the selected
 /// node with the whole-run [`BalancedFold`]. R0 is the node's CostTree wall
 /// fold; R1 equals it, since a subtree runs inside one iteration and holds no
-/// scheduler idle.
+/// scheduler idle. Also returns the routed-expert leaves' share of R5
+/// ([`fold::RoutedWork`], GPU-seconds).
 fn fold_row_rungs(
     fold_plan: &SectionFoldPlan,
     node_idx: usize,
@@ -1001,7 +1020,7 @@ fn fold_row_rungs(
     gpu_count: f64,
     hardware_bandwidth_gbps: f64,
     lock_batch_size: bool,
-) -> [f64; LADDER_RUNGS] {
+) -> ([f64; LADDER_RUNGS], f64) {
     let manifest = &fold_plan.manifest;
     let slot_ns = row
         .slot_time_ms
@@ -1009,9 +1028,9 @@ fn fold_row_rungs(
         .map(|value| (value * 1e6).round() as i64)
         .collect::<Vec<_>>();
     let r0_ms = ancestor_scale * node_time(manifest, node_idx, &slot_ns) as f64 / 1e6;
-    let leaf_rungs = (0..manifest.slots.len())
+    let leaf_limits = (0..manifest.slots.len())
         .map(|slot| {
-            fold::leaf_rungs_ms(
+            fold::leaf_limits(
                 fold_plan,
                 slot,
                 row.slot_time_ms[slot],
@@ -1022,19 +1041,28 @@ fn fold_row_rungs(
             )
         })
         .collect::<Vec<_>>();
+    let mut routed_ms = 0.0;
     let folded_ms = BalancedFold::<FOLD_RUNGS>::default().fold(
         manifest,
         node_idx,
         ancestor_scale,
-        &|slot| leaf_rungs[slot],
-        &mut |_, _| {},
+        &|slot| leaf_limits[slot].rungs(),
+        &mut |slot, contribution_ms| {
+            if fold_plan.routed_experts_by_slot[slot] {
+                routed_ms += fold::routed_work(
+                    contribution_ms[FOLD_RUNGS - 1],
+                    leaf_limits[slot].routed_share(),
+                )
+                .total();
+            }
+        },
     );
     let to_gpu_s = |ms: f64| ms * gpu_count / 1e3;
     let mut rungs = [to_gpu_s(r0_ms); LADDER_RUNGS];
     for (index, value) in folded_ms.into_iter().enumerate() {
         rungs[2 + index] = to_gpu_s(value);
     }
-    rungs
+    (rungs, to_gpu_s(routed_ms))
 }
 
 /// Each selected worker's fold plan, built exactly as the whole-run ladder
@@ -1055,7 +1083,11 @@ fn build_scope_fold_plans(
         grid_peaks_source: grid_peak_catalog.source.clone(),
         achievable_peaks_sources: BTreeSet::new(),
         caveats: Vec::new(),
+        routed_experts_error: None,
     };
+    let routed_expert_kinds = prepare::routed_expert_kinds(root.as_deref())
+        .map_err(|error| plans.routed_experts_error = Some(format!("{error:#}")))
+        .unwrap_or_default();
     let workers = selection
         .occurrences
         .iter()
@@ -1085,13 +1117,14 @@ fn build_scope_fold_plans(
             .caveats
             .extend(prepare::cross_node_communication_caveat([manifest_doc]));
         let single = BTreeMap::from([(worker.clone(), manifest_doc.clone())]);
-        let (_, by_section) = prepare::build_section_fold_plans(
+        let (_, mut by_section) = prepare::build_section_fold_plans(
             &single,
             &grid_peak_catalog,
             &achievable_peaks,
             &gpu_spec,
             &compute_dtypes,
         );
+        prepare::mark_routed_experts(by_section.values_mut(), &routed_expert_kinds);
         plans.by_section.extend(by_section);
         plans
             .bandwidth_gbps_by_worker
@@ -1713,7 +1746,7 @@ mod tests {
         let plan = plan_with(sample_manifest(), &[]);
         let bandwidth = test_spec().mem_bandwidth_gbps;
         // `layer` = Scale 2 over Sum(q_norm, k_norm), on 2 GPUs.
-        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true).0;
         assert_close(rungs[0], 0.020);
         assert_close(rungs[1], rungs[0]);
         assert_close(rungs[2], 0.020);
@@ -1730,13 +1763,13 @@ mod tests {
         let bandwidth = test_spec().mem_bandwidth_gbps;
         // The all-reduce alone (Scale 2 above it, 2 GPUs): R2 = R3 = 3 ms,
         // R4a = R4b = 2.5 ms at the kind's bus peak, R5 = 2 ms at the link.
-        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true);
+        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true).0;
         assert_close(alone[3], 0.012);
         assert_close(alone[4], 0.010);
         assert_close(alone[5], 0.010);
         assert_close(alone[6], 0.008);
         // In the layer, R5 adds q_norm's 1 ms of HBM bytes to the link's 2 ms.
-        let rungs = fold_row_rungs(&plan, 2, 1.0, &network_row(), 2.0, bandwidth, true);
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &network_row(), 2.0, bandwidth, true).0;
         assert_close(rungs[6], 0.012);
         assert!(rungs.windows(2).all(|pair| pair[0] >= pair[1] - 1e-12));
     }
@@ -1773,6 +1806,27 @@ mod tests {
         assert_eq!(compute_bound.bound, fold::LeafBound::Compute);
         // Without a ratio (any other local kind) there is no network floor.
         assert_close(fused(0.0).network_bytes, 0.0);
+        // A routed-expert call keeps only its local work as necessary: the
+        // network floor of a fused dispatch/combine stays communication.
+        assert_close(network_bound.routed_share().0, compute_ms / 2.0);
+        assert!(network_bound.routed_share().1);
+        assert_close(compute_bound.routed_share().0, 1.0);
+    }
+
+    #[test]
+    fn a_routed_expert_leaf_keeps_its_r5_as_necessary_work() {
+        let mut manifest = sample_manifest();
+        manifest.slots[2].kind = "nvfp4_fused_moe".to_owned();
+        let mut plan = plan_with(manifest, &[]);
+        let bandwidth = test_spec().mem_bandwidth_gbps;
+        let (_, unmarked) = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
+        assert_close(unmarked, 0.0);
+        prepare::mark_routed_experts([&mut plan], &BTreeSet::from(["nvfp4_fused_moe".to_owned()]));
+        // `layer` = Scale 2 over Sum(q_norm, k_norm): k_norm's 2 ms at HBM peak,
+        // twice, on 2 GPUs; q_norm is not routed.
+        let (rungs, routed) = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
+        assert_close(routed, 0.008);
+        assert!(routed <= rungs[6]);
     }
 
     #[test]
@@ -1783,7 +1837,7 @@ mod tests {
         manifest.slots[2].kind = "all_reduce_fusion".to_owned();
         let plan = plan_with(manifest, &[all_reduce_peak("all_reduce_fusion")]);
         let bandwidth = test_spec().mem_bandwidth_gbps;
-        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true);
+        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true).0;
         assert_close(alone[5], 0.010);
         assert_close(alone[6], 0.008);
     }
@@ -1794,7 +1848,7 @@ mod tests {
         manifest.slots[2].kind = "all_reduce".to_owned();
         let plan = plan_with(manifest, &[]);
         let bandwidth = test_spec().mem_bandwidth_gbps;
-        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true);
+        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true).0;
         assert_close(alone[5], 0.012);
         assert_close(alone[6], 0.008);
     }

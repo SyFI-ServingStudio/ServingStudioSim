@@ -142,12 +142,13 @@ async fn inkling_exact_iteration_handoff_reconciles_r6_r7() {
         4.0,
     )
     .await;
-    // The Python accountant's totals for the same geometry.
+    // The Python accountant's totals for the same geometry; routed-expert rows
+    // carry no work here (the run's own expert calls do).
     let flops: f64 = label.segments.iter().map(|segment| segment.flops).sum();
     let bytes: f64 = label.segments.iter().map(|segment| segment.bytes).sum();
     assert_eq!(label.segments.len(), 96);
-    assert_eq!(flops, 42_791_756_742_656.0);
-    assert!((bytes - 165_667_202_212.0).abs() < 1.0);
+    assert_eq!(flops, 18_294_337_028_096.0);
+    assert!((bytes - 11_451_032_740.0).abs() < 1.0, "{bytes}");
     // Global decodes see every cached key; local ones at most 512 (32 heads x 128).
     assert_eq!(
         segment_flops(&label, "global_nvfp4_moe.attn.decode"),

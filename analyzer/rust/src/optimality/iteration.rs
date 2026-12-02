@@ -43,6 +43,9 @@ struct ExactIterationFold {
     gpu_spec: GpuSpec,
     /// Inputs the fold fell back on.
     caveats: Vec<String>,
+    /// Whether routed-expert leaves could be identified; without them the
+    /// necessary-work floors are withheld rather than read as zero.
+    routed_experts_known: bool,
 }
 
 /// Shared typed computation projected by the two exact-iteration resources.
@@ -247,7 +250,12 @@ async fn iteration_waterfall_with_gpu(
         gpu_override,
     )
     .await?;
-    let iteration_floor = analysis.label.as_ref().map(|label| label.floors);
+    // The label leaves routed-expert calls to the run (see `Floors::add_routed`).
+    let iteration_floor = analysis.label.as_ref().map(|label| {
+        let mut floors = label.floors;
+        floors.add_routed(analysis.exact.ladder.routed_gpu_s());
+        floors
+    });
     let level_key = format!("{pool_tag}/{worker_id}/{iter_id}");
     let level_label = format!("{pool_tag}/{worker_id} / iter {iter_id}");
     let level = levels::exact_iteration_level_json(
@@ -308,22 +316,26 @@ async fn analyze_exact_iteration(
     .await?;
     let replication_factor = necessary_work_replication_factor(lock_batch_size);
     let mut caveats = exact.caveats.clone();
-    let label = match floors::compute_iteration_label(
-        &context,
-        log_dir,
-        pool_tag,
-        worker_id,
-        iter_id,
-        replication_factor,
-    )
-    .await
-    {
-        Ok(label) => Some(label),
-        Err(error) => {
-            caveats.push(format!(
-                "exact iteration necessary work unavailable ({error:#})"
-            ));
-            None
+    let label = if !exact.routed_experts_known {
+        None
+    } else {
+        match floors::compute_iteration_label(
+            &context,
+            log_dir,
+            pool_tag,
+            worker_id,
+            iter_id,
+            replication_factor,
+        )
+        .await
+        {
+            Ok(label) => Some(label),
+            Err(error) => {
+                caveats.push(format!(
+                    "exact iteration necessary work unavailable ({error:#})"
+                ));
+                None
+            }
         }
     };
     Ok(ExactIterationAnalysis {
@@ -382,17 +394,29 @@ async fn fold_exact_iteration(
     // sidecar `analyze run` wrote rather than spawning a profile.db query.
     let achievable_peaks = achievable::load_cached(log_dir, &gpu_name);
     let compute_dtypes = ComputeDtypeFields::for_repo(repo_root.as_deref());
-    let caveats: Vec<String> =
+    let mut caveats: Vec<String> =
         prepare::cross_node_communication_caveat(manifests_by_worker.values())
             .into_iter()
             .collect();
-    let (kernel_locations, section_fold_plan_by_key) = prepare::build_section_fold_plans(
+    let (kernel_locations, mut section_fold_plan_by_key) = prepare::build_section_fold_plans(
         &manifests_by_worker,
         &grid_peak_catalog,
         &achievable_peaks,
         &gpu_spec,
         &compute_dtypes,
     );
+    let routed_experts_known = match prepare::routed_expert_kinds(repo_root.as_deref()) {
+        Ok(kinds) => {
+            prepare::mark_routed_experts(section_fold_plan_by_key.values_mut(), &kinds);
+            true
+        }
+        Err(error) => {
+            caveats.push(format!(
+                "routed-expert kinds unavailable ({error:#}); necessary work omitted"
+            ));
+            false
+        }
+    };
 
     let Some(worker) =
         fold::read_exact_iteration_total(context, pool_tag, worker_id, iter_id, gpu_count).await?
@@ -443,5 +467,6 @@ async fn fold_exact_iteration(
         kernel_locations,
         gpu_spec,
         caveats,
+        routed_experts_known,
     })
 }

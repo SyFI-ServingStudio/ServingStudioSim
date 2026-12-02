@@ -421,9 +421,10 @@ upper bound, so R5 collapses onto R4b and hardware gap is zero.
 
 ### R6 — Segmented necessary work
 
-R6 is independent of CostTree `slot_flops` and `slot_bytes`. Rust reconstructs
-the workload from logged workload groups, and `model.work` computes the minimum
-semantic FLOPs and bytes for the model.
+R6 is independent of CostTree `slot_flops` and `slot_bytes`, except for
+routed-expert calls (below). Rust reconstructs the workload from logged
+workload groups, and `model.work` computes the minimum semantic FLOPs and bytes
+for the model.
 
 For semantic segment `s` inside one allowed composition boundary:
 
@@ -451,6 +452,21 @@ the model's minimum semantic work, such as repeated weight traffic or avoidable
 activation traffic. Batch-unlocked analysis applies this to the aggregated scope
 workload. Batch-locked analysis evaluates each fixed iteration shape first, applies
 its occurrence count, and then sums those boundary results.
+
+**Routed experts.** Which experts a step reads is the router's choice, a run
+fact the model cannot supply, and nothing inside a routed-expert call is
+unnecessary. `model.work` therefore keeps a routed-expert row (`Segment.routed`)
+in the label with zero work, and every leaf whose kind DOC declares
+`KernelDoc.routed_experts` keeps its own R5 contribution as necessary work, in
+the same mode and amortization as R5 (locked: the logged slot FLOPs/bytes at
+the current point; unlocked: the R3 regime's bound at the spec peak). Every EP
+rank's leaf contributes its own work. For a kind that fuses dispatch/combine
+into the call (`mega_moe*`) only the local part counts; its network floor stays
+communication. The routed work adds unchanged to the location, to R6 and to R7
+at every scope (run levels, exact iteration, scoped selection), split by the
+resource its leaf divides by so unlocked parents can still recompute
+`max(compute, memory)`. If the kind vocabulary cannot be read, R6/R7 are
+withheld rather than read routed work as zero.
 
 For a kernel ladder, a versioned semantic-location map must cover every
 non-communication manifest location and consume every semantic segment exactly

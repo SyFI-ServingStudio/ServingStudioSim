@@ -55,6 +55,7 @@ DOC = KernelDoc(
     ),
     # The direct FlashInfer binding has no separate PyTorch reference module.
     reference=None,
+    routed_experts=True,
 )
 
 

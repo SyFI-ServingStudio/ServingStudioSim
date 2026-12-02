@@ -142,6 +142,7 @@ DOC = KernelDoc(
     ),
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",
     fuses_communication=True,
+    routed_experts=True,
 )
 
 

@@ -24,7 +24,7 @@ use super::spec::{self, GpuSpec};
 use super::{achievable, floors, fold, grid_peaks, kernel, levels, location, prepare};
 use super::{
     bucket_keys, ms_to_s, ratio, rung_keys, BUCKET_KEYS, FLOORS_TARGET_SAMPLED_ITERS,
-    FLOORS_TARGET_SAMPLED_PREFILL_ITERS, FOLD_RUNGS, KERNEL_RUNG_KEYS, RUNG_KEYS,
+    FLOORS_TARGET_SAMPLED_PREFILL_ITERS, KERNEL_RUNG_KEYS, RUNG_KEYS,
     UNLOCKED_ITERATION_REPLICATION_FACTOR,
 };
 
@@ -159,13 +159,27 @@ pub async fn run_optimality(
     }
 
     // Intern locations + precompute per-section metadata.
-    let (kernel_locations, section_fold_plan_by_key) = prepare::build_section_fold_plans(
+    let (kernel_locations, mut section_fold_plan_by_key) = prepare::build_section_fold_plans(
         &manifests_by_worker,
         &grid_peak_catalog,
         &achievable_peaks,
         &gpu_spec,
         &compute_dtypes,
     );
+    // Routed-expert calls carry their own necessary work; without knowing which
+    // kinds they are, R6/R7 would read them as zero, so they stay unavailable.
+    let routed_experts_known = match prepare::routed_expert_kinds(repository_root.as_deref()) {
+        Ok(kinds) => {
+            prepare::mark_routed_experts(section_fold_plan_by_key.values_mut(), &kinds);
+            true
+        }
+        Err(error) => {
+            caveats.push(format!(
+                "routed-expert kinds unavailable ({error:#}); necessary-work floors omitted"
+            ));
+            false
+        }
+    };
     let kernel_locations_by_worker = prepare::kernel_locations_by_worker(&manifests_by_worker);
     caveats.extend(prepare::cross_node_communication_caveat(
         manifests_by_worker.values(),
@@ -215,7 +229,8 @@ pub async fn run_optimality(
 
     // Sampled fold for R2..R5 + per-(location, worker) raw contributions.
     let sample_stride = fold::choose_stride(ctx).await?;
-    let mut sampled_rungs_by_location_worker: HashMap<(u32, usize), [f64; FOLD_RUNGS]> = HashMap::new();
+    let mut sampled_rungs_by_location_worker: HashMap<(u32, usize), fold::LocationFold> =
+        HashMap::new();
     let sampled_row_count = fold::accumulate_fold(
         ctx,
         // Under a sampled cost log, sample only logged iterations.
@@ -235,7 +250,9 @@ pub async fn run_optimality(
     // Locked composition labels each distinct observed iteration shape and adds
     // its roofline with occurrence weight. Unlocked composition uses one saturated
     // large-batch label per worker and may recompute rooflines after work rollup.
-    let run_label_result = if lock_batch_size {
+    let run_label_result = if !routed_experts_known {
+        Err(anyhow::anyhow!("routed-expert kinds unavailable"))
+    } else if lock_batch_size {
         floors::compute_batch_locked_run_labels(
             ctx,
             log_dir,
@@ -247,7 +264,7 @@ pub async fn run_optimality(
         floors::compute_saturated_run_labels(ctx, log_dir, UNLOCKED_ITERATION_REPLICATION_FACTOR)
             .await
     };
-    let run_labels = match run_label_result {
+    let mut run_labels = match run_label_result {
         Ok(computed_labels) => Some(computed_labels),
         Err(error) => {
             caveats.push(format!(
@@ -257,6 +274,37 @@ pub async fn run_optimality(
             None
         }
     };
+    let kernel_rungs_by_location = kernel::aggregate_kernel_rungs(
+        &sampled_rungs_by_location_worker,
+        &tier_aggregates.worker_anchor_factors,
+        kernel_locations.len(),
+    );
+    let mut worker_kernel_ladders = kernel::worker_kernel_ladders(
+        &kernel_locations,
+        &workers,
+        &tier_aggregates.worker_rungs_in_fold_order,
+        &sampled_rungs_by_location_worker,
+        &tier_aggregates.worker_anchor_factors,
+    );
+    // The labeler's floors leave routed-expert calls to the run: add each
+    // worker's routed work to its own, its pool's and the cluster's floors.
+    if let Some(labels) = run_labels.as_mut() {
+        for ladder in &worker_kernel_ladders {
+            let Some((pool_tag, worker_id)) = ladder.worker_ref() else {
+                continue;
+            };
+            let routed_gpu_s = ladder.routed_gpu_s();
+            for level_key in [
+                format!("{pool_tag}/{worker_id}"),
+                pool_tag.to_string(),
+                "cluster".to_string(),
+            ] {
+                if let Some(floor) = labels.floors.get_mut(&level_key) {
+                    floor.add_routed(routed_gpu_s);
+                }
+            }
+        }
+    }
     let necessary_work_floors = run_labels.as_ref().map(|labels| &labels.floors);
     let has_necessary_work_floors = necessary_work_floors.is_some_and(|floors| !floors.is_empty());
     if let Some(labels) = run_labels.as_ref() {
@@ -276,18 +324,6 @@ pub async fn run_optimality(
             ms_to_s(tier_aggregates.cluster_rungs.real),
         )
     });
-    let kernel_rungs_by_location = kernel::aggregate_kernel_rungs(
-        &sampled_rungs_by_location_worker,
-        &tier_aggregates.worker_anchor_factors,
-        kernel_locations.len(),
-    );
-    let mut worker_kernel_ladders = kernel::worker_kernel_ladders(
-        &kernel_locations,
-        &workers,
-        &tier_aggregates.worker_rungs_in_fold_order,
-        &sampled_rungs_by_location_worker,
-        &tier_aggregates.worker_anchor_factors,
-    );
     let mut composed_location_mapping_ids = BTreeSet::new();
     let mut attributed_worker_count = 0usize;
     if let Some(labels) = run_labels.as_ref() {
@@ -463,9 +499,9 @@ fn definitions(lock_batch_size: bool) -> Value {
         "large-batch grid ceiling for the leaf's fixed config: peak TFLOP/s when any fitted point crosses the GPU ridge, otherwise peak GB/s; gap = batching"
     };
     let necessary_work = if lock_batch_size {
-        "model/work labels each distinct fixed-batch iteration shape once; occurrence-weighted per-iteration rooflines add through worker, pool, and cluster without rebatching"
+        "model/work labels each distinct fixed-batch iteration shape once; occurrence-weighted per-iteration rooflines add through worker, pool, and cluster without rebatching; routed-expert calls (KernelDoc.routed_experts) keep their own local R5 as necessary work"
     } else {
-        "model/work labeler bounds below R5: segmented necessary work sums per-location rooflines; scope-fused necessary work adds FLOPs/bytes first and applies one roofline at that scope"
+        "model/work labeler bounds below R5: segmented necessary work sums per-location rooflines; scope-fused necessary work adds FLOPs/bytes first and applies one roofline at that scope; routed-expert calls (KernelDoc.routed_experts) keep their own local R5, at the same amortization, as necessary work in both"
     };
     let buckets = "idle, imbalance, batching, kernel_gap, power_gap, hardware_gap, then R5 split into excess_over_necessary, fusion, hardware_necessary when labeler bounds are available; sum to Real";
     json!({

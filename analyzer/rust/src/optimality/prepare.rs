@@ -5,6 +5,9 @@
 //! ceilings. No folding happens here — this is all input precompute.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result};
 
 use serde_json::Value;
 
@@ -95,6 +98,41 @@ pub(super) struct SectionFoldPlan {
     /// One-way interconnect GB/s (`0` = no spec): the link a fused leaf's
     /// network bytes are bounded by at every rung.
     pub(super) link_gbps: f64,
+    /// Slots whose kind runs routed MoE experts (`KernelDoc.routed_experts`):
+    /// their local R5 is necessary work as is. All `false` until
+    /// [`mark_routed_experts`] sets them from the kind vocabulary.
+    pub(super) routed_experts_by_slot: Vec<bool>,
+}
+
+/// The kernel kinds whose DOC declares `routed_experts`, from the checkout's
+/// kind vocabulary. An error leaves R6/R7 unavailable: without it a routed
+/// expert call's work would silently read as zero.
+pub(super) fn routed_expert_kinds(repo_root: Option<&Path>) -> Result<BTreeSet<String>> {
+    let repo_root = repo_root.context("repo root unavailable for the kernel kind vocabulary")?;
+    let vocabulary = crate::kernel_kinds::kernel_kinds(repo_root)?;
+    let kinds = vocabulary["kinds"]
+        .as_object()
+        .context("kernel kind vocabulary has no kinds")?;
+    Ok(kinds
+        .iter()
+        .filter(|(_, doc)| doc["routed_experts"] == Value::Bool(true))
+        .map(|(kind, _)| kind.clone())
+        .collect())
+}
+
+/// Flag every slot whose kind runs routed MoE experts.
+pub(super) fn mark_routed_experts<'a>(
+    plans: impl IntoIterator<Item = &'a mut SectionFoldPlan>,
+    routed_expert_kinds: &BTreeSet<String>,
+) {
+    for plan in plans {
+        plan.routed_experts_by_slot = plan
+            .manifest
+            .slots
+            .iter()
+            .map(|leaf| routed_expert_kinds.contains(&leaf.kind))
+            .collect();
+    }
 }
 
 /// Intern every manifest leaf into a global location, and precompute each
@@ -236,6 +274,7 @@ pub(super) fn build_section_fold_plans(
                     manifest_section.section.clone(),
                 ),
                 SectionFoldPlan {
+                    routed_experts_by_slot: vec![false; num_slots],
                     manifest: manifest.clone(),
                     location_id_by_slot,
                     is_communication_by_slot,

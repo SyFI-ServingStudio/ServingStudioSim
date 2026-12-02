@@ -147,4 +147,5 @@ def test_kind_vocabulary_names_every_kind_by_its_doc() -> None:
             "title": doc.title,
             "category": doc.category,
             "fuses_communication": doc.fuses_communication,
+            "routed_experts": doc.routed_experts,
         }
