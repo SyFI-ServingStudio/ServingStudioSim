@@ -113,10 +113,10 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
       <li><b class="k">最优 P:D：D 越快越偏 P。</b>v3.1：EP4 D 约 0.75–1.25（12:16 到 16:20），DP8 D 1:1。AgentX：EP4 D 1.5（24:16），DP8 D 1.75（28:16）。见「PD 的 P:D 比例」。
         <div class="ev">D 固定 16 卡、P 每档 4 卡扫描。AgentX 每出 1 个 token 要 prefill 约 6 个，P 占 GPU 时间的大头，所以 D 再快吞吐也只多几个百分点；v3.1 的 D 被 KV 塞满（D 侧瓶颈），D 快直接变成吞吐。</div></li>
       <li><b class="k">这次修掉的两个问题（旧结论按这两点重看）。</b>① PD 的 EP4 D 预设误用了 EP8 的 KV 预算 110.12 GB（应为 93.38；DP-P 的 P 应为 88.70；colocated CP-TP2 应为 114.80）。v3.1 下 D 被 KV 塞满，所以旧的 EP4-D PD 数字偏高约 4–7%。② AgentX 旧数据只模拟 1 小时、取 15–60 min，高负载还在冷启动爬坡；改为模拟 3 小时、取 60–180 min。AgentX 的饱和点因此变了：colocated 在 96–128/GPU 见顶（23.8–24.5k），之后下降。
-        <div class="ev">v3.1 峰值修正前 → 后：pd44 <span class="num">19,103 → 18,154</span>，pd1616 <span class="num">20,052 → 19,046</span>，DP-P mbt8192 <span class="num">19,351 → 18,150</span>。下方第 3–9 条是修正前、MegaMoE 关的旧数据，机制结论仍成立，具体数字以图表为准。MegaMoE 开关已去掉：全部是开（phase-switched 没有 MegaMoE）。</div></li>
+        <div class="ev">v3.1 峰值修正前 → 后：pd44 <span class="num">19,103 → 18,154</span>，pd1616 <span class="num">20,052 → 19,046</span>，DP-P mbt8192 <span class="num">19,351 → 18,150</span>。下方第 4–11 条是修正前、多数为 MegaMoE 关的旧数据，机制结论仍成立，具体数字以图表为准。MegaMoE 开关已去掉：全部是开（phase-switched 没有 MegaMoE）。</div></li>
       <li><b class="k">colocated 的 mbt：在需求充足的前提下，取 KV 还没挡住 admission 的最大 mbt。</b>这和“每一步所有 rank 都还有 prefill 可做”是同一个条件。mbt 再往上，KV 一满，只有部分 rank 能 prefill，DP lockstep 下其余 rank 空等，吞吐下降。
         <div class="ev">DP-DP 8 卡，c1024，KV 110 GB/卡，tok/s/GPU：mbt2048 <span class="num">16,665</span>、mbt4096 <span class="num">11,821</span>、mbt8192 <span class="num">8,668</span>。2×DP4（EP4，KV 88.7 GB/卡）c1024，mbt1024/1280/1536/1792/2048：<span class="num">15,647 / 16,842 / 17,357 / 16,757 / 15,445</span>；每 4 个 rank 中同时 prefill 的平均数 <span class="num">4.00 / 3.93 / 3.78 / 3.39 / 2.97</span>，KV 占用 p50 <span class="num">0.80 / 0.89 / 0.97 / 1.00 / 1.01</span>。需求不足时（队列≈0），选哪个 mbt 差别不大。</div></li>
-      <li><b class="k">8 卡 colocated 里 2×DP4 比 DP8 好：峰值更高，TPOT 更低。</b>
+      <li><b class="k">MegaMoE 关时，8 卡 colocated 里 2×DP4 比 DP8 好：峰值更高，TPOT 更低。开 MegaMoE 后反过来：DP8 mbt2048 19,868 vs 2×DP4 mbt2048 17,604（128/GPU）。</b>
         <div class="ev">峰值 <span class="num">17,357</span>（2×DP4 c1024 mbt1536，TPOT p50 <span class="num">14.4 ms</span>）vs DP8 <span class="num">16,665</span>（c1024 mbt2048，TPOT 约 <span class="num">20 ms</span>）。c768–1536 各档的最优 mbt 都落在 1280–1536。</div></li>
       <li><b class="k">PD 的吞吐优势来自 prefill/decode 拆分，而不是 PP。PP 换来的是 TTFT 和 P 侧效率。</b>同一 D（EP4）配 DP prefill 节点时吞吐几乎不变，因为 D 一直是瓶颈。
         <div class="ev">g8，每 8 卡并发 512 / 1024：DP-P（mbt8192）<span class="num">15,032 / 18,710</span> vs PP4-P <span class="num">15,223 / 18,291</span> tok/s/GPU，D 忙碌 <span class="num">99.6–99.9%</span>。TTFT p50（并发 512）：PP <span class="num">0.22 s</span> vs DP <span class="num">0.62 s</span>。每 1M prefill token 的 P 侧 GPU·s：PP <span class="num">35.4 / 28.1</span> vs DP <span class="num">41.7 / 33.4</span>。DP-P 的 routed MoE 更省，但 EP 通信和 lockstep 空转吃掉的更多。这版 DP-P 未建模 HBM landing、共享池和 router。</div></li>
@@ -126,9 +126,9 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
         <div class="ev">DP-DP c512：连续 mbt768 <span class="num">12,821</span>，TTFT p50 <span class="num">98 ms</span>（排队 21，7.1 个 rank 在 prefill）。SGLang delayer 间歇 prefill 最好 <span class="num">9,780</span>，TTFT p50 约 <span class="num">460 ms</span>：低并发下队列太短，等满 30 步也只有 1.9–3.6 个 rank 有 prefill。c384 最优是 mbt512（<span class="num">10,787</span>）。按 E2E 看同样是这个点最好：c512 mbt768 vs mbt2048，E2E p50 <span class="num">3.64 vs 6.32 s</span>、p99 <span class="num">68 vs 115 s</span>，TPOT p50 <span class="num">9.3 vs 19.9 ms</span>。代价是 TTFT 尾部（p99 <span class="num">47.6 vs 3.5 s</span>）；TTFT 尾部有 SLO 时往大调一档（mbt1024）。</div></li>
       <li><b class="k">SRPT（短 prefill 优先）在中低负载下显著降 TTFT，代价是 p99 被饿死上限（60 s）兜底。</b>
         <div class="ev">colocated mbt2048 avg TTFT，fifo → SRPT：c256 <span class="num">407 → 234 ms</span>，c512 <span class="num">904 → 438 ms</span>；c1024 p99 <span class="num">31.0 → 63.3 s</span>。PD 每 8 卡并发 512 时 p90 <span class="num">1,279 → 342 ms</span>。</div></li>
-      <li><b class="k">开 MegaMoE 后，8 卡 colocated 的峰值吞吐反超 8 卡 PD。MegaMoE 省的是大 batch 的 EP 交换；colocated 的混合 batch 带着 prefill chunk，交换占 GPU 时间的 16%，PD 的 D 侧只有小 decode batch，P 侧（PP4 vLLM）没有 EP。</b>上面 1–6 条的数字都是 MegaMoE 关。
+      <li><b class="k">开 MegaMoE 后，8 卡 colocated 的峰值吞吐反超 8 卡 PD（EP4 D）；PD 的 D 换成 DP8 · EP8 后 PD 又领先（8P+8D 21.2k vs colocated 19.9k）。MegaMoE 省的是大 batch 的 EP 交换；colocated 的混合 batch 带着 prefill chunk，交换占 GPU 时间的 16%，PD 的 D 侧只有小 decode batch，P 侧（PP4 vLLM）没有 EP。</b>上面 1–6 条的数字都是 MegaMoE 关。
         <div class="ev">v3.1 峰值 tok/s/GPU，关 → 开：DP8 mbt2048 <span class="num">16,673 → 19,870</span>（144/GPU，TPOT p50 <span class="num">16.8 ms</span>），pd44 <span class="num">18,485 → 19,103</span>（TPOT p50 <span class="num">9.7 ms</span>），pd1616 <span class="num">19,294 → 20,052</span>，pd1620 <span class="num">20,424 → 20,414</span>。colocated 在 ≥64/GPU 普遍 +9–23%，≤32/GPU 只有 0–8%；PD 低并发 −1%。AgentX 128/GPU：DP8 mbt4096 <span class="num">22,319 → 24,917</span>，pd44 <span class="num">21,533 → 21,531</span>。phase-switched 不支持 MegaMoE。<br>v3.1 每 GPU 并发 144、1–3.5 h 窗口内的 GPU·s（phase-breakdown，60–210 min）：colocated DP8 mbt2048 的 MoE + EP 交换 <span class="num">11,790 + 11,513 → 19,019</span>（交换并进 mega_moe），处理的 token 多 21%；PD 的 D 侧 MoE + 交换 <span class="num">8,540 + 2,763 → 11,680 + 608</span>，没省下来，输出只多 3.4%（来自 GEMM 与 rank 间不均衡）。</div></li>
-      <li><b class="k">PD 的 P 换成 DP4/EP4（+ MegaMoE）：吞吐与 PP4-P 持平，低负载 TTFT 差 3–4 倍；AgentX 下 PD 应偏 P，P:D 约 1.25–1.5。</b>
+      <li><b class="k">PD 的 P 换成 DP4/EP4（+ MegaMoE）：吞吐与 PP4-P 持平，低负载 TTFT 差 3–4 倍；AgentX 下 PD 应偏 P（EP4 D 约 1.5，DP8 D 约 1.75，见第 2 条）。</b>
         <div class="ev">v3.1 峰值：DP-P mbt8192 + MegaMoE <span class="num">19,351</span> vs PP4-P + MegaMoE <span class="num">19,103</span>（D 一直是瓶颈），低负载 TTFT DP-P 更高（64/GPU <span class="num">0.6 s vs 0.2 s</span>）。AgentX 128/GPU：DP-P mbt16384 + MegaMoE <span class="num">21,568</span>（TTFT p50 <span class="num">48 s</span>）vs PP4-P <span class="num">21,531</span>（<span class="num">61 s</span>）。此前写的 24,897（+16%）是 sim 把每卡超过 8192 token 的 MegaMoE 按 8192 那一行定价（少算约一半），已修复（pd-cluster 30b3070c：rank_token_budget + 查表越界告警与线性外推）并补测重跑。单卡 MegaMoE（EP1，PP4-P 可用）在 32k token 时比 trtllm + 共享专家慢约 6%，≤8k 时快约 7%。P:D 扫描（AgentX，32–40 卡）：64/GPU 吞吐 1:1–1.5 之间差不到 2%，偏 P 让 TTFT p50 从 <span class="num">1.1 s</span> 降到 <span class="num">0.25–0.43 s</span>；128/GPU 24:16 <span class="num">26,285</span> vs 16:16 <span class="num">21,514</span>。偏 D 全面变差。</div></li>
     </ol>
   </section>
@@ -143,10 +143,11 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
       <p><b>横轴：每 GPU 并发。</b>所有 trace 都用闭环并发（max_concurrency 个会话同时在跑），画图时除以该方案用的 GPU 数。单机方案都是 8 卡，可直接比。</p>
       <p><b>工具等待截到 60 秒。</b>闭环里一个会话在工具等待期间也占着并发名额；v3.1 原始等待是重尾的（每轮 p50 1 秒、p90 52 秒，最长 37 天），不截断时名额会逐渐被长等待占住，在途请求越跑越少，越快的系统掉得越快。截到 60 秒后只影响 9% 的轮次，在途请求稳定在名额的 80–97%。吞吐只取在途请求稳定的窗口。</p>
       <p><b>kernel 统一。</b>所有 prefill（PD 的 P 节点、colocated 的 prefill chunk、phase-switched 的 TP8 prefill）都用与 pp-impl 真机对齐的参考引擎那套 kernel；所有 decode 用阶梯顶层的 decode kernel。P 节点须先在 pp-impl 真机的 eval_m6 负载上复现实测吞吐。</p>
-      <p><b>AgentX（2026-11-28）：</b>semianalysis cc-traces-weka-062126-256k 按 agentx-harness 的 agentx 场景回放成闭环会话树（子 agent spawn / join 依赖保留）；一个并发名额 = 一棵会话树，树里的子 agent 可同时在途，所以在途/名额可以大于 1。单机每 8 卡 c128/256/512/1024，PD 大规模按卡数等比放大（pd1616 ×4、pd1620 ×4.5）。KDA 每个上下文保留 3 个状态（k3：最近几轮的 prompt 末尾与 decode 末尾）。这组结果依赖两处 sim 修复：colocated 每轮也保留 prompt 末尾状态（ef1e0f7d），PD 写回从 DRAM/SSD 拷贝里继承之前的状态（3cd296be）；修复前 AgentX 每请求要重算约 50k token。各部署每请求实际 prefill 约 5.5–7.4k token，比新 token 多算 7–23%（phase-switched 高并发除外）。</p>
-      <p><b>MegaMoE 开关（默认开，2026-11-28）：</b>开 = 所有支持的模型结构用 <code>expert_exchange: mega_moe</code>（DeepGEMM nvfp4_mega_moe，profile 行来自 wt-glm-megamoe 的 EP4/EP8 测量），即 colocated 各方案的 MoE 和 PD 的 D 侧；PD 的 P 侧（vLLM PP 引擎）不变。关 = fixed_pattern，即之前的结果。phase-switched 的模型结构没有 mega_moe，两种状态下都显示关闭的结果（空心点）。本页其它小节的表格（8 卡切法、mbt 选择、GPU 时间拆分、DSA/KDA 并行）仍是 MegaMoE 关。</p>
+      <p><b>AgentX（2026-11-28）：</b>semianalysis cc-traces-weka-062126-256k 按 agentx-harness 的 agentx 场景回放成闭环会话树（子 agent spawn / join 依赖保留）；一个并发名额 = 一棵会话树，树里的子 agent 可同时在途，所以在途/名额可以大于 1。负载按每 GPU 16–192 个会话（8 档），PD 大规模按卡数等比放大；每个总并发一份 trace（agentx_long_c*，4 倍 recycle，够跑 3 h）。KDA 每个上下文保留 3 个状态（k3：最近几轮的 prompt 末尾与 decode 末尾）。这组结果依赖两处 sim 修复：colocated 每轮也保留 prompt 末尾状态（ef1e0f7d），PD 写回从 DRAM/SSD 拷贝里继承之前的状态（3cd296be）；修复前 AgentX 每请求要重算约 50k token。各部署每请求实际 prefill 约 5.5–7.4k token，比新 token 多算 7–23%（phase-switched 高并发除外）。</p>
+      <p><b>MegaMoE（2026-11-28 起全部开）：</b>所有支持的模型结构用 <code>expert_exchange: mega_moe</code>（DeepGEMM nvfp4_mega_moe），即 colocated 各方案的 MoE 和 PD 的 D 侧；PD 的 P 侧（vLLM PP 引擎）没有 EP，不变。它在所有配置上都更快或持平，所以页面不再给开 / 关切换。phase-switched 的模型结构没有 mega_moe。</p>
+      <p><b>KV 预算（2026-11-28 修正）：</b>每卡 KV = 149.84 GB − 该卡权重：DP8 · EP8（KDA 按 DP）110.12 GB，EP4 + KDA TP2（PD 的 D）93.38 GB，EP4 + KDA 按 DP（DP-P 的 P、2×DP-DP）88.70 GB，EP8 + KDA TP2（colocated CP-TP2）114.80 GB，PP4 prefill 100.18 GB。此前 PD 的 EP4 D 误用了 110.12 GB。</p>
       <p><b>大规模：</b>N×P + M×D 集群与「同样总卡数的若干台单机 + router」对比，总并发相同；基线同样可以开共享 DRAM 池，差别只来自 PD 本身。</p>
-      <p><b>纵轴：</b>输出 tok/s/GPU（线性）；TTFT、TPOT（ms，log 轴，可切 avg / p50 / p90 / p99；TPOT 为每请求平均后再取统计量）。v3.1 取 1–3.5 h 稳态窗口；AgentX 每点跑 1 h，取 15–60 min 窗口（口径同 v3.1）；输出吞吐把每个请求的输出 token 均摊在首 token 与结束之间计入窗口（与含预热的整段 3.5 h summary 相差 −6%～+14%，phase-switched 预热最慢、差得最多）。</p>
+      <p><b>纵轴：</b>输出 tok/s/GPU（线性）；TTFT、TPOT（ms，log 轴，可切 avg / p50 / p90 / p99；TPOT 为每请求平均后再取统计量）。v3.1 取 1–3.5 h 稳态窗口；AgentX 每点模拟 3 h，取 60–180 min 窗口（原来跑 1 h、取 15–60 min，高负载还在冷启动爬坡，2026-11-28 起改）；输出吞吐把每个请求的输出 token 均摊在首 token 与结束之间计入窗口（与含预热的整段 3.5 h summary 相差 −6%～+14%，phase-switched 预热最慢、差得最多）。</p>
     </div>
   </section>
 
@@ -190,29 +191,24 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
   <section data-tab="deploy">
     <h2>8 卡 colocated：各种切法的吞吐</h2>
     <p class="note">TraceLab v3.1，c512 / c1024 闭环并发，8 张 B200，1–3.5 h 稳态的 tok/s/GPU（prefill + decode）。全部用同一套 dense KDA profile 行。命名 = <b>DSA 层切法-KDA 层切法</b>：DP = 每个请求只在 owner 一张卡上算；TP2 = 两卡一组按头切；CP = 大 chunk 按序列切到 8 卡（KDA 段间做状态交换）。“DP-DP”= 两类层都按 DP；“DP-TP2”= KDA 两卡按头切；“CP-TP2”= 只把大 chunk 的 DSA 层按序列切，KDA 仍 TP2；“CP-CP/TP2”= 大 chunk 的 DSA、KDA 都按序列切（MoE 跟着各段走），“/TP2”指 decode 和不走 CP 的小 chunk 的 KDA 按 TP2；“2×DP-DP（EP4）”= 两组 4 卡各自 DP-DP / EP4。MoE 都是 EP，DP8 部署为 EP8。CP 方案都是 append &gt; 1024 的 chunk 才切，小 chunk 最多推迟 4 轮等 CP 轮（delay_to_cp n4）。</p>
-    <div class="tablebox"><table id="colo_tbl">
-      <thead><tr><th rowspan="2">方案</th><th colspan="4">c512（64/GPU）</th><th colspan="4">c1024（128/GPU）</th></tr>
+    <div class="tablebox"><table>
+      <thead><tr><th rowspan="2">方案</th><th colspan="4">64/GPU（c512）</th><th colspan="4">128/GPU（c1024）</th></tr>
       <tr><th>mbt1024</th><th>mbt2048</th><th>mbt4096</th><th>mbt8192</th><th>mbt1024</th><th>mbt2048</th><th>mbt4096</th><th>mbt8192</th></tr></thead>
       <tbody>
-      <tr><td>DP-DP</td><td>12,127</td><td>9,385</td><td>8,209</td><td>7,293</td><td>14,106</td><td><b>16,673</b></td><td>11,821</td><td>8,668</td></tr>
-      <tr><td>2×DP-DP（EP4）</td><td><b>12,744</b></td><td>10,808</td><td>—</td><td>10,088</td><td>15,647</td><td>15,445</td><td>—</td><td>11,111</td></tr>
-      <tr><td>DP-TP2</td><td>12,068</td><td>9,466</td><td>8,547</td><td>7,627</td><td>13,906</td><td>16,305</td><td>12,183</td><td>9,155</td></tr>
-      <tr><td>CP-TP2</td><td>—</td><td>—</td><td>—</td><td>9,080</td><td>—</td><td>—</td><td>—</td><td>9,119</td></tr>
-      <tr><td>CP-CP/TP2（无预留）</td><td>—*</td><td>9,792</td><td>11,466</td><td>12,057</td><td>—*</td><td>12,208</td><td>11,655</td><td>9,319</td></tr>
-      <tr><td>CP-CP/TP2 + 副本预留 5%</td><td>—*</td><td>9,792</td><td>11,466</td><td>12,057</td><td>—*</td><td>12,047</td><td>12,821</td><td>13,976</td></tr>
+      <tr><td>DP-DP</td><td>13,339</td><td>11,076</td><td>9,228</td><td>8,099</td><td>16,854</td><td><b>19,868</b></td><td>13,750</td><td>9,697</td></tr>
+      <tr><td>2×DP-DP（EP4）</td><td>13,272</td><td>11,875</td><td>—</td><td>10,490</td><td>16,687</td><td>17,604</td><td>—</td><td>11,717</td></tr>
+      <tr><td>CP-TP2</td><td>—</td><td>—</td><td>—</td><td>10,271</td><td>—</td><td>—</td><td>—</td><td>10,828</td></tr>
+      <tr><td>CP-CP/TP2 + 副本预留 5%</td><td>—*</td><td>11,001</td><td>12,598</td><td><b>13,169</b></td><td>—*</td><td>13,742</td><td>14,724</td><td>16,226</td></tr>
       </tbody>
-      <caption style="caption-side:bottom;text-align:left;color:var(--muted);font-size:12px;padding-top:6px">全部格用 r10 trace（87,230 会话，高并发下不耗尽），1–3.5 h 稳态窗口。* 不适用：mbt1024 下没有 chunk 超过 CP 阈值 1024，CP-CP/TP2 从不触发。并发–延迟曲线见上一节（DP-DP 四种 mbt、2×DP-DP 三种 mbt、CP-CP/TP2 + 预留三种 mbt、CP-TP2 mbt8192）。</caption>
+      <caption style="caption-side:bottom;text-align:left;color:var(--muted);font-size:12px;padding-top:6px">2026-11-28 全部重跑（logs/20261128_17_rerun）：MegaMoE 开，KV 按修正后的预算（CP-TP2 类 114.80 GB），r10 trace，1–3.5 h 稳态。DP-TP2 和无预留的 CP-CP/TP2 没有重跑，已从表中去掉（旧值见 2026-11-27 前的版本）。* mbt1024 下没有 chunk 超过 CP 阈值 1024，CP 从不触发。</caption>
     </table></div>
-    <p class="note"><b>结论：</b>
-    ① <b>8 卡 colocated 最好的是 2×DP-DP c1024 mbt1536（17,357，见下一节"mbt 怎么选"）；</b>本表固定 mbt 格里最好的是 DP-DP c1024 mbt2048（16,673），DP-TP2 16,305。低 TPOT 档最好的是 2×DP-DP mbt1024：96–128/GPU 约 15.6–15.9k，TPOT p50 约 11 ms（DP8 mbt2048 约 20 ms）。<br>
-    ② <b>CP-CP/TP2 最好 14.0k（c1024 mbt8192 + 5% 副本预留），比 DP-DP 最好点低 16%；</b>c512 时 CP-CP/TP2 最好 12,057，与 DP-DP mbt1024（12,127）持平，比 CP-TP2（9,080）高 33%。CP-CP/TP2 比 mbt1024 多花在 KDA 上：见“GPU 时间拆分”里 colo mbt8192 · CP-CP/TP2 一行，KDA 多出的部分是每个 CP chunk 每层一次的状态交换（8 卡 64 头 164 µs，作业 25821 实测，34 层），加上每卡只算 1/8 段时 chunk_prefill 的效率下降。<br>
-    ③ <b>c1024 下 CP-CP/TP2 需要副本预留：</b>CP 要求其余 7 张卡都放下这个请求的 DSA KV 副本（上下文 × 5,995 B）；c1024 时 KV 接近占满，副本放不下，大 chunk 留在 owner 上按 DP 算（mbt8192：9,319）。给副本预留每卡 5% KV（只有副本能用）后到 13,976。c512 时 KV 不满，预留不改变结果（三格完全相同）。<br>
-    ④ <b>超过 KV 允许的 mbt 后，colocated 变差（原因见下一节）：</b>DP-DP 在 c1024 从 mbt2048 的 16.7k 降到 mbt8192 的 8.7k，TPOT p50 从约 20 ms 升到 49 ms。</p>
+    <p class="note"><b>结论（MegaMoE 开）：</b>① 128/GPU 最好的是 DP-DP mbt2048（19,868，TPOT p50 16.5 ms）；2×DP-DP mbt2048 17,604。② 64/GPU 最好的是 DP-DP / 2×DP-DP 的 mbt1024（约 13.3k，TPOT 约 9.6 ms），CP-CP/TP2 + 预留 mbt8192 13,169 与之持平、TPOT 9.9 ms。③ 大 mbt 下 CP-CP/TP2 比 DP-DP 好得多（mbt8192：13,169 vs 8,099 @64/GPU；16,226 vs 9,697 @128/GPU），但最好的 CP 点仍低于 DP-DP mbt2048 的峰值。④ CP-TP2（只切 DSA）在两档负载都不如 CP-CP/TP2。</p>
   </section>
 
 
   <section data-tab="deploy">
     <h2>colocated 的 mbt 怎么选</h2>
+    <p class="note" style="border-left:3px solid var(--warn);padding-left:8px"><b>注意：</b>这一节是 2026-11-26/27 的机制实验，MegaMoE 关；结论（每步都 prefill 的最大 mbt、KV 挡住 admission 后吞吐下降）仍成立，具体数字与上面的图表（MegaMoE 开）不可直接比。</p>
     <p class="note"><b>判据（需求充足为前提）：取 KV 还没挡住 admission 的最大 mbt。</b>等价说法：每一步所有 rank 都还有 prefill 可做（prefill-bound）。mbt 太小，每步预算装不下足够的 prefill，队列变长（budget-bound）；mbt 太大，decode 占的 KV 涨满，新请求进不来，只有部分 rank 有 prefill，DP lockstep 下其余 rank 等最慢的那张卡。每个 decode 请求占 15 个预算位（8 个 verify 行 + 7 个 DFlash 草稿位），所以 mbt 同时决定了每 rank 的 decode 数和 TPOT：mbt768 ≈ 9.6 ms，1024 ≈ 12，1536 ≈ 15.5，2048 ≈ 20。</p>
     <h3>DP-DP 8 卡 c1024：KV 池大小 × mbt（tok/s/GPU）</h3>
 <div class="tablebox"><table><thead><tr><th>mbt</th><th>KV 40 GB</th><th>60 GB</th><th>80 GB</th><th>110 GB（实际）</th><th>160 GB</th></tr></thead><tbody><tr><td>768</td><td>11,703</td><td>12,904</td><td>12,984</td><td>—</td><td>—</td></tr><tr><td>1024</td><td>10,510</td><td>13,502</td><td>14,079</td><td>14,106</td><td>13,989</td></tr><tr><td>1536</td><td>8,366</td><td>11,971</td><td>14,860</td><td>—</td><td>—</td></tr><tr><td>2048</td><td>7,184</td><td>9,900</td><td>12,748</td><td><b>16,665</b></td><td><b>17,031</b></td></tr><tr><td>4096</td><td>—</td><td>—</td><td>9,230</td><td>11,821</td><td>13,474</td></tr><tr><td>8192</td><td>—</td><td>—</td><td>7,292</td><td>8,668</td><td>9,855</td></tr></tbody><caption style="caption-side:bottom;text-align:left;color:var(--muted);font-size:12px;padding-top:6px">KV 160 GB 超过 B200 HBM，是反事实对照，用来隔离 KV 的影响。KV 越小最优 mbt 越小（40 GB→768，80 GB→1536，110 GB→2048）：每一列的最优点都是 8 个 rank 里约 7–8 个还在 prefill 的最大 mbt。KV 160 GB 下加大负载（c1536–3072，mbt2048/4096/8192）没有超过 17.0k 的点。</caption></table></div>
@@ -229,32 +225,24 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
 
   <section data-tab="deploy">
     <h2>大规模 PD：P:D 比例和集群规模</h2>
-    <p class="note">TraceLab v3.1，1–3.5 h 稳态窗口，tok/s/GPU（prefill + decode，P 和 D 合起来算）。P = PP4 prefill 头（每头 4 卡），D = DFlash2 decode（EP4，每个 4 卡；EP8 为 8 卡）。每 8 卡并发 512 / 1024 / 2048。sticky：会话回到上一轮的 P，写回直接落 P 的 DRAM（满了按 LRU 淘汰到 SSD），跨节点传输按 rail 均衡。前三行用 r10 trace；完整并发曲线（128–2048/8 卡）见“吞吐与延迟随负载”。</p>
+    <p class="note">这一节原来的表用的是修正前的 KV（EP4 D 误用 110 GB），已由上面的「PD 的 P:D 比例」（D 固定 16 卡、P 每 4 卡一档，两种 D，两条 trace）取代。v3.1 合计 tok/s/GPU（MegaMoE 开）：</p>
     <div class="tablebox"><table>
-      <thead><tr><th>形状</th><th>GPU</th><th>c512/8</th><th>c1024/8</th><th>c2048/8</th><th>P 空闲（c2048）</th></tr></thead>
+      <thead><tr><th>形状</th><th>GPU</th><th>64/GPU</th><th>128/GPU</th><th>256/GPU</th></tr></thead>
       <tbody>
-      <tr><td>4P + 4D</td><td>8</td><td>15,223</td><td>18,291</td><td>18,002</td><td>26.0%</td></tr>
-      <tr><td>16P + 16D（EP4×4，P/D 分节点）</td><td>32</td><td>15,533</td><td>19,207</td><td>18,601</td><td>23.3%</td></tr>
-      <tr><td>16P + 20D（EP4×5，P/D 分节点）</td><td>36</td><td>15,915</td><td>19,929</td><td><b>20,424</b></td><td>4.5%</td></tr>
-      <tr><td>12P + 20D（P/D 分节点）</td><td>32</td><td>15,134</td><td>14,217</td><td>15,324</td><td>14.2%</td></tr>
-      <tr><td>8P + 24D</td><td>32</td><td>10,380</td><td>10,945</td><td>11,349</td><td>5.5%</td></tr>
-      <tr><td>4P + 12D</td><td>16</td><td>11,370</td><td>11,428</td><td>11,539</td><td>4.5%</td></tr>
-      <tr><td>4P + 28D</td><td>32</td><td>5,726</td><td>5,774</td><td>5,704</td><td>4.0%</td></tr>
-      <tr><td>12P + 4D</td><td>16</td><td>9,165</td><td>9,595</td><td>10,408</td><td>64.4%</td></tr>
-      </tbody>
-      <caption style="caption-side:bottom;text-align:left;color:var(--muted);font-size:12px;padding-top:6px">P 空闲 = prefill 池空闲 GPU 时间占比。下面 5 行（P:D 偏离 1:1）仍是旧写回（等 P HBM 装载区）、单 NIC 入口、8,723 会话 trace，只看相对趋势；它们离最优比例很远，未重跑。共享 DRAM 池（pool）模式在 ≥2 个 P 头时前缀命中率从 0.98 掉到 0.50，结果作废，修复后补。</caption>
-    </table></div>
-    <p class="note"><b>结论：</b>
-    ① <b>16P+20D 最高：c2048/8 卡 20,424 tok/s/GPU，比 4P+4D（18.0k）高 13%，比 16P+16D（18.6k）高 10%。</b>4P+4D 和 16P+16D 在 c768 以后饱和、P 空闲 23–26%，瓶颈在 D（D 空闲 &lt;0.2%）；多 4 张 D 后 P 空闲降到 4.5%，两边都接近满。<br>
-    ② <b>16P+20D 的 TPOT 更低</b>（c1024 p50 8.3 ms，4P+4D 10.0 ms），<b>但 TTFT 尾部更长</b>（c2048 p90 90 s，4P+4D 29 s）：P 接近满载后排队变长。<br>
-    ③ <b>写回直接进 P 的 DRAM 解决了大集群高并发掉点：</b>旧写回要等 P 的 HBM 装载区（与 DRAM/SSD 读共用 10% HBM），D 在等待期间一直占着这份上下文，16P+20D 在 c2048 只有 17.0k；改后 20.4k。<br>
-    ④ <b>跨节点 KV 传输必须按 rail 均衡：</b>PP4 的 4 个 stage 各走 D 侧同节点 4 块 NIC 中的一块，再经 NVLink 到 owner 卡（写回反向）。若 4 片都挤进 owner 卡的一块 NIC，变成 4→1 扇入，c1024 只有 14.3k。均衡后各 NIC 实际传输时间约 20%。<br>
-    ⑤ <b>对比 colocated：</b>8 卡 colocated 最好是 DP-DP mbt2048 的 16.7k（TPOT p50 约 20 ms）；4P+4D 最高 18.4k（+10%），16P+20D 20.4k（+22%），TPOT 也低一半。</p>
+      <tr><td>4P + 4D（EP4 D）</td><td class="mono">8</td><td>15,204</td><td>17,969</td><td>17,637</td></tr>
+      <tr><td>12P + 16D（EP4×4）</td><td class="mono">28</td><td>15,636</td><td>18,178</td><td>19,399</td></tr>
+      <tr><td>16P + 16D（EP4×4）</td><td class="mono">32</td><td>15,475</td><td>18,929</td><td>18,467</td></tr>
+      <tr><td>16P + 20D（EP4×5）</td><td class="mono">36</td><td>15,810</td><td>20,002</td><td>20,267</td></tr>
+      <tr><td>8P + 8D（DP8 D）</td><td class="mono">16</td><td>16,260</td><td>21,224</td><td>20,406</td></tr>
+      <tr><td>16P + 16D（DP8 D ×2）</td><td class="mono">32</td><td><b>16,640</b></td><td><b>21,419</b></td><td><b>20,603</b></td></tr>
+      </tbody></table></div>
+    <p class="note"><b>结论：</b>v3.1 下 D 被 KV 塞满（D 侧瓶颈），EP4 D 时偏 D 的 16:20 最好（20.3k）；D 换成 DP8 · EP8（同 batch 每步快约 13%，每卡 KV 110 GB）后 1:1 最好（21.4k），比 EP4 D 的最好点高约 6%，8 卡单元（8P+8D）和 32 卡几乎一样，说明集群规模本身影响很小。</p>
   </section>
 
 
   <section data-tab="deploy">
     <h2>PD 为什么好：拆分，而不是 PP</h2>
+    <p class="note" style="border-left:3px solid var(--warn);padding-left:8px"><b>注意：</b>第一张表是 2026-11-26 的旧数据（MegaMoE 关、旧 KV）。2026-11-28 重跑（MegaMoE 开、修正后的 KV：DP-P 的 P 88.70 GB、D 93.38 GB）：v3.1 每 GPU 64/128/256 时 PP4-P 15,204 / 17,969 / 17,637，DP-P（mbt8192）15,014 / 18,042 / 17,387，仍几乎相同；TTFT p50 PP4 0.22 / 6.9 / 10.7 s，DP 0.63 / 7.4 / 13.4 s。下面几个小节（TPOT、低负载 TTFT、SRPT、分步交替）是 2026-11-26/27 的机制实验（MegaMoE 关、旧 KV），结论仍成立。</p>
     <h3>同一个 D，换成 DP prefill 节点</h3>
     <p class="note">g8 = 4 卡 P + 4 卡 D（D 不变：DFlash2，DP attention + KDA-TP2 + EP4）。P 为 PP4 prefill 头（参考引擎 kernel），或者 DP4/EP4 chunked-prefill worker（与 colocated 同一 arch，只做 prefill，mbt8192）。</p>
 <div class="tablebox"><table><thead><tr><th>每 8 卡并发</th><th>PP4-P tok/s/GPU</th><th>DP-P tok/s/GPU</th><th>D 忙碌</th><th>TTFT p50 PP / DP（s）</th><th>P 侧 GPU·s / 1M prefill token，PP / DP</th><th>DP-P 的 lockstep 空转</th></tr></thead><tbody><tr><td>128</td><td>4,194</td><td>4,207</td><td>99.7%</td><td>0.09 / 0.20</td><td>48.7 / 98.5</td><td>49.0</td></tr><tr><td>256</td><td>8,464</td><td>8,373</td><td>99.7%</td><td>0.14 / 0.46</td><td>42.9 / 69.8</td><td>31.2</td></tr><tr><td>512</td><td>15,223</td><td>15,032</td><td>99.8%</td><td>0.22 / 0.62</td><td>35.4 / 41.7</td><td>11.1</td></tr><tr><td>768</td><td>18,072</td><td>18,227</td><td>99.8%</td><td>1.50 / 1.89</td><td>32.6 / 34.4</td><td>5.2</td></tr><tr><td>1024</td><td>18,291</td><td>18,710</td><td>99.8%</td><td>6.30 / 7.29</td><td>28.1 / 33.4</td><td>4.4</td></tr></tbody><caption style="caption-side:bottom;text-align:left;color:var(--muted);font-size:12px;padding-top:6px">DP-P 的 routed MoE 更省（并发 512：13.2 → 6.5），但多出 EP 通信（2.2–7.4）和 lockstep 空转。mbt16384/32768 更差（并发 1024 mbt32768：15,455）。这版 DP-P 没有建模 HBM landing、共享 DRAM 池、router 和节点间交接，attn_gpu_memory_gb 沿用 PP 的值，没有重新推导。</caption></table></div>
@@ -272,6 +260,7 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
 
   <section data-tab="deploy">
     <h2>GPU 时间花在哪（kernel 级）</h2>
+    <p class="note" style="border-left:3px solid var(--warn);padding-left:8px"><b>注意：</b>这一节是 2026-11-26 的拆分，MegaMoE 关、PD 的 D 用的是修正前的 KV（110 GB）；各部署的相对结构仍可参考，绝对数字以上面的图表为准。</p>
     <p class="note">TraceLab v3.1，30–90 min 窗口（trace 未耗尽，不受 PD 首 token 口径影响），8 卡。每个部署的 GPU·s 拆成：空闲、rank 间不均衡（锁步下最慢 rank 比平均多出的时间）、各 kernel 组的平衡后时间。按迭代类型切换：prefill 轮、decode 轮、mixed 轮（同一轮里既有 prefill 又有 decode）。phase-switched 在 c512 受竞态 bug 影响，修复后重跑。</p>
     <div class="ctrls"><span class="lab">并发</span><div class="seg" data-key="bdc"><button data-v="512">512（64/GPU）</button><button data-v="1024">1024（128/GPU）</button></div>
       <span class="lab">迭代</span><div class="seg" data-key="bdk"><button data-v="all">全部</button><button data-v="prefill">prefill 轮</button><button data-v="decode">decode 轮</button><button data-v="mixed">mixed 轮</button></div>
@@ -517,7 +506,7 @@ footer { color: var(--muted); font-size: .82rem; display: grid; gap: 4px; }
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/echarts/5.5.0/echarts.min.js"></script>
 <script>
-const UPDATED = "2026-12-01 08:30 UTC";
+const UPDATED = "2026-12-01 15:30 UTC";
 const OPTIONS = [
   { id: "colo_dp1024", name: "Colocated DP-DP · EP8 · mbt1024", color: "--s1", gpus: "cccccccc", status: ["ok", "v3.1 完成"],
     rows: [["Prefill", "同一组 8 卡，prefill 与 decode 混在一个 batch，每轮 prefill ≤ 1024 token"],
