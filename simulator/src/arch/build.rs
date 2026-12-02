@@ -4849,7 +4849,11 @@ mod tests {
         use crate::arch::kv_layout::KvCachePart;
         use crate::worker::kv::{KvAccounting, KvAccountingOptions};
         let layout = crate::arch::glm52_vllm_nvfp4_dsa_moe::kv_cache_layout(4, Glm52MtpMode::Off)
-            .with_part(KvCachePart::per_token("dflash2_draft", narrow_bytes));
+            .with_part(KvCachePart::per_token(
+                "dflash2_draft",
+                narrow_bytes,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         assert_eq!(
             layout.per_token_bytes(),
             4 * (78 * 576 + 21 * 132 + 6 * 8 * 128 * 2 / 4)

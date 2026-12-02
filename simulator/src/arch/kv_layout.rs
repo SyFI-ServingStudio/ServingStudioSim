@@ -33,22 +33,40 @@
 //! store. [`PartOverhead`] and [`EngineOverhead`] add what the serving engine
 //! allocates on top (padding, extra state copies, large blocks, fixed buffers);
 //! the worker's `kv_overhead` option decides whether they are charged.
+//!
+//! Each part also says how its bytes are stored ([`KvPrecision`]: the element
+//! type of every tensor it keeps and any block scales beside them) and which
+//! model keeps it ([`ModelRole`]: the target, or a speculative draft). A
+//! draft whose engine keeps its KV in a pool of its own, outside the budget
+//! the target's capacity is computed from, lists its parts under
+//! [`KvCacheLayout::separate_pool_parts`]: reported, never charged.
 
 use serde::Serialize;
+
+use crate::timing::bridge::DType;
 
 /// One request's persistent attention state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KvCacheLayout {
+    /// The parts the pool capacity is computed from: every part L5 charges.
     pub parts: Vec<KvCachePart>,
+    /// Parts the engine keeps in a pool of their own (a draft model's own KV
+    /// pool), outside the budget `parts` share. Listed so a reader sees all the
+    /// KV a request keeps; L5 never charges them.
+    pub separate_pool_parts: Vec<KvCachePart>,
     pub engine: EngineOverhead,
 }
 
 /// One kind of cache in the layout, such as global attention, sliding-window
 /// attention, a short-conv window, a DSA indexer or a GDN state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(into = "KvCachePartJson")]
 pub struct KvCachePart {
     pub name: &'static str,
+    /// The model that keeps the part: the target, or a speculative draft.
+    pub model: ModelRole,
+    /// How the part's bytes are stored.
+    pub precision: KvPrecision,
     pub growth: KvGrowth,
     /// Bytes of one entry: one token's KV for `PerToken { tokens_per_entry: 1 }`
     /// and `SlidingWindow`, one compressed row for a larger `tokens_per_entry`,
@@ -71,6 +89,8 @@ pub struct KvCachePart {
 #[derive(Serialize)]
 struct KvCachePartJson {
     name: &'static str,
+    model: ModelRole,
+    precision: KvPrecision,
     growth: KvGrowth,
     /// Over the whole KV partition, replicas included.
     bytes_per_entry: u64,
@@ -89,11 +109,13 @@ struct KvCachePartJson {
 impl From<KvCachePart> for KvCachePartJson {
     fn from(part: KvCachePart) -> Self {
         Self {
-            name: part.name,
-            growth: part.growth,
-            bytes_per_entry: part.bytes_per_entry,
             one_copy_bytes_per_entry: part.one_copy_bytes_per_entry(),
             per_gpu_bytes_per_entry: part.per_gpu_bytes_per_entry(),
+            name: part.name,
+            model: part.model,
+            precision: part.precision,
+            growth: part.growth,
+            bytes_per_entry: part.bytes_per_entry,
             prefix_reusable: part.prefix_reusable,
             overhead: part.overhead,
             placement: part.placement,
@@ -122,6 +144,237 @@ impl Default for RankPlacement {
         Self {
             shards: 1,
             replicas: 1,
+        }
+    }
+}
+
+/// The model that keeps a part's KV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    /// The served model.
+    Target,
+    /// A speculative-decoding draft (an MTP layer, a DSpark or DFlash2 head).
+    Draft,
+    /// Layers of both in one part: an MTP draft layer the engine pages with
+    /// the target's layers of the same kind, which the part's bytes include.
+    TargetAndDraft,
+}
+
+/// The element type of a cached tensor, or of the scales beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementType {
+    Fp32,
+    Bf16,
+    Fp16,
+    Fp8E4m3,
+    Fp8E5m2,
+    /// Two values packed per byte.
+    Fp4E2m1,
+    /// A power-of-two scale exponent (OCP MX block scales).
+    Ue8m0,
+}
+
+impl ElementType {
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Fp32 => 32,
+            Self::Bf16 | Self::Fp16 => 16,
+            Self::Fp8E4m3 | Self::Fp8E5m2 | Self::Ue8m0 => 8,
+            Self::Fp4E2m1 => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
+            Self::Fp8E4m3 => "fp8 e4m3",
+            Self::Fp8E5m2 => "fp8 e5m2",
+            Self::Fp4E2m1 => "fp4 e2m1",
+            Self::Ue8m0 => "ue8m0",
+        }
+    }
+}
+
+/// One scale stored beside every `per_values` quantized values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BlockScale {
+    pub dtype: ElementType,
+    pub per_values: u32,
+}
+
+/// The values of one cached tensor: their element type and, when they are
+/// block-quantized, the scale stored beside each block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct KvElements {
+    pub dtype: ElementType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<BlockScale>,
+}
+
+impl KvElements {
+    /// Values with no per-block scale (a per-tensor scale, as vLLM's FP8 KV
+    /// keeps, lives in the layer, not the cache).
+    pub const fn plain(dtype: ElementType) -> Self {
+        Self { dtype, scale: None }
+    }
+
+    /// Values with one `scale` scale per `per_values` values.
+    pub const fn block_scaled(dtype: ElementType, scale: ElementType, per_values: u32) -> Self {
+        Self {
+            dtype,
+            scale: Some(BlockScale {
+                dtype: scale,
+                per_values,
+            }),
+        }
+    }
+
+    /// The cached form of a compute dtype: the block formats (MXFP8, NVFP4,
+    /// MXFP4) as their values plus their block scales. Panics on an integer
+    /// type, which no KV cache stores.
+    pub fn of(dtype: DType) -> Self {
+        use ElementType as E;
+        match dtype {
+            DType::Fp32 => Self::plain(E::Fp32),
+            DType::Bf16 => Self::plain(E::Bf16),
+            DType::Fp16 => Self::plain(E::Fp16),
+            DType::Fp8E4m3 => Self::plain(E::Fp8E4m3),
+            DType::Fp8E5m2 => Self::plain(E::Fp8E5m2),
+            DType::Mxfp8E4m3 => Self::block_scaled(E::Fp8E4m3, E::Ue8m0, 32),
+            DType::Nvfp4E2m1 => Self::block_scaled(E::Fp4E2m1, E::Fp8E4m3, 16),
+            DType::Mxfp4E2m1 => Self::block_scaled(E::Fp4E2m1, E::Ue8m0, 32),
+            DType::Int8 | DType::Int4 => panic!("no KV cache stores {dtype:?}"),
+        }
+    }
+
+    /// Bits of one block: `per_values` values and their scale (one value when
+    /// unscaled). A run of these elements is a whole number of blocks.
+    fn block_bits(&self) -> u64 {
+        match self.scale {
+            Some(scale) => {
+                u64::from(scale.per_values) * u64::from(self.dtype.bits())
+                    + u64::from(scale.dtype.bits())
+            }
+            None => u64::from(self.dtype.bits()),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self.scale {
+            Some(scale) => format!(
+                "{} + {} scale per {}",
+                self.dtype.label(),
+                scale.dtype.label(),
+                scale.per_values
+            ),
+            None => self.dtype.label().to_string(),
+        }
+    }
+}
+
+/// One tensor of a [`KvPrecision::Mixed`] part, named by what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct KvTensor {
+    pub holds: &'static str,
+    #[serde(flatten)]
+    pub elements: KvElements,
+}
+
+/// How a part's bytes are stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(into = "KvPrecisionJson")]
+pub enum KvPrecision {
+    /// Every value one element type, maybe block-scaled.
+    Uniform(KvElements),
+    /// Tensors of different element types side by side in one entry (an MLA
+    /// latent beside its BF16 rope, a conv window beside an FP32 SSM state).
+    Mixed(Vec<KvTensor>),
+}
+
+/// A precision as JSON: a reader's label and the tensors it is made of.
+#[derive(Serialize)]
+struct KvPrecisionJson {
+    /// Such as `fp8 e4m3 + fp32 scale per 128`, or `latent fp8 e4m3, rope bf16`.
+    label: String,
+    tensors: Vec<KvTensorJson>,
+}
+
+#[derive(Serialize)]
+struct KvTensorJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holds: Option<&'static str>,
+    #[serde(flatten)]
+    elements: KvElements,
+}
+
+impl From<KvPrecision> for KvPrecisionJson {
+    fn from(precision: KvPrecision) -> Self {
+        let label = precision.label();
+        let tensors = match precision {
+            KvPrecision::Uniform(elements) => vec![KvTensorJson {
+                holds: None,
+                elements,
+            }],
+            KvPrecision::Mixed(tensors) => tensors
+                .into_iter()
+                .map(|tensor| KvTensorJson {
+                    holds: Some(tensor.holds),
+                    elements: tensor.elements,
+                })
+                .collect(),
+        };
+        Self { label, tensors }
+    }
+}
+
+impl KvPrecision {
+    pub const FP32: Self = Self::Uniform(KvElements::plain(ElementType::Fp32));
+    pub const BF16: Self = Self::Uniform(KvElements::plain(ElementType::Bf16));
+    pub const FP8_E4M3: Self = Self::Uniform(KvElements::plain(ElementType::Fp8E4m3));
+
+    /// Every value in the cached form of `dtype` ([`KvElements::of`]).
+    pub fn of(dtype: DType) -> Self {
+        Self::Uniform(KvElements::of(dtype))
+    }
+
+    /// A single tensor of block-quantized values.
+    pub const fn block_scaled(dtype: ElementType, scale: ElementType, per_values: u32) -> Self {
+        Self::Uniform(KvElements::block_scaled(dtype, scale, per_values))
+    }
+
+    /// Tensors of different element types, each `(what it holds, elements)`.
+    pub fn mixed(tensors: &[(&'static str, KvElements)]) -> Self {
+        Self::Mixed(
+            tensors
+                .iter()
+                .map(|&(holds, elements)| KvTensor { holds, elements })
+                .collect(),
+        )
+    }
+
+    /// A reader's label, such as `fp8 e4m3 + fp32 scale per 128`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Uniform(elements) => elements.label(),
+            Self::Mixed(tensors) => tensors
+                .iter()
+                .map(|tensor| format!("{} {}", tensor.holds, tensor.elements.label()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    /// Whether `bytes` can hold whole blocks of this precision: checked for a
+    /// uniform precision, where the bytes are a run of one element type's
+    /// blocks. A mixed precision's split is not recorded, so it passes.
+    pub fn holds_whole_blocks(&self, bytes: u64) -> bool {
+        match self {
+            Self::Uniform(elements) => (bytes * 8) % elements.block_bits() == 0,
+            Self::Mixed(_) => true,
         }
     }
 }
@@ -191,12 +444,20 @@ impl KvCacheLayout {
     pub fn new() -> Self {
         Self {
             parts: Vec::new(),
+            separate_pool_parts: Vec::new(),
             engine: EngineOverhead::default(),
         }
     }
 
     pub fn with_part(mut self, part: KvCachePart) -> Self {
         self.parts.push(part);
+        self
+    }
+
+    /// A part the engine keeps in a pool of its own, outside the budget the
+    /// capacity is computed from: listed, never charged.
+    pub fn with_separate_pool_part(mut self, part: KvCachePart) -> Self {
+        self.separate_pool_parts.push(part);
         self
     }
 
@@ -208,8 +469,8 @@ impl KvCacheLayout {
     /// Every part cut over `shards` more ranks: a pipeline-parallel replica,
     /// whose stages each cache only their own layers.
     pub fn sharded(mut self, shards: u32) -> Self {
-        for part in &mut self.parts {
-            *part = part.sharded(shards);
+        for part in self.parts.iter_mut().chain(&mut self.separate_pool_parts) {
+            part.placement.shards *= shards;
         }
         self
     }
@@ -234,7 +495,7 @@ impl KvCacheLayout {
     /// partition accepts only the default placement.
     pub fn check_placement(&self, attention_shards: u16) -> anyhow::Result<()> {
         let ranks = u32::from(attention_shards.max(1));
-        for part in &self.parts {
+        for part in self.parts.iter().chain(&self.separate_pool_parts) {
             anyhow::ensure!(
                 part.placement.ranks() == ranks,
                 "KV cache part {} sits on {} shards x {} replicas, but the partition \
@@ -247,15 +508,25 @@ impl KvCacheLayout {
         Ok(())
     }
 
-    /// Reject layouts L5 cannot account: no parts, a zero-byte part, a zero
+    /// Reject layouts L5 cannot account: no parts, a zero-byte part, bytes
+    /// that are not whole blocks of the part's declared precision, a zero
     /// window or entry span, or an engine block of zero tokens.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.parts.is_empty(), "KV cache layout has no parts");
-        for part in &self.parts {
+        for part in self.parts.iter().chain(&self.separate_pool_parts) {
             anyhow::ensure!(
                 part.bytes_per_entry > 0,
                 "KV cache part {} has zero bytes per entry",
                 part.name
+            );
+            anyhow::ensure!(
+                part.precision
+                    .holds_whole_blocks(part.one_copy_bytes_per_entry()),
+                "KV cache part {} declares {} but its {} bytes per entry are not whole \
+                 elements of it",
+                part.name,
+                part.precision.label(),
+                part.one_copy_bytes_per_entry()
             );
             if let Some(padded) = part.overhead.padded_bytes_per_entry {
                 anyhow::ensure!(
@@ -317,7 +588,7 @@ impl PipelineKvShares {
         let mut unique = KvCacheLayout::new();
         for part in stages.iter().flat_map(|stage| &stage.parts) {
             if matches!(part.growth, KvGrowth::PerToken { .. }) {
-                unique = unique.with_part(*part);
+                unique = unique.with_part(part.clone());
             }
         }
         Self { stages, unique }
@@ -326,16 +597,58 @@ impl PipelineKvShares {
 
 impl KvCachePart {
     /// Ordinary attention KV: one entry per token, kept for the whole request.
-    pub fn per_token(name: &'static str, bytes_per_token: u64) -> Self {
-        Self::compressed(name, 1, bytes_per_token)
+    pub fn per_token(name: &'static str, bytes_per_token: u64, precision: KvPrecision) -> Self {
+        Self::compressed(name, 1, bytes_per_token, precision)
     }
 
     /// One entry per `tokens_per_entry` tokens (a DSA kpool indexer, a
     /// DeepSeek-V4 compressed cache).
-    pub fn compressed(name: &'static str, tokens_per_entry: u32, bytes_per_entry: u64) -> Self {
+    pub fn compressed(
+        name: &'static str,
+        tokens_per_entry: u32,
+        bytes_per_entry: u64,
+        precision: KvPrecision,
+    ) -> Self {
+        Self::new(
+            name,
+            KvGrowth::PerToken { tokens_per_entry },
+            bytes_per_entry,
+            precision,
+        )
+    }
+
+    /// The last `window_tokens` tokens only (sliding-window attention, a
+    /// short-conv window).
+    pub fn sliding_window(
+        name: &'static str,
+        window_tokens: u32,
+        bytes_per_token: u64,
+        precision: KvPrecision,
+    ) -> Self {
+        Self::new(
+            name,
+            KvGrowth::SlidingWindow { window_tokens },
+            bytes_per_token,
+            precision,
+        )
+    }
+
+    /// One state per request (GDN / KDA conv + SSM state, a circular buffer).
+    pub fn per_request(name: &'static str, bytes_per_request: u64, precision: KvPrecision) -> Self {
+        Self::new(name, KvGrowth::PerRequest, bytes_per_request, precision)
+    }
+
+    fn new(
+        name: &'static str,
+        growth: KvGrowth,
+        bytes_per_entry: u64,
+        precision: KvPrecision,
+    ) -> Self {
         Self {
             name,
-            growth: KvGrowth::PerToken { tokens_per_entry },
+            model: ModelRole::Target,
+            precision,
+            growth,
             bytes_per_entry,
             prefix_reusable: true,
             overhead: PartOverhead::default(),
@@ -343,29 +656,10 @@ impl KvCachePart {
         }
     }
 
-    /// The last `window_tokens` tokens only (sliding-window attention, a
-    /// short-conv window).
-    pub fn sliding_window(name: &'static str, window_tokens: u32, bytes_per_token: u64) -> Self {
-        Self {
-            name,
-            growth: KvGrowth::SlidingWindow { window_tokens },
-            bytes_per_entry: bytes_per_token,
-            prefix_reusable: true,
-            overhead: PartOverhead::default(),
-            placement: RankPlacement::default(),
-        }
-    }
-
-    /// One state per request (GDN / KDA conv + SSM state, a circular buffer).
-    pub fn per_request(name: &'static str, bytes_per_request: u64) -> Self {
-        Self {
-            name,
-            growth: KvGrowth::PerRequest,
-            bytes_per_entry: bytes_per_request,
-            prefix_reusable: true,
-            overhead: PartOverhead::default(),
-            placement: RankPlacement::default(),
-        }
+    /// The model that keeps the part, when it is not the target alone.
+    pub fn held_by(mut self, model: ModelRole) -> Self {
+        self.model = model;
+        self
     }
 
     pub fn padded_to(mut self, padded_bytes_per_entry: u64) -> Self {
@@ -485,18 +779,25 @@ pub fn hybrid_attention_block_tokens(
 /// recurrent layer padded to the attention page of one hybrid block
 /// ([`hybrid_attention_block_tokens`]). One null block of every attention
 /// layer's page leaves the pool. With no recurrent layer it is plain
-/// per-token attention.
+/// per-token attention. The attention KV is stored at `attn_precision`, the
+/// state page at `state_precision`.
 pub fn hybrid_attention_state_layout(
     kernel_block_tokens: u64,
     attn_page_bytes_per_token: u64,
     attn_layers: u64,
+    attn_precision: KvPrecision,
     state_page_bytes: u64,
     state_layers: u64,
+    state_precision: KvPrecision,
 ) -> KvCacheLayout {
     let kv_bytes_per_token = attn_page_bytes_per_token * attn_layers;
     let mut layout = KvCacheLayout::new();
     if kv_bytes_per_token > 0 {
-        layout = layout.with_part(KvCachePart::per_token("gqa", kv_bytes_per_token));
+        layout = layout.with_part(KvCachePart::per_token(
+            "gqa",
+            kv_bytes_per_token,
+            attn_precision,
+        ));
     }
     if state_layers == 0 {
         return layout;
@@ -509,7 +810,7 @@ pub fn hybrid_attention_state_layout(
     let padded_state_page = u64::from(block_tokens) * attn_page_bytes_per_token;
     layout
         .with_part(
-            KvCachePart::per_request("gdn", state_page_bytes * state_layers)
+            KvCachePart::per_request("gdn", state_page_bytes * state_layers, state_precision)
                 .padded_to(padded_state_page * state_layers),
         )
         .with_engine(EngineOverhead {
@@ -534,7 +835,7 @@ mod tests {
         // TP16 stores 16 heads: every head on two ranks.
         let tp16 = gqa_placement(8, 16);
         assert_eq!((tp16.shards, tp16.replicas), (8, 2));
-        let part = KvCachePart::per_token("gqa", one_copy).placed(tp16);
+        let part = KvCachePart::per_token("gqa", one_copy, KvPrecision::FP8_E4M3).placed(tp16);
         assert_eq!(part.bytes_per_entry, 2 * one_copy);
         assert_eq!(part.one_copy_bytes_at(1), one_copy);
     }
@@ -542,13 +843,14 @@ mod tests {
     #[test]
     fn a_part_serializes_its_entry_stored_once_over_the_partition_and_per_gpu() {
         // GLM-5.2's MLA latent on attention TP4: each rank holds the whole copy.
-        let mla = KvCachePart::per_token("mla", 576).replicated(4);
+        let mla = KvCachePart::per_token("mla", 576, KvPrecision::FP8_E4M3).replicated(4);
         let json = serde_json::to_value(mla).unwrap();
         assert_eq!(json["bytes_per_entry"], 4 * 576);
         assert_eq!(json["one_copy_bytes_per_entry"], 576);
         assert_eq!(json["per_gpu_bytes_per_entry"], 576.0);
         // GQA heads split over TP16, each head on two ranks.
-        let gqa = KvCachePart::per_token("gqa", 1024).placed(gqa_placement(8, 16));
+        let gqa =
+            KvCachePart::per_token("gqa", 1024, KvPrecision::FP8_E4M3).placed(gqa_placement(8, 16));
         let json = serde_json::to_value(gqa).unwrap();
         assert_eq!(json["bytes_per_entry"], 2 * 1024);
         assert_eq!(json["one_copy_bytes_per_entry"], 1024);
@@ -558,13 +860,13 @@ mod tests {
 
     #[test]
     fn replication_scales_bytes_and_padding_but_sharding_does_not() {
-        let mla = KvCachePart::per_token("mla", 576)
+        let mla = KvCachePart::per_token("mla", 576, KvPrecision::FP8_E4M3)
             .padded_to(640)
             .replicated(4);
         assert_eq!(mla.bytes_per_entry, 4 * 576);
         assert_eq!(mla.overhead.padded_bytes_per_entry, Some(4 * 640));
         assert_eq!(mla.one_copy_bytes_at(1), 576);
-        let state = KvCachePart::per_request("state", 1000)
+        let state = KvCachePart::per_request("state", 1000, KvPrecision::FP8_E4M3)
             .with_copies(2)
             .sharded(4);
         assert_eq!(state.bytes_per_entry, 1000);
@@ -573,7 +875,8 @@ mod tests {
         let layout = KvCacheLayout::new().with_part(mla).with_part(state);
         assert!(layout.check_placement(4).is_ok());
         assert!(layout.check_placement(2).is_err());
-        let unplaced = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 8));
+        let unplaced =
+            KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 8, KvPrecision::FP8_E4M3));
         assert!(unplaced.check_placement(1).is_ok());
         assert!(unplaced.check_placement(4).is_err());
     }
@@ -581,16 +884,17 @@ mod tests {
     #[test]
     fn one_copy_bytes_leave_out_replicas_and_engine_overhead() {
         let context_tokens = 1001;
-        let mla = KvCachePart::per_token("mla", 576)
+        let mla = KvCachePart::per_token("mla", 576, KvPrecision::FP8_E4M3)
             .padded_to(640)
             .replicated(4);
         assert_eq!(mla.one_copy_bytes_at(context_tokens), 1001 * 576);
-        let indexer = KvCachePart::compressed("indexer", 4, 132).replicated(4);
+        let indexer =
+            KvCachePart::compressed("indexer", 4, 132, KvPrecision::FP8_E4M3).replicated(4);
         assert_eq!(indexer.one_copy_bytes_at(context_tokens), 251 * 132);
-        let swa = KvCachePart::sliding_window("swa", 128, 7).sharded(4);
+        let swa = KvCachePart::sliding_window("swa", 128, 7, KvPrecision::FP8_E4M3).sharded(4);
         assert_eq!(swa.one_copy_bytes_at(context_tokens), 128 * 7);
         assert_eq!(swa.one_copy_bytes_at(100), 100 * 7);
-        let state = KvCachePart::per_request("state", 1000)
+        let state = KvCachePart::per_request("state", 1000, KvPrecision::FP8_E4M3)
             .with_copies(2)
             .sharded(4);
         assert_eq!(state.one_copy_bytes_at(context_tokens), 1000);
@@ -599,22 +903,138 @@ mod tests {
     #[test]
     fn per_token_bytes_sum_only_the_parts_that_grow() {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 1000))
-            .with_part(KvCachePart::compressed("indexer", 4, 400))
-            .with_part(KvCachePart::sliding_window("swa", 128, 7))
-            .with_part(KvCachePart::per_request("state", 1 << 20));
+            .with_part(KvCachePart::per_token(
+                "global",
+                1000,
+                KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                400,
+                KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                128,
+                7,
+                KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "state",
+                1 << 20,
+                KvPrecision::FP8_E4M3,
+            ));
         assert_eq!(layout.per_token_bytes(), 1100);
     }
 
     #[test]
     fn validate_rejects_parts_l5_cannot_account() {
         assert!(KvCacheLayout::new().validate().is_err());
-        let zero_window = KvCacheLayout::new().with_part(KvCachePart::sliding_window("swa", 0, 8));
+        let zero_window = KvCacheLayout::new().with_part(KvCachePart::sliding_window(
+            "swa",
+            0,
+            8,
+            KvPrecision::FP8_E4M3,
+        ));
         assert!(zero_window.validate().is_err());
-        let shrinking =
-            KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 8).padded_to(4));
+        let shrinking = KvCacheLayout::new()
+            .with_part(KvCachePart::per_token("kv", 8, KvPrecision::FP8_E4M3).padded_to(4));
         assert!(shrinking.validate().is_err());
-        let ok = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 8));
+        let ok =
+            KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 8, KvPrecision::FP8_E4M3));
         assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn a_precision_serializes_its_label_and_tensors() {
+        let index = KvPrecision::block_scaled(ElementType::Fp8E4m3, ElementType::Fp32, 128);
+        assert_eq!(index.label(), "fp8 e4m3 + fp32 scale per 128");
+        assert_eq!(
+            serde_json::to_value(&index).unwrap(),
+            serde_json::json!({
+                "label": "fp8 e4m3 + fp32 scale per 128",
+                "tensors": [{"dtype": "fp8_e4m3", "scale": {"dtype": "fp32", "per_values": 128}}],
+            })
+        );
+        let state = KvPrecision::mixed(&[
+            ("ssm state", KvElements::plain(ElementType::Fp32)),
+            ("conv window", KvElements::of(DType::Bf16)),
+        ]);
+        assert_eq!(state.label(), "ssm state fp32, conv window bf16");
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            json["tensors"][1],
+            serde_json::json!({"holds": "conv window", "dtype": "bf16"})
+        );
+        assert_eq!(
+            KvPrecision::of(DType::Nvfp4E2m1).label(),
+            "fp4 e2m1 + fp8 e4m3 scale per 16"
+        );
+        assert_eq!(
+            KvPrecision::of(DType::Mxfp8E4m3).label(),
+            "fp8 e4m3 + ue8m0 scale per 32"
+        );
+    }
+
+    #[test]
+    fn a_part_serializes_whose_it_is_and_how_it_is_stored() {
+        let draft = KvCachePart::sliding_window("draft_swa", 64, 4096, KvPrecision::BF16)
+            .held_by(ModelRole::Draft);
+        let json = serde_json::to_value(&draft).unwrap();
+        assert_eq!(json["model"], "draft");
+        assert_eq!(json["precision"]["label"], "bf16");
+        let target = KvCachePart::per_token("kv", 8, KvPrecision::FP8_E4M3);
+        assert_eq!(serde_json::to_value(&target).unwrap()["model"], "target");
+    }
+
+    #[test]
+    fn declared_precision_must_fit_the_bytes() {
+        let layout = |bytes, precision| {
+            KvCacheLayout::new().with_part(KvCachePart::per_token("kv", bytes, precision))
+        };
+        assert!(layout(6, KvPrecision::BF16).validate().is_ok());
+        assert!(layout(7, KvPrecision::BF16).validate().is_err());
+        // An FP8 DSA index key: 128 values and one FP32 scale, 132 B a layer.
+        let index = KvPrecision::block_scaled(ElementType::Fp8E4m3, ElementType::Fp32, 128);
+        assert!(layout(3 * 132, index.clone()).validate().is_ok());
+        assert!(layout(3 * 128, index).validate().is_err());
+        // NVFP4 and MXFP8 records as DeepSeek-V4.1 stores them.
+        assert!(layout(288, KvPrecision::of(DType::Nvfp4E2m1))
+            .validate()
+            .is_ok());
+        assert!(layout(528, KvPrecision::of(DType::Mxfp8E4m3))
+            .validate()
+            .is_ok());
+        assert!(layout(512, KvPrecision::of(DType::Mxfp8E4m3))
+            .validate()
+            .is_err());
+        // A mixed entry's split is not recorded, so it is not checked.
+        let mixed = KvPrecision::mixed(&[
+            ("latent", KvElements::plain(ElementType::Fp8E4m3)),
+            ("rope", KvElements::plain(ElementType::Bf16)),
+        ]);
+        assert!(layout(7, mixed).validate().is_ok());
+        // A separate-pool part is checked too.
+        let separate = layout(8, KvPrecision::FP8_E4M3).with_separate_pool_part(
+            KvCachePart::per_token("draft", 7, KvPrecision::BF16).held_by(ModelRole::Draft),
+        );
+        assert!(separate.validate().is_err());
+    }
+
+    #[test]
+    fn separate_pool_parts_are_listed_but_never_counted() {
+        let layout = KvCacheLayout::new()
+            .with_part(KvCachePart::per_token("kv", 1000, KvPrecision::FP8_E4M3))
+            .with_separate_pool_part(
+                KvCachePart::per_token("draft", 500, KvPrecision::BF16).held_by(ModelRole::Draft),
+            )
+            .sharded(2);
+        assert_eq!(layout.per_token_bytes(), 1000);
+        assert_eq!(layout.separate_pool_parts[0].placement.shards, 2);
+        assert!(layout.check_placement(2).is_ok());
+        let json = serde_json::to_value(&layout).unwrap();
+        assert_eq!(json["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(json["separate_pool_parts"][0]["name"], "draft");
     }
 }

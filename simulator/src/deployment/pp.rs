@@ -550,9 +550,17 @@ mod tests {
         // Two stages of 712 B/token each (their sources and the copies the
         // other stage computes), 891 B/token unique.
         let stage = || {
-            TierBytes::of_layout(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 712)))
+            TierBytes::of_layout(&KvCacheLayout::new().with_part(KvCachePart::per_token(
+                "kv",
+                712,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            )))
         };
-        let unique = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 891));
+        let unique = KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "kv",
+            891,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ));
         let config = |unique_bytes, balanced_load| WorkerConfig {
             prefix_tier_unique_bytes: unique_bytes,
             prefix_tier_balanced_load: balanced_load,

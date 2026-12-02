@@ -196,8 +196,20 @@ def test_every_attention_member_declares_its_kv_cache(index):
                 member.params,
             )
             # Each entry comes in three sizes the page reads as given: over the
-            # partition, stored once, and on one of the partition's GPUs.
-            for part in parts:
+            # partition, stored once, and on one of the partition's GPUs. Every
+            # part, a draft's own-pool part too, says how it is stored and
+            # whose it is.
+            for part in parts + kv["layout"]["separate_pool_parts"]:
+                assert part["precision"]["label"] and part["precision"]["tensors"], (
+                    preset.id,
+                    member.params,
+                    part["name"],
+                )
+                assert part["model"] in ("target", "draft", "target_and_draft"), (
+                    preset.id,
+                    member.params,
+                    part["name"],
+                )
                 placement = part["placement"]
                 assert (
                     part["one_copy_bytes_per_entry"] * placement["replicas"]

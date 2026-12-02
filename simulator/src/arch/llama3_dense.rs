@@ -16,7 +16,9 @@
 use std::sync::Arc;
 
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
+};
 use crate::arch::model_cfg::ModelCfg;
 use crate::op::Op;
 use crate::timing::kernels::{
@@ -174,6 +176,7 @@ fn gqa_kv_part(resolved: &Llama3DenseResolved) -> KvCachePart {
             u64::from(attn.head_dim.get()),
             u64::from(attn.kv_dtype().size_bytes()),
         ),
+        KvPrecision::of(attn.kv_dtype()),
     )
     .placed(gqa_placement(u64::from(attn.num_kv_heads.get()), 1))
 }
@@ -344,7 +347,7 @@ impl Llama3DenseModel {
 
 impl IterwiseUnifiedModel for Llama3DenseModel {
     fn kv_cache_layout(&self) -> KvCacheLayout {
-        KvCacheLayout::new().with_part(self.kv_cache_part)
+        KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }
 
     /// Dense *local* arch: one replica runs the whole model on a single GPU (no

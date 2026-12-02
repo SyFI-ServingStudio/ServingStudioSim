@@ -14,7 +14,9 @@ use serde::Deserialize;
 
 use crate::arch::config::ModelSpec;
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvElements, KvPrecision,
+};
 use crate::op::Op;
 use crate::timing::kernels::kv_compress_store::FP8_DS_MLA_ROW_BYTES;
 use crate::timing::kernels::{
@@ -428,32 +430,62 @@ fn kv_cache_layout(model: &DeepseekV4ModelCfg) -> KvCacheLayout {
         * (page(c4_state_block, 2 * 2 * head_dim * FP32)
             + page(c4_state_block, 2 * 2 * index_dim * FP32));
     let c128_state = 2 * head_dim * FP32;
+    // `fp8_ds_mla`: 448 fp8 values with a ue8m0 scale per 64 (seven scales and
+    // a pad byte) beside the 64 bf16 rope values.
+    let row_precision = || {
+        KvPrecision::mixed(&[
+            (
+                "latent",
+                KvElements::block_scaled(ElementType::Fp8E4m3, ElementType::Ue8m0, 64),
+            ),
+            ("rope", KvElements::plain(ElementType::Bf16)),
+        ])
+    };
+    let index_precision = KvPrecision::block_scaled(
+        ElementType::Fp8E4m3,
+        ElementType::Fp32,
+        model.index_head_dim.get(),
+    );
     KvCacheLayout::new()
         .with_part(
-            KvCachePart::sliding_window("swa", model.sliding_window, all * row).padded_to(
-                windowed(all * page(SWA_BLOCK_TOKENS, row), SWA_BLOCK_TOKENS),
-            ),
+            KvCachePart::sliding_window("swa", model.sliding_window, all * row, row_precision())
+                .padded_to(windowed(
+                    all * page(SWA_BLOCK_TOKENS, row),
+                    SWA_BLOCK_TOKENS,
+                )),
         )
         .with_part(
-            KvCachePart::compressed("c4_kv", 4, c4 * row)
+            KvCachePart::compressed("c4_kv", 4, c4 * row, row_precision())
                 .padded_to(c4 * page(c4_entries, row) / c4_entries),
         )
         .with_part(
-            KvCachePart::compressed("c4_indexer", 4, c4 * index_row)
+            KvCachePart::compressed("c4_indexer", 4, c4 * index_row, index_precision)
                 .padded_to(c4 * page(c4_entries, index_row) / c4_entries),
         )
         .with_part(
-            KvCachePart::compressed("c128_kv", 128, c128 * row)
+            KvCachePart::compressed("c128_kv", 128, c128 * row, row_precision())
                 .padded_to(c128 * page(c128_entries, row) / c128_entries),
         )
         .with_part(
-            KvCachePart::sliding_window("c4_compressor_state", 2 * 4, c4 * c4_state)
-                .padded_to(windowed(c4_state_pages, c4_state_block)),
+            KvCachePart::sliding_window(
+                "c4_compressor_state",
+                2 * 4,
+                c4 * c4_state,
+                KvPrecision::FP32,
+            )
+            .padded_to(windowed(c4_state_pages, c4_state_block)),
         )
         .with_part(
-            KvCachePart::sliding_window("c128_compressor_state", 128, c128 * c128_state).padded_to(
-                windowed(c128 * page(c128_state_block, c128_state), c128_state_block),
-            ),
+            KvCachePart::sliding_window(
+                "c128_compressor_state",
+                128,
+                c128 * c128_state,
+                KvPrecision::FP32,
+            )
+            .padded_to(windowed(
+                c128 * page(c128_state_block, c128_state),
+                c128_state_block,
+            )),
         )
         .with_engine(EngineOverhead {
             block_tokens: Some(BLOCK_TOKENS as u32),

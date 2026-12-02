@@ -762,13 +762,19 @@ def test_get_predict_passes_the_accepted_draft_fraction(
 
 
 # One part of each growth: a compressed per-token part split over 4 GPUs, a
-# sliding window kept whole on each, and one state per request.
+# sliding window kept whole on each, and one state per request; and a draft's
+# window the engine keeps in a pool of its own.
+FP8 = {"label": "fp8 e4m3", "tensors": [{"dtype": "fp8_e4m3"}]}
+BF16 = {"label": "bf16", "tensors": [{"dtype": "bf16"}]}
+FP32 = {"label": "fp32", "tensors": [{"dtype": "fp32"}]}
 KV = {
     "attention_shards": 4,
     "layout": {
         "parts": [
             {
                 "name": "c4_kv",
+                "model": "target",
+                "precision": FP8,
                 "growth": {"kind": "per_token", "tokens_per_entry": 4},
                 "bytes_per_entry": 400,
                 "one_copy_bytes_per_entry": 400,
@@ -778,6 +784,8 @@ KV = {
             },
             {
                 "name": "swa",
+                "model": "target",
+                "precision": BF16,
                 "growth": {"kind": "sliding_window", "window_tokens": 128},
                 "bytes_per_entry": 40,
                 "one_copy_bytes_per_entry": 10,
@@ -787,12 +795,27 @@ KV = {
             },
             {
                 "name": "state",
+                "model": "target",
+                "precision": FP32,
                 "growth": {"kind": "per_request"},
                 "bytes_per_entry": 4000,
                 "one_copy_bytes_per_entry": 1000,
                 "per_gpu_bytes_per_entry": 1000.0,
                 "placement": {"shards": 1, "replicas": 4},
                 "prefix_reusable": False,
+            },
+        ],
+        "separate_pool_parts": [
+            {
+                "name": "draft_swa",
+                "model": "draft",
+                "precision": BF16,
+                "growth": {"kind": "sliding_window", "window_tokens": 64},
+                "bytes_per_entry": 80,
+                "one_copy_bytes_per_entry": 80,
+                "per_gpu_bytes_per_entry": 20.0,
+                "placement": {"shards": 4, "replicas": 1},
+                "prefix_reusable": True,
             },
         ],
         "engine": {"block_tokens": None, "fixed_device_bytes": 0},
@@ -802,7 +825,12 @@ KV = {
 
 def test_a_requests_kv_cache_is_each_parts_entries_times_its_entry() -> None:
     sizes = attention.sizes(KV, 1001)
-    c4, swa, state = sizes["parts"]
+    c4, swa, state, draft = sizes["parts"]
+    assert (c4["model"], c4["precision"]["label"], c4["separate_pool"]) == (
+        "target",
+        "fp8 e4m3",
+        False,
+    )
     # A compressed part rounds its entries up; a window holds at most its tokens.
     assert (c4["tokens_held"], c4["entries"]) == (1001, 251)
     assert c4["bytes"] == {"one_copy": 100400, "per_gpu": 25100.0, "partition": 100400}
@@ -813,7 +841,10 @@ def test_a_requests_kv_cache_is_each_parts_entries_times_its_entry() -> None:
     assert sizes["per_token"] == {"one_copy": 100, "per_gpu": 25.0, "partition": 100}
     assert sizes["window"] == {"one_copy": 1280, "per_gpu": 1280.0, "partition": 5120}
     assert sizes["per_request"] == {"one_copy": 1000, "per_gpu": 1000.0, "partition": 4000}
-    assert sum(p["share"] for p in sizes["parts"]) == pytest.approx(1.0)
+    assert sum(p["share"] for p in sizes["parts"][:3]) == pytest.approx(1.0)
+    # The draft's own pool is listed, sized, and left out of every total.
+    assert (draft["model"], draft["separate_pool"], draft["share"]) == ("draft", True, None)
+    assert draft["bytes"] == {"one_copy": 5120, "per_gpu": 1280.0, "partition": 5120}
     # Below the window it holds every token.
     assert attention.sizes(KV, 100)["parts"][1]["entries"] == 100
 

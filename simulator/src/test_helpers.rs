@@ -119,8 +119,13 @@ impl IterwiseUnifiedModel for FakeModel {
     }
     fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
         self.kv_layout.clone().unwrap_or_else(|| {
-            crate::arch::kv_layout::KvCacheLayout::new()
-                .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1))
+            crate::arch::kv_layout::KvCacheLayout::new().with_part(
+                crate::arch::kv_layout::KvCachePart::per_token(
+                    "kv",
+                    1,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ),
+            )
         })
     }
     fn gpus_per_replica(&self) -> u16 {
@@ -147,8 +152,13 @@ impl AttnLayerwiseModel for FakeAttn {
         1
     }
     fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-        crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1))
+        crate::arch::kv_layout::KvCacheLayout::new().with_part(
+            crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ),
+        )
     }
     fn attn_to_ffn_bytes_per_token(&self) -> u64 {
         2

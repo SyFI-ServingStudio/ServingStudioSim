@@ -414,8 +414,13 @@ mod tests {
             activation_bytes_per_token: 0,
             tier_bytes: crate::worker::kv::TierBytes::default(),
         };
-        let kv_cache_layout = crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1));
+        let kv_cache_layout = crate::arch::kv_layout::KvCacheLayout::new().with_part(
+            crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ),
+        );
         let flow = PpFlow::new(
             Rc::clone(&store),
             &PpStagePoolConfig {
