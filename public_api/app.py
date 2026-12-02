@@ -49,6 +49,9 @@ class PredictRequest(BaseModel):
     # Also analyze it and keep it for Read more: the answer names it by
     # `prediction_id` under `/analyzer/predictions/`.
     analyze: bool = False
+    # A drafting member's average share of drafted tokens a verify step
+    # accepts, 0 to 1 (default 0.5); refused on a member that does not draft.
+    accepted_draft_fraction: float | None = None
 
 
 class SimulateRequest(BaseModel):
@@ -71,6 +74,14 @@ UPLOAD_PER_MINUTE = 6
 PRESET_DOC = (
     "A public preset's id, `{checkpoint directory}/{arch}`, from `/models`; name its "
     "member by each of the preset's axes as further query parameters."
+)
+ACCEPTED_DRAFT_FRACTION_DOC = (
+    "A speculative member only: the average share of its drafted tokens one verify step "
+    "accepts, 0 to 1 (default 0.5). Each case then gets `speculative`: `tokens_per_step` "
+    "= 1 + fraction x draft_tokens and `decode_tpot_ms` = the iteration's time / "
+    "tokens_per_step. It assumes every decode request in the batch accepts that share; the "
+    "time is the whole batch's, so prefill rows in the case raise it. Not POST /simulate's "
+    "`accept_rate`, which is a per-position conditional probability."
 )
 # How `GET /predict` reads each case field type from a query string.
 _SPELLINGS = {
@@ -186,7 +197,7 @@ def create_app(
         except UnknownDeployment as error:
             raise HTTPException(404, f"no public preset {error.args[0]!r}") from None
         except BadMember as error:
-            raise HTTPException(400, {"message": str(error), "choices": error.choices}) from None
+            raise HTTPException(400, {"message": str(error), **error.space}) from None
         except (BadQuery, timing.BadCases, workloads.BadWorkload, attention.BadTokens) as error:
             # A request too long for its pool or arch also gives the limit.
             too_long = getattr(error, "too_long", None)
@@ -206,7 +217,10 @@ def create_app(
 
     @app.get(f"{PREFIX}/models")
     async def models() -> dict:
-        """Every checkpoint with its public presets, their axes and members."""
+        """Every checkpoint with its public presets, each described by its
+        parameters: axes, derived names and constraints, how many
+        configurations they make and the one to open on. One configuration's
+        details are its ``tree``."""
         return await answer(index.catalog)
 
     @app.get(f"{PREFIX}/models/{{checkpoint}}/{{arch}}/tree")
@@ -215,9 +229,14 @@ def create_app(
         params = dict(request.query_params)
         return await answer(index.tree, f"{checkpoint}/{arch}", params)
 
-    @app.post(f"{PREFIX}/predict")
+    @app.post(
+        f"{PREFIX}/predict",
+        description="Each case's time on one member, per section and per tree node. "
+        "`accepted_draft_fraction`: " + ACCEPTED_DRAFT_FRACTION_DOC,
+    )
     async def predict(body: PredictRequest, request: Request) -> dict:
-        """Each case's time on one member, per section and per tree node."""
+        """Each case's time on one member, per section and per tree node; on a
+        speculative member, its ``speculative`` yield too."""
 
         request.state.note = {
             "preset": body.preset,
@@ -233,7 +252,12 @@ def create_app(
             if body.analyze:
                 timing.prune(runs_dir, KEEP_PREDICTIONS_S)
             result = timing.predict(
-                runs_dir, member, body.cases, sources.build_type, analyze=body.analyze
+                runs_dir,
+                member,
+                body.cases,
+                sources.build_type,
+                analyze=body.analyze,
+                fraction=body.accepted_draft_fraction,
             )
             return {"sim_commit": index.sim_commit, **result}
 
@@ -250,7 +274,13 @@ def create_app(
         openapi_extra={"parameters": case_parameters(index.case_fields)},
     )
     async def predict_query(
-        request: Request, response: Response, preset: str = Query(description=PRESET_DOC)
+        request: Request,
+        response: Response,
+        preset: str = Query(description=PRESET_DOC),
+        # Range-checked by `predict`, so GET and POST refuse it alike (400).
+        accepted_draft_fraction: float | None = Query(
+            None, description=ACCEPTED_DRAFT_FRACTION_DOC
+        ),
     ) -> Any:
         """``POST /predict`` with one case, spelled in the query string, and no
         ``analyze``: a link an agent can fetch. Besides ``preset``, the query
@@ -260,13 +290,15 @@ def create_app(
         ``int_pair_list`` as ``0:2048,128:64``; a group field describes every
         group alike. The answer is ``POST /predict``'s for that one case, plus
         ``request``, the ``POST`` body it equals. Example:
-        ``/predict?preset=Llama-3.1-8B/llama3_dense_tp&tp_size=2&decode_count=32&average_decode_length=4096``."""
+        ``/predict?preset=Llama-3.1-8B/llama3_dense_tp&tp_size=2&decode_count=32&average_decode_length=4096``.
+        A speculative member also takes ``accepted_draft_fraction``, as ``POST``."""
         query = dict(request.query_params)
         query.pop("preset")
+        query.pop("accepted_draft_fraction", None)
         etag = (
             '"'
             + hashlib.sha256(
-                json.dumps([served, preset, sorted(query.items())]).encode()
+                json.dumps([served, preset, sorted(query.items()), accepted_draft_fraction]).encode()
             ).hexdigest()[:32]
             + '"'
         )
@@ -297,8 +329,12 @@ def create_app(
                 )
             fields = index.case_fields[member.predict["selector"]]
             case = timing.query_case(member.predict, fields, query)
-            result = timing.predict(runs_dir, member, [case], sources.build_type)
+            result = timing.predict(
+                runs_dir, member, [case], sources.build_type, fraction=accepted_draft_fraction
+            )
             body = {"preset": preset, "params": member.params, "cases": [case]}
+            if accepted_draft_fraction is not None:
+                body["accepted_draft_fraction"] = accepted_draft_fraction
             return {"sim_commit": index.sim_commit, **result, "request": body}
 
         with limited(predict_limit, request):
@@ -375,9 +411,23 @@ def create_app(
 
     @app.get(f"{PREFIX}/simulations/presets")
     async def simulation_presets() -> dict:
-        """Every sim preset: its deployment, pools, axes, the captures its
-        members replay, and per member what it runs and why it cannot."""
+        """Every sim preset, described by its parameters: its deployment,
+        pools, axes, derived names and constraints, the captures its
+        configurations replay, how many configurations there are and the one
+        to open on. One configuration's details are
+        ``/simulations/presets/{checkpoint}/{name}``'s."""
         return await answer(need_simulations().presets)
+
+    @app.get(f"{PREFIX}/simulations/presets/{{checkpoint}}/{{name}}")
+    async def simulation_configuration(checkpoint: str, name: str, request: Request) -> dict:
+        """One configuration of a sim preset; the query names each axis, e.g.
+        ``?prefill_tp=2&prefill_replicas=1&decode_tp=1&decode_replicas=4``. Its
+        GPUs, per pool its replicas, arch params, ``max_model_len``, GPUs per
+        replica, worker and ``kv_cache``, and why it cannot run each capture it
+        cannot (``unavailable``). A combination the preset's constraints drop
+        answers 400 naming them."""
+        params = dict(request.query_params)
+        return await answer(need_simulations().sims.configuration, f"{checkpoint}/{name}", params)
 
     @app.post(f"{PREFIX}/simulate", status_code=202)
     async def start_simulation(body: SimulateRequest, request: Request) -> dict:

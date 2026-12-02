@@ -12,18 +12,10 @@
       ]
     },
     {
-      "location": "unified.prologue.embed_rs",
-      "semantics": []
-    },
-    {
       "location": "unified.prologue.l0_in_norm",
       "semantics": [
         "swa_dense.attn_pre_norm"
       ]
-    },
-    {
-      "location": "unified.layer_0.attn.wqkv_ag",
-      "semantics": []
     },
     {
       "location": "unified.layer_0.attn.wqkv_gemm",
@@ -67,10 +59,6 @@
       ]
     },
     {
-      "location": "unified.layer_0.attn.wo_rs",
-      "semantics": []
-    },
-    {
       "location": "unified.layer_0.attn.wo_fused_rs",
       "semantics": []
     },
@@ -81,10 +69,6 @@
         "swa_dense.attn_res_scale",
         "swa_dense.mlp_pre_norm"
       ]
-    },
-    {
-      "location": "unified.layer_0.dense_mlp.up_ag",
-      "semantics": []
     },
     {
       "location": "unified.layer_0.dense_mlp.up_proj",
@@ -103,19 +87,11 @@
       ]
     },
     {
-      "location": "unified.layer_0.dense_mlp.down_rs",
-      "semantics": []
-    },
-    {
       "location": "unified.layer_0.dense_mlp.post_ffn_norm",
       "semantics": [
         "swa_dense.mlp_post_norm",
         "swa_dense.mlp_res_scale"
       ]
-    },
-    {
-      "location": "unified.swa_moe_layers.attn.wqkv_ag",
-      "semantics": []
     },
     {
       "location": "unified.swa_moe_layers.attn.wqkv_gemm",
@@ -160,10 +136,6 @@
       ]
     },
     {
-      "location": "unified.swa_moe_layers.attn.wo_rs",
-      "semantics": []
-    },
-    {
       "location": "unified.swa_moe_layers.attn.wo_fused_rs",
       "semantics": []
     },
@@ -203,10 +175,6 @@
         "swa_moe.mlp_post_norm",
         "swa_moe.mlp_res_scale"
       ]
-    },
-    {
-      "location": "unified.global_moe_layers.attn.wqkv_ag",
-      "semantics": []
     },
     {
       "location": "unified.global_moe_layers.attn.wqkv_gemm",
@@ -263,10 +231,6 @@
       ]
     },
     {
-      "location": "unified.global_moe_layers.attn.wo_rs",
-      "semantics": []
-    },
-    {
       "location": "unified.global_moe_layers.attn.wo_fused_rs",
       "semantics": []
     },
@@ -308,14 +272,6 @@
       ]
     },
     {
-      "location": "unified.aux_gather.row_all_gather",
-      "semantics": []
-    },
-    {
-      "location": "unified.epilogue.final_ag",
-      "semantics": []
-    },
-    {
       "location": "unified.epilogue.lm_head",
       "semantics": [
         "lm_head",
@@ -347,14 +303,6 @@
       "semantics": []
     },
     {
-      "location": "unified.draft.embedding_all_reduce",
-      "semantics": []
-    },
-    {
-      "location": "unified.draft.embedding_all_reduce_large",
-      "semantics": []
-    },
-    {
       "location": "unified.draft.layers.input_norm",
       "semantics": []
     },
@@ -383,14 +331,6 @@
       "semantics": []
     },
     {
-      "location": "unified.draft.layers.attn_all_reduce",
-      "semantics": []
-    },
-    {
-      "location": "unified.draft.layers.attn_all_reduce_large",
-      "semantics": []
-    },
-    {
       "location": "unified.draft.layers.post_norm",
       "semantics": []
     },
@@ -404,14 +344,6 @@
     },
     {
       "location": "unified.draft.layers.down",
-      "semantics": []
-    },
-    {
-      "location": "unified.draft.layers.mlp_all_reduce",
-      "semantics": []
-    },
-    {
-      "location": "unified.draft.layers.mlp_all_reduce_large",
       "semantics": []
     },
     {

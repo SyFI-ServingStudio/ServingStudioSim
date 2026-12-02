@@ -214,6 +214,7 @@ DOC = KernelDoc(
     # No separate PyTorch reference module exists for this fused call.
     reference=None,
     view=EP_RANKS_BY_LOAD,
+    routed_experts=True,
 )
 
 

@@ -6,7 +6,10 @@
 //! successive gap is an attributable source of sub-optimality. All values are in
 //! unit **GPU·seconds** (= wall time × the worker's physical GPU count), computed
 //! by re-folding each worker's per-row CostTree manifest with a different leaf-rate
-//! / structure substitution per rung:
+//! / structure substitution per rung. A communication leaf is an ordinary leaf
+//! whose resource is the network: its work unit is the bytes it moves per GPU and
+//! its rates are link rates, so it is limited at every rung like a memory leaf is
+//! limited by HBM:
 //!
 //! | Rung | leaf value / structure          | gap vs previous = cause         |
 //! |------|---------------------------------|---------------------------------|
@@ -14,11 +17,10 @@
 //! | R1 Busy            | `Σ total_time × G` | **idle** (scheduler gaps)       |
 //! | R2 Balanced        | real times, Max→mean | **imbalance** (DP/EP straggler)|
 //! | R3 per-config best | work / grid-peak rate | **batching** (small-batch loss)|
-//! | R4 ignore network  | R3, comm leaves→0  | **communication**               |
-//! | R4a sustained limit | active work unit / back-to-back GEMM or large copy (`gpu/spec.json` `sustained`) | **kernel gap** |
-//! | R4b achievable peak | active work unit / best measured GEMM or large copy (`profile.db`) | **power gap** (power-capped clocks) |
-//! | R5 hardware limit  | active work unit / matching spec peak | **hardware gap** (achievable↔spec) |
-//! | R6 segmented necessary | Σ per-location semantic rooflines | **redundant work**    |
+//! | R4a sustained limit | active work unit / back-to-back GEMM or large copy (`gpu/spec.json` `sustained`); network: the burst rate (no sustained link rate is measured) | **kernel gap** |
+//! | R4b achievable peak | active work unit / best measured GEMM or large copy (`profile.db`); network: the kind's best grid bus bandwidth | **power gap** (power-capped clocks) |
+//! | R5 hardware limit  | active work unit / matching spec peak; network: one-way `interconnect_bandwidth_gbps` (cross-node: R4b) | **hardware gap** (achievable↔spec) |
+//! | R6 segmented necessary | Σ per-location semantic rooflines; communication is unnecessary (an ideal single device moves nothing) | **redundant work** (incl. all communication at link peak) |
 //! | R7 scope-fused necessary | one roofline over this scope's semantic work | **fusion** |
 //!
 //! Buckets telescope and sum exactly back to Real, so the output is an additive
@@ -83,6 +85,7 @@ mod grid_peaks;
 mod iteration;
 mod kernel;
 mod ladder;
+mod leaf_limits;
 mod levels;
 mod location;
 mod pipeline;
@@ -94,26 +97,25 @@ mod spec;
 pub(crate) use iteration::{
     iteration_kernel_ladder, iteration_waterfall, prediction_kernel_ladder, prediction_waterfall,
 };
+pub use leaf_limits::run_kernel_limits;
 pub use run::run_optimality;
 pub(crate) use scoped::{compute_scoped, run_scoped};
 
 /// Waterfall segment order (top of the Real bar → the irreducible floor).
-pub(crate) const BUCKET_KEYS: [&str; 8] = [
+pub(crate) const BUCKET_KEYS: [&str; 7] = [
     "idle",
     "imbalance",
     "batching",
-    "communication",
     "kernel_gap",
     "power_gap",
     "hardware_gap",
     "hardware_optimal",
 ];
-pub(crate) const RUNG_KEYS: [&str; 8] = [
+pub(crate) const RUNG_KEYS: [&str; 7] = [
     "real",
     "busy",
     "balanced",
     "per_config_best",
-    "ignore_network",
     "sustained_limit",
     "achievable_limit",
     "hardware_limit",
@@ -131,10 +133,10 @@ pub(crate) const FLOOR_BUCKET_KEYS: [&str; 3] =
 pub(crate) const FLOOR_RUNG_KEYS: [&str; 2] = ["segmented_necessary", "hardware_necessary"];
 
 /// Waterfall bucket keys in top-down order, with the green split into the three floor
-/// sub-buckets when the labeler floors are present (else the plain 8).
+/// sub-buckets when the labeler floors are present (else the plain 7).
 pub(crate) fn bucket_keys(with_floors: bool) -> Vec<&'static str> {
     if with_floors {
-        BUCKET_KEYS[..7]
+        BUCKET_KEYS[..BUCKET_KEYS.len() - 1]
             .iter()
             .copied()
             .chain(FLOOR_BUCKET_KEYS)
@@ -152,11 +154,12 @@ pub(crate) fn rung_keys(with_floors: bool) -> Vec<&'static str> {
         RUNG_KEYS.to_vec()
     }
 }
-/// The six attributable rungs a kernel carries (R2..R5 with R4a, R4b); no idle/imbalance.
-pub(crate) const KERNEL_RUNG_KEYS: [&str; 6] = [
+/// The attributable rungs a kernel carries, `[R2, R3, R4a, R4b, R5]` — the
+/// per-leaf fold's order; no idle/imbalance.
+pub(crate) const FOLD_RUNGS: usize = 5;
+pub(crate) const KERNEL_RUNG_KEYS: [&str; FOLD_RUNGS] = [
     "balanced",
     "per_config_best",
-    "ignore_network",
     "sustained_limit",
     "achievable_limit",
     "hardware_limit",

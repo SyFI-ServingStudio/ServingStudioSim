@@ -1,8 +1,7 @@
 //! Kernel tier — the per-location bars. Unlike the worker/pool/cluster tiers a
 //! location is a single leaf pooled across workers, so it carries only the five
-//! attributable-to-a-leaf buckets (batching / communication / kernel-gap / hw-gap
-//! / hw-optimal),
-//! no idle/imbalance. The fold's per-`(location, worker)` cells are anchored with
+//! attributable-to-a-leaf buckets (batching / kernel-gap / power-gap / hw-gap /
+//! hw-optimal), no idle/imbalance; a communication leaf is flagged `is_comm`. The fold's per-`(location, worker)` cells are anchored with
 //! each worker's factor and summed per location.
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,35 +9,35 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use super::fold::WorkerFoldAccumulator;
+use super::fold::{LocationFold, RoutedWork, WorkerFoldAccumulator};
 use super::ladder::{AggregateLevel, KernelContribution, KernelLadder, KernelRungs};
 use super::levels::BaseRungs;
 use super::prepare::KernelLocation;
-use super::{ms_to_s, TOP_KERNELS};
+use super::{ms_to_s, FOLD_RUNGS, TOP_KERNELS};
 
 /// Anchor the fold's per-`(location, worker)` R2..R5 cells with each worker's factor
-/// and sum per location → one `[R2, R3, R4, R4a, R4b, R5]` (GPU·ms) row per location.
+/// and sum per location → one `[R2, R3, R4a, R4b, R5]` (GPU·ms) row per location.
 pub(super) fn aggregate_kernel_rungs(
-    sampled_rungs_by_location_worker: &HashMap<(u32, usize), [f64; 6]>,
+    sampled_rungs_by_location_worker: &HashMap<(u32, usize), LocationFold>,
     worker_anchor_factors: &[f64],
     num_locations: usize,
-) -> Vec<[f64; 6]> {
-    let mut kernel_rungs_by_location = vec![[0.0; 6]; num_locations];
-    for ((location_id, worker_index), sampled_rungs_ms) in sampled_rungs_by_location_worker {
+) -> Vec<[f64; FOLD_RUNGS]> {
+    let mut kernel_rungs_by_location = vec![[0.0; FOLD_RUNGS]; num_locations];
+    for ((location_id, worker_index), cell) in sampled_rungs_by_location_worker {
         let anchor_factor = worker_anchor_factors[*worker_index];
         let location_rungs = &mut kernel_rungs_by_location[*location_id as usize];
-        for rung_index in 0..6 {
-            location_rungs[rung_index] += sampled_rungs_ms[rung_index] * anchor_factor;
+        for rung_index in 0..FOLD_RUNGS {
+            location_rungs[rung_index] += cell.rungs_ms[rung_index] * anchor_factor;
         }
     }
     kernel_rungs_by_location
 }
 
 /// Kernel-level bars: per location the Real (balanced) GPU·s split into batching /
-/// communication / kernel-gap / power-gap / hw-gap / hw-optimal. Top-N by Real + an `other` roll-up.
+/// kernel-gap / power-gap / hw-gap / hw-optimal. Top-N by Real + an `other` roll-up.
 pub(super) fn kernel_levels_json(
     kernel_locations: &[KernelLocation],
-    kernel_rungs_by_location: &[[f64; 6]],
+    kernel_rungs_by_location: &[[f64; FOLD_RUNGS]],
 ) -> Vec<Value> {
     let mut location_indices: Vec<usize> = (0..kernel_locations.len())
         .filter(|&location_index| kernel_rungs_by_location[location_index][0] > 0.0)
@@ -47,7 +46,7 @@ pub(super) fn kernel_levels_json(
         kernel_rungs_by_location[right][0].total_cmp(&kernel_rungs_by_location[left][0])
     });
     let mut kernel_entries = Vec::new();
-    let mut other_rungs = [0.0f64; 6];
+    let mut other_rungs = [0.0f64; FOLD_RUNGS];
     for (rank, &location_index) in location_indices.iter().enumerate() {
         if rank < TOP_KERNELS {
             let location = &kernel_locations[location_index];
@@ -58,7 +57,7 @@ pub(super) fn kernel_levels_json(
                 &kernel_rungs_by_location[location_index],
             ));
         } else {
-            for rung_index in 0..6 {
+            for rung_index in 0..FOLD_RUNGS {
                 other_rungs[rung_index] += kernel_rungs_by_location[location_index][rung_index];
             }
         }
@@ -73,10 +72,10 @@ fn kernel_entry_json(
     name: &str,
     kind: &str,
     is_communication: bool,
-    kernel_rungs: &[f64; 6],
+    kernel_rungs: &[f64; FOLD_RUNGS],
 ) -> Value {
-    // kernel_rungs = [R2 real, R3 per-config-best, R4 ignore-network, R4a sustained,
-    // R4b achievable peak, R5 hardware].
+    // kernel_rungs = [R2 real, R3 per-config-best, R4a sustained, R4b achievable
+    // peak, R5 hardware].
     json!({
         "name": name,
         "kind": kind,
@@ -84,11 +83,10 @@ fn kernel_entry_json(
         "real": ms_to_s(kernel_rungs[0]),
         "buckets": {
             "batching": ms_to_s((kernel_rungs[0] - kernel_rungs[1]).max(0.0)),
-            "communication": ms_to_s((kernel_rungs[1] - kernel_rungs[2]).max(0.0)),
-            "kernel_gap": ms_to_s((kernel_rungs[2] - kernel_rungs[3]).max(0.0)),
-            "power_gap": ms_to_s((kernel_rungs[3] - kernel_rungs[4]).max(0.0)),
-            "hardware_gap": ms_to_s((kernel_rungs[4] - kernel_rungs[5]).max(0.0)),
-            "hardware_optimal": ms_to_s(kernel_rungs[5].max(0.0)),
+            "kernel_gap": ms_to_s((kernel_rungs[1] - kernel_rungs[2]).max(0.0)),
+            "power_gap": ms_to_s((kernel_rungs[2] - kernel_rungs[3]).max(0.0)),
+            "hardware_gap": ms_to_s((kernel_rungs[3] - kernel_rungs[4]).max(0.0)),
+            "hardware_optimal": ms_to_s(kernel_rungs[4].max(0.0)),
         },
     })
 }
@@ -97,7 +95,7 @@ fn kernel_entry_json(
 /// to look first" list next to the full kernel array in the payload.
 pub(super) fn worst_batching_json(
     kernel_locations: &[KernelLocation],
-    kernel_rungs_by_location: &[[f64; 6]],
+    kernel_rungs_by_location: &[[f64; FOLD_RUNGS]],
 ) -> Vec<Value> {
     let mut location_indices: Vec<usize> = (0..kernel_locations.len()).collect();
     location_indices.sort_by(|&left, &right| {
@@ -137,7 +135,7 @@ pub(super) fn worker_kernel_ladders(
     kernel_locations: &[KernelLocation],
     workers: &[WorkerFoldAccumulator],
     worker_rungs_in_fold_order: &[BaseRungs],
-    sampled_rungs_by_location_worker: &HashMap<(u32, usize), [f64; 6]>,
+    sampled_rungs_by_location_worker: &HashMap<(u32, usize), LocationFold>,
     worker_anchor_factors: &[f64],
 ) -> Vec<KernelLadder> {
     let mut worker_indices: Vec<usize> = (0..workers.len()).collect();
@@ -151,18 +149,22 @@ pub(super) fn worker_kernel_ladders(
         .map(|worker_index| {
             let worker = &workers[worker_index];
             let worker_rungs = &worker_rungs_in_fold_order[worker_index];
-            let mut kernel_rows: Vec<(usize, [f64; 6])> = kernel_locations
+            let anchor_factor = worker_anchor_factors[worker_index];
+            let mut kernel_rows: Vec<(usize, [f64; FOLD_RUNGS], RoutedWork)> = kernel_locations
                 .iter()
                 .enumerate()
                 .filter_map(|(location_index, _)| {
-                    let sampled_rungs = sampled_rungs_by_location_worker
+                    let cell = sampled_rungs_by_location_worker
                         .get(&(location_index as u32, worker_index))?;
-                    let anchored_rungs =
-                        sampled_rungs.map(|value| value * worker_anchor_factors[worker_index]);
-                    (anchored_rungs[0] > 0.0).then_some((location_index, anchored_rungs))
+                    let anchored_rungs = cell.rungs_ms.map(|value| value * anchor_factor);
+                    (anchored_rungs[0] > 0.0).then_some((
+                        location_index,
+                        anchored_rungs,
+                        cell.routed_ms.scaled(anchor_factor),
+                    ))
                 })
                 .collect();
-            kernel_rows.sort_by(|(left_id, left_rungs), (right_id, right_rungs)| {
+            kernel_rows.sort_by(|(left_id, left_rungs, _), (right_id, right_rungs, _)| {
                 right_rungs[0].total_cmp(&left_rungs[0]).then_with(|| {
                     kernel_locations[*left_id]
                         .name
@@ -171,13 +173,14 @@ pub(super) fn worker_kernel_ladders(
             });
             let kernels: Vec<KernelContribution> = kernel_rows
                 .into_iter()
-                .map(|(location_index, kernel_rungs)| {
+                .map(|(location_index, kernel_rungs, routed_gpu_ms)| {
                     let location = &kernel_locations[location_index];
                     KernelContribution {
                         name: location.name.clone(),
                         kind: location.kind.clone(),
                         is_comm: location.is_communication,
-                        rungs: KernelRungs::from_gpu_ms(kernel_rungs),
+                        rungs: KernelRungs::from_gpu_ms(kernel_rungs)
+                            .with_routed(routed_gpu_ms.scaled(1e-3)),
                         necessary_work: None,
                     }
                 })

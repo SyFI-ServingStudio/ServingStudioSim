@@ -1,7 +1,7 @@
 """Achievable hardware peaks: the best rates a real kernel reaches on one GPU.
 
-The optimality analyzer's achievable-limit rung sits between the profiled
-kernels (R4) and the spec sheet (R5). It prices a compute-bound leaf at the
+The optimality analyzer's achievable-limit rung (R4b) sits between the
+sustained limit (R4a) and the spec sheet (R5). It prices a compute-bound leaf at the
 fastest measured GEMM of the same compute dtype and a bandwidth-bound leaf at
 the fastest measured large copy. This module reads those two rates from
 ``profile.db``:
@@ -41,16 +41,19 @@ MIN_COPY_INPUT_BYTES = 1 << 30
 def achievable_peaks(db_path: Path | str, gpu_name: str) -> dict[str, Any]:
     """Best measured GEMM TFLOP/s per dtype and large-copy GB/s for ``gpu_name``."""
     root = layout.require_directory(db_path)
+    # One pass over the GPU's rows: a correlated MAX per row is quadratic on
+    # the unindexed table (77 s on B200's 15k rows, inside every analysis).
     gemm_rows = _query(
         layout.kind_file(root, "single_gemm"),
         """
             SELECT dtype, backend, m, n, k, tflops
-            FROM single_gemm AS row
-            WHERE gpu_name = ? AND is_outlier = 0
-              AND tflops = (
-                SELECT MAX(tflops) FROM single_gemm
-                WHERE gpu_name = row.gpu_name AND dtype = row.dtype AND is_outlier = 0
-              )
+            FROM (
+              SELECT dtype, backend, m, n, k, tflops,
+                     MAX(tflops) OVER (PARTITION BY dtype) AS best
+              FROM single_gemm
+              WHERE gpu_name = ? AND is_outlier = 0
+            )
+            WHERE tflops = best
             ORDER BY dtype, backend
             """,
         (gpu_name,),

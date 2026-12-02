@@ -4,7 +4,12 @@
 //! the mean-fold weight `α` per slot, the slot→location map, and each slot's rate
 //! ceilings. No folding happens here — this is all input precompute.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use serde_json::Value;
 
 use crate::trace::manifest::{Manifest, ManifestDoc};
 
@@ -80,6 +85,54 @@ pub(super) struct SectionFoldPlan {
     pub(super) achievable_peak_gbps_by_slot: Vec<f64>,
     /// Hardware spec compute peak for R5 by the slot's dtype (`0` = no spec).
     pub(super) hardware_peak_tflops_by_slot: Vec<f64>,
+    /// Hardware spec bandwidth for R5: HBM for a local leaf, the one-way
+    /// interconnect for a communication leaf (`0` = no spec).
+    pub(super) hardware_peak_gbps_by_slot: Vec<f64>,
+    /// Network bytes per FLOP and per HBM byte of a local leaf whose kind
+    /// fuses communication into compute (from its grid peaks; `0` for every
+    /// other leaf, and one of the two is `0`). Its network bytes are its FLOPs
+    /// and HBM bytes times these, and no rung puts it below those bytes at the
+    /// one-way interconnect (`link_gbps`).
+    pub(super) network_bytes_per_flop_by_slot: Vec<f64>,
+    pub(super) network_bytes_per_byte_by_slot: Vec<f64>,
+    /// One-way interconnect GB/s (`0` = no spec): the link a fused leaf's
+    /// network bytes are bounded by at every rung.
+    pub(super) link_gbps: f64,
+    /// Slots whose kind runs routed MoE experts (`KernelDoc.routed_experts`):
+    /// their local R5 is necessary work as is. All `false` until
+    /// [`mark_routed_experts`] sets them from the kind vocabulary.
+    pub(super) routed_experts_by_slot: Vec<bool>,
+}
+
+/// The kernel kinds whose DOC declares `routed_experts`, from the checkout's
+/// kind vocabulary. An error leaves R6/R7 unavailable: without it a routed
+/// expert call's work would silently read as zero.
+pub(super) fn routed_expert_kinds(repo_root: Option<&Path>) -> Result<BTreeSet<String>> {
+    let repo_root = repo_root.context("repo root unavailable for the kernel kind vocabulary")?;
+    let vocabulary = crate::kernel_kinds::kernel_kinds(repo_root)?;
+    let kinds = vocabulary["kinds"]
+        .as_object()
+        .context("kernel kind vocabulary has no kinds")?;
+    Ok(kinds
+        .iter()
+        .filter(|(_, doc)| doc["routed_experts"] == Value::Bool(true))
+        .map(|(kind, _)| kind.clone())
+        .collect())
+}
+
+/// Flag every slot whose kind runs routed MoE experts.
+pub(super) fn mark_routed_experts<'a>(
+    plans: impl IntoIterator<Item = &'a mut SectionFoldPlan>,
+    routed_expert_kinds: &BTreeSet<String>,
+) {
+    for plan in plans {
+        plan.routed_experts_by_slot = plan
+            .manifest
+            .slots
+            .iter()
+            .map(|leaf| routed_expert_kinds.contains(&leaf.kind))
+            .collect();
+    }
 }
 
 /// Intern every manifest leaf into a global location, and precompute each
@@ -113,8 +166,13 @@ pub(super) fn build_section_fold_plans(
             let mut achievable_peak_tflops_by_slot = Vec::with_capacity(num_slots);
             let mut achievable_peak_gbps_by_slot = Vec::with_capacity(num_slots);
             let mut hardware_peak_tflops_by_slot = Vec::with_capacity(num_slots);
+            let mut hardware_peak_gbps_by_slot = Vec::with_capacity(num_slots);
+            let mut network_bytes_per_flop_by_slot = Vec::with_capacity(num_slots);
+            let mut network_bytes_per_byte_by_slot = Vec::with_capacity(num_slots);
             for leaf in &manifest.slots {
                 let is_communication = is_communication_kind(&leaf.kind);
+                let is_cross_node =
+                    is_cross_node_communication(&leaf.kind, &leaf.kernel_config);
                 let location_id =
                     *location_id_by_name
                         .entry(leaf.name.clone())
@@ -134,6 +192,13 @@ pub(super) fn build_section_fold_plans(
                     .unwrap_or_default();
                 grid_peak_tflops_by_slot.push(peak.tflops);
                 grid_peak_gbps_by_slot.push(peak.gbps);
+                let (per_flop, per_byte) = if is_communication {
+                    (0.0, 0.0)
+                } else {
+                    (peak.network_bytes_per_flop, peak.network_bytes_per_byte)
+                };
+                network_bytes_per_flop_by_slot.push(per_flop);
+                network_bytes_per_byte_by_slot.push(per_byte);
                 let dtype = compute_dtypes.dtype(&leaf.kind, &leaf.kernel_config);
                 let hardware_peak_tflops = if is_communication {
                     0.0
@@ -141,9 +206,28 @@ pub(super) fn build_section_fold_plans(
                     gpu_spec.peak_tflops(dtype)
                 };
                 hardware_peak_tflops_by_slot.push(hardware_peak_tflops);
-                let hardware_bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
+                // A communication leaf's resource is the link: its bytes (moved
+                // per GPU) at the one-way interconnect for R5, and at the best bus
+                // bandwidth among this run's configs of its kind for R4b. No
+                // sustained link rate is measured, so R4a uses that burst rate.
+                // gpu/spec.json has no inter-node bandwidth, so a cross-node
+                // leaf's R5 is that measured R4b rate.
+                let hardware_bandwidth_gbps = if is_cross_node {
+                    grid_peak_catalog.best_gbps_of_kind(&leaf.kind)
+                } else if is_communication {
+                    gpu_spec.interconnect_one_way_gbps
+                } else {
+                    gpu_spec.mem_bandwidth_gbps
+                };
+                hardware_peak_gbps_by_slot.push(hardware_bandwidth_gbps);
                 let (achievable_tflops, achievable_gbps) = if is_communication {
-                    (0.0, 0.0)
+                    (
+                        0.0,
+                        cap_at_spec(
+                            grid_peak_catalog.best_gbps_of_kind(&leaf.kind),
+                            hardware_bandwidth_gbps,
+                        ),
+                    )
                 } else {
                     (
                         cap_at_spec(achievable_peaks.peak_tflops(dtype), hardware_peak_tflops),
@@ -153,7 +237,7 @@ pub(super) fn build_section_fold_plans(
                 achievable_peak_tflops_by_slot.push(achievable_tflops);
                 achievable_peak_gbps_by_slot.push(achievable_gbps);
                 let (sustained_tflops, sustained_gbps) = if is_communication {
-                    (0.0, 0.0)
+                    (0.0, achievable_gbps)
                 } else {
                     (
                         sustained_rate(
@@ -171,8 +255,8 @@ pub(super) fn build_section_fold_plans(
                 sustained_peak_tflops_by_slot.push(sustained_tflops);
                 sustained_peak_gbps_by_slot.push(sustained_gbps);
                 let hardware_ridge_flops_per_byte =
-                    if hardware_peak_tflops > 0.0 && hardware_bandwidth_gbps > 0.0 {
-                        hardware_peak_tflops * 1_000.0 / hardware_bandwidth_gbps
+                    if hardware_peak_tflops > 0.0 && gpu_spec.mem_bandwidth_gbps > 0.0 {
+                        hardware_peak_tflops * 1_000.0 / gpu_spec.mem_bandwidth_gbps
                     } else {
                         f64::INFINITY
                     };
@@ -190,6 +274,7 @@ pub(super) fn build_section_fold_plans(
                     manifest_section.section.clone(),
                 ),
                 SectionFoldPlan {
+                    routed_experts_by_slot: vec![false; num_slots],
                     manifest: manifest.clone(),
                     location_id_by_slot,
                     is_communication_by_slot,
@@ -201,6 +286,10 @@ pub(super) fn build_section_fold_plans(
                     achievable_peak_tflops_by_slot,
                     achievable_peak_gbps_by_slot,
                     hardware_peak_tflops_by_slot,
+                    hardware_peak_gbps_by_slot,
+                    network_bytes_per_flop_by_slot,
+                    network_bytes_per_byte_by_slot,
+                    link_gbps: gpu_spec.interconnect_one_way_gbps,
                 },
             );
         }
@@ -240,17 +329,27 @@ fn r3_uses_compute_throughput(
         && max_arithmetic_intensity_flops_per_byte >= hardware_ridge_flops_per_byte
 }
 
-/// Collective / point-to-point leaves — dropped at R4 ("ignore network") and R5.
+/// Collective / point-to-point leaves: their resource is the network, so every
+/// rung limits their bytes by a link rate, and R6 counts them as unnecessary.
+///
+/// `sparse_mla_shard_q` is here: it is one Triton kernel that only stores
+/// query / output rows into the peers' symmetric-memory buffers between two
+/// barriers (the ShardQ token/head exchange), with no arithmetic of its own.
+///
+/// A kind that fuses communication into compute (`fused_ag_gemm`,
+/// `cute_gemm_rs`, `mega_moe*`, its DOC's `fuses_communication`) is not: it is
+/// a local leaf whose network bytes only bound it from below (see
+/// `SectionFoldPlan::network_bytes_per_flop_by_slot`).
 ///
 /// `moe_alltoall` is here because it is the MoE expert-parallel exchange itself:
-/// leaving it out of this list makes R4 "ignore network" treat hundreds of
-/// milliseconds of MNNVL traffic as optimizable local compute.
+/// leaving it out of this list would limit hundreds of milliseconds of MNNVL
+/// traffic by HBM, as optimizable local compute.
 ///
 /// `moe_alltoall_prepare` deliberately stays on the compute side. Its time is
 /// dominated by the local atomics/index kernels that build the send layout
 /// (`computeCountAndIndice` and friends); it only wraps a tiny metadata exchange,
 /// so classifying it as communication would erase real local work.
-fn is_communication_kind(kind: &str) -> bool {
+pub(super) fn is_communication_kind(kind: &str) -> bool {
     matches!(
         kind,
         "all_reduce"
@@ -269,14 +368,132 @@ fn is_communication_kind(kind: &str) -> bool {
             | "scatter"
             | "send"
             | "recv"
+            | "sparse_mla_shard_q"
     ) || kind.starts_with("p2p")
         || kind.starts_with("nccl")
         || kind.starts_with("comm")
 }
 
+/// A communication leaf that leaves the node: the `p2p_inter` kind or backend
+/// (the cross-NVLink-domain NIC leg: PD KV transfer, cross-node PP, inter-domain
+/// MoE dispatch), or a collective configured on a NIC fabric. Its link is not
+/// the GPU's scale-up interconnect, and gpu/spec.json has no inter-node
+/// bandwidth, so its R5 is its measured R4b.
+pub(super) fn is_cross_node_communication(kind: &str, config: &Value) -> bool {
+    if !is_communication_kind(kind) {
+        return false;
+    }
+    kind == "p2p_inter"
+        || config
+            .get("backends")
+            .and_then(Value::as_array)
+            .is_some_and(|backends| backends.iter().any(|backend| backend == "p2p_inter"))
+        || config
+            .get("fabric")
+            .and_then(Value::as_str)
+            .is_some_and(|fabric| matches!(fabric, "infiniband" | "roce" | "ethernet"))
+}
+
+/// The caveat every fold consumer reports when the manifests hold cross-node
+/// communication leaves, naming their kinds.
+pub(super) fn cross_node_communication_caveat<'a>(
+    manifests: impl IntoIterator<Item = &'a ManifestDoc>,
+) -> Option<String> {
+    let kinds: BTreeSet<&str> = manifests
+        .into_iter()
+        .flat_map(|doc| &doc.sections)
+        .flat_map(|section| &section.manifest.slots)
+        .filter(|leaf| is_cross_node_communication(&leaf.kind, &leaf.kernel_config))
+        .map(|leaf| leaf.kind.as_str())
+        .collect();
+    (!kinds.is_empty()).then(|| {
+        format!(
+            "cross-node communication ({}): gpu/spec.json has no inter-node bandwidth, so \
+             their R5 hardware limit is their R4b (best measured bus bandwidth) and their \
+             hardware gap is zero",
+            kinds.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cap_at_spec, is_communication_kind, r3_uses_compute_throughput, sustained_rate};
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{
+        build_section_fold_plans, cap_at_spec, cross_node_communication_caveat,
+        is_communication_kind, is_cross_node_communication, r3_uses_compute_throughput,
+        sustained_rate,
+    };
+    use crate::optimality::achievable::AchievablePeaks;
+    use crate::optimality::compute_dtype::ComputeDtypeFields;
+    use crate::optimality::grid_peaks::{GridPeakCatalog, GridPeakRates};
+    use crate::optimality::spec::GpuSpec;
+    use crate::trace::manifest::{FlatCostNode, LeafDesc, Manifest, ManifestDoc, ManifestSection};
+
+    #[test]
+    fn cross_node_communication_r5_is_its_measured_rate() {
+        let leaf = |name: &str, kind: &str, config| LeafDesc {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            kernel_config: config,
+        };
+        let doc = ManifestDoc {
+            sections: vec![ManifestSection {
+                section: "iter".to_owned(),
+                manifest: Manifest {
+                    slots: vec![
+                        leaf("kv_send", "p2p_inter", json!({"fabric": "infiniband"})),
+                        leaf("tp_ar", "all_reduce", json!({"fabric": "nvlink"})),
+                        leaf("dp_ar", "all_reduce", json!({"fabric": "roce"})),
+                    ],
+                    nodes: vec![
+                        FlatCostNode::Sum { children: 1..4 },
+                        FlatCostNode::Leaf(0),
+                        FlatCostNode::Leaf(1),
+                        FlatCostNode::Leaf(2),
+                    ],
+                    node_labels: vec![None; 4],
+                },
+            }],
+        };
+        let rates = |gbps| GridPeakRates {
+            gbps,
+            ..GridPeakRates::default()
+        };
+        let catalog = GridPeakCatalog::for_test(&[
+            ("p2p_inter", json!({"fabric": "infiniband"}), rates(45.0)),
+            ("all_reduce", json!({"fabric": "nvlink"}), rates(360.0)),
+        ]);
+        let mut spec = GpuSpec::default();
+        spec.interconnect_one_way_gbps = 450.0;
+        let manifests = BTreeMap::from([(("main".to_owned(), 0), doc)]);
+        let (_, plans) = build_section_fold_plans(
+            &manifests,
+            &catalog,
+            &AchievablePeaks::for_test(&[], 0.0),
+            &spec,
+            &ComputeDtypeFields::default(),
+        );
+        let plan = &plans[&("main".to_owned(), 0, "iter".to_owned())];
+        // NIC leaves: R5 = R4b, the kind's best measured bus bandwidth.
+        assert_eq!(plan.hardware_peak_gbps_by_slot[0], 45.0);
+        assert_eq!(plan.achievable_peak_gbps_by_slot[0], 45.0);
+        // NVLink stays at the one-way interconnect.
+        assert_eq!(plan.hardware_peak_gbps_by_slot[1], 450.0);
+        let caveat = cross_node_communication_caveat(manifests.values()).unwrap();
+        assert!(caveat.contains("(all_reduce, p2p_inter)"), "{caveat}");
+        assert!(is_cross_node_communication(
+            "send",
+            &json!({"backends": ["p2p_inter"]})
+        ));
+        assert!(!is_cross_node_communication(
+            "mega_moe",
+            &json!({"fabric": "infiniband"})
+        ));
+    }
 
     #[test]
     fn sustained_rates_sit_between_kernel_and_peak() {
@@ -311,6 +528,19 @@ mod tests {
             "row_all_gather",
         ] {
             assert!(is_communication_kind(kind), "{kind}");
+        }
+    }
+
+    #[test]
+    fn shard_q_exchange_is_communication_and_fused_gemms_are_not() {
+        assert!(is_communication_kind("sparse_mla_shard_q"));
+        for kind in [
+            "fused_ag_gemm",
+            "cute_gemm_rs",
+            "mega_moe",
+            "mega_moe_relu2_postnorm",
+        ] {
+            assert!(!is_communication_kind(kind), "{kind}");
         }
     }
 

@@ -87,6 +87,7 @@ DOC = KernelDoc(
     # The PyTorch check is private to this measured runner, not a separate reference module.
     reference=None,
     view=EP_RANKS_BY_LOAD,
+    routed_experts=True,
 )
 
 

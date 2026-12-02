@@ -747,8 +747,16 @@ mod tests {
     /// [`end_state_cache`] keeping the round-end states `retention` picks.
     fn retention_cache(capacity: u64, retention: StateRetention) -> PrefixCache {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("kv", 1))
-            .with_part(KvCachePart::per_request("state", 500));
+            .with_part(KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "state",
+                500,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting = KvAccounting::resolve(
             &layout,
             KvAccountingOptions {
@@ -772,7 +780,11 @@ mod tests {
     #[test]
     fn runtime_config_resolves_disabled_uncapped_and_bounded_unit_limits() {
         // 2000-byte units, 1000 of them over two shards.
-        let layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 2_000));
+        let layout = KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "kv",
+            2_000,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 2_000_000).unwrap();
         assert_eq!(

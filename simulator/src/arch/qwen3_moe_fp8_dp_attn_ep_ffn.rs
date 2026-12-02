@@ -50,7 +50,9 @@
 use std::sync::Arc;
 
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
+};
 use crate::arch::moe_model_cfg::MoeModelCfg;
 use crate::common::Fabric;
 use crate::op::gemm::{
@@ -392,6 +394,7 @@ fn gqa_kv_part(resolved: &Qwen3MoeFp8DpAttnEpFfnResolved) -> KvCachePart {
             u64::from(attn.head_dim.get()),
             u64::from(attn.kv_dtype().size_bytes()),
         ),
+        KvPrecision::of(attn.kv_dtype()),
     )
     .placed(gqa_placement(
         u64::from(attn.num_kv_heads.get()),
@@ -740,7 +743,7 @@ impl Qwen3MoeFp8DpAttnEpFfnModel {
 
 impl IterwiseUnifiedModel for Qwen3MoeFp8DpAttnEpFfnModel {
     fn kv_cache_layout(&self) -> KvCacheLayout {
-        KvCacheLayout::new().with_part(self.kv_cache_part)
+        KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }
 
     /// One replica spans the EP group — `ep_size` GPUs, with the DP-attention

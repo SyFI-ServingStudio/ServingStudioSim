@@ -32,6 +32,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pyarrow.parquet as pq
 
@@ -41,6 +42,12 @@ from profiling.gpu_policy import GPU_DISABLED_MARKER
 from public_api.deployments import Member
 
 MAX_CASES = 64
+# The simulator's `MAX_DECODE_REQUESTS` (simulator/src/timing_predict.rs): the
+# most decode requests one group holds. Checked here too, so a huge
+# `decode_count` is refused before the binary starts.
+MAX_DECODE_REQUESTS = 65_536
+# A drafting member's default share of drafted tokens a verify step accepts.
+DEFAULT_ACCEPTED_DRAFT_FRACTION = 0.5
 
 
 class Refused(ValueError):
@@ -161,6 +168,81 @@ def query_case(shape: dict, fields: dict, query: dict[str, str]) -> dict:
     return {"groups": [values] * shape["groups"]}
 
 
+def draft_tokens(member: Member) -> int | None:
+    """The drafts a speculative member verifies per decode request (its
+    preset's ``draft_tokens``); None for a member that does not draft."""
+    shape = member.predict or {}
+    if shape.get("selector") != "speculative_iter":
+        return None
+    return shape["query_width"] - 1
+
+
+def accepted_draft_fraction(member: Member, fraction: float | None) -> float | None:
+    """The share of drafted tokens a verify step accepts on ``member``:
+    ``fraction``, else :data:`DEFAULT_ACCEPTED_DRAFT_FRACTION`, for a member
+    that drafts; None for one that does not, which refuses a ``fraction``."""
+    if draft_tokens(member) is None:
+        if fraction is not None:
+            raise BadCases(
+                f"{member.preset} does not draft: accepted_draft_fraction applies "
+                "only to a speculative member"
+            )
+        return None
+    if fraction is None:
+        return DEFAULT_ACCEPTED_DRAFT_FRACTION
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+        raise BadCases(f"accepted_draft_fraction {fraction!r} is not a number")
+    if not 0.0 <= fraction <= 1.0:
+        raise BadCases(f"accepted_draft_fraction {fraction} must be in [0, 1]")
+    return float(fraction)
+
+
+def speculative(draft_tokens: int, fraction: float, iteration_ms: float | None) -> dict:
+    """What one verify step yields a decode request that accepts ``fraction``
+    of its ``draft_tokens`` drafts on average: ``tokens_per_step``, the
+    accepted drafts plus the token the step samples itself, and
+    ``decode_tpot_ms``, the step's ``iteration_ms`` over them (None for a case
+    with no decode request)."""
+    tokens_per_step = 1.0 + fraction * draft_tokens
+    return {
+        "draft_tokens": draft_tokens,
+        "accepted_draft_fraction": fraction,
+        "tokens_per_step": tokens_per_step,
+        "decode_tpot_ms": None if iteration_ms is None else iteration_ms / tokens_per_step,
+    }
+
+
+def _check_decode_requests(cases: list) -> None:
+    """Refuse a group of more than :data:`MAX_DECODE_REQUESTS` decode requests,
+    by ``decode_count`` or by list. Other malformed input is the simulator's to
+    refuse."""
+    for index, case in enumerate(cases):
+        groups = case.get("groups") if isinstance(case, dict) else None
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            count = group.get("decode_count")
+            sizes = [count] if isinstance(count, int) and not isinstance(count, bool) else []
+            for name in ("decode_kv_lens", "decode_requests"):
+                if isinstance(group.get(name), list):
+                    sizes.append(len(group[name]))
+            if any(size > MAX_DECODE_REQUESTS for size in sizes):
+                raise BadCases(
+                    f"case {index}: {max(sizes)} decode requests in one group; "
+                    f"at most {MAX_DECODE_REQUESTS}"
+                )
+
+
+def _has_decode(case: Any) -> bool:
+    """Whether a ``speculative_iter`` case has a decode request in any group."""
+    groups = case.get("groups", []) if isinstance(case, dict) else []
+    return any(
+        isinstance(group, dict)
+        and (group.get("decode_requests") or (group.get("decode_count") or 0) > 0)
+        for group in groups
+    )
+
+
 def prune(runs_dir: Path, keep_seconds: float) -> None:
     """Remove the predictions older than ``keep_seconds``."""
     cutoff = time.time() - keep_seconds
@@ -176,22 +258,31 @@ def predict(
     build_type: str = "release",
     *,
     analyze: bool = False,
+    fraction: float | None = None,
 ) -> dict:
     """Cost ``cases`` on ``member``: per case, its sections' times. With
     ``analyze``, the prediction is also analyzed (without plots) and kept in
     ``runs_dir`` for the Analyzer, and its ``prediction_id`` returned; without,
-    it is removed once read."""
+    it is removed once read.
+
+    On a member that drafts, each case also gets ``speculative``
+    (:func:`speculative`) at the accepted draft ``fraction``
+    (:func:`accepted_draft_fraction`); a member that does not refuses one."""
+    # The request's own input first, so a bad one answers 400 whatever the
+    # member's rows; only whether the member drafts needs it built.
+    if not isinstance(cases, list) or not cases:
+        raise BadCases("cases must be a non-empty list")
+    if len(cases) > MAX_CASES:
+        raise BadCases(f"at most {MAX_CASES} cases per request")
+    _check_decode_requests(cases)
     if member.error or member.predict is None:
         raise NotPredictable(f"{member.preset} {member.params} does not build: {member.error}")
+    fraction = accepted_draft_fraction(member, fraction)
     if member.missing:
         raise NotPredictable(
             f"{member.preset} {member.params} lacks profile.db rows: "
             + ", ".join(f"{kind} {count}" for kind, count in sorted(member.missing.items()))
         )
-    if not isinstance(cases, list) or not cases:
-        raise BadCases("cases must be a non-empty list")
-    if len(cases) > MAX_CASES:
-        raise BadCases(f"at most {MAX_CASES} cases per request")
     with tempfile.TemporaryDirectory(prefix="public-predict-") as directory:
         scratch = Path(directory)
         log_dir = runs_dir / uuid.uuid4().hex if analyze else scratch / "out"
@@ -212,10 +303,41 @@ def predict(
         except BaseException:
             shutil.rmtree(log_dir, ignore_errors=True)
             raise
+    if fraction is not None:
+        drafts = draft_tokens(member)
+        for case, out in zip(cases, prediction["cases"], strict=True):
+            # A speculative case is one iteration: one `iter` row.
+            (iteration,) = out["sections"]
+            iteration_ms = iteration["total_ms"]
+            out["speculative"] = speculative(
+                drafts, fraction, iteration_ms if _has_decode(case) else None
+            )
     if analyze:
         meta = json.loads((log_dir / "prediction.meta.json").read_text())
         prediction["prediction_id"] = meta["prediction_id"]
     return prediction
+
+
+def _leaf_limits(log_dir: Path) -> tuple[dict[tuple, dict], str | None]:
+    """Each row's per-leaf limits (`kernel-limits`), keyed like the cost_log rows,
+    or none and why.
+
+    Best-effort like the rest of the analysis: a prediction without the payload
+    answers without `limits`, and says why in `limits_unavailable`."""
+    path = log_dir / "payloads" / "kernel_limits_leaves.json"
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        return {}, f"kernel-limits payload unreadable ({error.__class__.__name__})"
+    if not payload.get("available"):
+        reason = payload.get("meta", {}).get("reason")
+        return {}, reason or "kernel-limits unavailable"
+    keys = ("pool_tag", "worker_id", "iter_id", "section", "layer")
+    limits = {
+        (row["iter_id"], row["section"], row["layer"]): {k: v for k, v in row.items() if k not in keys}
+        for row in payload["rows"]
+    }
+    return limits, None
 
 
 def _read(member: Member, cases: list, log_dir: Path) -> dict:
@@ -248,6 +370,7 @@ def _read(member: Member, cases: list, log_dir: Path) -> dict:
         ]
     }
     trees = {s["section"]: s for s in member.sections}
+    limits, limits_unavailable = _leaf_limits(log_dir)
     out: list[dict] = [{"sections": []} for _ in cases]
     for row in rows:
         section = sections[row["section"]]
@@ -275,8 +398,16 @@ def _read(member: Member, cases: list, log_dir: Path) -> dict:
                     for slot, b in zip(tree["slots"], row["slot_backend"], strict=True)
                 ],
                 "coverage": flags,
+                **(
+                    {"limits": limits[row["iter_id"], row["section"], row["layer"]]}
+                    if (row["iter_id"], row["section"], row["layer"]) in limits
+                    else {}
+                ),
             }
         )
     # The Analyzer's kernel ranking over every case (`kernel-time-share`).
     share = json.loads((log_dir / "payloads" / "kernel_time_share_composition.json").read_text())
-    return {"cases": out, "kernel_time_share": share["overall"]}
+    prediction = {"cases": out, "kernel_time_share": share["overall"]}
+    if limits_unavailable:
+        prediction["limits_unavailable"] = limits_unavailable
+    return prediction

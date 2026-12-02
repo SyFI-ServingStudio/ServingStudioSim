@@ -1048,6 +1048,7 @@ pub fn build(
     let kv_cache_layout = tp_arch::hybrid_kv_cache_layout(
         model_cfg,
         kda_state_bytes,
+        tp_arch::kda_layer_state_precision(&tp1),
         dsa_layers,
         kda_layers,
         kda_layers.div_ceil(dsa_layers.max(1)),

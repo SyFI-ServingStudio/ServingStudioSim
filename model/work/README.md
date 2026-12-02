@@ -306,6 +306,16 @@ then applies its own `max(FLOPs/peak, bytes/bandwidth)`. Llama's v1 mapping is
 one-to-one for non-zero semantic rows, so this reconciles exactly with the
 semantic segmented lower bound.
 
+## Routed experts are the run's
+
+A routed-expert matmul row keeps its top-k FLOPs in `label()` but no weight
+bytes, and carries `Segment.routed`. Which experts a step reads is the
+router's choice, a run fact the config cannot supply, so there is no uniform
+balls-in-bins estimate. `floors.py` sends routed rows with zero work; the
+Optimality analyzer takes that work from the simulator's routed MoE leaves
+(kinds whose DOC declares `routed_experts`), each keeping its own R5 as
+necessary work. Location maps still name the routed rows.
+
 ## The four pinned conventions (what defines `F_min`)
 
 1. **Causal prefill uses the exact triangle** `pairs = q·(k − (q−1)/2)`, not the full

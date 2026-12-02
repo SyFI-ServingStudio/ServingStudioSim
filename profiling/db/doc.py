@@ -268,7 +268,17 @@ class KernelDoc:
     ``reference`` is the module path of a PyTorch reference implementation, or
     None when a measured backend is itself the reference. ``view`` declares a
     chart over several of the kind's configs (:class:`ConfigView`), for a kind
-    whose Rust config carries both of its fields.
+    whose Rust config carries both of its fields. ``fuses_communication`` marks a
+    kind that moves data between GPUs inside a launch that also computes (a GEMM
+    fused with an all-gather, a MoE layer that dispatches and combines its own
+    tokens): optimality keeps it a local kernel whose limit is never below its
+    network bytes at the link. Such a kind module also defines ``work(args)``
+    (:mod:`profiling.db.work`), the half of its work its row's metric family
+    lacks.
+    ``routed_experts`` marks a kind that runs routed MoE experts: its work is
+    whatever the router put on this rank's experts, so optimality counts all of
+    it as necessary (R6 is its own R5, local work only) instead of a model-level
+    estimate of which experts a step reads.
     """
 
     title: str
@@ -282,6 +292,15 @@ class KernelDoc:
     caveats: tuple[str, ...] = ()
     reference: str | None = None
     view: ConfigView | None = None
+    fuses_communication: bool = False
+    routed_experts: bool = False
+
+    def __post_init__(self) -> None:
+        # A one-item tuple without its trailing comma is a bare string, which
+        # the public API would serve as a string where readers expect a list.
+        for name in ("formula", "caveats"):
+            if not isinstance(getattr(self, name), tuple):
+                raise TypeError(f"KernelDoc.{name} must be a tuple of strings")
 
 
 def kernel_doc(kernel_kind: str) -> KernelDoc | None:
@@ -297,7 +316,8 @@ def kernel_doc(kernel_kind: str) -> KernelDoc | None:
 
 
 def kind_vocabulary() -> dict:
-    """Each registered kind's title and category, and the categories in order.
+    """Each registered kind's title, category, ``fuses_communication`` and
+    ``routed_experts`` flags, and the categories in order.
 
     What a view needs to name a kernel and group it by family. ``analyze
     serve`` serves it as ``GET /api/analyzer/v1/kernel-kinds``, so the UI groups
@@ -312,7 +332,12 @@ def kind_vocabulary() -> dict:
         "schema_version": 1,
         "categories": list(CATEGORIES),
         "kinds": {
-            kind: {"title": doc.title, "category": doc.category}
+            kind: {
+                "title": doc.title,
+                "category": doc.category,
+                "fuses_communication": doc.fuses_communication,
+                "routed_experts": doc.routed_experts,
+            }
             for kind, doc in docs.items()
             if doc is not None
         },

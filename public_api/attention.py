@@ -9,12 +9,20 @@ tokens, or holds one state per request. Each part's entry comes in three sizes:
 stored once (``one_copy``, the least the model needs), on one GPU of the KV
 partition (``per_gpu``), and over the partition (``partition``). A request of
 ``tokens`` context holds ``entries`` of each part, so each size is entries
-times the entry's.
+times the entry's. Each part also says how its bytes are stored
+(``precision``: a ``label`` and its ``tensors``) and which model keeps it
+(``model``: ``target``, ``draft``, or ``target_and_draft`` when an MTP draft
+layer is paged with the target's layers). Every part the model holds, target
+and draft, counts in every total. Where the engine keeps a part is engine
+information, given only as ``overhead.stored_in``: ``shared_pool`` (its paged
+pool), ``own_pool`` (a pool of the part's own, as vLLM ``--draft-kv-pool``
+keeps a draft's KV) or ``preallocated_slots`` (per-sequence slots reserved
+before the pool is sized, as DeepInfer keeps its windows and rings).
 
 These are the model's own bytes, as the Models page's KV slider shows them.
 What an engine adds on top (vLLM's padded entries, block rounding, extra state
 copies) and how many requests fit a memory budget are a simulation member's
-(``/simulations/presets``), not this route's. A pipeline-parallel member's
+(``/simulations/presets/{checkpoint}/{name}``), not this route's. A pipeline-parallel member's
 layout spans its stages as one partition, so ``per_gpu`` spreads the layers
 evenly over them; with unequal stages the stage with the most layers holds
 more, as a sim member's ``kv_cache`` reports it for that stage.
@@ -56,7 +64,8 @@ def sizes(kv: dict, tokens: int) -> dict:
     it holds and its bytes in the three sizes; their total; and, by how parts
     grow, what each further token adds (``per_token``), the windowed parts when
     full (``window``) and the state each request keeps (``per_request``), each
-    null when no part grows so. A part's ``share`` is of the per-GPU total."""
+    null when no part grows so. Every part counts, wherever the engine keeps
+    it. A part's ``share`` is of the per-GPU total."""
     per_token = window = per_request = None
     parts = []
     for part in kv["layout"]["parts"]:
@@ -77,6 +86,9 @@ def sizes(kv: dict, tokens: int) -> dict:
         parts.append(
             {
                 "name": part["name"],
+                "model": part["model"],
+                "precision": part["precision"],
+                "overhead": {"stored_in": part["overhead"]["stored_in"]},
                 "growth": growth,
                 "tokens_held": held,
                 "entries": entries,

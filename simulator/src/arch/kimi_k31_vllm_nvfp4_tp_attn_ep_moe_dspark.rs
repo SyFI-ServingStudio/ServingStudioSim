@@ -53,7 +53,9 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvElements, KvPrecision, ModelRole,
+};
 use crate::common::Fabric;
 use crate::op::spec::{DsparkMarkovStepConfig, DsparkMarkovStepInput, DsparkMarkovStepOp};
 use crate::op::Op;
@@ -1381,15 +1383,27 @@ pub fn kv_cache_layout(model: &KimiK31ModelCfg, draft: &KimiDsparkCfg, parallel:
     let ssm = heads * hd * hd * 4;
     let conv = 3 * heads * hd * u64::from(model.conv_kernel_size - 1) * 4;
     let draft_kv_per_token = u64::from(draft.num_layers) * 2 * u64::from(draft.num_kv_heads) * u64::from(draft.head_dim);
+    // The page: the fp8 latent (`kv_lora_rank + rope`, 576 B), the MXFP4
+    // index key (128 e2m1 values and four ue8m0 scales, 68 B) and 2 B of pad.
+    let mla_precision = KvPrecision::mixed(&[
+        ("latent", KvElements::plain(ElementType::Fp8E4m3)),
+        ("index key", KvElements::block_scaled(ElementType::Fp4E2m1, ElementType::Ue8m0, 32)),
+    ]);
+    let kda_precision = KvPrecision::mixed(&[
+        ("ssm state", KvElements::plain(ElementType::Fp32)),
+        ("conv window", KvElements::plain(ElementType::Fp32)),
+    ]);
     let mut layout = KvCacheLayout::new()
-        .with_part(KvCachePart::per_token("mla", mla * MLA_BYTES_PER_TOKEN_PER_LAYER).replicated(tp))
+        .with_part(KvCachePart::per_token("mla", mla * MLA_BYTES_PER_TOKEN_PER_LAYER, mla_precision).replicated(tp))
         .with_part(
-            KvCachePart::per_request("kda", kda * (ssm + conv))
+            KvCachePart::per_request("kda", kda * (ssm + conv), kda_precision)
                 .padded_to(u64::from(tp) * kda_groups * block_bytes)
                 .sharded(tp),
         );
     layout = layout.with_part(
-        KvCachePart::sliding_window("dspark_draft", draft.sliding_window, draft_kv_per_token).sharded(tp),
+        KvCachePart::sliding_window("dspark_draft", draft.sliding_window, draft_kv_per_token, KvPrecision::FP8_E4M3)
+            .held_by(ModelRole::Draft)
+            .sharded(tp),
     );
     layout.with_engine(EngineOverhead {
         block_tokens: Some(block_tokens),

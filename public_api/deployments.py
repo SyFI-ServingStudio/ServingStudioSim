@@ -43,11 +43,13 @@ class UnknownDeployment(LookupError):
 
 
 class BadMember(ValueError):
-    """Axis values that name no member of the preset: ``choices`` lists those that do."""
+    """Axis values that name no member of the preset. ``space`` describes the
+    members instead of listing them: the preset's ``axes``, ``derived`` names
+    and ``constraints``."""
 
-    def __init__(self, message: str, choices: list[dict]) -> None:
+    def __init__(self, message: str, space: dict) -> None:
         super().__init__(message)
-        self.choices = choices
+        self.space = space
 
 
 def config_id(kind: str, gpu: str, identity: dict) -> str:
@@ -107,18 +109,6 @@ class Member:
     missing: dict[str, int] | None = None
     missing_configs: dict[str, int] | None = None
 
-    def summary(self) -> dict:
-        slots = [slot for section in self.sections for slot in section["slots"]]
-        return {
-            "params": self.params,
-            "gpus_per_replica": self.gpus_per_replica,
-            "predict": self.predict,
-            "leaves": len(slots),
-            "configs": len({slot["config"] for slot in slots}),
-            "error": self.error,
-            "missing": self.missing,
-        }
-
 
 @dataclass
 class Config:
@@ -142,6 +132,8 @@ class Preset:
     gpu: str
     axes: list[dict]
     members: list[Member]
+    # The preset's `derived` names and `constraints` (`public_preset.space`).
+    space: dict = field(default_factory=lambda: {"derived": {}, "constraints": []})
 
 
 def _axes(preset: dict) -> list[dict]:
@@ -227,12 +219,32 @@ def _kept(built: list[dict]) -> dict:
     return {"members": members, "configs": configs}
 
 
-def find_member(preset_id: str, axes: list[dict], members: list, params: dict[str, Any]):
+def predictable(member: Member) -> bool:
+    """Whether a member can be timed: it builds and profile.db has every row
+    its kernels ask for."""
+    return not member.error and member.missing == {}
+
+
+def default_member(members: list, usable: Callable[[Any], bool]):
+    """The member a reader opens a preset on: the first ``usable`` one, else
+    the first that builds, else the first."""
+    return (
+        next((m for m in members if usable(m)), None)
+        or next((m for m in members if not m.error), None)
+        or members[0]
+    )
+
+
+def find_member(
+    preset_id: str, axes: list[dict], space: dict, members: list, params: dict[str, Any]
+):
     """``(position, member)`` of the one of ``members`` whose ``axes`` values are
     ``params``: each axis, no other name, compared as a query string spells
-    them. Raises :class:`BadMember` with the choices otherwise."""
+    them. Raises :class:`BadMember` otherwise, saying which axis value is not
+    one of the axis's or which of the ``space``'s constraints drop the
+    combination."""
     names = [axis["name"] for axis in axes]
-    choices = [m.params for m in members]
+    described = {"axes": axes, **space}
     given = {name: _text(value) for name, value in params.items()}
     missing = [name for name in names if name not in given]
     unknown = sorted(set(given) - set(names))
@@ -241,12 +253,24 @@ def find_member(preset_id: str, axes: list[dict], members: list, params: dict[st
             f"{preset_id} takes exactly its axes {names}"
             + (f"; missing {missing}" if missing else "")
             + (f"; unknown {unknown}" if unknown else ""),
-            choices,
+            described,
         )
     for position, member in enumerate(members):
         if all(_text(member.params[name]) == given[name] for name in names):
             return position, member
-    raise BadMember(f"{preset_id} has no member {given}", choices)
+    labels = {}
+    for axis in axes:
+        value = next((v for v in axis["values"] if _text(v) == given[axis["name"]]), None)
+        if value is None:
+            raise BadMember(
+                f"{preset_id} has no member {given}: {axis['name']} is one of "
+                f"{[_text(v) for v in axis['values']]}",
+                described,
+            )
+        labels[axis["name"]] = value
+    failed = public_preset.failed_constraints(axes, space, labels)
+    reason = f": the preset's constraints {failed} drop it" if failed else ""
+    raise BadMember(f"{preset_id} has no member {given}{reason}", described)
 
 
 class DeploymentIndex:
@@ -311,6 +335,7 @@ class DeploymentIndex:
                 gpu=preset["gpu"],
                 axes=_axes(preset),
                 members=members,
+                space=public_preset.space(preset),
             )
         # A large preset's members split into several calls, so one preset does
         # not leave the other workers idle while it builds.
@@ -400,12 +425,17 @@ class DeploymentIndex:
         """The member whose axis values are ``params``: each axis, no other
         name, compared as a query string spells them."""
         preset = self.preset(preset_id)
-        return find_member(preset_id, preset.axes, preset.members, params)
+        return find_member(preset_id, preset.axes, preset.space, preset.members, params)
 
     # -- documents -----------------------------------------------------------------
 
     def catalog(self) -> dict:
-        """Every checkpoint, in the model catalog's order, with its presets."""
+        """Every checkpoint, in the model catalog's order, with its presets.
+        A preset is described by its parameters, not by its members: its
+        ``axes``, ``derived`` names and ``constraints``, how many members they
+        make (``configurations``) and how many of those can be timed
+        (``predictable``; None until checked), and the member a reader opens
+        on (``default``). One member's details are its tree (:meth:`tree`)."""
         by_checkpoint: dict[str, list[Preset]] = {}
         for preset in self.presets.values():
             by_checkpoint.setdefault(preset.checkpoint, []).append(preset)
@@ -426,7 +456,14 @@ class DeploymentIndex:
                             ),
                             "gpu": preset.gpu,
                             "axes": preset.axes,
-                            "members": [m.summary() for m in preset.members],
+                            **preset.space,
+                            "configurations": len(preset.members),
+                            "predictable": (
+                                None
+                                if any(m.missing is None and not m.error for m in preset.members)
+                                else sum(1 for m in preset.members if predictable(m))
+                            ),
+                            "default": default_member(preset.members, predictable).params,
                         }
                         for preset in by_checkpoint.get(checkpoint, [])
                     ],

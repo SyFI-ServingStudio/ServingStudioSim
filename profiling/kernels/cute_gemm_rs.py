@@ -20,6 +20,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "cute_gemm_rs"
@@ -75,10 +76,25 @@ DOC = KernelDoc(
     caveats=(
         "Requires SM100-family GPUs with NVLink multicast (fabric='nvlink'), "
         "num_gpus in {2, 4, 8, 16}, n divisible by 128, and k divisible by 64 "
-        "for BF16."
+        "for BF16.",
     ),
     reference=None,
+    fuses_communication=True,
 )
+
+
+def work(args: CuteGemmRsArgs) -> KernelWork:
+    """The local partial GEMM's FLOPs and HBM bytes (activations and weight
+    read once, this GPU's output shard written once); the row's bus bandwidth
+    already gives the network bytes."""
+
+    itemsize = args.dtype.size_bytes()
+    local_m = -(-args.m // args.num_gpus)
+    return KernelWork(
+        flops=2.0 * args.m * args.n * args.k,
+        hbm_bytes=float((args.m * args.k + args.n * args.k + local_m * args.n) * itemsize),
+    )
+
 
 # Source evidence for BackendSupport:
 # vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py (`maybe_init_gemm_rs_ar`):
