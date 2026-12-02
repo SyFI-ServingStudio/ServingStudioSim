@@ -32,6 +32,7 @@ use super::floors::{self, SemanticWork};
 use super::fold;
 use super::grid_peaks;
 use super::pipeline;
+use super::FOLD_RUNGS;
 use super::prepare::{self, is_communication_kind, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
 
@@ -173,15 +174,15 @@ struct LocationRule {
     semantics: Vec<String>,
 }
 
-/// `[R0, R1, R2, R3, R4, R4a, R4b, R5]`, the whole-run ladder's rungs.
-const LADDER_RUNGS: usize = 8;
+/// `[R0, R1, R2, R3, R4a, R4b, R5]`, the whole-run ladder's rungs.
+const LADDER_RUNGS: usize = 7;
 
 #[derive(Clone, Debug, Default)]
 struct MeasuredScope {
     /// GPU-seconds per rung, in [`LADDER_RUNGS`] order.
     rungs_gpu_s: [f64; LADDER_RUNGS],
-    /// Communication leaves in the scope (the whole-run classifier); R4 and
-    /// below count them as zero.
+    /// Communication leaves in the scope (the whole-run classifier); every rung
+    /// limits their bytes by a link rate, and R6/R7 count them as unnecessary.
     communication_leaves: BTreeSet<String>,
     rows: u64,
 }
@@ -295,7 +296,7 @@ pub(crate) async fn compute_scoped(
     let manifests = read_cost_manifests(log_dir)?;
     let selection = resolve_selection(&selector, &manifests)?;
     let hardware = load_hardware_inputs(log_dir, &selection);
-    let plans = build_scope_fold_plans(log_dir, &selection, &manifests, &hardware, lock_batch_size);
+    let plans = build_scope_fold_plans(log_dir, &selection, &manifests, &hardware);
     let mut measured = measure_scope(
         ctx,
         &selection,
@@ -410,7 +411,7 @@ pub(crate) async fn compute_scoped(
             "achievable_peaks_sources": plans.achievable_peaks_sources,
             "communication_leaves": {
                 "leaves": measured.communication_leaves,
-                "definition": "selected leaves the whole-run ladder classifies as communication; R4 and below count them as zero, so R3 - R4 is the scope's communication and R5 is a network-free bound"
+                "definition": "selected leaves the whole-run ladder classifies as communication; their resource is the network: each rung limits their bytes (moved per GPU) by a link rate, R4a/R4b at the kind's best measured bus bandwidth and R5 at the one-way interconnect, and R6/R7 count them as unnecessary work"
             },
             "fused_communication_leaves": fused_communication,
             "cost_log_sampling": coverage.sampling_note(),
@@ -1007,7 +1008,7 @@ fn fold_row_rungs(
             )
         })
         .collect::<Vec<_>>();
-    let folded_ms = BalancedFold::<6>::default().fold(
+    let folded_ms = BalancedFold::<FOLD_RUNGS>::default().fold(
         manifest,
         node_idx,
         ancestor_scale,
@@ -1030,13 +1031,8 @@ fn build_scope_fold_plans(
     selection: &Selection,
     manifests: &BTreeMap<WorkerKey, ManifestDoc>,
     hardware: &HardwareInputs,
-    lock_batch_size: bool,
 ) -> ScopeFoldPlans {
-    let grid_peak_catalog = if lock_batch_size {
-        grid_peaks::GridPeakCatalog::batch_locked()
-    } else {
-        grid_peaks::load_cached(log_dir)
-    };
+    let grid_peak_catalog = grid_peaks::load_cached(log_dir);
     let root = repo_root().ok();
     let compute_dtypes = ComputeDtypeFields::for_repo(root.as_deref());
     let mut plans = ScopeFoldPlans {
@@ -1093,10 +1089,9 @@ fn ladder_definitions(lock_batch_size: bool) -> [(&'static str, String); LADDER_
                 "each leaf at its kernel config's best profiled grid throughput (raw/kernel_grid_peaks.json); R2 - R3 is batching"
             },
         ),
-        ("r4_ignore_network", "R3 with communication leaves set to zero; R3 - R4 is the scope's communication"),
-        ("r4a_sustained_limit", "each local leaf's work at the GPU's sustained back-to-back GEMM / copy rate; R4 - R4a is kernel gap"),
-        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; R4a - R4b is power gap"),
-        ("r5_hardware_limit", "each local leaf's work at the gpu/spec.json peak; communication counts as zero, so this is a network-free bound; R4b - R5 is hardware gap"),
+        ("r4a_sustained_limit", "each local leaf's work at the GPU's sustained back-to-back GEMM / copy rate; each communication leaf's bytes at its R4b link rate (no sustained link rate is measured); R3 - R4a is kernel gap"),
+        ("r4b_achievable_limit", "each local leaf's work at the GPU's best measured GEMM / copy rate; each communication leaf's bytes at the best bus bandwidth any profiled config of its kind reached on this GPU (raw/kernel_grid_peaks.json); R4a - R4b is power gap"),
+        ("r5_hardware_limit", "each local leaf's work at the gpu/spec.json compute / HBM peak; each communication leaf's bytes at the one-way interconnect bandwidth (half the spec's bidirectional interconnect_bandwidth_gbps); R4b - R5 is hardware gap"),
     ]
     .map(|(name, definition)| (name, definition.to_owned()))
 }
@@ -1515,6 +1510,7 @@ fn semantic_floor_values(
 mod tests {
     use super::*;
     use crate::trace::manifest::LeafDesc;
+    use super::super::grid_peaks::GridPeakRates;
 
     fn sample_manifest() -> Manifest {
         Manifest {
@@ -1598,9 +1594,9 @@ mod tests {
         assert_eq!(slots, vec![1, 2]);
     }
 
-    /// The whole-run fold plan of `manifest` on the test GPU, batch locked so
-    /// R3 = R2 and the rates come from the spec alone.
-    fn locked_plan(manifest: Manifest) -> SectionFoldPlan {
+    /// The whole-run fold plan of `manifest` on the test GPU with the given grid
+    /// peaks; the tests fold it batch locked, so R3 = R2.
+    fn plan_with(manifest: Manifest, grid_peaks: &[(&str, Value, GridPeakRates)]) -> SectionFoldPlan {
         let doc = ManifestDoc {
             sections: vec![ManifestSection {
                 section: "iter".to_owned(),
@@ -1609,7 +1605,7 @@ mod tests {
         };
         let (_, mut plans) = prepare::build_section_fold_plans(
             &BTreeMap::from([(("predict".to_owned(), 0), doc)]),
-            &grid_peaks::GridPeakCatalog::batch_locked(),
+            &grid_peaks::GridPeakCatalog::for_test(grid_peaks),
             &achievable::AchievablePeaks::for_test(&[], 0.0),
             &test_spec(),
             &ComputeDtypeFields::default(),
@@ -1628,13 +1624,29 @@ mod tests {
         }
     }
 
+    /// `sample_row` with slot 2 as a collective: 0.9 GB per GPU on the wire,
+    /// 2 ms at H200's 450 GB/s one-way NVLink, 2.5 ms at a 360 GB/s bus peak.
+    fn network_row() -> ScopeRow {
+        let mut row = sample_row();
+        row.slot_bytes[2] = 0.9e9;
+        row
+    }
+
+    fn all_reduce_peak(kind: &str) -> (&str, Value, GridPeakRates) {
+        let rates = GridPeakRates {
+            gbps: 360.0,
+            ..GridPeakRates::default()
+        };
+        (kind, json!({"tp": 8}), rates)
+    }
+
     fn assert_close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
     }
 
     #[test]
     fn scoped_ladder_folds_the_selected_scale_node() {
-        let plan = locked_plan(sample_manifest());
+        let plan = plan_with(sample_manifest(), &[]);
         let bandwidth = test_spec().mem_bandwidth_gbps;
         // `layer` = Scale 2 over Sum(q_norm, k_norm), on 2 GPUs.
         let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
@@ -1642,27 +1654,27 @@ mod tests {
         assert_close(rungs[1], rungs[0]);
         assert_close(rungs[2], 0.020);
         assert_close(rungs[3], rungs[2]);
-        assert_close(rungs[4], rungs[3]);
-        assert_close(rungs[7], 0.012);
+        assert_close(rungs[6], 0.012);
         assert!(rungs.windows(2).all(|pair| pair[0] >= pair[1] - 1e-12));
     }
 
     #[test]
-    fn scoped_communication_is_r3_minus_r4_and_free_at_r5() {
+    fn scoped_communication_is_limited_by_link_rates() {
         let mut manifest = sample_manifest();
         manifest.slots[2].kind = "all_reduce".to_owned();
-        let plan = locked_plan(manifest);
+        let plan = plan_with(manifest, &[all_reduce_peak("all_reduce")]);
         let bandwidth = test_spec().mem_bandwidth_gbps;
-        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
-        // The all-reduce's 3 ms (x2 scale x2 GPUs) leaves at R4 ...
-        assert_close(rungs[3] - rungs[4], 0.012);
-        // ... and R5 keeps only q_norm's 1 ms of HBM bytes.
-        assert_close(rungs[7], 0.004);
-        // A communication-only scope still has a ladder: zero local work.
-        let alone = fold_row_rungs(&plan, 5, 2.0, &sample_row(), 2.0, bandwidth, true);
+        // The all-reduce alone (Scale 2 above it, 2 GPUs): R2 = R3 = 3 ms,
+        // R4a = R4b = 2.5 ms at the kind's bus peak, R5 = 2 ms at the link.
+        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true);
         assert_close(alone[3], 0.012);
-        assert_close(alone[4], 0.0);
-        assert_close(alone[7], 0.0);
+        assert_close(alone[4], 0.010);
+        assert_close(alone[5], 0.010);
+        assert_close(alone[6], 0.008);
+        // In the layer, R5 adds q_norm's 1 ms of HBM bytes to the link's 2 ms.
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &network_row(), 2.0, bandwidth, true);
+        assert_close(rungs[6], 0.012);
+        assert!(rungs.windows(2).all(|pair| pair[0] >= pair[1] - 1e-12));
     }
 
     #[test]
@@ -1671,11 +1683,22 @@ mod tests {
         // which charged its bus bytes to HBM as local work.
         let mut manifest = sample_manifest();
         manifest.slots[2].kind = "all_reduce_fusion".to_owned();
-        let plan = locked_plan(manifest);
+        let plan = plan_with(manifest, &[all_reduce_peak("all_reduce_fusion")]);
         let bandwidth = test_spec().mem_bandwidth_gbps;
-        let rungs = fold_row_rungs(&plan, 2, 1.0, &sample_row(), 2.0, bandwidth, true);
-        assert_close(rungs[3] - rungs[4], 0.012);
-        assert_close(rungs[7], 0.004);
+        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true);
+        assert_close(alone[5], 0.010);
+        assert_close(alone[6], 0.008);
+    }
+
+    #[test]
+    fn communication_without_a_measured_bus_peak_keeps_its_time_until_r5() {
+        let mut manifest = sample_manifest();
+        manifest.slots[2].kind = "all_reduce".to_owned();
+        let plan = plan_with(manifest, &[]);
+        let bandwidth = test_spec().mem_bandwidth_gbps;
+        let alone = fold_row_rungs(&plan, 5, 2.0, &network_row(), 2.0, bandwidth, true);
+        assert_close(alone[5], 0.012);
+        assert_close(alone[6], 0.008);
     }
 
     #[test]

@@ -218,6 +218,25 @@ def predict(
     return prediction
 
 
+def _leaf_limits(log_dir: Path) -> dict[tuple, dict]:
+    """Each row's per-leaf limits (`kernel-limits`), keyed like the cost_log rows.
+
+    Best-effort like the rest of the analysis: a prediction without the payload
+    answers without `limits`."""
+    path = log_dir / "payloads" / "kernel_limits_leaves.json"
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not payload.get("available"):
+        return {}
+    keys = ("pool_tag", "worker_id", "iter_id", "section", "layer")
+    return {
+        (row["iter_id"], row["section"], row["layer"]): {k: v for k, v in row.items() if k not in keys}
+        for row in payload["rows"]
+    }
+
+
 def _read(member: Member, cases: list, log_dir: Path) -> dict:
     """A finished prediction's times, per case and section, on ``member``'s tree."""
     raw = log_dir / "raw"
@@ -248,6 +267,7 @@ def _read(member: Member, cases: list, log_dir: Path) -> dict:
         ]
     }
     trees = {s["section"]: s for s in member.sections}
+    limits = _leaf_limits(log_dir)
     out: list[dict] = [{"sections": []} for _ in cases]
     for row in rows:
         section = sections[row["section"]]
@@ -275,6 +295,11 @@ def _read(member: Member, cases: list, log_dir: Path) -> dict:
                     for slot, b in zip(tree["slots"], row["slot_backend"], strict=True)
                 ],
                 "coverage": flags,
+                **(
+                    {"limits": limits[row["iter_id"], row["section"], row["layer"]]}
+                    if (row["iter_id"], row["section"], row["layer"]) in limits
+                    else {}
+                ),
             }
         )
     # The Analyzer's kernel ranking over every case (`kernel-time-share`).

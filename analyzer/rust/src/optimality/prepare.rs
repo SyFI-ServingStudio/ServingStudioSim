@@ -80,6 +80,9 @@ pub(super) struct SectionFoldPlan {
     pub(super) achievable_peak_gbps_by_slot: Vec<f64>,
     /// Hardware spec compute peak for R5 by the slot's dtype (`0` = no spec).
     pub(super) hardware_peak_tflops_by_slot: Vec<f64>,
+    /// Hardware spec bandwidth for R5: HBM for a local leaf, the one-way
+    /// interconnect for a communication leaf (`0` = no spec).
+    pub(super) hardware_peak_gbps_by_slot: Vec<f64>,
 }
 
 /// Intern every manifest leaf into a global location, and precompute each
@@ -113,6 +116,7 @@ pub(super) fn build_section_fold_plans(
             let mut achievable_peak_tflops_by_slot = Vec::with_capacity(num_slots);
             let mut achievable_peak_gbps_by_slot = Vec::with_capacity(num_slots);
             let mut hardware_peak_tflops_by_slot = Vec::with_capacity(num_slots);
+            let mut hardware_peak_gbps_by_slot = Vec::with_capacity(num_slots);
             for leaf in &manifest.slots {
                 let is_communication = is_communication_kind(&leaf.kind);
                 let location_id =
@@ -141,9 +145,24 @@ pub(super) fn build_section_fold_plans(
                     gpu_spec.peak_tflops(dtype)
                 };
                 hardware_peak_tflops_by_slot.push(hardware_peak_tflops);
-                let hardware_bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
+                // A communication leaf's resource is the link: its bytes (moved
+                // per GPU) at the one-way interconnect for R5, and at the best bus
+                // bandwidth any grid config of its kind reached for R4b. No
+                // sustained link rate is measured, so R4a uses that burst rate.
+                let hardware_bandwidth_gbps = if is_communication {
+                    gpu_spec.interconnect_one_way_gbps
+                } else {
+                    gpu_spec.mem_bandwidth_gbps
+                };
+                hardware_peak_gbps_by_slot.push(hardware_bandwidth_gbps);
                 let (achievable_tflops, achievable_gbps) = if is_communication {
-                    (0.0, 0.0)
+                    (
+                        0.0,
+                        cap_at_spec(
+                            grid_peak_catalog.best_gbps_of_kind(&leaf.kind),
+                            hardware_bandwidth_gbps,
+                        ),
+                    )
                 } else {
                     (
                         cap_at_spec(achievable_peaks.peak_tflops(dtype), hardware_peak_tflops),
@@ -153,7 +172,7 @@ pub(super) fn build_section_fold_plans(
                 achievable_peak_tflops_by_slot.push(achievable_tflops);
                 achievable_peak_gbps_by_slot.push(achievable_gbps);
                 let (sustained_tflops, sustained_gbps) = if is_communication {
-                    (0.0, 0.0)
+                    (0.0, achievable_gbps)
                 } else {
                     (
                         sustained_rate(
@@ -171,8 +190,8 @@ pub(super) fn build_section_fold_plans(
                 sustained_peak_tflops_by_slot.push(sustained_tflops);
                 sustained_peak_gbps_by_slot.push(sustained_gbps);
                 let hardware_ridge_flops_per_byte =
-                    if hardware_peak_tflops > 0.0 && hardware_bandwidth_gbps > 0.0 {
-                        hardware_peak_tflops * 1_000.0 / hardware_bandwidth_gbps
+                    if hardware_peak_tflops > 0.0 && gpu_spec.mem_bandwidth_gbps > 0.0 {
+                        hardware_peak_tflops * 1_000.0 / gpu_spec.mem_bandwidth_gbps
                     } else {
                         f64::INFINITY
                     };
@@ -201,6 +220,7 @@ pub(super) fn build_section_fold_plans(
                     achievable_peak_tflops_by_slot,
                     achievable_peak_gbps_by_slot,
                     hardware_peak_tflops_by_slot,
+                    hardware_peak_gbps_by_slot,
                 },
             );
         }
@@ -240,11 +260,12 @@ fn r3_uses_compute_throughput(
         && max_arithmetic_intensity_flops_per_byte >= hardware_ridge_flops_per_byte
 }
 
-/// Collective / point-to-point leaves — dropped at R4 ("ignore network") and R5.
+/// Collective / point-to-point leaves: their resource is the network, so every
+/// rung limits their bytes by a link rate, and R6 counts them as unnecessary.
 ///
 /// `moe_alltoall` is here because it is the MoE expert-parallel exchange itself:
-/// leaving it out of this list makes R4 "ignore network" treat hundreds of
-/// milliseconds of MNNVL traffic as optimizable local compute.
+/// leaving it out of this list would limit hundreds of milliseconds of MNNVL
+/// traffic by HBM, as optimizable local compute.
 ///
 /// `moe_alltoall_prepare` deliberately stays on the compute side. Its time is
 /// dominated by the local atomics/index kernels that build the send layout

@@ -4,7 +4,7 @@
 //! a stride-sampled set of rows ([`accumulate_fold`]): each rung substitutes its
 //! leaf values and re-evaluates the section's tree with [`BalancedFold`] (rank
 //! `Max` → mean, stream `Parallel` → max), one tree walk per row for all six
-//! rungs (R2, R3, R4, R4a, R4b, R5). Unlocked analysis selects one grid throughput
+//! rungs (R2, R3, R4a, R4b, R5). Unlocked analysis selects one grid throughput
 //! basis for R3 and reuses it for R4a, R4b and R5. Locked-batch analysis sets R3=R2 and selects R5's
 //! basis from each current leaf. The sampled sums land in each worker's
 //! accumulators and, per slot, in `(location, worker)` attribution cells.
@@ -19,7 +19,7 @@ use crate::session::{col, collect, value_f64};
 use crate::trace::manifest::BalancedFold;
 
 use super::prepare::SectionFoldPlan;
-use super::{MAX_STRIDE, TARGET_SAMPLED_ITERS};
+use super::{FOLD_RUNGS, MAX_STRIDE, TARGET_SAMPLED_ITERS};
 
 /// Per-worker exact totals + sampled fold accumulators.
 pub(super) struct WorkerFoldAccumulator {
@@ -30,9 +30,9 @@ pub(super) struct WorkerFoldAccumulator {
     pub(super) busy_ms: f64,
     pub(super) span_ms: f64,
     /// Sampled `Σ total_time_ms` and the sampled mean-fold sums for
-    /// `[R2, R3, R4, R4a, R4b, R5]` (ms).
+    /// `[R2, R3, R4a, R4b, R5]` (ms).
     pub(super) sampled_busy_ms: f64,
-    pub(super) sampled_rungs_ms: [f64; 6],
+    pub(super) sampled_rungs_ms: [f64; FOLD_RUNGS],
 }
 
 /// Exact per-worker `Σ total_time_ms` and wall span from ALL rows (cheap SQL).
@@ -72,7 +72,7 @@ pub(super) async fn read_exact_worker_totals(
                 busy_ms,
                 span_ms,
                 sampled_busy_ms: 0.0,
-                sampled_rungs_ms: [0.0; 6],
+                sampled_rungs_ms: [0.0; FOLD_RUNGS],
             });
         }
     }
@@ -112,7 +112,7 @@ pub(super) async fn read_exact_iteration_total(
         busy_ms,
         span_ms: busy_ms,
         sampled_busy_ms: 0.0,
-        sampled_rungs_ms: [0.0; 6],
+        sampled_rungs_ms: [0.0; FOLD_RUNGS],
     }))
 }
 
@@ -145,7 +145,7 @@ pub(super) async fn accumulate_fold(
     section_fold_plan_by_key: &HashMap<(String, u16, String), SectionFoldPlan>,
     worker_index_by_key: &HashMap<(String, u16), usize>,
     workers: &mut [WorkerFoldAccumulator],
-    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; 6]>,
+    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
 ) -> Result<u64> {
     let sql = format!(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, \
@@ -178,7 +178,7 @@ pub(super) async fn accumulate_iteration_fold(
     section_fold_plan_by_key: &HashMap<(String, u16, String), SectionFoldPlan>,
     worker_index_by_key: &HashMap<(String, u16), usize>,
     workers: &mut [WorkerFoldAccumulator],
-    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; 6]>,
+    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
 ) -> Result<u64> {
     let pool_tag = sql_string_literal(pool_tag);
     let sql = format!(
@@ -209,12 +209,12 @@ async fn accumulate_fold_query(
     section_fold_plan_by_key: &HashMap<(String, u16, String), SectionFoldPlan>,
     worker_index_by_key: &HashMap<(String, u16), usize>,
     workers: &mut [WorkerFoldAccumulator],
-    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; 6]>,
+    sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), [f64; FOLD_RUNGS]>,
 ) -> Result<u64> {
     let record_batches = collect(ctx, &sql).await?;
     let mut sampled_rows = 0u64;
-    let mut balanced_fold = BalancedFold::<6>::default();
-    let mut leaf_rungs_by_slot: Vec<[f64; 6]> = Vec::new();
+    let mut balanced_fold = BalancedFold::<FOLD_RUNGS>::default();
+    let mut leaf_rungs_by_slot: Vec<[f64; FOLD_RUNGS]> = Vec::new();
     for batch in &record_batches {
         let pool_tags = string_column(batch, "pool_tag")?;
         let worker_ids = col(batch, "worker_id")?;
@@ -264,7 +264,7 @@ async fn accumulate_fold_query(
             let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
             let num_slots = fold_plan.location_id_by_slot.len();
             leaf_rungs_by_slot.clear();
-            leaf_rungs_by_slot.resize(num_slots, [0.0; 6]);
+            leaf_rungs_by_slot.resize(num_slots, [0.0; FOLD_RUNGS]);
             for (slot, value_index) in (start..end).enumerate().take(num_slots) {
                 leaf_rungs_by_slot[slot] = leaf_rungs_ms(
                     fold_plan,
@@ -280,20 +280,20 @@ async fn accumulate_fold_query(
                 &fold_plan.manifest,
                 0,
                 1.0,
-                &|slot| leaf_rungs_by_slot.get(slot).copied().unwrap_or([0.0; 6]),
+                &|slot| leaf_rungs_by_slot.get(slot).copied().unwrap_or([0.0; FOLD_RUNGS]),
                 &mut |slot, contribution_ms| {
                     let Some(&location_id) = fold_plan.location_id_by_slot.get(slot) else {
                         return;
                     };
                     let location_worker_rungs = sampled_rungs_by_location_worker
                         .entry((location_id, worker_index))
-                        .or_insert([0.0; 6]);
-                    for rung_index in 0..6 {
+                        .or_insert([0.0; FOLD_RUNGS]);
+                    for rung_index in 0..FOLD_RUNGS {
                         location_worker_rungs[rung_index] += contribution_ms[rung_index];
                     }
                 },
             );
-            for rung_index in 0..6 {
+            for rung_index in 0..FOLD_RUNGS {
                 workers[worker_index].sampled_rungs_ms[rung_index] += row_rungs_ms[rung_index];
             }
         }
@@ -301,9 +301,61 @@ async fn accumulate_fold_query(
     Ok(sampled_rows)
 }
 
-/// One leaf's `[R2, R3, R4, R4a, R4b, R5]` (ms) for one row: the per-leaf
-/// substitution every rung folds. The whole-run, exact-iteration and scoped
-/// ladders all call this, so a rung means the same at every scope.
+/// The resource a leaf's limits divide by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LeafBound {
+    /// FLOPs at a tensor-core rate.
+    Compute,
+    /// HBM bytes at a memory rate.
+    Memory,
+    /// Bytes moved per GPU at a link rate (a communication leaf).
+    Network,
+}
+
+impl LeafBound {
+    pub(crate) fn wire_name(self) -> &'static str {
+        match self {
+            Self::Compute => "compute",
+            Self::Memory => "memory",
+            Self::Network => "network",
+        }
+    }
+}
+
+/// One leaf's per-rung times (ms) for one row: the per-leaf substitution every
+/// rung folds. The whole-run, exact-iteration and scoped ladders and the
+/// per-kernel gap payload all call [`leaf_limits`], so a rung means the same at
+/// every scope.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeafLimits {
+    pub(crate) bound: LeafBound,
+    /// R2: the predicted / observed time.
+    pub(crate) observed_ms: f64,
+    /// R3: at the config's best grid rate (locked: = observed).
+    pub(crate) per_config_best_ms: f64,
+    /// R4a: at the sustained rate (network: the burst rate; no sustained link
+    /// rate is measured).
+    pub(crate) sustained_ms: f64,
+    /// R4b: at the best measured (burst) rate.
+    pub(crate) achievable_ms: f64,
+    /// R5: at the GPU spec peak (network: one-way interconnect bandwidth).
+    pub(crate) hardware_ms: f64,
+}
+
+impl LeafLimits {
+    /// `[R2, R3, R4a, R4b, R5]`, the fold's order.
+    pub(crate) fn rungs(&self) -> [f64; FOLD_RUNGS] {
+        [
+            self.observed_ms,
+            self.per_config_best_ms,
+            self.sustained_ms,
+            self.achievable_ms,
+            self.hardware_ms,
+        ]
+    }
+}
+
+/// [`leaf_limits`] in the fold's rung order.
 pub(super) fn leaf_rungs_ms(
     fold_plan: &SectionFoldPlan,
     slot: usize,
@@ -312,7 +364,33 @@ pub(super) fn leaf_rungs_ms(
     leaf_bytes: f64,
     hardware_bandwidth_gbps: f64,
     lock_batch_size: bool,
-) -> [f64; 6] {
+) -> [f64; FOLD_RUNGS] {
+    leaf_limits(
+        fold_plan,
+        slot,
+        observed_time_ms,
+        leaf_flops,
+        leaf_bytes,
+        hardware_bandwidth_gbps,
+        lock_batch_size,
+    )
+    .rungs()
+}
+
+/// One leaf's limits. A communication leaf is limited like any other: its
+/// bytes (moved per GPU) at the plan's link rates for that slot. Unlocked
+/// analysis uses the bound class R3 chose from the config's large-grid peaks;
+/// locked analysis classifies the current point against the ridge
+/// (`hardware_bandwidth_gbps` is HBM, for that ridge).
+pub(crate) fn leaf_limits(
+    fold_plan: &SectionFoldPlan,
+    slot: usize,
+    observed_time_ms: f64,
+    leaf_flops: f64,
+    leaf_bytes: f64,
+    hardware_bandwidth_gbps: f64,
+    lock_batch_size: bool,
+) -> LeafLimits {
     let is_communication = fold_plan.is_communication_by_slot[slot];
     let uses_compute_throughput = if lock_batch_size {
         current_point_uses_compute_throughput(
@@ -334,60 +412,47 @@ pub(super) fn leaf_rungs_ms(
         fold_plan.grid_peak_tflops_by_slot[slot],
         fold_plan.grid_peak_gbps_by_slot[slot],
     );
-    // R4a, R4b and R5 reuse the basis R3 chose (or the locked
-    // current point): the same work at the sustained back-to-back
-    // GEMM / copy rate, at the best measured one, then at the spec
-    // peak. Each is bounded by the rung above it.
-    let sustained_limit_ms = if is_communication {
-        0.0
-    } else {
-        leaf_selected_throughput_ms(
-            per_config_best_ms,
-            leaf_flops,
-            leaf_bytes,
-            uses_compute_throughput,
-            fold_plan.sustained_peak_tflops_by_slot[slot],
-            fold_plan.sustained_peak_gbps_by_slot[slot],
-        )
-    };
-    let achievable_limit_ms = if is_communication {
-        0.0
-    } else {
-        leaf_selected_throughput_ms(
-            sustained_limit_ms,
-            leaf_flops,
-            leaf_bytes,
-            uses_compute_throughput,
-            fold_plan.achievable_peak_tflops_by_slot[slot],
-            fold_plan.achievable_peak_gbps_by_slot[slot],
-        )
-    };
-    let hardware_limit_ms = if is_communication {
-        0.0
-    } else {
-        leaf_selected_throughput_ms(
-            achievable_limit_ms,
-            leaf_flops,
-            leaf_bytes,
-            uses_compute_throughput,
-            fold_plan.hardware_peak_tflops_by_slot[slot],
-            hardware_bandwidth_gbps,
-        )
-    };
-    // R2 real, R3 per-config-best, R4 drop-comm, R4a sustained,
-    // R4b achievable peak, R5 hardware.
-    [
-        observed_time_ms,
+    // R4a, R4b and R5 reuse the basis R3 chose (or the locked current point):
+    // the same work at the sustained rate, at the best measured one, then at
+    // the spec peak. Each is bounded by the rung above it.
+    let sustained_ms = leaf_selected_throughput_ms(
         per_config_best_ms,
-        if is_communication {
-            0.0
+        leaf_flops,
+        leaf_bytes,
+        uses_compute_throughput,
+        fold_plan.sustained_peak_tflops_by_slot[slot],
+        fold_plan.sustained_peak_gbps_by_slot[slot],
+    );
+    let achievable_ms = leaf_selected_throughput_ms(
+        sustained_ms,
+        leaf_flops,
+        leaf_bytes,
+        uses_compute_throughput,
+        fold_plan.achievable_peak_tflops_by_slot[slot],
+        fold_plan.achievable_peak_gbps_by_slot[slot],
+    );
+    let hardware_ms = leaf_selected_throughput_ms(
+        achievable_ms,
+        leaf_flops,
+        leaf_bytes,
+        uses_compute_throughput,
+        fold_plan.hardware_peak_tflops_by_slot[slot],
+        fold_plan.hardware_peak_gbps_by_slot[slot],
+    );
+    LeafLimits {
+        bound: if is_communication {
+            LeafBound::Network
+        } else if uses_compute_throughput {
+            LeafBound::Compute
         } else {
-            per_config_best_ms
+            LeafBound::Memory
         },
-        sustained_limit_ms,
-        achievable_limit_ms,
-        hardware_limit_ms,
-    ]
+        observed_ms: observed_time_ms,
+        per_config_best_ms,
+        sustained_ms,
+        achievable_ms,
+        hardware_ms,
+    }
 }
 
 fn sql_string_literal(value: &str) -> String {

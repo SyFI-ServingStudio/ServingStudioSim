@@ -47,12 +47,15 @@ pub(crate) struct GridPeakCatalog {
 }
 
 impl GridPeakCatalog {
-    /// Locked-batch analysis has no R3 batching counterfactual, so it must not
-    /// launch the expensive kernel-query sidecar generator.
-    pub fn batch_locked() -> Self {
+    /// A catalog of the given `(kind, config, rates)` entries, for tests.
+    #[cfg(test)]
+    pub fn for_test(entries: &[(&str, Value, GridPeakRates)]) -> Self {
         Self {
-            rates_by_config_key: HashMap::new(),
-            source: "disabled: batch size locked".to_string(),
+            rates_by_config_key: entries
+                .iter()
+                .map(|(kind, config, rates)| (config_key(kind, config), *rates))
+                .collect(),
+            source: "test".to_string(),
         }
     }
 
@@ -66,6 +69,19 @@ impl GridPeakCatalog {
 
     pub fn is_empty(&self) -> bool {
         self.rates_by_config_key.is_empty()
+    }
+
+    /// The best grid bandwidth any queried config of `kind` reached (`0` = none):
+    /// a communication kind's best measured bus bandwidth on this GPU, its R4b
+    /// burst rate.
+    pub fn best_gbps_of_kind(&self, kind: &str) -> f64 {
+        let prefix = config_key(kind, &Value::Null);
+        let prefix = &prefix[..prefix.len() - "null".len()];
+        self.rates_by_config_key
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(_, rates)| rates.gbps)
+            .fold(0.0, f64::max)
     }
 }
 

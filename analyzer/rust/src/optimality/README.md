@@ -12,12 +12,17 @@ each successive gap is an attributable source of sub-optimality:
 | R1 Busy            | `Σ total_time × G`   | **idle** (scheduler gaps) |
 | R2 Balanced        | real times, rank `Max`→mean, stream `Parallel` kept | **imbalance** (DP/EP straggler) |
 | R3 per-config best | unlocked: selected grid-peak throughput; locked: R2 unchanged | **batching** |
-| R4 ignore network  | R3, comm leaves → 0  | **communication** |
-| R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained` | **kernel gap** |
-| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy | **power gap** (power-capped clocks) |
-| R5 hardware limit  | active regime's work unit / matching GPU-spec peak | **hardware gap** (best measured ↔ spec) |
+| R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained`; network: the R4b rate | **kernel gap** |
+| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s | **power gap** (power-capped clocks) |
+| R5 hardware limit  | active regime's work unit / matching GPU-spec peak; network: one-way interconnect (half the bidirectional `interconnect_bandwidth_gbps`) | **hardware gap** (best measured ↔ spec) |
 | R6 segmented necessary | sum of per-location semantic rooflines | **redundant work** |
 | R7 scope-fused necessary | fused semantic roofline within the allowed batch boundary | **fusion** |
+
+A communication leaf (`prepare::is_communication_kind`, the one list) is an
+ordinary leaf whose resource is the network: its bytes moved per GPU are divided
+by a link rate at every rung, and R6/R7 count it as unnecessary work (an ideal
+single device moves nothing). A kernel that fuses communication into compute
+stays a local leaf; its kind's DOC declares `fuses_communication`.
 
 Buckets telescope and sum exactly back to Real, drawn as a stacked bar at five
 levels — cluster / pool / worker / iteration (idle 0 by construction) / per-kernel.
@@ -104,7 +109,7 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   per-worker accumulators into named R0..R5 values and rolls them up; `levels_json`
   + `level_entry_json` + `rung_report_json` emit the level/report JSON.
 - `kernel.rs` — the kernel tier. Per-location bars (`kernel_levels_json`, single-leaf so
-  only batching/communication/kernel gap/power gap/hw), the report's `worst_batching`, and the
+  only batching/kernel gap/power gap/hw), the report's `worst_batching`, and the
   per-worker kernel rung ladders.
 - `ladder.rs` — typed kernel-ladder/work domain and the sole worker → pool →
   cluster reducer. It serializes at the publication boundary only. Unlocked parents
@@ -166,19 +171,17 @@ whole-run ladder for the subtree, all in GPU·seconds: `r0_measured` (the
 selected node's CostTree wall fold times its physical-GPU count, read from
 `run_meta.json` workers or a prediction's `prediction.meta.json` `gpu_count`),
 `r1_busy` (= R0: a subtree runs inside one iteration, so it holds no scheduler
-idle), then `r2_balanced`, `r3_per_config_best`, `r4_ignore_network`,
+idle), then `r2_balanced`, `r3_per_config_best`,
 `r4a_sustained_limit`, `r4b_achievable_limit` and `r5_hardware_limit`, which
 are the whole-run per-leaf substitution (`fold::leaf_rungs_ms`) folded from the
 selected node with the same `BalancedFold`, so a rung means the same at every
-scope. Communication leaves (`prepare::is_communication_kind`, the one list)
-count as zero from R4 down: R3 - R4 is the scope's communication and R5 is a
-network-free bound. Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
+scope, communication leaves included (limited by link rates). Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
 locked R3 = R2. `r6_segmented_necessary` and `r7_scope_fused_necessary` require
 an exact semantic location map plus a reconciling `model.work` label for every
 selected worker; a location map lists only non-communication leaves, so
 semantic selection skips communication. When they cannot be established they
 appear in `omitted_rungs` with the reason. `provenance.communication_leaves`
-lists the zeroed leaves, and `provenance.fused_communication_leaves` lists the
+lists the selected communication leaves, and `provenance.fused_communication_leaves` lists the
 selected leaves whose kind's DOC declares `fuses_communication` (a GEMM fused
 with an all-gather, a MoE layer that dispatches its own tokens): they stay local
 kernels, so their gap includes the network time they carry.
@@ -200,7 +203,8 @@ kernels, so their gap includes the network time they carry.
   operation: if any fitted point's algorithmic intensity reaches the GPU-spec
   ridge, the config uses only its peak TFLOP/s; otherwise it uses only peak GB/s.
 - `analyze run --lock-batch-size` disables that counterfactual (`R3 = R2`) and
-  skips grid-peak generation. R5 then classifies every observed leaf separately
+  skips grid-peak generation; it still reads a cached sidecar for each
+  communication kind's best bus bandwidth (its R4a/R4b rate). R5 then classifies every observed leaf separately
   from its current `FLOPs / bytes` versus the GPU ridge point. R6/R7 remain available,
   but they preserve fixed iteration boundaries rather than assuming global rebatching.
 - Unlocked output uses `optimality_report.json` and
@@ -211,5 +215,5 @@ kernels, so their gap includes the network time they carry.
   locked variant. Exact iteration requests carry the mode explicitly.
 - R4a, R4b and R5 use the active regime: unlocked analysis reuses the R3 grid
   classification; locked analysis uses the current-point classification. R4a is
-  `min(R4 leaf, work / sustained rate)`, R4b `min(R4a leaf, work / achievable rate)`
+  `min(R3 leaf, work / sustained rate)`, R4b `min(R4a leaf, work / achievable rate)`
   and R5 `min(R4b leaf, work / spec peak)`.

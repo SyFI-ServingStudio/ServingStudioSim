@@ -707,9 +707,10 @@ async def run_iter_breakdown(log_dir: Path, build_type: str = "debug") -> None:
 
 
 # What a timing prediction's reader needs and nothing more: the cost tree with
-# each node's time (`run_iter_breakdown`) and the kernels ranked by their share
-# of it (`kernel-time-share`). Milliseconds, against the ~1 s full analysis.
-ESSENTIAL_SUBJECTS = ("kernel-time-share",)
+# each node's time (`run_iter_breakdown`), the kernels ranked by their share
+# of it (`kernel-time-share`), and each leaf's distance to its sustained / burst /
+# hardware limits (`kernel-limits`).
+ESSENTIAL_SUBJECTS = ("kernel-time-share", "kernel-limits")
 
 
 async def run_essential_analysis(log_dir: Path, build_type: str = "debug") -> None:
