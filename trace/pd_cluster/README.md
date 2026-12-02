@@ -13,6 +13,9 @@ Every file carries an `accept_rate` column (the `speculative` tag), the GLM-5.3 
 
 ## AgentX (`agentx_{prefill-only,full}_c{128,256,512}.csv`)
 
+Published (2026-12-02): the 3 h `agentx_long_c{N}` traces (4x recycles), their `.requests.csv` / manifests and the stage-1 graph are in
+`hf://datasets/UW-SyFI/servingstudio-workload@a5622cfe02df30d194c9813435714f15076b288e/traces/agentx_pd/` (README + SHA256SUMS there).
+
 The `agentx` scenario of agentx-harness 1.0.7 (AIPerf) as `pp-impl/lanes/release/benchmarks/agentx.py` ran it:
 corpus `semianalysis_cc_traces_weka_062126_256k` (HF `semianalysisai/cc-traces-weka-062126-256k`, 393 traces,
 68,266 requests), `--random-seed 20260707`, closed loop with `--concurrency` lanes, `max_completion_tokens:1`.
