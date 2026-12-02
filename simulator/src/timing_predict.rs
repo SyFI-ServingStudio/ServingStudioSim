@@ -259,6 +259,7 @@ impl PredictGroup {
         let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|(_, append)| *append).sum();
         let decode_tokens = decode_kv_lens.len() as u32;
         let total_kv: u64 = decode_kv_lens.iter().map(|&k| u64::from(k)).sum();
+        let total_kv_len = u32::try_from(total_kv).context("decode KV sum overflows u32")?;
 
         Ok(ArchGroupInput {
             batch_tokens: prefill_tokens + decode_tokens,
@@ -266,7 +267,7 @@ impl PredictGroup {
             decode_tokens,
             prefill_chunk_pairs,
             decode_kv_lens,
-            total_kv_len: total_kv as u32,
+            total_kv_len,
         })
     }
 }
@@ -1238,6 +1239,16 @@ mod tests {
             average_decode_length: None,
         };
         assert!(explicit.into_arch_group(u32::MAX).is_err());
+    }
+
+    /// A group's KV sum past u32 is refused, not wrapped.
+    #[test]
+    fn decode_kv_sum_past_u32_is_refused() {
+        let err = group(r#"{"decode_count": 2, "average_decode_length": 4294967295}"#)
+            .into_arch_group(u32::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflows u32"), "got: {err}");
     }
 
     #[test]
