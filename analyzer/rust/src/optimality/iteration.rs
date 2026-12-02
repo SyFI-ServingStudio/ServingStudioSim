@@ -41,6 +41,8 @@ struct ExactIterationFold {
     folded_rows: u64,
     kernel_locations: Vec<prepare::KernelLocation>,
     gpu_spec: GpuSpec,
+    /// Inputs the fold fell back on.
+    caveats: Vec<String>,
 }
 
 /// Shared typed computation projected by the two exact-iteration resources.
@@ -48,7 +50,8 @@ struct ExactIterationFold {
 struct ExactIterationAnalysis {
     exact: ExactIterationFold,
     label: Option<floors::IterationLabel>,
-    label_caveats: Vec<String>,
+    /// The fold's caveats, then the label's.
+    caveats: Vec<String>,
     replication_factor: u32,
 }
 
@@ -115,7 +118,7 @@ async fn iteration_kernel_ladder_with_gpu(
         gpu_override,
     )
     .await?;
-    let mut caveats = analysis.label_caveats.clone();
+    let mut caveats = analysis.caveats.clone();
     let attribution = match analysis.label.as_ref() {
         Some(label) => {
             // Location maps belong to the checkout that produced this run.
@@ -272,7 +275,7 @@ async fn iteration_waterfall_with_gpu(
             "necessary_work_available": iteration_floor.is_some(),
             "necessary_work_replication_factor": analysis.replication_factor,
             "necessary_work_mode": if lock_batch_size { "batch_locked" } else { "replicated_large_batch" },
-            "caveats": analysis.label_caveats,
+            "caveats": analysis.caveats,
         },
     }))
 }
@@ -304,7 +307,8 @@ async fn analyze_exact_iteration(
     )
     .await?;
     let replication_factor = necessary_work_replication_factor(lock_batch_size);
-    let (label, label_caveats) = match floors::compute_iteration_label(
+    let mut caveats = exact.caveats.clone();
+    let label = match floors::compute_iteration_label(
         &context,
         log_dir,
         pool_tag,
@@ -314,18 +318,18 @@ async fn analyze_exact_iteration(
     )
     .await
     {
-        Ok(label) => (Some(label), Vec::new()),
-        Err(error) => (
-            None,
-            vec![format!(
+        Ok(label) => Some(label),
+        Err(error) => {
+            caveats.push(format!(
                 "exact iteration necessary work unavailable ({error:#})"
-            )],
-        ),
+            ));
+            None
+        }
     };
     Ok(ExactIterationAnalysis {
         exact,
         label,
-        label_caveats,
+        caveats,
         replication_factor,
     })
 }
@@ -378,6 +382,10 @@ async fn fold_exact_iteration(
     // sidecar `analyze run` wrote rather than spawning a profile.db query.
     let achievable_peaks = achievable::load_cached(log_dir, &gpu_name);
     let compute_dtypes = ComputeDtypeFields::for_repo(repo_root.as_deref());
+    let caveats: Vec<String> =
+        prepare::cross_node_communication_caveat(manifests_by_worker.values())
+            .into_iter()
+            .collect();
     let (kernel_locations, section_fold_plan_by_key) = prepare::build_section_fold_plans(
         &manifests_by_worker,
         &grid_peak_catalog,
@@ -434,5 +442,6 @@ async fn fold_exact_iteration(
         folded_rows,
         kernel_locations,
         gpu_spec,
+        caveats,
     })
 }

@@ -286,7 +286,8 @@ by kernel kind. Each case's `sections` gives, per section:
   the network, the burst rate), `burst_ms` (the best measured kernel of that
   kind of work: GEMM of the precision, large copy, or the collective's best
   bus bandwidth) and `hardware_ms` (the spec sheet: compute or HBM peak, or
-  the one-way interconnect). `unlocked` adds `per_config_best_ms`. Each value
+  the one-way interconnect; for a cross-node transfer, which the spec sheet
+  has no bandwidth for, the burst rate). `unlocked` adds `per_config_best_ms`. Each value
   is at most the one before it, and `ms / hardware_ms` is the leaf's gap to
   the hardware. Values carry four significant digits.
 
