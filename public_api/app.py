@@ -277,8 +277,9 @@ def create_app(
         request: Request,
         response: Response,
         preset: str = Query(description=PRESET_DOC),
+        # Range-checked by `predict`, so GET and POST refuse it alike (400).
         accepted_draft_fraction: float | None = Query(
-            None, ge=0, le=1, description=ACCEPTED_DRAFT_FRACTION_DOC
+            None, description=ACCEPTED_DRAFT_FRACTION_DOC
         ),
     ) -> Any:
         """``POST /predict`` with one case, spelled in the query string, and no

@@ -335,8 +335,8 @@ probability). Each case then has `speculative`: `draft_tokens` (the preset's),
 (the accepted drafts plus the token the step samples), and `decode_tpot_ms` =
 the case's time / `tokens_per_step` (null for a case with no decode). It
 assumes every decode request accepts that share, and the time is the whole
-batch's, so prefill rows in the case raise it. A member that does not draft
-answers 400 to the field.
+batch's, so prefill rows in the case raise it. A fraction outside 0 to 1, or
+the field on a member that does not draft, answers 400, by `GET` or `POST`.
 
 ```bash
 curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&max_model_len=131072&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \

@@ -786,8 +786,38 @@ def test_get_predict_passes_the_accepted_draft_fraction(
     assert answer.json()["request"]["accepted_draft_fraction"] == 0.8
     plain = client.get(f"{PREFIX}/predict", params=query)
     assert seen[-1] is None and "accepted_draft_fraction" not in plain.json()["request"]
-    bad = {**query, "accepted_draft_fraction": "2"}
-    assert client.get(f"{PREFIX}/predict", params=bad).status_code == 422
+
+
+def test_get_and_post_refuse_an_out_of_range_fraction_alike(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_one(*args, **kwargs):
+        raise AssertionError("the simulator ran")
+
+    monkeypatch.setattr(predict.launcher, "run_one", run_one)
+    index = _iter_index()
+    index.case_fields = {"speculative_iter": ITER_FIELDS}
+    for member in index.presets[PRESET].members:
+        member.predict = {"selector": "speculative_iter", "groups": 1, "query_width": 9}
+    client = TestClient(create_app(KernelLibrary(FixtureSources(db_path=db), index), tmp_path))
+    case = {"decode_count": "8", "average_decode_length": "1024"}
+    for fraction in (2, -0.1):
+        got = client.get(
+            f"{PREFIX}/predict",
+            params={"preset": PRESET, "tp_size": "1", **case, "accepted_draft_fraction": fraction},
+        )
+        posted = client.post(
+            f"{PREFIX}/predict",
+            json={
+                "preset": PRESET,
+                "params": {"tp_size": 1},
+                "cases": [{"groups": [{"decode_count": 8, "average_decode_length": 1024}]}],
+                "accepted_draft_fraction": fraction,
+            },
+        )
+        assert got.status_code == posted.status_code == 400
+        assert got.json() == posted.json()
+        assert "must be in [0, 1]" in got.json()["detail"]
 
 
 # One part of each growth: a compressed per-token part split over 4 GPUs, a
