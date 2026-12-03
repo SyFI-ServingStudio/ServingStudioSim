@@ -221,6 +221,10 @@ pub struct ErgoNeuronParallel {
     /// j111/j129/j133: per layer `a`, plus `b` per collective-bearing region)
     /// instead of per-collective rows.
     pub fused_coll: bool,
+    /// Prefill regions: layers per compiled region (0 = as `region_granularity`)
+    /// and the per-region launch / sync cost in series with the device.
+    pub prefill_block_layers: u32,
+    pub prefill_region_ms: f32,
     /// Global-layer CP prefill attention overhead over the per-stripe rows (j51).
     pub cp_prefill_overhead: f32,
     /// All-to-all time over an all-gather of the same per-rank bytes.
@@ -273,6 +277,8 @@ impl ErgoNeuronParallel {
             global_kv_bytes: 2,
             tp_strided: false,
             fused_coll: true,
+            prefill_block_layers: 0,
+            prefill_region_ms: 0.0,
             cp_prefill_overhead: 1.45,
             a2a_factor: 1.0,
             region_granularity: RegionGranularity::Layer,
@@ -1926,6 +1932,13 @@ impl ErgoNeuronCore {
     fn forward_launch(&self, f: usize, regions: &[(f32, u32)], decode_rows: u32) -> (f32, u32) {
         let p = &self.parallel;
         let fw = &self.forwards[f];
+        if fw.view == View::Prefill && p.prefill_block_layers > 0 {
+            // Prefill regions of `prefill_block_layers` layers (+ embed, head,
+            // combine), each paying `prefill_region_ms` of launch / sync / skew in
+            // series with its device time (fitted on the engine, j143 / j169).
+            let n = fw.layer_count().div_ceil(p.prefill_block_layers) + 3;
+            return (n as f32 * p.prefill_region_ms + p.forward_overhead_ms, n);
+        }
         let h = p.region_host_ms;
         let gap = p.region_gap_ms;
         let layer_regions = match p.region_granularity {

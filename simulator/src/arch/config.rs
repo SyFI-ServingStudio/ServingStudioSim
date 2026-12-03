@@ -441,6 +441,13 @@ pub struct ErgoNeuronSpec {
     #[serde(default = "default_glm53_neuron_true")]
     #[param(default = true, cache_key)]
     pub fused_coll: bool,
+    /// Prefill layers per region (0 = region_granularity) and per-region cost (ms).
+    #[serde(default)]
+    #[param(default = 0, cache_key)]
+    pub prefill_block_layers: u32,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub prefill_region_ms: f64,
     /// Global CP prefill attention overhead (j51 KV-parallel: 1.45).
     #[serde(default = "default_ergo_cp_prefill_overhead")]
     #[param(default = 1.45)]
