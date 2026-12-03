@@ -437,6 +437,10 @@ pub struct ErgoNeuronSpec {
     #[serde(default)]
     #[param(default = false, cache_key)]
     pub tp_strided: bool,
+    /// Decode collectives by the fused-in-region model (j111/j129/j133).
+    #[serde(default = "default_glm53_neuron_true")]
+    #[param(default = true, cache_key)]
+    pub fused_coll: bool,
     /// Global CP prefill attention overhead (j51 KV-parallel: 1.45).
     #[serde(default = "default_ergo_cp_prefill_overhead")]
     #[param(default = 1.45)]

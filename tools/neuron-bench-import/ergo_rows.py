@@ -134,10 +134,11 @@ PROJ_C0 = {tq: DEC_C0[tq] - CP_PARTIAL_C for tq in DEC_C0}
 MOE_CALL, MOE_ITEM_DEC, MOE_ITEM_128 = 0.016, 0.143, 0.158  # j14 decode, j17 prefill tiles
 # per expert-TP width I_l: (t_call, t_item <= 32 rows, t_item 128-row tile) ms (INTERFACES j14/j17; 128-row tiles
 # measured at 4096 and 1024, others scaled by I_l with the 1024 point's overhead)
-MOE_ITEMS = {4096: (0.070, 0.155, 0.174),  # decode ~70 us base + 155 us/item; prefill 166-182 us/128-row item (j74)
+MOE_ITEMS = {4096: (0.070, 0.1455, 0.174),  # j106: 142-149 us per active expert (q-blocked down)
+              # decode ~70 us base + 155 us/item; prefill 166-182 us/128-row item (j74)
              2048: (0.075, 0.082, 0.105), 1024: (0.075, 0.056, 0.066),  # j84: ETP base 40-110 us
             
-             512: (0.075, 0.040, 0.045),  # j84: 38-42 us/item at I_l 512
+             512: (0.045, 0.037, 0.045),  # j106: 37 us/item + ~45 us fixed per layer in one region
              256: (0.018, 0.0213, 0.026), 64: (0.020, 0.0184, 0.020)}
 # BF16 shard calls (j17, T <= 32): I_l 128 -> 48 us, 512 -> 69 us, 2048 -> 166 us
 BF16_SMALL = {128: 0.048, 512: 0.069, 2048: 0.166}

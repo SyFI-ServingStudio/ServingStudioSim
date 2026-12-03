@@ -217,6 +217,10 @@ pub struct ErgoNeuronParallel {
     /// TP group one core per chip (stride 4) with CP on chip pairs (the only
     /// TP8 x CP8 map that loads, j85); false = TP on consecutive cores.
     pub tp_strided: bool,
+    /// Decode collectives priced by the fused-in-region model (ergo-trn2
+    /// j111/j129/j133: per layer `a`, plus `b` per collective-bearing region)
+    /// instead of per-collective rows.
+    pub fused_coll: bool,
     /// Global-layer CP prefill attention overhead over the per-stripe rows (j51).
     pub cp_prefill_overhead: f32,
     /// All-to-all time over an all-gather of the same per-rank bytes.
@@ -268,6 +272,7 @@ impl ErgoNeuronParallel {
             moe_combine_a2a: true,
             global_kv_bytes: 2,
             tp_strided: false,
+            fused_coll: true,
             cp_prefill_overhead: 1.45,
             a2a_factor: 1.0,
             region_granularity: RegionGranularity::Layer,
@@ -382,6 +387,18 @@ impl ErgoNeuronParallel {
     pub fn kv_heads_local(&self, m: &ErgoModelCfg) -> u32 {
         (m.num_kv_heads / self.attn_tp).max(1)
     }
+}
+
+/// Fused-in-region decode collective model (j111/j129/j133 fits `a + b / L`,
+/// ms): per-layer `a` and per-region `b` for local attention, global attention
+/// (CP4 + TP16) and MoE, at decode rows per group `rows` (B 1 -> B 8 linear).
+pub fn fused_coll_ab(rows: u32, moe_tp: u32) -> ((f32, f32), (f32, f32), (f32, f32)) {
+    let t = ((rows.max(1) as f32 - 1.0) / 7.0).min(1.0);
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let local = (lerp(0.12, 0.0), lerp(0.25, 1.2));
+    let global = (lerp(0.27, 0.31), lerp(3.3, 1.1));
+    let moe = if moe_tp > 1 { (0.0, 3.5) } else { (0.28, 1.5) };
+    (local, global, moe)
 }
 
 /// Log-log interpolation over measured (bytes, ms) points; flat below,
@@ -1666,6 +1683,41 @@ impl ErgoNeuronCore {
         };
         let gathered = shape.gathered();
         let world = Some(k.ag_world.clone());
+        if p.fused_coll
+            && self.forwards[plan.forward].view == View::Decode
+            && matches!(plan.region, Region::Layer(_))
+            && matches!(
+                plan.op,
+                Op::AgTp
+                    | Op::RsTp
+                    | Op::AgCp
+                    | Op::RsCp
+                    | Op::AgWorld
+                    | Op::RsWorld
+                    | Op::A2aCombine
+                    | Op::A2aDispatch
+                    | Op::EtpReduce
+                    | Op::FfnAgTp
+                    | Op::FfnRsTp
+            )
+        {
+            let rows = shape.groups.iter().map(|g| g.decode_reqs).max().unwrap_or(0);
+            let mut x = LeafMetrics::ZERO;
+            if rows > 0 {
+                let (local, global, moe) = fused_coll_ab(rows, p.moe_tp);
+                let Region::Layer(gi) = plan.region else { unreachable!() };
+                let (mixer, _, _) = self.forwards[plan.forward].layers[gi];
+                x.m.time_ms = match plan.op {
+                    Op::RsTp => match mixer {
+                        Mixer::Local => local.0,
+                        Mixer::Global => global.0,
+                    },
+                    Op::RsWorld => moe.0,
+                    _ => 0.0,
+                } * comm_scale(rows);
+            }
+            return (x, None);
+        }
         let qh = u64::from(m.num_heads / tp);
         let kvh = u64::from(p.kv_heads_local(m));
         let hd = u64::from(m.head_dim);
@@ -1871,7 +1923,7 @@ impl ErgoNeuronCore {
         (worst, input)
     }
 
-    fn forward_launch(&self, f: usize, regions: &[(f32, u32)]) -> (f32, u32) {
+    fn forward_launch(&self, f: usize, regions: &[(f32, u32)], decode_rows: u32) -> (f32, u32) {
         let p = &self.parallel;
         let fw = &self.forwards[f];
         let h = p.region_host_ms;
@@ -1890,7 +1942,32 @@ impl ErgoNeuronCore {
             RegionGranularity::Block => (device + n_regions as f32 * gap).max(n_regions as f32 * h),
         };
         let host = n_regions as f32 * h + p.forward_overhead_ms;
-        ((floored - device) + (host - floored).max(0.0), n_regions)
+        // Fused decode collectives: `b` once per collective-bearing region (the
+        // region's largest `b` among its layer kinds).
+        let mut skew = 0.0;
+        if p.fused_coll && fw.view == View::Decode && decode_rows > 0 {
+            let (local, global, moe) = fused_coll_ab(decode_rows, p.moe_tp);
+            skew = match p.region_granularity {
+                RegionGranularity::Layer => fw
+                    .layers
+                    .iter()
+                    .map(|&(mx, _, n)| {
+                        let a = if mx == Mixer::Global { global.1 } else { local.1 };
+                        n as f32 * a.max(moe.1)
+                    })
+                    .sum(),
+                RegionGranularity::Block => {
+                    let has_global = fw.layers.iter().any(|l| l.0 == Mixer::Global);
+                    let bmax = if has_global && p.block_layers >= 4 {
+                        global.1.max(moe.1)
+                    } else {
+                        local.1.max(moe.1)
+                    };
+                    layer_regions as f32 * bmax
+                }
+            };
+        }
+        ((floored - device) + (host - floored).max(0.0) + skew, n_regions)
     }
 
     fn eval(
@@ -1933,7 +2010,13 @@ impl ErgoNeuronCore {
                     regions.push((rd[fw.layers.len() + 2], 1));
                     let (t, n) = if runs {
                         any = true;
-                        self.forward_launch(f, &regions)
+                        let rows = shapes[view_index(fw.view)]
+                            .groups
+                            .iter()
+                            .map(|g| g.decode_reqs)
+                            .max()
+                            .unwrap_or(0);
+                        self.forward_launch(f, &regions, rows)
                     } else {
                         (0.0, 0)
                     };
