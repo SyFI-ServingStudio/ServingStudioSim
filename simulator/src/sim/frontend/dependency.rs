@@ -4,8 +4,9 @@
 //! edges between sessions (req-frontend's `RequestDependency` documents the
 //! columns): a round can *spawn* a child session when it completes, and any
 //! round can *depend on* other rounds completing before it is released. This
-//! module resolves those edges from source ids to dense row indices once, at
-//! load, and checks the cross-row facts a single row cannot: every referenced
+//! module resolves those edges from source ids to dense row indices once, when
+//! a trace is parsed (the result is encoded into the [`super::graph`] that the
+//! trace cache stores and replay reads), and checks the cross-row facts a single row cannot: every referenced
 //! id exists, a spawn names an earlier row of another session, a top-level
 //! session head declares no `depends_on` (it is released by arrival and
 //! capacity, not by completions), and the whole graph is acyclic, so no round

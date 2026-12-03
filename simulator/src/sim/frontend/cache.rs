@@ -4,17 +4,19 @@
 //! PD trace (9.9M rows) takes ~23 s and ~6 GB peak per process, every run, and
 //! a sweep repeats it in every process at once. What that parse produces
 //! depends only on the trace files and the declared input schema, never on the
-//! run (arrival schedule, capacity, dependency resolution and replay are
-//! applied on top at every load), so it is written once to a compact binary
+//! run (arrival schedule, capacity and replay are applied on top at every
+//! load), so it is written once to a compact binary
 //! file and every later run maps it instead.
 //!
 //! **What is cached**: per row, everything [`ScheduledRequest`] holds (release,
 //! SLO, priority, text definition, declared dependency) as one fixed-size
 //! little-endian record; the source request and session ids as string tables;
-//! the distinct accept-rate profiles; the declared dependency edges. The file
-//! is memory-mapped read-only, so concurrent runs share one copy in the page
-//! cache, and a row is decoded into its [`ScheduledRequest`] only when replay
-//! releases it. Only this module reads or writes the layout; the frontend sees
+//! the distinct accept-rate profiles; the declared dependency edges; and the
+//! trace's resolved release topology ([`super::graph`]: session chains, spawn
+//! and `depends_on` edges, tree roots). The file is memory-mapped read-only, so
+//! concurrent runs share one copy in the page cache, a row is decoded into its
+//! [`ScheduledRequest`] only when replay releases it, and replay reads release
+//! facts and edges from the mapping: a cached load allocates nothing per row. Only this module reads or writes the layout; the frontend sees
 //! [`CachedTrace`]'s accessors.
 //!
 //! **Staleness cannot be forgotten**: the key holds [`FORMAT_VERSION`] *and*
@@ -64,12 +66,14 @@ use crate::common::{
 
 /// Version of the encoding below. Part of the key, beside
 /// [`layout_fingerprint`], which changes by itself when the code does.
-pub(super) const FORMAT_VERSION: u32 = 1;
+pub(super) const FORMAT_VERSION: u32 = 2;
 
 /// Every source file that decides what a cached row holds or decodes to.
 const FINGERPRINT_SOURCES: &[&str] = &[
     include_str!("cache.rs"),
     include_str!("arrival.rs"),
+    include_str!("dependency.rs"),
+    include_str!("graph.rs"),
     include_str!("schema.rs"),
     include_str!("pinned_prefix.rs"),
     include_str!("../../common/time.rs"),
@@ -100,7 +104,7 @@ pub(super) fn layout_fingerprint() -> u64 {
 }
 
 const MAGIC: &[u8; 8] = b"VSTRACE\0";
-const HEADER_BYTES: usize = 80;
+const HEADER_BYTES: usize = 88;
 const ROW_BYTES: usize = 88;
 const NONE: u32 = u32::MAX;
 
@@ -232,6 +236,7 @@ pub(super) fn write(
     key: &str,
     rows: &[ScheduledRequest<TextGenerationDefinition>],
     ids: &SourceIdentities,
+    graph: &[u8],
 ) -> Result<()> {
     let mut profiles = ProfileTable::default();
     let mut deps = Blob::default();
@@ -322,6 +327,9 @@ pub(super) fn write(
     profiles.write(&mut out);
     let off_deps = out.len();
     deps.write(&mut out);
+    let off_graph = out.len();
+    out.extend_from_slice(graph);
+    pad8(&mut out);
     let total = out.len();
 
     out[0..8].copy_from_slice(MAGIC);
@@ -336,6 +344,7 @@ pub(super) fn write(
         off_profiles as u64,
         off_deps as u64,
         total as u64,
+        off_graph as u64,
     ];
     for (slot, value) in header.iter().enumerate() {
         out[16 + 8 * slot..24 + 8 * slot].copy_from_slice(&value.to_le_bytes());
@@ -561,6 +570,9 @@ pub(crate) struct CachedTrace {
     dep_offsets: usize,
     dep_bytes: usize,
     has_deps: bool,
+    /// The release topology section ([`super::graph`]): `off_graph..total`.
+    off_graph: usize,
+    graph_len: usize,
 }
 
 impl CachedTrace {
@@ -592,8 +604,14 @@ impl CachedTrace {
         }
         let header = |slot: usize| u64_at(bytes, 16 + 8 * slot) as usize;
         let (rows, has_deps, off_rows) = (header(0), header(1) != 0, header(2));
-        let (off_requests, off_sessions, off_profiles, off_deps, total) =
-            (header(3), header(4), header(5), header(6), header(7));
+        let (off_requests, off_sessions, off_profiles, off_deps, total, off_graph) = (
+            header(3),
+            header(4),
+            header(5),
+            header(6),
+            header(7),
+            header(8),
+        );
         if total != bytes.len() {
             return Ok(None);
         }
@@ -604,7 +622,8 @@ impl CachedTrace {
             && off_requests < off_sessions
             && off_sessions < off_profiles
             && off_profiles < off_deps
-            && off_deps + 8 <= total;
+            && off_deps + 8 <= off_graph
+            && off_graph <= total;
         ensure!(
             ordered,
             "trace cache {}: sections out of order",
@@ -657,6 +676,8 @@ impl CachedTrace {
             dep_offsets,
             dep_bytes,
             has_deps,
+            off_graph,
+            graph_len: total - off_graph,
             map,
         };
         if let Err(problem) = trace.validate() {
@@ -673,8 +694,14 @@ impl CachedTrace {
         self.rows
     }
 
-    pub(super) fn has_dependencies(&self) -> bool {
-        self.has_deps
+    /// The whole mapping.
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.map
+    }
+
+    /// The trace's release topology, read from the mapping.
+    pub(super) fn release_graph(this: &Arc<Self>) -> super::graph::ReleaseGraph {
+        super::graph::ReleaseGraph::mapped(Arc::clone(this), this.off_graph, this.graph_len)
     }
 
     fn record(&self, index: usize) -> &[u8] {
@@ -841,6 +868,10 @@ impl CachedTrace {
                 return Err(format!("dependency entry {index} is malformed"));
             }
         }
+        super::graph::check(
+            &map[self.off_graph..self.off_graph + self.graph_len],
+            self.rows,
+        )?;
         for index in 0..self.rows {
             let r = self.record(index);
             let (profile, dependency, flags) = (u32_at(r, 72), u32_at(r, 76), u32_at(r, 80));
@@ -1020,7 +1051,14 @@ mod tests {
                 super::super::parse_rows::<TextGenerationDefinition>(&files, &schema).unwrap();
             let key = key(&files, &schema).unwrap();
             let cache = path_for(&files, &key, None);
-            write(&cache, &key, &rows, &ids).unwrap();
+            write(
+                &cache,
+                &key,
+                &rows,
+                &ids,
+                &super::super::release_graph(&rows, &ids).unwrap(),
+            )
+            .unwrap();
             let cached = CachedTrace::open(&cache, &key)
                 .unwrap()
                 .expect("fresh cache");
@@ -1038,7 +1076,7 @@ mod tests {
                 assert_eq!(cached.session_source_id(index), id);
             }
             assert_eq!(
-                cached.has_dependencies(),
+                CachedTrace::release_graph(&cached).has_edges(),
                 rows.iter().any(|row| row.dependency.is_some())
             );
         }
@@ -1127,7 +1165,14 @@ mod tests {
             super::super::parse_rows::<TextGenerationDefinition>(&files, &schema_).unwrap();
         let key_ = key(&files, &schema_).unwrap();
         let cache = path_for(&files, &key_, None);
-        write(&cache, &key_, &rows, &ids).unwrap();
+        write(
+            &cache,
+            &key_,
+            &rows,
+            &ids,
+            &super::super::release_graph(&rows, &ids).unwrap(),
+        )
+        .unwrap();
         // Another schema keys another file.
         let other = schema(
             InputFileFormat::TextGenerationSessionExecutionV2,
@@ -1171,38 +1216,25 @@ mod tests {
                     parsed.source_identities.request_source_id(id)
                 );
             }
-            assert_eq!(reader.releases, parsed.releases);
+            for index in 0..n {
+                assert_eq!(reader.releases.get(index), parsed.releases.get(index));
+            }
             for session in 0..parsed.source_identities.session_source_ids().len() as u32 {
                 assert_eq!(
                     reader.source_identities.session_source_id(session),
                     parsed.source_identities.session_source_id(session)
                 );
             }
-            // Resolved edges, from each load's own declared dependencies and ids.
+            // The release topology the cache maps is the one the parse builds.
             let cached = reader.cached.as_ref().unwrap();
-            let declared_cached: Vec<_> = (0..n).map(|i| cached.declared_dependency(i)).collect();
-            let ids_cached: Vec<&str> = (0..n).map(|i| cached.request_source_id(i)).collect();
-            let rows = parsed.scheduled_requests.parsed();
-            let declared_parsed: Vec<_> = rows.iter().map(|row| row.dependency.clone()).collect();
-            let ids_parsed: Vec<&str> = parsed
-                .source_identities
-                .request_source_ids()
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let graph = super::super::release_graph(
+                parsed.scheduled_requests.parsed(),
+                &parsed.source_identities,
+            )
+            .unwrap();
             assert_eq!(
-                super::super::dependency::ReleaseDependencies::resolve(
-                    &reader.releases,
-                    &declared_cached,
-                    &ids_cached
-                )
-                .unwrap(),
-                super::super::dependency::ReleaseDependencies::resolve(
-                    &parsed.releases,
-                    &declared_parsed,
-                    &ids_parsed
-                )
-                .unwrap(),
+                &cached.bytes()[cached.off_graph..cached.off_graph + cached.graph_len],
+                &graph[..],
                 "{}",
                 path.display()
             );
@@ -1293,7 +1325,14 @@ mod tests {
         let (rows, ids) =
             super::super::parse_rows::<TextGenerationDefinition>(&files, &schema).unwrap();
         let cache = path_for(&files, &key_, None);
-        write(&cache, &key_, &rows, &ids).unwrap();
+        write(
+            &cache,
+            &key_,
+            &rows,
+            &ids,
+            &super::super::release_graph(&rows, &ids).unwrap(),
+        )
+        .unwrap();
         // A cache left by an older layout of the same trace.
         let old = path_for(&files, "an older key", None);
         std::fs::copy(&cache, &old).unwrap();

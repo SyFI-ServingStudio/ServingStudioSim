@@ -9,6 +9,7 @@
 mod arrival;
 mod cache;
 mod dependency;
+mod graph;
 mod pinned_prefix;
 mod release;
 mod schema;
@@ -23,6 +24,7 @@ use crate::common::{
     RequestDefinition, RequestId, SpeechGenerationDefinition, TextGenerationDefinition, Time,
     VideoGenerationDefinition, VideoTextGenerationDefinition,
 };
+use graph::{ReleaseGraph, Releases};
 use release::{ReplayScheduler, SessionDependency};
 use schema::TraceDefinition;
 
@@ -90,7 +92,9 @@ pub struct TraceFrontend<Definition: RequestDefinition = TextGenerationDefinitio
     /// The mapping behind cached rows, for the text-only checks that read
     /// records without decoding them.
     cached: Option<std::sync::Arc<cache::CachedTrace>>,
-    releases: Vec<ReleaseMetadata>,
+    /// Every row's release facts: owned when parsed, decoded from the mapping
+    /// on each read when cached (no per-row copy).
+    releases: graph::Releases,
     emitted: usize,
     completed: u64,
     replay_scheduler: ReplayScheduler,
@@ -396,14 +400,37 @@ fn load_typed<Definition: TraceDefinition>(
     capacity: CapacityLimit,
 ) -> Result<TraceFrontend<Definition>> {
     let (scheduled_requests, source_identities) = parse_rows(files, input_file_schema)?;
-    assemble(
-        Rows::Parsed(scheduled_requests),
-        None,
+    let graph = release_graph(&scheduled_requests, &source_identities)?;
+    assemble_parsed(
+        scheduled_requests,
+        ReleaseGraph::owned(graph),
         source_identities,
         input_file_schema,
         arrival,
         capacity,
     )
+}
+
+/// Resolve the parsed rows' dependency edges and encode their release
+/// topology ([`graph`]): run-independent, so a cached trace stores it.
+fn release_graph<Definition: RequestDefinition>(
+    rows: &[ScheduledRequest<Definition>],
+    source_identities: &schema::SourceIdentities,
+) -> Result<Vec<u8>> {
+    let releases = rows
+        .iter()
+        .map(|request| request.release)
+        .collect::<Vec<_>>();
+    let declared = rows
+        .iter()
+        .map(|request| request.dependency.clone())
+        .collect::<Vec<_>>();
+    let ids = source_identities
+        .request_source_ids()
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    graph::build(&releases, &declared, &ids)
 }
 
 /// Parse and validate every row of `files`: the run-independent part of a
@@ -435,64 +462,49 @@ fn parse_rows<Definition: TraceDefinition>(
     Ok((scheduled_requests, source_identities))
 }
 
-/// Resolve the rows' dependencies and set up replay: the run-dependent part.
-fn assemble<Definition: RequestDefinition>(
-    scheduled_requests: Rows<Definition>,
-    cached: Option<std::sync::Arc<cache::CachedTrace>>,
+/// Set up replay of parsed rows over their release topology.
+fn assemble_parsed<Definition: RequestDefinition>(
+    rows: Vec<ScheduledRequest<Definition>>,
+    graph: ReleaseGraph,
     source_identities: schema::SourceIdentities,
     input_file_schema: &InputFileSchema,
     arrival: ArrivalSchedule,
     capacity: CapacityLimit,
 ) -> Result<TraceFrontend<Definition>> {
-    let (releases, dependencies) = match (&scheduled_requests, &cached) {
-        (Rows::Parsed(rows), _) => {
-            let releases = rows
-                .iter()
-                .map(|request| request.release)
-                .collect::<Vec<_>>();
-            let dependencies = if rows.iter().any(|request| request.dependency.is_some()) {
-                let declared = rows
-                    .iter()
-                    .map(|request| request.dependency.clone())
-                    .collect::<Vec<_>>();
-                let ids = source_identities
-                    .request_source_ids()
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
-                dependency::ReleaseDependencies::resolve(&releases, &declared, &ids)?
-            } else {
-                None
-            };
-            (releases, dependencies)
-        }
-        (Rows::Cached(_), Some(cached)) => {
-            let releases = (0..cached.len())
-                .map(|index| cached.release(index))
-                .collect::<Vec<_>>();
-            let dependencies = if cached.has_dependencies() {
-                let declared = (0..cached.len())
-                    .map(|index| cached.declared_dependency(index))
-                    .collect::<Vec<_>>();
-                let ids = (0..cached.len())
-                    .map(|index| cached.request_source_id(index))
-                    .collect::<Vec<_>>();
-                dependency::ReleaseDependencies::resolve(&releases, &declared, &ids)?
-            } else {
-                None
-            };
-            (releases, dependencies)
-        }
-        (Rows::Cached(_), None) => unreachable!("cached rows come with their mapping"),
-    };
+    let releases = Releases::Owned(rows.iter().map(|request| request.release).collect());
+    Ok(assemble(
+        Rows::Parsed(rows),
+        None,
+        releases,
+        graph,
+        source_identities,
+        input_file_schema,
+        arrival,
+        capacity,
+    ))
+}
+
+/// Set up replay: the run-dependent part. Everything per row (`rows`,
+/// `releases`, `graph`) is either the parse's own or read from the mapped
+/// cache, so a cached load allocates nothing per row.
+#[allow(clippy::too_many_arguments)]
+fn assemble<Definition: RequestDefinition>(
+    scheduled_requests: Rows<Definition>,
+    cached: Option<std::sync::Arc<cache::CachedTrace>>,
+    releases: Releases,
+    graph: ReleaseGraph,
+    source_identities: schema::SourceIdentities,
+    input_file_schema: &InputFileSchema,
+    arrival: ArrivalSchedule,
+    capacity: CapacityLimit,
+) -> TraceFrontend<Definition> {
     let replay_scheduler = ReplayScheduler::new(
         arrival,
         capacity,
         SessionDependency::of(input_file_schema),
-        &releases,
-        dependencies,
+        graph,
     );
-    Ok(TraceFrontend {
+    TraceFrontend {
         scheduled_requests,
         cached,
         releases,
@@ -500,7 +512,7 @@ fn assemble<Definition: RequestDefinition>(
         completed: 0,
         replay_scheduler,
         source_identities,
-    })
+    }
 }
 
 /// Write the trace cache of `files` read under `input_file_schema` (unless a
@@ -589,14 +601,17 @@ fn load_text(
             );
             let identities = schema::SourceIdentities::from_cache(std::sync::Arc::clone(&cached));
             let rows: std::sync::Arc<dyn LazyRows<TextGenerationDefinition>> = cached.clone();
-            return assemble(
+            let graph = cache::CachedTrace::release_graph(&cached);
+            return Ok(assemble(
                 Rows::Cached(rows),
-                Some(cached),
+                Some(std::sync::Arc::clone(&cached)),
+                Releases::Cached(cached),
+                graph,
                 identities,
                 input_file_schema,
                 arrival,
                 capacity,
-            );
+            ));
         }
         Ok(None) => {}
         Err(error) => tracing::warn!(
@@ -605,8 +620,9 @@ fn load_text(
         ),
     }
     let (rows, identities) = parse_rows::<TextGenerationDefinition>(files, input_file_schema)?;
+    let graph = release_graph(&rows, &identities)?;
     let parsed = started.elapsed().as_secs_f64();
-    match cache::write(&path, &key, &rows, &identities) {
+    match cache::write(&path, &key, &rows, &identities, &graph) {
         Ok(()) => tracing::info!(
             "trace: {} rows parsed in {parsed:.2}s, cache written to {} in {:.2}s",
             rows.len(),
@@ -618,9 +634,9 @@ fn load_text(
             rows.len()
         ),
     }
-    assemble(
-        Rows::Parsed(rows),
-        None,
+    assemble_parsed(
+        rows,
+        ReleaseGraph::owned(graph),
         identities,
         input_file_schema,
         arrival,
