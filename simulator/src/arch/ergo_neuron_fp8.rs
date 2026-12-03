@@ -384,6 +384,56 @@ impl ErgoNeuronParallel {
     }
 }
 
+/// Log-log interpolation over measured (bytes, ms) points; flat below,
+/// linear in bytes above.
+fn interp_ms(pts: &[(f64, f64)], bytes: u64) -> f32 {
+    let b = (bytes as f64).max(1.0);
+    let (x0, y0) = pts[0];
+    if b <= x0 {
+        return y0 as f32;
+    }
+    let (xl, yl) = pts[pts.len() - 1];
+    if b >= xl {
+        return (yl * b / xl) as f32;
+    }
+    for w in pts.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if b <= x1 {
+            let f = (b.ln() - x0.ln()) / (x1.ln() - x0.ln());
+            return (y0.ln() + f * (y1.ln() - y0.ln())).exp() as f32;
+        }
+    }
+    yl as f32
+}
+
+/// World-64 all-gather by per-rank shard bytes (ergo-trn2 j86, engine path).
+pub fn ag_world_ms(shard: u64) -> f32 {
+    interp_ms(
+        &[
+            (16_384.0, 0.0389),
+            (65_536.0, 0.0389),
+            (262_144.0, 0.051),
+            (1_048_576.0, 0.355),
+            (4_194_304.0, 0.833),
+        ],
+        shard,
+    )
+}
+
+/// World-64 reduce-scatter by per-rank input bytes (j86).
+pub fn rs_world_ms(bytes: u64) -> f32 {
+    interp_ms(
+        &[
+            (1_048_576.0, 0.0767),
+            (4_194_304.0, 0.108),
+            (16_777_216.0, 0.370),
+            (67_108_864.0, 0.529),
+            (268_435_456.0, 1.517),
+        ],
+        bytes,
+    )
+}
+
 /// World-64 all-to-all device time by per-rank input bytes (ergo-trn2 j85:
 /// 37.2 us at 64 KB, 40.4 at 512 KB, 195 at 4 MB, 762 at 16 MB), log-log
 /// interpolated, linear in bytes past the ends.
@@ -1734,7 +1784,11 @@ impl ErgoNeuronCore {
                     .map(|g| g.rows().div_ceil(tp))
                     .max()
                     .unwrap_or(0);
-                take(comm_eval(&world, u64::from(own) * row_bytes, gathered, &mut note));
+                let mut x = comm_eval(&world, u64::from(own) * row_bytes, gathered, &mut note);
+                if p.world == 64 && own > 0 {
+                    x.m.time_ms = ag_world_ms(u64::from(own) * row_bytes) * comm_scale(gathered);
+                }
+                take(x);
             }
             Op::Ffn(ffn) => {
                 let (r, n) = match ffn {
@@ -1753,12 +1807,12 @@ impl ErgoNeuronCore {
                 }
             }
             Op::RsWorld => {
-                take(comm_eval(
-                    &Some(k.rs_world.clone()),
-                    u64::from(gathered) * row_bytes,
-                    gathered,
-                    &mut note,
-                ));
+                let bytes = u64::from(gathered) * row_bytes;
+                let mut x = comm_eval(&Some(k.rs_world.clone()), bytes, gathered, &mut note);
+                if p.world == 64 && bytes > 0 {
+                    x.m.time_ms = rs_world_ms(bytes) * comm_scale(gathered);
+                }
+                take(x);
             }
             Op::A2aCombine if p.moe_dispatch == MoeDispatch::AllGather => {
                 // Per-route bf16 outputs of this rank's experts back to the owners.
