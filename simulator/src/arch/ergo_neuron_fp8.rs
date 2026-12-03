@@ -369,7 +369,9 @@ impl ErgoNeuronParallel {
             self.context_buckets.windows(2).all(|w| w[0] < w[1]),
             "context_buckets must be ascending"
         );
-        for &b in self.prefill_buckets.iter().chain(&self.decode_buckets) {
+        // Decode rows need not be sequence-parallel over TP (the engine all-reduces
+        // small decode batches); prefill buckets must split over the TP group.
+        for &b in self.prefill_buckets.iter() {
             ensure!(
                 b % self.attn_tp == 0,
                 "bucket {b} is not a multiple of attn_tp {} (sequence-parallel rows)",
@@ -1542,7 +1544,8 @@ impl ErgoNeuronCore {
                     decode_reqs: b,
                     chunks: Vec::new(),
                     context: if p.context_buckets.is_empty() { ctx } else { self.ctx_bucket(ctx) },
-                    real_decode: real.div_ceil(dp as u32),
+                    // real rows of one CP set (the cp groups a global layer gathers)
+                    real_decode: real.div_ceil((dp as u32 / p.global_cp).max(1)),
                     max_kv: target.iter().map(|g| g.decode_max_kv).max().unwrap_or(0),
                     mean_kv: mean(sum, real),
                 };
@@ -1558,7 +1561,7 @@ impl ErgoNeuronCore {
                         decode_reqs: b,
                         chunks: Vec::new(),
                         context: if p.context_buckets.is_empty() { ctx } else { self.ctx_bucket(ctx) },
-                        real_decode: g.decode_reqs,
+                        real_decode: g.decode_reqs * p.global_cp,
                         max_kv: g.decode_max_kv,
                         mean_kv: mean(g.decode_sum_kv, g.decode_reqs),
                     }
@@ -1840,11 +1843,11 @@ impl ErgoNeuronCore {
                             const FOLD: u64 = 16_384;
                             let st = u64::from(stripe);
                             let rk = |kv: u32| u64::from(kv).div_ceil(st);
-                            let rows = u64::from(if p.skip_padded_rows {
-                                g.real_decode.max(1)
+                            let rows = if p.skip_padded_rows {
+                                u64::from(g.real_decode.max(1))
                             } else {
-                                g.decode_reqs
-                            }) * u64::from(cp);
+                                u64::from(g.decode_reqs) * u64::from(cp)
+                            };
                             let keys = if p.per_row_folds {
                                 (rk(g.mean_kv) + FOLD / 2).max(FOLD)
                             } else {
