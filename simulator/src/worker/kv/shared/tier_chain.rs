@@ -174,14 +174,14 @@ impl TierBytes {
         bytes.div_ceil(self.per_token.max(1))
     }
 
-    /// A one-GPU layout's bytes: its per-token parts, and the model's own
-    /// bytes (no padding) of its prefix-reusable per-request parts.
+    /// A one-GPU layout's bytes: its shared-pool per-token parts, and the
+    /// model's own bytes (no padding) of its prefix-reusable per-request pool
+    /// parts. A part outside the shared pool is never tiered.
     pub fn of_layout(layout: &KvCacheLayout) -> Self {
         Self {
             per_token: layout.per_token_bytes(),
             state: layout
-                .parts
-                .iter()
+                .pool_parts()
                 .filter(|part| part.prefix_reusable && part.growth == KvGrowth::PerRequest)
                 .map(|part| part.bytes_per_entry)
                 .sum(),
@@ -3010,10 +3010,29 @@ mod tests {
     fn a_layout_stores_its_per_token_parts_and_its_reusable_states_unpadded() {
         use crate::arch::kv_layout::KvCachePart;
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("mla", 512))
-            .with_part(KvCachePart::compressed("indexer", 4, 132))
-            .with_part(KvCachePart::per_request("kda", 1_000).padded_to(4_096))
-            .with_part(KvCachePart::per_request("tail", 64).not_prefix_reusable());
+            .with_part(KvCachePart::per_token(
+                "mla",
+                512,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                132,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::per_request(
+                    "kda",
+                    1_000,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(4_096),
+            )
+            .with_part(
+                KvCachePart::per_request("tail", 64, crate::arch::kv_layout::KvPrecision::FP8_E4M3)
+                    .not_prefix_reusable(),
+            );
         assert_eq!(
             TierBytes::of_layout(&layout),
             TierBytes {
@@ -3029,8 +3048,16 @@ mod tests {
         // A 1-DSA stage with a 30 B state, then a 2-DSA one with 20 B.
         let stages = [(1, 30), (2, 20)].map(|(layers, state)| {
             KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("mla", layers * 545))
-                .with_part(KvCachePart::per_request("kda", state))
+                .with_part(KvCachePart::per_token(
+                    "mla",
+                    layers * 545,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
+                .with_part(KvCachePart::per_request(
+                    "kda",
+                    state,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
         });
         assert_eq!(
             TierBytes::of_pipeline(&stages, false),

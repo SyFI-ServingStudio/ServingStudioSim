@@ -44,7 +44,7 @@ from ..cli import GlobalOptions
 from . import image_send, launch
 from .config import AUTO_GPUS, Remote, RemoteConfigError, load_remote
 from .layout import Layout
-from .node import SHIPPED_MARKER
+from .node import PROFILE_DB_DIR, SHIPPED_MARKER
 from .source import (
     REPO_ROOT,
     Source,
@@ -108,6 +108,12 @@ class Session:
 
     def __init__(self, remote: Remote):
         self.remote = remote
+        if remote.platform is not None:
+            from reference_engines import PLATFORM_ENV
+
+            # Every image tag this run names (the capture's, a kernel job's)
+            # is the compute nodes' image, not this machine's.
+            os.environ[PLATFORM_ENV] = remote.platform
         self.transport = Transport(remote)
         # `files: shared` moves files with a local copy; commands still run on
         # the access host.
@@ -305,7 +311,7 @@ class Session:
     def run_job(
         self, argv: list[str], *, env: dict[str, str] | None = None, keep_db: bool = False
     ) -> JobOutcome:
-        """Run ``python -m launcher ARGV`` there; ``keep_db`` keeps its profile.db copy."""
+        """Run ``python -m launcher ARGV`` there; ``keep_db`` keeps its profile DB copy."""
 
         source, bin_dir = self.source, self.bin_dir
         assert source is not None and (bin_dir is not None or self.image_python is not None)
@@ -443,9 +449,26 @@ class Session:
 
         assert self.source is not None
         pod = self.remote.profile_runtime == "in-image"
+        pyxis = self.remote.profile_runtime == "pyxis"
+        squashfs = None
+        if pyxis:
+            self.check_container_host()
         if pod:
             found = self.transport.run(f"cat {q(IMAGE_MANIFEST)}", check=False)
             image_id = ""
+        elif pyxis:
+            assert self.remote.images is not None
+            squashfs = self.remote.images / (tag.replace(":", "+") + ".sqsh")
+            found = self.transport.run(
+                f"unsquashfs -cat {q(squashfs)} {q(str(IMAGE_MANIFEST).lstrip('/'))}",
+                check=False,
+            )
+            if found.returncode != 0:
+                raise RemoteRunError(
+                    f"{self.remote.name} has no squashfs of {tag} at {squashfs}; build it there "
+                    "(python -m profiling.container.enroot_build plan/build)"
+                )
+            image_id = squashfs.name
         else:
             self.check_container_host()
             image_id = self.ensure_image(tag)
@@ -481,6 +504,29 @@ class Session:
         self.image_python = PurePosixPath(python)
         if pod:
             return inputs
+        if pyxis:
+            assert squashfs is not None
+            labels = self.transport.run(
+                f"unsquashfs -cat {q(squashfs)} etc/vibesim-image-labels.json", check=False
+            ).stdout
+            try:
+                label = str(json.loads(labels).get("ai.vibesim.cache-key", ""))
+            except ValueError:
+                label = ""
+            slurm = self.remote.slurm
+            self.container = launch.Container(
+                image=tag,
+                python=self.image_python,
+                workdir=self.layout.workdir,
+                node_local=self.remote.node_local,
+                mounts=self.remote.mounts,
+                gpu_count=gpu_count,
+                cache_label="" if label in ("", "unknown") else label,
+                runtime="pyxis",
+                squashfs=str(squashfs),
+                nodes=1 if slurm is None else slurm.nodes,
+            )
+            return image_id
         label = self.transport.run(
             "docker image inspect --format "
             + q('{{index .Config.Labels "ai.vibesim.cache-key"}}')
@@ -502,6 +548,17 @@ class Session:
 
     def check_container_host(self) -> None:
         """Fail early, by name, on a remote that cannot run a GPU container."""
+
+        if self.remote.profile_runtime == "pyxis":
+            report = self.transport.run(
+                "srun --help 2>/dev/null | grep -q -- --container-image || echo missing=pyxis; "
+                "command -v unsquashfs >/dev/null || echo missing=unsquashfs",
+                check=False,
+            ).stdout
+            missing = [line.split("=", 1)[1] for line in report.splitlines() if "=" in line]
+            if missing:
+                raise RemoteRunError(f"{self.remote.name} cannot run pyxis jobs: {missing}")
+            return
 
         report = self.transport.run(
             "command -v docker >/dev/null || { echo 'missing=docker'; exit 0; }; "
@@ -531,6 +588,13 @@ class Session:
 
     def fetch_job_file(self, job_id: str, name: str, local: Path) -> None:
         self.data.rsync(self.data.remote_spec(self.layout.job(job_id) / name), str(local))
+
+    def fetch_job_directory(self, job_id: str, name: str, local: Path) -> None:
+        """Copy the job directory's subdirectory ``name`` to ``local``."""
+        local.mkdir(parents=True, exist_ok=True)
+        self.data.rsync(
+            self.data.remote_spec(self.layout.job(job_id) / name, directory=True), f"{local}/"
+        )
 
     def record(
         self,
@@ -762,16 +826,18 @@ def _timing_predict(session: Session, argv: list[str]) -> int:
 
 
 def _merge_profile_db(job_db: Path, report: Path) -> str:
-    """Fold a remote job's profile.db into this checkout's, under its write lease."""
+    """Fold a remote job's profile DB into this checkout's, under its write lease."""
 
+    from profiling.db.layout import replace_directory
     from profiling.db.merge import merge_profile_databases
 
     from ..process.leases import LauncherLeases
 
     target = Path(
-        os.environ.get("VIBESIM_PROFILE_DB", REPO_ROOT / "profiling" / "profile.db")
+        os.environ.get("VIBESIM_PROFILE_DB", REPO_ROOT / "profiling" / PROFILE_DB_DIR)
     ).resolve()
     with LauncherLeases(REPO_ROOT).profile_database(write=True):
+        target.mkdir(parents=True, exist_ok=True)
         merged = target.with_name(f".{target.name}.remote-{uuid.uuid4().hex[:8]}")
         result = merge_profile_databases(target, job_db, merged, report_path=report)
         if not result.published:
@@ -779,23 +845,21 @@ def _merge_profile_db(job_db: Path, report: Path) -> str:
                 f"the remote rows conflict with {target}; nothing was merged. "
                 f"Review {report} (the job's DB is kept at {job_db})"
             )
-        # The merge writes a private temporary file; keep the database's own mode.
-        os.chmod(merged, target.stat().st_mode & 0o7777)
-        os.replace(merged, target)
+        replace_directory(merged, target)
     inserted = sum(table.inserted_rows for table in result.tables)
     return f"{inserted} new row(s) merged into {target.relative_to(REPO_ROOT)}"
 
 
 def _fold_job_db(session: Session, job_id: str, output_dir: Path) -> tuple[str, bool]:
-    """Copy the job's profile.db back and merge it; returns (what happened, merged)."""
+    """Copy the job's profile DB back and merge it; returns (what happened, merged)."""
 
     held = Path(tempfile.mkdtemp(prefix="vibesim-remote-db-"))
-    job_db, keep = held / "profile.db", False
+    job_db, keep = held / PROFILE_DB_DIR, False
     try:
-        session.fetch_job_file(job_id, "profile.db", job_db)
+        session.fetch_job_directory(job_id, PROFILE_DB_DIR, job_db)
         return _merge_profile_db(job_db, output_dir / "remote-profile-db.merge-report.json"), True
     except TransportError as exc:
-        return f"not merged: the job's profile.db was not copied back ({exc})", False
+        return f"not merged: the job's profile DB was not copied back ({exc})", False
     except RemoteRunError as exc:
         keep = True  # a conflict: the message points at the kept DB
         return f"not merged: {exc}", False
@@ -817,7 +881,7 @@ def _kernel_fill(session: Session, args) -> int:
     from profiling.plan import UNITS_SCHEMA_VERSION
 
     if args.db is not None:
-        raise RemoteRunError("--db cannot be used with --remote: rows merge into this profile.db")
+        raise RemoteRunError("--db cannot be used with --remote: rows merge into this profile DB")
     if args.output_dir is None:
         raise RemoteRunError("kernel-profile fill --remote requires --output-dir under logs/")
     output_dir = _under_logs(args.output_dir, "--output-dir")
@@ -1020,6 +1084,13 @@ def _kernel_profile(session: Session, argv: list[str]) -> int:
     return outcome.exit_code or (0 if ok else 1)
 
 
+def _nodes(config: Path) -> int:
+    import yaml
+
+    server = (yaml.safe_load(config.read_text("utf-8")) or {}).get("server") or {}
+    return int(server.get("nnodes") or 1)
+
+
 def _world_size(config: Path) -> int:
     import yaml
 
@@ -1081,11 +1152,22 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
     env_name = f"{engines.pop()}_env"
     image = container_image(env_name)
     gpus = max(_world_size(config) for config in configs)
+    nodes = {_nodes(config) for config in configs}
+    if len(nodes) != 1:
+        raise RemoteRunError(f"one remote job has one node count; these use {sorted(nodes)}")
+    node_count = nodes.pop()
+    if node_count > 1 and session.remote.profile_runtime != "pyxis":
+        raise RemoteRunError(
+            f"a {node_count}-node server needs profile_runtime: pyxis on {session.remote.name}"
+        )
     if session.remote.slurm is not None:
         session.remote = dataclasses.replace(
             session.remote,
             slurm=dataclasses.replace(
-                session.remote.slurm, gpus=max(session.remote.slurm.gpus, gpus)
+                session.remote.slurm,
+                # Per node: Slurm's --gres counts one node's GPUs.
+                gpus=max(session.remote.slurm.gpus, gpus // node_count),
+                nodes=node_count,
             ),
         )
     elif (

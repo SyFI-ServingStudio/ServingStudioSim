@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::arch::kv_layout::{KvGrowth, RankPlacement};
+use crate::arch::kv_layout::{KvGrowth, ModelRole, PartStorage, RankPlacement};
 use crate::worker::kv::{KvCacheReport, KvOverhead, PartCharge, TiersReport};
 use crate::worker::GpuCluster;
 
@@ -176,8 +176,7 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         line.push_str(" · prefix caching off");
     }
     let has_window = layout
-        .parts
-        .iter()
+        .pool_parts()
         .any(|part| matches!(part.growth, KvGrowth::SlidingWindow { .. }));
     if vllm && has_window {
         match options.max_in_flight_tokens {
@@ -211,10 +210,28 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         "copies",
         "prefix reuse",
         "ranks",
+        "stored as",
     ])];
+    // Every part the model holds; one the engine keeps outside its shared
+    // pool says where, and is not charged below.
     for part in &layout.parts {
+        let model = match part.model {
+            ModelRole::Target => None,
+            ModelRole::Draft => Some("draft"),
+            ModelRole::TargetAndDraft => Some("target + draft"),
+        };
+        let storage = match part.overhead.stored_in {
+            PartStorage::SharedPool => None,
+            PartStorage::OwnPool => Some("own pool, not charged"),
+            PartStorage::PreallocatedSlots => Some("preallocated slots, in fixed"),
+        };
+        let notes: Vec<&str> = model.into_iter().chain(storage).collect();
+        let name = match notes.is_empty() {
+            true => part.name.to_string(),
+            false => format!("{} ({})", part.name, notes.join("; ")),
+        };
         rows.push(vec![
-            part.name.to_string(),
+            name,
             growth(part.growth),
             grouped_f(per_gpu(part.bytes_per_entry)),
             part.overhead
@@ -225,9 +242,10 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
                 .map_or(DASH.to_string(), |copies| copies.to_string()),
             if part.prefix_reusable { "yes" } else { "no" }.to_string(),
             placement(part.placement),
+            part.precision.label(),
         ]);
     }
-    write_table(out, &rows, &[L, L, R, R, R, L, L]);
+    write_table(out, &rows, &[L, L, R, R, R, L, L, L]);
     let _ = writeln!(
         out,
         "    engine: block {}, fixed {}",
@@ -270,8 +288,7 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
         "amplified",
     ])];
     for ((part, held), charge) in layout
-        .parts
-        .iter()
+        .pool_parts()
         .zip(&result.request_parts)
         .zip(&accounting.parts)
     {

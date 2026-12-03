@@ -44,15 +44,21 @@ Capacity/topology methods are:
 
 `kv_cache_layout()` is required on all three KV-owning contracts
 (`IterwiseUnifiedModel`, `SpeculativeUnifiedModel`, `AttnLayerwiseModel`). Each
-`KvCachePart` says how it grows (`KvGrowth::PerToken { tokens_per_entry }`,
+`KvCachePart` says how its bytes are stored (`precision`, a required
+constructor argument), which model keeps it (`model`: target, draft, or both
+for an MTP layer paged with the target's), how it grows (`KvGrowth::PerToken { tokens_per_entry }`,
 `SlidingWindow { window_tokens }`, `PerRequest`), its `bytes_per_entry`, whether
 a prefix hit can resume from it (`prefix_reusable`), and what vLLM allocates on
-top (`PartOverhead`: padded entry bytes, extra copies). `EngineOverhead` holds
+top (`PartOverhead`: padded entry bytes, extra copies, and `stored_in`, where
+the engine keeps the part: the shared pool by default, its own pool, or
+preallocated per-sequence slots). `EngineOverhead` holds
 the pool-wide terms: a large engine block and fixed device bytes. Each part
 declares its one-copy bytes and a `RankPlacement` over the partition's ranks
 (`.sharded(n)` / `.replicated(m)`, or `.placed(gqa_placement(heads, tp))` for
 GQA after `gqa_kv_bytes_per_token`), so a report can give the model's intrinsic
-size beside the per-GPU size and the replication factor.
+size beside the per-GPU size and the replication factor. The parts list
+everything a request holds, target and draft; L5 charges only those the
+engine keeps in its shared pool (`KvCacheLayout::pool_parts`).
 
 The worker resolves the layout into KV units against the partition budget
 `attn_kv_bytes_per_gpu × num_attn_shards` (L5 `KvAccounting`); a layout of one

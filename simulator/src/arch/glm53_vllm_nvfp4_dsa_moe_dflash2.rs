@@ -45,7 +45,7 @@ use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
     fit_failed, kv_cache_layout, normalize_speculative_input, Glm52TargetForward,
     Glm52VllmNvfp4DsaMoeResolved, NormalizedBatch, VerifyDecodeSplit,
 };
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput};
@@ -568,8 +568,13 @@ pub fn build_dflash2(
         // of the same pool -- see `draft_kv_bytes_per_token`.
         // The draft's KV heads are split over its TP ranks, one copy in all.
         kv_cache_layout: kv_cache_layout(ep_size, Glm52MtpMode::Off).with_part(
-            KvCachePart::per_token("dflash2_draft", draft_kv_bytes_per_token)
-                .sharded(u32::from(draft.context_kv.raw_cfg.tp_size)),
+            KvCachePart::per_token(
+                "dflash2_draft",
+                draft_kv_bytes_per_token,
+                KvPrecision::of(draft_kv_dtype(&draft)),
+            )
+            .held_by(ModelRole::Draft)
+            .sharded(u32::from(draft.context_kv.raw_cfg.tp_size)),
         ),
         cost_flat: Vec::new(),
         n_slots: 0,
@@ -578,6 +583,11 @@ pub fn build_dflash2(
     model.cost_flat = tree.flatten();
     model.n_slots = tree.n_slots();
     Ok(model)
+}
+
+/// The element type the draft's context KV is stored in.
+pub(crate) fn draft_kv_dtype(draft: &Dflash2DraftResolved) -> DType {
+    draft.context_kv.context_kv_append.kv_dtype
 }
 
 /// `layers * kv_heads * head_dim * 2 (K and V) * kv_dtype`, summed over the

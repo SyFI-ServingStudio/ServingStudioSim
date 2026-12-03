@@ -380,7 +380,7 @@ mod tests {
         let shared_pool = pool.map(|_| SharedTierPool::shared());
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let model = Arc::new(FakeModel::for_ms(1.0));
-        let stage_layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1));
+        let stage_layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         let shares = PipelineKvShares::without_copies(vec![stage_layout.clone(); 2]);
         let layout = PipelineLayout {
             depth: 2,

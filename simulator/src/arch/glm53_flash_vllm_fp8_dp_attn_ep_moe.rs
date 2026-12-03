@@ -450,6 +450,7 @@ pub fn build_configs(
                     activation_dtype: DType::Nvfp4E2m1,
                     fabric: "nvlink".into(),
                     max_total_tokens,
+                    extra_total_tokens: Vec::new(),
                 }),
                 Some(ElementwiseKernelConfig {
                     backends: ROUTER_SELECT_BACKENDS.to_vec(),
@@ -480,6 +481,7 @@ pub fn build_configs(
             dtype: ACTIVATION_DTYPE,
             fabric: "nvlink".into(),
             max_total_tokens,
+            extra_total_tokens: Vec::new(),
         },
         routed,
         local,
@@ -1391,6 +1393,7 @@ pub fn build(
     let kv_cache_layout = tp_arch::hybrid_kv_cache_layout(
         model_cfg,
         kda_state_bytes,
+        tp_arch::kda_layer_state_precision(&tp1),
         dsa_layers,
         kda_layers,
         kda_layers.div_ceil(dsa_layers.max(1)),
@@ -1478,7 +1481,7 @@ pub fn build(
                 let mut copy_layout = KvCacheLayout::new().with_engine(kv_cache_layout.engine);
                 for part in &kv_cache_layout.parts {
                     if DSA_COPY_PARTS.contains(&part.name) {
-                        copy_layout = copy_layout.with_part(*part);
+                        copy_layout = copy_layout.with_part(part.clone());
                     }
                 }
                 Some(DsaCpModel {

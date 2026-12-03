@@ -3,8 +3,10 @@ name: servingstudio-timing-predict
 description: >-
   Predict how long one LLM serving iteration takes for given batch shapes on a
   published deployment (model, GPU, parallelism, MoE routing) through the
-  ServingStudio public API, with a per-kernel breakdown. Not for request
-  queueing or end-to-end latency.
+  ServingStudio public API, with a per-kernel breakdown, and size one
+  request's KV cache (attention state) at a context length, part by part, per
+  GPU, over the partition and stored once. Both also work as plain GET links.
+  Not for request queueing or end-to-end latency.
 ---
 
 # ServingStudio Timing Prediction
@@ -29,30 +31,52 @@ curl -s "$API/health"
 If `/health` does not return `{"status": "ok", ...}`, ask the user for the base
 URL; do not guess another host. `$API/openapi.json` lists every route.
 
+Calling the API needs a tool that makes HTTP requests. A coding agent with a
+shell and network access, such as Claude Code or Codex, runs the `curl` lines
+here as written; if its sandbox has no network (`curl` cannot resolve the
+host), ask the user to allow network access for the command. A web search or
+browsing tool often cannot: it may open only links that already appear on a
+page or in the conversation, refuse an API URL outright, and it cannot send
+`POST`. If you cannot reach `/health` at all, do not report the service as
+down: tell the user that this environment cannot call the API and to ask
+again in an agent or work mode that can fetch URLs or run commands, or in a
+coding agent with network access.
+
+With only a URL fetcher, use the `GET` routes: `GET /predict` (one case in
+the query string, section 4) and `GET /attention` (KV cache at a context
+length). Each deployment's Markdown page,
+`https://servingstudio.cs.washington.edu/models/{preset id}.md`, has a ready
+link to each.
+
 ## 1. Find a deployment
 
-`/models` lists every checkpoint with its presets, one per arch type. A preset
-has `axes` (each swept parameter and its values) and `members`, one per
-combination the preset publishes; not every combination of axis values is a
-member, so pick from the list. List the members:
+`/models` lists every checkpoint with its presets, one per arch type. A
+preset is described by its parameters, not member by member:
+
+- `axes`: each swept parameter and its `values`.
+- `derived`: names computed from the axes, `{name: expression}`, and
+  `constraints`: expressions every member satisfies, Python syntax over the
+  axis names, a row's fields and the derived names (`ep_size == 8 or
+  attn_tp_size == 4`). The members are every combination of axis values the
+  constraints keep; `configurations` counts them and `predictable` counts
+  those that can be timed.
+- `default`: the `params` of the first member that can be timed.
 
 ```bash
-curl -s "$API/models" | jq -r '.checkpoints[] | .presets[] | .id as $id | .gpu as $g | .members[]
-  | [$id, $g, (.params | tojson), .gpus_per_replica, (.predict | tojson), (.missing | tojson), .error] | @tsv'
+curl -s "$API/models" | jq -r '.checkpoints[] | .presets[] | [.id, .gpu, .configurations, .predictable,
+  (.axes | map("\(.name)=\(.values | map(tostring) | join("|"))") | join(" ")),
+  (.constraints | join("; ")), (.default | tojson)] | @tsv'
 ```
 
-Each member gives:
-
-- `params`: its axis values. A prediction names the member by these, exactly.
-- `gpus_per_replica`: the GPUs one replica of this deployment occupies.
-- `predict`: the case shape it accepts. `selector` is `iter`,
-  `speculative_iter`, `attn` or `ffn`; `groups` is how many groups each case
-  must have; `max_model_len` is the longest request a case may hold (every
-  member but an FFN side, which holds no context); a speculative member also
-  gives `query_width`.
-- `missing`: profile.db rows its kernels lack, `{kind: count}`. Only a member
-  with an empty `missing` can be predicted.
-- `error`: why the member does not build, or null.
+One member's details are its tree (step 2), named by each axis in the query:
+`params`, `gpus_per_replica` (the GPUs one replica occupies), `predict` (the
+case shape it accepts: `selector` is `iter`, `speculative_iter`, `attn` or
+`ffn`; `groups` is how many groups each case must have; `max_model_len` is the
+longest request a case may hold, on every member but an FFN side, which holds
+no context; a speculative member also gives `query_width`), `missing`
+(profile.db rows its kernels lack, `{kind: count}`; only a member with an
+empty `missing` can be predicted) and `error` (why it does not build, or
+null).
 
 Read the preset's `gpu` and `axes` too. For an MoE preset, the `workload`
 axis's `rows` show what each workload binds: `routing`, and the capture it
@@ -118,19 +142,47 @@ cell's metrics (`points`):
 curl -s "$API/kernels/single_gemm/configs/5604a34006bb60d2" | jq '{kind, gpu, identity, swept, measured}'
 ```
 
+### Attention at a context length
+
+`GET $API/attention` gives one member's attention at `tokens` context. Its
+`kv_cache` sizes one request's KV cache part by part, from the same layout as
+the tree's `kv_cache`:
+
+```bash
+curl -s "$API/attention?preset=GLM-5.3-NVFP4/glm53_vllm_nvfp4_dsa_moe_dflash2&max_model_len=8192&workload=diverse_100&tokens=8192" \
+  | jq -c '.kv_cache.parts[] | [.name, .model, .precision.label, .overhead.stored_in, .growth.kind, .entries, .bytes.per_gpu, .share]'
+```
+
+Each part says how its bytes are stored (`precision.label`, such as `fp8 e4m3`
+or `fp8 e4m3 + fp32 scale per 128`; `precision.tensors` gives each tensor's
+`dtype` and block `scale`) and which model keeps it (`model`: `target`,
+`draft`, or `target_and_draft` for an MTP draft layer paged with the target's
+layers). Every part counts in the totals. `overhead.stored_in` is engine
+information: where the engine keeps the part (`shared_pool`; `own_pool` for
+Ergo's DSpark draft; `preallocated_slots` for DeepInfer's windows and rings).
+
+Each size comes three ways: `one_copy` (stored once, the least the model
+needs), `per_gpu` (on one GPU of the KV partition, `attention_shards` GPUs)
+and `partition` (over it, copies included). `per_token`, `window` and
+`per_request` split the total by how parts grow. These are the model's own
+bytes; what vLLM adds and how many requests fit a memory budget are a
+simulation configuration's (`/simulations/presets/{preset id}`). For a pipeline-parallel member
+with unequal stages, `per_gpu` is the average stage's.
+
 ## 3. Build the cases
 
 `cases` is a list of 1 to 64 cases. Each case's form depends on the member's
 `predict.selector`, and its group count must equal `predict.groups`; read both
-from `/models` or the tree rather than deriving them from parallel sizes.
+from the tree rather than deriving them from parallel sizes.
 
 | `selector` | Case | Each group |
 | --- | --- | --- |
 | `iter` | `{"groups": [...]}` | `prefill_chunk_pairs` `[[prefix_len, append_len], ...]`, plus either `decode_kv_lens` `[kv_len, ...]` or `decode_count` with `average_decode_length` |
-| `speculative_iter` | `{"groups": [...]}` | `prefill_chunk_pairs`, plus `decode_requests` `[[kv_len, query_width], ...]` |
+| `speculative_iter` | `{"groups": [...]}` | `prefill_chunk_pairs`, plus either `decode_requests` `[[kv_len, query_width], ...]` or `decode_count` with `average_decode_length` (each request `[average_decode_length, query_width]`) |
 | `attn` | `{"groups": [...]}` | as for `iter` |
 | `ffn` | `{"tokens_per_group": [n, ...]}` | one token count per group |
 
+A group holds at most 65536 decode requests, by list or by `decode_count`.
 A prefill pair is the tokens already in the KV cache and the tokens this
 iteration computes; `[0, 2048]` is a fresh 2048-token prompt. A decode KV
 length is the context the new token attends to. A group may hold only
@@ -167,8 +219,11 @@ A request with 4096 tokens of context before the step is `[4104, 8]`:
 
 ```json
 [{"groups": [{"decode_requests": [[4096, 8], [4096, 8], [6000, 8], [2000, 8]]}]},
- {"groups": [{"prefill_chunk_pairs": [[0, 2048]], "decode_requests": [[4096, 8]]}]}]
+ {"groups": [{"prefill_chunk_pairs": [[0, 2048]], "decode_count": 8, "average_decode_length": 4096}]}]
 ```
+
+The draft count is the preset's (`query_width - 1`); a prediction cannot change
+it.
 
 **Attention side** (`Qwen3-235B-A22B/qwen3_attn_tp`, `attn_tp_size: 4`;
 `attn`, 1 group):
@@ -192,7 +247,7 @@ speculative `kv_len` must also be at least `query_width`.
 ## 4. Predict
 
 Post the preset id, the member's `params`, and the cases. Each `params` value
-must equal the member's value; a number given as a string also matches.
+must equal one of its axis's values; a number given as a string also matches.
 
 ```bash
 curl -s -X POST "$API/predict" -H 'content-type: application/json' -d '{
@@ -207,7 +262,8 @@ jq -c '.cases | to_entries[] | .key as $c | .value.sections[] | [$c, .section, .
 The answer has `sim_commit`, `cases`, one entry per case in request order,
 and `kernel_time_share`, pooled over all the cases: each kernel position's
 time on the critical path with its layers summed, largest first, and the sums
-by kernel kind. Each case's `sections` gives, per section:
+by kernel kind. On a speculative member each case also has `speculative`
+(below). Each case's `sections` gives, per section:
 
 - `total_ms` and `energy_j`, the section's time and modeled energy;
 - `nodes`, the case's cost tree as the Analyzer reads it (`analyze
@@ -226,7 +282,29 @@ by kernel kind. Each case's `sections` gives, per section:
   decode-only batch);
 - `coverage`, the slot indices whose time did not come from inside the
   measured grid, by flag: `extrapolated` (outside the grid), `jit` or
-  `no_coverage`.
+  `no_coverage`;
+- `limits`, each kernel leaf's distance to its limits, as arrays indexed by
+  slot like `slot_backend` (absent when the Analyzer gave none; the answer's
+  top-level `limits_unavailable` then says why, e.g. more than 1,024 cost-log
+  rows). `ms` is
+  one call's predicted time, `flops` its FLOPs, `local_bytes` its HBM bytes
+  and `network_bytes` the bytes the leaf sends per GPU over the interconnect
+  (each 0 where it does not apply). A kernel that fuses communication into its
+  compute (a GEMM fused with an all-gather or reduce-scatter, a MoE layer that
+  dispatches its own tokens) is a local leaf with both: its limits are its
+  FLOPs or HBM bytes at each rate, but never below its `network_bytes` at the
+  one-way interconnect, and its `bound` reads `network` when that is what
+  binds. `locked` (the batch as given) and `unlocked` (the kernel's
+  config at its best batch) each hold `bound` (`compute`, `memory` or
+  `network`) and the time that work takes at three rates:
+  `sustained_ms` (what the GPU holds back to back under its power cap; for
+  the network, the burst rate), `burst_ms` (the best measured kernel of that
+  kind of work: GEMM of the precision, large copy, or the collective's best
+  bus bandwidth) and `hardware_ms` (the spec sheet: compute or HBM peak, or
+  the one-way interconnect; for a cross-node transfer, which the spec sheet
+  has no bandwidth for, the burst rate). `unlocked` adds `per_config_best_ms`. Each value
+  is at most the one before it, and `ms / hardware_ms` is the leaf's gap to
+  the hardware. Values carry four significant digits.
 
 Where the time goes:
 
@@ -239,16 +317,56 @@ Errors carry `detail`:
 
 | Status | Cause | `detail` |
 | --- | --- | --- |
-| 400 | `params` miss an axis, name an unknown one, or match no member | `{message, choices}`; `choices` lists every member's `params` |
-| 400 | Bad cases: empty, more than 64, wrong group count, unknown field, a length past `max_model_len`, a wrong query width | the simulator's message, naming the case; for a length past `max_model_len`, `{message, too_long: {max_model_len, pool: null, requests: null, total: null}}` |
+| 400 | `params` miss an axis, name an unknown one, give a value off an axis, or a combination the constraints drop | `{message, axes, derived, constraints}`; the message names the axis or the constraints |
+| 400 | Bad cases: empty, more than 64, more than 65536 decode requests in a group, wrong group count, unknown field, a length past `max_model_len`, a wrong query width | the simulator's message, naming the case; for a length past `max_model_len`, `{message, too_long: {max_model_len, pool: null, requests: null, total: null}}` |
 | 404 | Unknown preset id | `no public preset '...'` |
 | 409 | The member does not build, lacks profile.db rows, or a case needs a row nobody measured | the build error or the missing rows; the service never profiles, so report it and pick another member or shape |
+
+The request's own input is checked before the member's rows: a bad case list
+or `accepted_draft_fraction` answers 400 even on a member that lacks rows.
 
 ```bash
 curl -s -X POST "$API/predict" -H 'content-type: application/json' \
   -d '{"preset": "Llama-3.1-8B/llama3_dense_tp", "params": {"tp_size": 3}, "cases": [{"groups": [{"decode_kv_lens": [1024]}]}]}'
-# {"detail":{"message":"Llama-3.1-8B/llama3_dense_tp has no member {'tp_size': '3'}","choices":[{"tp_size":1},{"tp_size":2},{"tp_size":4},{"tp_size":8}]}}
+# {"detail":{"message":"Llama-3.1-8B/llama3_dense_tp has no member {'tp_size': '3'}: tp_size is one of ['1', '2', '4', '8']","axes":[{"name":"tp_size","values":[1,2,4,8]}],"derived":{},"constraints":[]}}
 ```
+
+### Speculative decode TPOT
+
+A speculative member's request takes `accepted_draft_fraction`: the average
+share of the drafted tokens one verify step accepts, 0 to 1, default 0.5 (not
+`POST /simulate`'s `accept_rate`, which is a per-position conditional
+probability). Each case then has `speculative`: `draft_tokens` (the preset's),
+`accepted_draft_fraction`, `tokens_per_step` = 1 + fraction × `draft_tokens`
+(the accepted drafts plus the token the step samples), and `decode_tpot_ms` =
+the case's time / `tokens_per_step` (null for a case with no decode). It
+assumes every decode request accepts that share, and the time is the whole
+batch's, so prefill rows in the case raise it. A fraction outside 0 to 1, or
+the field on a member that does not draft, answers 400, by `GET` or `POST`.
+
+```bash
+curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&max_model_len=131072&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \
+  | jq '.cases[0].speculative'
+```
+
+### One case as a link
+
+When your tool can only fetch a URL, `GET $API/predict` costs one case spelled
+in the query string: `preset`, each axis of the member by name, and the case's
+fields from `case_fields`. An `int` is spelled `64`, an `int_list` `1024,2048`,
+an `int_pair_list` `0:2048,128:64` (`prefix_len:append_len`). For a selector
+with groups, the fields describe every group alike, so a group count above one
+repeats the same batch in each group; an `ffn` member's `tokens_per_group`
+still lists one count per group.
+
+```bash
+curl -s "$API/predict?preset=Llama-3.1-8B/llama3_dense_tp&tp_size=2&prefill_chunk_pairs=0:2048&decode_count=32&average_decode_length=4096"
+```
+
+The answer is the `POST` answer for that one case, plus `request`, the `POST`
+body it equals. Use `POST` for several cases, groups that differ, or
+`analyze`; `GET` counts against the same rate limit, and a repeat of the same
+link may be served from a cache for up to an hour.
 
 ### Analyze and keep a prediction
 
@@ -314,7 +432,8 @@ What a time is depends on the selector:
 - `speculative_iter`: one verify iteration of the target model together with
   the proposer pass the tree shows (a root child such as `unified.dflash2` or
   `MTP layer N`). Report the proposer's `total_ms` beside the case total, so
-  the verify and draft costs read separately.
+  the verify and draft costs read separately, and `speculative.decode_tpot_ms`
+  with the `accepted_draft_fraction` it assumed.
 - `attn`: one layer of attention on one attention shard (`layer` 0). Every
   layer sees the same batch, so the attention work of an iteration is this
   time times the layer count, which the root label states (`94 layers`).

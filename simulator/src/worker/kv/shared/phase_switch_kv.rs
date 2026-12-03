@@ -335,12 +335,12 @@ mod tests {
     ) -> PhaseSwitchKv {
         let layout = PhaseSwitchKvLayout {
             replica: KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("mla", 1))
-                .with_part(KvCachePart::per_request("kda", 100)),
-            kda_state: KvCacheLayout::new().with_part(KvCachePart::per_request("kda", 800)),
+                .with_part(KvCachePart::per_token("mla", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+                .with_part(KvCachePart::per_request("kda", 100, crate::arch::kv_layout::KvPrecision::FP8_E4M3)),
+            kda_state: KvCacheLayout::new().with_part(KvCachePart::per_request("kda", 800, crate::arch::kv_layout::KvPrecision::FP8_E4M3)),
             retained: KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("mla", 1))
-                .with_part(KvCachePart::per_request("kda", 800)),
+                .with_part(KvCachePart::per_token("mla", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+                .with_part(KvCachePart::per_request("kda", 800, crate::arch::kv_layout::KvPrecision::FP8_E4M3)),
             kda_state_pieces: 4,
             kda_group_gpus: group,
             kda_sliced: sliced,

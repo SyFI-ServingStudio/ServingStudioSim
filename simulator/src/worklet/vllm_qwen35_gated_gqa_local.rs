@@ -163,6 +163,7 @@ impl VllmQwen35GatedGqaLocalWorklet {
                 q_dtype,
                 kv_dtype: cfg.kv_dtype,
                 o_dtype: cfg.activation_dtype,
+                sliding_window: None,
             },
             decode_attention: PagedAttnBatchDecodeKernelConfig {
                 backends: cfg.attention_backends.clone(),
@@ -173,6 +174,8 @@ impl VllmQwen35GatedGqaLocalWorklet {
                 q_dtype,
                 kv_dtype: cfg.kv_dtype,
                 o_dtype: cfg.activation_dtype,
+                sliding_window: None,
+                q_len: None,
             },
             gate_quant: quant(true),
             o_proj: gemm(cfg.hidden, q_width),

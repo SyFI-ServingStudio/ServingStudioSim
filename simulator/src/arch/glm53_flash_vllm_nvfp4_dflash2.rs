@@ -55,10 +55,11 @@ use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
     Glm53FlashDpAttnEpConfigs, Glm53FlashDpAttnEpModel,
 };
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{atomic, push};
+use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::draft_kv_dtype;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
     draft_kv_bytes_per_token, Dflash2DraftResolved, Dflash2DraftStage,
 };
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::op::Op;
 use crate::timing::kernels::{
     KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput,
@@ -538,9 +539,14 @@ pub fn build(
     let window = draft_kv_bytes_per_token(draft)?
         .checked_mul(u64::from(draft.sliding_window))
         .ok_or_else(|| fit_failed("DFlash2 draft window KV overflows u64".to_string()))?;
-    let kv_cache_layout = target
-        .kv_cache_layout()
-        .with_part(KvCachePart::per_request(DRAFT_KV_PART, window));
+    let kv_cache_layout = target.kv_cache_layout().with_part(
+        KvCachePart::per_request(
+            DRAFT_KV_PART,
+            window,
+            KvPrecision::of(draft_kv_dtype(draft)),
+        )
+        .held_by(ModelRole::Draft),
+    );
     let mut model = Glm53FlashDflash2Model {
         target,
         commit,

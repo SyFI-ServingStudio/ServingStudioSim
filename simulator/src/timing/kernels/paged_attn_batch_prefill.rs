@@ -39,6 +39,8 @@ const WAVE_KNOTS: u32 = 8;
 /// prompts.
 const TILE_TAIL: [u32; 3] = [64, 96, 128];
 const SEQ_KNOTS: [u32; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 32, 64];
+/// Cached-prefix knots; the time is linear in the prefix between them, and the
+/// cache extends that line past the last one.
 const PREFIX_KNOTS: [u32; 6] = [0, 512, 2048, 8192, 32768, 131072];
 /// Profiling cap on one batch's KV bytes (the runner's `_MAX_KV_BYTES`).
 const MAX_KV_BYTES: f64 = (32u64 << 30) as f64;
@@ -56,6 +58,11 @@ pub struct PagedAttnBatchPrefillKernelConfig {
     #[kv_dtype]
     pub kv_dtype: DType,
     pub o_dtype: DType,
+    /// Sliding window including the query token itself. Unset (`None`) means
+    /// full causal attention (absent from serialized config and profiler keys
+    /// so existing identities and profile rows are unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sliding_window: Option<u32>,
 }
 
 impl PagedAttnBatchPrefillKernelConfig {
@@ -147,6 +154,16 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
 
     const KIND: KernelKind = "paged_attn_batch_prefill";
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        if let Some(window) = config.sliding_window {
+            anyhow::ensure!(
+                window > 0,
+                "sliding_window {window}: leave unset for full causal attention"
+            );
+        }
+        Ok(())
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(
             config.num_qo_heads.get() % config.num_kv_heads.get() == 0,
@@ -185,7 +202,7 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
             // sits on the `seqs == tiles` edge, between a real and a dropped
             // corner.
             let requests = canonical(seqs.min(tiles), tiles, prefix);
-            ArgsPayload::new()
+            let mut payload = ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_qo_heads", config.num_qo_heads.get())
                 .with("num_kv_heads", config.num_kv_heads.get())
@@ -193,7 +210,11 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
                 .with("q_dtype", config.q_dtype.as_str())
                 .with("kv_dtype", config.kv_dtype.as_str())
                 .with("o_dtype", config.o_dtype.as_str())
-                .with("requests", serde_json::json!(requests))
+                .with("requests", serde_json::json!(requests));
+            if let Some(window) = config.sliding_window {
+                payload = payload.with("sliding_window", window);
+            }
+            payload
         })
     }
 }
@@ -215,6 +236,7 @@ mod tests {
             q_dtype: DType::Fp8E4m3,
             kv_dtype: DType::Fp8E4m3,
             o_dtype: DType::Bf16,
+            sliding_window: None,
         }
     }
 
@@ -336,5 +358,38 @@ mod tests {
         assert_eq!(fields.len(), 8);
         assert_eq!(fields.get("requests"), Some(&serde_json::json!([[0, 128]])));
         assert_eq!(fields.get("kv_dtype"), Some(&Value::from("fp8_e4m3")));
+    }
+
+    #[test]
+    fn optional_sliding_window_keys_only_when_set() {
+        let base = config();
+        assert!(PagedAttnBatchPrefillSpec::validate_config(&base).is_ok());
+        assert!(serde_json::to_value(&base)
+            .unwrap()
+            .get("sliding_window")
+            .is_none());
+
+        let mut swa = PagedAttnBatchPrefillKernelConfig {
+            backends: vec!["flashinfer_trtllm_gen"],
+            gpu_name: "NVIDIA B200".to_string(),
+            num_qo_heads: 8.into(),
+            num_kv_heads: 1.into(),
+            head_dim: 128.into(),
+            q_dtype: DType::Bf16,
+            kv_dtype: DType::Bf16,
+            o_dtype: DType::Bf16,
+            sliding_window: Some(512),
+        };
+        assert!(PagedAttnBatchPrefillSpec::validate_config(&swa).is_ok());
+        let grid = PagedAttnBatchPrefillSpec::sweep_grid(&swa);
+        let payloads = PagedAttnBatchPrefillSpec::enumerate(&swa, &grid, "flashinfer_trtllm_gen");
+        let fields = payloads[0].fields();
+        assert_eq!(fields.len(), 9);
+        assert_eq!(fields.get("q_dtype"), Some(&Value::from("bf16")));
+        assert_eq!(fields.get("kv_dtype"), Some(&Value::from("bf16")));
+        assert_eq!(fields.get("sliding_window"), Some(&Value::from(512)));
+
+        swa.sliding_window = Some(0);
+        assert!(PagedAttnBatchPrefillSpec::validate_config(&swa).is_err());
     }
 }

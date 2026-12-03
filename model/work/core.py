@@ -340,7 +340,9 @@ class MatmulGroup:
     activated_mult: int = 1
     total_count: int = 1
     bucket: str = "dense_ffn"
-    routed: bool = False  # weights are routed experts -> only the hit subset is loaded
+    # Routed experts: which ones a step reads is the router's choice, a run
+    # fact, not a model fact (see :attr:`Segment.routed`).
+    routed: bool = False
     module: str | None = None
     storage_dtype: str | None = None
     compute_dtype: str | None = None
@@ -357,20 +359,6 @@ class MatmulGroup:
     @property
     def total_params(self) -> int:
         return self.total_count * self.n * self.k
-
-    def loaded_instances(self, matmul_tokens: int) -> float:
-        """Distinct instances whose weights are read from HBM for this batch.
-
-        A routed-expert group loads only the experts actually hit; under uniform
-        routing the expected distinct count is balls-in-bins over
-        ``matmul_tokens · activated_mult`` draws into ``total_count`` experts:
-        ``E·(1 − (1 − 1/E)^draws)``. Non-routed groups load every instance.
-        """
-        if not self.routed or self.total_count <= 1:
-            return float(self.total_count)
-        draws = matmul_tokens * self.activated_mult
-        experts = self.total_count
-        return experts * (1.0 - (1.0 - 1.0 / experts) ** draws)
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +407,12 @@ class Segment:
     row folds over, or ``None`` for a once-per-forward row (embedding, final norm,
     epilogue, head). It is what places the row on a pipeline stage
     (:meth:`Model.pipeline_stage_share`).
+
+    ``routed`` marks a routed-expert matmul. Its FLOPs are the model's (``top_k``
+    experts per token), but it carries no weight bytes: which experts a step
+    reads is the router's choice, a run fact the model cannot supply. The
+    necessary-work floors take these rows' work from the simulator's routed MoE
+    leaves themselves (``model.work.floors``).
     """
 
     name: str
@@ -429,6 +423,7 @@ class Segment:
     count: int
     compute_dtype: str | None = None
     stack: str | None = None
+    routed: bool = False
 
     @property
     def flops_total(self) -> float:
@@ -718,6 +713,10 @@ class Model:
     #: are parameters, but no token gathers them and no logit is kept from them, so
     #: they add to the parameter counts only. ``None`` means the tables hold ``vocab``.
     param_vocab: int | None = None
+    #: Override bytes/element for the token-embedding table when it is stored in a
+    #: higher precision than ``master_dtype`` (e.g. Ergo keeps ``embed_tokens`` in FP32
+    #: while its master dtype is BF16). ``None`` uses ``weight_dtype_bytes``.
+    embedding_dtype_bytes: float | None = None
 
     def __post_init__(self) -> None:
         # Builders pass the config's own spelling ("bfloat16"); segments and the
@@ -915,8 +914,9 @@ class Model:
 
         # --- per-archetype per-layer weight matmuls + fused attention ---
         # Each layer stack contributes its own segments, repeated ``stack.count`` times.
-        # A weight matmul computes 2·T·N·K FLOPs and reads its matrix from HBM once (only
-        # the hit expert subset for a routed group). The stack ``tag`` prefixes segment
+        # A weight matmul computes 2·T·N·K FLOPs and reads its matrix from HBM once; a
+        # routed-expert group's reads are a run fact (`Segment.routed`) and are left
+        # out. The stack ``tag`` prefixes segment
         # names so a hybrid model's archetypes stay distinct in the per-op table.
         #
         # A staged stack is labelled against its own sub-workload and skipped
@@ -927,7 +927,6 @@ class Model:
             stack_wl = wl if stack.stage is None else wl.stages.get(stack.stage)
             if stack_wl is None:
                 continue
-            tokens = stack_wl.matmul_tokens
             prefix = f"{stack.tag}." if stack.tag else ""
             mixer_groups = stack.mixer.matmul_groups() if stack.mixer is not None else []
             for group in (
@@ -936,7 +935,7 @@ class Model:
                 *stack.extra_matmuls,
                 *mixer_groups,
             ):
-                loaded = group.loaded_instances(tokens)
+                routed = group.routed and group.total_count > 1
                 rows = group.matmul_rows(stack_wl)
                 segments.append(
                     Segment(
@@ -944,10 +943,15 @@ class Model:
                         bucket=_FLOPS_BUCKET[group.bucket],
                         byte_kind="weights",
                         flops=2.0 * rows * group.activated_mult * group.n * group.k,
-                        bytes=loaded * self.weight_bytes_per_instance(group),
+                        bytes=(
+                            0.0
+                            if routed
+                            else group.total_count * self.weight_bytes_per_instance(group)
+                        ),
                         count=stack.count,
                         stack=stack.tag,
                         compute_dtype=self.matmul_compute_dtype(group),
+                        routed=routed,
                     )
                 )
                 instances = stack.distinct_instances
@@ -1099,13 +1103,18 @@ class Model:
         # is therefore silent about it in some checkpoints (Qwen3-235B-FP8 omits it,
         # GLM-5.2-FP8 lists it) — but neither one's index carries a
         # `model.embed_tokens.weight_scale_inv`, so the list is not the authority here.
+        embed_bytes_per_elem = (
+            self.weight_dtype_bytes
+            if self.embedding_dtype_bytes is None
+            else self.embedding_dtype_bytes
+        )
         segments.append(
             Segment(
                 name=EMBEDDING_SEGMENT,
                 bucket="embedding",
                 byte_kind="weights",
                 flops=0.0,
-                bytes=min(wl.matmul_tokens, self.vocab) * self.hidden * self.weight_dtype_bytes,
+                bytes=min(wl.matmul_tokens, self.vocab) * self.hidden * embed_bytes_per_elem,
                 count=1,
                 compute_dtype=self.master_dtype,
             )

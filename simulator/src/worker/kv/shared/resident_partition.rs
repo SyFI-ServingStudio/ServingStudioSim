@@ -479,8 +479,16 @@ mod tests {
     /// One token of KV per unit plus a 100-unit state per request.
     fn with_state(capacity: u64) -> ResidentPartitionState {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("kv", 1))
-            .with_part(KvCachePart::per_request("state", 100));
+            .with_part(KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "state",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), capacity).unwrap();
         ResidentPartitionState::new(Arc::new(accounting))
@@ -590,8 +598,17 @@ mod tests {
     #[test]
     fn projected_peak_follows_non_linear_growth() {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 1))
-            .with_part(KvCachePart::sliding_window("swa", 4, 1));
+            .with_part(KvCachePart::per_token(
+                "global",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                4,
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting = KvAccounting::resolve(
             &layout,
             KvAccountingOptions {
@@ -617,8 +634,16 @@ mod tests {
         // at the response end only, so every block boundary a decode crosses
         // leaves one state behind.
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("gqa", 1))
-            .with_part(KvCachePart::per_request("gdn", 50))
+            .with_part(KvCachePart::per_token(
+                "gqa",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "gdn",
+                50,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
             .with_engine(EngineOverhead {
                 block_tokens: Some(64),
                 fixed_device_bytes: 0,

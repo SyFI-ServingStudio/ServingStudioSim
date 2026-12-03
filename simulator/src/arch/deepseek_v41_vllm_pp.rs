@@ -57,10 +57,11 @@ use std::sync::Arc;
 
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::deepseek_v41_vllm::{
-    self as tp_arch, fold_layers, index_plan, layer_config, mark_deepinfer_schedules, normalize_step, resolve_layer,
-    stage_kv_cache_layout, BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41LayerBody,
-    DeepseekV41LayerConfig, DeepseekV41LayerResolved, DeepseekV41ModelCfg, DeepseekV41ReplayConfig,
-    DeepseekV41Step, DeepseekV41VllmParallel, LayerKind, NormalizedInput, PlanNode,
+    self as tp_arch, fold_layers, index_plan, layer_config, mark_deepinfer_schedules,
+    normalize_step, resolve_layer, stage_kv_cache_layout, BoundedReplay, DeepseekV41CudaGraphs,
+    DeepseekV41LayerBody, DeepseekV41LayerConfig, DeepseekV41LayerResolved, DeepseekV41ModelCfg,
+    DeepseekV41ReplayConfig, DeepseekV41Step, DeepseekV41VllmParallel, LayerKind, NormalizedInput,
+    PlanNode,
 };
 use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::{
     self as dp_arch, DeepInferEngine, ENGRAM_TABLE_ROWS_TP1,
@@ -91,7 +92,6 @@ use crate::worklet::{
     DeepseekV41HeadTpWorkletResolved, DeepseekV41PrologueTpWorklet,
     DeepseekV41PrologueTpWorkletConfig,
 };
-
 
 const ARCH_KIND: &str = "deepseek_v41_vllm_pp";
 
@@ -829,7 +829,8 @@ pub fn build_configs(
                         model,
                         &own,
                         &copied,
-                        held.len() as u64 + mtp,
+                        held.len() as u64,
+                        mtp,
                         engine,
                     )
                 }
@@ -842,7 +843,7 @@ pub fn build_configs(
         tp_arch::kv_cache_layout(model, 1, 0).sharded(u32::from(parallel.pp_size));
     let unique_kv_cache_layout = match &parallel.deepinfer {
         Some(engine) => {
-            dp_arch::deepinfer_kv_cache_layout(model, &model.kv_source_layer_ids, &[], 0, engine)
+            dp_arch::deepinfer_kv_cache_layout(model, &model.kv_source_layer_ids, &[], 0, 0, engine)
         }
         None => stage_kv_cache_layout(model, &(0..model.num_layers).collect::<Vec<_>>(), &[]),
     };

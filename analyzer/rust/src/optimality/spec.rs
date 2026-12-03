@@ -1,10 +1,11 @@
-//! Hardware peaks from `gpu/spec.json` — the R5 "hardware limit" rung — and the
-//! entry's measured `sustained` rates, the R4a "sustained limit" rung.
+//! Hardware peaks from `gpu/spec.json` — the R5 "hardware limit" rung (compute,
+//! HBM, and the one-way interconnect for communication leaves) — and the entry's
+//! measured `sustained` rates, the R4a "sustained limit" rung.
 //! [`DtypeClass`] also keys R4a's and R4b's measured GEMM rates.
 //!
 //! R5 divides each leaf's active throughput unit by the matching spec-sheet
 //! peak. Unlocked analysis reuses R3's grid regime; locked-batch analysis uses
-//! the leaf's current operating-point regime. The R4→R5 gap is therefore the
+//! the leaf's current operating-point regime. The R4b→R5 gap is therefore the
 //! profiled↔hardware maturity gap under the chosen batching assumption.
 //!
 //! The catalog JSON is parsed in exactly one place: [`crate::hardware::resolve_gpu`].
@@ -12,7 +13,7 @@
 //! onto the `GpuSpec` shape the fold needs. Adapter semantics are explicit here:
 //!
 //! - `gpu/spec.json` JSON `null` (unsupported dtype for that GPU) maps to `0.0`,
-//!   meaning "no hardware ceiling, R5 leaf degrades to R4".
+//!   meaning "no hardware ceiling, R5 leaf degrades to R4b".
 //! - `peak_tflops` falls back to bf16 for an unrecognized dtype (the common
 //!   training/inference default) — the UI resolver, by contrast, keeps `None` for
 //!   unknown dtypes and never defaulted GPUs.
@@ -36,6 +37,9 @@ pub(crate) struct GpuSpec {
     /// not measured).
     sustained_tflops_by_class: [f64; DtypeClass::COUNT],
     pub sustained_copy_gbps: f64,
+    /// One-way interconnect GB/s (the catalog's bidirectional
+    /// `interconnect_bandwidth_gbps` halved): a communication leaf's R5 rate.
+    pub interconnect_one_way_gbps: f64,
 }
 
 /// The tensor-core precision a dtype string runs at. R5 picks its spec-sheet
@@ -80,7 +84,7 @@ impl DtypeClass {
 impl GpuSpec {
     /// Dense compute peak (TFLOP/s) for a leaf's compute `dtype`. Falls back to
     /// bf16 (the common training/inference default) for an unrecognized dtype, and
-    /// to `0.0` — meaning "no hardware ceiling, R5 leaf degrades to R4" — when the
+    /// to `0.0` — meaning "no hardware ceiling, R5 leaf degrades to R4b" — when the
     /// matched spec entry lacks that field (e.g. an fp8 kernel on a pre-fp8 GPU).
     pub fn peak_tflops(&self, dtype: &str) -> f64 {
         match DtypeClass::of(dtype) {
@@ -120,7 +124,7 @@ impl GpuSpec {
 /// Resolve the run's `gpu_name` to a `gpu/spec.json` entry via the shared
 /// exact `name`/`aliases` resolver. Returns the matched canonical spec name (for
 /// the report, so the resolution is auditable) + its peaks. `None` when the
-/// file is absent/unparseable or no alias matches — R5 then collapses onto R4 (no
+/// file is absent/unparseable or no alias matches — R5 then collapses onto R4b (no
 /// hardware-gap bucket) with a logged caveat pointing at the missing alias.
 pub(crate) fn load_gpu_spec(repo_root: &Path, gpu_name: &str) -> Option<(String, GpuSpec)> {
     let resolved = resolve_gpu(repo_root, gpu_name)?;
@@ -139,6 +143,7 @@ pub(crate) fn load_gpu_spec(repo_root: &Path, gpu_name: &str) -> Option<(String,
         mem_bandwidth_gbps: resolved.mem_bandwidth_gbps.unwrap_or(0.0),
         sustained_tflops_by_class,
         sustained_copy_gbps: resolved.sustained_copy_gbps.unwrap_or(0.0),
+        interconnect_one_way_gbps: resolved.one_way_gbps().unwrap_or(0.0),
     };
     Some((resolved.canonical_name, spec))
 }

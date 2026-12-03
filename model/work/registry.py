@@ -16,6 +16,7 @@ from pathlib import Path
 from .core import Model
 from .models import (
     deepseek_v41,
+    ergo,
     glm52,
     glm53_flash,
     inkling,
@@ -47,6 +48,9 @@ REGISTRY: dict[str, Callable[[dict], Model]] = {
     # Qwen3.8-Flash-Next: GDN/QSA hybrid over gated hyper-connections, per-layer
     # n-gram embedding, MoE with a gated shared expert, one MTP layer; text only.
     "Qwen4ExpForConditionalGeneration": qwen4_exp.build,
+    # Amazon-FMR/Ergo: 48 SWA-512 (BF16 KV) + 16 Global NoPE (FP8 KV), L0 non-gated
+    # ReLU² dense + L1..63 MXFP4 routed & BF16 shared MegaMoE.
+    "ErgoForCausalLM": ergo.build,
 }
 
 

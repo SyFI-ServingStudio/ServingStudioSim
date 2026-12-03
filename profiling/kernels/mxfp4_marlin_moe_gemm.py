@@ -72,6 +72,7 @@ DOC = KernelDoc(
     ),
     # The measured vLLM operation has no separate PyTorch reference module.
     reference=None,
+    routed_experts=True,
 )
 
 

@@ -311,6 +311,23 @@ impl LocationCatalog {
                 }
             }
         }
+        // model.work leaves routed-expert calls to the run: each such location
+        // keeps its own R5 (local part) as necessary work, in this ladder's mode.
+        for kernel in &ladder.kernels {
+            if kernel.rungs.routed.total() <= 0.0 {
+                continue;
+            }
+            work_by_location
+                .get_mut(kernel.name.as_str())
+                .with_context(|| {
+                    format!(
+                        "routed-expert location {:?} has no semantic location rule",
+                        kernel.name
+                    )
+                })?
+                .add_routed(kernel.rungs.routed);
+        }
+        expected_floors.add_routed(ladder.routed_gpu_s());
         for work in work_by_location.values_mut() {
             work.set_worker_wall_time(gpu_count);
         }
@@ -492,7 +509,9 @@ fn validate_mapping(
 
 #[cfg(test)]
 mod tests {
+    use super::super::fold::RoutedWork;
     use super::super::levels::BaseRungs;
+    use super::super::FOLD_RUNGS;
     use super::*;
 
     fn location(name: &str) -> KernelLocation {
@@ -604,7 +623,6 @@ mod tests {
             busy: 10_000.0,
             balanced: 10_000.0,
             per_config_best: 9_000.0,
-            ignore_network: 9_000.0,
             sustained_limit: 8_700.0,
             achievable_limit: 8_500.0,
             hardware_limit: 8_000.0,
@@ -618,7 +636,7 @@ mod tests {
                 kind: "single_gemm".to_string(),
                 is_comm: false,
                 rungs: KernelRungs::from_gpu_ms([
-                    10_000.0, 9_000.0, 9_000.0, 8_700.0, 8_500.0, 8_000.0,
+                    10_000.0, 9_000.0, 8_700.0, 8_500.0, 8_000.0,
                 ]),
                 necessary_work: None,
             }],
@@ -641,6 +659,103 @@ mod tests {
         assert_eq!(ladder.rungs.segmented_necessary, Some(4.0));
         assert_eq!(ladder.rungs.scope_fused_necessary, Some(3.0));
         assert_eq!(ladder.special_chunks.fusion, Some(1.0));
+    }
+
+    /// model.work leaves routed-expert calls to the run: the location keeps
+    /// its own routed R5 share as necessary work, and both floors grow by it.
+    #[test]
+    fn a_routed_expert_location_adds_its_own_work_to_both_floors() {
+        let gpu_spec = GpuSpec::for_test(1000.0, 1000.0);
+        let label = IterationLabel {
+            floors: Floors {
+                fused: 1.0,
+                segmented: 1.0,
+            },
+            segments: vec![
+                bounded_segment("router", 0.0, 1e12, 1.0),
+                bounded_segment("experts", 0.0, 0.0, 0.0),
+            ],
+        };
+        let catalog = LocationCatalog {
+            maps: vec![LocationMap {
+                schema_version: 1,
+                mapping_id: "test".to_string(),
+                arch_types: vec!["test_arch".to_string()],
+                locations: vec![
+                    LocationRule {
+                        location: "moe.router".to_string(),
+                        semantics: vec!["router".to_string()],
+                    },
+                    LocationRule {
+                        location: "moe.experts".to_string(),
+                        semantics: vec!["experts".to_string()],
+                    },
+                ],
+            }],
+            pool_specs: BTreeMap::from([(
+                "unified".to_string(),
+                PoolModelSpec {
+                    arch_type: "test_arch".to_string(),
+                    fallback_dtype: "bf16".to_string(),
+                },
+            )]),
+            pipelined_pools: BTreeSet::new(),
+        };
+        let kernel = |name: &str, hardware_ms: f64, routed: RoutedWork| KernelContribution {
+            name: name.to_string(),
+            kind: "single_gemm".to_string(),
+            is_comm: false,
+            rungs: KernelRungs::from_gpu_ms([hardware_ms; FOLD_RUNGS]).with_routed(routed),
+            necessary_work: None,
+        };
+        let rungs_gpu_ms = BaseRungs {
+            real: 6_000.0,
+            busy: 6_000.0,
+            balanced: 6_000.0,
+            per_config_best: 6_000.0,
+            sustained_limit: 6_000.0,
+            achievable_limit: 6_000.0,
+            hardware_limit: 6_000.0,
+        };
+        let mut ladder = KernelLadder::worker(
+            "unified",
+            0,
+            &rungs_gpu_ms,
+            vec![
+                kernel("moe.router", 1_000.0, RoutedWork::default()),
+                kernel(
+                    "moe.experts",
+                    5_000.0,
+                    RoutedWork {
+                        compute: 0.0,
+                        memory: 5.0,
+                    },
+                ),
+            ],
+        );
+
+        catalog
+            .attribute_ladder(
+                "unified",
+                &[location("moe.router"), location("moe.experts")],
+                &mut ladder,
+                &label,
+                gpu_spec,
+                1.0,
+                NecessaryWorkPolicy::BatchLocked,
+            )
+            .expect("routed work reconciles with the floors it adds to");
+
+        assert_eq!(ladder.rungs.segmented_necessary, Some(6.0));
+        assert_eq!(ladder.rungs.scope_fused_necessary, Some(6.0));
+        let experts = ladder
+            .kernels
+            .iter()
+            .find(|kernel| kernel.name == "moe.experts")
+            .and_then(|kernel| kernel.necessary_work.as_ref())
+            .unwrap();
+        assert_eq!(experts.necessary_gpu_s(), 5.0);
+        assert_eq!(experts.memory_gpu_s, 5.0);
     }
 
     #[test]

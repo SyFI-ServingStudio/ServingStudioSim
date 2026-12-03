@@ -120,6 +120,7 @@ DOC = KernelDoc(
     ),
     # No separate PyTorch reference module exists for this launch.
     reference=None,
+    routed_experts=True,
 )
 
 

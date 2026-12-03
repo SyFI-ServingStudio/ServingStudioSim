@@ -2,7 +2,7 @@
 
 The Rust `optimality` subject emits, per aggregation **level** (cluster / pool /
 worker / iteration), telescoping buckets that sum to that level's Real GPU·s:
-`idle | imbalance | batching | communication | kernel_gap | power_gap |
+`idle | imbalance | batching | kernel_gap | power_gap |
 hardware_gap | hardware_optimal`.
 When the `model.work` labeler floors are available, the single green
 `hardware_optimal` is replaced by a three-step green ramp that sums back to it —
@@ -10,7 +10,8 @@ When the `model.work` labeler floors are available, the single green
 global-roofline floor; pale = recoverable weight-reload + activation I/O). The
 draw code is bucket-key driven, so both shapes render from the same loop.
 It also emits a per-kernel array (the balanced Real of each location split into
-batching / communication / kernel_gap / power_gap / hardware_gap / hardware_optimal).
+batching / kernel_gap / power_gap / hardware_gap / hardware_optimal; a
+communication leaf is limited by link rates like any other leaf).
 
 The overview emits four figures with the same horizontal stacked-bar shape aligned to the optimal
 floor (the green `hardware_optimal` segment sits at the left, waste grows
@@ -53,7 +54,6 @@ BUCKET_COLOR = {
     "hardware_gap": "#4C78A8",  # blue — best measured kernel ↔ spec sheet
     "power_gap": "#72B7B2",  # teal — sustained (power-capped) ↔ best measured kernel
     "kernel_gap": "#9ECAE9",  # light blue — this kernel ↔ sustained GEMM / copy
-    "communication": "#E45756",  # red — network
     "batching": "#F58518",  # orange — small-batch loss
     "imbalance": "#B279A2",  # purple — straggler
     "idle": "#98A2B3",  # grey — scheduler idle
@@ -62,7 +62,6 @@ BUCKET_LABEL = {
     "idle": "idle (scheduler)",
     "imbalance": "imbalance (straggler)",
     "batching": "batching (small batch)",
-    "communication": "communication (network)",
     "kernel_gap": "kernel gap (vs sustained GEMM / copy)",
     "power_gap": "power gap (sustained vs best measured)",
     "hardware_gap": "hardware gap (best measured vs spec)",
@@ -71,10 +70,9 @@ BUCKET_LABEL = {
     "fusion": "fusion headroom (op segmentation)",
     "hardware_necessary": "hardware-necessary (irreducible)",
 }
-# Kernel-level bars carry only the six attributable-to-a-leaf buckets.
+# Kernel-level bars carry only the five attributable-to-a-leaf buckets.
 KERNEL_BUCKETS = [
     "batching",
-    "communication",
     "kernel_gap",
     "power_gap",
     "hardware_gap",
@@ -114,7 +112,6 @@ RUNG_LABEL = {
     "busy": "R1 Busy",
     "balanced": "R2 Balanced",
     "per_config_best": "R3 Per-config best",
-    "ignore_network": "R4 Ignore network",
     "sustained_limit": "R4a Sustained limit",
     "achievable_limit": "R4b Achievable peak",
     "hardware_limit": "R5 Hardware limit",
@@ -302,7 +299,7 @@ def _render_kernels(
     _bucket_legend(ax, KERNEL_BUCKETS)
     suffix = " (normalized)" if normalize else ""
     ax.set_title(
-        f"{run_label}\nPer-kernel optimality{suffix} — batching / communication / hardware headroom"
+        f"{run_label}\nPer-kernel optimality{suffix} — batching / kernel / hardware headroom"
     )
     save_plot(fig, out_path)
     return out_path
@@ -328,7 +325,6 @@ def _render_worker_kernel_ladder(
         "busy": "balanced",
         "balanced": "balanced",
         "per_config_best": "per_config_best",
-        "ignore_network": "ignore_network",
         "sustained_limit": "sustained_limit",
         "achievable_limit": "achievable_limit",
         "hardware_limit": "hardware_limit",

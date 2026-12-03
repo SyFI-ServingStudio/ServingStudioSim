@@ -199,9 +199,9 @@ fn with_kda_sliced(layout: &KvCacheLayout, ways: u16, drop_draft: bool) -> KvCac
             continue;
         }
         out = out.with_part(if part.name == KDA_PART {
-            sliced(*part, ways)
+            sliced(part.clone(), ways)
         } else {
-            *part
+            part.clone()
         });
     }
     out
@@ -327,7 +327,7 @@ impl SpeculativeUnifiedModel for Glm53FlashPhaseSwitchedModel {
             .parts
             .iter()
             .find(|part| part.name == KDA_PART)
-            .copied()
+            .cloned()
             .expect("the GLM-5.3-Flash layout has a KDA part");
         let target = self.decode.target();
         Some(PhaseSwitchKvLayout {

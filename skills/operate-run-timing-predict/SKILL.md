@@ -46,9 +46,13 @@ The cases file is a top-level JSON array:
 - `iter` and `attn`: each case contains `groups`, one per expected attention-DP
   group. A group may contain `prefill_chunk_pairs` and either exact
   `decode_kv_lens` or `decode_count` plus `average_decode_length`.
+- `speculative_iter`: like `iter`, but decodes are exact `decode_requests`
+  `[kv_len, query_len]` pairs or `decode_count` plus `average_decode_length`
+  (each request `[average_decode_length, draft_tokens + 1]`).
 - `ffn`: each case contains `tokens_per_group`, one value per expected DP group.
 
-Do not mix exact decode lengths with the average-length shorthand. The number of
+Do not mix exact decode lengths with the average-length shorthand. A group holds
+at most 65536 decode requests in either form (`MAX_DECODE_REQUESTS`). The number of
 groups must match the selected architecture; use the validation error rather
 than guessing the parallel degree.
 
@@ -83,7 +87,7 @@ GPUs are not yours to use. A missing row then fails with `GpuDisabledError`
 profiled; the `cache build plan` lines printed just before it name the kernels. Report that error; do not drop
 `--no-gpu` to get past it without asking.
 
-Do not pin GPUs by default. A warm `profiling/profile.db` needs no GPU. On a cold
+Do not pin GPUs by default. A warm `profiling/profile_db/` needs no GPU. On a cold
 cache, timing-predict first walks the model to collect every row it uses that
 is missing, then has the profiling layer measure them all in one batch across
 the idle GPUs it selects, and only then costs the cases. Do not precompute a guessed row list or

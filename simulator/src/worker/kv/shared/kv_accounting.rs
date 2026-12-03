@@ -254,12 +254,19 @@ impl KvAccounting {
     #[cfg(test)]
     pub(crate) fn tokens_for_test(capacity_tokens: u64) -> SharedKvAccounting {
         let layout =
-            KvCacheLayout::new().with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1));
+            KvCacheLayout::new().with_part(crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         Arc::new(Self::resolve(&layout, KvAccountingOptions::default(), capacity_tokens).unwrap())
     }
 
     /// Resolve `layout` against a partition budget of `budget_bytes` (the
-    /// per-GPU KV budget times the partition's ranks).
+    /// per-GPU KV budget times the partition's ranks). Only the parts the
+    /// engine keeps in its shared pool are charged; a part in its own pool or
+    /// in preallocated slots costs the pool nothing beyond the engine's fixed
+    /// bytes.
     pub(crate) fn resolve(
         layout: &KvCacheLayout,
         options: KvAccountingOptions,
@@ -278,12 +285,12 @@ impl KvAccounting {
         layout.validate()?;
         for padding in &options.part_padding {
             ensure!(
-                layout.parts.iter().any(|part| part.name == padding.part),
-                "kv_part_padding names part `{}`, which the layout does not have (its parts: {})",
+                layout.pool_parts().any(|part| part.name == padding.part),
+                "kv_part_padding names part `{}`, which the layout's shared pool does not \
+                 have (its pool parts: {})",
                 padding.part,
                 layout
-                    .parts
-                    .iter()
+                    .pool_parts()
                     .map(|part| part.name)
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -291,8 +298,7 @@ impl KvAccounting {
         }
         let with_overhead = options.overhead == KvOverhead::Vllm;
         let bytes_per_unit = layout
-            .parts
-            .iter()
+            .pool_parts()
             .map(|part| charged_bytes_per_entry(part, &options))
             .fold(0, gcd);
         ensure!(
@@ -305,7 +311,7 @@ impl KvAccounting {
         let mut state_units = 0;
         let mut align_estimate_units = 0;
         let mut reusable_state_units = 0;
-        for part in &layout.parts {
+        for part in layout.pool_parts() {
             let units = charged_bytes_per_entry(part, &options) / bytes_per_unit;
             match part.growth {
                 KvGrowth::PerToken { tokens_per_entry } => per_token.push(PerTokenCharge {
@@ -570,15 +576,14 @@ impl KvAccounting {
         self.per_token_units(prompt_tokens) + window + self.state_units
     }
 
-    /// [`Self::estimated_request_units`] split over the layout's parts, in
-    /// their order: what each part holds for the request and its units.
+    /// [`Self::estimated_request_units`] split over the layout's shared-pool
+    /// parts ([`KvCacheLayout::pool_parts`]), in their order: what each part holds for the request and its units.
     /// Built for the report only; the parts sum to `estimated_request_units`.
     pub(super) fn estimated_request_by_part(&self, prompt_tokens: u64) -> Vec<PartInEstimate> {
         let in_flight = self.max_in_flight_tokens.unwrap_or(prompt_tokens);
         let allocated = prompt_tokens.div_ceil(self.block_tokens) * self.block_tokens;
         self.layout
-            .parts
-            .iter()
+            .pool_parts()
             .map(|part| {
                 let units_per_entry =
                     charged_bytes_per_entry(part, &self.options) / self.bytes_per_unit;
@@ -918,7 +923,11 @@ mod tests {
     }
 
     fn full_only(bytes_per_token: u64) -> KvCacheLayout {
-        KvCacheLayout::new().with_part(KvCachePart::per_token("kv", bytes_per_token))
+        KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "kv",
+            bytes_per_token,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ))
     }
 
     #[test]
@@ -943,9 +952,26 @@ mod tests {
     /// window, all with the same per-token bytes for easy arithmetic.
     fn swa_layout() -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 10))
-            .with_part(KvCachePart::sliding_window("swa", 512, 10))
-            .with_part(KvCachePart::sliding_window("sconv", 4, 20).padded_to(30))
+            .with_part(KvCachePart::per_token(
+                "global",
+                10,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                512,
+                10,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::sliding_window(
+                    "sconv",
+                    4,
+                    20,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(30),
+            )
     }
 
     #[test]
@@ -991,8 +1017,19 @@ mod tests {
     /// mamba-aligned 1056-token engine block.
     fn gdn_layout() -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("gqa", 100))
-            .with_part(KvCachePart::per_request("gdn", 300_000).padded_to(316_800))
+            .with_part(KvCachePart::per_token(
+                "gqa",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::per_request(
+                    "gdn",
+                    300_000,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(316_800),
+            )
             .with_engine(EngineOverhead {
                 block_tokens: Some(1_056),
                 fixed_device_bytes: 0,
@@ -1029,7 +1066,7 @@ mod tests {
         );
         // A speculative block per draft is held; the estimate adds the align copy.
         let mut speculative = gdn_layout();
-        speculative.parts[1] = speculative.parts[1].with_copies(2);
+        speculative.parts[1] = speculative.parts[1].clone().with_copies(2);
         assert_eq!(
             cached(&speculative).held_while_running(2_000, 1),
             2_112 + 2 * 3_168
@@ -1306,5 +1343,71 @@ mod tests {
         assert!(resolve(&gdn_layout(), PrefixResumePoints::PromptEnd, None).is_err());
         assert!(resolve(&gdn_layout(), PrefixResumePoints::ContextEnd, Some(1_056)).is_err());
         assert!(resolve(&swa_layout(), PrefixResumePoints::ContextEnd, None).is_err());
+    }
+
+    #[test]
+    fn parts_outside_the_shared_pool_change_no_charge() {
+        use crate::arch::kv_layout::{KvPrecision, ModelRole, PartStorage};
+        // A draft window in a pool of its own and a state kept in
+        // preallocated slots: listed in the layout, never charged.
+        let with_outside = gdn_layout()
+            .with_part(
+                KvCachePart::sliding_window("draft", 4_096, 14, KvPrecision::BF16)
+                    .held_by(ModelRole::Draft)
+                    .stored_in(PartStorage::OwnPool),
+            )
+            .with_part(
+                KvCachePart::per_request("slot", 12_344, KvPrecision::FP32)
+                    .stored_in(PartStorage::PreallocatedSlots),
+            );
+        for overhead in [KvOverhead::Vllm, KvOverhead::None] {
+            let resolve = |layout: &KvCacheLayout| {
+                KvAccounting::resolve(
+                    layout,
+                    KvAccountingOptions {
+                        prefix_caching: true,
+                        ..options(overhead)
+                    },
+                    1 << 40,
+                )
+                .unwrap()
+            };
+            let (pooled, outside) = (resolve(&gdn_layout()), resolve(&with_outside));
+            assert_eq!(outside.bytes_per_unit(), pooled.bytes_per_unit());
+            assert_eq!(outside.capacity_units(), pooled.capacity_units());
+            assert_eq!(
+                outside.reusable_state_units(),
+                pooled.reusable_state_units()
+            );
+            assert_eq!(
+                outside.linear_units_per_token(),
+                pooled.linear_units_per_token()
+            );
+            for len in [1, 1_000, 100_000] {
+                assert_eq!(
+                    outside.estimated_request_units(len),
+                    pooled.estimated_request_units(len)
+                );
+                assert_eq!(outside.needed_to_admit(len), pooled.needed_to_admit(len));
+                assert_eq!(outside.transfer_bytes(len), pooled.transfer_bytes(len));
+                assert_eq!(
+                    outside.estimated_request_by_part(len).len(),
+                    pooled.estimated_request_by_part(len).len()
+                );
+            }
+        }
+        // A part padding may name only a part the shared pool charges.
+        let names_slot = KvAccounting::resolve(
+            &with_outside,
+            KvAccountingOptions {
+                part_padding: vec![PartPadding {
+                    part: "slot".to_string(),
+                    charge: PartCharge::Unpadded,
+                }],
+                ..options(KvOverhead::Vllm)
+            },
+            1 << 40,
+        );
+        assert!(names_slot.is_err());
     }
 }

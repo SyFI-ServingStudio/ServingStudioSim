@@ -789,17 +789,17 @@ fn make_core_run(path: &Path) {
             "available": true,
             "unit": "gpu_seconds",
             "optimality_ratio": 0.33,
-            "bucket_keys": ["idle", "imbalance", "batching", "communication", "hardware_gap", "hardware_optimal"],
+            "bucket_keys": ["idle", "imbalance", "batching", "kernel_gap", "hardware_gap", "hardware_optimal"],
             "levels": [{
                 "level": "cluster", "key": "cluster", "label": "Cluster", "total": 96.0,
                 "buckets": {"idle": 29.0, "imbalance": 0.0, "batching": 15.6,
-                            "communication": 1.8, "hardware_gap": 17.8, "hardware_optimal": 31.8},
+                            "kernel_gap": 1.8, "hardware_gap": 17.8, "hardware_optimal": 31.8},
                 "optimality_ratio": 0.33
             }],
             "kernels": [{
                 "name": "afd.attn.decode", "kind": "flashinfer_attn_decode", "is_comm": false,
                 "real": 45.7,
-                "buckets": {"batching": 4.3, "communication": 0.0, "hardware_gap": 16.7, "hardware_optimal": 24.7}
+                "buckets": {"batching": 4.3, "kernel_gap": 0.0, "hardware_gap": 16.7, "hardware_optimal": 24.7}
             }]
         }"#,
     )

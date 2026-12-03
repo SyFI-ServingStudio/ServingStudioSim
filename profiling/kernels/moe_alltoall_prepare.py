@@ -34,6 +34,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork
 
 KIND: str = "moe_alltoall_prepare"
 
@@ -81,7 +82,17 @@ DOC = KernelDoc(
     ),
     # No separate PyTorch reference implements this multi-GPU metadata pass.
     reference=None,
+    fuses_communication=True,
 )
+
+
+def work(args: MoeAlltoallPrepareArgs) -> KernelWork:
+    """The local HBM traffic of one GPU: its expert IDs and weights read, and
+    the send / receive row indices written; the row's bus bandwidth gives the
+    network bytes."""
+
+    rows = args.tokens_per_rank * args.top_k
+    return KernelWork(flops=0.0, hbm_bytes=float(rows * (4 + 4) + rows * 4 * 2))
 
 
 register(

@@ -16,6 +16,7 @@ pub mod compressed_sparse_mla_decode;
 pub mod compressed_sparse_mla_prefill;
 pub mod compressed_sparse_mla_rope_cast;
 pub mod copy_engine_batch;
+pub mod cute_gemm_rs;
 pub mod deep_select_logits_topk;
 pub mod deep_select_topk;
 pub mod dsa_compressed_mqa_logits_prefill;
@@ -50,6 +51,7 @@ pub mod fp32_row_split_layer_norm;
 pub mod fp8_block_quant;
 pub mod fp8_blockscale_grouped_gemm;
 pub mod fp8_per_token_group_quant;
+pub mod fused_ag_gemm;
 pub mod fused_norm_rope_cast;
 pub mod fused_sample;
 pub mod gdn_causal_conv_decode;
@@ -85,6 +87,7 @@ pub mod logits_topk;
 pub mod mega_gate;
 pub mod mega_mhc;
 pub mod mega_moe;
+pub mod mega_moe_relu2_postnorm;
 pub mod mhc_fused_post_pre_rms_norm;
 pub mod mhc_fused_sum_post_pre_rms_norm;
 pub mod mhc_post;
@@ -135,7 +138,9 @@ pub mod rms_norm;
 pub mod rms_norm_mxfp8;
 pub mod row_all_gather;
 pub mod row_scatter_gather;
+pub mod sparse_mla_shard_q;
 pub mod rs_sconv_ag_residual_rms_norm;
+pub mod sandwich_gated_residual_rms_norm;
 pub mod scaled_silu;
 pub mod sconv_qkvr_prep;
 pub mod sigmoid_gated_rms_norm;
@@ -211,6 +216,9 @@ pub use compressed_sparse_mla_rope_cast::{
     CompressedSparseMlaRopeCastKernelInput, CompressedSparseMlaRopeCastSpec, prefill_chunk_plan,
     swapab_layer,
     SWAPAB_MAX_TOKENS,
+};
+pub use cute_gemm_rs::{
+    CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, CuteGemmRsSpec,
 };
 pub use deep_select_logits_topk::{
     DeepSelectLogitsTopkKernel, DeepSelectLogitsTopkKernelConfig, DeepSelectLogitsTopkKernelInput,
@@ -327,6 +335,9 @@ pub use fp8_blockscale_grouped_gemm::{
 pub use fp8_per_token_group_quant::{
     Fp8PerTokenGroupQuantKernel, Fp8PerTokenGroupQuantKernelConfig,
     Fp8PerTokenGroupQuantKernelInput, Fp8PerTokenGroupQuantSpec,
+};
+pub use fused_ag_gemm::{
+    FusedAgGemmKernel, FusedAgGemmKernelConfig, FusedAgGemmKernelInput, FusedAgGemmSpec,
 };
 pub use fused_norm_rope_cast::{
     FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput,
@@ -447,6 +458,10 @@ pub use logits_topk::{
 pub use mega_gate::{MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec};
 pub use mega_mhc::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec};
 pub use mega_moe::{MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput, MegaMoeSpec};
+pub use mega_moe_relu2_postnorm::{
+    MegaMoeRelu2PostnormKernel, MegaMoeRelu2PostnormKernelConfig, MegaMoeRelu2PostnormKernelInput,
+    MegaMoeRelu2PostnormSpec,
+};
 pub use mhc_fused_post_pre_rms_norm::{MhcFusedPostPreRmsNormKernel, MhcFusedPostPreRmsNormSpec};
 pub use mhc_fused_sum_post_pre_rms_norm::{
     MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormKernel, MhcFusedSumPostPreRmsNormSpec,
@@ -599,9 +614,17 @@ pub use row_scatter_gather::{
     RowScatterGatherDirection, RowScatterGatherKernel, RowScatterGatherKernelConfig,
     RowScatterGatherKernelInput, RowScatterGatherSpec,
 };
+pub use sparse_mla_shard_q::{
+    SparseMlaShardQKernel, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput,
+    SparseMlaShardQSpec,
+};
 pub use rs_sconv_ag_residual_rms_norm::{
     RsSconvAgResidualRmsNormKernel, RsSconvAgResidualRmsNormKernelConfig,
     RsSconvAgResidualRmsNormKernelInput, RsSconvAgResidualRmsNormSpec,
+};
+pub use sandwich_gated_residual_rms_norm::{
+    SandwichGatedResidualRmsNormKernel, SandwichGatedResidualRmsNormKernelConfig,
+    SandwichGatedResidualRmsNormKernelInput, SandwichGatedResidualRmsNormSpec,
 };
 pub use scaled_silu::{
     ScaledSiluKernel, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,

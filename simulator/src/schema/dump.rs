@@ -182,6 +182,8 @@ mod tests {
             [
                 pair("prefill_chunk_pairs", "int_pair_list"),
                 pair("decode_requests", "int_pair_list"),
+                pair("decode_count", "int"),
+                pair("average_decode_length", "int"),
             ]
         );
         assert_eq!(

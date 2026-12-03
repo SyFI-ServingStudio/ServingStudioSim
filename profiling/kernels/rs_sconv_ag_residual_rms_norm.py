@@ -26,6 +26,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork
 
 KIND: str = "rs_sconv_ag_residual_rms_norm"
 
@@ -99,7 +100,23 @@ DOC = KernelDoc(
         "to a power of two), so num_gpus is at most 8.",
     ),
     reference="profiling.runners.comm.rs_sconv_ag_residual_rms_norm_reference",
+    fuses_communication=True,
 )
+
+
+def work(args: RsSconvAgResidualRmsNormArgs) -> KernelWork:
+    """The local HBM traffic of one GPU: its partials read once (two with the
+    MoE sink), its shard's conv taps, residual and conv-state write, and the
+    gathered rows normalized and written; the row's bus bandwidth gives the
+    network bytes. The conv and RMSNorm arithmetic is negligible."""
+
+    itemsize = args.dtype.size_bytes()
+    row = args.hidden_dim * itemsize
+    shard_rows = -(-args.num_tokens // args.num_gpus)
+    partials = args.num_tokens * row * (2 if args.has_shared else 1)
+    shard = shard_rows * row * (args.conv_kernel_size + 2)
+    gathered = args.num_tokens * row * 2
+    return KernelWork(flops=0.0, hbm_bytes=float(partials + shard + gathered))
 
 
 register(
