@@ -325,6 +325,7 @@ fn attention_config(
         index_cache_format: "page_planar_fp8_fp32_scale".to_string(),
         index_prefill_span_mode: "single_causal_tail".to_string(),
         index_decode_context_mode: "uniform".to_string(),
+        index_decode_topk_context_mode: None,
         index_decode_page_mapping: "unique_scattered".to_string(),
         rope_is_neox_style: false,
         index_clean_logits: false,

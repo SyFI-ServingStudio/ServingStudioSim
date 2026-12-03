@@ -176,6 +176,8 @@ pub struct VllmGlm52DsaAttnLocalWorkletConfig {
     pub index_cache_format: String,
     pub index_prefill_span_mode: String,
     pub index_decode_context_mode: String,
+    /// The decode top-k's `context_mode` when it differs from the logits'.
+    pub index_decode_topk_context_mode: Option<String>,
     pub index_decode_page_mapping: String,
     /// GLM-5.2 rotates the MLA query half-and-half (GPT-J style), so this is
     /// `false`; vLLM passes the same literal at `deepseek_v2.py:505`.
@@ -299,6 +301,7 @@ impl VllmGlm52DsaAttnLocalWorklet {
             cache_format: cfg.index_cache_format.clone(),
             prefill_span_mode: cfg.index_prefill_span_mode.clone(),
             decode_context_mode: cfg.index_decode_context_mode.clone(),
+            decode_topk_context_mode: cfg.index_decode_topk_context_mode.clone(),
             decode_page_mapping: cfg.index_decode_page_mapping.clone(),
             clean_logits: cfg.index_clean_logits,
             launch_graph: DsaIndexerLaunchGraph::Separate,
@@ -1033,6 +1036,7 @@ mod tests {
             index_cache_format: "page_planar_fp8_fp32_scale".to_string(),
             index_prefill_span_mode: "single_causal_tail".to_string(),
             index_decode_context_mode: "uniform".to_string(),
+            index_decode_topk_context_mode: None,
             index_decode_page_mapping: "unique_scattered".to_string(),
             rope_is_neox_style: false,
             index_clean_logits: false,

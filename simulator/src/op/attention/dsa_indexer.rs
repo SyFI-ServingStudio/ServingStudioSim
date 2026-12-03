@@ -107,6 +107,8 @@ pub struct DsaIndexerConfig {
     pub cache_format: String,
     pub prefill_span_mode: String,
     pub decode_context_mode: String,
+    /// The decode top-k's `context_mode`; `None` uses `decode_context_mode`.
+    pub decode_topk_context_mode: Option<String>,
     pub decode_page_mapping: String,
     pub clean_logits: bool,
     pub launch_graph: DsaIndexerLaunchGraph,
@@ -591,7 +593,10 @@ fn subkernel_configs(cfg: &DsaIndexerConfig) -> Result<SubkernelConfigs, BuildEr
             logits_row_stride: cfg.logits_row_stride.clone(),
             logits_dtype: cfg.logits_dtype,
             index_dtype: cfg.index_dtype.clone(),
-            context_mode: cfg.decode_context_mode.clone(),
+            context_mode: cfg
+                .decode_topk_context_mode
+                .clone()
+                .unwrap_or_else(|| cfg.decode_context_mode.clone()),
         },
         decode_unpack: elementwise.decode_unpack,
     })
@@ -929,6 +934,7 @@ mod tests {
             cache_format: "page_planar_fp8_fp32_scale".to_string(),
             prefill_span_mode: "single_causal_tail".to_string(),
             decode_context_mode: "uniform".to_string(),
+            decode_topk_context_mode: None,
             decode_page_mapping: "unique_scattered".to_string(),
             clean_logits: false,
             launch_graph: DsaIndexerLaunchGraph::Separate,

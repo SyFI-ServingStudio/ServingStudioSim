@@ -201,17 +201,37 @@ pub enum DsaTopkDecode {
     VllmCuda,
     /// The faster of DeepSelect and `persistent_topk` at each shape.
     BestOfDeepSelect,
+    /// `persistent_topk` priced on `uniform_measured` logits (seeded draws
+    /// from a measured live-indexer score CDF) instead of the `uniform`
+    /// linspace template, whose run lengths fall off cliffs at some context
+    /// lengths for both kernels (B200 2026-12-01: 100k rows 3-4x slower,
+    /// 64k/128k fast).
+    VllmCudaMeasured,
+    /// The faster of DeepSelect and `persistent_topk`, both on
+    /// `uniform_measured` logits.
+    BestOfDeepSelectMeasured,
 }
 
 /// The `dsa_topk_decode` choices the launcher schema advertises.
-pub const DSA_TOPK_DECODES: [&str; 2] = ["vllm_cuda", "best_of_deep_select"];
+pub const DSA_TOPK_DECODES: [&str; 4] =
+    ["vllm_cuda", "best_of_deep_select", "vllm_cuda_measured", "best_of_deep_select_measured"];
 
 impl DsaTopkDecode {
     /// The `dsa_persistent_topk_decode` backends this choice prices from.
     pub fn backends(self) -> Vec<&'static str> {
         match self {
-            Self::VllmCuda => vec!["vllm_cuda"],
-            Self::BestOfDeepSelect => vec!["deep_select", "vllm_cuda"],
+            Self::VllmCuda | Self::VllmCudaMeasured => vec!["vllm_cuda"],
+            Self::BestOfDeepSelect | Self::BestOfDeepSelectMeasured => {
+                vec!["deep_select", "vllm_cuda"]
+            }
+        }
+    }
+
+    /// The top-k's `context_mode` override; `None` keeps the indexer's.
+    pub fn context_mode(self) -> Option<&'static str> {
+        match self {
+            Self::VllmCuda | Self::BestOfDeepSelect => None,
+            Self::VllmCudaMeasured | Self::BestOfDeepSelectMeasured => Some("uniform_measured"),
         }
     }
 }
@@ -385,6 +405,8 @@ fn build_configs_for(
         &mut local.cycle_shared_attention,
     ] {
         attention.index_decode_topk_backends = parallel.dsa_topk_decode.backends();
+        attention.index_decode_topk_context_mode =
+            parallel.dsa_topk_decode.context_mode().map(str::to_string);
     }
     // The modular experts take routing already chosen, so the router runs
     // vLLM's bias top-k on each GPU's own tokens before dispatch.

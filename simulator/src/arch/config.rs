@@ -383,7 +383,7 @@ const EXPERT_EXCHANGES: [&str; 3] =
 const PP_ROUTED_MOE_CHOICES: [&str; 2] =
     crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::PP_ROUTED_MOE_CHOICES;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
-const GLM52_DSA_TOPK_DECODES: [&str; 2] =
+const GLM52_DSA_TOPK_DECODES: [&str; 4] =
     crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DSA_TOPK_DECODES;
 const DRAFT_TOPKS: [&str; 2] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_TOPKS;
 

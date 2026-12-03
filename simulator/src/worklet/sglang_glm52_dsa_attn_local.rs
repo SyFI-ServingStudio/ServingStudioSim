@@ -198,6 +198,7 @@ impl SglangGlm52DsaAttnLocalWorklet {
             cache_format: cfg.index_cache_format.clone(),
             prefill_span_mode: cfg.index_prefill_span_mode.clone(),
             decode_context_mode: cfg.index_decode_context_mode.clone(),
+            decode_topk_context_mode: None,
             decode_page_mapping: cfg.index_decode_page_mapping.clone(),
             clean_logits: cfg.index_clean_logits,
             launch_graph: DsaIndexerLaunchGraph::FusedQueryRopeAndKeyStore,
