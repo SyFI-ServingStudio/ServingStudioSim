@@ -1,0 +1,18 @@
+colo mbt1024  calls   43560 mean tokens/call     468 mean us/call    33.6  ns/token   71.8  fit: 10.8 us + 48.8 ns/token
+      tokens [0,256) n    556  ns/token   96.5
+      tokens [256,512) n  29530  ns/token   76.7
+      tokens [512,1024) n  13474  ns/token   65.2
+colo mbt2048  calls   25012 mean tokens/call    1001 mean us/call    56.9  ns/token   56.8  fit: 7.2 us + 49.6 ns/token
+      tokens [0,256) n    173  ns/token  149.5
+      tokens [256,512) n     85  ns/token   76.8
+      tokens [512,1024) n  16938  ns/token   57.3
+      tokens [1024,2048) n   7816  ns/token   55.8
+colo mbt8192  calls   10244 mean tokens/call    3033 mean us/call   142.8  ns/token   47.1  fit: 12.0 us + 43.1 ns/token
+      tokens [0,256) n   2214  ns/token  161.4
+      tokens [256,512) n    771  ns/token   77.8
+      tokens [512,1024) n   1082  ns/token   61.4
+      tokens [1024,2048) n   1227  ns/token   52.2
+      tokens [2048,8192) n   4950  ns/token   45.2
+PD P          calls    3131 mean tokens/call   25927 mean us/call   763.6  ns/token   29.5  fit: 58.0 us + 27.2 ns/token
+      tokens [2048,8192) n     59  ns/token   39.0
+      tokens [8192,40000) n   3072  ns/token   29.4

@@ -1,0 +1,2318 @@
+[
+ {
+  "backend": "vllm_triton",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 2.2080000000000837
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 2.207999999999629
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 7.967999999999847
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 1.88799999999992
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 1.8559999999997672
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 11.838999999999942
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 12.831000000000131
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 1.6320000000005166
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 11.679999999999836
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 7.6159999999999854
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 29.920000000000073
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 7.8729999999995925
+   }
+  ],
+  "total_us": 99.51899999999932,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 3.2959999999998217
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 3.1359999999999673
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 12.480000000000018
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 2.048000000000229
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 1.9520000000002256
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 21.88799999999992
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 23.840000000000146
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 1.9200000000000728
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 13.024999999999864
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 9.952000000000226
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 30.527000000000044
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 10.624000000000024
+   }
+  ],
+  "total_us": 134.68800000000056,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 5.182999999999993
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 4.9920000000000755
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 23.295999999999935
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 2.655999999999949
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 2.5920000000000982
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 32.31999999999971
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 40.320000000000164
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 2.463999999999942
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 17.855000000000018
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 15.391999999999825
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 31.423999999999978
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 20.320000000000164
+   }
+  ],
+  "total_us": 198.81399999999985,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 6.623999999999796
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 6.591999999999871
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 42.97600000000011
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 3.744000000000142
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 3.711999999999989
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 58.07999999999993
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 75.35899999999992
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 3.6480000000001382
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 34.65599999999995
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 28.128000000000156
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 39.61499999999978
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 40.41599999999971
+   }
+  ],
+  "total_us": 343.5499999999995,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 5.279999999999745
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 5.024000000000342
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 23.55199999999968
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 2.624000000000251
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 2.624000000000251
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 31.90399999999954
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 40.19200000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 2.5279999999997926
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 28.734999999999673
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 17.791999999999916
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 110.30299999999988
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 20.31899999999996
+   }
+  ],
+  "total_us": 290.87699999999904,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 6.944000000000415
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 6.878999999999905
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 43.039999999999964
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 3.744000000000142
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 3.6799999999998363
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 57.24800000000005
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 74.52799999999979
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 3.61600000000044
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 40.51200000000017
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 29.98400000000038
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 111.29599999999982
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 39.391999999999825
+   }
+  ],
+  "total_us": 420.86300000000074,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 10.431999999999789
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 11.199999999999818
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 81.91899999999987
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 6.143000000000029
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 6.079999999999927
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 105.3420000000001
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 144.09299999999985
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 5.824000000000069
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 68.22300000000041
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 55.103000000000065
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 115.29400000000078
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 69.4380000000001
+   }
+  ],
+  "total_us": 679.0910000000008,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 18.113000000000284
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 21.119000000000597
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 157.53499999999985
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.303999999999974
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.975999999999658
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 199.58200000000033
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 281.3430000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 10.175999999999476
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 121.11899999999969
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 106.46399999999994
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 140.28600000000006
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 129.85600000000022
+   }
+  ],
+  "total_us": 1206.8730000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 10.239999999999782
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 11.264000000000124
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 82.94300000000021
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 6.143999999999778
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 6.0479999999997744
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 101.75900000000001
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 144.95899999999983
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 5.791999999999916
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 72.73499999999967
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 55.96699999999964
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 428.18899999999985
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 68.83100000000013
+   }
+  ],
+  "total_us": 994.8709999999987,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 18.367999999999938
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 20.960000000000036
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 159.45499999999993
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.367999999999938
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.495999999999185
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 195.16600000000017
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 279.6779999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 10.144000000000233
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 131.51900000000023
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 107.71100000000024
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 433.72500000000036
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 128.57499999999982
+   }
+  ],
+  "total_us": 1506.165,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 36.41599999999994
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 41.85599999999977
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 312.4480000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.519999999999527
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.263999999999214
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 383.2960000000003
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 556.9920000000002
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 18.623999999999796
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 234.97599999999875
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 208.70399999999972
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 443.04099999999926
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 248.09599999999955
+   }
+  ],
+  "total_us": 2523.2329999999965,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 74.84799999999973
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 79.45600000000013
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 615.0370000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 37.18299999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 36.736000000000786
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 758.5880000000006
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 1107.1629999999968
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 35.36000000000058
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 471.9969999999994
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 416.9579999999987
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 538.3650000000016
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 486.8130000000019
+   }
+  ],
+  "total_us": 4658.504000000001,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 36.57500000000073
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 41.663000000000466
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 318.39799999999923
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.32800000000134
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.00799999999981
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 384.5740000000005
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 553.5
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 18.623999999999796
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 269.630000000001
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 213.88700000000063
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 1697.0130000000008
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 249.88700000000063
+   }
+  ],
+  "total_us": 3822.087000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 74.72000000000003
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 79.32699999999932
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 624.2530000000006
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 36.76800000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 37.12000000000012
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 760.3160000000007
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 1096.6979999999967
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 35.391999999999825
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 495.29299999999967
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 423.03800000000047
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 1718.7109999999993
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 490.3010000000004
+   }
+  ],
+  "total_us": 5871.936999999997,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 151.03899999999703
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 156.22299999999814
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 1235.9930000000022
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 72.35199999999895
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 71.93500000000131
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 1521.8790000000008
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 2192.115
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 69.31200000000536
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 922.3299999999999
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 838.2030000000013
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 1755.9250000000002
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 970.6180000000022
+   }
+  ],
+  "total_us": 9957.924000000006,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 305.21399999999994
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 309.47000000000116
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 2441.743999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 142.6229999999996
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 142.20699999999488
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 3044.043999999998
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 4399.8110000000015
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 136.70299999999952
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 1862.1000000000022
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 1686.1009999999987
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 2117.0729999999894
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 1936.850999999995
+   }
+  ],
+  "total_us": 18523.940999999977,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 74.68700000000172
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 79.45499999999993
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 626.9719999999998
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 37.12000000000012
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 36.79999999999927
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 794.4279999999999
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 1121.5939999999973
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 35.5199999999968
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 529.9490000000005
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 422.6529999999984
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 3390.2220000000016
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 491.1970000000001
+   }
+  ],
+  "total_us": 7640.596999999995,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 151.42299999999523
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 156.3509999999951
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 1235.5450000000055
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 72.06300000000192
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 72.12700000000041
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 1582.679
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 2181.8110000000015
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 69.1840000000002
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 983.9619999999995
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 837.9790000000003
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 3435.5629999999946
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 970.1059999999998
+   }
+  ],
+  "total_us": 11748.792999999994,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 305.27900000000227
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 310.5580000000009
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 2455.8250000000044
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 142.4310000000005
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 142.27100000000064
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 3190.349000000002
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 4378.886999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 136.79899999999907
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 1835.8929999999964
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 1672.5339999999997
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 3512.074999999997
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 1930.1970000000001
+   }
+  ],
+  "total_us": 20013.098,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 613.3410000000003
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 618.076
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 4875.9389999999985
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 283.16599999999744
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 283.23099999999977
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 6374.713999999978
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 8931.659
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 271.70999999999185
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 3718.186000000016
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 3370.220000000001
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 4228.7750000000015
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 3856.873000000007
+   }
+  ],
+  "total_us": 37425.88999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 18.24000000000001
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 21.087999999999738
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 158.30299999999988
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.367999999999938
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.399999999999636
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 193.47100000000046
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 278.59000000000015
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 10.17599999999993
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 138.94400000000041
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 108.60799999999927
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 148.60699999999997
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 128.92699999999968
+   }
+  ],
+  "total_us": 1225.721999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 36.44800000000032
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 41.5669999999991
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 311.83799999999974
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.264000000000124
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.23199999999997
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 378.654
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 551.0360000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 18.623999999999796
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 252.02999999999975
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 211.32600000000002
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 261.02200000000084
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 248.70299999999997
+   }
+  ],
+  "total_us": 2349.7439999999997,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 75.10299999999916
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 79.58300000000054
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 619.0680000000011
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 37.15100000000166
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 36.79899999999907
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 753.530999999999
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 1116.8889999999992
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 35.35900000000038
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 466.1419999999998
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 416.9889999999996
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 516.6700000000019
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 486.6209999999992
+   }
+  ],
+  "total_us": 4639.905000000001,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 151.32699999999932
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 156.41500000000087
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 1224.4729999999981
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 72.47899999999981
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 71.67900000000009
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 1500.8240000000005
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 2194.8029999999994
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 69.2470000000003
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 937.1150000000007
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 837.4990000000016
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 1028.4739999999947
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 966.7459999999992
+   }
+  ],
+  "total_us": 9211.080999999995,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 18.11200000000008
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 20.832000000000335
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 158.30200000000013
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.367999999999938
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 10.656000000000859
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 193.15099999999984
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 278.01300000000083
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 10.176000000000386
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 138.46299999999974
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 108.79899999999998
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 140.54300000000012
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 128.57499999999982
+   }
+  ],
+  "total_us": 1215.990000000002,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 36.41599999999926
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 41.31200000000081
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 312.0630000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.168000000000575
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 19.167999999999665
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 378.78200000000015
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 551.4210000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 18.65599999999995
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 253.34300000000076
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 211.2310000000016
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 274.04599999999937
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 247.42300000000068
+   }
+  ],
+  "total_us": 2363.029000000003,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 75.10299999999916
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 79.83899999999994
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 619.357
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 36.89600000000064
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 36.70400000000063
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 752.764000000001
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 1098.905999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 35.42399999999907
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 465.40599999999904
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 416.22199999999793
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 538.7170000000006
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 487.4539999999979
+   }
+  ],
+  "total_us": 4642.791999999995,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "vllm_triton",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 151.51900000000023
+   },
+   {
+    "name": "l2norm_fwd_kernel2",
+    "us": 156.70299999999952
+   },
+   {
+    "name": "kda_gate_cumsum_fwd_kernel",
+    "us": 1224.1209999999992
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 71.96800000000076
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array",
+    "us": 72.15900000000329
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter",
+    "us": 1499.030999999999
+   },
+   {
+    "name": "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
+    "us": 2206.803
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloa",
+    "us": 69.27899999999954
+   },
+   {
+    "name": "merge_16x16_to_64x64_inverse_kernel",
+    "us": 936.505999999994
+   },
+   {
+    "name": "recompute_w_u_fwd_kernel",
+    "us": 830.2669999999998
+   },
+   {
+    "name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "us": 945.1150000000016
+   },
+   {
+    "name": "chunk_gla_fwd_kernel_o",
+    "us": 964.1540000000005
+   }
+  ],
+  "total_us": 9127.624999999996,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 3.008000000000038
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 6.655999999999949
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 52.382999999999925
+   }
+  ],
+  "total_us": 62.04699999999991,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 2.9120000000000346
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 9.43999999999994
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 52.736999999999966
+   }
+  ],
+  "total_us": 65.08899999999994,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 3.872000000000071
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 15.199000000000012
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 54.077999999999975
+   }
+  ],
+  "total_us": 73.14900000000006,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 4.735000000000014
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 29.215999999999894
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 56.16000000000008
+   }
+  ],
+  "total_us": 90.11099999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 3.4560000000000173
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 15.103999999999928
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 186.55700000000002
+   }
+  ],
+  "total_us": 205.11699999999996,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 4.608000000000061
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 28.991999999999962
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 189.47000000000003
+   }
+  ],
+  "total_us": 223.07000000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 4.864000000000033
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 50.33600000000001
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 189.375
+   }
+  ],
+  "total_us": 244.57500000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 4.960000000000036
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 93.34299999999996
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 190.04600000000005
+   }
+  ],
+  "total_us": 288.34900000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 4.895999999999731
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 50.46399999999994
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 727.8679999999999
+   }
+  ],
+  "total_us": 783.2279999999996,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.05600000000004
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 94.75200000000018
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 727.5809999999997
+   }
+  ],
+  "total_us": 827.3889999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.1840000000001965
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 180.96000000000004
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 727.8380000000002
+   }
+  ],
+  "total_us": 913.9820000000004,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 6.976000000000113
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 349.62999999999965
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 727.4200000000001
+   }
+  ],
+  "total_us": 1084.0259999999998,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.920000000000073
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 184.28700000000026
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 2884.6809999999996
+   }
+  ],
+  "total_us": 3074.888,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 6.8149999999996
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 359.58300000000054
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 2882.3520000000008
+   }
+  ],
+  "total_us": 3248.750000000001,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 11.584000000000287
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 701.2750000000001
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 2886.668
+   }
+  ],
+  "total_us": 3599.5270000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.160000000003492
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.031999999999925
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 1377.494999999999
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 2877.9000000000005
+   }
+  ],
+  "total_us": 4279.587000000003,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 7.712000000001353
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 362.04499999999825
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 5759.293
+   }
+  ],
+  "total_us": 6129.049999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.095999999999549
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 708.2849999999999
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 5762.3369999999995
+   }
+  ],
+  "total_us": 6482.717999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 11.584000000002561
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 11.615999999999985
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 1388.2479999999996
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 5759.260000000002
+   }
+  ],
+  "total_us": 7170.708000000004,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.255999999999403
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.19300000000112
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.06500000000051
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.06300000000192
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 2746.064000000002
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 5744.989999999998
+   }
+  ],
+  "total_us": 8539.631000000003,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.4080000000000155
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 111.8069999999999
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 117.85500000000002
+   }
+  ],
+  "total_us": 235.06999999999994,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.6319999999998345
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 215.038
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 223.038
+   }
+  ],
+  "total_us": 443.70799999999986,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 6.94399999999996
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 423.03999999999996
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 382.84799999999996
+   }
+  ],
+  "total_us": 812.8319999999999,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.288000000000466
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 839.5129999999999
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 744.8270000000002
+   }
+  ],
+  "total_us": 1596.6280000000006,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.216000000000008
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 97.34300000000007
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 191.1980000000001
+   }
+  ],
+  "total_us": 293.7570000000002,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 5.504000000000133
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 185.37400000000002
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 247.8699999999999
+   }
+  ],
+  "total_us": 438.74800000000005,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 6.943000000000211
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 365.11799999999994
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 407.645
+   }
+  ],
+  "total_us": 779.7060000000001,
+  "uneven": 0,
+  "roles": null
+ },
+ {
+  "backend": "flashkda",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::opera",
+    "us": 12.255999999999403
+   },
+   {
+    "name": "void _flash_kda_fwd_prepare<cute::TiledCopy<cute::Copy_Atom<cute::Copy_Traits<cute::SM90_TMA_LOAD, cute::C<32768>, cute::AuxTmaParams<cute::tuple<cute::ScaledBa",
+    "us": 723.1300000000001
+   },
+   {
+    "name": "_Z25_flash_kda_fwd_recurrenceIN4cute9TiledCopyINS0_9Copy_AtomIJNS0_11Copy_TraitsINS0_13SM90_TMA_LOADEJNS0_1CILi2048EEENS0_12AuxTmaParamsINS0_5tupleIJNS0_11Scale",
+    "us": 796.5059999999994
+   }
+  ],
+  "total_us": 1531.891999999999,
+  "uneven": 0,
+  "roles": null
+ }
+]

@@ -21,6 +21,11 @@ for c in 128 256 512; do
   done
 done
 
+# Study trace (2026-12-03): one AgentX trace for every load, 150k trees from turn 0 (no snapshot lanes); the load is the
+# preset's max_concurrency. ~5 min. Published zstd-compressed to UW-SyFI/servingstudio-workload traces/agentx_pd.
+uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_256k.json.gz" "$WEKA" \
+  "$OUT/agentx_turn0_150k.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT"
+
 # TraceLab v3.1: the two user-verified files with the accept_rate column (and the prefill-only transform for d150).
 uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_preserving_spec.csv" \
   --accept-rate "$ACCEPT"

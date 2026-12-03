@@ -1,0 +1,58 @@
+{
+ "tf32=False r=1": {
+  "eager_us": 34.8,
+  "graph_us": 21.8
+ },
+ "tf32=False r=2": {
+  "eager_us": 55.4,
+  "graph_us": 38.3
+ },
+ "tf32=False r=3": {
+  "eager_us": 76.2,
+  "graph_us": 54.7
+ },
+ "tf32=False r=4": {
+  "eager_us": 96.0,
+  "graph_us": 71.1
+ },
+ "tf32=False r=5": {
+  "eager_us": 112.3,
+  "graph_us": 81.1
+ },
+ "tf32=False r=6": {
+  "eager_us": 131.5,
+  "graph_us": 95.5
+ },
+ "tf32=False r=7": {
+  "eager_us": 150.0,
+  "graph_us": 110.1
+ },
+ "tf32=True r=1": {
+  "eager_us": 29.1,
+  "graph_us": 17.7
+ },
+ "tf32=True r=2": {
+  "eager_us": 48.8,
+  "graph_us": 30.0
+ },
+ "tf32=True r=3": {
+  "eager_us": 66.9,
+  "graph_us": 40.5
+ },
+ "tf32=True r=4": {
+  "eager_us": 85.0,
+  "graph_us": 52.5
+ },
+ "tf32=True r=5": {
+  "eager_us": 103.4,
+  "graph_us": 64.8
+ },
+ "tf32=True r=6": {
+  "eager_us": 121.5,
+  "graph_us": 76.7
+ },
+ "tf32=True r=7": {
+  "eager_us": 139.1,
+  "graph_us": 87.5
+ }
+}

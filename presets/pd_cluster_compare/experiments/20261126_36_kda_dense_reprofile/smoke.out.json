@@ -1,0 +1,92 @@
+{
+  "backend": "flashinfer_cute_persistent",
+  "db_path": "/raid/kanzhu/ServingStudio/tmp/kda_dense_smoke_25785.db",
+  "energy_measured": false,
+  "gpu_name": "NVIDIA B200",
+  "missing_count": 0,
+  "mode": "jit-fill",
+  "ok": true,
+  "persisted": true,
+  "results": [
+    {
+      "index": 0,
+      "metric_family": "compute",
+      "metrics": {
+        "energy_j": 0.0,
+        "memory_bandwidth_gbps": 215.1980006883524,
+        "tflops": 26.791824037066615,
+        "time_ms": 0.20038609960159362
+      },
+      "status": "ok"
+    },
+    {
+      "index": 1,
+      "metric_family": "compute",
+      "metrics": {
+        "energy_j": 0.0,
+        "memory_bandwidth_gbps": 219.01983110857844,
+        "tflops": 27.603237791407302,
+        "time_ms": 0.3889912596899225
+      },
+      "status": "ok"
+    },
+    {
+      "index": 2,
+      "metric_family": "compute",
+      "metrics": {
+        "energy_j": 0.0,
+        "memory_bandwidth_gbps": 1678.4789297608493,
+        "tflops": 208.96807587539328,
+        "time_ms": 0.20553222199170124
+      },
+      "status": "ok"
+    },
+    {
+      "index": 3,
+      "metric_family": "compute",
+      "metrics": {
+        "energy_j": 0.0,
+        "memory_bandwidth_gbps": 1718.7832226794399,
+        "tflops": 216.61957169523032,
+        "time_ms": 0.39654471314741035
+      },
+      "status": "ok"
+    }
+  ],
+  "spec_count": 4,
+  "specs": [
+    {
+      "dtype": "bf16",
+      "head_dim": 128,
+      "max_sequence_length": 4096,
+      "num_decode_sequences": 0,
+      "num_heads": 8,
+      "num_tokens": 4096
+    },
+    {
+      "dtype": "bf16",
+      "head_dim": 128,
+      "max_sequence_length": 8192,
+      "num_decode_sequences": 0,
+      "num_heads": 8,
+      "num_tokens": 8192
+    },
+    {
+      "dtype": "bf16",
+      "head_dim": 128,
+      "max_sequence_length": 4096,
+      "num_decode_sequences": 0,
+      "num_heads": 64,
+      "num_tokens": 4096
+    },
+    {
+      "dtype": "bf16",
+      "head_dim": 128,
+      "max_sequence_length": 8192,
+      "num_decode_sequences": 0,
+      "num_heads": 64,
+      "num_tokens": 8192
+    }
+  ],
+  "table": "kda_chunk_prefill"
+}

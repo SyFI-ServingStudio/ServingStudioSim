@@ -11,10 +11,18 @@ bash trace/pd_cluster/make_all.sh      # ~5 min, CPU only
 Every file carries an `accept_rate` column (the `speculative` tag), the GLM-5.3 DFlash2 per-position chain of
 `presets/glm53_dflash2_smoke.csv`: the speculative worker refuses a request without one.
 
-## AgentX (`agentx_{prefill-only,full}_c{128,256,512}.csv`)
+## AgentX
 
-Published (2026-12-02): the 3 h `agentx_long_c{N}` traces (4x recycles), their `.requests.csv` / manifests and the stage-1 graph are in
-`hf://datasets/UW-SyFI/servingstudio-workload@a5622cfe02df30d194c9813435714f15076b288e/traces/agentx_pd/` (README + SHA256SUMS there).
+**Study trace (2026-12-03): `agentx_turn0_150k.csv`**, one file for every load level. 150,000 session trees, all
+starting at turn 0 (`--concurrency 0`: no mid-trajectory snapshot lanes); the load is the preset's `max_concurrency`
+(one slot = one session tree with its subagents). Published zstd-compressed with its `.requests.csv`, manifest and
+the stage-1 graph at `hf://datasets/UW-SyFI/servingstudio-workload@c3b749ffec9597eec299920c698a2a943d0e9bf5/traces/agentx_pd/`
+(README + SHA256SUMS there). It replaces the per-concurrency `agentx_long_c{N}` traces (4x recycles, HF commit
+a5622cfe), which ran out of trees before 180 min at low load and under-reported throughput (PD at 64/GPU by 12-16%).
+Checked with 6 h runs: 60-180 vs 180-360 min within ~2%; this trace vs dedicated 16x-recycle per-load traces within ~1%.
+
+`agentx_{prefill-only,full}_c{128,256,512}.csv` are the earlier release-shaped traces (snapshot lanes + warm-up),
+kept for the release-comparison presets.
 
 The `agentx` scenario of agentx-harness 1.0.7 (AIPerf) as `pp-impl/lanes/release/benchmarks/agentx.py` ran it:
 corpus `semianalysis_cc_traces_weka_062126_256k` (HF `semianalysisai/cc-traces-weka-062126-256k`, 393 traces,

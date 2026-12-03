@@ -1,0 +1,84 @@
+
+=== c1024_mbt1024: prefill tok/iter 3839; GPU-ms/iter actual 343.0, decode twin 167.5; prefill marginal 45.72 GPU-s/1M (PD P 26.30, ratio 1.74); MoE_shared step correction 1.01; twins keeping aux stream 0.000
+   padding: padded rows 7226 vs real 6125; decode twin 3058 vs 2287; prefill-induced padding rows 330/iter
+   comp             marg   work   idle     PD   diff
+   DSA_attn        10.86   7.73   3.13   7.41   3.46
+   KDA             13.36  10.58   2.78   9.02   4.34
+   MoE_routed       8.60   7.46   1.14   5.69   2.92
+   MoE_comm         7.86   7.98  -0.11   0.14   7.72
+   MoE_router       0.10   0.13  -0.03   0.35  -0.25
+   MoE_shared       1.72   1.72   0.00   1.51   0.21
+   DenseFFN         0.24   0.24  -0.00   0.26  -0.02
+   DFlash2          0.49   0.19   0.30   0.00   0.49
+   lm_head          0.14   0.03   0.12   0.01   0.14
+   mHC_norm_other   2.33   2.33   0.00   1.92   0.42
+   causes (sum 19.43 = marg - PD 19.43):
+       7.14  EP8 MoE exchange (dispatch all-gather + combine reduce-scatter), excl. padding increment
+       3.13  DP-rank lockstep idle (Max over DP ranks: DSA)
+       2.78  DP-rank lockstep idle (KDA)
+       1.42  KDA chunk_prefill small-chunk work
+       1.37  padding to busiest rank, prefill-induced rows (MoE comm/routed/shared/router, dense, mHC)
+       1.24  MoE routed fused_moe work excl. padding
+       1.14  EP-rank expert-load skew idle (Max over EP ranks, fused_moe)
+       0.48  KDA state_gather + state_scatter
+       0.39  DP-rank lockstep idle (DFlash2 + lm_head + mHC + shared)
+       0.33  DSA work (all kernels)
+       0.19  DFlash2 work (context_kv over prefill rows; not run on PD P)
+       0.17  MoE shared/router, dense FFN, mHC, lm_head work excl. padding
+      -0.34  KDA other kernels work
+
+=== c1024_mbt2048: prefill tok/iter 7554; GPU-ms/iter actual 568.6, decode twin 264.4; prefill marginal 40.28 GPU-s/1M (PD P 26.30, ratio 1.53); MoE_shared step correction 0.21; twins keeping aux stream 0.000
+   padding: padded rows 13476 vs real 11953; decode twin 5030 vs 4399; prefill-induced padding rows 893/iter
+   comp             marg   work   idle     PD   diff
+   DSA_attn        10.38   6.99   3.39   7.41   2.98
+   KDA             11.37   9.51   1.86   9.02   2.35
+   MoE_routed       6.69   6.02   0.66   5.69   1.00
+   MoE_comm         7.48   7.50  -0.02   0.14   7.33
+   MoE_router       0.12   0.12  -0.01   0.35  -0.23
+   MoE_shared       1.66   1.66   0.00   1.51   0.14
+   DenseFFN         0.22   0.22   0.00   0.26  -0.05
+   DFlash2          0.18   0.09   0.09   0.00   0.18
+   lm_head          0.05   0.00   0.05   0.01   0.04
+   mHC_norm_other   2.14   2.14   0.00   1.92   0.23
+   causes (sum 13.98 = marg - PD 13.98):
+       6.57  EP8 MoE exchange (dispatch all-gather + combine reduce-scatter), excl. padding increment
+       3.39  DP-rank lockstep idle (Max over DP ranks: DSA)
+       1.87  padding to busiest rank, prefill-induced rows (MoE comm/routed/shared/router, dense, mHC)
+       1.86  DP-rank lockstep idle (KDA)
+       0.93  KDA chunk_prefill small-chunk work
+       0.66  EP-rank expert-load skew idle (Max over EP ranks, fused_moe)
+       0.22  KDA state_gather + state_scatter
+       0.13  DP-rank lockstep idle (DFlash2 + lm_head + mHC + shared)
+       0.09  DFlash2 work (context_kv over prefill rows; not run on PD P)
+      -0.27  MoE routed fused_moe work excl. padding
+      -0.40  MoE shared/router, dense FFN, mHC, lm_head work excl. padding
+      -0.42  DSA work (all kernels)
+      -0.66  KDA other kernels work
+
+=== c1024_mbt8192: prefill tok/iter 9728; GPU-ms/iter actual 1407.7, decode twin 313.4; prefill marginal 112.49 GPU-s/1M (PD P 26.30, ratio 4.28); MoE_shared step correction 0.00; twins keeping aux stream 0.000
+   padding: padded rows 48011 vs real 15262; decode twin 6017 vs 5534; prefill-induced padding rows 32266/iter
+   comp             marg   work   idle     PD   diff
+   DSA_attn        30.23   6.96  23.27   7.41  22.82
+   KDA             40.02   9.37  30.65   9.02  31.00
+   MoE_routed       5.73   5.10   0.63   5.69   0.04
+   MoE_comm        19.00  19.00   0.00   0.14  18.86
+   MoE_router       0.62   0.15   0.48   0.35   0.27
+   MoE_shared       6.38   1.48   4.90   1.51   4.87
+   DenseFFN         0.95   0.22   0.73   0.26   0.68
+   DFlash2          0.76   0.21   0.55   0.00   0.76
+   lm_head         -0.02   0.00  -0.03   0.01  -0.03
+   mHC_norm_other   8.83   2.01   6.82   1.92   6.92
+   causes (sum 86.20 = marg - PD 86.20):
+      30.65  DP-rank lockstep idle (KDA)
+      23.27  DP-rank lockstep idle (Max over DP ranks: DSA)
+      19.50  padding to busiest rank, prefill-induced rows (MoE comm/routed/shared/router, dense, mHC)
+      13.45  DP-rank lockstep idle (DFlash2 + lm_head + mHC + shared)
+       5.47  EP8 MoE exchange (dispatch all-gather + combine reduce-scatter), excl. padding increment
+       0.63  EP-rank expert-load skew idle (Max over EP ranks, fused_moe)
+       0.60  KDA chunk_prefill small-chunk work
+       0.21  DFlash2 work (context_kv over prefill rows; not run on PD P)
+       0.05  KDA state_gather + state_scatter
+      -0.29  KDA other kernels work
+      -0.44  DSA work (all kernels)
+      -2.91  MoE shared/router, dense FFN, mHC, lm_head work excl. padding
+      -3.97  MoE routed fused_moe work excl. padding

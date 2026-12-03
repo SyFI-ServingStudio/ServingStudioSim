@@ -1,0 +1,46 @@
+kernel                                                               PD          c1024_mbt1024          c1024_mbt2048          c1024_mbt8192   (TFLOP/s | GB/s)
+moe.routed.fused_moe                                   2974       1369 |      1947       2967 |      2454       2357 |      2526       2197 |
+kda.in_proj                                            1398        451 |      1358       2160 |      1450       1383 |      1416       1178 |
+dsa.sparse_mla.prefill                                 1251       5378 |      1227       5287 |      1270       5474 |      1260       5428 |
+attn_mhc_sum_post_pre                                                 -|         0       4081 |         0       5052 |         0       5127 |
+kda.o_proj                                             1345        545 |      1472       2461 |      1431       1482 |      1416       1294 |
+kda.chunk_prefill                                       337       2679 |       147       1415 |       185       1611 |       221       1797 |
+ffn_mhc_post_pre                                          0       5471 |         0       4065 |         0       4723 |         0       4666 |
+kda.recoverssm_conv_verify                                            -|        64       4153 |        69       4510 |        71       4587 |
+moe.shared_expert.gate_up                              1488        784 |      1278       2045 |      1393       1507 |      1388       1407 |
+dsa.o_proj                                             1396        480 |      1285       2071 |      1360       1326 |      1328       1132 |
+dsa.indexer.mqa_logits_prefill                         1799        929 |      1509        818 |      1749        919 |      1732        902 |
+dsa.indexer.mqa_logits_decode                            80       1327 |      1585      26327 |      1590      26414 |      1587      26375 |
+moe.shared_expert.down                                 1430       1103 |      1076       1984 |      1313       1741 |      1335       1678 |
+moe.combine_fast_reduce_scatter                                       -|         0        487 |         0        492 |         0        706 |
+kda.short_conv_prefill                                   10       4306 |         7       3310 |         9       3804 |        10       4271 |
+dsa.indexer.topk_decode                                   0          8 |         0       1663 |         0       1851 |         0       1862 |
+dsa.indexer.topk_prefill                                  0       2114 |         0       1668 |         0       1943 |         0       2082 |
+dsa.q_lora_gemm                                                       -|      1418       2844 |      1522       2085 |      1468       1831 |
+moe.router.gate                                        1100       4397 |       254       1286 |       424       1933 |       450       2020 |
+dflash2.selector.lm_head                                              -|       962       3964 |      1216       2795 |      1210       2367 |
+lm_head                                                  62       6206 |      1082       4042 |      1247       2585 |      1296       2271 |
+kda.gated_norm                                            5       5344 |         4       4024 |         5       4747 |         5       4766 |
+kda.gate_b_proj                                                       -|       333       3079 |       505       4347 |       502       4255 |
+dsa.prefill_glue                                          0       7329 |         0       3826 |         0       6815 |         0       6750 |
+dsa.q_absorb_fp8                                                      -|       485       2528 |       537       2459 |       537       2390 |
+dflash2.layer.ffn.gate_up_proj                                        -|      1071       3934 |      1264       2627 |      1279       2274 |
+kda_recoverssm_commit_group0                                          -|        16       5672 |        16       5735 |        16       5734 |
+kda_recoverssm_commit_group1                                          -|        16       5672 |        16       5735 |        16       5734 |
+kda_recoverssm_commit_group3                                          -|        16       5674 |        16       5720 |        16       5704 |
+kda_recoverssm_commit_group2                                          -|        16       5674 |        16       5720 |        16       5704 |
+dflash2.layer.attn.attention_large_batch                              -|       211       3376 |       223       3574 |       226       3620 |
+moe.dispatch_fast_all_gather                                          -|         0        359 |         0        386 |         0        592 |
+dsa.v_up                                                927       5467 |       720       5162 |       861       5623 |       870       5571 |
+dsa.hidden_gemm                                                       -|       945       2100 |      1142       1812 |      1191       1744 |
+dsa.sparse_mla.index_remap                                0       1586 |         0       1015 |         0       1266 |         0       1458 |
+dflash2.layer.ffn.down_proj                                           -|      1090       4045 |      1372       2907 |      1382       2513 |
+moe.shared_expert.act_and_mul                             0       7113 |         0       3592 |         0       4164 |         0       4364 |
+dense_ffn.gate_up                                      4451       1186 |      4517       2567 |      5415       2287 |      4961       2001 |
+kda.state_gather                                          0       6959 |         0       1360 |         0       1554 |         0       1588 |
+kda.state_scatter                                         0       6959 |         0       1360 |         0       1554 |         0       1588 |
+attn_mhc_post_pre                                         0       5471 |         0       4065 |         0       4723 |         0       4666 |
+moe.dispatch_quant                                                    -|         0       3324 |         0       4754 |         0       4415 |
+dsa.q_lora_epilogue                                                   -|         2        953 |         3       1151 |         3       1274 |
+dflash2.context_kv.aux_hidden_fc                                      -|      1344       2148 |      1427       1373 |      1363       1146 |
+moe.router_select                                                     -|         0        937 |         0       1689 |         0       1768 |

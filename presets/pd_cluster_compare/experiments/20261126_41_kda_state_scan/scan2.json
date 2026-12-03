@@ -1,0 +1,22 @@
+{
+ "naive fp32": {
+  "eager_us": 136.4,
+  "graph_us": 112.0,
+  "rel_err": 3.074146812361633e-07
+ },
+ "pingpong fp32": {
+  "eager_us": 97.1,
+  "graph_us": 81.3,
+  "rel_err": 3.074146812361633e-07
+ },
+ "pingpong tf32": {
+  "eager_us": 84.9,
+  "graph_us": 56.7,
+  "rel_err": 0.00043372424119803086
+ },
+ "bf16 gemm": {
+  "eager_us": 168.9,
+  "graph_us": 68.6,
+  "rel_err": 0.0042503041988868956
+ }
+}

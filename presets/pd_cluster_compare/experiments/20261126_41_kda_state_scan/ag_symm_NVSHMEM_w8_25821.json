@@ -1,0 +1,16 @@
+{
+ "backend": "NVSHMEM",
+ "nvshmem_available": true,
+ "nvshmem_a2a 1MiB ok": true,
+ "nvshmem_a2a 1MiB": 36.2,
+ "nvshmem_bcast 1MiB ok": true,
+ "nvshmem_bcast 1MiB": 123.7,
+ "nvshmem_a2a 4MiB ok": true,
+ "nvshmem_a2a 4MiB": 86.3,
+ "nvshmem_bcast 4MiB ok": true,
+ "nvshmem_bcast 4MiB": 305.1,
+ "nvshmem_a2a 8MiB ok": true,
+ "nvshmem_a2a 8MiB": 137.8,
+ "nvshmem_bcast 8MiB ok": true,
+ "nvshmem_bcast 8MiB": 403.6
+}

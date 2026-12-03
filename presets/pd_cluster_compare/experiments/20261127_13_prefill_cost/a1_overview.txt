@@ -1,0 +1,78 @@
+== c1024_mbt1024 mixed rows 209687 T 42.87 ms | GPU-ms/iter 343.0 | work sum 304.2 | dreq/rank 35.7 dq/rank 286 ptok/rank 480 bt/rank 766 nseg/rank 1.18 dkv/req 198874 prefix/seg 121087
+   comp       foldmarg*8  work(GPU-ms)  work/max-rank-ratio
+   DSA_attn          70.76    56.22  rank max/mean 1.259  coll 0.00
+   DSA_CP             0.00     0.00  rank max/mean 0.000  coll 0.00
+   KDA               91.66    78.36  rank max/mean 1.089  coll 0.00
+   MoE_routed        71.15    62.69  rank max/mean 1.135  coll 0.00
+   MoE_comm          49.73    49.73  rank max/mean 0.000  coll 49.73
+   MoE_router         4.53     4.53  rank max/mean 1.000  coll 0.00
+   MoE_shared        13.71    13.71  rank max/mean 1.000  coll 0.00
+   DenseFFN           1.95     1.95  rank max/mean 1.000  coll 0.00
+   DFlash2           14.33    12.47  rank max/mean 1.149  coll 0.00
+   lm_head            3.34     2.70  rank max/mean 1.240  coll 0.00
+   mHC_norm_other    21.81    21.81  rank max/mean 1.000  coll 0.00
+== c512_mbt1024 mixed rows 219192 T 41.01 ms | GPU-ms/iter 328.1 | work sum 274.4 | dreq/rank 29.2 dq/rank 234 ptok/rank 395 bt/rank 629 nseg/rank 0.81 dkv/req 209806 prefix/seg 122200
+   comp       foldmarg*8  work(GPU-ms)  work/max-rank-ratio
+   DSA_attn          71.20    47.52  rank max/mean 1.498  coll 0.00
+   DSA_CP             0.00     0.00  rank max/mean 0.000  coll 0.00
+   KDA               85.20    64.76  rank max/mean 1.280  coll 0.00
+   MoE_routed        68.88    60.51  rank max/mean 1.138  coll 0.00
+   MoE_comm          47.37    47.37  rank max/mean 0.000  coll 47.37
+   MoE_router         4.48     4.48  rank max/mean 1.000  coll 0.00
+   MoE_shared        13.29    13.29  rank max/mean 1.000  coll 0.00
+   DenseFFN           1.89     1.89  rank max/mean 1.000  coll 0.00
+   DFlash2           11.87    10.89  rank max/mean 1.089  coll 0.00
+   lm_head            2.49     2.25  rank max/mean 1.108  coll 0.00
+   mHC_norm_other    21.39    21.39  rank max/mean 1.000  coll 0.00
+== c512_mbt1024 pure rows 43 T 17.73 ms | GPU-ms/iter 141.8 | work sum 136.7 | dreq/rank 28.3 dq/rank 226 ptok/rank 0 bt/rank 226 nseg/rank 0.00 dkv/req 221925 prefix/seg 0
+   comp       foldmarg*8  work(GPU-ms)  work/max-rank-ratio
+   DSA_attn          25.67    23.19  rank max/mean 1.107  coll 0.00
+   DSA_CP             0.00     0.00  rank max/mean 0.000  coll 0.00
+   KDA               33.73    31.55  rank max/mean 1.069  coll 0.00
+   MoE_routed        34.45    30.87  rank max/mean 1.081  coll 0.00
+   MoE_comm          16.30    15.78  rank max/mean 0.000  coll 15.78
+   MoE_router         4.12     3.99  rank max/mean 1.000  coll 0.00
+   MoE_shared         1.83     6.41  rank max/mean 1.000  coll 0.00
+   DenseFFN           0.91     0.91  rank max/mean 1.000  coll 0.00
+   DFlash2           10.65     9.99  rank max/mean 1.066  coll 0.00
+   lm_head            2.35     2.20  rank max/mean 1.069  coll 0.00
+   mHC_norm_other    11.79    11.79  rank max/mean 1.000  coll 0.00
+== c1024_mbt2048 mixed rows 126534 T 71.08 ms | GPU-ms/iter 568.6 | work sum 506.9 | dreq/rank 68.7 dq/rank 550 ptok/rank 944 bt/rank 1494 nseg/rank 1.28 dkv/req 191086 prefix/seg 117135
+   comp       foldmarg*8  work(GPU-ms)  work/max-rank-ratio
+   DSA_attn         124.39    96.48  rank max/mean 1.289  coll 0.00
+   DSA_CP             0.00     0.00  rank max/mean 0.000  coll 0.00
+   KDA              156.81   138.53  rank max/mean 1.090  coll 0.00
+   MoE_routed       105.32    92.88  rank max/mean 1.134  coll 0.00
+   MoE_comm          90.36    90.36  rank max/mean 0.000  coll 90.36
+   MoE_router         5.19     5.19  rank max/mean 1.000  coll 0.00
+   MoE_shared        22.52    22.52  rank max/mean 1.000  coll 0.00
+   DenseFFN           3.14     3.14  rank max/mean 1.000  coll 0.00
+   DFlash2           22.14    19.55  rank max/mean 1.132  coll 0.00
+   lm_head            5.00     4.48  rank max/mean 1.116  coll 0.00
+   mHC_norm_other    33.75    33.75  rank max/mean 1.000  coll 0.00
+== c1024_mbt8192 mixed rows 3194 T 176.04 ms | GPU-ms/iter 1408.3 | work sum 727.9 | dreq/rank 86.5 dq/rank 692 ptok/rank 1216 bt/rank 1908 nseg/rank 0.55 dkv/req 167098 prefix/seg 132422
+   comp       foldmarg*8  work(GPU-ms)  work/max-rank-ratio
+   DSA_attn         347.48   118.67  rank max/mean 2.930  coll 0.00
+   DSA_CP             0.00     0.00  rank max/mean 0.000  coll 0.00
+   KDA              475.68   172.16  rank max/mean 2.752  coll 0.00
+   MoE_routed       119.11   104.71  rank max/mean 1.138  coll 0.00
+   MoE_comm         226.43   226.43  rank max/mean 0.000  coll 226.43
+   MoE_router        10.41     5.79  rank max/mean 1.797  coll 0.00
+   MoE_shared        73.93    26.06  rank max/mean 2.841  coll 0.00
+   DenseFFN          10.93     3.84  rank max/mean 2.843  coll 0.00
+   DFlash2           32.29    25.20  rank max/mean 1.281  coll 0.00
+   lm_head            5.48     5.39  rank max/mean 1.073  coll 0.00
+   mHC_norm_other   106.01    39.63  rank max/mean 2.686  coll 0.00
+== c1024_mbt8192 pure rows 70 T 38.64 ms | GPU-ms/iter 309.1 | work sum 291.0 | dreq/rank 84.8 dq/rank 679 ptok/rank 0 bt/rank 679 nseg/rank 0.00 dkv/req 172313 prefix/seg 0
+   comp       foldmarg*8  work(GPU-ms)  work/max-rank-ratio
+   DSA_attn          52.96    50.57  rank max/mean 1.047  coll 0.00
+   DSA_CP             0.00     0.00  rank max/mean 0.000  coll 0.00
+   KDA               85.08    79.84  rank max/mean 1.066  coll 0.00
+   MoE_routed        62.66    54.30  rank max/mean 1.154  coll 0.00
+   MoE_comm          40.87    40.87  rank max/mean 0.000  coll 40.87
+   MoE_router         4.36     4.36  rank max/mean 1.000  coll 0.00
+   MoE_shared        11.48    11.48  rank max/mean 1.000  coll 0.00
+   DenseFFN           1.70     1.70  rank max/mean 1.000  coll 0.00
+   DFlash2           24.57    22.70  rank max/mean 1.082  coll 0.00
+   lm_head            5.60     5.28  rank max/mean 1.059  coll 0.00
+   mHC_norm_other    19.86    19.86  rank max/mean 1.000  coll 0.00

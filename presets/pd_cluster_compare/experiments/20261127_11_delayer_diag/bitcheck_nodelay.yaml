@@ -1,0 +1,227 @@
+# bitcheck (delayer fix): 20-min nodelay c1024 mbt8192; new code via launcher, old binary (fa0130e5) on the same run_config.
+# 10_delayer: SGLang prefill delayer on r10 DP8 (copy of 05_colo_r10/curve_dp8_hi.yaml; only log_dir, sweep and the delayer keys differ).
+# variant nodelay: no delayer (rebaseline on the current binary)
+# 05_colo_r10: DP8 pure DP curve at mbt 4096/8192 (r10 trace); same preset as 04_colo_curve/colo_curve_r10.yaml.
+# r10: same with the 87,230-session r10 trace (the 8,723-session trace runs out of live sessions at high concurrency: c2048 in-system 425 -> 231 over the run).
+# 04_colo_curve: concurrency-TTFT-TPOT curve for 8-GPU colocated pure DP (kda_tp_gpus 1), mbt 1024/2048, c128..2048. Preset = 38_kda_dense_rerun/colo_dp_mid.yaml.
+# 38_kda_dense_rerun: same preset as 34_kda_tp1/kda_tp1.yaml, rerun after kda_chunk_prefill flashinfer_cute_persistent rows were re-profiled with dense q/k/v (commit 2848fc79).
+# 33_dsa_study: DSA placement on colo DP8 (v3.1 trace, KV/tier config and ladder-top arch of
+# 25_colo_chunk / 18_unified_kernels, kda_tp_gpus 2); everything but DSA placement held fixed.
+# The arch compiles the DSA context-parallel shape in every member (dsa_context_parallel: true);
+# with dsa_cp: off it prices exactly the rank-local tree (shape zeroed).
+# 34_kda_tp1: DSA CP off; kda_tp_gpus 1 vs 2 at mbt {1024,8192} x c{512,1024} (user: is the KDA TP2 mix hurting mbt1024?).
+deployment: unified
+workload:
+  trace_files:
+  - /raid/kanzhu/ServingStudio/wt-pd-cluster-large/trace/pd_cluster/v31pd_wait60_r10_spec.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags:
+  - speculative
+  arrival_mode: saturated
+  max_concurrency: ${conc}
+  run_to_end: false
+  duration_ms: 1200000.0
+pools:
+  main:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 1
+      arch:
+        type: glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2
+        model_config: model/config/glm53_flash_nvfp4.json
+        fp8: false
+        ep_size: 8
+        max_model_len: 1048576
+        draft_tokens: 7
+        cudagraph_capture_sizes:
+        - 1
+        - 2
+        - 4
+        - 8
+        - 16
+        - 24
+        - 32
+        - 40
+        - 48
+        - 56
+        - 64
+        - 72
+        - 80
+        - 88
+        - 96
+        - 104
+        - 112
+        - 120
+        - 128
+        - 136
+        - 144
+        - 152
+        - 160
+        - 168
+        - 176
+        - 184
+        - 192
+        - 200
+        - 208
+        - 216
+        - 224
+        - 232
+        - 240
+        - 248
+        - 256
+        - 272
+        - 288
+        - 304
+        - 320
+        - 336
+        - 352
+        - 368
+        - 384
+        - 400
+        - 416
+        - 432
+        - 448
+        - 464
+        - 480
+        - 496
+        - 512
+        - 528
+        - 544
+        - 560
+        - 576
+        - 592
+        - 608
+        - 624
+        - 640
+        - 656
+        - 672
+        - 688
+        - 704
+        - 720
+        - 736
+        - 752
+        - 768
+        - 784
+        - 800
+        - 816
+        - 832
+        - 848
+        - 864
+        - 880
+        - 896
+        - 912
+        - 928
+        - 944
+        - 960
+        - 976
+        - 992
+        - 1008
+        - 1024
+        - 1040
+        - 1056
+        - 1072
+        - 1088
+        - 1104
+        - 1120
+        - 1136
+        - 1152
+        - 1168
+        - 1184
+        - 1200
+        - 1216
+        - 1232
+        - 1248
+        - 1264
+        - 1280
+        - 1296
+        - 1312
+        - 1328
+        - 1344
+        - 1360
+        - 1376
+        - 1392
+        - 1408
+        - 1424
+        - 1440
+        - 1456
+        - 1472
+        - 1488
+        - 1504
+        - 1520
+        - 1536
+        - 1552
+        - 1568
+        - 1584
+        - 1600
+        - 1616
+        - 1632
+        - 1648
+        - 1664
+        - 1680
+        - 1696
+        - 1712
+        - 1728
+        - 1744
+        - 1760
+        - 1776
+        - 1792
+        - 1808
+        - 1824
+        - 1840
+        - 1856
+        - 1872
+        - 1888
+        - 1904
+        - 1920
+        - 1936
+        - 1952
+        - 1968
+        - 1984
+        - 2000
+        - 2016
+        - 2032
+        - 2048
+        routing: corpus
+        token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json
+        kda_tp_gpus: 1
+        dsa_context_parallel: true
+      worker:
+        type: speculative
+        max_batch_tokens: ${mbt}
+        batch_policy: mix
+        draft_tokens: 7
+        gpu_time_multiplier: 1.0
+        attn_gpu_memory_gb: 110.12
+        dp_placement: vllm-least-loaded
+        dram_tier_gb: 150.0
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        ssd_tier_gb: 8000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        prefix_tier_loading_area: 0.1
+        kv_block_tokens: 128
+        kv_part_padding:
+        - kda=unpadded
+        - kpool_tail=0
+        prefix_resume_points: context_end
+        recurrent_state_checkpoints: 1
+        pending_order: shortest-prefill-first
+        srpt: true
+        long_prefill_token_threshold: 0
+        prefill_chunk_alignment: plain
+        force_schedule_after_ms: 60000.0
+        dsa_cp: "off"
+        dsa_cp_threshold_append: 512
+        dsa_cp_decode: mixed
+        dsa_cp_small: immediate
+        dsa_cp_small_max_iterations: 1
+        dsa_cp_broadcast: per_request
+        dsa_cp_charge_copies: true
+io:
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+  log_dir: logs/20261127_11_delayer_diag/bitcheck_nodelay/new/c{conc}_mbt{mbt}
+sweep:
+  conc: [1024]
+  mbt: [8192]
