@@ -445,6 +445,16 @@ pub struct ErgoNeuronSpec {
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub prefill_block_layers: u32,
+    /// j178 fold model for global decode attention; skip padded rows; per-row folds.
+    #[serde(default = "default_glm53_neuron_true")]
+    #[param(default = true, cache_key)]
+    pub decode_fold_model: bool,
+    #[serde(default)]
+    #[param(default = false, cache_key)]
+    pub skip_padded_rows: bool,
+    #[serde(default)]
+    #[param(default = false, cache_key)]
+    pub per_row_folds: bool,
     #[serde(default)]
     #[param(default = 0.0)]
     pub prefill_region_ms: f64,

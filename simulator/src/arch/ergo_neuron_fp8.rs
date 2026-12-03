@@ -221,6 +221,12 @@ pub struct ErgoNeuronParallel {
     /// j111/j129/j133: per layer `a`, plus `b` per collective-bearing region)
     /// instead of per-collective rows.
     pub fused_coll: bool,
+    /// Global decode attention by the j178 fold model (rows x 16k-bucketed keys)
+    /// instead of the gqa_decode rows; `skip_padded_rows` = only real rows run;
+    /// `per_row_folds` = each row reads its own folds (else the longest's).
+    pub decode_fold_model: bool,
+    pub skip_padded_rows: bool,
+    pub per_row_folds: bool,
     /// Prefill regions: layers per compiled region (0 = as `region_granularity`)
     /// and the per-region launch / sync cost in series with the device.
     pub prefill_block_layers: u32,
@@ -277,6 +283,9 @@ impl ErgoNeuronParallel {
             global_kv_bytes: 2,
             tp_strided: false,
             fused_coll: true,
+            decode_fold_model: true,
+            skip_padded_rows: false,
+            per_row_folds: false,
             prefill_block_layers: 0,
             prefill_region_ms: 0.0,
             cp_prefill_overhead: 1.45,
@@ -841,6 +850,11 @@ struct GroupShape {
     /// Mean KV per padded decode row (sum of the real requests' KV over the
     /// padded rows; padding rows read nothing).
     context: u32,
+    /// Real (unpadded) decode rows, the longest decode KV, and the mean KV per
+    /// real row (the fold-based global decode model).
+    real_decode: u32,
+    max_kv: u32,
+    mean_kv: u32,
 }
 
 impl GroupShape {
@@ -1522,11 +1536,15 @@ impl ErgoNeuronCore {
             let b = pad_b(target.iter().map(|g| g.decode_reqs).max().unwrap_or(0));
             let sum: u64 = target.iter().map(|g| g.decode_sum_kv).sum();
             let ctx = mean(sum, b * target.len().max(1) as u32);
+            let real: u32 = target.iter().map(|g| g.decode_reqs).sum();
             vec![
                 GroupShape {
                     decode_reqs: b,
                     chunks: Vec::new(),
                     context: if p.context_buckets.is_empty() { ctx } else { self.ctx_bucket(ctx) },
+                    real_decode: real.div_ceil(dp as u32),
+                    max_kv: target.iter().map(|g| g.decode_max_kv).max().unwrap_or(0),
+                    mean_kv: mean(sum, real),
                 };
                 dp
             ]
@@ -1540,6 +1558,9 @@ impl ErgoNeuronCore {
                         decode_reqs: b,
                         chunks: Vec::new(),
                         context: if p.context_buckets.is_empty() { ctx } else { self.ctx_bucket(ctx) },
+                        real_decode: g.decode_reqs,
+                        max_kv: g.decode_max_kv,
+                        mean_kv: mean(g.decode_sum_kv, g.decode_reqs),
                     }
                 })
                 .collect()
@@ -1576,6 +1597,7 @@ impl ErgoNeuronCore {
                     decode_reqs: 0,
                     chunks,
                     context: 0,
+                    ..Default::default()
                 };
                 dp
             ]
@@ -1586,6 +1608,7 @@ impl ErgoNeuronCore {
                     decode_reqs: 0,
                     chunks: pad_chunks(&g.chunks),
                     context: 0,
+                    ..Default::default()
                 })
                 .collect()
         };
@@ -1811,6 +1834,24 @@ impl ErgoNeuronCore {
                             Mixer::Global => g.decode_reqs * cp,
                         };
                         let mut y = pair_eval(dec, rows, c, &mut note);
+                        if mixer == Mixer::Global && p.decode_fold_model {
+                            // j178: decode_gather over per-rank key lists bucketed to
+                            // 16k folds, ~0.93 ms per M (row x bucketed key).
+                            const FOLD: u64 = 16_384;
+                            let st = u64::from(stripe);
+                            let rk = |kv: u32| u64::from(kv).div_ceil(st);
+                            let rows = u64::from(if p.skip_padded_rows {
+                                g.real_decode.max(1)
+                            } else {
+                                g.decode_reqs
+                            }) * u64::from(cp);
+                            let keys = if p.per_row_folds {
+                                (rk(g.mean_kv) + FOLD / 2).max(FOLD)
+                            } else {
+                                rk(g.max_kv).div_ceil(FOLD).max(1) * FOLD
+                            };
+                            y.m.time_ms = (0.03 + 0.93e-6 * (rows * keys) as f32) * scale(rows as u32);
+                        }
                         if mixer == Mixer::Global {
                             // What-if FP8 KV: the KV-read-bound decode core reads half the bytes.
                             y.m.time_ms *= f32::from(p.global_kv_bytes as u16) / 2.0;
