@@ -231,6 +231,13 @@ pub struct ErgoNeuronParallel {
     /// and the per-region launch / sync cost in series with the device.
     pub prefill_block_layers: u32,
     pub prefill_region_ms: f32,
+    /// Prefill regions per layer at prefill_block_layers = 1 (j186: 194 per step).
+    pub prefill_regions_per_layer: f32,
+    /// Engine prefill MoE per 1k gathered rows (0 = the moe_partial rows).
+    pub prefill_moe_ms_per_k: f32,
+    /// Fixed per-1k-token chunk work per global / local prefill layer (j186).
+    pub global_prefill_fixed_ms: f32,
+    pub local_prefill_fixed_ms: f32,
     /// Global-layer CP prefill attention overhead over the per-stripe rows (j51).
     pub cp_prefill_overhead: f32,
     /// All-to-all time over an all-gather of the same per-rank bytes.
@@ -288,6 +295,10 @@ impl ErgoNeuronParallel {
             per_row_folds: false,
             prefill_block_layers: 0,
             prefill_region_ms: 0.0,
+            prefill_regions_per_layer: 1.0,
+            prefill_moe_ms_per_k: 0.0,
+            global_prefill_fixed_ms: 0.0,
+            local_prefill_fixed_ms: 0.0,
             cp_prefill_overhead: 1.45,
             a2a_factor: 1.0,
             region_granularity: RegionGranularity::Layer,
@@ -1874,6 +1885,12 @@ impl ErgoNeuronCore {
                             // KV-parallel prefill overhead (j51: 1.45x, fix planned).
                             y.m.time_ms *= p.cp_prefill_overhead;
                         }
+                        // Per-chunk fixed region work measured on the engine (j186:
+                        // cp_pre_out / chunk / qkv on global layers, local prefill).
+                        y.m.time_ms += match mixer {
+                            Mixer::Global => p.global_prefill_fixed_ms,
+                            Mixer::Local => p.local_prefill_fixed_ms,
+                        } * t as f32 / 1024.0;
                         x.add(y);
                     }
                     take(x);
@@ -1897,7 +1914,17 @@ impl ErgoNeuronCore {
                     Ffn::Moe => (&k.moe, if shape.real > 0 { shape.real } else { gathered }),
                     Ffn::Dense => (&k.dense, gathered),
                 };
-                take(rows_eval(r, n, &mut note));
+                let mut x = rows_eval(r, n, &mut note);
+                if ffn == Ffn::Moe
+                    && self.forwards[plan.forward].view == View::Prefill
+                    && p.prefill_moe_ms_per_k > 0.0
+                    && gathered > 0
+                {
+                    // Engine prefill MoE priced per 1k gathered (padded) rows: the
+                    // torch MoE (j186: 26.5 ms per layer for 4 x 1024 rows) or nki2.
+                    x.m.time_ms = p.prefill_moe_ms_per_k * gathered as f32 / 1000.0;
+                }
+                take(x);
             }
             Op::GroupFfn(ffn) => {
                 let r = match (ffn, &k.shared) {
@@ -1980,7 +2007,14 @@ impl ErgoNeuronCore {
             // Prefill regions of `prefill_block_layers` layers (+ embed, head,
             // combine), each paying `prefill_region_ms` of launch / sync / skew in
             // series with its device time (fitted on the engine, j143 / j169).
-            let n = fw.layer_count().div_ceil(p.prefill_block_layers) + 3;
+            let per_layer = if p.prefill_block_layers == 1 {
+                p.prefill_regions_per_layer
+            } else {
+                1.0
+            };
+            let n = (fw.layer_count().div_ceil(p.prefill_block_layers) as f32 * per_layer).round()
+                as u32
+                + 3;
             return (n as f32 * p.prefill_region_ms + p.forward_overhead_ms, n);
         }
         let h = p.region_host_ms;

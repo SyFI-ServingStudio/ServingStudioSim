@@ -365,6 +365,9 @@ const fn default_ergo_max_model_len() -> u32 {
 const fn default_ergo_cp_prefill_overhead() -> f64 {
     1.45
 }
+const fn default_ergo_one() -> f64 {
+    1.0
+}
 const fn default_ergo_kv_bytes() -> u64 {
     2
 }
@@ -458,6 +461,18 @@ pub struct ErgoNeuronSpec {
     #[serde(default)]
     #[param(default = 0.0)]
     pub prefill_region_ms: f64,
+    #[serde(default = "default_ergo_one")]
+    #[param(default = 1.0)]
+    pub prefill_regions_per_layer: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub prefill_moe_ms_per_k: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub global_prefill_fixed_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub local_prefill_fixed_ms: f64,
     /// Global CP prefill attention overhead (j51 KV-parallel: 1.45).
     #[serde(default = "default_ergo_cp_prefill_overhead")]
     #[param(default = 1.45)]
