@@ -48,6 +48,7 @@ from .process.markers import COMPLETE_MARKER, has_marker, mark_complete
 from .schema import build_cli_command, log_dir_of, validate_unique_log_dirs
 from .schema.loader import Registry
 from .workflow import ResourceScheduler, StageKind, simulation_workflow
+from .workflow.memory import MemoryGate
 
 # Resume marker (INV-5) — `COMPLETE_MARKER` / `has_marker` / `mark_complete` now
 # live in `process/markers.py` so `alignment-campaign run` skips completed phases
@@ -147,7 +148,7 @@ async def _launch_one(
         # The slot comes first: a run takes its directory lease (an open file)
         # and writes its setup only once it can start, so a sweep holds at
         # most `parallelism` leases, not one per pending run (EMFILE at 594).
-        async with scheduler.simulation_slot():
+        async with scheduler.simulation_slot(memory_key(params)) as memory_ticket:
             await held.enter_async_context(
                 _run_directory_lease(log_dir, run_directory_lease_held)
             )
@@ -178,7 +179,10 @@ async def _launch_one(
                             log_dir,
                             env=env,
                             name=StageKind.SIMULATE.value,
+                            on_start=memory_ticket.started if memory_ticket else None,
                         )
+                        if memory_ticket is not None:
+                            memory_ticket.succeeded = result.succeeded
                     except asyncio.CancelledError:
                         journal.update(
                             StageKind.SIMULATE.value,
@@ -523,7 +527,9 @@ async def _run_sweep_async(
 
             if order == "longest-first":
                 pending = launch_longest_first(pending)
-            scheduler = ResourceScheduler(parallelism)
+            # Memory-aware admission (`workflow.memory`): --parallelism bounds
+            # the runs in flight, the gate keeps them within the host's RAM.
+            scheduler = ResourceScheduler(parallelism, memory=MemoryGate.from_env())
             # Each run's journal, metadata and validation file work runs in
             # this pool (`_launch_one`); size it so a wave of runs finishing
             # together is set up again at once rather than 32 at a time.
@@ -572,6 +578,14 @@ async def _run_sweep_async(
         return 0 if succeeded else 1
     finally:
         experiment_directory_lease.release()
+
+
+def memory_key(params: dict) -> tuple:
+    """Runs whose memory the gate estimates together: same deployment over the
+    same trace files (the trace's size drives a run's private memory)."""
+    workload = params.get("workload") or {}
+    traces = tuple(str(path) for path in workload.get("trace_files") or ())
+    return (params.get("deployment"), traces)
 
 
 def estimated_run_cost(params: dict) -> float:
