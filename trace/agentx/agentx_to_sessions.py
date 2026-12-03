@@ -132,12 +132,31 @@ class Converter:
         self.meta: list[dict] = []
         self.stats = {"cross_stream_prefix_tokens_lost": 0, "waits_capped": 0, "trees": 0,
                       "snapshot_trees": 0, "rootless_snapshot_trees": 0}
+        self._stream_memo: dict = {}
 
     # --- one stream (a conversation) as one session -------------------------------------------------------------
     def _emit_stream(self, tree: int, lane: int, conv: str, first_turn: int, primer: bool) -> list[Row]:
-        """Rows for turns first_turn.. of `conv`; with `primer`, first_turn is the warm-up (last turn before t*)."""
-        turns = self.c.convs[conv]["turns"]
+        """Rows for turns first_turn.. of `conv`; with `primer`, first_turn is the warm-up (last turn before t*).
+
+        Memoized on (conv, first_turn, primer): recycled trees replay the same ~2k roots many times, and the per-turn
+        prefix (a Python longest-common-prefix over block-hash lists) dominated generation. A hit rebuilds the Rows
+        with this tree's session id and replays the wait-cap count, so output and manifest are unchanged."""
         sid = f"{tree}_{conv.split('::', 1)[1].replace(':', '.') if '::' in conv else 'root'}"
+        key = (conv, first_turn, primer)
+        hit = self._stream_memo.get(key)
+        if hit is None:
+            capped0 = self.stats["waits_capped"]
+            rows = self._emit_stream_uncached(sid, conv, first_turn, primer)
+            hit = ([(r.k, r.turn, r.prefix, r.inp, r.out, r.wait, r.phase, r.kind) for r in rows],
+                   self.stats["waits_capped"] - capped0)
+            self._stream_memo[key] = hit
+            return rows
+        self.stats["waits_capped"] += hit[1]
+        return [Row(sid=sid, k=k, conv=conv, turn=t, prefix=pf, inp=i, out=o, wait=w, phase=ph, kind=kd)
+                for k, t, pf, i, o, w, ph, kd in hit[0]]
+
+    def _emit_stream_uncached(self, sid: str, conv: str, first_turn: int, primer: bool) -> list[Row]:
+        turns = self.c.convs[conv]["turns"]
         rows: list[Row] = []
         prev_req = None
         prev_out = 0
