@@ -2441,6 +2441,8 @@ pub fn ergo_neuron_fp8(
         moe_tp: spec.moe_tp,
         moe_combine_a2a: spec.moe_combine_a2a,
         global_kv_bytes: spec.global_kv_bytes,
+        tp_strided: spec.tp_strided,
+        cp_prefill_overhead: spec.cp_prefill_overhead as f32,
         a2a_factor: spec.a2a_factor as f32,
         region_granularity: spec.region_granularity,
         block_layers: spec.block_layers,

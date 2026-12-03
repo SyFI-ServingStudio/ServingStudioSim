@@ -134,9 +134,11 @@ PROJ_C0 = {tq: DEC_C0[tq] - CP_PARTIAL_C for tq in DEC_C0}
 MOE_CALL, MOE_ITEM_DEC, MOE_ITEM_128 = 0.016, 0.143, 0.158  # j14 decode, j17 prefill tiles
 # per expert-TP width I_l: (t_call, t_item <= 32 rows, t_item 128-row tile) ms (INTERFACES j14/j17; 128-row tiles
 # measured at 4096 and 1024, others scaled by I_l with the 1024 point's overhead)
-MOE_ITEMS = {4096: (0.070, 0.155, 0.160),  # lead 2026-12-02: decode ~4x155 us + ~70 us base; prefill 145-180 (pending)
-             2048: (0.020, 0.082, 0.105), 1024: (0.018, 0.051, 0.060),
-             512: (0.013, 0.0285, 0.037), 256: (0.018, 0.0213, 0.026), 64: (0.020, 0.0184, 0.020)}
+MOE_ITEMS = {4096: (0.070, 0.155, 0.174),  # decode ~70 us base + 155 us/item; prefill 166-182 us/128-row item (j74)
+             2048: (0.075, 0.082, 0.105), 1024: (0.075, 0.056, 0.066),  # j84: ETP base 40-110 us
+            
+             512: (0.075, 0.040, 0.045),  # j84: 38-42 us/item at I_l 512
+             256: (0.018, 0.0213, 0.026), 64: (0.020, 0.0184, 0.020)}
 # BF16 shard calls (j17, T <= 32): I_l 128 -> 48 us, 512 -> 69 us, 2048 -> 166 us
 BF16_SMALL = {128: 0.048, 512: 0.069, 2048: 0.166}
 GEMM_TFS = 145e12   # plain BF16 GEMM on one LNC2 core (attention.md)
@@ -166,6 +168,8 @@ def _moe_routed_ms(n: int, local: int, inter: int = 4096, samples: int = 300) ->
                 t += it_dec if r <= 32 else math.ceil(r / 128) * it_128
             worst = max(worst, t)
         tot += worst
+    if n > 256 and inter == 4096:
+        call = 0.100  # j74 prefill call overhead
     return call + tot / samples
 
 
@@ -226,6 +230,9 @@ def estimate(kind: str, a: dict) -> tuple[float, float, float]:
         if sh:
             shared = max(BF16_SMALL.get(sh, 0.048), s_fl / GEMM_TFS * 1e3 + 0.02)
         extra = shared + 0.015  # router 14-16 us measured (lead 2026-12-02)
+        # option-A prefill combine: route_owner_sum 2.0 ms per 2048 owned tokens per core (j74),
+        # owners spread over the world
+        extra += 2.0 * (n / WORLD) / 2048 if n > 256 else 0.0
         flops = 2 * n * TOPK * le / EXPERTS * 2 * H * inter + r_fl + s_fl
         nbytes = le * 2 * H * inter + s_w * BF16
         return routed + extra, flops, nbytes
@@ -256,7 +263,7 @@ def source(kind: str, a: dict) -> str:
     if kind == "gqa_proj":
         return "fit:attn-j10"
     if kind == "moe_partial":
-        return "fit:moe-j14-j17+est:router"
+        return "fit:moe-j14-j17-j74-j84+router"
     if kind == "dense_ffn_partial" and a["intermediate_size"] in BF16_SMALL:
         return "fit:moe-j17(T<=32)+est:roofline"
     return "est:roofline"
@@ -328,6 +335,40 @@ def comm_rows():
                     ImportRow(op, "neuron_cc", args, t, "derived:ergo-scale",
                               bytes=collectives.bus_bytes(op, dst_n, m), comm=True)
                 )
+    return out
+
+
+# j85 collectives (ergo-trn2 INTERFACES "Rank maps for collectives"; us at per-rank input bytes). Keys use the sim's
+# fabric naming: (op, ranks, fabric). tp8_s4 = one core per chip over 8 chips -> (8, neuron_c1); cp4_s16 = stride-16
+# CP4 across 4 chips -> (4, neuron_c1). Cells: log-log interpolation, constant below / linear in bytes above.
+J85 = {
+    ("all_gather", 8, "neuron_c1"): [(65536, 45.9), (4194304, 631.0)],
+    ("reduce_scatter", 8, "neuron_c1"): [(131072, 50.0), (1048576, 65.7)],
+    ("all_gather", 4, "neuron_c1"): [(16384, 29.2), (1048576, 94.7)],
+    ("reduce_scatter", 4, "neuron_c1"): [(262144, 38.4)],
+}
+COMM_BYTES = [16384, 262144, 1048576, 4194304, 16777216]
+
+
+def _j85(points, m):
+    pts = sorted(points)
+    if m <= pts[0][0]:
+        return pts[0][1]
+    if m >= pts[-1][0]:
+        if len(pts) == 1:
+            return pts[0][1] * max(1.0, (m / pts[0][0]) ** 0.3)
+        return pts[-1][1] * m / pts[-1][0] if m > pts[-1][0] * 4 else pts[-1][1] * (m / pts[-1][0]) ** 0.8
+    return _interp(pts, m)
+
+
+def j85_rows():
+    from families import collectives
+    out = []
+    for (op, n, fab), pts in J85.items():
+        for m in COMM_BYTES:
+            args = dict(num_gpus=n, message_size_bytes=m, dtype="bf16", fabric=fab)
+            out.append(ImportRow(op, "neuron_cc", args, _j85(pts, m) / 1000.0, "imported:j85",
+                                 bytes=collectives.bus_bytes(op, n, m), comm=True))
     return out
 
 
@@ -409,6 +450,7 @@ def main(argv=None):
             rows.append(e)
     rows.extend(m for k, m in measured.items() if k not in est)
     rows.extend(comm_rows())
+    rows.extend(j85_rows())
     counts = insert(rows, a.db, a.dry_run)
     summary = defaultdict(lambda: defaultdict(int))
     for r in rows:

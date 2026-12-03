@@ -214,6 +214,11 @@ pub struct ErgoNeuronParallel {
     /// Bytes per global-layer KV element: 2 (BF16, approved) or 1 (FP8 what-if:
     /// half the KV capacity cost and half the decode attention read).
     pub global_kv_bytes: u64,
+    /// TP group one core per chip (stride 4) with CP on chip pairs (the only
+    /// TP8 x CP8 map that loads, j85); false = TP on consecutive cores.
+    pub tp_strided: bool,
+    /// Global-layer CP prefill attention overhead over the per-stripe rows (j51).
+    pub cp_prefill_overhead: f32,
     /// All-to-all time over an all-gather of the same per-rank bytes.
     pub a2a_factor: f32,
     pub region_granularity: RegionGranularity,
@@ -262,7 +267,9 @@ impl ErgoNeuronParallel {
             moe_tp: 1,
             moe_combine_a2a: true,
             global_kv_bytes: 2,
-            a2a_factor: 1.5,
+            tp_strided: false,
+            cp_prefill_overhead: 1.45,
+            a2a_factor: 1.0,
             region_granularity: RegionGranularity::Layer,
             block_layers: 4,
             spmd_padding: true,
@@ -375,6 +382,33 @@ impl ErgoNeuronParallel {
     pub fn kv_heads_local(&self, m: &ErgoModelCfg) -> u32 {
         (m.num_kv_heads / self.attn_tp).max(1)
     }
+}
+
+/// World-64 all-to-all device time by per-rank input bytes (ergo-trn2 j85:
+/// 37.2 us at 64 KB, 40.4 at 512 KB, 195 at 4 MB, 762 at 16 MB), log-log
+/// interpolated, linear in bytes past the ends.
+pub fn a2a_world_ms(bytes: u64) -> f32 {
+    const PTS: [(f64, f64); 4] = [
+        (65_536.0, 0.0372),
+        (524_288.0, 0.0404),
+        (4_194_304.0, 0.195),
+        (16_777_216.0, 0.762),
+    ];
+    let b = (bytes as f64).max(1.0);
+    if b <= PTS[0].0 {
+        return PTS[0].1 as f32;
+    }
+    if b >= PTS[3].0 {
+        return (PTS[3].1 * b / PTS[3].0) as f32;
+    }
+    for w in PTS.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if b <= x1 {
+            let f = (b.ln() - x0.ln()) / (x1.ln() - x0.ln());
+            return (y0.ln() + f * (y1.ln() - y0.ln())).exp() as f32;
+        }
+    }
+    PTS[3].1 as f32
 }
 
 fn bucket(n: u32, buckets: &[u32]) -> u32 {
@@ -652,7 +686,14 @@ impl Kernels {
                 bridge,
             )?)
         };
-        let tpf = ErgoNeuronParallel::cores_fabric(tp);
+        // Rank maps that load (ergo-trn2 INTERFACES "Rank maps for collectives", j85):
+        // TP on consecutive cores (CP across chips, stride 16 for TP16 x CP4), or
+        // TP one core per chip (stride 4) with CP on a chip pair (TP8 x CP8).
+        let tpf = if p.tp_strided {
+            Fabric::NeuronC1
+        } else {
+            ErgoNeuronParallel::cores_fabric(tp)
+        };
         let (ag_tp, rs_tp) = if tp > 1 {
             (
                 Some(ag("all_gather_tp", tp, tpf)?),
@@ -663,12 +704,20 @@ impl Kernels {
         };
         // The cp ranks holding the same heads sit in different groups: one
         // core per chip whenever a group spans at least a chip.
-        let cpf = if tp >= CORES_PER_CHIP {
+        let cpf = if p.tp_strided {
+            Fabric::NeuronC4
+        } else if tp >= CORES_PER_CHIP {
             Fabric::NeuronC1
         } else {
             ErgoNeuronParallel::cores_fabric(p.global_cp)
         };
-        let cpn = p.global_cp * p.kv_split_factor(m);
+        // The KV-split pair inside a consecutive TP group exchanges on-chip; the
+        // priced collective spans the cp groups.
+        let cpn = if p.global_cp > 1 {
+            p.global_cp
+        } else {
+            p.kv_split_factor(m)
+        };
         let (ag_cp, rs_cp) = if cpn > 1 {
             (
                 Some(ag("all_gather_cp", cpn, cpf)?),
@@ -1669,6 +1718,10 @@ impl ErgoNeuronCore {
                         // (A KV-split rank runs all 8 query heads of its KV head over its
                         // stripe: stripe x the tq-head row.)
                         y.m.time_ms *= stripe as f32;
+                        if mixer == Mixer::Global && stripe > 1 {
+                            // KV-parallel prefill overhead (j51: 1.45x, fix planned).
+                            y.m.time_ms *= p.cp_prefill_overhead;
+                        }
                         x.add(y);
                     }
                     take(x);
@@ -1714,7 +1767,7 @@ impl ErgoNeuronCore {
                     (u64::from(n) * u64::from(m.top_k)).div_ceil(u64::from(p.world)) * 13 / 10 + 1;
                 let send = routes * row_bytes;
                 let mut x = comm_eval(&world, send / u64::from(p.world).max(1), n, &mut note);
-                x.m.time_ms *= p.a2a_factor;
+                x.m.time_ms = a2a_world_ms(send) * p.a2a_factor * comm_scale(n);
                 take(x);
             }
             Op::A2aDispatch | Op::A2aCombine => {
@@ -1728,7 +1781,7 @@ impl ErgoNeuronCore {
                     .unwrap_or(0);
                 let send = u64::from(own) * u64::from(m.top_k) * row_bytes;
                 let mut x = comm_eval(&world, send / u64::from(p.world).max(1), gathered, &mut note);
-                x.m.time_ms *= p.a2a_factor;
+                x.m.time_ms = a2a_world_ms(send) * p.a2a_factor * comm_scale(gathered);
                 take(x);
             }
             Op::EtpReduce => {

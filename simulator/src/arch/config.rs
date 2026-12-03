@@ -362,6 +362,9 @@ const fn default_ergo_world() -> u32 {
 const fn default_ergo_max_model_len() -> u32 {
     1_048_576
 }
+const fn default_ergo_cp_prefill_overhead() -> f64 {
+    1.45
+}
 const fn default_ergo_kv_bytes() -> u64 {
     2
 }
@@ -371,8 +374,9 @@ const fn default_ergo_moe_tp() -> u32 {
 const fn default_ergo_global_cp() -> u32 {
     8
 }
+/// The world all-to-all is measured (j85); 1.0 = the measured table.
 const fn default_ergo_a2a_factor() -> f64 {
-    1.5
+    1.0
 }
 const fn default_ergo_region_gap_ms() -> f64 {
     0.05
@@ -429,9 +433,17 @@ pub struct ErgoNeuronSpec {
     #[serde(default = "default_ergo_kv_bytes")]
     #[param(default = 2, cache_key)]
     pub global_kv_bytes: u64,
+    /// TP group one core per chip, CP on chip pairs (TP8 x CP8 map, j85).
+    #[serde(default)]
+    #[param(default = false, cache_key)]
+    pub tp_strided: bool,
+    /// Global CP prefill attention overhead (j51 KV-parallel: 1.45).
+    #[serde(default = "default_ergo_cp_prefill_overhead")]
+    #[param(default = 1.45)]
+    pub cp_prefill_overhead: f64,
     /// All-to-all time over an all-gather of the same per-rank bytes (estimate).
     #[serde(default = "default_ergo_a2a_factor")]
-    #[param(default = 1.5)]
+    #[param(default = 1.0)]
     pub a2a_factor: f64,
     #[serde(default)]
     #[param(string, default = "layer", choices = GLM53_NEURON_REGION_GRANULARITIES, cache_key)]
