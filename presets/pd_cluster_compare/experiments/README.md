@@ -33,7 +33,8 @@ there; `make_all.sh` regenerates them, the AgentX study trace is also on HF `UW-
 
 `20261128_18_sim_speed`, `20261128_19_trace_cache`, `20261129_22_launcher_sched` (reports);
 `20261129_20_bigsweep_bench`, `20261129_21_bigsweep_clean`, `20261129_23_bigsweep_final` (timing copies of 17);
-`20261128_17_remote_test` (remote launch smoke).
+`20261128_17_remote_test` (remote launch smoke);
+`20261203_29_sim_mem` (per-run memory on agentx_turn0_150k + launcher memory gate: 20-min single-member copies via `make_presets.py <tag>`, `probe.sh` base-vs-new head-to-head, `rssmon.py` RSS sampler; report wt-pd-cluster/logs/20261203_29_sim_mem/REPORT.md).
 
 ## History (superseded; kept for the record)
 
