@@ -129,11 +129,13 @@ LOC_C0 = {8: 0.098, 4: 0.076, 2: 0.067, 1: 0.056}       # local decode block con
 PRE_K = {8: (66.2, 41.6), 4: (34.5, 21.8), 2: (20.0, 16.0), 1: (10.2, 13.8)}
 LOC_PRE = {8: 0.29, 4: 0.15, 2: 0.08, 1: 0.04}          # ms per 1k tokens
 CP_PARTIAL_C = 0.03
+GLOBAL_DEC_SLOPE = 0.91  # decode_gather v4 (j72, attention.md): ~560 GB/s of KV; was 1.39 (nkilib, j10/j15)
 PROJ_C0 = {tq: DEC_C0[tq] - CP_PARTIAL_C for tq in DEC_C0}
 MOE_CALL, MOE_ITEM_DEC, MOE_ITEM_128 = 0.016, 0.143, 0.158  # j14 decode, j17 prefill tiles
 # per expert-TP width I_l: (t_call, t_item <= 32 rows, t_item 128-row tile) ms (INTERFACES j14/j17; 128-row tiles
 # measured at 4096 and 1024, others scaled by I_l with the 1024 point's overhead)
-MOE_ITEMS = {4096: (0.016, 0.143, 0.158), 2048: (0.020, 0.082, 0.105), 1024: (0.018, 0.051, 0.060),
+MOE_ITEMS = {4096: (0.070, 0.155, 0.160),  # lead 2026-12-02: decode ~4x155 us + ~70 us base; prefill 145-180 (pending)
+             2048: (0.020, 0.082, 0.105), 1024: (0.018, 0.051, 0.060),
              512: (0.013, 0.0285, 0.037), 256: (0.018, 0.0213, 0.026), 64: (0.020, 0.0184, 0.020)}
 # BF16 shard calls (j17, T <= 32): I_l 128 -> 48 us, 512 -> 69 us, 2048 -> 166 us
 BF16_SMALL = {128: 0.048, 512: 0.069, 2048: 0.166}
@@ -195,7 +197,7 @@ def estimate(kind: str, a: dict) -> tuple[float, float, float]:
             if win:
                 t = (LOC_C0[tq] - PROJ_C0[tq]) + 0.0021 * b
             else:
-                t = CP_PARTIAL_C + 1.39 * b * c / 1e6 * kvh
+                t = CP_PARTIAL_C + GLOBAL_DEC_SLOPE * b * c / 1e6 * kvh
             return t, flops, nbytes
         t_rows = a["num_tokens"]
         pairs, read = key_visits(t_rows, c, win)
@@ -223,7 +225,7 @@ def estimate(kind: str, a: dict) -> tuple[float, float, float]:
         shared = 0.0
         if sh:
             shared = max(BF16_SMALL.get(sh, 0.048), s_fl / GEMM_TFS * 1e3 + 0.02)
-        extra = shared + max(r_fl / GEMM_TFS, H * EXPERTS * BF16 / DMA_BPS) * 1e3 + 0.005
+        extra = shared + 0.015  # router 14-16 us measured (lead 2026-12-02)
         flops = 2 * n * TOPK * le / EXPERTS * 2 * H * inter + r_fl + s_fl
         nbytes = le * 2 * H * inter + s_w * BF16
         return routed + extra, flops, nbytes
@@ -250,7 +252,7 @@ def source(kind: str, a: dict) -> str:
     """Provenance tag of an estimate row: `fit:<jobs>` = a fit of ergo-trn2 device measurements at these
     shapes' kernel; `est:roofline` = Trainium2 roofline at measured GEMM / DMA rates."""
     if kind in ("gqa_decode", "gqa_prefill"):
-        return "fit:attn-j10-j15"
+        return "fit:attn-j10-j15-j72"
     if kind == "gqa_proj":
         return "fit:attn-j10"
     if kind == "moe_partial":

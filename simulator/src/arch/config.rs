@@ -362,6 +362,9 @@ const fn default_ergo_world() -> u32 {
 const fn default_ergo_max_model_len() -> u32 {
     1_048_576
 }
+const fn default_ergo_kv_bytes() -> u64 {
+    2
+}
 const fn default_ergo_moe_tp() -> u32 {
     1
 }
@@ -417,6 +420,15 @@ pub struct ErgoNeuronSpec {
     #[serde(default = "default_ergo_moe_tp")]
     #[param(default = 1, cache_key)]
     pub moe_tp: u32,
+    /// All-gather dispatch: routed outputs combined by an all-to-all of per-route
+    /// bf16 rows (shared-expert partial still reduce-scatters).
+    #[serde(default = "default_glm53_neuron_true")]
+    #[param(default = true, cache_key)]
+    pub moe_combine_a2a: bool,
+    /// What-if: 1 = FP8 global-layer KV (not approved), 2 = BF16.
+    #[serde(default = "default_ergo_kv_bytes")]
+    #[param(default = 2, cache_key)]
+    pub global_kv_bytes: u64,
     /// All-to-all time over an all-gather of the same per-rank bytes (estimate).
     #[serde(default = "default_ergo_a2a_factor")]
     #[param(default = 1.5)]

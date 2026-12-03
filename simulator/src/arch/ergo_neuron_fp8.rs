@@ -207,6 +207,13 @@ pub struct ErgoNeuronParallel {
     /// (EP = world / moe_tp); the per-route fp32 partials are all-reduced over
     /// the moe_tp group before the expert RMSNorm.
     pub moe_tp: u32,
+    /// All-gather dispatch: the routed outputs go back to the token's owning DP
+    /// group by an all-to-all of per-route bf16 rows (the shared-expert partial
+    /// still reduce-scatters); false = one reduce-scatter of all partials.
+    pub moe_combine_a2a: bool,
+    /// Bytes per global-layer KV element: 2 (BF16, approved) or 1 (FP8 what-if:
+    /// half the KV capacity cost and half the decode attention read).
+    pub global_kv_bytes: u64,
     /// All-to-all time over an all-gather of the same per-rank bytes.
     pub a2a_factor: f32,
     pub region_granularity: RegionGranularity,
@@ -253,6 +260,8 @@ impl ErgoNeuronParallel {
             global_cp: 8,
             moe_dispatch: MoeDispatch::AllGather,
             moe_tp: 1,
+            moe_combine_a2a: true,
+            global_kv_bytes: 2,
             a2a_factor: 1.5,
             region_granularity: RegionGranularity::Layer,
             block_layers: 4,
@@ -1028,6 +1037,9 @@ impl PlanBuilder<'_> {
                 if etp {
                     v.push(Op::EtpReduce);
                 }
+                if ffn == Ffn::Moe && self.p.moe_combine_a2a {
+                    v.push(Op::A2aCombine);
+                }
                 v.push(Op::RsWorld);
                 v
             } else {
@@ -1203,7 +1215,7 @@ pub fn memory_report(m: &ErgoModelCfg, p: &ErgoNeuronParallel) -> MemoryReport {
         router_weights,
         attn_weights,
         head_weights,
-        global_kv_per_token: globals * kv_token,
+        global_kv_per_token: globals * kv_token * u64::from(p.global_kv_bytes) / BF16,
         local_kv_per_token: (u64::from(m.num_layers) - globals) * kv_token,
     }
 }
@@ -1641,7 +1653,12 @@ impl ErgoNeuronCore {
                             Mixer::Local => g.decode_reqs,
                             Mixer::Global => g.decode_reqs * cp,
                         };
-                        x.add(pair_eval(dec, rows, c, &mut note));
+                        let mut y = pair_eval(dec, rows, c, &mut note);
+                        if mixer == Mixer::Global {
+                            // What-if FP8 KV: the KV-read-bound decode core reads half the bytes.
+                            y.m.time_ms *= f32::from(p.global_kv_bytes as u16) / 2.0;
+                        }
+                        x.add(y);
                     }
                     for &(t, c) in &g.chunks {
                         let mut y = match mixer {
@@ -1689,6 +1706,16 @@ impl ErgoNeuronCore {
                     gathered,
                     &mut note,
                 ));
+            }
+            Op::A2aCombine if p.moe_dispatch == MoeDispatch::AllGather => {
+                // Per-route bf16 outputs of this rank's experts back to the owners.
+                let n = if shape.real > 0 { shape.real } else { gathered };
+                let routes =
+                    (u64::from(n) * u64::from(m.top_k)).div_ceil(u64::from(p.world)) * 13 / 10 + 1;
+                let send = routes * row_bytes;
+                let mut x = comm_eval(&world, send / u64::from(p.world).max(1), n, &mut note);
+                x.m.time_ms *= p.a2a_factor;
+                take(x);
             }
             Op::A2aDispatch | Op::A2aCombine => {
                 // Each rank sends its own rows' top-k routes: an all-gather of

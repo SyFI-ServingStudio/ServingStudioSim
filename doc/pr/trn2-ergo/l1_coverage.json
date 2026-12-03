@@ -11,10 +11,10 @@
    "est:roofline": 70
   },
   "gqa_decode:neuron_est": {
-   "fit:attn-j10-j15": 1320
+   "fit:attn-j10-j15-j72": 1320
   },
   "gqa_prefill:neuron_est": {
-   "fit:attn-j10-j15": 840
+   "fit:attn-j10-j15-j72": 840
   },
   "gqa_proj:neuron_est": {
    "fit:attn-j10": 80
