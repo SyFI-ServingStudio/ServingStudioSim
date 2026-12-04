@@ -1,0 +1,9 @@
+# SGLang reference engine for Amazon Ergo: the upstream commit patches/ apply to and its official image.
+# Read by reference_engines (README.md); change it with `just ref bump-base sglang-ergo`.
+upstream_repo: https://github.com/sgl-project/sglang.git
+upstream_commit: f27c133cb24dbfc9c139628b81582212ff533d83
+image: docker.io/lmsysorg/sglang:ergo
+platforms:
+  linux/amd64:
+    note: The Ergo image (SGLang 0.0.0.dev1+gf27c133cb, upstream commit "Add Day-0 support for Amazon Ergo"). The B300 captures and kernel fills of 2026-12-02..04 ran it. Its own Dockerfile was not rebuilt here.
+    digest: sha256:0fc59d2f427fc08d11bae51319494461c00bdfb9481e634c27345de012a1ce26

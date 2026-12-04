@@ -15,11 +15,22 @@ kept as an official base plus our patches. One directory per engine:
 | --- | --- | --- |
 | `vllm` | main `c5db9bd` (2026-11-19) | `public.ecr.aws/q9t5s3a7/vllm-ci-postmerge-repo:c5db9bd…` (vLLM's post-merge CI image); arm64: `…:c5db9bd…-arm64` |
 | `sglang` | main `9d547e19` (2026-11-08) | `lmsysorg/sglang:nightly-dev-cu13-20261108-9d547e19` |
+| `sglang-ergo` | `f27c133c` (2026-12-01, Amazon Ergo day-0) | `lmsysorg/sglang:ergo` (amd64 only) |
 | `deepinfer` | main `a679bb8` | none; built from source on `nvidia/cuda:13.3.1-devel-ubuntu24.04` |
 
 vLLM's CI publishes an arm64 image of `c5db9bd` under the `-arm64` tag
 (BASE.yaml: `platforms.linux/arm64` has its own `image`). SGLang's tag is a
 multi-platform index; BASE.yaml pins both platforms' manifests. The vLLM arm64 image is run on GB200; the SGLang arm64 image is build-verified only.
+
+`sglang-ergo` is a second SGLang engine, not a new `sglang` base: Ergo's
+SGLang support (and its MegaMoE path, `sglang_ergo_env`) exists only in the Ergo
+image, while every other SGLang pack and kernel fill runs `sglang`'s nightly
+`9d547e19` with patches 0001-0008. Its one patch is the alignment
+instrumentation ported to `f27c133c` (the v3 patch the Ergo B300 captures ran).
+A pack selects its image with `reference_engine: sglang-ergo` on the variant;
+`engine` stays `sglang`, so launch and log parsing are unchanged. Its Dockerfile
+mirrors `sglang/Dockerfile` and has not been built here: the captures ran the
+image with the patch applied in place.
 
 DeepInfer publishes no image (its README builds from source with
 `scripts/build.sh`), so its BASE.yaml pins the CUDA devel image its Dockerfile

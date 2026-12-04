@@ -185,6 +185,14 @@ IMAGES = {
             "/opt/sglang/bin/python",
             inputs=("reference_engines/complete_flashinfer_aot.py",),
         ),
+        # The Ergo image (reference_engines/sglang-ergo): SGLang's Ergo MegaMoE
+        # (deep_gemm.mega) exists only there.
+        _engine_image(
+            "sglang-ergo",
+            ("sglang_ergo_env",),
+            "/opt/sglang/bin/python",
+            inputs=("reference_engines/complete_flashinfer_aot.py",),
+        ),
         Image(
             "deepinfer",
             "reference_engines/deepinfer/Dockerfile",

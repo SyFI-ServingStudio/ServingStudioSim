@@ -330,7 +330,7 @@ def _local_conditions(case_dir: Path, pass_name: str) -> dict[str, Any]:
 
     config = _read_yaml(case_dir / f"{pass_name}.yaml")
     trace = _rendered_trace(case_dir, config)
-    engine = config.get("engine")
+    engine = config.get("reference_engine") or config.get("engine")
     try:
         image = image_tag(engine) if engine else None
     except KeyError:

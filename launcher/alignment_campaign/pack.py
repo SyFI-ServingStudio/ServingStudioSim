@@ -215,6 +215,9 @@ class Variant:
     label_rules: str
     python_runtime: dict[str, Any] | None = None
     replicas: int = 1
+    #: The reference_engines/ variant whose image runs the captures (e.g.
+    #: `sglang-ergo`); empty means `engine`'s own image.
+    reference_engine: str = ""
     #: Stem of each rendered profile config's `name:`. Purely an identity label,
     #: but pinning it lets a migrated pack reproduce an accepted config byte-wise.
     run_name_prefix: str = ""
@@ -609,6 +612,9 @@ def _variant(name: str, raw: Any) -> Variant:
             else dict(_typed(python_runtime, dict, f"{where}.python_runtime"))
         ),
         replicas=_typed(body.pop("replicas", 1), int, f"{where}.replicas"),
+        reference_engine=_typed(
+            body.pop("reference_engine", ""), str, f"{where}.reference_engine"
+        ),
         run_name_prefix=_typed(body.pop("run_name_prefix", ""), str, f"{where}.run_name_prefix"),
         raw_overrides=dict(body.pop("raw_overrides", {}) or {}),
         draft_checkpoint=(

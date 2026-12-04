@@ -129,6 +129,9 @@ _VLLM_FORK_TORCH_LIB = (
 )
 _SGLANG_PYTHON_ROOT = _SGLANG_CHECKOUT / "python"
 _SGLANG_PYTHON = _SGLANG_PYTHON_ROOT / ".venv-sglang" / "bin" / "python"
+# The Ergo variant (reference_engines/sglang-ergo), materialized the same way.
+_SGLANG_ERGO_PYTHON_ROOT = _PROJECT_ROOT / "reference_engines" / "sglang-ergo" / "src" / "python"
+_SGLANG_ERGO_PYTHON = _SGLANG_ERGO_PYTHON_ROOT / ".venv-sglang" / "bin" / "python"
 
 
 def _profile_env_python(name: str) -> Path:
@@ -172,6 +175,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         "sglang_env",
         _SGLANG_PYTHON,
         additional_python_paths=(_SGLANG_PYTHON_ROOT,),
+    ),
+    # The SGLang of Amazon Ergo's image (reference_engines/sglang-ergo): only
+    # it has Ergo's MegaMoE path (sglang/srt/layers/moe/ergo_mega_moe.py with
+    # deep_gemm.mega). In its image the interpreter is the image's own.
+    "sglang_ergo_env": ProfileEnv(
+        "sglang_ergo_env",
+        _SGLANG_ERGO_PYTHON,
+        additional_python_paths=(_SGLANG_ERGO_PYTHON_ROOT,),
     ),
     # Dao-AILab causal-conv1d's prebuilt wheel, installed with `--no-deps
     # --target` into one directory and imported on the project interpreter.

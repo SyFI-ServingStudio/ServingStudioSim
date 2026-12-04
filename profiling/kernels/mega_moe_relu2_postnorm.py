@@ -217,7 +217,7 @@ register(
         args_schema=MegaMoeRelu2PostnormArgs,
         metric_family=MetricFamily.COMPUTE,
         batch_outlier_policy=BatchOutlierPolicy(),
-        subprocess_env="sglang_env",
+        subprocess_env="sglang_ergo_env",
         gpu_count_fn=lambda spec: int(spec["ep_size"]),
         list_native=True,
         doc=BackendDoc(

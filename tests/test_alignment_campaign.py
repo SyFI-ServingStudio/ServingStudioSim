@@ -466,6 +466,28 @@ def test_render_rejects_a_variant_that_sets_a_per_case_field(resolved_pack, tmp_
         case_documents(patched, case, host, tmp_path, REPO_ROOT)
 
 
+def test_render_names_a_reference_engine_variant_only_when_the_variant_does(
+    resolved_pack, tmp_path
+):
+    import dataclasses
+
+    from launcher.alignment_campaign.render import case_documents
+
+    pack = resolved_pack
+    case = pack.cases[0]
+    variant = pack.variant_of(case)
+    host = check_module.host_for(pack, None)
+    plain = case_documents(pack, case, host, tmp_path / "plain", REPO_ROOT)
+    assert all("reference_engine" not in doc for doc in plain.values())
+    ergo = dataclasses.replace(variant, reference_engine=f"{variant.engine}-ergo")
+    patched = dataclasses.replace(pack, variants={**pack.variants, variant.name: ergo})
+    documents = case_documents(patched, case, host, tmp_path / "ergo", REPO_ROOT)
+    profiles = [doc for doc in documents.values() if "profile_kind" in doc]
+    assert profiles
+    assert all(doc["reference_engine"] == f"{variant.engine}-ergo" for doc in profiles)
+    assert all(doc["engine"] == variant.engine for doc in profiles)
+
+
 def _simulated_worker(pack, case, tmp_path):
     from launcher.alignment_campaign.render import case_documents
 

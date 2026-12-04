@@ -1616,6 +1616,7 @@ def test_documented_profile_env_registry_complete():
         "flashinfer_pip_env",
         "flashinfer_kda_env",
         "sglang_env",
+        "sglang_ergo_env",
         "vllm_env",
     }
     assert set(ENV_REGISTRY) == expected_envs

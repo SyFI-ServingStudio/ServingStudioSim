@@ -143,6 +143,33 @@ def test_container_config_serves_sglang_from_its_image_venv(tmp_path):
     assert document["python_runtime"] == runtime
 
 
+def test_a_reference_engine_variant_picks_its_own_image_and_keeps_the_engine(tmp_path):
+    runtime = {
+        "packages": [{"name": "nvtx", "version": "0.2.16", "index_url": "https://pypi.org/simple"}],
+    }
+    path = _config(
+        tmp_path, engine="sglang", reference_engine="sglang-ergo", python_runtime=runtime
+    )
+    cfg = load_profile_config(path)
+    assert (cfg.engine, cfg.image_engine) == ("sglang", "sglang-ergo")
+    image = images.IMAGES[image_runtime.ENGINE_IMAGES["sglang-ergo"].image]
+    assert image.envs == ("sglang_ergo_env",)
+    assert image.dockerfile == "reference_engines/sglang-ergo/Dockerfile"
+    assert image_runtime.image_tag("sglang-ergo", REPO_ROOT) != image_runtime.image_tag(
+        "sglang", REPO_ROOT
+    )
+    document, _, _ = image_runtime.container_config(path, tmp_path / "out")
+    assert document["engine"] == "sglang"
+    assert document["fork_python"] == "/opt/sglang/bin/python"
+    # Without the key the engine's own image runs it, as before.
+    assert load_profile_config(_config(tmp_path / "plain", engine="sglang", python_runtime=runtime)).image_engine == "sglang"
+
+
+def test_a_reference_engine_must_be_a_variant_of_the_engine(tmp_path):
+    with pytest.raises(ValueError, match="reference_engine must be a variant"):
+        load_profile_config(_config(tmp_path, engine="vllm", reference_engine="sglang-ergo"))
+
+
 def test_container_config_refuses_what_the_image_cannot_honour(tmp_path):
     (tmp_path / "libcuda.so.1").write_text("")
     with pytest.raises(image_runtime.ImageRunError, match="driver_compat_lib_dir"):
