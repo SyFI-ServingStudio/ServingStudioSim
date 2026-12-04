@@ -1,0 +1,256 @@
+//! MiniMax-M4 dense SwiGLU FFN (layers 0-3) under TP + sequence-parallel
+//! residual (`MinimaxM4DenseMlpTpWorklet`); `tp_size == 1` is the DP rank's
+//! whole FFN.
+//!
+//! ```text
+//! ag        [tp>1] all-gather T_shard -> T, BF16        (row_all_gather)
+//! gate_up   FP8 GEMM  T x 2*I/tp x H                     (single_gemm, deepgemm)
+//! act       SiLU(gate) * up on I/tp                      (silu_and_mul)
+//! down      FP8 GEMM  T x H x I/tp                       (single_gemm, deepgemm)
+//! rs        [tp>1] reduce-scatter T -> T_shard, BF16     (moe_ep_reduce_scatter)
+//! ```
+//!
+//! The pre-FFN norm is the attention worklet's `post_norm`; the next layer's
+//! `in_norm` adds this output to the residual. FP8 activation quantization is
+//! taken as fused into the producing kernel.
+
+use std::sync::Arc;
+
+use crate::common::Fabric;
+use crate::op::Op;
+use crate::timing::bridge::DType;
+use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
+use crate::timing::kernels::{
+    MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, RowAllGatherKernel,
+    RowAllGatherKernelConfig, SiluAndMulKernel, SiluAndMulKernelConfig, SiluAndMulKernelInput,
+    SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
+};
+use crate::timing::result::Probe;
+use crate::timing::{
+    BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, SlotInput,
+};
+
+#[derive(Clone, Debug)]
+pub struct MinimaxM4DenseMlpTpWorkletConfig {
+    pub gpu_name: String,
+    pub tp_size: u32,
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub max_total_tokens: u32,
+    pub gemm_backends: Vec<&'static str>,
+    pub act_backends: Vec<&'static str>,
+    pub sp_collective_backends: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MinimaxM4DenseMlpTpWorkletResolved {
+    pub tp_size: u32,
+    pub inter_per_rank: u32,
+    pub ag: Option<RowAllGatherKernelConfig>,
+    pub gate_up: SingleGemmKernelConfig,
+    pub act: SiluAndMulKernelConfig,
+    pub down: SingleGemmKernelConfig,
+    pub rs: Option<MoeEpReduceScatterKernelConfig>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MinimaxM4DenseMlpTpWorkletInput {
+    pub num_tokens: u32,
+    pub shard_tokens: u32,
+}
+
+pub struct MinimaxM4DenseMlpTpWorklet {
+    pub name: String,
+    tp_size: u32,
+    inter_per_rank: u32,
+    ag: Option<Op<RowAllGatherKernel>>,
+    gate_up: Op<SingleGemmKernel>,
+    act: Op<SiluAndMulKernel>,
+    down: Op<SingleGemmKernel>,
+    rs: Option<Op<MoeEpReduceScatterKernel>>,
+}
+
+impl MinimaxM4DenseMlpTpWorklet {
+    pub fn resolve_config(
+        cfg: &MinimaxM4DenseMlpTpWorkletConfig,
+    ) -> MinimaxM4DenseMlpTpWorkletResolved {
+        assert!(cfg.tp_size >= 1, "tp_size must be >= 1");
+        assert!(
+            cfg.intermediate_size % cfg.tp_size == 0,
+            "intermediate_size {} must divide by tp_size {}",
+            cfg.intermediate_size,
+            cfg.tp_size
+        );
+        let inter = cfg.intermediate_size / cfg.tp_size;
+        let has_tp = cfg.tp_size > 1;
+        let fp8_gemm = |n: u32, k: u32| SingleGemmKernelConfig {
+            backends: cfg.gemm_backends.clone(),
+            gpu_name: cfg.gpu_name.clone(),
+            n: n.into(),
+            k: k.into(),
+            dtype: DType::Fp8E4m3,
+        };
+        MinimaxM4DenseMlpTpWorkletResolved {
+            tp_size: cfg.tp_size,
+            inter_per_rank: inter,
+            ag: has_tp.then(|| RowAllGatherKernelConfig {
+                backends: cfg.sp_collective_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                num_gpus: cfg.tp_size,
+                hidden_size: cfg.hidden_size.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink.as_str().to_string(),
+                max_total_tokens: cfg.max_total_tokens,
+            }),
+            gate_up: fp8_gemm(2 * inter, cfg.hidden_size),
+            act: SiluAndMulKernelConfig {
+                backends: cfg.act_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                hidden_dim: inter.into(),
+                dtype: DType::Bf16,
+            },
+            down: fp8_gemm(cfg.hidden_size, inter),
+            rs: has_tp.then(|| MoeEpReduceScatterKernelConfig {
+                backends: cfg.sp_collective_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                num_gpus: cfg.tp_size,
+                hidden_size: cfg.hidden_size.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink.as_str().to_string(),
+                max_total_tokens: cfg.max_total_tokens,
+                extra_total_tokens: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn build(
+        name: String,
+        r: MinimaxM4DenseMlpTpWorkletResolved,
+        bridge: &PerfApiBridge,
+    ) -> Result<Self, BuildError> {
+        let mk = |slot: &str| format!("{name}.{slot}");
+        let ag = match r.ag {
+            Some(cfg) => Some(Op::new(
+                mk("ag"),
+                Arc::new(RowAllGatherKernel::build(mk("ag"), cfg, bridge)?),
+            )),
+            None => None,
+        };
+        let rs = match r.rs {
+            Some(cfg) => Some(Op::new(
+                mk("rs"),
+                Arc::new(MoeEpReduceScatterKernel::build(mk("rs"), cfg, bridge)?),
+            )),
+            None => None,
+        };
+        let gate_up = Op::new(
+            mk("gate_up"),
+            Arc::new(SingleGemmKernel::build(mk("gate_up"), r.gate_up, bridge)?),
+        );
+        let act = Op::new(
+            mk("silu_and_mul"),
+            Arc::new(SiluAndMulKernel::build(mk("silu_and_mul"), r.act, bridge)?),
+        );
+        let down = Op::new(
+            mk("down"),
+            Arc::new(SingleGemmKernel::build(mk("down"), r.down, bridge)?),
+        );
+        Ok(Self {
+            name,
+            tp_size: r.tp_size,
+            inter_per_rank: r.inter_per_rank,
+            ag,
+            gate_up,
+            act,
+            down,
+            rs,
+        })
+    }
+
+    pub fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+        let mut ch = Vec::with_capacity(5);
+        if let Some(op) = &self.ag {
+            ch.push(op.compile(b));
+        }
+        ch.extend([
+            self.gate_up.compile(b),
+            self.act.compile(b),
+            self.down.compile(b),
+        ]);
+        if let Some(op) = &self.rs {
+            ch.push(op.compile(b));
+        }
+        CostNode::Labeled {
+            label: format!(
+                "{} (MinimaxM4DenseMlpTpWorklet) [tp={}; SwiGLU FP8, I/rank {}]",
+                self.name, self.tp_size, self.inter_per_rank
+            ),
+            child: Box::new(CostNode::Sum(ch)),
+        }
+    }
+
+    pub fn eval(&self, input: &MinimaxM4DenseMlpTpWorkletInput, ev: &mut Evaluator) {
+        let t = input.num_tokens;
+        let zero = t == 0;
+        let coll = MoeEpCollectiveKernelInput {
+            per_rank_tokens: vec![input.shard_tokens; self.tp_size as usize],
+        };
+        if let Some(op) = &self.ag {
+            push(op, coll.clone(), zero, ev);
+        }
+        push(&self.gate_up, SingleGemmKernelInput { m: t }, zero, ev);
+        push(&self.act, SiluAndMulKernelInput { num_tokens: t }, zero, ev);
+        push(&self.down, SingleGemmKernelInput { m: t }, zero, ev);
+        if let Some(op) = &self.rs {
+            push(op, coll, zero, ev);
+        }
+    }
+}
+
+fn push<K>(op: &Op<K>, input: K::Input, zero: bool, ev: &mut Evaluator)
+where
+    K: Probe,
+    K::Input: Clone + Into<SlotInput>,
+{
+    let metrics = if zero {
+        LeafMetrics::ZERO
+    } else {
+        op.kernel.eval(&input)
+    };
+    ev.push(metrics, || input.clone().into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(tp: u32) -> MinimaxM4DenseMlpTpWorkletConfig {
+        MinimaxM4DenseMlpTpWorkletConfig {
+            gpu_name: "NVIDIA B300".into(),
+            tp_size: tp,
+            hidden_size: 7168,
+            intermediate_size: 18432,
+            max_total_tokens: 8192,
+            gemm_backends: vec!["deepgemm"],
+            act_backends: vec!["vllm_cuda"],
+            sp_collective_backends: vec!["mnnvl_lamport"],
+        }
+    }
+
+    #[test]
+    fn tp_splits_the_intermediate_and_tp1_drops_the_collectives() {
+        let r = MinimaxM4DenseMlpTpWorklet::resolve_config(&cfg(8));
+        assert_eq!(r.gate_up.n, 2 * 2304);
+        assert_eq!(r.down.k, 2304);
+        assert!(r.ag.is_some() && r.rs.is_some());
+        let r1 = MinimaxM4DenseMlpTpWorklet::resolve_config(&cfg(1));
+        assert_eq!(r1.gate_up.n, 2 * 18432);
+        assert!(r1.ag.is_none() && r1.rs.is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "must divide")]
+    fn intermediate_must_divide_by_tp() {
+        MinimaxM4DenseMlpTpWorklet::resolve_config(&cfg(7));
+    }
+}

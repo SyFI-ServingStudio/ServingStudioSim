@@ -1,0 +1,35 @@
+{
+  "architectures": [
+    "DSparkDraftModel"
+  ],
+  "_comment": "ASSUMED: the MiniMax-M4 report gives only '5 dense DSpark layers, gradients detached'. Structure = Amazon-FMR/Ergo-dspark (model/config/ergo_dspark.json) scaled to hidden 7168; see minimax_m4.README.md.",
+  "block_size": 8,
+  "dflash_config": {
+    "attention_mode": "gqa",
+    "markov_head_type": "vanilla",
+    "markov_rank": 256,
+    "projector_type": "dspark",
+    "target_layer_ids": [
+      1,
+      17,
+      33,
+      49,
+      65
+    ]
+  },
+  "dtype": "bfloat16",
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 7168,
+  "intermediate_size": 14336,
+  "markov_rank": 256,
+  "max_position_embeddings": 1048576,
+  "num_attention_heads": 56,
+  "num_hidden_layers": 5,
+  "num_key_value_heads": 8,
+  "num_target_layers": 68,
+  "sliding_window": 32768,
+  "tie_word_embeddings": false,
+  "use_sliding_window": true,
+  "vocab_size": 200064
+}
