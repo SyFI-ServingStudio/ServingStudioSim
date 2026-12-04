@@ -55,5 +55,6 @@ for arch in args.arch:
             GluonASTSource(k, sig, const), target=GPUTarget("cuda", arch, 32), options=options
         )
         print(
-            f"SM{arch} {k.__name__} H={h} {len(compiled.asm['cubin'])} B cubin, {compiled.metadata.shared} B smem"
+            f"SM{arch} {k.__name__} H={h} {len(compiled.asm['cubin'])} B cubin, "
+            f"{compiled.metadata.shared} B smem"
         )
