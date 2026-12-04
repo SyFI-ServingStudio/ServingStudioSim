@@ -108,6 +108,13 @@ def _site_roots() -> list[Path]:
 
 
 def _resolve_cupti_paths() -> tuple[Path, Path]:
+    # An explicit CUPTI (both set): for an image whose first site candidate is too
+    # old for its GPU, e.g. the SGLang Ergo image, where Triton's CUPTI 12 rejects
+    # B300 (CUPTI_ERROR_INVALID_DEVICE) and the cu13 wheel's CUPTI does not.
+    env_include = os.environ.get("VIBESIM_CUPTI_INCLUDE_DIR")
+    env_lib = os.environ.get("VIBESIM_CUPTI_LIB_DIR")
+    if env_include and env_lib:
+        return Path(env_include), Path(env_lib)
     candidates: list[tuple[Path, Path]] = []
     for root in _site_roots():
         # CUDA 13 wheels (torch cu130) install CUPTI under nvidia/cu13. Prefer it

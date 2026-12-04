@@ -188,6 +188,26 @@ impl Deployment for UnifiedDeployment {
             prefix_cache,
             prefill_chunk_alignment: g.worker.prefill_chunk_alignment(),
             max_model_len: g.arch.max_model_len().ok(),
+            prefill_decode_interval: match &g.worker {
+                IterWorkerSel::Speculative {
+                    prefill_decode_interval,
+                    prefill_decode_interval_min_bs,
+                    batch_policy,
+                    ..
+                } if *prefill_decode_interval > 0 => {
+                    if *batch_policy != BatchPolicy::SeparatePrefillPriority {
+                        bail!(
+                            "unified: prefill_decode_interval needs batch_policy \
+                             separate-prefill-priority (SGLang)"
+                        );
+                    }
+                    Some(crate::worker::admission::PrefillDecodeInterval {
+                        interval: *prefill_decode_interval,
+                        min_bs: *prefill_decode_interval_min_bs,
+                    })
+                }
+                _ => None,
+            },
             speculative_draft_tokens: speculative_draft_tokens(&g.worker),
             speculative_acceptance_seed: speculative_acceptance_seed(&g.worker),
             max_num_seqs: match &g.worker {
@@ -228,6 +248,9 @@ impl Deployment for UnifiedDeployment {
         } = &g.worker
         {
             apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?;
+        }
+        if let IterWorkerSel::Speculative { prefix_tiers, .. } = &g.worker {
+            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?;
         }
 
         let dp_cfg = SimpleDpConfig {
@@ -929,6 +952,21 @@ impl Deployment for UnifiedDeployment {
                     dp_cfg,
                     &g.worker,
                 )
+            }
+            IterArchSel::ErgoSglangMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => {
+                ensure_speculative(&g.worker, *draft_tokens)?;
+                let model = Arc::new(arch_build::ergo_sglang_mxfp4_tp_attn_ep_moe_dspark(
+                    &g.arch, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_speculative_worker,
+                ))
             }
             IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
@@ -1753,6 +1791,9 @@ pools:
             draft_tokens,
             acceptance_seed: Some(7),
             batch_policy: BatchPolicy::Mix,
+            prefill_decode_interval: 0,
+            prefill_decode_interval_min_bs: 0,
+            prefix_tiers: serde_yaml::from_str("{}").unwrap(),
             kv_admission: Default::default(),
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,

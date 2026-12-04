@@ -95,6 +95,7 @@ def test_supported_backends_filters_options_by_dtype():
         "torch",
         "torch_linear_vllm",
         "torch_linear",
+        "sglang_torch_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
         "flashinfer_cutedsl_bf16",
@@ -118,7 +119,12 @@ def test_trtllm_gen_paged_attention_is_blackwell_gated():
         assert not backend_supports(kind, backend, fp8, fp8, gpu="NVIDIA H200")
         assert backend_supports(kind, backend, fp8, fp8)  # gpu=None → skip
         assert supported_backends(kind, fp8, fp8, gpu="NVIDIA H200") == []
-        assert supported_backends(kind, fp8, fp8, gpu="NVIDIA B200") == [backend]
+        # SGLang's environment runs the same trtllm-gen kernels (decode also
+        # under SGLang's full-attention KV split).
+        sglang = ["sglang_trtllm_gen"]
+        if kind == "paged_attn_batch_decode":
+            sglang.append("sglang_trtllm_gen_kv_splits32")
+        assert supported_backends(kind, fp8, fp8, gpu="NVIDIA B200") == [backend, *sglang]
 
 
 def test_vllm_mla_rope_is_bf16_on_sm80_and_newer():

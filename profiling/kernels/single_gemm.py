@@ -181,6 +181,31 @@ register(
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
+        backend="sglang_torch_linear",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.torch",
+            function_name="profile_single_gemm_linear",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "F.linear (cuBLASLt) in SGLang's environment: the route SGLang's BF16 "
+                "dispatch takes for the shapes no tuned split-K/CuTe kernel claims "
+                "(Ergo's attention, router, LM-head and draft projections on B300)."
+            ),
+            url="https://pytorch.org/docs/stable/generated/torch.nn.functional.linear.html",
+        ),
+        subprocess_env="sglang_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
         backend="sglang_bf16_auto",
         # SGLang's initialize_bf16_gemm_config resolves `auto` to cutedsl when
         # is_sm100_supported(): compute capability major 10.

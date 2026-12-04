@@ -38,7 +38,6 @@ pub enum BatchPolicy {
 }
 
 const BATCH_POLICY_CHOICES: [&str; 2] = ["mix", "separate-prefill-priority"];
-
 /// How a multi-partition worker places a fresh request on an attention DP
 /// partition. See [`crate::worker::admission::LoadBalance`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1292,6 +1291,22 @@ pub enum IterWorkerSel {
         #[serde(default = "default_batch_policy")]
         #[param(string, default = "mix", choices = BATCH_POLICY_CHOICES)]
         batch_policy: BatchPolicy,
+        /// SGLang `--prefill-decode-interval`: decode-only steps owed after each
+        /// prefill step before the next prefill (`0`: off, every other engine).
+        /// Needs `batch_policy: separate-prefill-priority`.
+        #[serde(default)]
+        #[param(default = 0)]
+        prefill_decode_interval: u32,
+        /// SGLang `--prefill-decode-interval-min-bs`: the interval applies only
+        /// while at least this many requests decode.
+        #[serde(default)]
+        #[param(default = 0)]
+        prefill_decode_interval_min_bs: u32,
+        /// Host tiers behind the prefix cache (SGLang HiCache:
+        /// `--enable-hierarchical-cache --hicache-size N` is a DRAM tier of N
+        /// GB per GPU); see [`PrefixTierSpec`]. Absent: none.
+        #[serde(flatten)]
+        prefix_tiers: PrefixTierSpec,
         /// KV capacity and decode-retraction policy. See
         /// [`IterWorkerSel::ChunkedPrefill`]; bounded-future sizes each decode's
         /// next-step headroom at the verify width.

@@ -472,19 +472,65 @@ def _import_flashinfer(kind: str) -> Any:
     return decode, prefill
 
 
-def build_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workload, Any]:
+# SGLang trtllm_mha_backend: 512 MiB workspace, 128 partial rows of
+# (8 + 4 * v_head_dim) bytes per split CTA within half of it.
+_SGLANG_WORKSPACE_BYTES = 512 * 1024 * 1024
+_SGLANG_KV_SPLIT_SCRATCH_ROWS_PER_CTA = 128
+
+
+def _sglang_kv_split_sm_count(
+    kv_splits: int, window_left: int, shape: _DecodeShape, sms: int
+) -> int | None:
+    """SGLang's _full_attn_kv_split_sm_count for a full-attention call (None:
+    FlashInfer's own split, as on sliding-window layers)."""
+    if kv_splits < 2 or window_left >= 0:
+        return None
+    geometry = shape.geometry
+    base_ctas = len(shape.lengths) * geometry.num_kv_heads
+    max_ctas = _SGLANG_WORKSPACE_BYTES // 2 // (
+        _SGLANG_KV_SPLIT_SCRATCH_ROWS_PER_CTA * (8 + 4 * geometry.head_dim)
+    )
+    splits = min(kv_splits, max_ctas // base_ctas)
+    if splits < 2 or sms // base_ctas >= splits:
+        return None
+    return splits * base_ctas
+
+
+def build_decode(
+    torch: Any, shape: _DecodeShape, device: Any, kv_splits: int = 0
+) -> tuple[_Workload, Any]:
     """Workload plus a closure making vLLM's trtllm_batch_decode_with_kv_cache call."""
     decode, _ = _import_flashinfer(_DECODE)
     geometry = shape.geometry
     work = _build_workload(torch, geometry, shape.lengths, shape.query_tokens, device)
-    workspace = _workspace(torch, device)
+    if kv_splits:
+        # SGLang's own zeroed 512 MiB trtllm_mha workspace.
+        key = (device, "sglang")
+        if key not in _WORKSPACE:
+            _WORKSPACE[key] = torch.zeros(_SGLANG_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        workspace = _WORKSPACE[key]
+    else:
+        workspace = _workspace(torch, device)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     max_seq_len = max(shape.max_kv_len, _SPLIT_TOKENS * sms)
     bmm1_scale = geometry.head_dim**-0.5
     window_left = shape.window_left
     q_len = shape.q_len
+    sm_count = _sglang_kv_split_sm_count(kv_splits, window_left, shape, sms)
 
     def run() -> Any:
+        if sm_count is None:
+            return _decode_call()
+        # SGLang's _trtllm_decode_sm_count: FlashInfer reads
+        # decode.get_device_sm_count per call to size its multi-CTA KV split.
+        original = decode.get_device_sm_count
+        decode.get_device_sm_count = lambda _device: sm_count
+        try:
+            return _decode_call()
+        finally:
+            decode.get_device_sm_count = original
+
+    def _decode_call() -> Any:
         # FlashInferImpl.forward's decode call (flashinfer.py): uniform q_len_per_req
         # (1 for standard decode, K+1 for speculative verify), optional sliding window.
         return decode.trtllm_batch_decode_with_kv_cache(
@@ -646,6 +692,26 @@ def profile_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
     shape = validate_decode_args(**kwargs)
     torch = _torch(_DECODE)
     time_ms, energy_j = _time(torch, _DECODE, build_decode, check_decode, shape)
+    geometry = shape.geometry
+    return _metrics(
+        geometry,
+        shape.interactions,
+        shape.query_tokens,
+        _kv_bytes(geometry, shape.effective_kv_lengths),
+        time_ms,
+        energy_j,
+    )
+
+
+def profile_paged_attn_batch_decode_sglang_kv_splits32(**kwargs: Any) -> ComputeMetrics:
+    """profile_paged_attn_batch_decode under SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32."""
+    shape = validate_decode_args(**kwargs)
+    torch = _torch(_DECODE)
+
+    def build(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workload, Any]:
+        return build_decode(torch, shape, device, kv_splits=32)
+
+    time_ms, energy_j = _time(torch, _DECODE, build, check_decode, shape)
     geometry = shape.geometry
     return _metrics(
         geometry,

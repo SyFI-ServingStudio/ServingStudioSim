@@ -127,9 +127,26 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
     back: Option<BackBatching>,
-    /// vLLM `max_num_seqs`: running requests (resident decodes plus started
-    /// prompts) per partition. `None` leaves only the token cap.
+    /// vLLM `max_num_seqs` / SGLang `--max-running-requests`: running
+    /// requests (resident decodes plus started prompts) per partition. `None`
+    /// leaves only the token cap.
     max_num_seqs: Option<u32>,
+    /// SGLang `--prefill-decode-interval` (opt-in; `None` is every other
+    /// engine's behaviour): after a step that ran prefill, the partition runs
+    /// this many decode-only steps before the next prefill, while its running
+    /// batch holds at least `min_bs` decodes.
+    prefill_decode_interval: Option<PrefillDecodeInterval>,
+    /// Per partition: decode steps still owed before the next prefill.
+    pdi_remaining: Vec<u32>,
+}
+
+/// SGLang's `--prefill-decode-interval N --prefill-decode-interval-min-bs B`
+/// (`managers/scheduler.py`: `_should_defer_prefill`,
+/// `_arm_prefill_decode_interval`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillDecodeInterval {
+    pub interval: u32,
+    pub min_bs: u32,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -234,7 +251,22 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             external_decode: None,
             back: None,
             max_num_seqs: None,
+            prefill_decode_interval: None,
+            pdi_remaining: Vec::new(),
         }
+    }
+
+    /// Defer prefill as SGLang's `--prefill-decode-interval` does. Only the
+    /// separate-prefill (SGLang) policy has decode-only steps to count.
+    pub(crate) fn with_prefill_decode_interval(mut self, pdi: PrefillDecodeInterval) -> Self {
+        assert!(
+            self.batch_policy == BatchPolicy::SeparatePrefillPriority,
+            "prefill_decode_interval needs batch_policy separate-prefill-priority"
+        );
+        if pdi.interval > 0 {
+            self.prefill_decode_interval = Some(pdi);
+        }
+        self
     }
 
     /// Cap each partition's running requests at vLLM's `max_num_seqs`: a
@@ -1080,6 +1112,25 @@ where
                 *budget = (*budget).min(rule);
             }
         }
+        // SGLang `_should_defer_prefill`: while decode steps are owed after the
+        // last prefill, a running batch of at least `min_bs` (and not empty)
+        // keeps decoding; a smaller one clears the debt and admits prefill.
+        if let Some(pdi) = self.prefill_decode_interval {
+            self.pdi_remaining.resize(num_partitions, 0);
+            for (partition, budget) in remaining_budgets.iter_mut().enumerate() {
+                let owed = &mut self.pdi_remaining[partition];
+                if *owed == 0 {
+                    continue;
+                }
+                let running = kv_store.live_decode_count(partition as u16);
+                if running == 0 || running < pdi.min_bs {
+                    *owed = 0;
+                } else {
+                    *owed -= 1;
+                    *budget = 0;
+                }
+            }
+        }
         // Started prompts keep partition-local priority, in start order, until
         // their prompt is complete unless the started order is shortest-remaining,
         // matching one EngineCore scheduler queue per DP partition.
@@ -1105,6 +1156,12 @@ where
             had_prefill |= partition_has_prefill;
             if !mixes_prefill_with_decode && partition_has_prefill {
                 batch_plan.set_partition_runs_decode(partition, false);
+            }
+            // SGLang `_arm_prefill_decode_interval`: an extend step owes N decodes.
+            if let Some(pdi) = self.prefill_decode_interval {
+                if partition_has_prefill {
+                    self.pdi_remaining[usize::from(partition)] = pdi.interval;
+                }
             }
         }
 

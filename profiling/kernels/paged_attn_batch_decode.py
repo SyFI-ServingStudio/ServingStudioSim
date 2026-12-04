@@ -154,4 +154,52 @@ register(
     )
 )
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_trtllm_gen",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_paged_attn_batch_decode",
+        ),
+        table_name=KIND,
+        args_schema=PagedAttnBatchDecodeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=_SUPPORT,
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's trtllm_batch_decode_with_kv_cache(backend='trtllm-gen') in SGLang's environment, the kernel SGLang's trtllm_mha backend runs for decode and target-verify rows."
+            ),
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_trtllm_gen_kv_splits32",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_paged_attn_batch_decode_sglang_kv_splits32",
+        ),
+        table_name=KIND,
+        args_schema=PagedAttnBatchDecodeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=_SUPPORT,
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "sglang_trtllm_gen under SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32 "
+                "(MIN_BS=1): on full-attention layers SGLang raises FlashInfer's SM "
+                "count so trtllm-gen splits each (request, KV head) into 32 CTAs "
+                "(trtllm_mha_backend._full_attn_kv_split_scope); sliding-window "
+                "calls are unchanged."
+            ),
+        ),
+    )
+)
+
 __all__ = ["KIND", "PagedAttnBatchDecodeArgs"]

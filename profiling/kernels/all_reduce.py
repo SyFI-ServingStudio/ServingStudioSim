@@ -88,6 +88,14 @@ DOC = KernelDoc(
 )
 
 _BACKEND_DOCS = {
+    "sglang_tp": BackendDoc(
+        summary=(
+            "SGLang's TP-group all-reduce in SGLang's environment: custom all-reduce v2 "
+            "(one/two-shot push or pull by its tuned thresholds, up to its max size) when "
+            "should_custom_ar accepts the message, NCCL otherwise; captured in a CUDA graph."
+        ),
+        url="https://github.com/sgl-project/sglang",
+    ),
     "nccl": BackendDoc(
         summary="torch.distributed.all_reduce with sum, on the NCCL backend.",
         url="https://github.com/NVIDIA/nccl",
@@ -102,7 +110,7 @@ _BACKEND_DOCS = {
 }
 
 
-def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
+def _spec(backend: str, module_name: str, env: str | None = None) -> KernelProfilerSpec:
     return KernelProfilerSpec(
         kernel_kind=KIND,
         backend=backend,
@@ -128,8 +136,10 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
         ),
         list_native=True,
         doc=_BACKEND_DOCS[backend],
+        subprocess_env=env,
     )
 
 
 register(_spec("nccl", "profiling.runners.comm.nccl"))
 register(_spec("nvshmem", "profiling.runners.comm.nvshmem"))
+register(_spec("sglang_tp", "profiling.runners.comm.sglang_tp", "sglang_env"))
