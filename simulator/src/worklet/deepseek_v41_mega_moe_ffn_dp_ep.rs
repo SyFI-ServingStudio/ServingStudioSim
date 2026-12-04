@@ -32,15 +32,15 @@ use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
+use crate::timing::kernels::mega_mhc::SF_LAYOUT_MEGA_MOE;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MegaGateKernel,
     MegaGateKernelConfig, MegaGateKernelInput, MegaMhcKernel, MegaMhcKernelConfig,
     MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
-use crate::timing::{LeafMetrics, Probe};
-use crate::timing::kernels::mega_mhc::SF_LAYOUT_MEGA_MOE;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::timing::{LeafMetrics, Probe};
 
 #[derive(Clone, Debug)]
 pub struct DeepseekV41MegaMoeFfnDpEpWorkletConfig {
@@ -106,7 +106,11 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorklet {
     pub gate: Op<MegaGateKernel>,
     pub mega_moe: MegaMoeLayersOp,
     /// `Some` with [`OwnTokenShared`]: the busiest rank's excess shared expert.
-    pub excess_shared: Option<(Op<SingleGemmKernel>, Op<ElementwiseKernel>, Op<SingleGemmKernel>)>,
+    pub excess_shared: Option<(
+        Op<SingleGemmKernel>,
+        Op<ElementwiseKernel>,
+        Op<SingleGemmKernel>,
+    )>,
     resolved: DeepseekV41MegaMoeFfnDpEpWorkletResolved,
 }
 
@@ -189,9 +193,21 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
             mega_moe: MegaMoeLayersOp::build(format!("{name}.routed.mega_moe"), &r.mega_moe, bridge)?,
             excess_shared: match &r.raw_cfg.own_token_shared {
                 Some(s) => Some((
-                    op!(SingleGemmKernel, s.gate_up.clone(), "routed.mega_moe.excess_shared.gate_up"),
-                    op!(ElementwiseKernel, s.act.clone(), "routed.mega_moe.excess_shared.act_and_mul"),
-                    op!(SingleGemmKernel, s.down.clone(), "routed.mega_moe.excess_shared.down"),
+                    op!(
+                        SingleGemmKernel,
+                        s.gate_up.clone(),
+                        "routed.mega_moe.excess_shared.gate_up"
+                    ),
+                    op!(
+                        ElementwiseKernel,
+                        s.act.clone(),
+                        "routed.mega_moe.excess_shared.act_and_mul"
+                    ),
+                    op!(
+                        SingleGemmKernel,
+                        s.down.clone(),
+                        "routed.mega_moe.excess_shared.down"
+                    ),
                 )),
                 None => None,
             },
@@ -214,7 +230,11 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                 self.name,
                 self.resolved.raw_cfg.ep_size,
                 self.resolved.raw_cfg.num_physical_experts,
-                if self.resolved.raw_cfg.price_mean_rank { "mean" } else { "busiest" }
+                if self.resolved.raw_cfg.price_mean_rank {
+                    "mean"
+                } else {
+                    "busiest"
+                }
             ),
             child: Box::new(match &self.excess_shared {
                 Some((gate_up, act, down)) => CostNode::Sum(vec![
@@ -258,8 +278,20 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                 .map(|rank| rank.scheduled_tokens)
                 .max()
                 .unwrap_or(0);
-            push_excess(gate_up, |m| SingleGemmKernelInput { m }, busiest, tokens, ev);
-            push_excess(act, |num_tokens| ElementwiseKernelInput { num_tokens }, busiest, tokens, ev);
+            push_excess(
+                gate_up,
+                |m| SingleGemmKernelInput { m },
+                busiest,
+                tokens,
+                ev,
+            );
+            push_excess(
+                act,
+                |num_tokens| ElementwiseKernelInput { num_tokens },
+                busiest,
+                tokens,
+                ev,
+            );
             push_excess(down, |m| SingleGemmKernelInput { m }, busiest, tokens, ev);
         }
     }
@@ -282,7 +314,11 @@ fn push_excess<K: Probe>(
         return;
     }
     let hi = op.kernel.eval(&input(busiest));
-    let lo = if priced == 0 { LeafMetrics::ZERO } else { op.kernel.eval(&input(priced)) };
+    let lo = if priced == 0 {
+        LeafMetrics::ZERO
+    } else {
+        op.kernel.eval(&input(priced))
+    };
     let mut d = hi;
     d.m.time_ms = (hi.m.time_ms - lo.m.time_ms).max(0.0);
     d.m.flops = (hi.m.flops - lo.m.flops).max(0.0);
@@ -337,8 +373,12 @@ mod tests {
     struct Linear;
     impl Probe for Linear {
         type Input = SingleGemmKernelInput;
-        fn kind(&self) -> &'static str { "single_gemm" }
-        fn describe_config(&self) -> serde_json::Value { serde_json::Value::Null }
+        fn kind(&self) -> &'static str {
+            "single_gemm"
+        }
+        fn describe_config(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
         fn eval(&self, input: &SingleGemmKernelInput) -> LeafMetrics {
             let mut m = LeafMetrics::ZERO;
             m.m.time_ms = 0.01 + 0.001 * input.m as f32;

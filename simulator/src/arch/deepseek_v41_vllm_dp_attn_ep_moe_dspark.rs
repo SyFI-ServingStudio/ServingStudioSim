@@ -259,9 +259,7 @@ pub fn build_configs(
         if slots % DP_SIZE != 0 {
             return Err(BuildError::FitFailed {
                 kind: "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
-                reason: format!(
-                    "{slots} draft expert slots must split over {DP_SIZE} EP ranks"
-                ),
+                reason: format!("{slots} draft expert slots must split over {DP_SIZE} EP ranks"),
             });
         }
         for layer in [&mut draft_first, &mut draft_rest] {

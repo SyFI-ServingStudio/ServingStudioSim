@@ -84,10 +84,9 @@ use crate::worklet::{
     DeepseekV41MegaMoeFfnDpEpWorklet, DeepseekV41MegaMoeFfnDpEpWorkletConfig,
     DeepseekV41MegaMoeFfnDpEpWorkletResolved, DeepseekV41MoeFfnDpEpWorklet,
     DeepseekV41MoeFfnDpEpWorkletConfig, DeepseekV41MoeFfnDpEpWorkletInput,
-    DeepseekV41MoeFfnDpEpWorkletResolved, DeepseekV41MoeFfnDpRankInput,
+    DeepseekV41MoeFfnDpEpWorkletResolved, DeepseekV41MoeFfnDpRankInput, DeepseekV41MoeFfnEpWorklet,
     DeepseekV41PrologueTpWorklet, DeepseekV41PrologueTpWorkletConfig,
-    DeepseekV41PrologueTpWorkletInput, DeepseekV41PrologueTpWorkletResolved,
-    DeepseekV41MoeFfnEpWorklet, OwnTokenShared,
+    DeepseekV41PrologueTpWorkletInput, DeepseekV41PrologueTpWorkletResolved, OwnTokenShared,
 };
 
 const ARCH_KIND: &str = "deepseek_v41_vllm_dp_attn_ep_moe";
@@ -2025,12 +2024,18 @@ mod tests {
             .zip(plain.bodies.iter().chain([&plain.layer0]))
         {
             let mega = body.mega.as_ref().unwrap();
-            assert_eq!((mega.num_physical_experts, mega.num_shared_experts), (384, 1));
+            assert_eq!(
+                (mega.num_physical_experts, mega.num_shared_experts),
+                (384, 1)
+            );
             assert_eq!(mega.placement, SlotPlacement::Contiguous);
             assert!(mega.price_mean_rank);
             assert!(mega.own_token_shared.is_some());
             assert_eq!(body.attention.gemm_backends, plain.attention.gemm_backends);
-            assert_eq!(body.attention.mega_attn_backends, plain.attention.mega_attn_backends);
+            assert_eq!(
+                body.attention.mega_attn_backends,
+                plain.attention.mega_attn_backends
+            );
         }
         p.vllm_mega_moe = Some(VllmMegaMoe {
             num_redundant_experts: 32,
