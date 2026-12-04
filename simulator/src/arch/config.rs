@@ -2105,6 +2105,16 @@ pub enum IterArchSel {
         #[serde(default = "default_minimax_m4_parallel")]
         #[param(default = 8, cache_key)]
         tp_size: u16,
+        /// Padded rows from which the TP projections run the fused BF16
+        /// all-gather + GEMM (`fused_ag_gemm`) instead of all-gather + FP8 GEMM.
+        #[serde(default = "default_minimax_m4_fused_ag_min_rows")]
+        #[param(default = 4294967295, cache_key)]
+        fused_ag_min_rows: u32,
+        /// Padded rows from which the TP projections run the fused BF16 GEMM +
+        /// reduce-scatter (`cute_gemm_rs`) instead of FP8 GEMM + reduce-scatter.
+        #[serde(default = "default_minimax_m4_fused_rs_min_rows")]
+        #[param(default = 4294967295, cache_key)]
+        fused_rs_min_rows: u32,
         #[serde(default = "default_minimax_m4_max_model_len")]
         #[param(default = 1048576, cache_key)]
         max_model_len: u32,
@@ -3041,6 +3051,14 @@ const fn default_kimi_k31_draft_tokens() -> u32 {
 
 fn default_minimax_m4_parallel() -> u16 {
     8
+}
+
+fn default_minimax_m4_fused_ag_min_rows() -> u32 {
+    u32::MAX
+}
+
+fn default_minimax_m4_fused_rs_min_rows() -> u32 {
+    u32::MAX
 }
 
 fn default_minimax_m4_max_model_len() -> u32 {

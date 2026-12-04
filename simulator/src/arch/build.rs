@@ -5406,6 +5406,14 @@ pub fn minimax_m4_ep_moe_dspark(
             } => (model, draft_config, 1u16, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
             _ => bail!("{sel:?} is not a MiniMax-M4 arch"),
         };
+    let (fused_ag_min_rows, fused_rs_min_rows) = match sel {
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+            fused_ag_min_rows,
+            fused_rs_min_rows,
+            ..
+        } => (fused_ag_min_rows, fused_rs_min_rows),
+        _ => (&u32::MAX, &u32::MAX),
+    };
     let (IterArchSel::MinimaxM4TpAttnEpMoeDspark {
         routing,
         routing_seed,
@@ -5453,6 +5461,8 @@ pub fn minimax_m4_ep_moe_dspark(
         max_batch_tokens: *max_batch_tokens,
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         draft_tokens: *draft_tokens,
+        fused_ag_min_rows: *fused_ag_min_rows,
+        fused_rs_min_rows: *fused_rs_min_rows,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(

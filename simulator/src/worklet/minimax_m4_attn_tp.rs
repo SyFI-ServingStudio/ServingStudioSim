@@ -10,8 +10,10 @@
 //! ```text
 //! in_norm            residual add + RMSNorm on T_shard              (residual_rms_norm)
 //! ag                 [tp>1] all-gather T_shard -> T, BF16          (row_all_gather)
-//! qkv_proj           FP8 GEMM  T x (heads/tp*256 + 256) x 7168     (single_gemm, deepgemm)
-//! index_proj         FP8 GEMM  T x (16*128 + 128) x 7168           (single_gemm, deepgemm)
+//! qkv_index_proj     FP8 GEMM  T x (heads/tp*256 + 256 + 16*128 + 128) x 7168
+//!                    (q of this rank, the shared KV vector, W_IQ, W_IK)  (single_gemm, deepgemm)
+//! fused_ag           [tp>1] the same projection as one BF16 fused
+//!                    all-gather + GEMM when T_pad >= fused_ag_min_rows (fused_ag_gemm)
 //! qk_norm_rope_kv_write  per-head QK RMSNorm, partial RoPE, FP8 q,  PLACEHOLDER
 //!                    FP8 KV write (page 16)                         (indexer lane's glue kind)
 //! indexer_select     index q/k norm+rope+FP4, 4:1 key compression,  PLACEHOLDER
@@ -21,13 +23,20 @@
 //! attn_prefill       the same kernel per prefill chunk            (sparse_shared_kv_mqa_attention)
 //! o_proj             FP8 GEMM  T x 7168 x heads/tp*192             (single_gemm, deepgemm)
 //! rs                 [tp>1] reduce-scatter T -> T_shard, BF16      (moe_ep_reduce_scatter)
+//! fused_rs           [tp>1] o_proj as one BF16 GEMM + reduce-scatter when
+//!                    T_pad >= fused_rs_min_rows                     (cute_gemm_rs)
 //! post_norm          residual add + RMSNorm on T_shard (pre-FFN)   (residual_rms_norm)
 //! ```
 //!
 //! The KV vector has one head, so under TP every rank projects and caches it
 //! whole (the arch replicates the KV part); the indexer is replicated too
-//! (design.md: no cross-rank max), so `index_proj`, the glue's KV write and
-//! `indexer_select` run every row on every rank.
+//! (design.md: no cross-rank max), so the index projections, the glue's KV
+//! write and `indexer_select` run every row on every rank.
+//!
+//! Under TP each projection has two paths, both built, one charged per step
+//! (as Ergo's B300 path): the unfused FP8 path (gather, then FP8 GEMM; FP8
+//! GEMM, then reduce-scatter) and the fused BF16 path (`fused_ag_gemm` /
+//! `cute_gemm_rs`, which only run BF16), switched at a row threshold.
 //!
 //! Placeholders: until the indexer lane lands its kinds, the two indexer-side
 //! leaves are `elementwise` byte floors with the bytes each op must move
@@ -42,8 +51,9 @@
 //! FP8 activation quantization before each FP8 GEMM is taken as fused into the
 //! producing kernel (norm / attention epilogue), as a well-configured engine
 //! does; it is not a separate leaf. The lookahead-2 indexer input (layer n-2's
-//! residual) is priced as the gathered input of this layer: same kernels at
-//! another position (design.md "modeled serial").
+//! residual) is priced as the gathered input of this layer, so the q/KV and
+//! index projections share one GEMM: same kernels at another position
+//! (design.md "modeled serial").
 
 use std::sync::Arc;
 
@@ -52,7 +62,8 @@ use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpReduceScatterKernel,
+    CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, FusedAgGemmKernel,
+    FusedAgGemmKernelConfig, FusedAgGemmKernelInput, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpReduceScatterKernel,
     MoeEpReduceScatterKernelConfig, ResidualRmsNormKernel, ResidualRmsNormKernelConfig,
     ResidualRmsNormKernelInput, RowAllGatherKernel, RowAllGatherKernelConfig, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput, SparseSharedKvMqaAttentionKernel,
@@ -86,7 +97,15 @@ pub struct MinimaxM4AttnTpWorkletConfig {
     /// Query rows per decode request (1 + draft tokens on a verify pass).
     pub decode_q_len: u32,
     pub max_total_tokens: u32,
+    /// Padded rows from which the fused BF16 all-gather + GEMM replaces the
+    /// gather + FP8 GEMM (`u32::MAX`: never).
+    pub fused_ag_min_rows: u32,
+    /// Padded rows from which the fused BF16 GEMM + reduce-scatter replaces
+    /// the FP8 GEMM + reduce-scatter (`u32::MAX`: never).
+    pub fused_rs_min_rows: u32,
     pub gemm_backends: Vec<&'static str>,
+    pub fused_ag_backends: Vec<&'static str>,
+    pub fused_rs_backends: Vec<&'static str>,
     pub norm_backends: Vec<&'static str>,
     pub elementwise_backends: Vec<&'static str>,
     pub sp_collective_backends: Vec<&'static str>,
@@ -101,14 +120,15 @@ pub struct MinimaxM4AttnTpWorkletResolved {
     pub selected_tokens: u32,
     pub in_norm: ResidualRmsNormKernelConfig,
     pub ag: Option<RowAllGatherKernelConfig>,
-    pub qkv_proj: SingleGemmKernelConfig,
-    pub index_proj: SingleGemmKernelConfig,
+    pub qkv_index_proj: SingleGemmKernelConfig,
+    pub fused_ag: Option<FusedAgGemmKernelConfig>,
     pub qk_glue_placeholder: ElementwiseKernelConfig,
     pub indexer_placeholder: ElementwiseKernelConfig,
     pub attn_decode: SparseSharedKvMqaAttentionKernelConfig,
     pub attn_prefill: SparseSharedKvMqaAttentionKernelConfig,
     pub o_proj: SingleGemmKernelConfig,
     pub rs: Option<MoeEpReduceScatterKernelConfig>,
+    pub fused_rs: Option<CuteGemmRsKernelConfig>,
     pub post_norm: ResidualRmsNormKernelConfig,
 }
 
@@ -129,14 +149,15 @@ pub struct MinimaxM4AttnTpWorklet {
     r: MinimaxM4AttnTpWorkletResolved,
     in_norm: Op<ResidualRmsNormKernel>,
     ag: Option<Op<RowAllGatherKernel>>,
-    qkv_proj: Op<SingleGemmKernel>,
-    index_proj: Op<SingleGemmKernel>,
+    qkv_index_proj: Op<SingleGemmKernel>,
+    fused_ag: Option<Op<FusedAgGemmKernel>>,
     qk_glue_placeholder: Op<ElementwiseKernel>,
     indexer_placeholder: Op<ElementwiseKernel>,
     attn_decode: Op<SparseSharedKvMqaAttentionKernel>,
     attn_prefill: Op<SparseSharedKvMqaAttentionKernel>,
     o_proj: Op<SingleGemmKernel>,
     rs: Option<Op<MoeEpReduceScatterKernel>>,
+    fused_rs: Option<Op<CuteGemmRsKernel>>,
     post_norm: Op<ResidualRmsNormKernel>,
 }
 
@@ -182,6 +203,8 @@ impl MinimaxM4AttnTpWorklet {
             dtype: DType::Bf16,
         };
         let hd = cfg.head_dim;
+        let proj_n = heads * hd + hd + cfg.index_heads * cfg.index_head_dim + cfg.index_head_dim;
+        let o_k = heads * cfg.v_head_dim;
         let attn = |rows_per_request: u32| SparseSharedKvMqaAttentionKernelConfig {
             backends: cfg.attn_backends.clone(),
             gpu_name: gpu.clone(),
@@ -208,20 +231,25 @@ impl MinimaxM4AttnTpWorklet {
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
             }),
-            // q heads of this rank plus the one shared KV vector (replicated).
-            qkv_proj: fp8_gemm(heads * hd + hd, cfg.hidden_size),
-            // W_IQ (16 x 128) and W_IK (128), replicated on every TP rank.
-            index_proj: fp8_gemm(
-                cfg.index_heads * cfg.index_head_dim + cfg.index_head_dim,
-                cfg.hidden_size,
-            ),
+            // q heads of this rank, the one shared KV vector and the indexer's
+            // W_IQ (16 x 128) + W_IK (128), the last three replicated.
+            qkv_index_proj: fp8_gemm(proj_n, cfg.hidden_size),
+            fused_ag: has_tp.then(|| FusedAgGemmKernelConfig {
+                backends: cfg.fused_ag_backends.clone(),
+                gpu_name: gpu.clone(),
+                num_gpus: cfg.tp_size,
+                n: proj_n.into(),
+                k: cfg.hidden_size.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink,
+            }),
             // BF16 q + k in; FP8 q + one FP8 KV vector out (cache write).
             qk_glue_placeholder: ew(2 * (heads + 1) * hd, heads * hd + hd),
             // One compressed index key read per key (FP4 + scales), FP16 score out.
             indexer_placeholder: ew(index_key_bytes(cfg.index_head_dim), 2),
             attn_decode: attn(cfg.decode_q_len),
             attn_prefill: attn(0),
-            o_proj: fp8_gemm(cfg.hidden_size, heads * cfg.v_head_dim),
+            o_proj: fp8_gemm(cfg.hidden_size, o_k),
             rs: has_tp.then(|| MoeEpReduceScatterKernelConfig {
                 backends: cfg.sp_collective_backends.clone(),
                 gpu_name: gpu.clone(),
@@ -231,6 +259,15 @@ impl MinimaxM4AttnTpWorklet {
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
                 extra_total_tokens: Vec::new(),
+            }),
+            fused_rs: has_tp.then(|| CuteGemmRsKernelConfig {
+                backends: cfg.fused_rs_backends.clone(),
+                gpu_name: gpu.clone(),
+                num_gpus: cfg.tp_size,
+                n: cfg.hidden_size.into(),
+                k: o_k.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink,
             }),
             post_norm: res_norm(),
             raw_cfg: cfg.clone(),
@@ -254,6 +291,20 @@ impl MinimaxM4AttnTpWorklet {
             Some(cfg) => Some(Op::new(
                 mk("rs"),
                 Arc::new(MoeEpReduceScatterKernel::build(mk("rs"), cfg.clone(), bridge)?),
+            )),
+            None => None,
+        };
+        let fused_ag = match &r.fused_ag {
+            Some(cfg) => Some(Op::new(
+                mk("fused_ag"),
+                Arc::new(FusedAgGemmKernel::build(mk("fused_ag"), cfg.clone(), bridge)?),
+            )),
+            None => None,
+        };
+        let fused_rs = match &r.fused_rs {
+            Some(cfg) => Some(Op::new(
+                mk("fused_rs"),
+                Arc::new(CuteGemmRsKernel::build(mk("fused_rs"), cfg.clone(), bridge)?),
             )),
             None => None,
         };
@@ -284,14 +335,15 @@ impl MinimaxM4AttnTpWorklet {
         Ok(Self {
             in_norm: norm("in_norm", &r.in_norm)?,
             ag,
-            qkv_proj: gemm("qkv_proj", &r.qkv_proj)?,
-            index_proj: gemm("index_proj", &r.index_proj)?,
+            qkv_index_proj: gemm("qkv_index_proj", &r.qkv_index_proj)?,
+            fused_ag,
             qk_glue_placeholder: ew("qk_norm_rope_kv_write_placeholder", &r.qk_glue_placeholder)?,
             indexer_placeholder: ew("indexer_select_placeholder", &r.indexer_placeholder)?,
             attn_decode: attn("attn_decode", &r.attn_decode)?,
             attn_prefill: attn("attn_prefill", &r.attn_prefill)?,
             o_proj: gemm("o_proj", &r.o_proj)?,
             rs,
+            fused_rs,
             post_norm: norm("post_norm", &r.post_norm)?,
             name,
             r,
@@ -303,9 +355,11 @@ impl MinimaxM4AttnTpWorklet {
         if let Some(op) = &self.ag {
             ch.push(op.compile(b));
         }
+        ch.push(self.qkv_index_proj.compile(b));
+        if let Some(op) = &self.fused_ag {
+            ch.push(op.compile(b));
+        }
         ch.extend([
-            self.qkv_proj.compile(b),
-            self.index_proj.compile(b),
             self.qk_glue_placeholder.compile(b),
             self.indexer_placeholder.compile(b),
             self.attn_decode.compile(b),
@@ -313,6 +367,9 @@ impl MinimaxM4AttnTpWorklet {
             self.o_proj.compile(b),
         ]);
         if let Some(op) = &self.rs {
+            ch.push(op.compile(b));
+        }
+        if let Some(op) = &self.fused_rs {
             ch.push(op.compile(b));
         }
         ch.push(self.post_norm.compile(b));
@@ -405,11 +462,17 @@ impl MinimaxM4AttnTpWorklet {
             m: input.shard_tokens,
         };
         push(&self.in_norm, shard.clone(), input.shard_tokens == 0, ev);
+        let c = &self.r.raw_cfg;
+        let t_pad = input.shard_tokens * c.tp_size;
+        let use_ag = self.fused_ag.is_some() && !zero && t_pad >= c.fused_ag_min_rows;
+        let use_rs = self.fused_rs.is_some() && !zero && t_pad >= c.fused_rs_min_rows;
         if let Some(op) = &self.ag {
-            push(op, coll.clone(), zero, ev);
+            push(op, coll.clone(), zero || use_ag, ev);
         }
-        push(&self.qkv_proj, SingleGemmKernelInput { m: t }, zero, ev);
-        push(&self.index_proj, SingleGemmKernelInput { m: t }, zero, ev);
+        push(&self.qkv_index_proj, SingleGemmKernelInput { m: t }, zero || use_ag, ev);
+        if let Some(op) = &self.fused_ag {
+            push(op, FusedAgGemmKernelInput { m: t_pad }, !use_ag, ev);
+        }
         push(
             &self.qk_glue_placeholder,
             ElementwiseKernelInput { num_tokens: t },
@@ -424,9 +487,12 @@ impl MinimaxM4AttnTpWorklet {
             ev,
         );
         self.eval_attention(input, ev);
-        push(&self.o_proj, SingleGemmKernelInput { m: t }, zero, ev);
+        push(&self.o_proj, SingleGemmKernelInput { m: t }, zero || use_rs, ev);
         if let Some(op) = &self.rs {
-            push(op, coll, zero, ev);
+            push(op, coll, zero || use_rs, ev);
+        }
+        if let Some(op) = &self.fused_rs {
+            push(op, CuteGemmRsKernelInput { m: t_pad }, !use_rs, ev);
         }
         push(&self.post_norm, shard, input.shard_tokens == 0, ev);
     }
@@ -465,7 +531,11 @@ mod tests {
             select_top_k: 128,
             decode_q_len: 9,
             max_total_tokens: 8192,
+            fused_ag_min_rows: u32::MAX,
+            fused_rs_min_rows: u32::MAX,
             gemm_backends: vec!["deepgemm"],
+            fused_ag_backends: vec!["vllm_symm_mem"],
+            fused_rs_backends: vec!["vllm_cutedsl"],
             norm_backends: vec!["vllm_cuda"],
             elementwise_backends: vec!["triton_vllm"],
             sp_collective_backends: vec!["mnnvl_lamport"],
@@ -477,10 +547,11 @@ mod tests {
     fn tp8_shards_q_heads_and_keeps_the_shared_kv_and_indexer_whole() {
         let r = MinimaxM4AttnTpWorklet::resolve_config(&cfg(8));
         assert_eq!(r.heads_per_rank, 16);
-        assert_eq!(r.qkv_proj.n, 16 * 256 + 256);
-        assert_eq!(r.index_proj.n, 16 * 128 + 128);
+        assert_eq!(r.qkv_index_proj.n, 16 * 256 + 256 + 16 * 128 + 128);
         assert_eq!(r.o_proj.k, 16 * 192);
         assert!(r.ag.is_some() && r.rs.is_some());
+        assert!(r.fused_ag.is_some() && r.fused_rs.is_some());
+        assert_eq!(r.fused_ag.as_ref().unwrap().n, r.qkv_index_proj.n);
         assert_eq!(r.selected_tokens, 2048);
         assert_eq!(r.attn_decode.num_q_heads, 16);
         assert_eq!((r.attn_decode.rows_per_request, r.attn_prefill.rows_per_request), (9, 0));
@@ -489,9 +560,9 @@ mod tests {
     #[test]
     fn tp1_is_the_dp_rank_without_collectives() {
         let r = MinimaxM4AttnTpWorklet::resolve_config(&cfg(1));
-        assert_eq!(r.qkv_proj.n, 128 * 256 + 256);
+        assert_eq!(r.qkv_index_proj.n, 128 * 256 + 256 + 16 * 128 + 128);
         assert_eq!(r.o_proj.k, 128 * 192);
-        assert!(r.ag.is_none() && r.rs.is_none());
+        assert!(r.ag.is_none() && r.rs.is_none() && r.fused_ag.is_none() && r.fused_rs.is_none());
     }
 
     #[test]

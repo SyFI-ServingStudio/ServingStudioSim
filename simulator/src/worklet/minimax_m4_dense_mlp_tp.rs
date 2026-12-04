@@ -8,6 +8,10 @@
 //! act       SiLU(gate) * up on I/tp                      (silu_and_mul)
 //! down      FP8 GEMM  T x H x I/tp                       (single_gemm, deepgemm)
 //! rs        [tp>1] reduce-scatter T -> T_shard, BF16     (moe_ep_reduce_scatter)
+//! fused_ag  [tp>1] ag + gate_up as one BF16 fused all-gather + GEMM at
+//!           T_pad >= fused_ag_min_rows                    (fused_ag_gemm)
+//! fused_rs  [tp>1] down + rs as one BF16 GEMM + reduce-scatter at
+//!           T_pad >= fused_rs_min_rows                    (cute_gemm_rs)
 //! ```
 //!
 //! The pre-FFN norm is the attention worklet's `post_norm`; the next layer's
@@ -21,7 +25,8 @@ use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
-    MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, RowAllGatherKernel,
+    CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, FusedAgGemmKernel,
+    FusedAgGemmKernelConfig, FusedAgGemmKernelInput, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, RowAllGatherKernel,
     RowAllGatherKernelConfig, SiluAndMulKernel, SiluAndMulKernelConfig, SiluAndMulKernelInput,
     SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
 };
@@ -37,7 +42,11 @@ pub struct MinimaxM4DenseMlpTpWorkletConfig {
     pub hidden_size: u32,
     pub intermediate_size: u32,
     pub max_total_tokens: u32,
+    pub fused_ag_min_rows: u32,
+    pub fused_rs_min_rows: u32,
     pub gemm_backends: Vec<&'static str>,
+    pub fused_ag_backends: Vec<&'static str>,
+    pub fused_rs_backends: Vec<&'static str>,
     pub act_backends: Vec<&'static str>,
     pub sp_collective_backends: Vec<&'static str>,
 }
@@ -46,7 +55,11 @@ pub struct MinimaxM4DenseMlpTpWorkletConfig {
 pub struct MinimaxM4DenseMlpTpWorkletResolved {
     pub tp_size: u32,
     pub inter_per_rank: u32,
+    pub fused_ag_min_rows: u32,
+    pub fused_rs_min_rows: u32,
     pub ag: Option<RowAllGatherKernelConfig>,
+    pub fused_ag: Option<FusedAgGemmKernelConfig>,
+    pub fused_rs: Option<CuteGemmRsKernelConfig>,
     pub gate_up: SingleGemmKernelConfig,
     pub act: SiluAndMulKernelConfig,
     pub down: SingleGemmKernelConfig,
@@ -63,7 +76,11 @@ pub struct MinimaxM4DenseMlpTpWorklet {
     pub name: String,
     tp_size: u32,
     inter_per_rank: u32,
+    fused_ag_min_rows: u32,
+    fused_rs_min_rows: u32,
     ag: Option<Op<RowAllGatherKernel>>,
+    fused_ag: Option<Op<FusedAgGemmKernel>>,
+    fused_rs: Option<Op<CuteGemmRsKernel>>,
     gate_up: Op<SingleGemmKernel>,
     act: Op<SiluAndMulKernel>,
     down: Op<SingleGemmKernel>,
@@ -93,6 +110,26 @@ impl MinimaxM4DenseMlpTpWorklet {
         MinimaxM4DenseMlpTpWorkletResolved {
             tp_size: cfg.tp_size,
             inter_per_rank: inter,
+            fused_ag_min_rows: cfg.fused_ag_min_rows,
+            fused_rs_min_rows: cfg.fused_rs_min_rows,
+            fused_ag: has_tp.then(|| FusedAgGemmKernelConfig {
+                backends: cfg.fused_ag_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                num_gpus: cfg.tp_size,
+                n: (2 * inter).into(),
+                k: cfg.hidden_size.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink,
+            }),
+            fused_rs: has_tp.then(|| CuteGemmRsKernelConfig {
+                backends: cfg.fused_rs_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                num_gpus: cfg.tp_size,
+                n: cfg.hidden_size.into(),
+                k: inter.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink,
+            }),
             ag: has_tp.then(|| RowAllGatherKernelConfig {
                 backends: cfg.sp_collective_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
@@ -143,6 +180,20 @@ impl MinimaxM4DenseMlpTpWorklet {
             )),
             None => None,
         };
+        let fused_ag = match r.fused_ag {
+            Some(cfg) => Some(Op::new(
+                mk("fused_ag"),
+                Arc::new(FusedAgGemmKernel::build(mk("fused_ag"), cfg, bridge)?),
+            )),
+            None => None,
+        };
+        let fused_rs = match r.fused_rs {
+            Some(cfg) => Some(Op::new(
+                mk("fused_rs"),
+                Arc::new(CuteGemmRsKernel::build(mk("fused_rs"), cfg, bridge)?),
+            )),
+            None => None,
+        };
         let gate_up = Op::new(
             mk("gate_up"),
             Arc::new(SingleGemmKernel::build(mk("gate_up"), r.gate_up, bridge)?),
@@ -159,7 +210,11 @@ impl MinimaxM4DenseMlpTpWorklet {
             name,
             tp_size: r.tp_size,
             inter_per_rank: r.inter_per_rank,
+            fused_ag_min_rows: r.fused_ag_min_rows,
+            fused_rs_min_rows: r.fused_rs_min_rows,
             ag,
+            fused_ag,
+            fused_rs,
             gate_up,
             act,
             down,
@@ -172,12 +227,15 @@ impl MinimaxM4DenseMlpTpWorklet {
         if let Some(op) = &self.ag {
             ch.push(op.compile(b));
         }
-        ch.extend([
-            self.gate_up.compile(b),
-            self.act.compile(b),
-            self.down.compile(b),
-        ]);
+        ch.push(self.gate_up.compile(b));
+        if let Some(op) = &self.fused_ag {
+            ch.push(op.compile(b));
+        }
+        ch.extend([self.act.compile(b), self.down.compile(b)]);
         if let Some(op) = &self.rs {
+            ch.push(op.compile(b));
+        }
+        if let Some(op) = &self.fused_rs {
             ch.push(op.compile(b));
         }
         CostNode::Labeled {
@@ -195,14 +253,23 @@ impl MinimaxM4DenseMlpTpWorklet {
         let coll = MoeEpCollectiveKernelInput {
             per_rank_tokens: vec![input.shard_tokens; self.tp_size as usize],
         };
+        let t_pad = input.shard_tokens * self.tp_size;
+        let use_ag = self.fused_ag.is_some() && !zero && t_pad >= self.fused_ag_min_rows;
+        let use_rs = self.fused_rs.is_some() && !zero && t_pad >= self.fused_rs_min_rows;
         if let Some(op) = &self.ag {
-            push(op, coll.clone(), zero, ev);
+            push(op, coll.clone(), zero || use_ag, ev);
         }
-        push(&self.gate_up, SingleGemmKernelInput { m: t }, zero, ev);
+        push(&self.gate_up, SingleGemmKernelInput { m: t }, zero || use_ag, ev);
+        if let Some(op) = &self.fused_ag {
+            push(op, FusedAgGemmKernelInput { m: t_pad }, !use_ag, ev);
+        }
         push(&self.act, SiluAndMulKernelInput { num_tokens: t }, zero, ev);
-        push(&self.down, SingleGemmKernelInput { m: t }, zero, ev);
+        push(&self.down, SingleGemmKernelInput { m: t }, zero || use_rs, ev);
         if let Some(op) = &self.rs {
-            push(op, coll, zero, ev);
+            push(op, coll, zero || use_rs, ev);
+        }
+        if let Some(op) = &self.fused_rs {
+            push(op, CuteGemmRsKernelInput { m: t_pad }, !use_rs, ev);
         }
     }
 }
@@ -231,7 +298,11 @@ mod tests {
             hidden_size: 7168,
             intermediate_size: 18432,
             max_total_tokens: 8192,
+            fused_ag_min_rows: u32::MAX,
+            fused_rs_min_rows: u32::MAX,
             gemm_backends: vec!["deepgemm"],
+            fused_ag_backends: vec!["vllm_symm_mem"],
+            fused_rs_backends: vec!["vllm_cutedsl"],
             act_backends: vec!["vllm_cuda"],
             sp_collective_backends: vec!["mnnvl_lamport"],
         }

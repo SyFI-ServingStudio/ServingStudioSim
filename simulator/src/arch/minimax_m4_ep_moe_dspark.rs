@@ -248,6 +248,8 @@ pub struct MinimaxM4Backends {
     pub mega_gate: Vec<&'static str>,
     pub mega_moe: Vec<&'static str>,
     pub sparse_attn: Vec<&'static str>,
+    pub fused_ag_gemm: Vec<&'static str>,
+    pub cute_gemm_rs: Vec<&'static str>,
 }
 
 impl Default for MinimaxM4Backends {
@@ -262,6 +264,8 @@ impl Default for MinimaxM4Backends {
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe: vec!["deepgemm_sm100"],
             sparse_attn: vec!["triton"],
+            fused_ag_gemm: vec!["vllm_symm_mem"],
+            cute_gemm_rs: vec!["vllm_cutedsl"],
         }
     }
 }
@@ -275,6 +279,10 @@ pub struct MinimaxM4Parallel {
     pub max_batch_tokens: u32,
     pub cudagraph_capture_sizes: Vec<u32>,
     pub draft_tokens: u32,
+    /// Padded rows from which TP sections use the fused BF16 all-gather +
+    /// GEMM / GEMM + reduce-scatter instead of the FP8 GEMM paths.
+    pub fused_ag_min_rows: u32,
+    pub fused_rs_min_rows: u32,
     pub backends: MinimaxM4Backends,
 }
 
@@ -551,7 +559,11 @@ pub fn build(
         select_top_k: model.sparse_topk_blocks,
         decode_q_len,
         max_total_tokens: max_total,
+        fused_ag_min_rows: parallel.fused_ag_min_rows,
+        fused_rs_min_rows: parallel.fused_rs_min_rows,
         gemm_backends: b.fp8_gemm.clone(),
+        fused_ag_backends: b.fused_ag_gemm.clone(),
+        fused_rs_backends: b.cute_gemm_rs.clone(),
         norm_backends: b.norm.clone(),
         elementwise_backends: b.elementwise.clone(),
         sp_collective_backends: b.sp_collective.clone(),
@@ -570,7 +582,11 @@ pub fn build(
             hidden_size: h,
             intermediate_size: model.intermediate_size,
             max_total_tokens: max_total,
+            fused_ag_min_rows: parallel.fused_ag_min_rows,
+            fused_rs_min_rows: parallel.fused_rs_min_rows,
             gemm_backends: b.fp8_gemm.clone(),
+            fused_ag_backends: b.fused_ag_gemm.clone(),
+            fused_rs_backends: b.cute_gemm_rs.clone(),
             act_backends: b.act.clone(),
             sp_collective_backends: b.sp_collective.clone(),
         }),
@@ -1080,6 +1096,8 @@ mod tests {
             max_batch_tokens: 8192,
             cudagraph_capture_sizes: vec![],
             draft_tokens: 8,
+            fused_ag_min_rows: u32::MAX,
+            fused_rs_min_rows: u32::MAX,
             backends: MinimaxM4Backends::default(),
         }
     }
