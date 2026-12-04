@@ -14,7 +14,6 @@ mod core;
 mod discovery;
 mod hardware;
 mod kernel_input_distribution;
-mod kernel_kinds;
 mod kernel_measurement;
 mod kernel_profile;
 mod kernel_throughput_analysis;
@@ -56,6 +55,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower_http::compression::CompressionLayer;
 
+use crate::kernel_kinds;
 use crate::optimality::{
     iteration_kernel_ladder, iteration_waterfall, prediction_kernel_ladder, prediction_waterfall,
 };
@@ -1050,6 +1050,8 @@ async fn get_prediction_kernel_throughput_analysis(
 struct ScopedOptimalityQuery {
     path: Option<String>,
     label: Option<String>,
+    #[serde(default)]
+    mode: Option<OptimalityMode>,
 }
 
 fn missing_scoped_selector(query: &ScopedOptimalityQuery) -> Option<Response> {
@@ -1089,6 +1091,7 @@ async fn get_prediction_scoped_optimality(
         &prediction.path,
         query.path.as_deref(),
         query.label.as_deref(),
+        matches!(query.mode, Some(OptimalityMode::BatchLocked)),
     )
     .await
     {
@@ -1677,7 +1680,14 @@ async fn get_run_scoped_optimality(
             );
         }
     };
-    match scoped_optimality_report(&run.path, query.path.as_deref(), query.label.as_deref()).await {
+    match scoped_optimality_report(
+        &run.path,
+        query.path.as_deref(),
+        query.label.as_deref(),
+        matches!(query.mode, Some(OptimalityMode::BatchLocked)),
+    )
+    .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(error) => scoped_optimality_error(error),
     }
@@ -1727,7 +1737,7 @@ struct OperationSeekQuery {
     at_ms: f64,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OptimalityMode {
     Unlocked,

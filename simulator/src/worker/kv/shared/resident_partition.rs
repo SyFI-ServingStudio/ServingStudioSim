@@ -18,6 +18,8 @@
 //! `decode_kv_lens` and drives the attention cost model. Charge is derived where
 //! capacity is being decided and never written back into `current_kv`.
 
+use std::cell::Cell;
+
 use crate::common::{IdMap, RequestId};
 use crate::worker::kv::shared::kv_accounting::{KvAccounting, SharedKvAccounting};
 
@@ -73,7 +75,12 @@ pub(crate) struct ResidentPartitionState {
     /// Requests realized as prefill for the current iteration.
     prefill_admits: Vec<RequestId>,
     /// Cached projected peak. Decode entry may raise it; decode exit may lower it.
-    cached_peak: u64,
+    /// It is the peak of the state as of the last entry or exit, computed
+    /// lazily: `peak_stale` marks an entry or exit since the last
+    /// computation, and [`Self::settle_peak`] computes it before the next
+    /// read or decode advance, so a run of entries and exits sorts once.
+    cached_peak: Cell<u64>,
+    peak_stale: Cell<bool>,
 }
 
 impl ResidentPartitionState {
@@ -85,7 +92,8 @@ impl ResidentPartitionState {
             decodes: Vec::new(),
             decode_index: IdMap::default(),
             prefill_admits: Vec::new(),
-            cached_peak: 0,
+            cached_peak: Cell::new(0),
+            peak_stale: Cell::new(false),
         }
     }
 
@@ -247,6 +255,7 @@ impl ResidentPartitionState {
     /// Advance every live decode by `steps` tokens (each capped at its decode
     /// budget).
     pub(crate) fn advance_decodes(&mut self, steps: u32) {
+        self.settle_peak();
         for (_, state) in &mut self.decodes {
             if state.remaining_decode > 0 {
                 let (added, added_checkpoint) = state.advance(&self.accounting, steps);
@@ -261,6 +270,7 @@ impl ResidentPartitionState {
     /// The by-id index preserves the original insertion order while avoiding
     /// the old O(decodes × requests) scan.
     pub(crate) fn advance_subset(&mut self, requests: &[RequestId], steps: u32) {
+        self.settle_peak();
         for &request in requests {
             if let Some(&position) = self.decode_index.get(&request) {
                 let state = &mut self.decodes[position].1;
@@ -328,15 +338,23 @@ impl ResidentPartitionState {
     }
 
     fn recompute_peak(&mut self) {
-        self.cached_peak = projected_peak(
-            &self.accounting,
-            self.resident_units,
-            self.decodes.iter().map(|(_, state)| state),
-        );
+        self.peak_stale.set(true);
+    }
+
+    /// Compute the peak an entry or exit left stale, from the state it left.
+    fn settle_peak(&self) {
+        if self.peak_stale.replace(false) {
+            self.cached_peak.set(projected_peak(
+                &self.accounting,
+                self.resident_units,
+                self.decodes.iter().map(|(_, state)| state),
+            ));
+        }
     }
 
     pub(crate) fn projected_peak_units(&self) -> u64 {
-        self.cached_peak
+        self.settle_peak();
+        self.cached_peak.get()
     }
 
     /// Context tokens of every resident decode: what a host tier
@@ -484,8 +502,16 @@ mod tests {
     /// One token of KV per unit plus a 100-unit state per request.
     fn with_state(capacity: u64) -> ResidentPartitionState {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("kv", 1))
-            .with_part(KvCachePart::per_request("state", 100));
+            .with_part(KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "state",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), capacity).unwrap();
         ResidentPartitionState::new(Arc::new(accounting))
@@ -595,8 +621,17 @@ mod tests {
     #[test]
     fn projected_peak_follows_non_linear_growth() {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 1))
-            .with_part(KvCachePart::sliding_window("swa", 4, 1));
+            .with_part(KvCachePart::per_token(
+                "global",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                4,
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting = KvAccounting::resolve(
             &layout,
             KvAccountingOptions {
@@ -622,8 +657,16 @@ mod tests {
         // at the response end only, so every block boundary a decode crosses
         // leaves one state behind.
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("gqa", 1))
-            .with_part(KvCachePart::per_request("gdn", 50))
+            .with_part(KvCachePart::per_token(
+                "gqa",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "gdn",
+                50,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
             .with_engine(EngineOverhead {
                 block_tokens: Some(64),
                 fixed_device_bytes: 0,

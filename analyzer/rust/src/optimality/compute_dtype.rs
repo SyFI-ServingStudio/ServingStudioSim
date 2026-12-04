@@ -24,6 +24,8 @@ use serde_json::{json, Value};
 
 use crate::kernel_query::{run_kernel_query, simulator_binary};
 
+use super::spec::DtypeClass;
+
 #[derive(Debug, Default)]
 pub(crate) struct ComputeDtypeFields {
     /// kind → its `#[compute_dtype]` field, or `None` for a dtype-agnostic kind.
@@ -89,10 +91,35 @@ impl ComputeDtypeFields {
             return dtype;
         }
         match self.field_by_kind.get(kind) {
-            Some(Some(field)) => config.get(field).and_then(Value::as_str).unwrap_or("bf16"),
+            Some(Some(field)) => wider_activation(
+                config.get(field).and_then(Value::as_str).unwrap_or("bf16"),
+                config,
+            ),
             Some(None) => "bf16",
             None => guessed_dtype(config),
         }
+    }
+}
+
+/// A mixed-precision MMA runs at the rate of its wider operand: Blackwell's
+/// `kind::mxf8f6f4` takes MXFP8 activations against MXFP4 weights at the FP8
+/// rate, not the FP4 one (only FP4 x FP4 reaches it). A kind marks the weight
+/// format as its compute dtype (the format its backend gates on), so when its
+/// config also names a wider `activation_dtype` (DeepGEMM's mega MoE), the
+/// peak is that one's.
+fn wider_activation<'a>(compute: &'a str, config: &'a Value) -> &'a str {
+    match config.get("activation_dtype").and_then(Value::as_str) {
+        Some(activation) if operand_bits(activation) > operand_bits(compute) => activation,
+        _ => compute,
+    }
+}
+
+fn operand_bits(dtype: &str) -> u32 {
+    match DtypeClass::of(dtype) {
+        DtypeClass::Fp4 => 4,
+        DtypeClass::Fp8 | DtypeClass::Int8 => 8,
+        DtypeClass::Fp16 | DtypeClass::Bf16 => 16,
+        DtypeClass::Fp32 => 32,
     }
 }
 
@@ -177,6 +204,17 @@ mod tests {
         assert_eq!(fields.dtype("nvfp4_fused_moe", &bf16), "bf16");
         let quantized = json!({"input_dtype": "bf16", "weight_format": "mxfp4_e2m1"});
         assert_eq!(fields.dtype("nvfp4_fused_moe", &quantized), "mxfp4_e2m1");
+    }
+
+    #[test]
+    fn mxfp8_activations_on_mxfp4_weights_take_the_fp8_peak() {
+        // Catches DeepGEMM's mega MoE getting the FP4 peak, half its MMA time.
+        let fields = ComputeDtypeFields::from_fields(&[("mega_moe", Some("weight_dtype"))]);
+        let config = json!({"activation_dtype": "mxfp8_e4m3", "weight_dtype": "mxfp4_e2m1"});
+        assert_eq!(fields.dtype("mega_moe", &config), "mxfp8_e4m3");
+        // A narrower or equal activation leaves the marked field.
+        let config = json!({"activation_dtype": "mxfp8_e4m3", "weight_dtype": "bf16"});
+        assert_eq!(fields.dtype("mega_moe", &config), "bf16");
     }
 
     #[test]

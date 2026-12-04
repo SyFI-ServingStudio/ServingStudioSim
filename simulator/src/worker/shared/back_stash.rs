@@ -51,12 +51,11 @@ use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInp
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
 use crate::common::RequestId;
 
-/// The rows a back pass keeps per request: the arch's sliding window (the
-/// bounded replay keeps `min(q, window)` rows).
+/// The rows a back pass keeps per request: the arch's sliding window in the
+/// shared pool (the bounded replay keeps `min(q, window)` rows).
 pub fn back_window(layout: &KvCacheLayout) -> u32 {
     layout
-        .parts
-        .iter()
+        .pool_parts()
         .filter_map(|part| match part.growth {
             KvGrowth::SlidingWindow { window_tokens } => Some(window_tokens),
             _ => None,
@@ -222,7 +221,10 @@ impl BackStash {
         self.entries.push(entry);
     }
 
-    fn grouped<'a>(entries: impl Iterator<Item = &'a BackEntry>, groups: usize) -> Vec<Vec<(u32, u32)>> {
+    fn grouped<'a>(
+        entries: impl Iterator<Item = &'a BackEntry>,
+        groups: usize,
+    ) -> Vec<Vec<(u32, u32)>> {
         let mut out = vec![Vec::new(); groups];
         for entry in entries {
             out[entry.group].push((entry.prefix, entry.rows));
@@ -258,9 +260,7 @@ impl BackStash {
         }
         match self.spec.flush {
             BackFlush::EveryStep => true,
-            BackFlush::Fixed(k) => {
-                per_group.iter().any(|&(n, _)| n >= k) || waited >= u64::from(k)
-            }
+            BackFlush::Fixed(k) => per_group.iter().any(|&(n, _)| n >= k) || waited >= u64::from(k),
             BackFlush::Knee => {
                 let rows = per_group.iter().map(|&(_, r)| r).max().unwrap_or(0);
                 match self.knee_rows(&all) {
@@ -446,7 +446,10 @@ mod tests {
     #[test]
     fn fixed_k_counts_prompt_tails_not_chunk_entries() {
         let mut s = stash(BackFlush::Fixed(2), BackRows::ChunkTail);
-        let middle = BackEntry { request: None, ..entry(0, 1, 1, 0) };
+        let middle = BackEntry {
+            request: None,
+            ..entry(0, 1, 1, 0)
+        };
         assert!(!s.should_flush(&[middle, middle, entry(0, 50, 1, 1)], true, 1));
         assert!(s.should_flush(&[middle, entry(0, 50, 1, 1), entry(0, 50, 1, 2)], true, 1));
     }

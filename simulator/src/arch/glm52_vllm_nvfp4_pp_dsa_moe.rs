@@ -35,7 +35,7 @@ use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
     Glm52VllmNvfp4DsaMoeResolved, NormalizedBatch, CHECKPOINT_MAX_CONTEXT, FULL_INDEX_LAYERS,
     HIDDEN_DIM, NUM_DENSE_LAYERS, NUM_INITIAL_SHARED_LAYERS,
 };
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::kv_layout::{KvCacheLayout, ModelRole};
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -433,7 +433,13 @@ impl Glm52VllmNvfp4PpStageModel {
         let head = (stage_index + 1 == num_stages).then(|| Arc::clone(&sections.head));
         // vLLM allocates cache only for the layers a stage owns: every
         // layer's latent, and an index key where the layer has an indexer.
-        let kv_cache_layout = mla_dsa_kv_cache_layout(counts.total(), counts.index_layers(), 1);
+        let kv_cache_layout = mla_dsa_kv_cache_layout(
+            counts.total(),
+            counts.index_layers(),
+            1,
+            ModelRole::Target,
+            ModelRole::Target,
+        );
         let mut stage = Self {
             name: name.to_string(),
             stage_index,

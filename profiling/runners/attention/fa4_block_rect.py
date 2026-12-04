@@ -78,32 +78,42 @@ def _validate(
             raise ValueError(f"{name} must be a positive integer, got {value!r}")
     if num_qo_heads % num_kv_heads:
         raise ValueError("num_qo_heads must be a multiple of num_kv_heads")
-    if (str(q_dtype), str(kv_dtype), str(o_dtype)) != ("fp8_e4m3", "fp8_e4m3", "bf16"):
+    if (str(q_dtype), str(kv_dtype), str(o_dtype)) not in (
+        ("fp8_e4m3", "fp8_e4m3", "bf16"),
+        ("bf16", "bf16", "bf16"),
+    ):
         raise ProfilerNotImplemented(
-            f"{KIND} on vLLM FA4 measures fp8 queries and KV with a bf16 output"
+            f"{KIND} on vLLM FA4 measures (fp8, fp8, bf16) or (bf16, bf16, bf16)"
         )
     if head_dim % 16 or head_dim > 256:
         raise ProfilerNotImplemented(f"{KIND} on vLLM FA4 needs head_dim a multiple of 16 <= 256")
     return requests
 
 
-def _build(torch: Any, requests: int, q_len: int, kv_len: int, hq: int, hkv: int, d: int, dev: Any):
-    fp8 = torch.float8_e4m3fn
+def _build(
+    torch: Any,
+    requests: int,
+    q_len: int,
+    kv_len: int,
+    hq: int,
+    hkv: int,
+    d: int,
+    q_dtype_str: str,
+    dev: Any,
+):
+    is_bf16 = q_dtype_str == "bf16"
+    elem_dtype = torch.bfloat16 if is_bf16 else torch.float8_e4m3fn
     gen = torch.Generator(device=dev).manual_seed(0xD2A)
     pages_per_req = _cdiv(kv_len, PAGE_SIZE)
     num_pages = requests * pages_per_req + 1
     # Unit-scale values (the draft's normalized K and raw V), not random byte
     # codes: those decode to magnitudes up to 448 and a one-hot softmax.
-    raw = (
-        torch.randn(num_pages, hkv, PAGE_SIZE, 2 * d, device=dev, generator=gen)
-        .to(fp8)
-        .view(torch.uint8)
-    )
+    raw = torch.randn(num_pages, hkv, PAGE_SIZE, 2 * d, device=dev, generator=gen).to(elem_dtype)
     perm = (torch.randperm(num_pages - 1, device=dev, generator=gen) + 1).to(torch.int32)
     block_table = perm.view(requests, pages_per_req).contiguous()
-    cache = raw.view(fp8).transpose(1, 2)
+    cache = raw.transpose(1, 2)
     key_cache, value_cache = cache.split(d, dim=-1)
-    q = torch.randn(requests * q_len, hq, d, device=dev, generator=gen).to(fp8)
+    q = torch.randn(requests * q_len, hq, d, device=dev, generator=gen).to(elem_dtype)
     cu_q = torch.arange(requests + 1, dtype=torch.int32, device=dev) * q_len
     seqused = torch.full((requests,), kv_len, dtype=torch.int32, device=dev)
     out = torch.empty(requests * q_len, hq, d, dtype=torch.bfloat16, device=dev)
@@ -135,7 +145,10 @@ def _profile(backend: str, **kwargs: Any) -> ComputeMetrics:
         raise ProfilerNotImplemented(f"{KIND}:{backend} requires vLLM's FA4 (vllm_env)") from exc
     try:
         dev = torch.device("cuda", torch.cuda.current_device())
-        q, kc, vc, bt, cu_q, seqused, out = _build(torch, requests, q_len, kv_len, hq, hkv, d, dev)
+        q_dtype_str = str(kwargs["q_dtype"])
+        q, kc, vc, bt, cu_q, seqused, out = _build(
+            torch, requests, q_len, kv_len, hq, hkv, d, q_dtype_str, dev
+        )
 
         def call(splits: int, dst: Any) -> Any:
             return flash_attn_varlen_func(
@@ -199,8 +212,9 @@ def _profile(backend: str, **kwargs: Any) -> ComputeMetrics:
         raise KernelLaunchFailed(f"{KIND}:{backend} failed: {exc}") from exc
     seconds = time_ms / 1000.0
     flops = 4.0 * requests * q_len * kv_len * hq * d
-    # Q (fp8) and O (bf16) once, and each request's own K and V (fp8) once.
-    nbytes = requests * (q_len * hq * d * 3 + 2 * kv_len * hkv * d)
+    # Q (elem_bytes) and O (bf16=2B) once, and each request's own K and V (elem_bytes) once.
+    elem_bytes = 2 if str(kwargs["q_dtype"]) == "bf16" else 1
+    nbytes = requests * (q_len * hq * d * (elem_bytes + 2) + 2 * kv_len * hkv * d * elem_bytes)
     return ComputeMetrics(
         time_ms=float(time_ms),
         tflops=float(flops / seconds / 1e12),

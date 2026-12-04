@@ -33,6 +33,9 @@ pub mod deepseek_v41_prologue_tp;
 pub mod dflash2_checkpoint;
 pub mod dflash2_context_kv_local;
 pub mod dflash2_draft_layer_local;
+pub mod ergo_attn_tp;
+pub mod ergo_dense_mlp_tp;
+pub mod ergo_mega_moe_ep;
 pub mod dflash2_selector_local;
 pub mod engine_prep_local;
 pub mod fp8_attn_block_tp;
@@ -50,6 +53,7 @@ pub mod glm53_kda_attn_local;
 pub mod glm53_mlp_local;
 pub mod glm53_moe_local;
 pub mod hc_mix_local;
+pub mod kimi_k31_local;
 pub mod inkling_attn_local;
 pub mod inkling_router_local;
 pub mod mimo_v2_attn_local;
@@ -228,6 +232,10 @@ pub use glm53_moe_local::{
     Glm53RoutedMoeLocalWorklet, Glm53RoutedMoeLocalWorkletConfig, Glm53RoutedMoeLocalWorkletInput,
     Glm53RoutedMoeLocalWorkletResolved,
 };
+pub use kimi_k31_local::{
+    KimiAttnInput, KimiK31Backends, KimiKdaAttnLocal, KimiKdaAttnLocalConfig, KimiMlaAttnLocal,
+    KimiMlaAttnLocalConfig, KimiMlpLocal, KimiMlpLocalConfig,
+};
 pub use hc_mix_local::{
     HcMixLocalWorklet, HcMixLocalWorkletConfig, HcMixLocalWorkletInput, HcMixLocalWorkletResolved,
 };
@@ -386,4 +394,16 @@ pub use vllm_qwen35_gated_gqa_local::{
 pub use vllm_qwen35_gdn_local::{
     VllmQwen35GdnLocalWorklet, VllmQwen35GdnLocalWorkletConfig, VllmQwen35GdnLocalWorkletInput,
     VllmQwen35GdnLocalWorkletResolved,
+};
+pub use ergo_attn_tp::{
+    split_balanced_decode, ErgoAttnTpWorklet, ErgoAttnTpWorkletConfig, ErgoAttnTpWorkletInput,
+    ErgoAttnTpWorkletResolved,
+};
+pub use ergo_dense_mlp_tp::{
+    ErgoDenseMlpTpWorklet, ErgoDenseMlpTpWorkletConfig, ErgoDenseMlpTpWorkletInput,
+    ErgoDenseMlpTpWorkletResolved,
+};
+pub use ergo_mega_moe_ep::{
+    ErgoMegaMoeEpWorklet, ErgoMegaMoeEpWorkletConfig, ErgoMegaMoeEpWorkletInput,
+    ErgoMegaMoeEpWorkletResolved,
 };

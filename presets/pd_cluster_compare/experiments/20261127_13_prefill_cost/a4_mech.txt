@@ -1,0 +1,51 @@
+
+=== c1024_mbt1024  rows 209687  (A) within-run OLS, R2(total) 0.689: prefill marginal 26.41 GPU-s/1M; coef total: per prefill tok 18.9 GPU-us, per 1M ctx tok 0.08 GPU-ms, per seg -0.567 GPU-ms, per decode row -7.5 GPU-us
+    DSA_attn:21.33 DSA_CP:0.00 KDA:-5.49 MoE_routed:5.91 MoE_comm:6.23 MoE_router:0.13 MoE_shared:1.44 DenseFFN:0.17 DFlash2:-2.71 lm_head:-1.90 mHC_norm_other:1.30
+  (B) padded rows/iter 7226 vs real 6125 (pad factor 1.180); decode twin padded 3058 vs 2287; prefill-induced padded rows 4168 for 3839 prefill tok
+     MoE_comm       work =   0.97 +   6.747 GPU-us x padded row (rms 0.00); padding waste   7.43 GPU-ms/iter =  1.94 GPU-s/1M prefill; per real token 7.960 GPU-us
+     MoE_routed     work =  17.17 +   6.299 GPU-us x padded row (rms 0.16); padding waste   6.94 GPU-ms/iter =  1.81 GPU-s/1M prefill; per real token 7.432 GPU-us
+     MoE_shared     work =   4.36 +   1.294 GPU-us x padded row (rms 0.30); padding waste   1.42 GPU-ms/iter =  0.37 GPU-s/1M prefill; per real token 1.527 GPU-us
+     MoE_router     work =   3.44 +   0.152 GPU-us x padded row (rms 0.01); padding waste   0.17 GPU-ms/iter =  0.04 GPU-s/1M prefill; per real token 0.179 GPU-us
+     DenseFFN       work =   0.72 +   0.170 GPU-us x padded row (rms 0.02); padding waste   0.19 GPU-ms/iter =  0.05 GPU-s/1M prefill; per real token 0.200 GPU-us
+     mHC_norm_other work =  12.83 +   1.242 GPU-us x padded row (rms 0.02); padding waste   1.37 GPU-ms/iter =  0.36 GPU-s/1M prefill; per real token 1.466 GPU-us
+  (C) per-rank prefill tok: mean 480, mean(max_r) 758, mean(min_r) 306, max/mean 1.58; ranks with prefill 8.00/8; per-rank ctx tok (M): mean 53.1, mean(max_r) 151.6, max/mean 2.86; batch tok max/mean 1.170
+     DSA_attn   fold   70.76  rank-work   56.22  lockstep idle  14.53 GPU-ms/iter (3.79 GPU-s/1M prefill tok); rank max/mean 1.259; corr(rank work, rank ptok) 0.33, corr(rank work, rank ctx) 0.98
+     KDA        fold   91.66  rank-work   78.36  lockstep idle  13.31 GPU-ms/iter (3.47 GPU-s/1M prefill tok); rank max/mean 1.089; corr(rank work, rank ptok) 0.93, corr(rank work, rank ctx) 0.26
+     DFlash2    fold   14.33  rank-work   12.47  lockstep idle   1.86 GPU-ms/iter (0.48 GPU-s/1M prefill tok); rank max/mean 1.149; corr(rank work, rank ptok) -0.99, corr(rank work, rank ctx) -0.25
+     lm_head    fold    3.34  rank-work    2.70  lockstep idle   0.65 GPU-ms/iter (0.17 GPU-s/1M prefill tok); rank max/mean 1.240; corr(rank work, rank ptok) -0.98, corr(rank work, rank ctx) -0.23
+     MoE_routed fold   71.15  rank-work   62.69  lockstep idle   8.45 GPU-ms/iter (2.20 GPU-s/1M prefill tok); rank max/mean 1.135; corr(rank work, rank ptok) 0.13, corr(rank work, rank ctx) 0.04
+     total fold-work (idle/overlap) 38.80 GPU-ms/iter = 10.11 GPU-s/1M prefill tok
+
+=== c1024_mbt2048  rows 126534  (A) within-run OLS, R2(total) 0.732: prefill marginal 0.98 GPU-s/1M; coef total: per prefill tok -5.0 GPU-us, per 1M ctx tok 0.07 GPU-ms, per seg -1.382 GPU-ms, per decode row -62.5 GPU-us
+    DSA_attn:1.73 DSA_CP:0.00 KDA:-0.13 MoE_routed:-0.18 MoE_comm:-0.17 MoE_router:-0.00 MoE_shared:-0.10 DenseFFN:-0.00 DFlash2:-0.06 lm_head:-0.01 mHC_norm_other:-0.09
+  (B) padded rows/iter 13476 vs real 11953 (pad factor 1.127); decode twin padded 5030 vs 4399; prefill-induced padded rows 8447 for 7554 prefill tok
+     MoE_comm       work =   3.35 +   6.456 GPU-us x padded row (rms 0.00); padding waste   9.84 GPU-ms/iter =  1.30 GPU-s/1M prefill; per real token 7.279 GPU-us
+     MoE_routed     work =  23.44 +   5.153 GPU-us x padded row (rms 0.10); padding waste   7.85 GPU-ms/iter =  1.04 GPU-s/1M prefill; per real token 5.810 GPU-us
+     MoE_shared     work =  -3.65 +   1.941 GPU-us x padded row (rms 0.56); padding waste   2.96 GPU-ms/iter =  0.39 GPU-s/1M prefill; per real token 2.189 GPU-us
+     MoE_router     work =   3.55 +   0.122 GPU-us x padded row (rms 0.01); padding waste   0.19 GPU-ms/iter =  0.02 GPU-s/1M prefill; per real token 0.137 GPU-us
+     DenseFFN       work =   1.00 +   0.158 GPU-us x padded row (rms 0.03); padding waste   0.24 GPU-ms/iter =  0.03 GPU-s/1M prefill; per real token 0.179 GPU-us
+     mHC_norm_other work =   6.70 +   2.007 GPU-us x padded row (rms 0.45); padding waste   3.06 GPU-ms/iter =  0.40 GPU-s/1M prefill; per real token 2.263 GPU-us
+  (C) per-rank prefill tok: mean 944, mean(max_r) 1263, mean(min_r) 535, max/mean 1.34; ranks with prefill 7.59/8; per-rank ctx tok (M): mean 101.6, mean(max_r) 279.9, max/mean 2.76; batch tok max/mean 1.123
+     DSA_attn   fold  124.39  rank-work   96.48  lockstep idle  27.91 GPU-ms/iter (3.70 GPU-s/1M prefill tok); rank max/mean 1.289; corr(rank work, rank ptok) 0.71, corr(rank work, rank ctx) 0.89
+     KDA        fold  156.81  rank-work  138.53  lockstep idle  18.29 GPU-ms/iter (2.42 GPU-s/1M prefill tok); rank max/mean 1.090; corr(rank work, rank ptok) 0.93, corr(rank work, rank ctx) 0.28
+     DFlash2    fold   22.14  rank-work   19.55  lockstep idle   2.59 GPU-ms/iter (0.34 GPU-s/1M prefill tok); rank max/mean 1.132; corr(rank work, rank ptok) -0.32, corr(rank work, rank ctx) -0.26
+     lm_head    fold    5.00  rank-work    4.48  lockstep idle   0.52 GPU-ms/iter (0.07 GPU-s/1M prefill tok); rank max/mean 1.116; corr(rank work, rank ptok) -0.54, corr(rank work, rank ctx) -0.38
+     MoE_routed fold  105.32  rank-work   92.88  lockstep idle  12.44 GPU-ms/iter (1.65 GPU-s/1M prefill tok); rank max/mean 1.134; corr(rank work, rank ptok) 0.10, corr(rank work, rank ctx) 0.10
+     total fold-work (idle/overlap) 61.74 GPU-ms/iter = 8.17 GPU-s/1M prefill tok
+
+=== c1024_mbt8192  rows 3194  (A) within-run OLS, R2(total) 0.646: prefill marginal 51.66 GPU-s/1M; coef total: per prefill tok 55.4 GPU-us, per 1M ctx tok 0.09 GPU-ms, per seg -27.614 GPU-ms, per decode row -40.4 GPU-us
+    DSA_attn:13.56 DSA_CP:0.00 KDA:16.55 MoE_routed:5.40 MoE_comm:8.40 MoE_router:0.27 MoE_shared:2.76 DenseFFN:0.41 DFlash2:0.45 lm_head:0.00 mHC_norm_other:3.86
+  (B) padded rows/iter 48011 vs real 15262 (pad factor 3.146); decode twin padded 6017 vs 5534; prefill-induced padded rows 41994 for 9728 prefill tok
+     MoE_comm       work =  32.65 +   4.036 GPU-us x padded row (rms 11.63); padding waste 132.18 GPU-ms/iter = 13.59 GPU-s/1M prefill; per real token 12.697 GPU-us
+     MoE_routed     work =  55.67 +   1.021 GPU-us x padded row (rms 24.45); padding waste  33.45 GPU-ms/iter =  3.44 GPU-s/1M prefill; per real token 3.213 GPU-us
+     MoE_shared     work =  11.19 +   0.310 GPU-us x padded row (rms 7.02); padding waste  10.14 GPU-ms/iter =  1.04 GPU-s/1M prefill; per real token 0.974 GPU-us
+     MoE_router     work =   4.33 +   0.030 GPU-us x padded row (rms 0.68); padding waste   1.00 GPU-ms/iter =  0.10 GPU-s/1M prefill; per real token 0.096 GPU-us
+     DenseFFN       work =   1.60 +   0.047 GPU-us x padded row (rms 1.02); padding waste   1.53 GPU-ms/iter =  0.16 GPU-s/1M prefill; per real token 0.147 GPU-us
+     mHC_norm_other work =  18.74 +   0.435 GPU-us x padded row (rms 9.74); padding waste  14.25 GPU-ms/iter =  1.46 GPU-s/1M prefill; per real token 1.369 GPU-us
+  (C) per-rank prefill tok: mean 1216, mean(max_r) 5318, mean(min_r) 0, max/mean 4.37; ranks with prefill 3.21/8; per-rank ctx tok (M): mean 119.6, mean(max_r) 612.6, max/mean 5.12; batch tok max/mean 3.142
+     DSA_attn   fold  347.48  rank-work  118.67  lockstep idle 228.80 GPU-ms/iter (23.52 GPU-s/1M prefill tok); rank max/mean 2.930; corr(rank work, rank ptok) 0.98, corr(rank work, rank ctx) 0.83
+     KDA        fold  475.68  rank-work  172.16  lockstep idle 303.52 GPU-ms/iter (31.20 GPU-s/1M prefill tok); rank max/mean 2.752; corr(rank work, rank ptok) 1.00, corr(rank work, rank ctx) 0.69
+     DFlash2    fold   32.29  rank-work   25.20  lockstep idle   7.09 GPU-ms/iter (0.73 GPU-s/1M prefill tok); rank max/mean 1.281; corr(rank work, rank ptok) 0.87, corr(rank work, rank ctx) 0.57
+     lm_head    fold    5.48  rank-work    5.39  lockstep idle   0.09 GPU-ms/iter (0.01 GPU-s/1M prefill tok); rank max/mean 1.073; corr(rank work, rank ptok) -0.03, corr(rank work, rank ctx) -0.09
+     MoE_routed fold  119.11  rank-work  104.71  lockstep idle  14.40 GPU-ms/iter (1.48 GPU-s/1M prefill tok); rank max/mean 1.138; corr(rank work, rank ptok) 0.33, corr(rank work, rank ctx) 0.22
+     total fold-work (idle/overlap) 679.86 GPU-ms/iter = 69.89 GPU-s/1M prefill tok

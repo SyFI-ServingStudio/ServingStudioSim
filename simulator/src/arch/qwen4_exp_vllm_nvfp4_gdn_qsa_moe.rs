@@ -41,7 +41,7 @@ use crate::arch::contract::{SpeculativeArchInput, SpeculativeUnifiedModel};
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
 use crate::arch::kv_layout::{
     gqa_kv_bytes_per_token, hybrid_attention_block_tokens, EngineOverhead, KvCacheLayout,
-    KvCachePart,
+    KvCachePart, KvElements, KvPrecision, ModelRole,
 };
 pub use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
 use crate::arch::qwen4_exp_model_cfg::{Qwen4ExpMixer, Qwen4ExpModelCfg};
@@ -581,28 +581,61 @@ fn kv_cache_layout(
     )) * u64::from(model.indexer_head_dim)
         * act;
     let copies = 1 + parallel.draft_tokens;
+    // The MTP layer is a QSA layer paged with the target's.
+    let qsa_model = if model.mtp_layers > 0 {
+        ModelRole::TargetAndDraft
+    } else {
+        ModelRole::Target
+    };
     let mut layout = KvCacheLayout::new()
-        .with_part(KvCachePart::per_token("qsa_kv", attn_layers * kv_page))
-        .with_part(KvCachePart::compressed(
-            "qsa_index",
-            model.indexer_compress_ratio,
-            attn_layers * index_entry,
-        ))
         .with_part(
-            KvCachePart::per_request("qsa_ring", attn_layers * ring)
-                .padded_to(stride)
-                .not_prefix_reusable(),
+            KvCachePart::per_token(
+                "qsa_kv",
+                attn_layers * kv_page,
+                KvPrecision::of(parallel.kv_cache_dtype.dtype()),
+            )
+            .held_by(qsa_model),
         )
         .with_part(
-            KvCachePart::per_request("gdn_state", gdn_layers * gdn_state)
-                .padded_to(gdn_layers.div_ceil(attn_layers) * stride)
-                .with_copies(copies),
+            KvCachePart::compressed(
+                "qsa_index",
+                model.indexer_compress_ratio,
+                attn_layers * index_entry,
+                KvPrecision::of(parallel.indexer_kv_dtype.dtype()),
+            )
+            .held_by(qsa_model),
+        )
+        .with_part(
+            KvCachePart::per_request(
+                "qsa_ring",
+                attn_layers * ring,
+                KvPrecision::of(ACTIVATION_DTYPE),
+            )
+            .held_by(qsa_model)
+            .padded_to(stride)
+            .not_prefix_reusable(),
+        )
+        .with_part(
+            KvCachePart::per_request(
+                "gdn_state",
+                gdn_layers * gdn_state,
+                KvPrecision::mixed(&[
+                    ("ssm state", KvElements::of(model.gdn_state_dtype)),
+                    ("conv window", KvElements::of(ACTIVATION_DTYPE)),
+                ]),
+            )
+            .padded_to(gdn_layers.div_ceil(attn_layers) * stride)
+            .with_copies(copies),
         );
     if ple_layers > 0 {
         layout = layout.with_part(
-            KvCachePart::per_request("ple_conv", ple_layers * ple_state)
-                .padded_to(ple_layers.div_ceil(attn_layers) * stride)
-                .with_copies(copies),
+            KvCachePart::per_request(
+                "ple_conv",
+                ple_layers * ple_state,
+                KvPrecision::of(ACTIVATION_DTYPE),
+            )
+            .padded_to(ple_layers.div_ceil(attn_layers) * stride)
+            .with_copies(copies),
         );
     }
     let layout = layout.with_engine(EngineOverhead {

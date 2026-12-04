@@ -68,7 +68,19 @@ backends/algorithms = different arch files (no in-file if/match polymorphism).
   `KvCachePart`s (`arch/kv_layout.rs`), one per kind of cached state:
   `per_token` for GQA/MLA KV, `compressed(name, tokens_per_entry, …)` for a
   DSA indexer or compressed cache, `sliding_window` for SWA or a short-conv
-  window, `per_request` for a GDN/KDA state or ring buffer.
+  window, `per_request` for a GDN/KDA state or ring buffer. Every constructor
+  takes the part's `KvPrecision`: read the dtype the engine stores (the KV
+  cache dtype, FP8 vs BF16, an FP8 index key with its FP32 scale, a state in
+  its own dtype) and write it as `KvPrecision::of(dtype)`, `block_scaled(…)`
+  or `mixed(&[…])` for an entry of several types; `validate` rejects a
+  uniform precision the bytes are not whole blocks of. Mark a speculative
+  draft's KV `.held_by(ModelRole::Draft)` (or `TargetAndDraft` for an MTP
+  layer counted in a target part). List every part the model holds, target
+  and draft; where the engine keeps it is engine overhead: `.stored_in(
+  PartStorage::OwnPool)` for a part in a pool of its own (a draft under vLLM
+  `--draft-kv-pool`), `PartStorage::PreallocatedSlots` for per-sequence slots
+  reserved before the pool (charge those through
+  `EngineOverhead::fixed_device_bytes`). L5 charges only the shared pool's.
   - Write each part's **one-copy** bytes (summed over its layers), then declare
     how it sits on the partition's ranks: `.sharded(n)` when split (KDA/GQA
     heads, PP stages), `.replicated(m)` when every rank holds it whole (MLA

@@ -151,18 +151,18 @@ mod tests {
     /// plus 3 per token of `state` the copy leaves out.
     fn store() -> KvCacheStore {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("kv", 1))
-            .with_part(KvCachePart::per_token("other", 3));
+            .with_part(KvCachePart::per_token("kv", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+            .with_part(KvCachePart::per_token("other", 3, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 1000).unwrap();
         KvCacheStore::without_prefix_cache(4, Arc::new(accounting), None)
-            .with_dsa_cp_copy(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1)), 0.0)
+            .with_dsa_cp_copy(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3)), 0.0)
     }
 
     #[test]
     fn the_reserve_keeps_room_only_copies_may_take() {
         // 4 ranks of 1000 units, 200 kept for copies.
-        let layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1));
+        let layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 1000).unwrap();
         let mut kv_store = KvCacheStore::without_prefix_cache(4, Arc::new(accounting), None)

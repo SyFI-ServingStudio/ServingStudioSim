@@ -27,7 +27,9 @@
 //! projection back (`(q_dim + 2·kv_dim) · bpe`).
 
 use crate::arch::contract::{AttnArchInput, AttnLayerwiseModel};
-use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
+};
 use crate::arch::moe_model_cfg::MoeModelCfg;
 use crate::op::attention::{
     FlashInferAttentionConfig, FlashInferAttentionInput, FlashInferAttentionOp,
@@ -144,6 +146,7 @@ pub fn build_configs(
                 u64::from(model.head_dim.get()),
                 u64::from(model.kv_dtype.size_bytes()),
             ),
+            KvPrecision::of(model.kv_dtype),
         )
         .placed(gqa_placement(
             u64::from(model.num_kv_heads.get()),
@@ -161,7 +164,7 @@ pub fn resolve_configs(cfgs: &Qwen3AttnLayerwiseConfigs) -> Qwen3AttnLayerwiseRe
         attn: cfgs.attn.clone(),
         num_layers: cfgs.num_layers,
         attn_tp_size: cfgs.attn_tp_size,
-        kv_cache_part: cfgs.kv_cache_part,
+        kv_cache_part: cfgs.kv_cache_part.clone(),
         attn_to_ffn_bytes_per_token: cfgs.attn_to_ffn_bytes_per_token.clone(),
     }
 }
@@ -269,7 +272,7 @@ impl AttnLayerwiseModel for Qwen3AttnLayerwiseModel {
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
-        KvCacheLayout::new().with_part(self.kv_cache_part)
+        KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }
 
     fn attn_to_ffn_bytes_per_token(&self) -> u64 {

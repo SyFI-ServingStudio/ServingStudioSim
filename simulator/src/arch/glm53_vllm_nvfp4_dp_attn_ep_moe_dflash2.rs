@@ -19,10 +19,10 @@ use crate::arch::contract::{
 use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnDsaMoeModel;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::verify_batch;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
-    compile_draft_ranks, draft_kv_bytes_per_token, eval_draft_ranks, Dflash2DraftResolved,
+    compile_draft_ranks, draft_kv_bytes_per_token, draft_kv_dtype, eval_draft_ranks, Dflash2DraftResolved,
     Dflash2DraftStage,
 };
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
@@ -242,9 +242,12 @@ pub fn build(
         let window = draft_per_token
             .checked_mul(u64::from(draft.sliding_window))
             .ok_or_else(|| fit_failed("DFlash2 draft window KV overflows u64".to_string()))?;
-        KvCachePart::per_request(DRAFT_KV_PART, window).not_prefix_reusable()
+        KvCachePart::per_request(DRAFT_KV_PART, window, KvPrecision::of(draft_kv_dtype(draft)))
+            .held_by(ModelRole::Draft)
+            .not_prefix_reusable()
     } else {
-        KvCachePart::per_token(DRAFT_KV_PART, draft_per_token)
+        KvCachePart::per_token(DRAFT_KV_PART, draft_per_token, KvPrecision::of(draft_kv_dtype(draft)))
+            .held_by(ModelRole::Draft)
     };
     let kv_cache_layout = target.kv_cache_layout().with_part(draft_part);
     let mut model = Glm53VllmNvfp4DpAttnDflash2Model {

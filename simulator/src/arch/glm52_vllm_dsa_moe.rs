@@ -40,7 +40,8 @@ use anyhow::Result;
 
 use crate::arch::contract::{split_short_appends, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::arch::glm52_vllm_nvfp4_dsa_moe::DSA_INDEX_KEY_PRECISION;
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::common::Fabric;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -1826,21 +1827,29 @@ fn expected_slot_count(ep_size: u16, fp8: bool, mtp_mode: Glm52MtpMode) -> usize
 /// even when later draft steps share its index.
 fn kv_cache_layout(mtp_mode: Glm52MtpMode) -> KvCacheLayout {
     let full_index_layers = FULL_INDEX_LAYERS.len() as u64;
-    let (mtp_mla, mtp_index) = match mtp_mode {
-        Glm52MtpMode::Off => (0, 0),
-        Glm52MtpMode::FullIndex | Glm52MtpMode::IndexShare => (1, 1),
+    let (mtp_mla, mtp_index, model) = match mtp_mode {
+        Glm52MtpMode::Off => (0, 0, ModelRole::Target),
+        Glm52MtpMode::FullIndex | Glm52MtpMode::IndexShare => (1, 1, ModelRole::TargetAndDraft),
     };
     let mla_layer_bytes = u64::from(KV_LORA_RANK + ROPE_DIM) * u64::from(DType::Bf16.size_bytes());
     let index_layer_bytes = u64::from(INDEX_HEAD_DIM + DType::Fp32.size_bytes());
     KvCacheLayout::new()
-        .with_part(KvCachePart::per_token(
-            "mla",
-            (u64::from(NUM_LAYERS) + mtp_mla) * mla_layer_bytes,
-        ))
-        .with_part(KvCachePart::per_token(
-            "indexer",
-            (full_index_layers + mtp_index) * index_layer_bytes,
-        ))
+        .with_part(
+            KvCachePart::per_token(
+                "mla",
+                (u64::from(NUM_LAYERS) + mtp_mla) * mla_layer_bytes,
+                KvPrecision::BF16,
+            )
+            .held_by(model),
+        )
+        .with_part(
+            KvCachePart::per_token(
+                "indexer",
+                (full_index_layers + mtp_index) * index_layer_bytes,
+                DSA_INDEX_KEY_PRECISION,
+            )
+            .held_by(model),
+        )
 }
 
 #[cfg(test)]

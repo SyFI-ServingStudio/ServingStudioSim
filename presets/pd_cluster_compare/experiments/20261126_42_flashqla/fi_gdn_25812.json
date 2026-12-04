@@ -1,0 +1,142 @@
+[
+ {
+  "heads": 8,
+  "seqlens": "1x1024",
+  "fi_us": 46.9
+ },
+ {
+  "heads": 8,
+  "seqlens": "1x4096",
+  "fi_us": 71.7
+ },
+ {
+  "heads": 8,
+  "seqlens": "1x16384",
+  "fi_us": 132.9
+ },
+ {
+  "heads": 8,
+  "seqlens": "1x65536",
+  "fi_us": 337.4
+ },
+ {
+  "heads": 8,
+  "seqlens": "1x131072",
+  "fi_us": 587.7
+ },
+ {
+  "heads": 8,
+  "seqlens": "32x1024",
+  "fi_us": 101.0
+ },
+ {
+  "heads": 8,
+  "seqlens": "8x4096",
+  "fi_us": 137.3
+ },
+ {
+  "heads": 16,
+  "seqlens": "1x1024",
+  "fi_us": 55.3
+ },
+ {
+  "heads": 16,
+  "seqlens": "1x4096",
+  "fi_us": 88.4
+ },
+ {
+  "heads": 16,
+  "seqlens": "1x16384",
+  "fi_us": 193.8
+ },
+ {
+  "heads": 16,
+  "seqlens": "1x65536",
+  "fi_us": 578.5
+ },
+ {
+  "heads": 16,
+  "seqlens": "1x131072",
+  "fi_us": 1126.7
+ },
+ {
+  "heads": 16,
+  "seqlens": "32x1024",
+  "fi_us": 201.7
+ },
+ {
+  "heads": 16,
+  "seqlens": "8x4096",
+  "fi_us": 142.5
+ },
+ {
+  "heads": 32,
+  "seqlens": "1x1024",
+  "fi_us": 59.5
+ },
+ {
+  "heads": 32,
+  "seqlens": "1x4096",
+  "fi_us": 117.0
+ },
+ {
+  "heads": 32,
+  "seqlens": "1x16384",
+  "fi_us": 323.3
+ },
+ {
+  "heads": 32,
+  "seqlens": "1x65536",
+  "fi_us": 1160.6
+ },
+ {
+  "heads": 32,
+  "seqlens": "1x131072",
+  "fi_us": 2370.1
+ },
+ {
+  "heads": 32,
+  "seqlens": "32x1024",
+  "fi_us": 368.7
+ },
+ {
+  "heads": 32,
+  "seqlens": "8x4096",
+  "fi_us": 284.5
+ },
+ {
+  "heads": 64,
+  "seqlens": "1x1024",
+  "fi_us": 45.1
+ },
+ {
+  "heads": 64,
+  "seqlens": "1x4096",
+  "fi_us": 138.1
+ },
+ {
+  "heads": 64,
+  "seqlens": "1x16384",
+  "fi_us": 492.3
+ },
+ {
+  "heads": 64,
+  "seqlens": "1x65536",
+  "fi_us": 1909.0
+ },
+ {
+  "heads": 64,
+  "seqlens": "1x131072",
+  "fi_us": 3799.2
+ },
+ {
+  "heads": 64,
+  "seqlens": "32x1024",
+  "fi_us": 728.9
+ },
+ {
+  "heads": 64,
+  "seqlens": "8x4096",
+  "fi_us": 576.1
+ }
+]

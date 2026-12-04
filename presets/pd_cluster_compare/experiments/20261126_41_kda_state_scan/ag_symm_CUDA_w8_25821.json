@@ -1,0 +1,19 @@
+{
+ "backend": "CUDA",
+ "nvshmem_available": true,
+ "nccl 1MiB": 48.0,
+ "multimem 1MiB ok": true,
+ "multimem 1MiB": 25.8,
+ "low_contention 1MiB ok": true,
+ "low_contention 1MiB": 121.6,
+ "nccl 4MiB": 81.5,
+ "multimem 4MiB ok": true,
+ "multimem 4MiB": 60.5,
+ "low_contention 4MiB ok": true,
+ "low_contention 4MiB": 87.2,
+ "nccl 8MiB": 144.3,
+ "multimem 8MiB ok": true,
+ "multimem 8MiB": 107.4,
+ "low_contention 8MiB ok": true,
+ "low_contention 8MiB": 80.7
+}

@@ -23,6 +23,7 @@ from profiling.db.batch import (
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec, iter_kernel_profiler_specs
 from profiling.db.table import MissingEntry, Table
+from profiling.db.work import FusedMetrics, kernel_work_fn, with_work
 from profiling.gpu_policy import NO_GPU_ENV, gpu_disabled
 from profiling.plan import active_collector
 from profiling.profilers.energy import require_measured_energy
@@ -62,7 +63,7 @@ class GetTimesFn(Protocol[SpecT]):
         backend: str,
         gpu_name: str | None = None,
         force: bool = False,
-    ) -> list[Metrics | MissingEntry]: ...
+    ) -> list[Metrics | FusedMetrics | MissingEntry]: ...
 
 
 class CountMissingFn(Protocol[SpecT]):
@@ -172,9 +173,9 @@ def _make_get_times(
         backend: str,
         gpu_name: str | None = None,
         force: bool = False,
-    ) -> list[Metrics | MissingEntry]:
+    ) -> list[Metrics | FusedMetrics | MissingEntry]:
         args_list = _coerce_input_specs(kernel_kind, backend, specs)
-        return _get_times(
+        results = _get_times(
             kernel_kind,
             args_list,
             backend=backend,
@@ -183,6 +184,16 @@ def _make_get_times(
             jit_enabled=jit_enabled(),
             force=force,
         ).results
+        # A kind that fuses communication into compute gets its row's missing
+        # half (FLOPs and HBM bytes, or network bytes) from its `work`, so the
+        # simulator logs it as a local kernel that also moves network bytes.
+        work = kernel_work_fn(kernel_kind)
+        if work is None:
+            return results
+        return [
+            result if isinstance(result, MissingEntry) else with_work(result, work(args))
+            for args, result in zip(args_list, results, strict=True)
+        ]
 
     wrapper.__name__ = public_name
     wrapper.__qualname__ = public_name

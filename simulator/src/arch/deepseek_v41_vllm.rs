@@ -55,7 +55,9 @@ use serde::Deserialize;
 
 use crate::arch::config::ModelSpec;
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole,
+};
 use crate::op::attention::DeepseekV41CandidateRole;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -971,8 +973,13 @@ pub(crate) fn index_plan(
 /// eight fp32 [kv, score] rows, one block per request, also never reused.
 /// vLLM reserves one null block.
 /// The packed full-attention block every KV group's page matches (bytes),
-/// and its per-ratio parts `(name, ratio, bytes per entry, padded bytes)`.
-fn packed_full_block(model: &DeepseekV41ModelCfg) -> (u64, Vec<(&'static str, u32, u64, u64)>) {
+/// and its per-ratio parts `(name, ratio, bytes per entry, padded bytes,
+/// precision)`: a compressed KV row is one `nvfp4` record (e2m1 values, an
+/// e4m3 scale per 16), an index key one `fp8_indexer` row (fp8 values, one
+/// fp32 scale for the 128-wide key).
+fn packed_full_block(
+    model: &DeepseekV41ModelCfg,
+) -> (u64, Vec<(&'static str, u32, u64, u64, KvPrecision)>) {
     const BLOCK_TOKENS: u64 = KV_BLOCK_SIZE as u64;
     let (record, index_row, swa_row) = (
         u64::from(NVFP4_RECORD_BYTES),
@@ -1004,12 +1011,14 @@ fn packed_full_block(model: &DeepseekV41ModelCfg) -> (u64, Vec<(&'static str, u3
             ratio,
             kv_layers * record,
             kv_layers * kv_page / entries,
+            KvPrecision::of(DType::Nvfp4E2m1),
         ));
         full_parts.push((
             index_name,
             ratio,
             index_layers * index_row,
             index_layers * index_page / entries,
+            KvPrecision::block_scaled(ElementType::Fp8E4m3, ElementType::Fp32, 128),
         ));
     }
     let stride_align = lcm(KV_PAGE_ALIGN, lcm(swa_row, record));
@@ -1129,14 +1138,19 @@ pub(crate) fn stage_kv_cache_layout(
         let mut own = stage.clone();
         own.kv_source_layer_ids.retain(|&id| id >= copied);
         let (ring_layers, _) = compressor_ring(&own);
-        return kv_cache_layout_over(&stage, 1, swa_layers, ring_layers);
+        return kv_cache_layout_over(&stage, 1, swa_layers, ModelRole::Target, ring_layers);
     }
     let swa_row = u64::from(MXFP8_RECORD_BYTES);
     KvCacheLayout::new()
         .with_part(
-            KvCachePart::sliding_window("swa", model.sliding_window, swa_layers * swa_row)
-                .not_prefix_reusable()
-                .replicated(1),
+            KvCachePart::sliding_window(
+                "swa",
+                model.sliding_window,
+                swa_layers * swa_row,
+                KvPrecision::of(DType::Mxfp8E4m3),
+            )
+            .not_prefix_reusable()
+            .replicated(1),
         )
         .with_engine(EngineOverhead {
             block_tokens: Some(KV_BLOCK_SIZE),
@@ -1150,18 +1164,25 @@ pub(crate) fn kv_cache_layout(
     extra_swa_layers: u32,
 ) -> KvCacheLayout {
     let swa_layers = model.compress_ratios.len() as u64 + u64::from(extra_swa_layers);
+    let swa_model = if extra_swa_layers > 0 {
+        ModelRole::TargetAndDraft
+    } else {
+        ModelRole::Target
+    };
     let (ring_layers, _) = compressor_ring(model);
-    kv_cache_layout_over(model, tp_size, swa_layers, ring_layers)
+    kv_cache_layout_over(model, tp_size, swa_layers, swa_model, ring_layers)
 }
 
 /// [`kv_cache_layout`] with the sliding-window layer count and the
 /// compressor-ring layer count given explicitly (a pipeline stage's own
 /// layers; a stage holding a copy of another stage's KV source keeps its
-/// compressed pages but not its ring).
+/// compressed pages but not its ring). `swa_model` says whose layers the
+/// sliding windows are: a drafter's windows join the target's.
 fn kv_cache_layout_over(
     model: &DeepseekV41ModelCfg,
     tp_size: u32,
     swa_layers: u64,
+    swa_model: ModelRole,
     ring_layers: u64,
 ) -> KvCacheLayout {
     let page = kv_page_bytes;
@@ -1173,9 +1194,10 @@ fn kv_cache_layout_over(
     let tp = tp_size;
     let mut layout = KvCacheLayout::new();
     // A pipeline stage may hold no source of one ratio; that part is absent.
-    for (name, ratio, bytes, padded) in full_parts.into_iter().filter(|part| part.2 > 0) {
+    for (name, ratio, bytes, padded, precision) in full_parts.into_iter().filter(|part| part.2 > 0)
+    {
         layout = layout.with_part(
-            KvCachePart::compressed(name, ratio, bytes)
+            KvCachePart::compressed(name, ratio, bytes, precision)
                 .padded_to(padded)
                 .replicated(tp),
         );
@@ -1188,18 +1210,28 @@ fn kv_cache_layout_over(
     let swa_groups = (swa_layers * page(swa_block, swa_row)).div_ceil(block);
     let (_, ring_layer_bytes) = compressor_ring(model);
     layout = layout.with_part(
-        KvCachePart::sliding_window("swa", model.sliding_window, swa_layers * swa_row)
-            .padded_to(swa_groups * stride / swa_block)
-            .not_prefix_reusable()
-            .replicated(tp),
+        KvCachePart::sliding_window(
+            "swa",
+            model.sliding_window,
+            swa_layers * swa_row,
+            KvPrecision::of(DType::Mxfp8E4m3),
+        )
+        .held_by(swa_model)
+        .padded_to(swa_groups * stride / swa_block)
+        .not_prefix_reusable()
+        .replicated(tp),
     );
     // A pipeline stage whose sources need no compressor ring has no ring part.
     if ring_layers * ring_layer_bytes > 0 {
         layout = layout.with_part(
-            KvCachePart::per_request("compressor_ring", ring_layers * ring_layer_bytes)
-                .padded_to(groups(ring_layers * page(1, ring_layer_bytes)) * stride)
-                .not_prefix_reusable()
-                .replicated(tp),
+            KvCachePart::per_request(
+                "compressor_ring",
+                ring_layers * ring_layer_bytes,
+                KvPrecision::FP32,
+            )
+            .padded_to(groups(ring_layers * page(1, ring_layer_bytes)) * stride)
+            .not_prefix_reusable()
+            .replicated(tp),
         );
     }
     layout.with_engine(EngineOverhead {
@@ -2454,7 +2486,14 @@ mod tests {
     fn kv_cache_layout_reproduces_vllms_packed_groups() {
         use crate::worker::kv::{KvAccounting, KvAccountingOptions};
         let layout = kv_cache_layout(&model_cfg(), 4, 0);
-        let part = |name: &str| *layout.parts.iter().find(|part| part.name == name).unwrap();
+        let part = |name: &str| {
+            layout
+                .parts
+                .iter()
+                .find(|part| part.name == name)
+                .unwrap()
+                .clone()
+        };
         let padded = |name: &str| part(name).overhead.padded_bytes_per_entry.unwrap();
         // vLLM block of 128 tokens: 3 x (18432 + 8704) + (36864 + 16896)
         // = 135168 B per rank packs the groups; the MXFP8 stride alignment
@@ -2483,7 +2522,12 @@ mod tests {
 
         // The DSpark drafter's three SWA layers make 43: six SWA groups.
         let dspark = kv_cache_layout(&model_cfg(), 4, 3);
-        let dspark_swa = *dspark.parts.iter().find(|part| part.name == "swa").unwrap();
+        let dspark_swa = dspark
+            .parts
+            .iter()
+            .find(|part| part.name == "swa")
+            .unwrap()
+            .clone();
         assert_eq!(dspark_swa.bytes_per_entry, 4 * 43 * 528);
         assert_eq!(
             dspark_swa.overhead.padded_bytes_per_entry.unwrap(),

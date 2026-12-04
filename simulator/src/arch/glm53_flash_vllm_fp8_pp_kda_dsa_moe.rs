@@ -50,9 +50,9 @@ use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::{eval_compiled, pp_indices};
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
     self as flash, atomic, build_layer_group, graph_padded_tokens, hybrid_block_tokens,
-    hybrid_kv_cache_layout, kda_layer_state_bytes_per_request, normalize_input, push,
-    Glm53FlashModelCfg, Glm53FlashVllmConfigs, Glm53FlashVllmParallel, Glm53FlashVllmResolved,
-    LayerGroup, NormalizedBatch, ACTIVATION_DTYPE, MHC_BACKENDS,
+    hybrid_kv_cache_layout, kda_layer_state_bytes_per_request, kda_layer_state_precision,
+    normalize_input, push, Glm53FlashModelCfg, Glm53FlashVllmConfigs, Glm53FlashVllmParallel,
+    Glm53FlashVllmResolved, LayerGroup, NormalizedBatch, ACTIVATION_DTYPE, MHC_BACKENDS,
 };
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
@@ -258,6 +258,7 @@ pub fn build(
         kv_cache_layout: hybrid_kv_cache_layout(
             &recipe.model,
             kda_layer_state_bytes_per_request(&resolved.stage),
+            kda_layer_state_precision(&resolved.stage),
             recipe.model.num_dsa_layers(),
             recipe.model.kda_layers.len() as u32,
             kda_groups,
@@ -452,6 +453,7 @@ impl Glm53FlashVllmFp8PpStageModel {
         let kv_cache_layout = hybrid_kv_cache_layout(
             &cfg.model,
             kda_layer_state_bytes_per_request(resolved),
+            kda_layer_state_precision(resolved),
             counts.dsa,
             counts.kda,
             kda_groups,

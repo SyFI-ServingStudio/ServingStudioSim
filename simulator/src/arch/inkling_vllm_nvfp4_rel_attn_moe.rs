@@ -47,7 +47,9 @@ use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
     graph_padded_tokens, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
 };
 use crate::arch::inkling_model_cfg::{InklingExpertPrecision, InklingModelCfg};
-use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
+};
 use crate::common::Fabric;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -900,13 +902,20 @@ fn kv_cache_layout(model: &InklingModelCfg, tp_size: u16) -> KvCacheLayout {
     let swa_placement = gqa_placement(u64::from(model.swa_num_key_value_heads), tp);
     let mut layout = KvCacheLayout::new();
     if global > 0 {
-        layout = layout
-            .with_part(KvCachePart::per_token("global_attn", global).placed(global_placement));
+        layout = layout.with_part(
+            KvCachePart::per_token("global_attn", global, KvPrecision::of(ACTIVATION_DTYPE))
+                .placed(global_placement),
+        );
     }
     if swa > 0 {
         layout = layout.with_part(
-            KvCachePart::sliding_window("swa_attn", model.sliding_window_size, swa)
-                .placed(swa_placement),
+            KvCachePart::sliding_window(
+                "swa_attn",
+                model.sliding_window_size,
+                swa,
+                KvPrecision::of(ACTIVATION_DTYPE),
+            )
+            .placed(swa_placement),
         );
     }
     // The conv rows of both layer types share one part, so it takes the
@@ -919,9 +928,14 @@ fn kv_cache_layout(model: &InklingModelCfg, tp_size: u16) -> KvCacheLayout {
         swa_placement
     };
     layout.with_part(
-        KvCachePart::sliding_window("sconv", model.sconv_kernel_size, conv)
-            .padded_to(conv_padded)
-            .placed(conv_placement),
+        KvCachePart::sliding_window(
+            "sconv",
+            model.sconv_kernel_size,
+            conv,
+            KvPrecision::of(ACTIVATION_DTYPE),
+        )
+        .padded_to(conv_padded)
+        .placed(conv_placement),
     )
 }
 

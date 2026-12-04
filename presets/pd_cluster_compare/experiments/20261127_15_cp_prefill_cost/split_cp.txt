@@ -1,0 +1,161 @@
+decode model: 11343 pure rows, resid rms 5.18 GPU-ms of mean 172.7
+
+=== CP-CP/TP2 c1024_mbt8192: mixed rows 5022 (81%), prefill tok/iter 9943, iter 103.2 ms, GPU-ms/iter actual 825.4 twin 288.8; decode rows/iter mixed 4770 (fit range 1496-5656); prefill marginal 53.97 GPU-s/1M (PD P 26.30)
+   comp            marg    work    idle      PD    diff
+   DSA_attn        7.73    7.11    0.62    7.41    0.32
+   DSA_CP          1.49    1.49    0.00    0.00    1.49
+   KDA            15.85   12.82    3.03    9.02    6.83
+   KDA_CPx        10.83   10.83    0.00    0.00   10.83
+   KDA_TPcomm      0.18    0.04    0.14    0.00    0.18
+   MoE_routed      5.87    5.28    0.60    5.69    0.19
+   MoE_comm        7.37    7.37    0.00    0.14    7.23
+   MoE_router      0.13    0.12    0.01    0.35   -0.22
+   MoE_shared      1.47    1.41    0.06    1.51   -0.04
+   DenseFFN        0.21    0.19    0.01    0.26   -0.06
+   DFlash2         0.78    0.23    0.56    0.00    0.78
+   lm_head        -0.00    0.00   -0.00    0.01   -0.01
+   mHC_norm_other    2.07    1.94    0.12    1.92    0.15
+   SUM            53.97   48.83    5.14   26.30   27.67
+   top kernels |CP marg - PD| (work GPU-s/1M prefill tok):
+     kda_cp_state_exchange                                CP    9.92  PD    0.00  diff    9.92
+     moe.combine_fast_reduce_scatter                      CP    5.38  PD    0.00  diff    5.38
+     kda_cp.kda.in_proj                                   CP    4.63  PD    0.00  diff    4.63
+     kda.in_proj                                          CP    0.38  PD    4.96  diff   -4.58
+     moe.dispatch_fast_all_gather                         CP    1.98  PD    0.00  diff    1.98
+     kda.o_proj                                           CP    0.13  PD    1.70  diff   -1.57
+     kda_cp.kda.o_proj                                    CP    1.51  PD    0.00  diff    1.51
+     dsa.sparse_mla.decode                                CP   -1.39  PD    0.00  diff   -1.39
+     kda_cp.kda.chunk_prefill                             CP    1.31  PD    0.00  diff    1.31
+     kda_cp.kda.chunk_prefill_correction                  CP    1.31  PD    0.00  diff    1.31
+     kda_cp.kda.chunk_prefill_map                         CP    1.31  PD    0.00  diff    1.31
+     dsa_cp_prefix_broadcast                              CP    1.26  PD    0.00  diff    1.26
+     attn_mhc_sum_post_pre                                CP    1.05  PD    0.00  diff    1.05
+     dsa.sparse_mla.prefill                               CP    3.43  PD    2.41  diff    1.03
+     kda_cp_state_return                                  CP    0.91  PD    0.00  diff    0.91
+     attn_mhc_post_pre                                    CP    0.05  PD    0.92  diff   -0.87
+     kda_cp.kda.short_conv_prefill                        CP    0.87  PD    0.00  diff    0.87
+     kda.chunk_prefill                                    CP    0.32  PD    1.00  diff   -0.68
+     kda.short_conv_prefill                               CP    0.12  PD    0.78  diff   -0.66
+     dsa.q_lora_gemm                                      CP    0.44  PD    0.00  diff    0.44
+     moe.routed.fused_moe                                 CP    5.28  PD    5.69  diff   -0.41
+     dsa.q_b_proj                                         CP    0.00  PD    0.40  diff   -0.40
+
+=== CP-CP/TP2 c512_mbt8192: mixed rows 6776 (52%), prefill tok/iter 6354, iter 65.4 ms, GPU-ms/iter actual 522.9 twin 155.8; decode rows/iter mixed 1973 (fit range 1496-5656); prefill marginal 57.77 GPU-s/1M (PD P 26.30)
+   comp            marg    work    idle      PD    diff
+   DSA_attn        8.40    7.50    0.90    7.41    0.99
+   DSA_CP          1.63    1.63    0.00    0.00    1.63
+   KDA            17.37   13.95    3.43    9.02    8.36
+   KDA_CPx        10.07   10.07   -0.00    0.00   10.07
+   KDA_TPcomm      0.28    0.08    0.20    0.00    0.28
+   MoE_routed      7.21    6.19    1.02    5.69    1.52
+   MoE_comm        7.66    7.68   -0.01    0.14    7.52
+   MoE_router      0.13    0.14   -0.00    0.35   -0.21
+   MoE_shared      1.62    1.49    0.13    1.51    0.10
+   DenseFFN        0.23    0.22    0.00    0.26   -0.04
+   DFlash2         1.03    0.21    0.82    0.00    1.03
+   lm_head         0.00    0.00   -0.00    0.01   -0.01
+   mHC_norm_other    2.14    2.12    0.02    1.92    0.23
+   SUM            57.77   51.26    6.51   26.30   31.47
+   top kernels |CP marg - PD| (work GPU-s/1M prefill tok):
+     kda_cp_state_exchange                                CP    9.23  PD    0.00  diff    9.23
+     moe.combine_fast_reduce_scatter                      CP    5.64  PD    0.00  diff    5.64
+     kda_cp.kda.in_proj                                   CP    4.74  PD    0.00  diff    4.74
+     kda.in_proj                                          CP    0.37  PD    4.96  diff   -4.59
+     moe.dispatch_fast_all_gather                         CP    2.04  PD    0.00  diff    2.04
+     kda.o_proj                                           CP    0.09  PD    1.70  diff   -1.61
+     kda_cp.kda.chunk_prefill                             CP    1.60  PD    0.00  diff    1.60
+     kda_cp.kda.chunk_prefill_correction                  CP    1.60  PD    0.00  diff    1.60
+     kda_cp.kda.chunk_prefill_map                         CP    1.60  PD    0.00  diff    1.60
+     kda_cp.kda.o_proj                                    CP    1.54  PD    0.00  diff    1.54
+     dsa_cp_prefix_broadcast                              CP    1.37  PD    0.00  diff    1.37
+     attn_mhc_sum_post_pre                                CP    1.10  PD    0.00  diff    1.10
+     attn_mhc_post_pre                                    CP    0.06  PD    0.92  diff   -0.86
+     kda_cp.kda.short_conv_prefill                        CP    0.86  PD    0.00  diff    0.86
+     kda_cp_state_return                                  CP    0.84  PD    0.00  diff    0.84
+     dsa.sparse_mla.decode                                CP   -0.83  PD    0.00  diff   -0.83
+     kda.short_conv_prefill                               CP    0.11  PD    0.78  diff   -0.67
+     kda.chunk_prefill                                    CP    0.36  PD    1.00  diff   -0.64
+     dsa.sparse_mla.prefill                               CP    2.98  PD    2.41  diff    0.58
+     moe.routed.fused_moe                                 CP    6.19  PD    5.69  diff    0.50
+     dsa.q_lora_gemm                                      CP    0.41  PD    0.00  diff    0.41
+     dsa.q_b_proj                                         CP    0.00  PD    0.40  diff   -0.40
+
+=== CP-CP/TP2 c1024_mbt4096: mixed rows 5371 (96%), prefill tok/iter 8545, iter 103.2 ms, GPU-ms/iter actual 825.9 twin 290.1; decode rows/iter mixed 4813 (fit range 1496-5656); prefill marginal 62.70 GPU-s/1M (PD P 26.30)
+   comp            marg    work    idle      PD    diff
+   DSA_attn        8.27    7.13    1.14    7.41    0.87
+   DSA_CP          1.42    1.42    0.00    0.00    1.42
+   KDA            17.26   12.85    4.41    9.02    8.25
+   KDA_CPx        17.11   17.11    0.00    0.00   17.11
+   KDA_TPcomm      0.33    0.08    0.25    0.00    0.33
+   MoE_routed      5.86    5.31    0.55    5.69    0.17
+   MoE_comm        7.97    7.96    0.00    0.14    7.82
+   MoE_router      0.14    0.12    0.02    0.35   -0.21
+   MoE_shared      1.52    1.40    0.13    1.51    0.01
+   DenseFFN        0.21    0.19    0.02    0.26   -0.05
+   DFlash2         0.46    0.24    0.22    0.00    0.46
+   lm_head         0.00    0.00    0.00    0.01   -0.00
+   mHC_norm_other    2.14    1.91    0.23    1.92    0.22
+   SUM            62.70   55.73    6.98   26.30   36.41
+   top kernels |CP marg - PD| (work GPU-s/1M prefill tok):
+     kda_cp_state_exchange                                CP   15.66  PD    0.00  diff   15.66
+     moe.combine_fast_reduce_scatter                      CP    5.84  PD    0.00  diff    5.84
+     kda_cp.kda.in_proj                                   CP    4.44  PD    0.00  diff    4.44
+     kda.in_proj                                          CP    0.58  PD    4.96  diff   -4.38
+     moe.dispatch_fast_all_gather                         CP    2.12  PD    0.00  diff    2.12
+     dsa.sparse_mla.decode                                CP   -1.63  PD    0.00  diff   -1.63
+     kda.o_proj                                           CP    0.19  PD    1.70  diff   -1.50
+     kda_cp_state_return                                  CP    1.45  PD    0.00  diff    1.45
+     kda_cp.kda.o_proj                                    CP    1.42  PD    0.00  diff    1.42
+     kda_cp.kda.chunk_prefill                             CP    1.22  PD    0.00  diff    1.22
+     kda_cp.kda.chunk_prefill_correction                  CP    1.22  PD    0.00  diff    1.22
+     kda_cp.kda.chunk_prefill_map                         CP    1.22  PD    0.00  diff    1.22
+     dsa.sparse_mla.prefill                               CP    3.63  PD    2.41  diff    1.22
+     dsa_cp_prefix_broadcast                              CP    1.17  PD    0.00  diff    1.17
+     attn_mhc_sum_post_pre                                CP    1.04  PD    0.00  diff    1.04
+     kda_cp.kda.short_conv_prefill                        CP    0.95  PD    0.00  diff    0.95
+     attn_mhc_post_pre                                    CP    0.05  PD    0.92  diff   -0.87
+     kda.short_conv_prefill                               CP    0.16  PD    0.78  diff   -0.62
+     kda.chunk_prefill                                    CP    0.44  PD    1.00  diff   -0.56
+     dsa.q_lora_gemm                                      CP    0.43  PD    0.00  diff    0.43
+     dsa.q_b_proj                                         CP    0.00  PD    0.40  diff   -0.40
+     moe.routed.fused_moe                                 CP    5.31  PD    5.69  diff   -0.38
+
+=== CP-CP/TP2 c512_mbt4096: mixed rows 7870 (68%), prefill tok/iter 5206, iter 61.8 ms, GPU-ms/iter actual 494.7 twin 161.4; decode rows/iter mixed 2089 (fit range 1496-5656); prefill marginal 64.02 GPU-s/1M (PD P 26.30)
+   comp            marg    work    idle      PD    diff
+   DSA_attn        8.40    7.55    0.85    7.41    0.99
+   DSA_CP          1.68    1.68    0.00    0.00    1.68
+   KDA            18.40   14.38    4.02    9.02    9.39
+   KDA_CPx        15.36   15.36   -0.00    0.00   15.36
+   KDA_TPcomm      0.29    0.06    0.23    0.00    0.29
+   MoE_routed      7.49    6.42    1.07    5.69    1.80
+   MoE_comm        7.49    7.51   -0.02    0.14    7.35
+   MoE_router      0.12    0.12   -0.00    0.35   -0.23
+   MoE_shared      1.62    1.48    0.14    1.51    0.11
+   DenseFFN        0.23    0.23    0.00    0.26   -0.04
+   DFlash2         0.78    0.21    0.57    0.00    0.78
+   lm_head         0.00   -0.00    0.00    0.01   -0.01
+   mHC_norm_other    2.16    2.15    0.01    1.92    0.25
+   SUM            64.02   57.15    6.88   26.30   37.73
+   top kernels |CP marg - PD| (work GPU-s/1M prefill tok):
+     kda_cp_state_exchange                                CP   14.08  PD    0.00  diff   14.08
+     moe.combine_fast_reduce_scatter                      CP    5.53  PD    0.00  diff    5.53
+     kda_cp.kda.in_proj                                   CP    4.76  PD    0.00  diff    4.76
+     kda.in_proj                                          CP    0.40  PD    4.96  diff   -4.56
+     moe.dispatch_fast_all_gather                         CP    1.98  PD    0.00  diff    1.98
+     kda_cp.kda.chunk_prefill                             CP    1.61  PD    0.00  diff    1.61
+     kda_cp.kda.chunk_prefill_correction                  CP    1.61  PD    0.00  diff    1.61
+     kda_cp.kda.chunk_prefill_map                         CP    1.61  PD    0.00  diff    1.61
+     kda.o_proj                                           CP    0.10  PD    1.70  diff   -1.60
+     kda_cp.kda.o_proj                                    CP    1.55  PD    0.00  diff    1.55
+     dsa_cp_prefix_broadcast                              CP    1.37  PD    0.00  diff    1.37
+     kda_cp_state_return                                  CP    1.28  PD    0.00  diff    1.28
+     attn_mhc_sum_post_pre                                CP    1.14  PD    0.00  diff    1.14
+     dsa.sparse_mla.decode                                CP   -1.14  PD    0.00  diff   -1.14
+     kda_cp.kda.short_conv_prefill                        CP    0.96  PD    0.00  diff    0.96
+     attn_mhc_post_pre                                    CP    0.06  PD    0.92  diff   -0.86
+     dsa.sparse_mla.prefill                               CP    3.23  PD    2.41  diff    0.82
+     moe.routed.fused_moe                                 CP    6.42  PD    5.69  diff    0.74
+     kda.short_conv_prefill                               CP    0.12  PD    0.78  diff   -0.65
+     kda.chunk_prefill                                    CP    0.40  PD    1.00  diff   -0.60
+     dsa.q_lora_gemm                                      CP    0.41  PD    0.00  diff    0.41
+     dsa.q_b_proj                                         CP    0.00  PD    0.40  diff   -0.40

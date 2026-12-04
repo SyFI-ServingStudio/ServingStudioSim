@@ -111,11 +111,13 @@ def test_every_sim_member_builds_and_is_measured(sims):
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_sim_pool_reports_its_kv_cache(sims):
-    """Each pool of a member carries its build's KV report, which the Simulate
-    page shows: on the pool's GPU, at the pool's longest request."""
+    """Each pool of a configuration carries its build's KV report, which the
+    Simulate page shows: on the pool's GPU, at the pool's longest request.
+    Pools that differ only in replicas share one report."""
     for preset in sims.presets.values():
         for member in preset.members:
-            for role, pool in member.summary(sims.index)["pools"].items():
+            answer = sims.configuration(preset.id, member.params)
+            for role, pool in answer["pools"].items():
                 kv = pool["kv_cache"]
                 where = (preset.id, member.params, role)
                 assert kv is not None, where

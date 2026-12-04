@@ -533,8 +533,13 @@ mod tests {
 
     /// Two KV bytes per token on the most constrained stage.
     fn kv_layout() -> crate::arch::kv_layout::KvCacheLayout {
-        crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 2))
+        crate::arch::kv_layout::KvCacheLayout::new().with_part(
+            crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                2,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ),
+        )
     }
 
     fn head(
@@ -644,9 +649,16 @@ mod tests {
         // Five 4-token prompts, one per microbatch; every exited tail flushes.
         let store = shared_with(&[(0, 4, 1), (1, 4, 1), (2, 4, 1), (3, 4, 1), (4, 4, 1)]);
         let layout = crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 2))
+            .with_part(crate::arch::kv_layout::KvCachePart::per_token(
+                "kv",
+                2,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
             .with_part(crate::arch::kv_layout::KvCachePart::sliding_window(
-                "swa", 2, 1,
+                "swa",
+                2,
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
             ));
         let mut worker = build_pipeline_head_worker_with_back(
             WorkerId(0),
@@ -884,7 +896,10 @@ mod tests {
         use crate::worker::config::PrefillChunkAlignment;
         use crate::worker::kv::{PrefixCacheConfig, PrefixCachePolicy};
         let kv_cache_layout = kv_layout()
-            .with_part(KvCachePart::per_request("state", 6).padded_to(16))
+            .with_part(
+                KvCachePart::per_request("state", 6, crate::arch::kv_layout::KvPrecision::FP8_E4M3)
+                    .padded_to(16),
+            )
             .with_engine(EngineOverhead {
                 block_tokens: Some(4),
                 fixed_device_bytes: 8,
@@ -2139,7 +2154,13 @@ mod tests {
         }
         // Each stage reads 4 B/token; the model stores 6 B/token once, so a
         // retained token costs 3 B per stage and a hit pulls 1 B/token back.
-        let per_token = |bytes| KvCacheLayout::new().with_part(KvCachePart::per_token("kv", bytes));
+        let per_token = |bytes| {
+            KvCacheLayout::new().with_part(KvCachePart::per_token(
+                "kv",
+                bytes,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+        };
         let mut worker = build_pipeline_head_worker(
             WorkerId(0),
             "stage",

@@ -1,0 +1,312 @@
+# 20261203_28: AgentX rerun of 20261128_17 with one trace (agentx_turn0_150k, 150k trees from turn 0); the per-N agentx_long_c* ran out of trees before 180 min at <=64/GPU.
+backends:
+  prefill/pd.dsa_moe.dsa.indexer.kpool_decode_update:
+  - vllm_fork_triton
+  prefill/pd.dsa_moe.dsa.indexer.q_fwht_quant:
+  - vllm_triton
+  prefill/pd.dsa_moe.dsa.q_fp8_quant:
+  - vllm_cuda
+  prefill/pd.first_kda_dense.kda.gated_norm:
+  - vllm_fla_triton
+  prefill/pd.kda_dense.kda.gated_norm:
+  - vllm_fla_triton
+  prefill/pd.kda_moe.kda.gated_norm:
+  - vllm_fla_triton
+backends_file:
+  path: ../../../../presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
+  rename:
+    stage/pp.: prefill/pd.
+    stage/pp.dsa_moe.dsa.indexer.kpool_decode_update: null
+    stage/pp.dsa_moe.dsa.indexer.q_fwht_quant: null
+    stage/pp.dsa_moe.dsa.q_fp8_quant: null
+    stage/pp.first_kda_dense.kda.gated_norm: null
+    stage/pp.kda_dense.kda.gated_norm: null
+    stage/pp.kda_moe.kda.gated_norm: null
+    stage/pp_activation_transfer: null
+compound:
+  host_tiers:
+    sticky:
+      dram_gb: 150.0
+      pool_on: false
+      writeback: sticky-prefill
+  load:
+    c128:
+      conc_per8: 128
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c256:
+      conc_per8: 256
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c512:
+      conc_per8: 512
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c768:
+      conc_per8: 768
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c896:
+      conc_per8: 896
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c1024:
+      conc_per8: 1024
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c1280:
+      conc_per8: 1280
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+    c1536:
+      conc_per8: 1536
+      trace: trace/pd_cluster/agentx_turn0_150k.csv
+  shape:
+    p20d16:
+      prefill_pp: 4
+      layer_partition:
+      - 12
+      - 11
+      - 11
+      - 11
+      prefill_hbm_gb: 100.18
+      prefill_replicas: 5
+      decode_replicas: 2
+      ep_size: 8
+deployment: pd
+derived:
+  conc: conc_per8 * (prefill_replicas * prefill_pp + decode_replicas * ep_size) // 8
+io:
+  cost_log_mode: stride
+  cost_log_stride_iterations: 256
+  log_dir: logs/20261203_28_agentx_rerun/runs/pd_dp8/agentx/{shape}_c{conc_per8}
+network:
+  inter_fabric: infiniband
+  inter_profile_gpu: NVIDIA H200
+pools:
+  decode:
+    groups:
+    - arch:
+        cudagraph_capture_sizes:
+        - 1
+        - 2
+        - 4
+        - 8
+        - 16
+        - 24
+        - 32
+        - 40
+        - 48
+        - 56
+        - 64
+        - 72
+        - 80
+        - 88
+        - 96
+        - 104
+        - 112
+        - 120
+        - 128
+        - 136
+        - 144
+        - 152
+        - 160
+        - 168
+        - 176
+        - 184
+        - 192
+        - 200
+        - 208
+        - 216
+        - 224
+        - 232
+        - 240
+        - 248
+        - 256
+        - 272
+        - 288
+        - 304
+        - 320
+        - 336
+        - 352
+        - 368
+        - 384
+        - 400
+        - 416
+        - 432
+        - 448
+        - 464
+        - 480
+        - 496
+        - 512
+        - 528
+        - 544
+        - 560
+        - 576
+        - 592
+        - 608
+        - 624
+        - 640
+        - 656
+        - 672
+        - 688
+        - 704
+        - 720
+        - 736
+        - 752
+        - 768
+        - 784
+        - 800
+        - 816
+        - 832
+        - 848
+        - 864
+        - 880
+        - 896
+        - 912
+        - 928
+        - 944
+        - 960
+        - 976
+        - 992
+        - 1008
+        - 1024
+        - 1040
+        - 1056
+        - 1072
+        - 1088
+        - 1104
+        - 1120
+        - 1136
+        - 1152
+        - 1168
+        - 1184
+        - 1200
+        - 1216
+        - 1232
+        - 1248
+        - 1264
+        - 1280
+        - 1296
+        - 1312
+        - 1328
+        - 1344
+        - 1360
+        - 1376
+        - 1392
+        - 1408
+        - 1424
+        - 1440
+        - 1456
+        - 1472
+        - 1488
+        - 1504
+        - 1520
+        - 1536
+        - 1552
+        - 1568
+        - 1584
+        - 1600
+        - 1616
+        - 1632
+        - 1648
+        - 1664
+        - 1680
+        - 1696
+        - 1712
+        - 1728
+        - 1744
+        - 1760
+        - 1776
+        - 1792
+        - 1808
+        - 1824
+        - 1840
+        - 1856
+        - 1872
+        - 1888
+        - 1904
+        - 1920
+        - 1936
+        - 1952
+        - 1968
+        - 1984
+        - 2000
+        - 2016
+        - 2032
+        - 2048
+        draft_tokens: 7
+        ep_size: ${ep_size}
+        expert_exchange: mega_moe
+        fp8: false
+        kda_tp_gpus: 1
+        max_model_len: 1048576
+        model_config: model/config/glm53_flash_nvfp4.json
+        routing: corpus
+        token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json
+        type: glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2
+      gpu: NVIDIA B200
+      replicas: ${decode_replicas}
+      worker:
+        attn_gpu_memory_gb: 110.12
+        batch_policy: mix
+        dp_placement: vllm-least-loaded
+        draft_tokens: 7
+        gpu_time_multiplier: 1.0
+        max_batch_tokens: 8192
+        type: speculative
+  prefill:
+    groups:
+    - arch:
+        fp8: false
+        indexer_max_logits_mb: 512
+        layer_partition: ${layer_partition}
+        max_model_len: 1048576
+        mla_layout_copies: false
+        model_config: model/config/glm53_flash_nvfp4.json
+        pp_size: ${prefill_pp}
+        routing: corpus
+        token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json
+        type: glm53_flash_vllm_nvfp4_pp_kda_dsa_moe
+      gpu: NVIDIA B200
+      replicas: ${prefill_replicas}
+      worker:
+        attn_gpu_memory_gb: ${prefill_hbm_gb}
+        dram_tier_gb: ${dram_gb}
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        force_schedule_after_ms: 60000.0
+        gpu_time_multiplier: 1.0
+        kv_block_tokens: 128
+        kv_part_padding:
+        - kda=66969600
+        - kpool_tail=0
+        load_budget_backlog_hi_tokens: 3000000
+        load_budget_backlog_lo_tokens: 1000000
+        load_budget_low_tokens: 4096
+        long_prefill_token_threshold: 0
+        max_batch_tokens: 32768
+        microbatch_split: even
+        min_microbatch_tokens: 512
+        pd_release: retain
+        pending_order: shortest-prefill-first
+        prefill_chunk_alignment: plain
+        prefix_resume_points: context_end
+        prefix_tier_balanced_load: true
+        prefix_tier_loading_area: 0.1
+        recurrent_state_checkpoints: 3
+        srpt: true
+        ssd_tier_gb: 8000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        type: pipeline_chunked_prefill
+        writeback_landing: dram
+        writeback_target: ${writeback}
+shared_pool:
+  enable: ${pool_on}
+  segment_gb: 150.0
+  writes: hbm-evictions-exclusive
+workload:
+  arrival_mode: saturated
+  duration_ms: 10800000.0
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags:
+  - dependency
+  - speculative
+  max_concurrency: ${conc}
+  run_to_end: false
+  trace_files:
+  - ${trace}

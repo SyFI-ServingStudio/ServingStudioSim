@@ -70,7 +70,9 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 use crate::arch::contract::{split_short_appends, IterwiseUnifiedModel, UnifiedArchInput};
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvElements, KvPrecision,
+};
 use crate::common::Fabric;
 use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use crate::op::Op;
@@ -1325,6 +1327,7 @@ pub fn build(
     let kv_cache_layout = hybrid_kv_cache_layout(
         model_cfg,
         kda_state_bytes,
+        kda_layer_state_precision(&resolved),
         dsa_layers,
         kda_layers,
         kda_layers.div_ceil(dsa_layers.max(1)),
@@ -1402,7 +1405,8 @@ pub fn build(
 /// One request's cache over an attention TP group of `attn_tp` ranks for
 /// `dsa_layers` DSA and `kda_layers` KDA layers, as vLLM's GLM-5.3 hybrid
 /// manager allocates it (`kv_cache_utils.py` `_get_kv_cache_groups_glm5_next`).
-/// `kda_state_bytes_per_layer` and the block are one rank's.
+/// `kda_state_bytes_per_layer` and the block are one rank's; the state is
+/// stored at `kda_state_precision`.
 ///
 /// The ranks hold the parts differently: the FP8 MLA latent, the kpool index
 /// and its tail are replicated on every rank, while the KDA heads are split, so
@@ -1421,6 +1425,7 @@ pub fn build(
 pub(crate) fn hybrid_kv_cache_layout(
     model: &Glm53FlashModelCfg,
     kda_state_bytes_per_layer: u64,
+    kda_state_precision: KvPrecision,
     dsa_layers: u32,
     kda_layers: u32,
     kda_groups: u32,
@@ -1442,11 +1447,25 @@ pub(crate) fn hybrid_kv_cache_layout(
         * u64::from(DType::Bf16.size_bytes());
     let mut layout = KvCacheLayout::new()
         .with_part(
-            KvCachePart::per_token("mla", dsa * u64::from(model.kv_lora_rank)).replicated(tp),
+            KvCachePart::per_token(
+                "mla",
+                dsa * u64::from(model.kv_lora_rank),
+                KvPrecision::FP8_E4M3,
+            )
+            .replicated(tp),
         )
         .with_part(
-            KvCachePart::compressed("indexer", model.index_kpool, dsa * index_entry_bytes)
-                .replicated(tp),
+            KvCachePart::compressed(
+                "indexer",
+                model.index_kpool,
+                dsa * index_entry_bytes,
+                KvPrecision::block_scaled(
+                    ElementType::Fp8E4m3,
+                    ElementType::Fp32,
+                    model.index_head_dim,
+                ),
+            )
+            .replicated(tp),
         );
     if kda_layers > 0 {
         // One rank's slice of every KDA layer's state, times the ranks and
@@ -1457,6 +1476,7 @@ pub(crate) fn hybrid_kv_cache_layout(
             KvCachePart::per_request(
                 "kda",
                 pages * ranks * u64::from(kda_layers) * kda_state_bytes_per_layer,
+                kda_state_precision,
             )
             .padded_to(pages * ranks * u64::from(kda_groups) * block_bytes)
             .sharded(tp),
@@ -1464,7 +1484,7 @@ pub(crate) fn hybrid_kv_cache_layout(
     }
     layout
         .with_part(
-            KvCachePart::per_request("kpool_tail", tail_bytes)
+            KvCachePart::per_request("kpool_tail", tail_bytes, KvPrecision::BF16)
                 .padded_to(block_bytes)
                 .not_prefix_reusable()
                 .replicated(tp),
@@ -1482,6 +1502,24 @@ pub(crate) fn kda_layer_state_bytes_per_request(resolved: &Glm53FlashVllmResolve
     u64::from(resolved.kda.ssm_state_bytes_per_request)
         + u64::from(resolved.kda.conv_state_bytes_per_request)
         + u64::from(resolved.kda.verify_cache_bytes_per_request)
+}
+
+/// How [`kda_layer_state_bytes_per_request`] is stored: the SSM state at the
+/// pool dtype, the conv window at the activation dtype, and, under a
+/// RecoverSSM verify, its fp32 correction and activation-dtype key/gate
+/// records.
+pub(crate) fn kda_layer_state_precision(resolved: &Glm53FlashVllmResolved) -> KvPrecision {
+    let kda = &resolved.kda.raw_cfg;
+    let activation = KvElements::of(kda.activation_dtype);
+    let mut tensors = vec![
+        ("ssm state", KvElements::of(kda.ssm_state_dtype)),
+        ("conv window", activation),
+    ];
+    if resolved.kda.verify_cache_bytes_per_request > 0 {
+        tensors.push(("verify correction", KvElements::plain(ElementType::Fp32)));
+        tensors.push(("verify key/gate", activation));
+    }
+    KvPrecision::mixed(&tensors)
 }
 
 /// Whether a verify graph stores a KDA state per position, with no commit.
@@ -1744,13 +1782,22 @@ pub(crate) fn verify_width(cfg: &Glm53FlashVllmConfigs) -> std::result::Result<u
 /// threshold of 1, `v1/attention/backends/gdn_attn.py`), and the DSA decode
 /// indexer and sparse MLA (the indexer and sparse-MLA builders keep
 /// `treat_short_extends_as_decodes` on without prefill context parallelism).
+///
+/// Under a speculative verify (`verify_width` = `k + 1` > 1) such an append
+/// joins the decodes too (the GLM-5.3 NVFP4 DFlash2 fork splits by query
+/// length: every request with at most `1 + k` query rows is a decode). The
+/// uniform decode launch bills it a whole `verify_width` row group, so its
+/// context is billed at no less than `verify_width` keys, the least a verify
+/// row group can attend: a prompt chunked down to `(2, 1)` by a spent token
+/// budget would otherwise present 8 query rows over 3 keys.
 pub(crate) fn attention_inputs(
     prefill_chunk_pairs: &[(u32, u32)],
     decode_kv_lens: &[u32],
+    verify_width: u32,
 ) -> (Glm53KdaAttnLocalWorkletInput, Glm53DsaAttnLocalWorkletInput) {
     let (prefills, appended) = split_short_appends(prefill_chunk_pairs);
     let mut decodes = decode_kv_lens.to_vec();
-    decodes.extend(appended);
+    decodes.extend(appended.into_iter().map(|context| context.max(verify_width)));
     (
         Glm53KdaAttnLocalWorkletInput {
             prefill_sequence_lengths: prefills.iter().map(|&(_, append)| append).collect(),
@@ -1839,7 +1886,7 @@ pub(crate) fn normalize_input(
     if total_tokens == 0 {
         return Err("an iteration must carry at least one token".into());
     }
-    let (kda, mut dsa) = attention_inputs(&group.prefill_chunk_pairs, &group.decode_kv_lens);
+    let (kda, mut dsa) = attention_inputs(&group.prefill_chunk_pairs, &group.decode_kv_lens, 1);
     dsa.decode_graph_replay = replays_full_graph(sorted_capture_sizes, total_tokens, &dsa);
     Ok(NormalizedBatch {
         total_tokens,
@@ -1930,11 +1977,12 @@ mod tests {
     }
 
     fn state_part(layout: &KvCacheLayout, name: &str) -> KvCachePart {
-        *layout
+        layout
             .parts
             .iter()
             .find(|part| part.name == name)
             .unwrap_or_else(|| panic!("no {name} part"))
+            .clone()
     }
     use crate::arch::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;

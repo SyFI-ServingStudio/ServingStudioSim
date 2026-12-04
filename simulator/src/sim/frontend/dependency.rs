@@ -4,8 +4,9 @@
 //! edges between sessions (req-frontend's `RequestDependency` documents the
 //! columns): a round can *spawn* a child session when it completes, and any
 //! round can *depend on* other rounds completing before it is released. This
-//! module resolves those edges from source ids to dense row indices once, at
-//! load, and checks the cross-row facts a single row cannot: every referenced
+//! module resolves those edges from source ids to dense row indices once, when
+//! a trace is parsed (the result is encoded into the [`super::graph`] that the
+//! trace cache stores and replay reads), and checks the cross-row facts a single row cannot: every referenced
 //! id exists, a spawn names an earlier row of another session, a top-level
 //! session head declares no `depends_on` (it is released by arrival and
 //! capacity, not by completions), and the whole graph is acyclic, so no round
@@ -24,7 +25,7 @@ use super::arrival::{DeclaredDependency, ReleaseMetadata};
 use crate::common::Time;
 
 /// Resolved edges, indexed by row (= dense request id).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct ReleaseDependencies {
     /// Rows that start a child session: the spawning row and the wait after
     /// its completion.
@@ -47,7 +48,7 @@ impl ReleaseDependencies {
     pub(super) fn resolve(
         releases: &[ReleaseMetadata],
         declared: &[Option<Box<DeclaredDependency>>],
-        source_request_ids: &[String],
+        source_request_ids: &[&str],
     ) -> Result<Option<Self>> {
         if declared.iter().all(Option::is_none) {
             return Ok(None);
@@ -55,7 +56,7 @@ impl ReleaseDependencies {
         let index: HashMap<&str, u32> = source_request_ids
             .iter()
             .enumerate()
-            .map(|(row, id)| (id.as_str(), row as u32))
+            .map(|(row, id)| (*id, row as u32))
             .collect();
         let lookup = |row: usize, id: &str, column: &str| -> Result<u32> {
             index.get(id).copied().ok_or_else(|| {
@@ -144,7 +145,7 @@ impl ReleaseDependencies {
     fn check_acyclic(
         &self,
         releases: &[ReleaseMetadata],
-        source_request_ids: &[String],
+        source_request_ids: &[&str],
     ) -> Result<()> {
         let n = releases.len();
         let mut out: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -219,8 +220,10 @@ mod tests {
             .collect()
     }
 
-    fn ids(n: usize) -> Vec<String> {
-        (0..n).map(|row| format!("r{row}")).collect()
+    fn ids(n: usize) -> Vec<&'static str> {
+        (0..n)
+            .map(|row| &*Box::leak(format!("r{row}").into_boxed_str()))
+            .collect()
     }
 
     fn dep(spawned_by: Option<&str>, depends_on: &[&str]) -> Option<Box<DeclaredDependency>> {

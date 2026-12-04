@@ -178,6 +178,22 @@ struct PredictCase {
     groups: Vec<PredictGroup>,
 }
 
+/// The most decode requests one case group may hold, either form. No arch-wide
+/// batch limit (a worker's `max_num_seqs`) is known when a case is lowered, so
+/// this bounds the `decode_count` shorthand before it is expanded: far above
+/// any engine's concurrent sequences, and small enough that the expansion stays
+/// a few hundred KiB.
+pub const MAX_DECODE_REQUESTS: u32 = 65_536;
+
+/// Refuse a group of more than [`MAX_DECODE_REQUESTS`] decode requests.
+fn ensure_decode_requests(count: usize) -> Result<()> {
+    ensure!(
+        count <= MAX_DECODE_REQUESTS as usize,
+        "{count} decode requests in one group; at most {MAX_DECODE_REQUESTS}"
+    );
+    Ok(())
+}
+
 /// One attention-DP shard's batch shape. Prefill is the exact per-request
 /// `[prefix_len, append_len]` list (a fresh prefill has `prefix_len = 0`); decode
 /// is EITHER the exact per-request KV-length list (`decode_kv_lens`) OR the
@@ -192,11 +208,11 @@ pub(crate) struct PredictGroup {
     #[serde(default)]
     prefill_chunk_pairs: Vec<[u32; 2]>,
     /// Decode requests, one KV length each: the context its new token attends
-    /// to. Give this or `decode_count`, not both.
+    /// to. Give this or `decode_count`, not both; at most 65536 per group.
     #[serde(default)]
     decode_kv_lens: Vec<u32>,
-    /// Shorthand for `decode_kv_lens`: this many decode requests, each
-    /// `average_decode_length` long.
+    /// Shorthand for `decode_kv_lens`: this many decode requests (at most
+    /// 65536), each `average_decode_length` long.
     #[serde(default)]
     decode_count: Option<u32>,
     /// The KV length of each `decode_count` request; required with it.
@@ -219,6 +235,7 @@ impl PredictGroup {
                     .average_decode_length
                     .context("decode_count requires average_decode_length")?;
                 ensure!(avg > 0, "average_decode_length must be > 0");
+                ensure_decode_requests(count as usize)?;
                 vec![avg; count as usize]
             }
             (false, Some(_)) => {
@@ -226,6 +243,7 @@ impl PredictGroup {
             }
             (true, None) => Vec::new(), // prefill-only group
         };
+        ensure_decode_requests(decode_kv_lens.len())?;
 
         for &[prefix, append] in &self.prefill_chunk_pairs {
             ensure_prefill_fits(prefix, append, max_model_len)?;
@@ -241,6 +259,7 @@ impl PredictGroup {
         let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|(_, append)| *append).sum();
         let decode_tokens = decode_kv_lens.len() as u32;
         let total_kv: u64 = decode_kv_lens.iter().map(|&k| u64::from(k)).sum();
+        let total_kv_len = u32::try_from(total_kv).context("decode KV sum overflows u32")?;
 
         Ok(ArchGroupInput {
             batch_tokens: prefill_tokens + decode_tokens,
@@ -248,7 +267,7 @@ impl PredictGroup {
             decode_tokens,
             prefill_chunk_pairs,
             decode_kv_lens,
-            total_kv_len: total_kv as u32,
+            total_kv_len,
         })
     }
 }
@@ -287,10 +306,12 @@ struct SpeculativePredictCase {
     groups: Vec<SpeculativePredictGroup>,
 }
 
-/// Decode pairs are [final verify-row KV length, query width]. Ordinary decode
-/// shorthand is deliberately absent: it loses request/query cardinality.
+/// Decode is EITHER the exact `[final verify-row KV length, query width]` pairs
+/// (`decode_requests`) OR the uniform shorthand (`decode_count` +
+/// `average_decode_length`), which keeps request cardinality by spelling each
+/// request at the full verify width — never both.
 /// Its fields are published by `list-params` (`predict_cases`).
-#[derive(Debug, Deserialize, ParamStruct)]
+#[derive(Debug, Default, Deserialize, ParamStruct)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SpeculativePredictGroup {
     /// Prefill requests, one `[prefix_len, append_len]` each: the tokens already
@@ -301,9 +322,18 @@ pub(crate) struct SpeculativePredictGroup {
     /// Decode (verify) requests, one `[kv_len, query_len]` each: the KV length
     /// once the verify step has run, and its query width, `draft_tokens + 1`,
     /// or fewer for a row clipped at `max_model_len` (which then ends at
-    /// `max_model_len - 1`).
+    /// `max_model_len - 1`). At most 65536 per group.
     #[serde(default)]
     decode_requests: Vec<[u32; 2]>,
+    /// Shorthand for `decode_requests`: this many decode requests (at most
+    /// 65536), each `[average_decode_length, draft_tokens + 1]` (the full
+    /// verify width). Give this or `decode_requests`, not both.
+    #[serde(default)]
+    decode_count: Option<u32>,
+    /// The final verify-row KV length of each `decode_count` request; required
+    /// with it, and at least `draft_tokens + 1`.
+    #[serde(default)]
+    average_decode_length: Option<u32>,
 }
 
 impl SpeculativePredictGroup {
@@ -312,6 +342,31 @@ impl SpeculativePredictGroup {
         draft_tokens: u32,
         max_model_len: u32,
     ) -> Result<SpeculativeArchGroupInput> {
+        // decode source: exact pairs xor uniform shorthand xor neither.
+        let decode_requests = match (self.decode_requests.is_empty(), self.decode_count) {
+            (_, None) => {
+                ensure!(
+                    self.average_decode_length.is_none(),
+                    "average_decode_length requires decode_count"
+                );
+                self.decode_requests
+            }
+            (true, Some(count)) => {
+                let kv_len = self
+                    .average_decode_length
+                    .context("decode_count requires average_decode_length")?;
+                ensure!(kv_len > 0, "average_decode_length must be > 0");
+                let width = draft_tokens
+                    .checked_add(1)
+                    .context("verify width overflows u32")?;
+                ensure_decode_requests(count as usize)?;
+                vec![[kv_len, width]; count as usize]
+            }
+            (false, Some(_)) => {
+                bail!("group sets both decode_requests and decode_count; use exactly one")
+            }
+        };
+        ensure_decode_requests(decode_requests.len())?;
         let mut group = SpeculativeArchGroupInput::default();
         for [prefix, append] in self.prefill_chunk_pairs {
             ensure!(append > 0, "prefill append must be positive");
@@ -322,7 +377,7 @@ impl SpeculativePredictGroup {
                 .context("prefill token sum overflows u32")?;
             group.prefill_chunk_pairs.push((prefix, append));
         }
-        for [kv_len, query_len] in self.decode_requests {
+        for [kv_len, query_len] in decode_requests {
             ensure_fits("final verify KV length", kv_len, max_model_len)?;
             // A case states no acceptance, so every row commits.
             let row = SpeculativeDecodeInput {
@@ -946,7 +1001,66 @@ mod tests {
         assert!(
             serde_json::from_str::<PredictGroup>(r#"{"decode_requests": [[105, 6]]}"#).is_err()
         );
-        assert!(serde_json::from_str::<SpeculativePredictGroup>(r#"{"decode_count": 2}"#).is_err());
+        let shorthand: SpeculativePredictGroup =
+            serde_json::from_str(r#"{"decode_count": 2}"#).unwrap();
+        let err = shorthand.into_arch_group(5, 8192).unwrap_err().to_string();
+        assert!(err.contains("average_decode_length"), "got: {err}");
+    }
+
+    /// `decode_count` + `average_decode_length` is `decode_count` full-width
+    /// `[average_decode_length, draft_tokens + 1]` pairs.
+    #[test]
+    fn speculative_shorthand_equals_explicit_full_width_requests() {
+        let parse = |json: &str| -> SpeculativeArchGroupInput {
+            serde_json::from_str::<SpeculativePredictGroup>(json)
+                .unwrap()
+                .into_arch_group(7, 131_072)
+                .unwrap()
+        };
+        let shorthand = parse(
+            r#"{"prefill_chunk_pairs": [[0, 512]], "decode_count": 3, "average_decode_length": 4096}"#,
+        );
+        let explicit = parse(
+            r#"{"prefill_chunk_pairs": [[0, 512]], "decode_requests": [[4096, 8], [4096, 8], [4096, 8]]}"#,
+        );
+        assert_eq!(shorthand.decode_requests, explicit.decode_requests);
+        assert_eq!(
+            (
+                shorthand.batch_tokens,
+                shorthand.prefill_tokens,
+                shorthand.decode_tokens
+            ),
+            (
+                explicit.batch_tokens,
+                explicit.prefill_tokens,
+                explicit.decode_tokens
+            )
+        );
+        assert_eq!(shorthand.total_kv_len, explicit.total_kv_len);
+        assert_eq!(shorthand.prefill_chunk_pairs, explicit.prefill_chunk_pairs);
+        assert_eq!(shorthand.decode_tokens, 24);
+    }
+
+    #[test]
+    fn speculative_shorthand_rejects_both_forms_and_short_contexts() {
+        let lower = |json: &str| {
+            serde_json::from_str::<SpeculativePredictGroup>(json)
+                .unwrap()
+                .into_arch_group(7, 131_072)
+                .unwrap_err()
+                .to_string()
+        };
+        let both = lower(
+            r#"{"decode_requests": [[4096, 8]], "decode_count": 1, "average_decode_length": 4096}"#,
+        );
+        assert!(both.contains("exactly one"), "got: {both}");
+        let alone = lower(r#"{"average_decode_length": 4096}"#);
+        assert!(alone.contains("requires decode_count"), "got: {alone}");
+        // A verify row of 8 queries needs a context of at least 8.
+        let short = lower(r#"{"decode_count": 1, "average_decode_length": 4}"#);
+        assert!(short.contains("kv_len 4"), "got: {short}");
+        let long = lower(r#"{"decode_count": 1, "average_decode_length": 131073}"#);
+        assert!(long.contains("exceeds max_model_len"), "got: {long}");
     }
 
     #[test]
@@ -955,12 +1069,14 @@ mod tests {
             let group = SpeculativePredictGroup {
                 prefill_chunk_pairs: vec![],
                 decode_requests: vec![pair],
+                ..Default::default()
             };
             assert!(group.into_arch_group(5, 8192).is_err());
         }
         let group = SpeculativePredictGroup {
             prefill_chunk_pairs: vec![[u32::MAX, 1]],
             decode_requests: vec![],
+            ..Default::default()
         };
         assert!(group.into_arch_group(5, 8192).is_err());
     }
@@ -973,6 +1089,7 @@ mod tests {
             let group = SpeculativePredictGroup {
                 prefill_chunk_pairs: vec![],
                 decode_requests: vec![pair],
+                ..Default::default()
             };
             let lowered = group.into_arch_group(5, 8192).unwrap();
             assert_eq!(lowered.decode_tokens, pair[1]);
@@ -982,6 +1099,7 @@ mod tests {
         let full = SpeculativePredictGroup {
             prefill_chunk_pairs: vec![],
             decode_requests: vec![[8192, 6]],
+            ..Default::default()
         };
         assert_eq!(full.into_arch_group(5, 8192).unwrap().decode_tokens, 6);
         // Clipped anywhere else, empty, or wider than the window is refused.
@@ -989,6 +1107,7 @@ mod tests {
             let group = SpeculativePredictGroup {
                 prefill_chunk_pairs: vec![],
                 decode_requests: vec![pair],
+                ..Default::default()
             };
             assert!(group.into_arch_group(5, 8192).is_err(), "{pair:?}");
         }
@@ -1017,6 +1136,7 @@ mod tests {
         let speculative = SpeculativePredictGroup {
             prefill_chunk_pairs: vec![[8000, 193]],
             decode_requests: vec![],
+            ..Default::default()
         };
         assert_eq!(
             speculative
@@ -1089,6 +1209,50 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("average_decode_length"), "got: {err}");
+    }
+
+    /// A huge `decode_count` is refused before it is expanded, in both forms
+    /// and both case shapes; the bound itself is accepted.
+    #[test]
+    fn decode_count_past_the_bound_is_refused_before_expanding() {
+        let err = group(r#"{"decode_count": 4294967295, "average_decode_length": 8}"#)
+            .into_arch_group(u32::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at most 65536"), "got: {err}");
+        let speculative = |count: u32| {
+            serde_json::from_str::<SpeculativePredictGroup>(&format!(
+                r#"{{"decode_count": {count}, "average_decode_length": 64}}"#
+            ))
+            .unwrap()
+            .into_arch_group(5, 8192)
+        };
+        let err = speculative(u32::MAX).unwrap_err().to_string();
+        assert!(err.contains("at most 65536"), "got: {err}");
+        assert_eq!(
+            speculative(MAX_DECODE_REQUESTS)
+                .unwrap()
+                .decode_requests
+                .len(),
+            MAX_DECODE_REQUESTS as usize
+        );
+        let explicit = PredictGroup {
+            prefill_chunk_pairs: vec![],
+            decode_kv_lens: vec![1; MAX_DECODE_REQUESTS as usize + 1],
+            decode_count: None,
+            average_decode_length: None,
+        };
+        assert!(explicit.into_arch_group(u32::MAX).is_err());
+    }
+
+    /// A group's KV sum past u32 is refused, not wrapped.
+    #[test]
+    fn decode_kv_sum_past_u32_is_refused() {
+        let err = group(r#"{"decode_count": 2, "average_decode_length": 4294967295}"#)
+            .into_arch_group(u32::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflows u32"), "got: {err}");
     }
 
     #[test]

@@ -72,13 +72,13 @@
 //! back.
 
 use std::cell::{Ref, RefMut};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use serde::Serialize;
 
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
-use crate::common::Time;
+use crate::common::{IdMap, Time};
 
 use super::kv_accounting::ResumePositions;
 use super::shared_pool::SharedDramPool;
@@ -174,14 +174,14 @@ impl TierBytes {
         bytes.div_ceil(self.per_token.max(1))
     }
 
-    /// A one-GPU layout's bytes: its per-token parts, and the model's own
-    /// bytes (no padding) of its prefix-reusable per-request parts.
+    /// A one-GPU layout's bytes: its shared-pool per-token parts, and the
+    /// model's own bytes (no padding) of its prefix-reusable per-request pool
+    /// parts. A part outside the shared pool is never tiered.
     pub fn of_layout(layout: &KvCacheLayout) -> Self {
         Self {
             per_token: layout.per_token_bytes(),
             state: layout
-                .parts
-                .iter()
+                .pool_parts()
                 .filter(|part| part.prefix_reusable && part.growth == KvGrowth::PerRequest)
                 .map(|part| part.bytes_per_entry)
                 .sum(),
@@ -536,7 +536,7 @@ pub(super) struct Tier {
     pub(super) capacity: u64,
     pub(super) used: u64,
     used_tokens: u64,
-    pub(super) entries: HashMap<u32, TierEntry>,
+    pub(super) entries: IdMap<u32, TierEntry>,
     lru: BTreeMap<u64, u32>,
     earlier_states: u64,
     next_stamp: u64,
@@ -561,7 +561,7 @@ impl Tier {
             capacity: (spec.capacity_gb * 1e9 / per_token) as u64,
             used: 0,
             used_tokens: 0,
-            entries: HashMap::new(),
+            entries: IdMap::default(),
             lru: BTreeMap::new(),
             earlier_states: 0,
             next_stamp: 0,
@@ -1827,6 +1827,17 @@ impl TierChain {
         );
     }
 
+    /// Whether [`Self::staged_charge`] can put a read on DRAM's loading
+    /// queue: DRAM's area is in use (an SSD sits behind it).
+    pub(crate) fn dram_queue_in_use(&self) -> bool {
+        self.loading.is_some_and(|loading| loading.dram.size > 0)
+    }
+
+    /// Whether `tier` holds an entry of `session_id`.
+    pub(crate) fn has_entry(&self, tier: usize, session_id: u32) -> bool {
+        tier < self.tiers.len() && self.tier(self.at(tier)).entries.contains_key(&session_id)
+    }
+
     /// The fastest tier whose entry a prompt sharing `declared` tokens with
     /// it resumes the most of.
     pub(crate) fn lookup(&self, session_id: u32, declared: u64) -> Option<TierHit> {
@@ -3026,10 +3037,29 @@ mod tests {
     fn a_layout_stores_its_per_token_parts_and_its_reusable_states_unpadded() {
         use crate::arch::kv_layout::KvCachePart;
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("mla", 512))
-            .with_part(KvCachePart::compressed("indexer", 4, 132))
-            .with_part(KvCachePart::per_request("kda", 1_000).padded_to(4_096))
-            .with_part(KvCachePart::per_request("tail", 64).not_prefix_reusable());
+            .with_part(KvCachePart::per_token(
+                "mla",
+                512,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                132,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::per_request(
+                    "kda",
+                    1_000,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(4_096),
+            )
+            .with_part(
+                KvCachePart::per_request("tail", 64, crate::arch::kv_layout::KvPrecision::FP8_E4M3)
+                    .not_prefix_reusable(),
+            );
         assert_eq!(
             TierBytes::of_layout(&layout),
             TierBytes {
@@ -3045,8 +3075,16 @@ mod tests {
         // A 1-DSA stage with a 30 B state, then a 2-DSA one with 20 B.
         let stages = [(1, 30), (2, 20)].map(|(layers, state)| {
             KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("mla", layers * 545))
-                .with_part(KvCachePart::per_request("kda", state))
+                .with_part(KvCachePart::per_token(
+                    "mla",
+                    layers * 545,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
+                .with_part(KvCachePart::per_request(
+                    "kda",
+                    state,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                ))
         });
         assert_eq!(
             TierBytes::of_pipeline(&stages, false),

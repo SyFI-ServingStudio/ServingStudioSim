@@ -58,6 +58,13 @@ pub(super) struct Floors {
 }
 
 impl Floors {
+    /// Add routed-expert calls' own work (GPU·s), which the labeler leaves to
+    /// the run: necessary as is, so it adds to both floors unchanged.
+    pub(super) fn add_routed(&mut self, routed_gpu_s: f64) {
+        self.fused += routed_gpu_s;
+        self.segmented += routed_gpu_s;
+    }
+
     fn add_scaled(&mut self, other: Self, scale: f64) {
         self.fused += other.fused * scale;
         self.segmented += other.segmented * scale;
@@ -373,7 +380,7 @@ pub(super) async fn compute_iteration_label(
     Ok(label)
 }
 
-fn saturated_worker_key(pool_tag: &str, worker_id: u16) -> String {
+pub(super) fn saturated_worker_key(pool_tag: &str, worker_id: u16) -> String {
     // `model.work.floors` resolves the model spec from the first slash-delimited
     // component, so this private key remains batchable with ordinary level keys.
     format!("{pool_tag}/__saturated_worker__/{worker_id}")

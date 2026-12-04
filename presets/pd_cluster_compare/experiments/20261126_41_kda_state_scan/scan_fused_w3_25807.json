@@ -1,0 +1,160 @@
+{
+ "W": 3,
+ "H": 64,
+ "per_rank": [
+  {
+   "nccl_ag+baddbmm": 98.16000238060951,
+   "fused BM128 ieee": 52.97600105404854,
+   "fused BM128 ieee err": 0.0,
+   "fused BM128 tf32x3": 42.7360013127327,
+   "fused BM128 tf32x3 err": 0.0,
+   "fused BM128 tf32": 42.81599819660187,
+   "fused BM128 tf32 err": 0.0,
+   "fused BM64 ieee": 44.08000037074089,
+   "fused BM64 ieee err": 0.0,
+   "fused BM64 tf32x3": 54.24000136554241,
+   "fused BM64 tf32x3 err": 0.0,
+   "fused BM64 tf32": 43.28000172972679,
+   "fused BM64 tf32 err": 0.0,
+   "fused BM32 ieee": 44.79999840259552,
+   "fused BM32 ieee err": 0.0,
+   "fused BM32 tf32x3": 43.64800080657005,
+   "fused BM32 tf32x3 err": 0.0,
+   "fused BM32 tf32": 43.855998665094376,
+   "fused BM32 tf32 err": 0.0
+  },
+  {
+   "nccl_ag+baddbmm": 112.88000270724297,
+   "fused BM128 ieee": 357.92000591754913,
+   "fused BM128 ieee err": 0.0,
+   "fused BM128 tf32x3": 103.45599800348282,
+   "fused BM128 tf32x3 err": 0.0,
+   "fused BM128 tf32": 80.400001257658,
+   "fused BM128 tf32 err": 0.0,
+   "fused BM64 ieee": 185.85600703954697,
+   "fused BM64 ieee err": 0.0,
+   "fused BM64 tf32x3": 106.60799965262413,
+   "fused BM64 tf32x3 err": 0.0,
+   "fused BM64 tf32": 80.36800101399422,
+   "fused BM64 tf32 err": 0.0,
+   "fused BM32 ieee": 199.77599382400513,
+   "fused BM32 ieee err": 0.0,
+   "fused BM32 tf32x3": 100.71999952197075,
+   "fused BM32 tf32x3 err": 0.0,
+   "fused BM32 tf32": 101.24799981713295,
+   "fused BM32 tf32 err": 0.0
+  },
+  {
+   "nccl_ag+baddbmm": 127.82400101423264,
+   "fused BM128 ieee": 2200.2240419387817,
+   "fused BM128 ieee err": 2.7833635091808184e-07,
+   "fused BM128 tf32x3": 130.49599528312683,
+   "fused BM128 tf32x3 err": 2.6751630180130786e-07,
+   "fused BM128 tf32": 121.56800180673599,
+   "fused BM128 tf32 err": 0.0005148859667533747,
+   "fused BM64 ieee": 1559.8880052566528,
+   "fused BM64 ieee err": 2.7833635091808184e-07,
+   "fused BM64 tf32x3": 136.63999736309052,
+   "fused BM64 tf32x3 err": 2.6751630180130786e-07,
+   "fused BM64 tf32": 102.20800340175629,
+   "fused BM64 tf32 err": 0.0005148859667533747,
+   "fused BM32 ieee": 1637.4080181121826,
+   "fused BM32 ieee err": 2.7833635091808184e-07,
+   "fused BM32 tf32x3": 130.62399625778198,
+   "fused BM32 tf32x3 err": 2.6751630180130786e-07,
+   "fused BM32 tf32": 126.3199970126152,
+   "fused BM32 tf32 err": 0.0005148859667533747
+  }
+ ],
+ "summary": {
+  "nccl_ag+baddbmm": {
+   "max_rank_us": 127.8,
+   "per_rank_us": [
+    98.2,
+    112.9,
+    127.8
+   ]
+  },
+  "fused BM128 ieee": {
+   "max_rank_us": 2200.2,
+   "per_rank_us": [
+    53.0,
+    357.9,
+    2200.2
+   ]
+  },
+  "fused BM128 ieee err": 2.7833635091808184e-07,
+  "fused BM128 tf32x3": {
+   "max_rank_us": 130.5,
+   "per_rank_us": [
+    42.7,
+    103.5,
+    130.5
+   ]
+  },
+  "fused BM128 tf32x3 err": 2.6751630180130786e-07,
+  "fused BM128 tf32": {
+   "max_rank_us": 121.6,
+   "per_rank_us": [
+    42.8,
+    80.4,
+    121.6
+   ]
+  },
+  "fused BM128 tf32 err": 0.0005148859667533747,
+  "fused BM64 ieee": {
+   "max_rank_us": 1559.9,
+   "per_rank_us": [
+    44.1,
+    185.9,
+    1559.9
+   ]
+  },
+  "fused BM64 ieee err": 2.7833635091808184e-07,
+  "fused BM64 tf32x3": {
+   "max_rank_us": 136.6,
+   "per_rank_us": [
+    54.2,
+    106.6,
+    136.6
+   ]
+  },
+  "fused BM64 tf32x3 err": 2.6751630180130786e-07,
+  "fused BM64 tf32": {
+   "max_rank_us": 102.2,
+   "per_rank_us": [
+    43.3,
+    80.4,
+    102.2
+   ]
+  },
+  "fused BM64 tf32 err": 0.0005148859667533747,
+  "fused BM32 ieee": {
+   "max_rank_us": 1637.4,
+   "per_rank_us": [
+    44.8,
+    199.8,
+    1637.4
+   ]
+  },
+  "fused BM32 ieee err": 2.7833635091808184e-07,
+  "fused BM32 tf32x3": {
+   "max_rank_us": 130.6,
+   "per_rank_us": [
+    43.6,
+    100.7,
+    130.6
+   ]
+  },
+  "fused BM32 tf32x3 err": 2.6751630180130786e-07,
+  "fused BM32 tf32": {
+   "max_rank_us": 126.3,
+   "per_rank_us": [
+    43.9,
+    101.2,
+    126.3
+   ]
+  },
+  "fused BM32 tf32 err": 0.0005148859667533747
+ }
+}

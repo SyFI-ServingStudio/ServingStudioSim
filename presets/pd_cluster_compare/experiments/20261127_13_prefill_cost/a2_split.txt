@@ -1,0 +1,143 @@
+decode model on 113 pure rows: total GPU-ms resid rms 4.78, mean 245.5; coef total: a 55.3 GPU-ms, b 42.91 GPU-us/decode row, g 0.18 GPU-ms/1M kv
+PD P pool: total 26.30 GPU-s/1M prefill tok (stride-16 rows; report 26.3)
+
+== c1024_mbt1024: mixed rows 209687, prefill tok/iter 3839, GPU-ms/iter actual 343.0, decode-only twin 163.6 -> prefill marginal 46.73 GPU-s/1M prefill tok (PD P 26.30)
+   comp           act/iter twin/iter  marg/1M  PD P/1M    diff | work marg/1M idle marg/1M
+   DSA_attn          70.76     29.06    10.86     7.41    3.46 |         7.73         3.13
+   DSA_CP             0.00      0.00     0.00     0.00    0.00 |         0.00         0.00
+   KDA               91.66     40.38    13.36     9.02    4.34 |        10.58         2.78
+   MoE_routed        71.15     38.12     8.60     5.69    2.92 |         7.46         1.14
+   MoE_comm          49.73     19.55     7.86     0.14    7.72 |         7.98        -0.11
+   MoE_router         4.53      4.15     0.10     0.35   -0.25 |         0.13        -0.03
+   MoE_shared        13.71      3.21     2.73     1.51    1.22 |         1.72         1.01
+   DenseFFN           1.95      1.01     0.24     0.26   -0.02 |         0.24        -0.00
+   DFlash2           14.33     12.45     0.49     0.00    0.49 |         0.19         0.30
+   lm_head            3.34      2.79     0.14     0.01    0.14 |         0.03         0.12
+   mHC_norm_other    21.81     12.86     2.33     1.92    0.42 |         2.33         0.00
+   SUM                                  46.73    26.30   20.44 |        38.40         8.34
+   top kernels by |colo marg - PD|  (GPU-s/1M prefill tok; work, no idle)
+     moe.combine_fast_reduce_scatter                         colo    5.86  PD    0.00  diff    5.86   colo act/iter 35.72 GPU-ms
+     moe.dispatch_fast_all_gather                            colo    2.12  PD    0.00  diff    2.12   colo act/iter 14.01 GPU-ms
+     dsa.sparse_mla.decode                                   colo   -1.79  PD    0.00  diff   -1.79   colo act/iter 0.00 GPU-ms
+     moe.routed.fused_moe                                    colo    7.46  PD    5.69  diff    1.78   colo act/iter 62.69 GPU-ms
+     kda.chunk_prefill                                       colo    2.42  PD    1.00  diff    1.42   colo act/iter 9.30 GPU-ms
+     dsa.sparse_mla.prefill                                  colo    3.81  PD    2.41  diff    1.41   colo act/iter 14.64 GPU-ms
+     attn_mhc_sum_post_pre                                   colo    1.29  PD    0.00  diff    1.29   colo act/iter 11.41 GPU-ms
+     attn_mhc_post_pre                                       colo    0.06  PD    0.92  diff   -0.86   colo act/iter 0.62 GPU-ms
+     kda.o_proj                                              colo    1.14  PD    1.70  diff   -0.55   colo act/iter 9.49 GPU-ms
+     dsa.prefill_glue                                        colo    0.64  PD    0.21  diff    0.43   colo act/iter 2.46 GPU-ms
+     dsa.q_b_proj                                            colo    0.00  PD    0.40  diff   -0.40   colo act/iter 0.00 GPU-ms
+     dsa.q_lora_gemm                                         colo    0.39  PD    0.00  diff    0.39   colo act/iter 2.99 GPU-ms
+     dsa.q_absorb_fp8                                        colo    0.31  PD    0.00  diff    0.31   colo act/iter 2.33 GPU-ms
+     kda.gate_b_proj                                         colo    0.29  PD    0.00  diff    0.29   colo act/iter 2.62 GPU-ms
+     kda.short_conv_prefill                                  colo    1.02  PD    0.78  diff    0.24   colo act/iter 3.91 GPU-ms
+     kda.state_gather                                        colo    0.26  PD    0.02  diff    0.24   colo act/iter 0.98 GPU-ms
+     kda.state_scatter                                       colo    0.26  PD    0.02  diff    0.24   colo act/iter 0.98 GPU-ms
+     dsa.indexer.mqa_logits_prefill                          colo    1.66  PD    1.45  diff    0.20   colo act/iter 6.36 GPU-ms
+     dsa.q_absorb                                            colo    0.00  PD    0.20  diff   -0.20   colo act/iter 0.00 GPU-ms
+     dsa.q_fp8_quant                                         colo    0.00  PD    0.15  diff   -0.15   colo act/iter 0.00 GPU-ms
+     dsa.o_proj                                              colo    0.91  PD    1.06  diff   -0.15   colo act/iter 7.03 GPU-ms
+     dsa.indexer.topk_prefill                                colo    0.74  PD    0.61  diff    0.13   colo act/iter 2.85 GPU-ms
+     dsa.fused_qkv_a                                         colo    0.00  PD    0.13  diff   -0.13   colo act/iter 0.00 GPU-ms
+     dsa.hidden_gemm                                         colo    0.13  PD    0.00  diff    0.13   colo act/iter 1.36 GPU-ms
+     kda.f_b_proj                                            colo    0.00  PD    0.12  diff   -0.12   colo act/iter 0.00 GPU-ms
+     kda.g_b_proj                                            colo    0.00  PD    0.12  diff   -0.12   colo act/iter 0.00 GPU-ms
+     dflash2.context_kv.aux_hidden_fc                        colo    0.10  PD    0.00  diff    0.10   colo act/iter 0.76 GPU-ms
+     dsa.hidden_row_split                                    colo    0.10  PD    0.00  diff    0.10   colo act/iter 0.39 GPU-ms
+     dsa.sparse_mla.index_remap                              colo    0.28  PD    0.18  diff    0.10   colo act/iter 1.07 GPU-ms
+     dsa.indexer.prefill_gather                              colo    0.10  PD    0.01  diff    0.10   colo act/iter 0.40 GPU-ms
+     dsa.indexer.wq_b                                        colo    0.00  PD    0.10  diff   -0.10   colo act/iter 0.00 GPU-ms
+     moe.shared_expert.gate_up                               colo    1.04  PD    0.95  diff    0.09   colo act/iter 7.95 GPU-ms
+     moe.shared_expert.down                                  colo    0.58  PD    0.49  diff    0.09   colo act/iter 4.72 GPU-ms
+     dflash2.selector.candidate_topk                         colo   -0.09  PD    0.00  diff   -0.09   colo act/iter 0.00 GPU-ms
+     dsa.indexer.q_fwht_quant                                colo    0.00  PD    0.08  diff   -0.08   colo act/iter 0.00 GPU-ms
+     kda.in_proj                                             colo    4.88  PD    4.96  diff   -0.08   colo act/iter 31.27 GPU-ms
+     dsa.indexer.head_weights                                colo    0.00  PD    0.07  diff   -0.07   colo act/iter 0.00 GPU-ms
+     moe.dispatch_quant                                      colo    0.07  PD    0.00  diff    0.07   colo act/iter 0.96 GPU-ms
+     dflash2.layer.ffn.gate_up_proj                          colo    0.06  PD    0.00  diff    0.06   colo act/iter 2.22 GPU-ms
+     dsa.q_lora_epilogue                                     colo    0.05  PD    0.00  diff    0.05   colo act/iter 0.90 GPU-ms
+
+== c1024_mbt2048: mixed rows 126534, prefill tok/iter 7554, GPU-ms/iter actual 568.6, decode-only twin 262.8 -> prefill marginal 40.48 GPU-s/1M prefill tok (PD P 26.30)
+   comp           act/iter twin/iter  marg/1M  PD P/1M    diff | work marg/1M idle marg/1M
+   DSA_attn         124.39     45.95    10.38     7.41    2.98 |         6.99         3.39
+   DSA_CP             0.00      0.00     0.00     0.00    0.00 |         0.00         0.00
+   KDA              156.81     70.95    11.37     9.02    2.35 |         9.51         1.86
+   MoE_routed       105.32     54.82     6.69     5.69    1.00 |         6.02         0.66
+   MoE_comm          90.36     33.88     7.48     0.14    7.33 |         7.50        -0.02
+   MoE_router         5.19      4.31     0.12     0.35   -0.23 |         0.12        -0.01
+   MoE_shared        22.52      8.44     1.86     1.51    0.35 |         1.66         0.21
+   DenseFFN           3.14      1.50     0.22     0.26   -0.05 |         0.22         0.00
+   DFlash2           22.14     20.78     0.18     0.00    0.18 |         0.09         0.09
+   lm_head            5.00      4.62     0.05     0.01    0.04 |         0.00         0.05
+   mHC_norm_other    33.75     17.55     2.14     1.92    0.23 |         2.14         0.00
+   SUM                                  40.48    26.30   14.19 |        34.26         6.23
+   top kernels by |colo marg - PD|  (GPU-s/1M prefill tok; work, no idle)
+     moe.combine_fast_reduce_scatter                         colo    5.57  PD    0.00  diff    5.57   colo act/iter 66.04 GPU-ms
+     moe.dispatch_fast_all_gather                            colo    1.93  PD    0.00  diff    1.93   colo act/iter 24.32 GPU-ms
+     dsa.sparse_mla.decode                                   colo   -1.60  PD    0.00  diff   -1.60   colo act/iter 0.68 GPU-ms
+     dsa.sparse_mla.prefill                                  colo    3.59  PD    2.41  diff    1.18   colo act/iter 27.12 GPU-ms
+     attn_mhc_sum_post_pre                                   colo    1.15  PD    0.00  diff    1.15   colo act/iter 17.15 GPU-ms
+     kda.chunk_prefill                                       colo    1.93  PD    1.00  diff    0.93   colo act/iter 14.59 GPU-ms
+     attn_mhc_post_pre                                       colo    0.06  PD    0.92  diff   -0.87   colo act/iter 0.99 GPU-ms
+     kda.in_proj                                             colo    4.40  PD    4.96  diff   -0.57   colo act/iter 57.12 GPU-ms
+     dsa.q_lora_gemm                                         colo    0.42  PD    0.00  diff    0.42   colo act/iter 5.43 GPU-ms
+     dsa.q_b_proj                                            colo    0.00  PD    0.40  diff   -0.40   colo act/iter 0.00 GPU-ms
+     moe.routed.fused_moe                                    colo    6.02  PD    5.69  diff    0.34   colo act/iter 92.88 GPU-ms
+     dsa.q_absorb_fp8                                        colo    0.31  PD    0.00  diff    0.31   colo act/iter 4.10 GPU-ms
+     dsa.q_absorb                                            colo    0.00  PD    0.20  diff   -0.20   colo act/iter 0.00 GPU-ms
+     kda.gate_b_proj                                         colo    0.20  PD    0.00  diff    0.20   colo act/iter 3.37 GPU-ms
+     dsa.q_fp8_quant                                         colo    0.00  PD    0.15  diff   -0.15   colo act/iter 0.00 GPU-ms
+     dsa.hidden_gemm                                         colo    0.14  PD    0.00  diff    0.14   colo act/iter 2.20 GPU-ms
+     dsa.prefill_glue                                        colo    0.35  PD    0.21  diff    0.14   colo act/iter 2.63 GPU-ms
+     dsa.fused_qkv_a                                         colo    0.00  PD    0.13  diff   -0.13   colo act/iter 0.00 GPU-ms
+     kda.o_proj                                              colo    1.57  PD    1.70  diff   -0.13   colo act/iter 19.06 GPU-ms
+     moe.shared_expert.gate_up                               colo    1.07  PD    0.95  diff    0.12   colo act/iter 13.63 GPU-ms
+     kda.f_b_proj                                            colo    0.00  PD    0.12  diff   -0.12   colo act/iter 0.00 GPU-ms
+     kda.g_b_proj                                            colo    0.00  PD    0.12  diff   -0.12   colo act/iter 0.00 GPU-ms
+     dflash2.selector.candidate_topk                         colo   -0.12  PD    0.00  diff   -0.12   colo act/iter 0.13 GPU-ms
+     dflash2.context_kv.aux_hidden_fc                        colo    0.11  PD    0.00  diff    0.11   colo act/iter 1.41 GPU-ms
+     kda.state_gather                                        colo    0.12  PD    0.02  diff    0.11   colo act/iter 0.94 GPU-ms
+     kda.state_scatter                                       colo    0.12  PD    0.02  diff    0.11   colo act/iter 0.94 GPU-ms
+     kda.short_conv_prefill                                  colo    0.88  PD    0.78  diff    0.11   colo act/iter 6.68 GPU-ms
+     dsa.indexer.wq_b                                        colo    0.00  PD    0.10  diff   -0.10   colo act/iter 0.00 GPU-ms
+     dsa.q_lora_epilogue                                     colo    0.09  PD    0.00  diff    0.09   colo act/iter 1.45 GPU-ms
+     dsa.indexer.q_fwht_quant                                colo    0.00  PD    0.08  diff   -0.08   colo act/iter 0.00 GPU-ms
+     dsa.indexer.head_weights                                colo    0.00  PD    0.07  diff   -0.07   colo act/iter 0.00 GPU-ms
+     ffn_mhc_post_pre                                        colo    0.88  PD    0.95  diff   -0.07   colo act/iter 14.85 GPU-ms
+     dsa.indexer.mqa_logits_prefill                          colo    1.39  PD    1.45  diff   -0.06   colo act/iter 10.52 GPU-ms
+     moe.dispatch_quant                                      colo    0.06  PD    0.00  diff    0.06   colo act/iter 1.25 GPU-ms
+     dsa.hidden_row_split                                    colo    0.06  PD    0.00  diff    0.06   colo act/iter 0.44 GPU-ms
+     dflash2.context_kv.fused_kv_proj                        colo    0.06  PD    0.00  diff    0.06   colo act/iter 0.72 GPU-ms
+     dsa.sparse_mla.index_remap                              colo    0.22  PD    0.18  diff    0.05   colo act/iter 1.69 GPU-ms
+     dsa.indexer.prefill_gather                              colo    0.05  PD    0.01  diff    0.04   colo act/iter 0.37 GPU-ms
+     moe.router.gate                                         colo    0.05  PD    0.09  diff   -0.04   colo act/iter 3.15 GPU-ms
+     dflash2.selector.candidate_topk_small_rows              colo    0.04  PD    0.00  diff    0.04   colo act/iter 0.56 GPU-ms
+
+== c1024_mbt8192: mixed rows 3194, prefill tok/iter 9728, GPU-ms/iter actual 1407.7, decode-only twin 313.4 -> prefill marginal 112.49 GPU-s/1M prefill tok (PD P 26.30)
+   comp           act/iter twin/iter  marg/1M  PD P/1M    diff | work marg/1M idle marg/1M
+   DSA_attn         347.48     53.40    30.23     7.41   22.82 |         6.96        23.27
+   DSA_CP             0.00      0.00     0.00     0.00    0.00 |         0.00         0.00
+   KDA              475.68     86.35    40.02     9.02   31.00 |         9.37        30.65
+   MoE_routed       119.11     63.40     5.73     5.69    0.04 |         5.10         0.63
+   MoE_comm         226.43     41.59    19.00     0.14   18.86 |        19.00         0.00
+   MoE_router        10.41      4.36     0.62     0.35    0.27 |         0.15         0.48
+   MoE_shared        73.93     11.87     6.38     1.51    4.87 |         1.48         4.90
+   DenseFFN          10.93      1.72     0.95     0.26    0.68 |         0.22         0.73
+   DFlash2           32.29     24.90     0.76     0.00    0.76 |         0.21         0.55
+   lm_head            5.48      5.71    -0.02     0.01   -0.03 |         0.00        -0.03
+   mHC_norm_other   106.01     20.10     8.83     1.92    6.92 |         2.01         6.82
+   SUM                                 112.49    26.30   86.20 |        44.50        68.00
+   top kernels by |colo marg - PD|  (GPU-s/1M prefill tok; work, no idle)
+     moe.combine_fast_reduce_scatter                         colo   14.23  PD    0.00  diff   14.23   colo act/iter 168.20 GPU-ms
+     moe.dispatch_fast_all_gather                            colo    4.77  PD    0.00  diff    4.77   colo act/iter 58.22 GPU-ms
+     attn_mhc_sum_post_pre                                   colo    1.00  PD    0.00  diff    1.00   colo act/iter 19.75 GPU-ms
+     attn_mhc_post_pre                                       colo    0.06  PD    0.92  diff   -0.86   colo act/iter 1.19 GPU-ms
+     dsa.sparse_mla.decode                                   colo   -0.65  PD    0.00  diff   -0.65   colo act/iter 9.49 GPU-ms
+     kda.chunk_prefill                                       colo    1.60  PD    1.00  diff    0.60   colo act/iter 15.57 GPU-ms
+     moe.routed.fused_moe                                    colo    5.10  PD    5.69  diff   -0.59   colo act/iter 104.71 GPU-ms
+     dsa.q_lora_gemm                                         colo    0.46  PD    0.00  diff    0.46   colo act/iter 7.19 GPU-ms
+     dsa.sparse_mla.prefill                                  colo    2.86  PD    2.41  diff    0.45   colo act/iter 27.85 GPU-ms
+     dsa.q_b_proj                                            colo    0.00  PD    0.40  diff   -0.40   colo act/iter 0.00 GPU-ms
+     dsa.q_absorb_fp8                                        colo    0.32  PD    0.00  diff    0.32   colo act/iter 5.24 GPU-ms
+     kda.in_proj                                             colo    4.75  PD    4.96  diff   -0.21   colo act/iter 74.51 GPU-ms
+     kda.gate_b_proj                                         colo    0.21  PD    0.00  diff    0.21   colo act/iter 4.33 GPU-ms

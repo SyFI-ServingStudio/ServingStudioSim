@@ -120,7 +120,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::common::{RequestId, Time, WorkerId};
+use crate::common::{IdMap, RequestId, Time, WorkerId};
 use crate::worker::config::PdRelease;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{HandBack, HandoffKv, StageHandoffBytes, WritebackRoom};
@@ -187,7 +187,7 @@ struct PdWriteback {
     cluster: SharedGpuCluster,
     /// Each handed-off session request's round and the partition that
     /// prefilled it, until its write-back starts.
-    rounds: HashMap<RequestId, (HandBack, PartitionId)>,
+    rounds: IdMap<RequestId, (HandBack, PartitionId)>,
     /// Each session's latest handed-off request: only its write-back is the
     /// session's current context.
     latest: HashMap<u32, RequestId>,
@@ -196,7 +196,7 @@ struct PdWriteback {
     waiting: VecDeque<(DecodeWriteback, bool)>,
     /// Started write-backs: the decode worker to acknowledge, the session,
     /// and the context's tokens.
-    in_flight: HashMap<RequestId, (WorkerId, u32, u64)>,
+    in_flight: IdMap<RequestId, (WorkerId, u32, u64)>,
     landing: Landing,
     /// Send only the tokens this head does not still hold
     /// (`writeback_payload: delta`; module docs).
@@ -268,10 +268,10 @@ impl PdHandoff {
     pub(crate) fn with_writeback(mut self, cluster: SharedGpuCluster) -> Self {
         self.writeback = Some(PdWriteback {
             cluster,
-            rounds: HashMap::new(),
+            rounds: IdMap::default(),
             latest: HashMap::new(),
             waiting: VecDeque::new(),
-            in_flight: HashMap::new(),
+            in_flight: IdMap::default(),
             landing: Landing::Hbm,
             delta: false,
         });

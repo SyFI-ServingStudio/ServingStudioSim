@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use super::fold::RoutedWork;
 use super::levels::BaseRungs;
-use super::{ms_to_s, under_accounted_difference};
+use super::{ms_to_s, under_accounted_difference, FOLD_RUNGS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AggregateLevel {
@@ -71,7 +72,6 @@ pub(super) struct LadderRungs {
     pub(super) busy: f64,
     pub(super) balanced: f64,
     pub(super) per_config_best: f64,
-    pub(super) ignore_network: f64,
     pub(super) sustained_limit: f64,
     pub(super) achievable_limit: f64,
     pub(super) hardware_limit: f64,
@@ -86,7 +86,6 @@ impl LadderRungs {
             busy: ms_to_s(rungs.busy),
             balanced: ms_to_s(rungs.balanced),
             per_config_best: ms_to_s(rungs.per_config_best),
-            ignore_network: ms_to_s(rungs.ignore_network),
             sustained_limit: ms_to_s(rungs.sustained_limit),
             achievable_limit: ms_to_s(rungs.achievable_limit),
             hardware_limit: ms_to_s(rungs.hardware_limit),
@@ -100,7 +99,6 @@ impl LadderRungs {
         self.busy += other.busy;
         self.balanced += other.balanced;
         self.per_config_best += other.per_config_best;
-        self.ignore_network += other.ignore_network;
         self.sustained_limit += other.sustained_limit;
         self.achievable_limit += other.achievable_limit;
         self.hardware_limit += other.hardware_limit;
@@ -112,7 +110,6 @@ impl LadderRungs {
             "busy": self.busy,
             "balanced": self.balanced,
             "per_config_best": self.per_config_best,
-            "ignore_network": self.ignore_network,
             "sustained_limit": self.sustained_limit,
             "achievable_limit": self.achievable_limit,
             "hardware_limit": self.hardware_limit,
@@ -166,32 +163,39 @@ impl SpecialChunks {
 pub(super) struct KernelRungs {
     pub(super) balanced: f64,
     pub(super) per_config_best: f64,
-    pub(super) ignore_network: f64,
     pub(super) sustained_limit: f64,
     pub(super) achievable_limit: f64,
     pub(super) hardware_limit: f64,
+    /// The routed-expert share of `hardware_limit`, necessary as is
+    /// ([`RoutedWork`]); zero for every other location.
+    pub(super) routed: RoutedWork,
 }
 
 impl KernelRungs {
-    /// `[R2, R3, R4, R4a, R4b, R5]` in GPU·ms, the fold's per-location order.
-    pub(super) fn from_gpu_ms(rungs: [f64; 6]) -> Self {
+    pub(super) fn with_routed(mut self, routed: RoutedWork) -> Self {
+        self.routed = routed;
+        self
+    }
+
+    /// `[R2, R3, R4a, R4b, R5]` in GPU·ms, the fold's per-location order.
+    pub(super) fn from_gpu_ms(rungs: [f64; FOLD_RUNGS]) -> Self {
         Self {
             balanced: ms_to_s(rungs[0]),
             per_config_best: ms_to_s(rungs[1]),
-            ignore_network: ms_to_s(rungs[2]),
-            sustained_limit: ms_to_s(rungs[3]),
-            achievable_limit: ms_to_s(rungs[4]),
-            hardware_limit: ms_to_s(rungs[5]),
+            sustained_limit: ms_to_s(rungs[2]),
+            achievable_limit: ms_to_s(rungs[3]),
+            hardware_limit: ms_to_s(rungs[4]),
+            routed: RoutedWork::default(),
         }
     }
 
     fn add_assign(&mut self, other: Self) {
         self.balanced += other.balanced;
         self.per_config_best += other.per_config_best;
-        self.ignore_network += other.ignore_network;
         self.sustained_limit += other.sustained_limit;
         self.achievable_limit += other.achievable_limit;
         self.hardware_limit += other.hardware_limit;
+        self.routed.add_assign(other.routed);
     }
 }
 
@@ -207,6 +211,8 @@ pub(super) struct KernelNecessaryWork {
     pub(super) compute_gpu_s: f64,
     pub(super) memory_gpu_s: f64,
     roofline_gpu_s: f64,
+    /// The part that is routed-expert calls' own work ([`Self::add_routed`]).
+    routed_gpu_s: f64,
     pub(super) wall_s: Option<f64>,
 }
 
@@ -256,6 +262,7 @@ impl KernelNecessaryWork {
             compute_gpu_s,
             memory_gpu_s,
             roofline_gpu_s,
+            routed_gpu_s: 0.0,
             wall_s: Some(roofline_gpu_s / gpu_count.max(1.0)),
         }
     }
@@ -277,6 +284,7 @@ impl KernelNecessaryWork {
         self.compute_gpu_s *= factor;
         self.memory_gpu_s *= factor;
         self.roofline_gpu_s *= factor;
+        self.routed_gpu_s *= factor;
         self.wall_s = self.wall_s.map(|wall_s| wall_s * factor);
     }
 
@@ -286,6 +294,7 @@ impl KernelNecessaryWork {
         self.min_bytes += other.min_bytes;
         self.compute_gpu_s += other.compute_gpu_s;
         self.memory_gpu_s += other.memory_gpu_s;
+        self.routed_gpu_s += other.routed_gpu_s;
         self.roofline_gpu_s = match policy {
             NecessaryWorkPolicy::BatchLocked => self.roofline_gpu_s + other.roofline_gpu_s,
             NecessaryWorkPolicy::Saturated { .. } => self.compute_gpu_s.max(self.memory_gpu_s),
@@ -293,6 +302,15 @@ impl KernelNecessaryWork {
         // Wall time is not additive across parallel workers. Aggregate ladders
         // intentionally publish only GPU seconds.
         self.wall_s = None;
+    }
+
+    /// Add a routed-expert call's work, necessary as is: it adds to the
+    /// location's roofline and to the resource it divides by.
+    pub(super) fn add_routed(&mut self, routed: RoutedWork) {
+        self.compute_gpu_s += routed.compute;
+        self.memory_gpu_s += routed.memory;
+        self.roofline_gpu_s += routed.total();
+        self.routed_gpu_s += routed.total();
     }
 
     pub(super) fn set_worker_wall_time(&mut self, gpu_count: f64) {
@@ -310,6 +328,7 @@ impl KernelNecessaryWork {
             "compute_gpu_s": self.compute_gpu_s,
             "memory_gpu_s": self.memory_gpu_s,
             "necessary_gpu_s": necessary_gpu_s,
+            "routed_expert_gpu_s": self.routed_gpu_s,
             "redundant_gpu_s": (hardware_limit_gpu_s - necessary_gpu_s).max(0.0),
             "under_accounted_gpu_s": under_accounted_gpu_s,
             "under_accounted_raw_gpu_s": under_accounted_raw_gpu_s,
@@ -341,7 +360,6 @@ impl KernelContribution {
         let mut rung_value = json!({
             "balanced": self.rungs.balanced,
             "per_config_best": self.rungs.per_config_best,
-            "ignore_network": self.rungs.ignore_network,
             "sustained_limit": self.rungs.sustained_limit,
             "achievable_limit": self.rungs.achievable_limit,
             "hardware_limit": self.rungs.hardware_limit,
@@ -399,6 +417,15 @@ impl KernelLadder {
             } => Some((pool_tag, *worker_id)),
             LadderScope::Aggregate { .. } => None,
         }
+    }
+
+    /// Σ the routed-expert work of this ladder's locations (GPU·s): what the
+    /// model.work floors leave to the run ([`RoutedWork`]).
+    pub(super) fn routed_gpu_s(&self) -> f64 {
+        self.kernels
+            .iter()
+            .map(|kernel| kernel.rungs.routed.total())
+            .sum()
     }
 
     pub(super) fn has_necessary_work(&self) -> bool {
@@ -638,14 +665,6 @@ impl KernelLadder {
                 self.rungs.per_config_best,
             ),
             (
-                "ignore_network",
-                self.kernels
-                    .iter()
-                    .map(|kernel| kernel.rungs.ignore_network)
-                    .sum::<f64>(),
-                self.rungs.ignore_network,
-            ),
-            (
                 "sustained_limit",
                 self.kernels
                     .iter()
@@ -737,10 +756,10 @@ mod tests {
             rungs: KernelRungs {
                 balanced,
                 per_config_best: balanced,
-                ignore_network: balanced,
                 sustained_limit: balanced,
                 achievable_limit: balanced,
                 hardware_limit: balanced,
+                routed: RoutedWork::default(),
             },
             necessary_work: Some(KernelNecessaryWork {
                 semantics: BTreeSet::from([name.to_string()]),
@@ -749,6 +768,7 @@ mod tests {
                 compute_gpu_s,
                 memory_gpu_s,
                 roofline_gpu_s: compute_gpu_s.max(memory_gpu_s),
+                routed_gpu_s: 0.0,
                 wall_s: Some(compute_gpu_s.max(memory_gpu_s)),
             }),
         }
@@ -770,7 +790,6 @@ mod tests {
                 busy: balanced,
                 balanced,
                 per_config_best: balanced,
-                ignore_network: balanced,
                 sustained_limit: balanced,
                 achievable_limit: balanced,
                 hardware_limit: balanced,

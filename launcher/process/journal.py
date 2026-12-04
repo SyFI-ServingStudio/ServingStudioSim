@@ -3,6 +3,14 @@
 The journal explains what the launcher was waiting for or validating after a
 crash.  Writes use replace-on-the-same-filesystem so readers never observe a
 partial JSON document.
+
+Writes are not fsync'd. A launcher that crashes or is killed leaves every
+completed write in the page cache, which is what the journal is for; only a
+host crash can lose its latest states, and resume decisions read the
+`.complete` marker (fsync'd, `markers.py`), not the journal. On a spinning disk
+under a sweep's output an fsync took 0.5-3 s, and a run writes ~10 journal
+updates: with an fsync each, launching and reaping runs, not simulating them,
+set a sweep's pace (20261129_22_launcher_sched).
 """
 
 from __future__ import annotations
@@ -217,8 +225,6 @@ class RunJournal:
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(payload, stream, indent=2)
                 stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
             os.replace(temporary_path, path)
         finally:
             temporary_path.unlink(missing_ok=True)

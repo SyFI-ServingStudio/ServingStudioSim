@@ -22,6 +22,10 @@ pub(crate) struct BackendCache {
     /// Whether past-the-top lookups take [`Self::eval_last_segment`] instead of
     /// the cache's own off-grid form (see [`extends_last_segment`]).
     extend_last_segment: bool,
+    /// [`PeakRates::network_bytes_per_flop`] and `network_bytes_per_byte`,
+    /// read from the raw samples, because the fitted cells keep only FLOPs and
+    /// HBM bytes.
+    network_ratios: (f64, f64),
 }
 
 /// Cache kinds whose own off-grid answer can hold the edge value on a token /
@@ -81,6 +85,7 @@ impl BackendCache {
                 bounds,
                 last_segments,
                 extend_last_segment: extends_last_segment(cache_kind),
+                network_ratios: network_ratios(samples),
             },
             warnings,
         ))
@@ -108,20 +113,27 @@ impl BackendCache {
             .all(|(&x, &(lo, hi))| (lo..=hi).contains(&x))
     }
 
+    /// The answer past the grid that is the nearest grid point's: clamp
+    /// `sweep` into the grid and read that point. Flagged `EXTRAPOLATED`.
+    pub(crate) fn eval_at_edge(&self, sweep: &[f64]) -> LeafMetrics {
+        let clamped = self.clamp(sweep);
+        let mut edge = self.cache.eval(&clamped);
+        edge.coverage |= CoverageFlags::EXTRAPOLATED;
+        edge
+    }
+
     /// The answer past the grid that holds the nearest grid point's bandwidth:
     /// clamp `sweep` into the grid, read that point, and scale all its metrics
     /// by the input's logical `bytes` over the point's own, so the input runs
     /// at the edge's bandwidth. Flagged `EXTRAPOLATED`. Falls back to the
     /// cache's own extrapolation when the edge reports no bytes.
     pub(crate) fn eval_at_edge_bandwidth(&self, sweep: &[f64], bytes: f64) -> LeafMetrics {
-        let clamped = self.clamp(sweep);
-        let mut edge = self.cache.eval(&clamped);
+        let mut edge = self.eval_at_edge(sweep);
         let edge_bytes = f64::from(edge.m.bytes);
         if !(edge_bytes > 0.0 && edge_bytes.is_finite() && bytes.is_finite() && bytes >= 0.0) {
             return self.eval(sweep);
         }
         edge.m.scale((bytes / edge_bytes) as f32);
-        edge.coverage |= CoverageFlags::EXTRAPOLATED;
         edge
     }
 
@@ -201,7 +213,38 @@ impl BackendCache {
     /// Peak achieved rates over this backend's fitted grid — see
     /// [`Cache::peak_rates`]. `Kernel::peak_rates` merges these across backends.
     pub(crate) fn peak_rates(&self) -> PeakRates {
-        self.cache.peak_rates()
+        PeakRates {
+            network_bytes_per_flop: self.network_ratios.0,
+            network_bytes_per_byte: self.network_ratios.1,
+            ..self.cache.peak_rates()
+        }
+    }
+}
+
+/// `(Σ network bytes / Σ FLOPs, Σ network bytes / Σ HBM bytes)` over the
+/// finite samples that carry network bytes beside local work: only a kind that
+/// fuses communication into compute does (a collective has no FLOPs or HBM
+/// rate, a local kernel no bus bandwidth). Its network bytes scale with its
+/// work (a fused GEMM's gathered or scattered rows, a MoE layer's routed rows,
+/// a fused norm's tokens), so one ratio per config carries them through the
+/// cache: per FLOP when the kind does FLOPs, else per HBM byte.
+fn network_ratios(samples: &[KernelMetrics]) -> (f64, f64) {
+    let (mut network_bytes, mut flops, mut hbm_bytes) = (0.0, 0.0, 0.0);
+    for sample in samples.iter().filter(|sample| sample.is_finite()) {
+        let sample_network = sample.network_bytes();
+        if sample_network <= 0.0 || sample.memory_bandwidth_gbps.is_none() {
+            continue;
+        }
+        network_bytes += sample_network;
+        flops += sample.flops() as f64;
+        hbm_bytes += sample.bytes() as f64;
+    }
+    if flops > 0.0 {
+        (network_bytes / flops, 0.0)
+    } else if hbm_bytes > 0.0 {
+        (0.0, network_bytes / hbm_bytes)
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -222,6 +265,35 @@ mod tests {
             busbw_gbps: None,
             energy_j: 1.0,
         }
+    }
+
+    #[test]
+    fn fused_samples_carry_network_bytes_per_flop_or_per_byte() {
+        // A fused GEMM row: 1 TFLOP/s, 2 GB/s HBM, 0.5 GB/s on the wire.
+        let fused = |tflops: f64| KernelMetrics {
+            busbw_gbps: Some(0.5),
+            tflops: Some(tflops),
+            ..sample(2.0)
+        };
+        let close = |(a, b): (f64, f64), (x, y): (f64, f64)| {
+            assert!((a - x).abs() <= 1e-12 * x.abs().max(1e-12), "{a} != {x}");
+            assert!((b - y).abs() <= 1e-12 * y.abs().max(1e-12), "{b} != {y}");
+        };
+        close(
+            super::network_ratios(&[fused(1.0), fused(1.0)]),
+            (0.5e9 / 1e12, 0.0),
+        );
+        // Without FLOPs the ratio is per HBM byte.
+        close(super::network_ratios(&[fused(0.0)]), (0.0, 0.25));
+        // A local kernel or a collective carries none.
+        assert_eq!(super::network_ratios(&[sample(2.0)]), (0.0, 0.0));
+        let collective = KernelMetrics {
+            busbw_gbps: Some(0.5),
+            tflops: None,
+            memory_bandwidth_gbps: None,
+            ..sample(2.0)
+        };
+        assert_eq!(super::network_ratios(&[collective]), (0.0, 0.0));
     }
 
     #[test]

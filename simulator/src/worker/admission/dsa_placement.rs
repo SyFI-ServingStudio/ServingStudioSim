@@ -316,7 +316,7 @@ mod tests {
             KvAccounting::tokens_for_test(capacity),
             None,
         )
-        .with_dsa_cp_copy(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1)), 0.0)
+        .with_dsa_cp_copy(&KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3)), 0.0)
     }
 
     fn candidate(request: RequestId, prompt: u32) -> AdmissionCandidate {

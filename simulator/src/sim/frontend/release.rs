@@ -20,7 +20,7 @@ use anyhow::{bail, Result};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use super::dependency::ReleaseDependencies;
+use super::graph::{ReleaseGraph, Releases};
 use super::{InputFileSchema, ReleaseMetadata, TraceTag};
 use crate::common::{RequestId, Time};
 
@@ -192,7 +192,7 @@ impl ActiveUnits {
         &mut self,
         release: &ReleaseMetadata,
         has_predecessor: bool,
-        trees: Option<&ReleaseDependencies>,
+        trees: Option<&ReleaseGraph>,
     ) {
         let Self::Sessions {
             open_sessions,
@@ -223,7 +223,7 @@ impl ActiveUnits {
         &mut self,
         release: &ReleaseMetadata,
         has_successor: bool,
-        trees: Option<&ReleaseDependencies>,
+        trees: Option<&ReleaseGraph>,
     ) {
         let Self::Sessions {
             open_sessions,
@@ -267,30 +267,36 @@ impl ActiveUnits {
 }
 
 /// Runtime state of the `dependency` tag's edges.
-#[derive(Debug)]
+///
+/// The edges themselves are the trace's [`ReleaseGraph`]; this holds only
+/// what the run changed, for the rows it touched, so it stays as small as the
+/// set of rows in flight rather than the trace.
+#[derive(Debug, Default)]
 struct DependencyGate {
-    edges: ReleaseDependencies,
-    /// Rows with `depends_on` rows not yet completed, and how many.
+    /// `depends_on` rows not yet completed, for every row one of whose
+    /// dependencies has completed and that has not been released since. A row
+    /// absent here waits on all of its [`ReleaseGraph::depends_on_count`].
     unmet: HashMap<u32, u32>,
     /// Rows otherwise due that wait only for their `depends_on` rows.
     parked: HashSet<u32>,
 }
 
 impl DependencyGate {
-    fn new(edges: ReleaseDependencies) -> Self {
-        Self {
-            unmet: edges.depends_on_count.clone(),
-            parked: HashSet::new(),
-            edges,
-        }
+    fn unmet(&self, graph: &ReleaseGraph, index: u32) -> u32 {
+        self.unmet
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| graph.depends_on_count(index as usize))
     }
 
-    /// Hold `index` back if some row it depends on has not completed.
-    fn park_if_blocked(&mut self, index: u32) -> bool {
-        if self.unmet.contains_key(&index) {
+    /// Hold `index` back if some row it depends on has not completed. A row
+    /// let through is released, so its entry is no longer needed.
+    fn park_if_blocked(&mut self, graph: &ReleaseGraph, index: u32) -> bool {
+        if self.unmet(graph, index) > 0 {
             self.parked.insert(index);
             return true;
         }
+        self.unmet.remove(&index);
         false
     }
 
@@ -299,31 +305,22 @@ impl DependencyGate {
     /// Returns how many sessions it spawned.
     fn on_completion(
         &mut self,
+        graph: &ReleaseGraph,
         finished: u32,
         now: Time,
         ready: &mut BinaryHeap<Reverse<(Time, u32)>>,
     ) -> u32 {
         let mut spawned = 0;
-        if let Some(children) = self.edges.spawns.get(&finished) {
-            for &child in children {
-                let (_, wait) = self.edges.spawn[&child];
-                ready.push(Reverse((now + wait, child)));
-                spawned += 1;
-            }
+        for (child, wait) in graph.spawns(finished as usize) {
+            ready.push(Reverse((now + wait, child)));
+            spawned += 1;
         }
-        if let Some(dependents) = self.edges.dependents.get(&finished) {
-            for &dependent in dependents {
-                let unmet = self
-                    .unmet
-                    .get_mut(&dependent)
-                    .expect("a dependent has an unmet count until released");
-                *unmet -= 1;
-                if *unmet == 0 {
-                    self.unmet.remove(&dependent);
-                    if self.parked.remove(&dependent) {
-                        ready.push(Reverse((now, dependent)));
-                    }
-                }
+        for dependent in graph.dependents(finished as usize) {
+            let unmet = self.unmet(graph, dependent);
+            assert!(unmet > 0, "a dependent has an unmet count until released");
+            self.unmet.insert(dependent, unmet - 1);
+            if unmet == 1 && self.parked.remove(&dependent) {
+                ready.push(Reverse((now, dependent)));
             }
         }
         spawned
@@ -346,11 +343,12 @@ enum SessionDependencyState {
     /// as a floor.
     ///
     Chained {
-        /// `successor[i]` = the next round of the same session, if any.
-        successor: Vec<Option<u32>>,
-        /// `true` where a row is a later round: it enters through `ready`, not
-        /// through the head cursor, so the cursor scan skips it.
-        has_predecessor: Vec<bool>,
+        /// Next round of each session ([`ReleaseGraph::successor`]) and which
+        /// rows are later rounds or spawned heads
+        /// ([`ReleaseGraph::has_predecessor`]): those enter through `ready`,
+        /// not through the head cursor, so the cursor scan skips them. With the
+        /// `dependency` tag also the cross-session edges.
+        graph: ReleaseGraph,
         /// Next head candidate, in trace order.
         cursor: usize,
         /// Successors unlocked by a completion, keyed by the instant their
@@ -359,7 +357,7 @@ enum SessionDependencyState {
         /// short one unlocked later. Spawned session heads and rows released by
         /// their last dependency enter here too.
         ready: BinaryHeap<Reverse<(Time, u32)>>,
-        /// Cross-session edges of the `dependency` tag; `None` without it.
+        /// Run state of the `dependency` tag's edges; `None` without them.
         gate: Option<DependencyGate>,
     },
 }
@@ -369,38 +367,26 @@ impl ReplayScheduler {
         arrival: ArrivalSchedule,
         capacity: CapacityLimit,
         dependency: SessionDependency,
-        releases: &[ReleaseMetadata],
-        edges: Option<ReleaseDependencies>,
+        graph: ReleaseGraph,
     ) -> Self {
         let (dependency, active) = match dependency {
             SessionDependency::Independent => (
                 SessionDependencyState::Independent { cursor: 0 },
                 ActiveUnits::Requests,
             ),
-            SessionDependency::Chained => {
-                let (successor, mut has_predecessor) = build_chains(releases);
-                if let Some(edges) = &edges {
-                    // A spawned head enters through `ready` when its spawner
-                    // completes, never through the head cursor.
-                    for &child in edges.spawn.keys() {
-                        has_predecessor[child as usize] = true;
-                    }
-                }
-                (
-                    SessionDependencyState::Chained {
-                        successor,
-                        has_predecessor,
-                        cursor: 0,
-                        ready: BinaryHeap::new(),
-                        gate: edges.map(DependencyGate::new),
-                    },
-                    ActiveUnits::Sessions {
-                        open_sessions: HashSet::new(),
-                        standalone_in_flight: 0,
-                        tree_live: HashMap::new(),
-                    },
-                )
-            }
+            SessionDependency::Chained => (
+                SessionDependencyState::Chained {
+                    gate: graph.has_edges().then(DependencyGate::default),
+                    graph,
+                    cursor: 0,
+                    ready: BinaryHeap::new(),
+                },
+                ActiveUnits::Sessions {
+                    open_sessions: HashSet::new(),
+                    standalone_in_flight: 0,
+                    tree_live: HashMap::new(),
+                },
+            ),
         };
         Self {
             arrival,
@@ -421,7 +407,7 @@ impl ReplayScheduler {
     /// request definition even accidentally.
     pub(super) fn next_ready(
         &mut self,
-        releases: &[ReleaseMetadata],
+        releases: &Releases,
         in_flight: u64,
         now: Time,
     ) -> Option<(usize, Time)> {
@@ -429,8 +415,11 @@ impl ReplayScheduler {
 
         let (index, mut release_time) = match &mut self.dependency {
             SessionDependencyState::Independent { cursor } => {
-                let release = releases.get(*cursor)?;
-                let Some(release_time) = release_time(self.arrival, release, now) else {
+                if *cursor >= releases.len() {
+                    return None;
+                }
+                let release = releases.get(*cursor);
+                let Some(release_time) = release_time(self.arrival, &release, now) else {
                     self.capacity_backlogged = false;
                     return None;
                 };
@@ -441,11 +430,10 @@ impl ReplayScheduler {
                 (take(cursor), release_time)
             }
             SessionDependencyState::Chained {
-                has_predecessor,
+                graph,
                 cursor,
                 ready,
                 gate,
-                ..
             } => {
                 // Live conversations first: a successor whose tool wait has
                 // elapsed is already mid-session, so it outranks starting a new
@@ -468,7 +456,7 @@ impl ReplayScheduler {
                     ready.pop();
                     if gate
                         .as_mut()
-                        .is_some_and(|gate| gate.park_if_blocked(index))
+                        .is_some_and(|gate| gate.park_if_blocked(graph, index))
                     {
                         continue;
                     }
@@ -478,14 +466,15 @@ impl ReplayScheduler {
                 // already spoken for by a chain are stepped over; they enter
                 // through `ready` and must not be released twice.
                 let mut head = None;
-                while let Some(release) = releases.get(*cursor) {
-                    if has_predecessor[*cursor] {
+                while *cursor < releases.len() {
+                    if graph.has_predecessor(*cursor) {
                         *cursor += 1;
                         continue;
                     }
+                    let release = releases.get(*cursor);
                     // Arrival is checked before capacity so that a unit that has
                     // not arrived yet is never recorded as capacity-deferred.
-                    let Some(release_time) = release_time(self.arrival, release, now) else {
+                    let Some(release_time) = release_time(self.arrival, &release, now) else {
                         self.capacity_backlogged = false;
                         return None;
                     };
@@ -508,67 +497,52 @@ impl ReplayScheduler {
     /// Book a release into the ledger and hand it back to the drain loop.
     fn admit(
         &mut self,
-        releases: &[ReleaseMetadata],
+        releases: &Releases,
         index: usize,
         release_time: Time,
     ) -> Option<(usize, Time)> {
         let (has_predecessor, trees) = match &self.dependency {
-            SessionDependencyState::Chained {
-                has_predecessor,
-                gate,
-                ..
-            } => (
-                has_predecessor[index],
-                gate.as_ref().map(|gate| &gate.edges),
-            ),
+            SessionDependencyState::Chained { graph, gate, .. } => {
+                (graph.has_predecessor(index), gate.as_ref().map(|_| graph))
+            }
             SessionDependencyState::Independent { .. } => (false, None),
         };
         self.active
-            .on_release(&releases[index], has_predecessor, trees);
+            .on_release(&releases.get(index), has_predecessor, trees);
         Some((index, release_time))
     }
 
     /// A request finished at `now`. Only chaining reacts: it unlocks that round's
     /// successor, due once the completing round's own `tool_wait` elapses.
-    pub(super) fn on_completion(
-        &mut self,
-        releases: &[ReleaseMetadata],
-        request: RequestId,
-        now: Time,
-    ) {
+    pub(super) fn on_completion(&mut self, releases: &Releases, request: RequestId, now: Time) {
         let SessionDependencyState::Chained {
-            successor,
-            ready,
-            gate,
-            ..
+            graph, ready, gate, ..
         } = &mut self.dependency
         else {
             return;
         };
         let finished = request.0 as usize;
-        let next = successor.get(finished).copied().flatten();
+        let release = releases.get(finished);
+        let next = graph.successor(finished);
         if let Some(gate) = gate.as_mut() {
             // Spawns are counted into the tree before the finishing session is
             // counted out, so a session that spawns on its last round never
             // drains its tree to zero in between.
-            let spawned = gate.on_completion(finished as u32, now, ready);
+            let spawned = gate.on_completion(graph, finished as u32, now, ready);
             if spawned > 0 {
-                let session = releases[finished]
+                let session = release
                     .session
                     .expect("the dependency tag needs session rows")
                     .session_id;
-                self.active.on_spawn(gate.edges.root_of(session), spawned);
+                self.active.on_spawn(graph.root_of(session), spawned);
             }
         }
-        self.active.on_completion(
-            &releases[finished],
-            next.is_some(),
-            gate.as_ref().map(|gate| &gate.edges),
-        );
+        self.active
+            .on_completion(&release, next.is_some(), gate.as_ref().map(|_| &*graph));
         let Some(next) = next else {
             return;
         };
-        let tool_wait_after = releases[finished]
+        let tool_wait_after = release
             .session
             .map_or(Time::ZERO, |session| session.tool_wait_after);
         ready.push(Reverse((now + tool_wait_after, next)));
@@ -583,32 +557,6 @@ fn release_time(arrival: ArrivalSchedule, release: &ReleaseMetadata, now: Time) 
         }
         ArrivalMode::Saturated => Some(now),
     }
-}
-
-/// Link each session's rows into a chain, in trace order.
-///
-/// One pass, keyed by `session_id`: whatever row of a session was seen last
-/// becomes the predecessor of the next one. Rows declaring no session are left
-/// unlinked, which makes them heads. They therefore follow whichever pacing
-/// discipline was selected.
-///
-/// Note there is no predecessor *pointer* on the arrival: a chain is derived
-/// here from a stable `session_id`, not carried per-row. A pointer would have to
-/// be re-keyed every time a round completes; a session id never moves.
-fn build_chains(releases: &[ReleaseMetadata]) -> (Vec<Option<u32>>, Vec<bool>) {
-    let mut successor = vec![None; releases.len()];
-    let mut has_predecessor = vec![false; releases.len()];
-    let mut latest_round: HashMap<u32, usize> = HashMap::new();
-    for (index, release) in releases.iter().enumerate() {
-        let Some(session_id) = release.session.map(|session| session.session_id) else {
-            continue;
-        };
-        if let Some(previous) = latest_round.insert(session_id, index) {
-            successor[previous] = Some(index as u32);
-            has_predecessor[index] = true;
-        }
-    }
-    (successor, has_predecessor)
 }
 
 /// Read a cursor and step it past the entry it just yielded.

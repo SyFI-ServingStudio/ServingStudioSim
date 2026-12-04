@@ -30,7 +30,9 @@ DATA_DIRS = ("trace",)
 # Ignored here but build inputs: the Rust build must resolve the same crates.
 IGNORED_INPUTS = ("Cargo.lock",)
 # Ignored files under DATA_DIRS that are not data.
-_NOT_DATA = ("__pycache__/", ".pyc")
+# `.trace_cache/` holds the simulator's parsed-trace caches: derived, rebuilt on
+# the remote under its own workdir (`node.py`), never shipped.
+_NOT_DATA = ("__pycache__/", ".pyc", ".trace_cache/")
 # Groups a CPU host needs to simulate, analyze and test: no torch/CUDA wheels
 # and no DeepGEMM build (pyproject `profiling` and `public-api` stay out).
 CPU_GROUPS = ("launcher", "analyze", "dev")
@@ -104,10 +106,23 @@ def _file_digest(path: Path) -> bytes:
     return executable + digest.digest()
 
 
+def _data_digest(path: Path) -> bytes:
+    """Workload data under ``DATA_DIRS`` (tens of GB of trace CSVs) is named by size and
+    mtime, not content: hashing it read every byte twice per invocation (before and after
+    shipping), minutes for each run. rsync -a keeps mtimes, so a copy keeps its identity;
+    regenerating a trace changes its mtime and so the version."""
+    if path.is_symlink():
+        return b"link\0" + os.readlink(path).encode()
+    st = path.stat()
+    return f"stat\0{st.st_size}\0{st.st_mtime_ns}".encode()
+
+
 def tree_version(root: Path, files: list[str], head: str) -> str:
     digest = hashlib.sha256(f"head\0{head}\0".encode())
+    data = tuple(f"{d}/" for d in DATA_DIRS)
     for name in files:
-        digest.update(name.encode() + b"\0" + _file_digest(root / name))
+        part = _data_digest(root / name) if name.startswith(data) else _file_digest(root / name)
+        digest.update(name.encode() + b"\0" + part)
     return digest.hexdigest()[:16]
 
 

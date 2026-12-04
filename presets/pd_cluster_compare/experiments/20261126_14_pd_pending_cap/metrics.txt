@@ -1,0 +1,8 @@
+c256 old: cause=DurationReached finished=99600 total=99617 decode_tok_s=7320.6 prefill_tok_s=21788.7 prefill_tok_per_finished=2756 busy_prefill=0.300 busy_decode=0.996
+c256 cap: cause=DurationReached finished=99600 total=99617 decode_tok_s=7320.6 prefill_tok_s=21788.7 prefill_tok_per_finished=2756 busy_prefill=0.300 busy_decode=0.996
+c512 old: cause=DurationReached finished=199166 total=199207 decode_tok_s=14657.9 prefill_tok_s=43756.7 prefill_tok_per_finished=2768 busy_prefill=0.546 busy_decode=0.997
+c512 cap: cause=DurationReached finished=199166 total=199207 decode_tok_s=14657.9 prefill_tok_s=43756.7 prefill_tok_per_finished=2768 busy_prefill=0.546 busy_decode=0.997
+c1024 old: cause=DurationReached finished=312920 total=312952 decode_tok_s=19530.6 prefill_tok_s=71064.2 prefill_tok_per_finished=2861 busy_prefill=0.780 busy_decode=0.997
+c1024 cap: cause=DurationReached finished=312920 total=312952 decode_tok_s=19530.6 prefill_tok_s=71064.2 prefill_tok_per_finished=2861 busy_prefill=0.780 busy_decode=0.997
+c2048 old: cause=DurationReached finished=7017 total=9062 decode_tok_s=341.5 prefill_tok_s=7899.5 prefill_tok_per_finished=14185 busy_prefill=0.829 busy_decode=0.976
+c2048 cap: cause=DurationReached finished=370693 total=370726 decode_tok_s=21134.3 prefill_tok_s=86456.6 prefill_tok_per_finished=2939 busy_prefill=0.821 busy_decode=0.996

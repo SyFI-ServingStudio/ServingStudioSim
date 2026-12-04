@@ -59,7 +59,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use crate::common::{RequestId, SessionInput, Time};
+use crate::common::{IdMap, RequestId, SessionInput, Time};
 use crate::worker::config::{
     BatchPolicy, BoundedFutureKvAdmissionConfig, DecodeRetractionPolicy, KvAdmissionConfig,
 };
@@ -138,10 +138,10 @@ pub struct ChunkedPrefillAdmission<
     /// Where chunks may end, when the engine can only checkpoint recurrent
     /// state on block boundaries.
     chunk_end_alignment: Option<ChunkEndAlignment>,
-    prefill_episodes: HashMap<RequestId, bool>,
+    prefill_episodes: IdMap<RequestId, bool>,
     /// Order in which each running request was last admitted from the waiting
     /// queue; FCFS retraction evicts the most recent one.
-    admission_order: HashMap<RequestId, u64>,
+    admission_order: IdMap<RequestId, u64>,
     next_admission: u64,
     /// How far one resident decode moves per iteration. Ordinary decode retires
     /// one token; speculative decode retires up to the verify width.
@@ -208,7 +208,7 @@ struct BackBatching {
     flushing: HashSet<RequestId>,
     /// Finished prompts waiting for their back pass: partition and whether
     /// the episode reprocessed a retracted request.
-    waiting: HashMap<RequestId, (u16, bool)>,
+    waiting: IdMap<RequestId, (u16, bool)>,
 }
 
 impl<P: PendingOrderPolicy> ChunkedPrefillAdmission<P, SingleTokenDecodeCompletion> {
@@ -279,8 +279,8 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             balance,
             started_prefills: Vec::new(),
             chunk_end_alignment: None,
-            prefill_episodes: HashMap::new(),
-            admission_order: HashMap::new(),
+            prefill_episodes: IdMap::default(),
+            admission_order: IdMap::default(),
             next_admission: 0,
             decode_completion,
             drafting_slots,
@@ -362,7 +362,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
             stash,
             step: 0,
             flushing: HashSet::new(),
-            waiting: HashMap::new(),
+            waiting: IdMap::default(),
         });
         self
     }

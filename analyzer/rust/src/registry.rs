@@ -254,7 +254,7 @@ pub const SUBJECTS: &[Subject] = &[
         name: "optimality",
         category: Category::Optimality,
         description: "Distance from optimal GPU usage as a sub-optimality waterfall (GPU·s): \
-                      idle / imbalance / batching / communication / hardware-gap / hardware-optimal, \
+                      idle / imbalance / batching / kernel / power / hardware gaps / hardware-optimal, \
                       at cluster / pool / worker / iteration / per-kernel levels; normal runs emit \
                       both batch modes, while `--lock-batch-size` recomputes only the locked variant.",
         report_name: "optimality_report.json",
@@ -271,6 +271,17 @@ pub const SUBJECTS: &[Subject] = &[
                       per 1M output / prefill tokens.",
         report_name: "phase_breakdown_report.json",
         payload_name: "phase_breakdown.json",
+        applies: Applies::All,
+        scope: Scope::Run,
+    },
+    Subject {
+        name: "kernel-limits",
+        category: Category::Optimality,
+        description: "Per logged leaf (timing predictions, <= 1024 cost_log rows): predicted ms, FLOPs, \
+                      local / network bytes, bound class, and its sustained / burst / hardware limit ms \
+                      in both batch policies, from the optimality ladder's per-leaf substitution.",
+        report_name: "kernel_limits_report.json",
+        payload_name: "kernel_limits_leaves.json",
         applies: Applies::All,
         scope: Scope::Run,
     },
@@ -456,6 +467,7 @@ async fn dispatch(
         "kernel-time-share" => breakdown::kernel_time_share::run(ctx, dir).await,
         "optimality" => optimality::run_optimality(ctx, dir, options.lock_batch_size).await,
         "phase-breakdown" => optimality::run_phase_breakdown(ctx, dir, options.window_ms).await,
+        "kernel-limits" => optimality::run_kernel_limits(ctx, dir).await,
         "concurrency" => concurrency::series::run_concurrency(ctx, dir).await,
         "request-state" => concurrency::request_state::run_request_state(ctx, dir).await,
         "workload-conservation" => conservation::workload::run_workload(ctx, dir).await,

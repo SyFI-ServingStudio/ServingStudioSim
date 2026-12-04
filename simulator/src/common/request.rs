@@ -280,10 +280,10 @@ impl ActiveRequest<TextGenerationDefinition> {
 
 /// Dense id-indexed slots plus compact lifecycle indexes.
 ///
-/// `records[id]` keeps direct request lookup O(1); `None` means the trace
-/// reserved the id but the replay scheduler has not released that request yet.
-/// A record is boxed so a reserved slot costs a pointer, not a whole request: a
-/// closed-loop trace reserves millions of ids its run never releases.
+/// `records[id]` keeps direct request lookup O(1); `None` means the replay
+/// scheduler has not released that request yet. Slots open on demand up to the
+/// largest released id (a closed-loop run of a 26M-row trace releases a small
+/// prefix of it), and a record is boxed so an empty slot costs a pointer.
 /// The id vectors avoid scanning every reserved slot for arrived/admitted views.
 #[derive(Debug)]
 pub struct RequestStore<Definition: RequestDefinition = TextGenerationDefinition> {
@@ -318,24 +318,16 @@ impl<Definition: RequestDefinition> RequestStore<Definition> {
         self.records.resize_with(count, || None);
     }
 
-    /// Insert one released request. A reserved slot must be empty; without
-    /// pre-sizing, ids must still append densely.
+    /// Insert one released request. Its slot must be empty; slots past the
+    /// end are opened on demand, so the store grows with the ids a run
+    /// releases, not with the trace.
     pub fn insert(&mut self, request: Request<Definition>) {
         let request_id = request.core.id;
         let slot = request_id.0 as usize;
-        if slot == self.records.len() {
-            self.records
-                .push(Some(Box::new(ActiveRequest::from_request(request))));
-            self.arrived_ids.push(request_id);
-            return;
+        if slot >= self.records.len() {
+            self.records.resize_with(slot + 1, || None);
         }
-        let Some(record_slot) = self.records.get_mut(slot) else {
-            panic!(
-                "RequestStore::insert past the end (id={}, next slot={})",
-                slot,
-                self.records.len()
-            );
-        };
+        let record_slot = &mut self.records[slot];
         assert!(record_slot.is_none(), "request id {slot} inserted twice");
         *record_slot = Some(Box::new(ActiveRequest::from_request(request)));
         self.arrived_ids.push(request_id);
@@ -481,6 +473,28 @@ mod tests {
         );
         assert!(store.get(RequestId(0)).is_none());
         assert!(store.get(RequestId(1)).is_some());
+    }
+
+    #[test]
+    fn slots_open_on_demand_for_ids_released_out_of_order() {
+        let mut store = RequestStore::new();
+        store.insert(text_request(RequestId(5), 8, 2, Time::ZERO));
+        store.insert(text_request(RequestId(2), 8, 2, Time::ZERO));
+        store.insert(text_request(RequestId(6), 8, 2, Time::ZERO));
+
+        assert_eq!(store.len(), 3);
+        assert!(store.get(RequestId(3)).is_none());
+        assert!(store.get(RequestId(99)).is_none());
+        assert!(store.get(RequestId(2)).is_some());
+        assert!(store.get(RequestId(5)).is_some());
+    }
+
+    #[test]
+    #[should_panic(expected = "inserted twice")]
+    fn an_id_cannot_be_inserted_twice() {
+        let mut store = RequestStore::new();
+        store.insert(text_request(RequestId(1), 8, 2, Time::ZERO));
+        store.insert(text_request(RequestId(1), 8, 2, Time::ZERO));
     }
 
     #[test]

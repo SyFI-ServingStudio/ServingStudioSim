@@ -454,7 +454,7 @@ def test_essential_analysis_runs_only_the_breakdown_and_the_kernel_ranking(monke
 
     assert captured_commands == [
         [str(analyzer_path), "gen-iter-breakdown", str(log_dir), "--max-iters", str(2**31)],
-        [str(analyzer_path), "run", str(log_dir), "kernel-time-share"],
+        [str(analyzer_path), "run", str(log_dir), "kernel-time-share", "kernel-limits"],
     ]
 
 

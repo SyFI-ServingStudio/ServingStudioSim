@@ -1,0 +1,16 @@
+{
+ "arch": {
+  "iter": {
+   "type": "glm53_flash_vllm_nvfp4_dp_attn_ep_moe",
+   "model_config": "model/config/glm53_flash_nvfp4.json",
+   "fp8": false,
+   "ep_size": 8,
+   "max_model_len": 1048576,
+   "routing": "corpus",
+   "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json"
+  }
+ },
+ "gpu": "NVIDIA B200",
+ "log_dir": "logs/20261126_8_tp_vs_dp_predict/dp8",
+ "cases_file": "dp8_cases.json"
+}

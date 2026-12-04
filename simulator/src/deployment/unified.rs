@@ -746,6 +746,52 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
+            IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. } => {
+                ensure_speculative(&g.worker, *draft_tokens)?;
+                let model = Arc::new(arch_build::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
+                    &g.arch, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_speculative_worker,
+                ))
+            }
+            IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
+                ensure_chunked_prefill_worker("Ergo MXFP4 vLLM TP/DP/EP", &g.worker)?;
+                let model = Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe(
+                    &g.arch, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                assemble_barebone_or_chunked_flow(
+                    "Ergo MXFP4 vLLM TP/DP/EP",
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    &g.worker,
+                )
+            }
+            IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => {
+                ensure_speculative(&g.worker, *draft_tokens)?;
+                let model = Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
+                    &g.arch, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_speculative_worker,
+                ))
+            }
             IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
                 max_model_len,
                 draft_tokens,
@@ -1037,6 +1083,9 @@ impl Deployment for UnifiedDeployment {
             }
             // A pipeline stage is its own worker cadence, so the arch is not a
             // unified worker's model.
+            IterArchSel::ErgoVllmMxfp4Pp { .. } => {
+                bail!("unified: ergo_vllm_mxfp4_pp runs only under deployment `pp`")
+            }
             IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => {
                 bail!("unified: glm52_vllm_nvfp4_pp_dsa_moe runs only under deployment `pp`")
             }

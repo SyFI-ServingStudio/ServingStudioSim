@@ -57,7 +57,8 @@ pub struct KvAccountingReport {
     pub parts: Vec<KvPartChargeReport>,
 }
 
-/// What one part is charged, in the layout's order.
+/// What one shared-pool part is charged, in the layout's order. A part the
+/// engine keeps in its own pool or in preallocated slots has no charge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct KvPartChargeReport {
     pub name: &'static str,
@@ -143,8 +144,7 @@ impl KvAccounting {
         let options = self.options();
         let overhead = options.overhead;
         let parts = layout
-            .parts
-            .iter()
+            .pool_parts()
             .map(|part| {
                 let charged_bytes_per_entry = charged_bytes_per_entry(part, options);
                 let (held_copies, align_copy) = match part.growth {
@@ -184,8 +184,7 @@ impl KvAccounting {
         });
         let model_len = max_model_len.map(u64::from);
         let grows_per_token = layout
-            .parts
-            .iter()
+            .pool_parts()
             .all(|part| matches!(part.growth, KvGrowth::PerToken { .. }));
 
         let shards = f64::from(self.attention_shards().max(1));
@@ -198,8 +197,7 @@ impl KvAccounting {
                     "the per-part split must sum to the estimate's charge"
                 );
                 layout
-                    .parts
-                    .iter()
+                    .pool_parts()
                     .zip(split)
                     .map(|(part, held)| KvRequestPartReport {
                         name: part.name,
@@ -218,8 +216,7 @@ impl KvAccounting {
         let one_copy_bytes: u64 = request_parts.iter().map(|part| part.one_copy_bytes).sum();
         let partition_bytes: u64 = request_parts.iter().map(|part| part.bytes).sum();
         let replicated_bytes: u64 = layout
-            .parts
-            .iter()
+            .pool_parts()
             .zip(&request_parts)
             .map(|(part, held)| held.one_copy_bytes * u64::from(part.placement.replicas.max(1)))
             .sum();
@@ -279,9 +276,25 @@ mod tests {
     /// state, with a 16-token engine block and a 1000-byte fixed buffer.
     fn hybrid_layout() -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 100))
-            .with_part(KvCachePart::sliding_window("swa", 64, 100))
-            .with_part(KvCachePart::per_request("state", 1_000).padded_to(1_200))
+            .with_part(KvCachePart::per_token(
+                "global",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                64,
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(
+                KvCachePart::per_request(
+                    "state",
+                    1_000,
+                    crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+                )
+                .padded_to(1_200),
+            )
             .with_engine(EngineOverhead {
                 block_tokens: Some(16),
                 fixed_device_bytes: 1_000,
@@ -365,8 +378,17 @@ mod tests {
     #[test]
     fn a_layout_that_grows_per_token_reports_its_capacity_in_tokens() {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("global", 100))
-            .with_part(KvCachePart::compressed("indexer", 4, 200));
+            .with_part(KvCachePart::per_token(
+                "global",
+                100,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                200,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 1_000_000).unwrap();
         // L + 2 * ceil(L / 4) <= 10_000 units holds up to L = 6666.

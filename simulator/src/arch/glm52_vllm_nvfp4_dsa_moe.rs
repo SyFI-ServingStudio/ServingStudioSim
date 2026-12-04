@@ -27,7 +27,7 @@ use crate::arch::contract::{
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
-use crate::arch::kv_layout::{KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{ElementType, KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::common::Fabric;
 use crate::op::attention::DsaSparseMlaExactVarlenConfig;
 use crate::op::Op;
@@ -2833,10 +2833,14 @@ pub(crate) const MLA_LATENT_PART: &str = "mla";
 /// The MLA latent and DSA index caches of `mla_layers` and `index_layers`
 /// layers over an attention TP group of `attn_tp` ranks. vLLM and SGLang
 /// replicate both on every rank, so the group keeps `attn_tp` copies.
+/// `mla_model` and `index_model` say whose layers each part counts:
+/// [`ModelRole::TargetAndDraft`] when it includes an MTP layer.
 pub(crate) fn mla_dsa_kv_cache_layout(
     mla_layers: u32,
     index_layers: u32,
     attn_tp: u16,
+    mla_model: ModelRole,
+    index_model: ModelRole,
 ) -> KvCacheLayout {
     let replicas = u32::from(attn_tp);
     KvCacheLayout::new()
@@ -2844,17 +2848,25 @@ pub(crate) fn mla_dsa_kv_cache_layout(
             KvCachePart::per_token(
                 MLA_LATENT_PART,
                 u64::from(mla_layers) * mla_bytes_per_layer_token(),
+                KvPrecision::FP8_E4M3,
             )
+            .held_by(mla_model)
             .replicated(replicas),
         )
         .with_part(
             KvCachePart::per_token(
                 "indexer",
                 u64::from(index_layers) * indexer_bytes_per_layer_token(),
+                DSA_INDEX_KEY_PRECISION,
             )
+            .held_by(index_model)
             .replicated(replicas),
         )
 }
+
+/// A DSA index key: FP8 values with one FP32 scale per 128-wide key.
+pub(crate) const DSA_INDEX_KEY_PRECISION: KvPrecision =
+    KvPrecision::block_scaled(ElementType::Fp8E4m3, ElementType::Fp32, INDEX_HEAD_DIM);
 
 /// The whole model's cache: the latent of all 78 body layers and the index key
 /// of the 21 full-index layers, plus the MTP layer's latent and index key.
@@ -2864,14 +2876,18 @@ pub(crate) fn mla_dsa_kv_cache_layout(
 /// none. The MTP layer always builds one, whether or not its later draft steps
 /// share the index (fork `deepseek_v2.py`, `DeepseekV2MLAAttention`).
 pub(crate) fn kv_cache_layout(attn_tp: u16, mtp_mode: Glm52MtpMode) -> KvCacheLayout {
-    let mtp = match mtp_mode {
-        Glm52MtpMode::Off => 0,
-        Glm52MtpMode::FullIndex | Glm52MtpMode::IndexShare => NUM_MTP_LAYERS,
+    let (mtp, model) = match mtp_mode {
+        Glm52MtpMode::Off => (0, ModelRole::Target),
+        Glm52MtpMode::FullIndex | Glm52MtpMode::IndexShare => {
+            (NUM_MTP_LAYERS, ModelRole::TargetAndDraft)
+        }
     };
     mla_dsa_kv_cache_layout(
         NUM_LAYERS + mtp,
         FULL_INDEX_LAYERS.len() as u32 + mtp,
         attn_tp,
+        model,
+        model,
     )
 }
 

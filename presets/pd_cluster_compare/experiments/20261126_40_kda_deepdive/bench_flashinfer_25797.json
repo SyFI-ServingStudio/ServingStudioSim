@@ -1,0 +1,2818 @@
+[
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.1679999999996653
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 56.83100000000013
+   }
+  ],
+  "total_us": 59.998999999999796,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.231999999999971
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 57.56800000000021
+   }
+  ],
+  "total_us": 60.80000000000018,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.231999999999971
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 57.952
+   }
+  ],
+  "total_us": 61.18399999999997,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 59.934999999999945
+   }
+  ],
+  "total_us": 63.32699999999977,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.231999999999971
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 198.3979999999999
+   }
+  ],
+  "total_us": 201.62999999999988,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.231999999999971
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 199.7130000000002
+   }
+  ],
+  "total_us": 202.94500000000016,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3920000000000528
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 203.837
+   }
+  ],
+  "total_us": 207.22900000000004,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3599999999996726
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 209.40700000000015
+   }
+  ],
+  "total_us": 212.76699999999983,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3910000000000764
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 767.9000000000001
+   }
+  ],
+  "total_us": 771.2910000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.391000000000531
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 770.683
+   }
+  ],
+  "total_us": 774.0740000000005,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.393000000000029
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 772.1219999999998
+   }
+  ],
+  "total_us": 775.5149999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 777.7280000000001
+   }
+  ],
+  "total_us": 781.1199999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.360000000000582
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 3037.2329999999993
+   }
+  ],
+  "total_us": 3040.593,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.5210000000006403
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 3041.4290000000005
+   }
+  ],
+  "total_us": 3044.950000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 3047.120999999999
+   }
+  ],
+  "total_us": 3050.544999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 3059.351999999999
+   }
+  ],
+  "total_us": 3062.743999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 6059.756000000001
+   }
+  ],
+  "total_us": 6063.148000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.360000000000582
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 6070.342000000001
+   }
+  ],
+  "total_us": 6073.702000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 6080.968999999999
+   }
+  ],
+  "total_us": 6084.360999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 6109.188
+   }
+  ],
+  "total_us": 6112.58,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.5529999999999973
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8239999999999554
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 114.68599999999992
+   }
+  ],
+  "total_us": 120.06299999999987,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8559999999999945
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 206.81499999999983
+   }
+  ],
+  "total_us": 212.0949999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 381.9830000000002
+   }
+  ],
+  "total_us": 385.40700000000015,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 741.7959999999998
+   }
+  ],
+  "total_us": 745.2199999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3920000000000528
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 209.95100000000002
+   }
+  ],
+  "total_us": 213.34300000000007,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.4240000000002055
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 213.21299999999997
+   }
+  ],
+  "total_us": 216.63700000000017,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.6010000000001128
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 366.4950000000001
+   }
+  ],
+  "total_us": 371.5200000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_persistent",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9519999999999982
+   },
+   {
+    "name": "kernel_cutlass__pkd_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1283216_TVLayoutA1128161281128_TVLayoutB1321632132_TVLayoutC1128321",
+    "us": 705.8209999999999
+   }
+  ],
+  "total_us": 711.1969999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.231999999999971
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9200000000000728
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 59.48799999999983
+   }
+  ],
+  "total_us": 64.63999999999987,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3600000000001273
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5679999999999836
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 59.935999999999694
+   }
+  ],
+  "total_us": 64.8639999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5040000000001328
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 59.8720000000003
+   }
+  ],
+  "total_us": 64.76800000000026,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.5839999999998327
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5039999999999054
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 61.79100000000017
+   }
+  ],
+  "total_us": 66.8789999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5360000000000582
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 212.15700000000015
+   }
+  ],
+  "total_us": 217.08500000000004,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.391999999999939
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.88799999999992
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 212.1289999999999
+   }
+  ],
+  "total_us": 217.40899999999976,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.391999999999939
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8880000000000337
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 213.6959999999999
+   }
+  ],
+  "total_us": 218.97599999999989,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3920000000000528
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8559999999999945
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 216.894
+   }
+  ],
+  "total_us": 222.14200000000005,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.393000000000029
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.918999999999869
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 820.6370000000002
+   }
+  ],
+  "total_us": 825.9490000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5360000000000582
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 819.1619999999998
+   }
+  ],
+  "total_us": 824.0899999999997,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5050000000001091
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 824.0950000000003
+   }
+  ],
+  "total_us": 828.9920000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3920000000000528
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5039999999999054
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 824.3169999999996
+   }
+  ],
+  "total_us": 829.2129999999995,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5050000000010186
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 3259.2549999999997
+   }
+  ],
+  "total_us": 3264.1520000000005,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3920000000016444
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8880000000000337
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 3248.312
+   }
+  ],
+  "total_us": 3253.5920000000015,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8879999999990105
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 3253.3689999999997
+   }
+  ],
+  "total_us": 3258.6489999999985,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.47199999999998
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 3264.0589999999993
+   }
+  ],
+  "total_us": 3268.922999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.361000000000786
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5679999999993015
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 6494.286999999999
+   }
+  ],
+  "total_us": 6499.215999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.361000000000786
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9199999999982538
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 6491.344
+   }
+  ],
+  "total_us": 6496.624999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.360000000000582
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.8879999999990105
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 6506.705000000002
+   }
+  ],
+  "total_us": 6511.953000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.504000000000815
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 6502.485000000001
+   }
+  ],
+  "total_us": 6507.381000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.4559999999999036
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9200000000000728
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 120.48100000000022
+   }
+  ],
+  "total_us": 125.8570000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9839999999994689
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 219.03999999999996
+   }
+  ],
+  "total_us": 224.4479999999994,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9519999999999982
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 397.7940000000001
+   }
+  ],
+  "total_us": 403.1700000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.4549999999999272
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.6000000000003638
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 780.1909999999998
+   }
+  ],
+  "total_us": 785.2460000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.5049999999999955
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 218.2389999999998
+   }
+  ],
+  "total_us": 223.13599999999963,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.423999999999978
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.6000000000001364
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 224.44600000000014
+   }
+  ],
+  "total_us": 229.47000000000025,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.4240000000002055
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9519999999999982
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 392.5429999999999
+   }
+  ],
+  "total_us": 397.9190000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_tirx",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "Memcpy DtoH (Device -> Pageable)",
+    "us": 3.3919999999998254
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::native::FillFunctor<int>, std::array<char*, 1u",
+    "us": 1.9839999999994689
+   },
+   {
+    "name": "kda_fwd_kernel",
+    "us": 749.0899999999992
+   }
+  ],
+  "total_us": 754.4659999999985,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 9.694999999999936
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 38.5920000000001
+   }
+  ],
+  "total_us": 48.287000000000035,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 11.200000000000045
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 39.10400000000004
+   }
+  ],
+  "total_us": 50.30400000000009,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 14.881000000000085
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 39.519000000000005
+   }
+  ],
+  "total_us": 54.40000000000009,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 30.721000000000004
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 40.83199999999988
+   }
+  ],
+  "total_us": 71.55299999999988,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 14.91199999999992
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 126.81600000000003
+   }
+  ],
+  "total_us": 141.72799999999995,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 30.65599999999995
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 127.64800000000014
+   }
+  ],
+  "total_us": 158.3040000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 48.287000000000035
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 129.05499999999984
+   }
+  ],
+  "total_us": 177.34199999999987,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 90.11200000000008
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 130.55999999999995
+   }
+  ],
+  "total_us": 220.67200000000003,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 48.608000000000175
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 479.64699999999993
+   }
+  ],
+  "total_us": 528.2550000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 90.84699999999975
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 480.38200000000006
+   }
+  ],
+  "total_us": 571.2289999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 170.07900000000018
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 481.0840000000003
+   }
+  ],
+  "total_us": 651.1630000000005,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 330.14300000000003
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 482.17700000000013
+   }
+  ],
+  "total_us": 812.3200000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 176.15999999999985
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 1890.045
+   }
+  ],
+  "total_us": 2066.205,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 342.84699999999975
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 1892.6339999999996
+   }
+  ],
+  "total_us": 2235.4809999999993,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 672.5100000000002
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 1894.8109999999997
+   }
+  ],
+  "total_us": 2567.321,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 1356.539999999999
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 1896.7639999999992
+   }
+  ],
+  "total_us": 3253.3039999999983,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 341.53499999999985
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 3770.3279999999995
+   }
+  ],
+  "total_us": 4111.862999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 677.1180000000004
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 3777.751
+   }
+  ],
+  "total_us": 4454.869000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 1339.3899999999994
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 3780.7620000000006
+   }
+  ],
+  "total_us": 5120.152,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 2704.023000000001
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 3779.763999999999
+   }
+  ],
+  "total_us": 6483.787,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 7.072000000000116
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 141.188
+   }
+  ],
+  "total_us": 148.2600000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 7.008000000000038
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 274.81600000000003
+   }
+  ],
+  "total_us": 281.82400000000007,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 7.070999999999913
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 476.03300000000013
+   }
+  ],
+  "total_us": 483.10400000000004,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 7.135999999999967
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 939.9359999999997
+   }
+  ],
+  "total_us": 947.0719999999997,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_cutlass_kernel_prep_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16",
+    "us": 95.96800000000007
+   },
+   {
+    "name": "kernel_cutlass_kernel_chain_dv2_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims",
+    "us": 130.8800000000001
+   }
+  ],
+  "total_us": 226.84800000000018,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 3.58400000000006
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 245.08700000000022
+   }
+  ],
+  "total_us": 248.67100000000028,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 3.3600000000001273
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 482.4010000000003
+   }
+  ],
+  "total_us": 485.7610000000004,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cute_dsl",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_cutlass_packed_metadata_kernel_tensorptri64gmemoi641_tensorptri32gmemalign8oi641_tensorptri32gmemalign8oi641___0",
+    "us": 3.55199999999968
+   },
+   {
+    "name": "kernel_cutlass_kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT_1_box_dims64_16_1_1_",
+    "us": 953.1790000000001
+   }
+  ],
+  "total_us": 956.7309999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 65.15100000000007
+   }
+  ],
+  "total_us": 65.15100000000007,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 65.24700000000007
+   }
+  ],
+  "total_us": 65.24700000000007,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 65.47300000000018
+   }
+  ],
+  "total_us": 65.47300000000018,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 66.97599999999989
+   }
+  ],
+  "total_us": 66.97599999999989,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_small_bh_m128",
+    "us": 177.15099999999984
+   }
+  ],
+  "total_us": 177.15099999999984,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 27.3599999999999
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 125.40800000000002
+   }
+  ],
+  "total_us": 152.76799999999992,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 55.13599999999997
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 127.20000000000005
+   }
+  ],
+  "total_us": 182.336,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 232.92799999999988
+   }
+  ],
+  "total_us": 232.92799999999988,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_small_bh_m128",
+    "us": 657.1550000000002
+   }
+  ],
+  "total_us": 657.1550000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 108.99199999999996
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 483.327
+   }
+  ],
+  "total_us": 592.319,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 206.4000000000001
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 483.55100000000016
+   }
+  ],
+  "total_us": 689.9510000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 884.7959999999998
+   }
+  ],
+  "total_us": 884.7959999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_small_bh_m128",
+    "us": 2586.558
+   }
+  ],
+  "total_us": 2586.558,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 399.2950000000001
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 1914.2999999999993
+   }
+  ],
+  "total_us": 2313.5949999999993,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 752.2860000000001
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 1917.3069999999989
+   }
+  ],
+  "total_us": 2669.592999999999,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 3494.9710000000014
+   }
+  ],
+  "total_us": 3494.9710000000014,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_small_bh_m128",
+    "us": 5155.542000000001
+   }
+  ],
+  "total_us": 5155.542000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 761.3090000000011
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 3820.885000000001
+   }
+  ],
+  "total_us": 4582.194000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 1474.2360000000008
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 3828.243999999999
+   }
+  ],
+  "total_us": 5302.48,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 6980.652999999998
+   }
+  ],
+  "total_us": 6980.652999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 139.87200000000007
+   }
+  ],
+  "total_us": 139.87200000000007,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_persistent_m128",
+    "us": 246.36699999999996
+   }
+  ],
+  "total_us": 246.36699999999996,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 468.953
+   }
+  ],
+  "total_us": 468.953,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_persistent_m128",
+    "us": 909.1800000000003
+   }
+  ],
+  "total_us": 909.1800000000003,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 235.327
+   }
+  ],
+  "total_us": 235.327,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 239.13700000000017
+   }
+  ],
+  "total_us": 239.13700000000017,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 467.1060000000002
+   }
+  ],
+  "total_us": 467.1060000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_persistent_m128",
+    "us": 843.0719999999997
+   }
+  ],
+  "total_us": 843.0719999999997,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 8,
+  "error": "InternalError: Check failed: (actual.code == expected.code && actual.bits == expected.bits && actual.lanes == expected.lanes) is false: initial_state has wrong dtype: expected (code=4, bits=16, lanes=1), got (code=2, bits=32, lanes=1)"
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 16,
+  "error": "InternalError: Check failed: (actual.code == expected.code && actual.bits == expected.bits && actual.lanes == expected.lanes) is false: initial_state has wrong dtype: expected (code=4, bits=16, lanes=1), got (code=2, bits=32, lanes=1)"
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 32,
+  "error": "InternalError: Check failed: (actual.code == expected.code && actual.bits == expected.bits && actual.lanes == expected.lanes) is false: initial_state has wrong dtype: expected (code=4, bits=16, lanes=1), got (code=2, bits=32, lanes=1)"
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 1024,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m64",
+    "us": 54.33600000000001
+   }
+  ],
+  "total_us": 54.33600000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_small_bh_m128",
+    "us": 176.8320000000001
+   }
+  ],
+  "total_us": 176.8320000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 27.87200000000007
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 125.40700000000015
+   }
+  ],
+  "total_us": 153.27900000000022,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 57.152000000000044
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 127.61599999999999
+   }
+  ],
+  "total_us": 184.76800000000003,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 4096,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m64",
+    "us": 185.18200000000002
+   }
+  ],
+  "total_us": 185.18200000000002,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 69.72700000000009
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 70.048
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 32.89499999999998
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 67.03899999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 12.83199999999988
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 2.5599999999999454
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.031999999999925
+   }
+  ],
+  "total_us": 259.1329999999998,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 114.144
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 111.68000000000006
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 36.12699999999995
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 108.57600000000002
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 25.440000000000055
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 2.8479999999999563
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.1599999999998545
+   }
+  ],
+  "total_us": 402.9749999999999,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_bt16_prepare",
+    "us": 207.9659999999999
+   },
+   {
+    "name": "kernel_flashkda_bf16_bt16_chain_m64",
+    "us": 485.1489999999999
+   }
+  ],
+  "total_us": 693.1149999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 16384,
+  "seq_len": 16384,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m64",
+    "us": 688.9290000000001
+   }
+  ],
+  "total_us": 688.9290000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 210.4319999999998
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 207.712
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 36.64000000000033
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 203.9680000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 55.166999999999916
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 2.6239999999997963
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.096000000000004
+   }
+  ],
+  "total_us": 720.6390000000001,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 405.3420000000001
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 396.799
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 36.0
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 393.2460000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 103.19999999999982
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 2.816000000000713
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.126999999999498
+   }
+  ],
+  "total_us": 1341.5300000000002,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 884.4119999999998
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 867.7399999999998
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 27.839999999998327
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 865.9809999999998
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 173.40700000000015
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 3.2960000000002765
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.256000000001222
+   }
+  ],
+  "total_us": 2826.9319999999993,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 65536,
+  "seq_len": 65536,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m64",
+    "us": 2720.7019999999993
+   }
+  ],
+  "total_us": 2720.7019999999993,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 403.4859999999999
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 397.0550000000003
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 36.35200000000077
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 394.14300000000003
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 109.6309999999994
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 2.5280000000002474
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.064000000000306
+   }
+  ],
+  "total_us": 1347.259000000001,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 792.1900000000005
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 776.3180000000002
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 35.96800000000076
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 773.3100000000004
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 205.567
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 2.880000000000109
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.127999999998792
+   }
+  ],
+  "total_us": 2590.361000000001,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 1744.9879999999994
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 1714.9079999999994
+   },
+   {
+    "name": "kernel_flashkda_split_scan_bf16_m128",
+    "us": 27.808000000000902
+   },
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 1716.5400000000009
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFl",
+    "us": 347.1990000000005
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::arr",
+    "us": 3.45600000000195
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<4> >(at::TensorIterator&, long, long, long)::{lambda",
+    "us": 4.288000000000466
+   }
+  ],
+  "total_us": 5559.1870000000035,
+  "uneven": 0,
+  "roles": [
+   "affine_main",
+   "affine_map",
+   "affine_scan",
+   "affine_correction"
+  ]
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 131072,
+  "seq_len": 131072,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m64",
+    "us": 5428.273999999998
+   }
+  ],
+  "total_us": 5428.273999999998,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 140.25499999999988
+   }
+  ],
+  "total_us": 140.25499999999988,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_persistent_m128",
+    "us": 241.88799999999992
+   }
+  ],
+  "total_us": 241.88799999999992,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 468.481
+   }
+  ],
+  "total_us": 468.481,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 1024,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_persistent_m128",
+    "us": 910.1120000000001
+   }
+  ],
+  "total_us": 910.1120000000001,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 8,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 234.144
+   }
+  ],
+  "total_us": 234.144,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 16,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 236.413
+   }
+  ],
+  "total_us": 236.413,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 32,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_fused_m128",
+    "us": 466.65599999999995
+   }
+  ],
+  "total_us": 466.65599999999995,
+  "uneven": 0,
+  "roles": []
+ },
+ {
+  "backend": "fi_cake_affine",
+  "tokens": 32768,
+  "seq_len": 4096,
+  "heads": 64,
+  "launches": [
+   {
+    "name": "kernel_flashkda_bf16_persistent_m128",
+    "us": 844.0300000000002
+   }
+  ],
+  "total_us": 844.0300000000002,
+  "uneven": 0,
+  "roles": []
+ }
+]

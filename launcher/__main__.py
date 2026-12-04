@@ -33,6 +33,7 @@ Sweep expansion belongs to `launcher.schema`. No `--web` / `--tui` / `--gui`
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,8 +140,26 @@ def _build_argparse():
         type=_positive_int,
         default=None,
         metavar="N",
-        help="Most runs of a sweep in flight at once (default: 200). Lower it when "
-        "each run needs a lot of memory.",
+        help="Most runs of a sweep in flight at once (default: 200). Runs also wait "
+        "for memory: one starts only if the host keeps a reserve after it "
+        "(VIBESIM_MEM_GATE=off disables; launcher/README.md 'Memory gate').",
+    )
+    parser.add_argument(
+        "--rebuild-trace-cache",
+        action="store_true",
+        help="Rewrite each trace's parsed-trace cache before the runs, even when "
+        "a matching one exists (simulator build-trace-cache --rebuild). Delete a "
+        "config's caches with `simulator clear-trace-cache <config>`; turn the "
+        "cache off with VIBESIM_TRACE_CACHE=off.",
+    )
+    parser.add_argument(
+        "--order",
+        choices=("given", "longest-first"),
+        default="longest-first",
+        help="Launch order of a sweep's runs: longest-first by estimated cost "
+        "(duration_ms x max_concurrency; default), so the biggest runs do not "
+        "start last and form the batch's tail, or as expanded (given). "
+        "Outputs and the sweep manifest are the same either way.",
     )
     parser.add_argument(
         "--build-type",
@@ -559,7 +578,23 @@ def list_params(argv: list[str]) -> int:
     return 0
 
 
+def _raise_open_file_limit() -> None:
+    """Lift the soft RLIMIT_NOFILE to the hard limit. A sweep holds a lease file, logs and
+    pipes per run in flight; at --parallelism 200+ the common 1024 soft limit runs out
+    ("Too many open files") and kills the launcher mid-sweep (pakuchi, 2026-11-28/29)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = hard if hard != resource.RLIM_INFINITY else 1 << 20
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _raise_open_file_limit()
     return dispatch(list(sys.argv[1:] if argv is None else argv), simulation=run_simulation)
 
 
@@ -582,6 +617,10 @@ def _built_schema(args) -> Registry:
     # which still validates/expands against the schema).
     from .exec import cargo_build
 
+    if args.rebuild_trace_cache:
+        from .cache_build import TRACE_CACHE_REBUILD_ENV
+
+        os.environ[TRACE_CACHE_REBUILD_ENV] = "1"
     if not cargo_build(args.build_type, build_analyzer=not args.no_analyze):
         sys.exit("launcher preparation failed (see stage-specific error above)")
 
@@ -775,6 +814,7 @@ def run_simulation(argv: list[str]) -> int:
         args.build_type,
         refresh=args.refresh,
         **({"parallelism": args.parallelism} if args.parallelism else {}),
+        order=args.order,
         analyze=not args.no_analyze,
         analyze_subjects=analyze_subjects,
         plot=not args.no_plot,

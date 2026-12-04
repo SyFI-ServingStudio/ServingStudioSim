@@ -69,6 +69,7 @@ struct Gpu {
     aliases: Vec<String>,
     compute_capability: Option<String>,
     sm_count: Option<u32>,
+    #[serde(default)]
     nvl_domain_size: Option<u32>,
 }
 

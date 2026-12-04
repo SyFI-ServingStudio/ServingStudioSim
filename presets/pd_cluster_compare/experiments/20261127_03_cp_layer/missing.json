@@ -1,0 +1,36 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "kda_cp_state_exchange",
+   "backend": "symm_mem_tree",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 8,
+     "num_heads": 8,
+     "head_dim": 128,
+     "dtype": "fp32"
+    },
+    {
+     "num_gpus": 8,
+     "num_heads": 16,
+     "head_dim": 128,
+     "dtype": "fp32"
+    },
+    {
+     "num_gpus": 8,
+     "num_heads": 32,
+     "head_dim": 128,
+     "dtype": "fp32"
+    },
+    {
+     "num_gpus": 8,
+     "num_heads": 64,
+     "head_dim": 128,
+     "dtype": "fp32"
+    }
+   ]
+  }
+ ]
+}

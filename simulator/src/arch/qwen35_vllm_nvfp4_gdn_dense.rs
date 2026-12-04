@@ -32,7 +32,9 @@ use anyhow::Result;
 
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::{hybrid_attention_state_layout, KvCacheLayout};
+use crate::arch::kv_layout::{
+    hybrid_attention_state_layout, KvCacheLayout, KvElements, KvPrecision,
+};
 use crate::arch::qwen35_model_cfg::{
     Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions,
 };
@@ -555,8 +557,13 @@ fn kv_cache_layout(model: &Qwen35ModelCfg) -> KvCacheLayout {
         u64::from(KV_BLOCK_SIZE),
         attn_page_per_token,
         count(Qwen35Mixer::Gqa),
+        KvPrecision::of(KV_DTYPE),
         ssm_state + conv_state,
         count(Qwen35Mixer::Gdn),
+        KvPrecision::mixed(&[
+            ("ssm state", KvElements::of(model.gdn_state_dtype)),
+            ("conv window", KvElements::of(ACTIVATION_DTYPE)),
+        ]),
     )
 }
 

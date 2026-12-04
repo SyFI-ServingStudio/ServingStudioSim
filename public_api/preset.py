@@ -114,3 +114,35 @@ def expand(preset: dict, tree: dict) -> list[tuple[dict, dict]]:
         env, labels = candidate["_env"], candidate.get("_sweep_labels", {})
         out.append((candidate, {name: labels.get(name, env[name]) for name in swept}))
     return out
+
+
+def space(preset: dict) -> dict:
+    """What a preset's members are, without listing them: its ``derived``
+    names and its ``constraints``, as the preset writes them. The members are
+    the product of the axes' values (:func:`public_api.deployments._axes`)
+    that every constraint keeps, the derived names evaluated first."""
+    return {
+        "derived": dict(preset.get("derived") or {}),
+        "constraints": list(preset.get("constraints") or []),
+    }
+
+
+def failed_constraints(axes: list[dict], space: dict, labels: dict) -> list[str]:
+    """The constraints that drop the combination ``labels`` (one value per axis,
+    a compound group by its row label), evaluated as the launcher's sweep
+    expansion does (:func:`launcher.schema.expand.expand_sweep_params`)."""
+    from launcher.schema.expr import _eval, _make_evaluator
+
+    env: dict = {}
+    for axis in axes:
+        value = labels[axis["name"]]
+        if "rows" in axis:
+            env.update(axis["rows"][value])
+        env[axis["name"]] = value
+    interp = _make_evaluator()
+    interp.symtable.update(env)
+    for name, expression in space["derived"].items():
+        interp.symtable[name] = _eval(interp, expression)
+    return [
+        expression for expression in space["constraints"] if not bool(_eval(interp, expression))
+    ]

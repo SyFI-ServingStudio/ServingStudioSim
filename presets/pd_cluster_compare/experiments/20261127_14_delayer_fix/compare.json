@@ -1,0 +1,448 @@
+[
+ {
+  "cell": "DP-DP c512 mbt1024",
+  "old": {
+   "tok_s_gpu": 11815.632708333334,
+   "ttft_mean": 1313.902250294956,
+   "ttft_p50": 292.79998779296875,
+   "tpot_p50": 11.490611553192139,
+   "ranks_pf_mean": 5.393810188928913,
+   "pf_tok_per_pf_iter": 3099.8727486583844,
+   "frac_denied": 0.7394652290423017,
+   "timeout_share": 0.024818860170866226,
+   "status_all_share": 0.25977558960825337,
+   "run": "logs/20261127_10_delayer/runs/delay/c512_mbt1024"
+  },
+  "fix": {
+   "tok_s_gpu": 11777.840944444444,
+   "ttft_mean": 1350.0141647096268,
+   "ttft_p50": 300.0,
+   "tpot_p50": 11.494268417358398,
+   "ranks_pf_mean": 5.370681399631676,
+   "pf_tok_per_pf_iter": 3096.1164640883976,
+   "frac_denied": 0.7381456708382825,
+   "timeout_share": 0.04086888366364349,
+   "status_all_share": 0.26040909234611614,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c512_mbt1024"
+  },
+  "off": {
+   "tok_s_gpu": 12124.401208333333,
+   "ttft_mean": 842.524528590717,
+   "ttft_p50": 87.69999694824219,
+   "tpot_p50": 11.538920879364014,
+   "ranks_pf_mean": 5.63632381925688,
+   "pf_tok_per_pf_iter": 3160.848018103511,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_10_delayer/runs/nodelay/c512_mbt1024"
+  }
+ },
+ {
+  "cell": "DP-DP c512 mbt2048",
+  "old": {
+   "tok_s_gpu": 9755.811277777777,
+   "ttft_mean": 1037.853638888333,
+   "ttft_p50": 463.0,
+   "tpot_p50": 18.220678329467773,
+   "ranks_pf_mean": 3.5676308539944905,
+   "pf_tok_per_pf_iter": 4802.682644628099,
+   "frac_denied": 0.8905284228464774,
+   "timeout_share": 0.04083672998538799,
+   "status_all_share": 0.10588068220241557,
+   "run": "logs/20261127_10_delayer/runs/delay/c512_mbt2048"
+  },
+  "fix": {
+   "tok_s_gpu": 9754.463097222222,
+   "ttft_mean": 1056.6631894867246,
+   "ttft_p50": 467.0,
+   "tpot_p50": 18.189361572265625,
+   "ranks_pf_mean": 3.5693945258501523,
+   "pf_tok_per_pf_iter": 4818.055985623445,
+   "frac_denied": 0.8906494206413366,
+   "timeout_share": 0.049550605705353655,
+   "status_all_share": 0.10507949339800593,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c512_mbt2048"
+  },
+  "off": {
+   "tok_s_gpu": 9364.717111111111,
+   "ttft_mean": 437.6946722943259,
+   "ttft_p50": 124.80000305175781,
+   "tpot_p50": 19.902912139892578,
+   "ranks_pf_mean": 3.5199339766378874,
+   "pf_tok_per_pf_iter": 4255.067039106145,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_10_delayer/runs/nodelay/c512_mbt2048"
+  }
+ },
+ {
+  "cell": "DP-DP c512 mbt4096",
+  "old": null,
+  "fix": {
+   "tok_s_gpu": 9617.386472222222,
+   "ttft_mean": 849.3463395481936,
+   "ttft_p50": 528.7999877929688,
+   "tpot_p50": 18.278831481933594,
+   "ranks_pf_mean": 3.0984532285784434,
+   "pf_tok_per_pf_iter": 8456.483181929781,
+   "frac_denied": 0.9212514468100031,
+   "timeout_share": 0.09443396226415095,
+   "status_all_share": 0.07166356844726597,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c512_mbt4096"
+  },
+  "off": {
+   "tok_s_gpu": 8208.516361111113,
+   "ttft_mean": 361.3838024954608,
+   "ttft_p50": 175.0,
+   "tpot_p50": 25.675724983215332,
+   "ranks_pf_mean": 2.6749542961608777,
+   "pf_tok_per_pf_iter": 5381.056855575868,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_05_colo_r10/runs/dp8_c512_mbt4096"
+  }
+ },
+ {
+  "cell": "DP-DP c512 mbt8192",
+  "old": {
+   "tok_s_gpu": 9299.507930555557,
+   "ttft_mean": 867.9220635421304,
+   "ttft_p50": 637.7000122070312,
+   "tpot_p50": 19.46882438659668,
+   "ranks_pf_mean": 3.5352380952380953,
+   "pf_tok_per_pf_iter": 15957.909523809523,
+   "frac_denied": 0.9250630691607187,
+   "timeout_share": 0.10631658237382977,
+   "status_all_share": 0.06688407580605464,
+   "run": "logs/20261127_10_delayer/runs/delay/c512_mbt8192"
+  },
+  "fix": {
+   "tok_s_gpu": 9146.594041666665,
+   "ttft_mean": 875.9377339246269,
+   "ttft_p50": 640.4000244140625,
+   "tpot_p50": 19.513402938842773,
+   "ranks_pf_mean": 3.4394512771996215,
+   "pf_tok_per_pf_iter": 15537.59697256386,
+   "frac_denied": 0.9252727567542526,
+   "timeout_share": 0.11581798483206934,
+   "status_all_share": 0.06607160781709662,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c512_mbt8192"
+  },
+  "off": {
+   "tok_s_gpu": 7293.320652777778,
+   "ttft_mean": 387.8814150680809,
+   "ttft_p50": 263.0,
+   "tpot_p50": 30.789936065673828,
+   "ranks_pf_mean": 2.443267776096823,
+   "pf_tok_per_pf_iter": 6612.358295511851,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_10_delayer/runs/nodelay/c512_mbt8192"
+  }
+ },
+ {
+  "cell": "DP-DP c1024 mbt1024",
+  "old": {
+   "tok_s_gpu": 14098.862444444443,
+   "ttft_mean": 14751.957099798674,
+   "ttft_p50": 4636.2998046875,
+   "tpot_p50": 12.107373237609863,
+   "ranks_pf_mean": 7.999847211611917,
+   "pf_tok_per_pf_iter": 3842.79640947288,
+   "frac_denied": 0.0010886276606919471,
+   "timeout_share": 0.0,
+   "status_all_share": 1.0,
+   "run": "logs/20261127_10_delayer/runs/delay/c1024_mbt1024"
+  },
+  "fix": {
+   "tok_s_gpu": 14098.862444444443,
+   "ttft_mean": 14751.957099798674,
+   "ttft_p50": 4636.2998046875,
+   "tpot_p50": 12.107373237609863,
+   "ranks_pf_mean": 7.999847211611917,
+   "pf_tok_per_pf_iter": 3842.79640947288,
+   "frac_denied": 0.0010886276606919471,
+   "timeout_share": 0.0,
+   "status_all_share": 1.0,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c1024_mbt1024"
+  },
+  "off": {
+   "tok_s_gpu": 14105.619416666666,
+   "ttft_mean": 14701.267412364288,
+   "ttft_p50": 4665.949951171875,
+   "tpot_p50": 12.09560775756836,
+   "ranks_pf_mean": 7.999923693246853,
+   "pf_tok_per_pf_iter": 3838.6531095001906,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_10_delayer/runs/nodelay/c1024_mbt1024"
+  }
+ },
+ {
+  "cell": "DP-DP c1024 mbt2048",
+  "old": {
+   "tok_s_gpu": 16588.194708333333,
+   "ttft_mean": 4201.9526869009815,
+   "ttft_p50": 512.5999755859375,
+   "tpot_p50": 20.109803199768066,
+   "ranks_pf_mean": 7.558018748416519,
+   "pf_tok_per_pf_iter": 7524.951482138333,
+   "frac_denied": 0.002296047631112237,
+   "timeout_share": 0.0,
+   "status_all_share": 0.9977039523688878,
+   "run": "logs/20261127_10_delayer/runs/delay/c1024_mbt2048"
+  },
+  "fix": {
+   "tok_s_gpu": 14960.695694444443,
+   "ttft_mean": 6294.254577410319,
+   "ttft_p50": 1492.699951171875,
+   "tpot_p50": 20.217307090759277,
+   "ranks_pf_mean": 6.431364931364931,
+   "pf_tok_per_pf_iter": 6937.651256151256,
+   "frac_denied": 0.45328056884740603,
+   "timeout_share": 0.8217602830605927,
+   "status_all_share": 0.6028079745847555,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c1024_mbt2048"
+  },
+  "off": {
+   "tok_s_gpu": 16665.465194444445,
+   "ttft_mean": 4162.774839189384,
+   "ttft_p50": 513.4000244140625,
+   "tpot_p50": 20.070914268493652,
+   "ranks_pf_mean": 7.582880262991528,
+   "pf_tok_per_pf_iter": 7549.375900872424,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_10_delayer/runs/nodelay/c1024_mbt2048"
+  }
+ },
+ {
+  "cell": "DP-DP c1024 mbt4096",
+  "old": null,
+  "fix": {
+   "tok_s_gpu": 12529.291194444444,
+   "ttft_mean": 6289.85660282713,
+   "ttft_p50": 2812.75,
+   "tpot_p50": 27.713857650756836,
+   "ranks_pf_mean": 3.7526510480887794,
+   "pf_tok_per_pf_iter": 11009.57065351418,
+   "frac_denied": 0.8542388268845535,
+   "timeout_share": 0.915963761324586,
+   "status_all_share": 0.11681814144882915,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c1024_mbt4096"
+  },
+  "off": {
+   "tok_s_gpu": 11820.96013888889,
+   "ttft_mean": 3904.2323055218108,
+   "ttft_p50": 963.5999755859375,
+   "tpot_p50": 33.688968658447266,
+   "ranks_pf_mean": 4.201631457854005,
+   "pf_tok_per_pf_iter": 8855.498640451788,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_05_colo_r10/runs/dp8_c1024_mbt4096"
+  }
+ },
+ {
+  "cell": "DP-DP c1024 mbt8192",
+  "old": {
+   "tok_s_gpu": 8374.533152777778,
+   "ttft_mean": 6117.797653151659,
+   "ttft_p50": 1615.699951171875,
+   "tpot_p50": 48.445186614990234,
+   "ranks_pf_mean": 3.159737417943107,
+   "pf_tok_per_pf_iter": 9320.33166614567,
+   "frac_denied": 0.010807108337455764,
+   "timeout_share": 0.0,
+   "status_all_share": 0.9891928916625442,
+   "run": "logs/20261127_10_delayer/runs/delay/c1024_mbt8192"
+  },
+  "fix": {
+   "tok_s_gpu": 12532.844166666666,
+   "ttft_mean": 6242.095296413699,
+   "ttft_p50": 2731.60009765625,
+   "tpot_p50": 29.562206268310547,
+   "ranks_pf_mean": 3.731943031536114,
+   "pf_tok_per_pf_iter": 22950.001525940996,
+   "frac_denied": 0.919151890621662,
+   "timeout_share": 0.8911501695960531,
+   "status_all_share": 0.0499679555650502,
+   "run": "logs/20261127_14_delayer_fix/runs/dpdp_c1024_mbt8192"
+  },
+  "off": {
+   "tok_s_gpu": 8668.25613888889,
+   "ttft_mean": 5900.963795067612,
+   "ttft_p50": 1514.5,
+   "tpot_p50": 51.70536804199219,
+   "ranks_pf_mean": 3.207889793362555,
+   "pf_tok_per_pf_iter": 9728.0,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_10_delayer/runs/nodelay/c1024_mbt8192"
+  }
+ },
+ {
+  "cell": "CP-CP c512 mbt4096",
+  "old": {
+   "tok_s_gpu": 11804.095277777778,
+   "ttft_mean": 779.1291724071709,
+   "ttft_p50": 490.79998779296875,
+   "tpot_p50": 12.539962768554688,
+   "ranks_pf_mean": 2.9014111006585135,
+   "pf_tok_per_pf_iter": 7919.0107243650045,
+   "frac_denied": 0.9303196260799773,
+   "timeout_share": 0.13594110210455865,
+   "status_all_share": 0.06103111278976441,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c512_mbt4096_delay_n4_pdTrue"
+  },
+  "fix": {
+   "tok_s_gpu": 11712.752958333334,
+   "ttft_mean": 828.4030938991231,
+   "ttft_p50": 517.5,
+   "tpot_p50": 12.505970001220703,
+   "ranks_pf_mean": 2.892939814814815,
+   "pf_tok_per_pf_iter": 8043.200810185185,
+   "frac_denied": 0.9350374287351247,
+   "timeout_share": 0.24388648073934735,
+   "status_all_share": 0.05093971015037241,
+   "run": "logs/20261127_14_delayer_fix/runs/cpcp_c512_mbt4096_delay_n4_pdTrue"
+  },
+  "off": {
+   "tok_s_gpu": 11465.895125000001,
+   "ttft_mean": 305.9423883996483,
+   "ttft_p50": 116.5999984741211,
+   "tpot_p50": 14.156526565551758,
+   "ranks_pf_mean": 2.5775095298602286,
+   "pf_tok_per_pf_iter": 5206.054891994918,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c512_mbt4096_delay_n4_pdFalse"
+  }
+ },
+ {
+  "cell": "CP-CP c512 mbt8192",
+  "old": {
+   "tok_s_gpu": 12703.617402777776,
+   "ttft_mean": 676.845019940765,
+   "ttft_p50": 517.4000244140625,
+   "tpot_p50": 10.717111110687256,
+   "ranks_pf_mean": 3.339392040112817,
+   "pf_tok_per_pf_iter": 14253.783453462864,
+   "frac_denied": 0.93928619012724,
+   "timeout_share": 0.1844346549192364,
+   "status_all_share": 0.05007994137632403,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c512_mbt8192_delay_n4_pdTrue"
+  },
+  "fix": {
+   "tok_s_gpu": 12371.277430555556,
+   "ttft_mean": 725.626640698925,
+   "ttft_p50": 552.0,
+   "tpot_p50": 10.686362266540527,
+   "ranks_pf_mean": 3.172224020718679,
+   "pf_tok_per_pf_iter": 14238.832955649077,
+   "frac_denied": 0.9449489755884017,
+   "timeout_share": 0.3171423937722997,
+   "status_all_share": 0.03870504131924225,
+   "run": "logs/20261127_14_delayer_fix/runs/cpcp_c512_mbt8192_delay_n4_pdTrue"
+  },
+  "off": {
+   "tok_s_gpu": 12056.511541666667,
+   "ttft_mean": 225.37978484503984,
+   "ttft_p50": 122.4000015258789,
+   "tpot_p50": 12.609320640563965,
+   "ranks_pf_mean": 2.4515938606847696,
+   "pf_tok_per_pf_iter": 6353.956759149941,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c512_mbt8192_delay_n4_pdFalse"
+  }
+ },
+ {
+  "cell": "CP-CP c1024 mbt4096",
+  "old": {
+   "tok_s_gpu": 12845.09375,
+   "ttft_mean": 5022.914995858143,
+   "ttft_p50": 2163.699951171875,
+   "tpot_p50": 30.354053497314453,
+   "ranks_pf_mean": 3.893704464786101,
+   "pf_tok_per_pf_iter": 8591.206426303008,
+   "frac_denied": 0.022925995823515618,
+   "timeout_share": 0.0,
+   "status_all_share": 0.9770740041764844,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c1024_mbt4096_delay_n4_pdTrue"
+  },
+  "fix": {
+   "tok_s_gpu": 13062.955972222224,
+   "ttft_mean": 7501.2427127037545,
+   "ttft_p50": 3591.199951171875,
+   "tpot_p50": 24.96500015258789,
+   "ranks_pf_mean": 3.6228293586478353,
+   "pf_tok_per_pf_iter": 10768.544107432275,
+   "frac_denied": 0.8718241557437537,
+   "timeout_share": 0.8614987080103359,
+   "status_all_share": 0.09888603858453104,
+   "run": "logs/20261127_14_delayer_fix/runs/cpcp_c1024_mbt4096_delay_n4_pdTrue"
+  },
+  "off": {
+   "tok_s_gpu": 12821.146500000003,
+   "ttft_mean": 4985.365841029302,
+   "ttft_p50": 2125.699951171875,
+   "tpot_p50": 30.495208740234375,
+   "ranks_pf_mean": 3.8968534723515176,
+   "pf_tok_per_pf_iter": 8544.736734313909,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c1024_mbt4096_delay_n4_pdFalse"
+  }
+ },
+ {
+  "cell": "CP-CP c1024 mbt8192",
+  "old": {
+   "tok_s_gpu": 13973.426930555557,
+   "ttft_mean": 3687.01944210777,
+   "ttft_p50": 1876.9000244140625,
+   "tpot_p50": 27.077951431274414,
+   "ranks_pf_mean": 3.087271179225202,
+   "pf_tok_per_pf_iter": 10627.602809706257,
+   "frac_denied": 0.12489555964928176,
+   "timeout_share": 0.0,
+   "status_all_share": 0.8751044403507182,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c1024_mbt8192_delay_n4_pdTrue"
+  },
+  "fix": {
+   "tok_s_gpu": 13518.712597222224,
+   "ttft_mean": 5896.666075808937,
+   "ttft_p50": 2877.89990234375,
+   "tpot_p50": 22.841922760009766,
+   "ranks_pf_mean": 3.5022563176895307,
+   "pf_tok_per_pf_iter": 21479.882671480143,
+   "frac_denied": 0.9291164774841062,
+   "timeout_share": 0.858891454965358,
+   "status_all_share": 0.04013756727486173,
+   "run": "logs/20261127_14_delayer_fix/runs/cpcp_c1024_mbt8192_delay_n4_pdTrue"
+  },
+  "off": {
+   "tok_s_gpu": 13976.364444444445,
+   "ttft_mean": 3560.3949663067124,
+   "ttft_p50": 1845.800048828125,
+   "tpot_p50": 27.280339241027832,
+   "ranks_pf_mean": 3.003385105535643,
+   "pf_tok_per_pf_iter": 9942.514336917562,
+   "frac_denied": null,
+   "timeout_share": null,
+   "status_all_share": null,
+   "run": "logs/20261127_12_cp_delayer/runs/cpcp_c1024_mbt8192_delay_n4_pdFalse"
+  }
+ }
+]

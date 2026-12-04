@@ -40,7 +40,9 @@ use anyhow::Result;
 
 use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
+};
 use crate::arch::mimo_v2_model_cfg::{MimoV2AttnShape, MimoV2ModelCfg};
 use crate::common::Fabric;
 use crate::op::comm::{TpAllReduceRmsNormConfig, TpAllReduceRmsNormOp};
@@ -735,7 +737,11 @@ fn kv_cache_layout(
     let mut layout = KvCacheLayout::new();
     if global_layers > 0 {
         let bytes = layer_bytes(&model.global_attn);
-        let mut part = KvCachePart::per_token("global_attn", global_layers * bytes);
+        let mut part = KvCachePart::per_token(
+            "global_attn",
+            global_layers * bytes,
+            KvPrecision::of(ACTIVATION_DTYPE),
+        );
         if padded(global_layers) > global_layers {
             part = part.padded_to(padded(global_layers) * bytes);
         }
@@ -743,8 +749,12 @@ fn kv_cache_layout(
     }
     if swa_layers > 0 {
         let bytes = layer_bytes(&model.swa_attn);
-        let mut part =
-            KvCachePart::sliding_window("swa_attn", model.sliding_window_size, swa_layers * bytes);
+        let mut part = KvCachePart::sliding_window(
+            "swa_attn",
+            model.sliding_window_size,
+            swa_layers * bytes,
+            KvPrecision::of(ACTIVATION_DTYPE),
+        );
         if padded(swa_layers) > swa_layers {
             part = part.padded_to(padded(swa_layers) * bytes);
         }

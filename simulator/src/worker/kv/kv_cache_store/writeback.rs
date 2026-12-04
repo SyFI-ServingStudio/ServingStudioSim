@@ -531,7 +531,7 @@ mod tests {
             writes,
         };
         let layout = crate::arch::kv_layout::KvCacheLayout::new()
-            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1));
+            .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         let options = crate::worker::kv::shared::kv_accounting::KvAccountingOptions {
             block_tokens: Some(block),
             ..Default::default()

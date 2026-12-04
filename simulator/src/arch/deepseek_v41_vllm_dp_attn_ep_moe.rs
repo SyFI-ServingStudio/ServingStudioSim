@@ -54,12 +54,14 @@ use anyhow::Result;
 use crate::arch::config::ModelSpec;
 use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::deepseek_v41_vllm::{
-    self as tp_arch, fold_layers, index_plan, layer_config, layer_input, mark_deepinfer_schedules, prefill_pairs,
-    replay_rows, BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41LayerConfig, DeepseekV41ModelCfg,
-    DeepseekV41ReplayConfig, DeepseekV41Step, DeepseekV41VllmParallel, GraphMode, LayerInput,
-    LayerKind, PlanNode,
+    self as tp_arch, fold_layers, index_plan, layer_config, layer_input, mark_deepinfer_schedules,
+    prefill_pairs, replay_rows, BoundedReplay, DeepseekV41CudaGraphs, DeepseekV41LayerConfig,
+    DeepseekV41ModelCfg, DeepseekV41ReplayConfig, DeepseekV41Step, DeepseekV41VllmParallel,
+    GraphMode, LayerInput, LayerKind, PlanNode,
 };
-use crate::arch::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+use crate::arch::kv_layout::{
+    EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
+};
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -160,8 +162,8 @@ pub struct DeepInferEngine {
 
 /// DeepInfer's KV cache (`worker/cache_engine.py`, `KVCacheManager` and
 /// `StateBlock`), for the KV sources a GPU holds: its own `sources` and the
-/// `copies` of sources another pipeline stage computes, over `swa_layers`
-/// runtime layers (body plus MTP).
+/// `copies` of sources another pipeline stage computes, with a sliding window
+/// on `window_layers` body layers and `mtp_window_layers` MTP layers.
 ///
 /// Paged, 128-token blocks: each KV source keeps its compressed rows (V41
 /// FP4: `head_dim / 2` data + one e4m3 scale per 16 = 288 B) and, as the
@@ -180,13 +182,22 @@ pub struct DeepInferEngine {
 /// twice (state store and copy buffer, `worker/base.py`) before sizing the
 /// pool, and one block and one slot are never handed out: the engine's fixed
 /// bytes.
+///
+/// The slot's contents are listed as the model's parts, stored in
+/// [`PartStorage::PreallocatedSlots`]: `swa`, the model's window of every
+/// layer (MTP layers included, so target and draft), and `compressor_ring`,
+/// the rings as the slot sizes them. The engine's extras (backtrack and YoCo
+/// rows, alignment, the 1.2x + 1 slots twice) are only in the fixed bytes,
+/// which is all the pool is charged for the slots.
 pub(crate) fn deepinfer_kv_cache_layout(
     model: &DeepseekV41ModelCfg,
     sources: &[u32],
     copies: &[u32],
-    swa_layers: u64,
+    window_layers: u64,
+    mtp_window_layers: u64,
     engine: &DeepInferEngine,
 ) -> KvCacheLayout {
+    let swa_layers = window_layers + mtp_window_layers;
     // DeepInfer engine defaults (`environ.py`): DEEPINFER_USE_NEXTN_DECODE 5,
     // so backtracking max(1, 5 + 1); DEEPINFER_PREFILL_STORE_EXTRA_SIZE 128
     // (on whenever YoCo truncates, `examples/benchmark.py`);
@@ -217,8 +228,20 @@ pub(crate) fn deepinfer_kv_cache_layout(
         let entries = BLOCK_TOKENS / u64::from(ratio);
         let (kv_page, index_page) = (align(entries * record, 32), align(entries * index_row, 32));
         block += n * (kv_page + index_page);
-        parts.push((kv_name, ratio, n * record, n * kv_page / entries));
-        parts.push((index_name, ratio, n * index_row, n * index_page / entries));
+        parts.push((
+            kv_name,
+            ratio,
+            n * record,
+            n * kv_page / entries,
+            KvPrecision::of(DType::Nvfp4E2m1),
+        ));
+        parts.push((
+            index_name,
+            ratio,
+            n * index_row,
+            n * index_page / entries,
+            KvPrecision::of(DType::Mxfp4E2m1),
+        ));
     }
     let stride = align(block, lcm_u64(BLOCK_ALIGN, record));
     let rounding = stride - block;
@@ -249,8 +272,33 @@ pub(crate) fn deepinfer_kv_cache_layout(
     let slots = u64::from(engine.max_num_seqs) * 6 / 5 + 1;
 
     let mut layout = KvCacheLayout::new();
-    for (name, ratio, bytes, padded) in parts.into_iter().filter(|part| part.2 > 0) {
-        layout = layout.with_part(KvCachePart::compressed(name, ratio, bytes).padded_to(padded));
+    for (name, ratio, bytes, padded, precision) in parts.into_iter().filter(|part| part.2 > 0) {
+        layout = layout
+            .with_part(KvCachePart::compressed(name, ratio, bytes, precision).padded_to(padded));
+    }
+    if swa_layers > 0 {
+        let window_model = match mtp_window_layers {
+            0 => ModelRole::Target,
+            _ => ModelRole::TargetAndDraft,
+        };
+        layout = layout.with_part(
+            KvCachePart::sliding_window(
+                "swa",
+                model.sliding_window,
+                swa_layers * swa_row,
+                KvPrecision::of(DType::Mxfp8E4m3),
+            )
+            .held_by(window_model)
+            .not_prefix_reusable()
+            .stored_in(PartStorage::PreallocatedSlots),
+        );
+    }
+    if rings > 0 {
+        layout = layout.with_part(
+            KvCachePart::per_request("compressor_ring", rings, KvPrecision::FP32)
+                .not_prefix_reusable()
+                .stored_in(PartStorage::PreallocatedSlots),
+        );
     }
     layout.with_engine(EngineOverhead {
         block_tokens: Some(BLOCK_TOKENS as u32),
@@ -529,7 +577,8 @@ pub fn build_configs(
                 &model.kv_source_layer_ids,
                 &[],
                 // DeepInfer keeps a window slot for each MTP layer too.
-                u64::from(model.num_layers + tp_arch::MTP_LAYERS),
+                u64::from(model.num_layers),
+                u64::from(tp_arch::MTP_LAYERS),
                 engine,
             ),
             None => tp_arch::kv_cache_layout(model, 1, 0),
@@ -1847,7 +1896,10 @@ mod tests {
             );
             assert_eq!(mega.num_logical_experts.get(), 384);
             assert_eq!(body.attention.gemm_backends, DEEPINFER_GEMM_BACKENDS);
-            assert_eq!(body.attention.mega_attn_backends, DEEPINFER_DECODE_ATTN_BACKENDS);
+            assert_eq!(
+                body.attention.mega_attn_backends,
+                DEEPINFER_DECODE_ATTN_BACKENDS
+            );
             assert!(body.attention.swapab_attn_backends.is_empty());
         }
         // 384 + 30 slots do not split over 4 ranks.
@@ -1922,7 +1974,10 @@ mod tests {
         let consumers: Vec<u32> = configs
             .bodies
             .iter()
-            .filter(|body| body.attention.layer.candidate == crate::op::attention::DeepseekV41CandidateRole::Consumer)
+            .filter(|body| {
+                body.attention.layer.candidate
+                    == crate::op::attention::DeepseekV41CandidateRole::Consumer
+            })
             .flat_map(|body| body.layers.clone())
             .collect();
         assert_eq!(consumers, [24, 28, 32, 36]);
@@ -2237,7 +2292,8 @@ mod tests {
                 &model,
                 &model.kv_source_layer_ids,
                 &[],
-                u64::from(model.num_layers + tp_arch::MTP_LAYERS),
+                u64::from(model.num_layers),
+                u64::from(tp_arch::MTP_LAYERS),
                 &engine(max_num_seqs),
             );
             // 890 B per token of pages, 891 with the 128 B stride rounding.
@@ -2249,6 +2305,33 @@ mod tests {
             let budget = blocks * BLOCK + 2 * slots * SLOT;
             let usable = (budget - layout.engine.fixed_device_bytes) / BLOCK;
             assert_eq!(usable, blocks - 1, "one block is the engine's");
+            // The slot's contents are the model's parts, kept in the slots:
+            // the pool charges them only as the fixed bytes above.
+            let slotted: Vec<_> = layout
+                .parts
+                .iter()
+                .filter(|part| !part.in_shared_pool())
+                .map(|part| (part.name, part.model, part.overhead.stored_in))
+                .collect();
+            assert_eq!(
+                slotted,
+                [
+                    (
+                        "swa",
+                        ModelRole::TargetAndDraft,
+                        PartStorage::PreallocatedSlots
+                    ),
+                    (
+                        "compressor_ring",
+                        ModelRole::Target,
+                        PartStorage::PreallocatedSlots
+                    ),
+                ]
+            );
+            assert!(layout.pool_parts().all(|part| matches!(
+                part.growth,
+                crate::arch::kv_layout::KvGrowth::PerToken { .. }
+            )));
         }
         // Without YoCo the window holds only window + backtracking rows.
         let plain = DeepInferEngine {
@@ -2259,7 +2342,8 @@ mod tests {
             &model,
             &model.kv_source_layer_ids,
             &[],
-            u64::from(model.num_layers + tp_arch::MTP_LAYERS),
+            u64::from(model.num_layers),
+            u64::from(tp_arch::MTP_LAYERS),
             &plain,
         );
         assert_eq!(layout.engine.fixed_device_bytes, 2 * 77 * 3_128_928 + BLOCK);

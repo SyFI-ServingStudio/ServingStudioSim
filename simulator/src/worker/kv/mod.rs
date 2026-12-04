@@ -559,6 +559,14 @@ pub trait TieredPrefixKv: ChunkedPrefillKv {
     ) -> Option<TierReadPlan<Self::Footprint>>;
     /// Whether reads stage through loading areas.
     fn stages_tier_reads(&self) -> bool;
+    /// A cheap necessary condition for [`Self::plan_tier_read`] to plan a
+    /// staged read on the DRAM loading queue (an SSD read that hops on):
+    /// `false` means it plans none, or one on HBM's queue. Lets a loading
+    /// pass whose HBM queue has stopped skip the full plan. The default
+    /// always says it may.
+    fn may_plan_dram_read(&self, _partition: PartitionId, _session_input: SessionInput) -> bool {
+        true
+    }
     /// Staged loading: whether the planned read may start, in an area it
     /// fits in or an empty one.
     fn has_loading_room(

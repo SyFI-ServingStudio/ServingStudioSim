@@ -446,6 +446,7 @@ fn build_configs_for(
         activation_dtype: DType::Nvfp4E2m1,
         fabric: "nvlink".to_string(),
         max_total_tokens,
+        extra_total_tokens: Vec::new(),
     };
     let combine = MoeEpReduceScatterKernelConfig {
         backends: COLLECTIVE_BACKENDS.to_vec(),
@@ -455,6 +456,7 @@ fn build_configs_for(
         dtype: DType::Bf16,
         fabric: "nvlink".to_string(),
         max_total_tokens,
+        extra_total_tokens: Vec::new(),
     };
     let mega_moe = mega.then(|| MegaMoeKernelConfig {
         backends: MEGA_MOE_BACKENDS.to_vec(),
@@ -1644,6 +1646,7 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
             KvCachePart::per_request(
                 crate::arch::hisparse::DEVICE_BUFFER_PART,
                 host_offload.device_bytes_per_request,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
             )
             .not_prefix_reusable(),
         );

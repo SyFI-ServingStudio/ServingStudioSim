@@ -30,6 +30,7 @@ mod concurrency;
 mod conservation;
 mod hardware;
 mod io;
+mod kernel_kinds;
 mod kernel_query;
 mod kv;
 mod optimality;
@@ -104,6 +105,10 @@ enum Command {
         /// repeated across sections.
         #[arg(long)]
         label: Option<String>,
+        /// Lock each leaf at its observed batch size (R3 = R2), as the
+        /// `optimality_batch_locked` ladder does.
+        #[arg(long)]
+        batch_locked: bool,
     },
     /// List the available analyzer subjects and what each produces.
     List,
@@ -213,9 +218,17 @@ async fn main() -> Result<()> {
             log_dir,
             path,
             label,
+            batch_locked,
         } => {
             let ctx = build_session();
-            optimality::run_scoped(&ctx, &log_dir, path.as_deref(), label.as_deref()).await
+            optimality::run_scoped(
+                &ctx,
+                &log_dir,
+                path.as_deref(),
+                label.as_deref(),
+                batch_locked,
+            )
+            .await
         }
         Command::Trace {
             log_dir,

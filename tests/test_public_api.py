@@ -1,13 +1,14 @@
 """The public API serves the kernel library read-only.
 
 The simulator's introspection, the kind docs and the model catalog are
-fixtures; the profiling registry and a small profile.db are real.
+fixtures; the profiling registry and a small profile DB directory are real.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
@@ -17,7 +18,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from profiling.db import storage
+from profiling.db import layout, storage
 from profiling.db.args import DType
 from profiling.db.doc import CUPTI_METHOD, KernelDoc, arg_docs, kernel_doc
 from profiling.db.registry import BackendSupport, iter_kernel_profiler_specs
@@ -25,12 +26,13 @@ from profiling.db.table import ProfileRow, Table
 from profiling.kernels.nvfp4_fused_moe import Nvfp4FusedMoeArgs
 from profiling.kernels.single_gemm import SingleGemmArgs
 from profiling.runners.metrics import ComputeMetrics
+from public_api import attention, predict
 from public_api import kernels as library
-from public_api import predict
 from public_api.access_log import AccessLog
 from public_api.app import PREFIX, create_app
 from public_api.deployments import Config, DeploymentIndex, Member, Preset, config_id
 from public_api.kernels import PROVENANCE, REPO_ROOT, KernelLibrary
+from public_api.limits import RateLimiter
 from public_api.sources import Sources
 
 GEMM_ARGS = {"m": "INTEGER", "n": "INTEGER", "k": "INTEGER", "dtype": "TEXT"}
@@ -53,7 +55,7 @@ GEMM_DOC = KernelDoc(
 
 
 class FixtureSources(Sources):
-    """Real profile.db access, canned simulator introspection."""
+    """Real profile DB access, canned simulator introspection."""
 
     def kernel_list(self) -> list[dict]:
         return [{"kind": "single_gemm", "compute_dtype": "dtype", "kv_dtype": None}]
@@ -61,8 +63,10 @@ class FixtureSources(Sources):
 
 @pytest.fixture
 def db(tmp_path: Path) -> Path:
-    path = tmp_path / "profile.db"
-    conn = sqlite3.connect(path)
+    """A profile DB directory holding ``single_gemm``'s file."""
+    root = tmp_path / "profile_db"
+    root.mkdir()
+    conn = sqlite3.connect(layout.kind_file(root, "single_gemm"))
     conn.execute(storage.RUN_SCHEMA)
     conn.execute(
         storage.kind_table_schema(
@@ -90,7 +94,7 @@ def db(tmp_path: Path) -> Path:
         )
     conn.commit()
     conn.close()
-    return path
+    return root
 
 
 @pytest.fixture(autouse=True)
@@ -146,8 +150,10 @@ def _index() -> DeploymentIndex:
         checkpoint=CHECKPOINT,
         arch="dense",
         gpu="NVIDIA H200",
-        axes=[{"name": "tp_size", "values": [1, 2]}],
+        # tp 4 is an axis value the constraint drops: no member has it.
+        axes=[{"name": "tp_size", "values": [1, 2, 4]}],
         members=members,
+        space={"derived": {"tp": "tp_size"}, "constraints": ["tp <= 2"]},
     )
     index.configs[GEMM_CONFIG] = Config(
         id=GEMM_CONFIG,
@@ -289,7 +295,7 @@ class Nvfp4Sources(FixtureSources):
 
 
 def test_nvfp4_fused_moe_precision_is_each_backends_weight_format(tmp_path: Path) -> None:
-    path = tmp_path / "nvfp4.db"
+    path = tmp_path / "nvfp4"
     for spec in iter_kernel_profiler_specs("nvfp4_fused_moe"):
         Table(spec, path).insert([_nvfp4_row(spec.backend)])
     client = TestClient(create_app(KernelLibrary(Nvfp4Sources(db_path=path), _index())))
@@ -316,7 +322,7 @@ def test_nvfp4_fused_moe_precision_is_each_backends_weight_format(tmp_path: Path
 
 @pytest.mark.needs_binary
 def test_the_binary_tags_nvfp4_weight_format_as_the_compute_dtype(tmp_path: Path) -> None:
-    entries = Sources(db_path=tmp_path / "unused.db").kernel_list()
+    entries = Sources(db_path=tmp_path / "unused").kernel_list()
     (entry,) = [e for e in entries if e["kind"] == "nvfp4_fused_moe"]
     assert entry["compute_dtype"] == "weight_format"
 
@@ -357,8 +363,16 @@ def test_bad_requests(client: TestClient, path: str, params: dict, status: int) 
     assert client.get(f"{PREFIX}{path}", params=params).status_code == status
 
 
+def _snapshot(root: Path) -> dict[str, tuple[str, int]]:
+    """Every file under the directory ``root``: its sha256 and mtime."""
+    return {
+        path.name: (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+        for path in sorted(root.iterdir())
+    }
+
+
 def test_the_database_is_never_written(client: TestClient, db: Path) -> None:
-    before = (hashlib.sha256(db.read_bytes()).hexdigest(), db.stat().st_mtime_ns)
+    before = _snapshot(db)
     for path in (
         "/kernels",
         "/kernels/single_gemm",
@@ -366,9 +380,16 @@ def test_the_database_is_never_written(client: TestClient, db: Path) -> None:
         "/kernels/single_gemm/rows?format=csv",
     ):
         assert client.get(f"{PREFIX}{path}").status_code == 200
-    assert (hashlib.sha256(db.read_bytes()).hexdigest(), db.stat().st_mtime_ns) == before
-    with FixtureSources(db_path=db).connect() as conn, pytest.raises(sqlite3.OperationalError):
+    assert _snapshot(db) == before
+    with (
+        FixtureSources(db_path=db).connect("single_gemm") as conn,
+        pytest.raises(sqlite3.OperationalError),
+    ):
         conn.execute("delete from single_gemm")
+    # A kind with no file is not created by reading it.
+    with FixtureSources(db_path=db).connect("rms_norm") as conn:
+        assert conn.execute("select count(*) from sqlite_master").fetchone() == (0,)
+    assert _snapshot(db) == before
 
 
 def test_a_kind_doc_declares_its_view(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -436,16 +457,29 @@ def test_models_list_presets_and_a_tree_is_named_by_its_axes(client: TestClient)
     [preset] = checkpoint["presets"]
     assert preset["id"] == PRESET
     assert preset["arch_name"] == "TP"
-    assert [m["missing"] for m in preset["members"]] == [{}, {"single_gemm": 1}]
+    # Described by its parameters: no member list.
+    assert "members" not in preset
+    assert preset["axes"] == [{"name": "tp_size", "values": [1, 2, 4]}]
+    assert preset["derived"] == {"tp": "tp_size"}
+    assert preset["constraints"] == ["tp <= 2"]
+    assert preset["configurations"] == 2
+    assert preset["predictable"] == 1
+    assert preset["default"] == {"tp_size": 1}
 
     tree = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 1}).json()
     assert tree["configs"][GEMM_CONFIG]["identity"] == GEMM_IDENTITY
     assert tree["configs"][GEMM_CONFIG]["missing"] == 0
     lacking = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 2}).json()
     assert lacking["configs"][GEMM_CONFIG]["missing"] == 1
-    bad = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 4})
-    assert bad.status_code == 400
-    assert bad.json()["detail"]["choices"] == [{"tp_size": 1}, {"tp_size": 2}]
+    assert lacking["missing"] == {"single_gemm": 1}
+    # A combination the constraints drop names them; a value off the axis names the axis.
+    dropped = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 4})
+    assert dropped.status_code == 400
+    assert "['tp <= 2']" in dropped.json()["detail"]["message"]
+    assert dropped.json()["detail"]["constraints"] == ["tp <= 2"]
+    off_axis = client.get(f"{PREFIX}/models/{PRESET}/tree", params={"tp_size": 8})
+    assert off_axis.status_code == 400
+    assert "tp_size is one of ['1', '2', '4']" in off_axis.json()["detail"]["message"]
     assert client.get(f"{PREFIX}/models/Nope/dense/tree").status_code == 404
 
 
@@ -460,6 +494,8 @@ def test_predict_refuses_what_it_cannot_cost(client: TestClient) -> None:
     assert lacking.status_code == 409
     assert "lacks profile.db rows: single_gemm 1" in lacking.json()["detail"]
     assert post(1, []).status_code == 400
+    # Bad input answers 400 before the member's missing rows answer 409.
+    assert post(2, []).status_code == 400
     assert client.post(f"{PREFIX}/predict", json={"preset": PRESET}).status_code == 422
 
 
@@ -550,3 +586,434 @@ def test_a_failed_run_names_no_host_path(tmp_path: Path) -> None:
     )
     # A panic writes no error; the end of the log stands in.
     assert predict._cause(None, f"panicked at {log_dir}/x\n", scratch, log_dir) == "panicked at x"
+
+
+ITER_FIELDS = {
+    "groups": [
+        {"name": "prefill_chunk_pairs", "type": "int_pair_list"},
+        {"name": "decode_kv_lens", "type": "int_list"},
+        {"name": "decode_count", "type": "int"},
+        {"name": "average_decode_length", "type": "int"},
+    ]
+}
+FFN_FIELDS = {"case": [{"name": "tokens_per_group", "type": "int_list"}]}
+
+
+def test_a_query_spells_one_case_by_its_fields_types() -> None:
+    shape = {"selector": "iter", "groups": 2}
+    case = predict.query_case(
+        shape,
+        ITER_FIELDS,
+        {"prefill_chunk_pairs": "0:512,128:64", "decode_kv_lens": "100,200", "tp_size": "2"},
+    )
+    group = {"prefill_chunk_pairs": [[0, 512], [128, 64]], "decode_kv_lens": [100, 200]}
+    # Every group alike; a name that is no field is the member's, not the case's.
+    assert case == {"groups": [group, group]}
+    assert predict.query_case(
+        shape, ITER_FIELDS, {"decode_count": "64", "average_decode_length": "4096"}
+    ) == {"groups": [{"decode_count": 64, "average_decode_length": 4096}] * 2}
+    ffn = predict.query_case(
+        {"selector": "ffn", "groups": 2}, FFN_FIELDS, {"tokens_per_group": "8,8"}
+    )
+    assert ffn == {"tokens_per_group": [8, 8]}
+    with pytest.raises(predict.BadCases, match="is not a int_pair_list"):
+        predict.query_case(shape, ITER_FIELDS, {"prefill_chunk_pairs": "512"})
+    with pytest.raises(predict.BadCases, match="give at least one of"):
+        predict.query_case(shape, ITER_FIELDS, {})
+
+
+def _iter_index() -> DeploymentIndex:
+    index = _index()
+    index.case_fields = {"iter": ITER_FIELDS, "ffn": FFN_FIELDS}
+    for member in index.presets[PRESET].members:
+        member.predict = {"selector": "iter", "groups": 2}
+    return index
+
+
+def test_get_predict_costs_one_case_and_names_the_post_it_equals(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran = []
+
+    def fake(runs_dir, member, cases, build_type="release", *, analyze=False, fraction=None):
+        ran.append((member.params, cases, analyze))
+        return {"cases": [{"sections": []}], "kernel_time_share": {}}
+
+    monkeypatch.setattr(predict, "predict", fake)
+    limit = RateLimiter(2, 60.0)
+    client = TestClient(
+        create_app(
+            KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path, predict_limit=limit
+        )
+    )
+    query = {"preset": PRESET, "tp_size": "1", "decode_count": "8", "average_decode_length": "1024"}
+    answer = client.get(f"{PREFIX}/predict", params=query)
+    assert answer.status_code == 200
+    case = {"groups": [{"decode_count": 8, "average_decode_length": 1024}] * 2}
+    assert ran == [({"tp_size": 1}, [case], False)]
+    assert answer.json()["request"] == {"preset": PRESET, "params": {"tp_size": 1}, "cases": [case]}
+    assert answer.headers["cache-control"] == "public, max-age=3600"
+    # A fetch that names the answer it holds runs nothing and counts nothing.
+    again = client.get(
+        f"{PREFIX}/predict", params=query, headers={"if-none-match": answer.headers["etag"]}
+    )
+    assert again.status_code == 304 and len(ran) == 1
+    # Refused input counts nothing either.
+    assert client.get(f"{PREFIX}/predict", params={**query, "tp_size": "4"}).status_code == 400
+    assert client.get(f"{PREFIX}/predict", params={**query, "decode_count": "x"}).status_code == 400
+    assert client.get(f"{PREFIX}/predict", params={"tp_size": "1"}).status_code == 422
+    # GET and POST share one limit.
+    post = {"preset": PRESET, "params": {"tp_size": 1}, "cases": [case]}
+    assert client.post(f"{PREFIX}/predict", json=post).status_code == 200
+    assert client.get(f"{PREFIX}/predict", params={**query, "decode_count": "9"}).status_code == 429
+
+
+def test_a_huge_decode_count_is_refused_before_the_simulator_runs(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_one(*args, **kwargs):
+        raise AssertionError("the simulator ran")
+
+    monkeypatch.setattr(predict.launcher, "run_one", run_one)
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    query = {"preset": PRESET, "tp_size": "1", "average_decode_length": "1024"}
+    for count in ("4294967295", str(predict.MAX_DECODE_REQUESTS + 1)):
+        answer = client.get(f"{PREFIX}/predict", params={**query, "decode_count": count})
+        assert answer.status_code == 400
+        assert f"at most {predict.MAX_DECODE_REQUESTS}" in answer.json()["detail"]
+    listed = [{"groups": [{"decode_kv_lens": [8] * (predict.MAX_DECODE_REQUESTS + 1)}] * 2}]
+    answer = client.post(
+        f"{PREFIX}/predict", json={"preset": PRESET, "params": {"tp_size": 1}, "cases": listed}
+    )
+    assert answer.status_code == 400
+
+
+def test_the_decode_request_bound_is_the_simulators() -> None:
+    source = (Path(__file__).parents[1] / "simulator/src/timing_predict.rs").read_text()
+    (bound,) = re.findall(r"pub const MAX_DECODE_REQUESTS: u32 = ([\d_]+);", source)
+    assert int(bound) == predict.MAX_DECODE_REQUESTS
+
+
+def test_tokens_per_step_counts_the_accepted_drafts_and_the_sampled_token() -> None:
+    for fraction, tokens in [(0.5, 5.0), (1.0, 9.0), (0.0, 1.0), (0.25, 3.0)]:
+        answer = predict.speculative(8, fraction, 10.0)
+        assert answer == {
+            "draft_tokens": 8,
+            "accepted_draft_fraction": fraction,
+            "tokens_per_step": tokens,
+            "decode_tpot_ms": 10.0 / tokens,
+        }
+    # A case with no decode request has no decode TPOT.
+    assert predict.speculative(8, 0.5, None)["decode_tpot_ms"] is None
+
+
+def _speculative_member(draft_tokens: int = 8) -> Member:
+    member = _member(1)
+    member.predict = {"selector": "speculative_iter", "groups": 1, "query_width": draft_tokens + 1}
+    member.missing = {}
+    return member
+
+
+def test_only_a_drafting_member_takes_an_accepted_draft_fraction() -> None:
+    drafting = _speculative_member()
+    assert predict.draft_tokens(drafting) == 8
+    assert predict.accepted_draft_fraction(drafting, None) == 0.5
+    assert predict.accepted_draft_fraction(drafting, 1) == 1.0
+    for bad in (-0.1, 1.5, "0.5", True):
+        with pytest.raises(predict.BadCases, match="accepted_draft_fraction"):
+            predict.accepted_draft_fraction(drafting, bad)
+    plain = _member(1)
+    plain.predict = {"selector": "iter", "groups": 2}
+    assert predict.draft_tokens(plain) is None
+    assert predict.accepted_draft_fraction(plain, None) is None
+    with pytest.raises(predict.BadCases, match="does not draft"):
+        predict.accepted_draft_fraction(plain, 0.5)
+
+
+def test_a_drafting_members_cases_get_their_speculative_yield(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_one(*args, **kwargs):
+        return True
+
+    def read(member, cases, log_dir):
+        return {
+            "cases": [{"sections": [{"total_ms": 20.0}]} for _ in cases],
+            "kernel_time_share": {},
+        }
+
+    monkeypatch.setattr(predict.launcher, "run_one", run_one)
+    monkeypatch.setattr(predict, "_read", read)
+    monkeypatch.setattr(predict, "_write_config", lambda *args: tmp_path / "config.json")
+    cases = [
+        {"groups": [{"decode_count": 8, "average_decode_length": 4096}]},
+        {"groups": [{"prefill_chunk_pairs": [[0, 512]]}]},
+    ]
+    member = _speculative_member()
+    default, high = (
+        predict.predict(tmp_path, member, cases, fraction=fraction)["cases"]
+        for fraction in (None, 0.8)
+    )
+    assert default[0]["speculative"] == predict.speculative(8, 0.5, 20.0)
+    assert default[0]["speculative"]["decode_tpot_ms"] == 4.0
+    assert high[0]["speculative"]["tokens_per_step"] == pytest.approx(7.4)
+    # Prefill only: the yield, but no decode TPOT.
+    assert default[1]["speculative"]["decode_tpot_ms"] is None
+    # A member that does not draft answers as before, and refuses a fraction.
+    plain = _member(1)
+    plain.predict, plain.missing = {"selector": "iter", "groups": 1}, {}
+    assert "speculative" not in predict.predict(tmp_path, plain, cases[:1])["cases"][0]
+    with pytest.raises(predict.BadCases, match="does not draft"):
+        predict.predict(tmp_path, plain, cases[:1], fraction=0.5)
+
+
+def test_get_predict_passes_the_accepted_draft_fraction(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = []
+
+    def fake(runs_dir, member, cases, build_type="release", *, analyze=False, fraction=None):
+        seen.append(fraction)
+        return {"cases": [{"sections": []}], "kernel_time_share": {}}
+
+    monkeypatch.setattr(predict, "predict", fake)
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    query = {"preset": PRESET, "tp_size": "1", "decode_count": "8", "average_decode_length": "1024"}
+    answer = client.get(f"{PREFIX}/predict", params={**query, "accepted_draft_fraction": "0.8"})
+    assert answer.status_code == 200 and seen == [0.8]
+    assert answer.json()["request"]["accepted_draft_fraction"] == 0.8
+    plain = client.get(f"{PREFIX}/predict", params=query)
+    assert seen[-1] is None and "accepted_draft_fraction" not in plain.json()["request"]
+
+
+def test_a_fraction_on_a_member_that_lacks_rows_and_does_not_draft_is_400(
+    db: Path, tmp_path: Path
+) -> None:
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    # tp 2 lacks a row: without the fraction it answers 409.
+    answer = client.post(
+        f"{PREFIX}/predict",
+        json={
+            "preset": PRESET,
+            "params": {"tp_size": 2},
+            "cases": [{"groups": [{"decode_count": 8, "average_decode_length": 1024}] * 2}],
+            "accepted_draft_fraction": 0.5,
+        },
+    )
+    assert answer.status_code == 400
+    assert "does not draft" in answer.json()["detail"]
+
+
+def test_get_and_post_refuse_an_out_of_range_fraction_alike(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_one(*args, **kwargs):
+        raise AssertionError("the simulator ran")
+
+    monkeypatch.setattr(predict.launcher, "run_one", run_one)
+    index = _iter_index()
+    index.case_fields = {"speculative_iter": ITER_FIELDS}
+    for member in index.presets[PRESET].members:
+        member.predict = {"selector": "speculative_iter", "groups": 1, "query_width": 9}
+    client = TestClient(create_app(KernelLibrary(FixtureSources(db_path=db), index), tmp_path))
+    case = {"decode_count": "8", "average_decode_length": "1024"}
+    for fraction in (2, -0.1):
+        got = client.get(
+            f"{PREFIX}/predict",
+            params={"preset": PRESET, "tp_size": "1", **case, "accepted_draft_fraction": fraction},
+        )
+        posted = client.post(
+            f"{PREFIX}/predict",
+            json={
+                "preset": PRESET,
+                "params": {"tp_size": 1},
+                "cases": [{"groups": [{"decode_count": 8, "average_decode_length": 1024}]}],
+                "accepted_draft_fraction": fraction,
+            },
+        )
+        assert got.status_code == posted.status_code == 400
+        assert got.json() == posted.json()
+        assert "must be in [0, 1]" in got.json()["detail"]
+
+
+# One part of each growth: a compressed per-token part split over 4 GPUs, a
+# sliding window kept whole on each, and one state per request; and a draft's
+# window the engine keeps in a pool of its own, which counts like any other.
+FP8 = {"label": "fp8 e4m3", "tensors": [{"dtype": "fp8_e4m3"}]}
+BF16 = {"label": "bf16", "tensors": [{"dtype": "bf16"}]}
+FP32 = {"label": "fp32", "tensors": [{"dtype": "fp32"}]}
+KV = {
+    "attention_shards": 4,
+    "layout": {
+        "parts": [
+            {
+                "name": "c4_kv",
+                "model": "target",
+                "precision": FP8,
+                "growth": {"kind": "per_token", "tokens_per_entry": 4},
+                "bytes_per_entry": 400,
+                "one_copy_bytes_per_entry": 400,
+                "per_gpu_bytes_per_entry": 100.0,
+                "placement": {"shards": 4, "replicas": 1},
+                "prefix_reusable": True,
+                "overhead": {
+                    "padded_bytes_per_entry": None,
+                    "copies": None,
+                    "stored_in": "shared_pool",
+                },
+            },
+            {
+                "name": "swa",
+                "model": "target",
+                "precision": BF16,
+                "growth": {"kind": "sliding_window", "window_tokens": 128},
+                "bytes_per_entry": 40,
+                "one_copy_bytes_per_entry": 10,
+                "per_gpu_bytes_per_entry": 10.0,
+                "placement": {"shards": 1, "replicas": 4},
+                "prefix_reusable": True,
+                "overhead": {
+                    "padded_bytes_per_entry": None,
+                    "copies": None,
+                    "stored_in": "shared_pool",
+                },
+            },
+            {
+                "name": "state",
+                "model": "target",
+                "precision": FP32,
+                "growth": {"kind": "per_request"},
+                "bytes_per_entry": 4000,
+                "one_copy_bytes_per_entry": 1000,
+                "per_gpu_bytes_per_entry": 1000.0,
+                "placement": {"shards": 1, "replicas": 4},
+                "prefix_reusable": False,
+                "overhead": {
+                    "padded_bytes_per_entry": 6000,
+                    "copies": 2,
+                    "stored_in": "shared_pool",
+                },
+            },
+            {
+                "name": "draft_swa",
+                "model": "draft",
+                "precision": BF16,
+                "growth": {"kind": "sliding_window", "window_tokens": 64},
+                "bytes_per_entry": 80,
+                "one_copy_bytes_per_entry": 80,
+                "per_gpu_bytes_per_entry": 20.0,
+                "placement": {"shards": 4, "replicas": 1},
+                "prefix_reusable": True,
+                "overhead": {
+                    "padded_bytes_per_entry": None,
+                    "copies": None,
+                    "stored_in": "own_pool",
+                },
+            },
+        ],
+        "engine": {"block_tokens": None, "fixed_device_bytes": 0},
+    },
+}
+
+
+def test_a_requests_kv_cache_is_each_parts_entries_times_its_entry() -> None:
+    sizes = attention.sizes(KV, 1001)
+    c4, swa, state, draft = sizes["parts"]
+    assert (c4["model"], c4["precision"]["label"]) == ("target", "fp8 e4m3")
+    # Where the engine keeps a part is the only engine field passed on.
+    assert c4["overhead"] == {"stored_in": "shared_pool"}
+    assert state["overhead"] == {"stored_in": "shared_pool"}
+    # A compressed part rounds its entries up; a window holds at most its tokens.
+    assert (c4["tokens_held"], c4["entries"]) == (1001, 251)
+    assert c4["bytes"] == {"one_copy": 100400, "per_gpu": 25100.0, "partition": 100400}
+    assert (swa["tokens_held"], swa["entries"]) == (128, 128)
+    assert swa["bytes"] == {"one_copy": 1280, "per_gpu": 1280.0, "partition": 5120}
+    assert (state["tokens_held"], state["entries"]) == (None, 1)
+    # The draft's window counts like any other part, though its engine keeps
+    # it in a pool of its own.
+    assert (draft["model"], draft["overhead"]) == ("draft", {"stored_in": "own_pool"})
+    assert draft["bytes"] == {"one_copy": 5120, "per_gpu": 1280.0, "partition": 5120}
+    assert sizes["total"] == {"one_copy": 107800, "per_gpu": 28660.0, "partition": 114640}
+    assert sizes["per_token"] == {"one_copy": 100, "per_gpu": 25.0, "partition": 100}
+    assert sizes["window"] == {"one_copy": 6400, "per_gpu": 2560.0, "partition": 10240}
+    assert sizes["per_request"] == {"one_copy": 1000, "per_gpu": 1000.0, "partition": 4000}
+    assert sum(p["share"] for p in sizes["parts"]) == pytest.approx(1.0)
+    # Below the window it holds every token.
+    assert attention.sizes(KV, 100)["parts"][1]["entries"] == 100
+
+
+def test_get_attention_sizes_one_members_kv_cache_at_a_length(db: Path, tmp_path: Path) -> None:
+    index = _index()
+    for member in index.presets[PRESET].members:
+        member.predict = {"selector": "iter", "groups": 1, "max_model_len": 4096}
+    index.presets[PRESET].members[0].kv_cache = KV
+    client = TestClient(create_app(KernelLibrary(FixtureSources(db_path=db), index), tmp_path))
+
+    def get(**query) -> object:
+        return client.get(f"{PREFIX}/attention", params={"preset": PRESET, **query})
+
+    answer = get(tp_size=1, tokens=1001)
+    assert answer.status_code == 200
+    document = answer.json()
+    assert (document["params"], document["tokens"], document["max_model_len"]) == (
+        {"tp_size": 1},
+        1001,
+        4096,
+    )
+    assert document["kv_cache"]["attention_shards"] == 4
+    assert document["kv_cache"]["total"] == {
+        "one_copy": 107800,
+        "per_gpu": 28660.0,
+        "partition": 114640,
+    }
+    assert answer.headers["cache-control"] == "public, max-age=3600"
+    assert get(tp_size=1, tokens=4097).status_code == 400
+    assert get(tp_size=1, tokens=0).status_code == 400
+    assert get(tp_size=1).status_code == 422
+    assert get(tp_size=4, tokens=10).status_code == 400
+    # A member without a KV cache (an FFN side) answers why.
+    assert get(tp_size=2, tokens=10).status_code == 409
+
+
+def test_the_get_routes_document_their_query_in_openapi(db: Path, tmp_path: Path) -> None:
+    """An agent that reads only openapi.json learns every parameter: the case
+    fields of GET /predict, spelled per type, and GET /attention's tokens."""
+    client = TestClient(
+        create_app(KernelLibrary(FixtureSources(db_path=db), _iter_index()), tmp_path)
+    )
+    paths = client.get(f"{PREFIX}/openapi.json").json()["paths"]
+    predict_get = paths[f"{PREFIX}/predict"]["get"]
+    params = {p["name"]: p for p in predict_get["parameters"]}
+    assert {"preset", "prefill_chunk_pairs", "decode_kv_lens", "tokens_per_group"} <= set(params)
+    assert "0:2048,128:64" in params["prefill_chunk_pairs"]["description"]
+    assert "tp_size=2" in predict_get["description"]
+    attention_get = paths[f"{PREFIX}/attention"]["get"]
+    assert {p["name"] for p in attention_get["parameters"]} == {"preset", "tokens"}
+    assert attention_get["summary"] == "One request's KV cache at a context length"
+    # POST /predict keeps its body.
+    assert "requestBody" in paths[f"{PREFIX}/predict"]["post"]
+
+
+def test_leaf_limits_are_keyed_like_the_cost_log_rows(tmp_path):
+    payloads = tmp_path / "payloads"
+    payloads.mkdir()
+    row = {"pool_tag": "predict", "worker_id": 0, "iter_id": 1, "section": "iter", "layer": 0}
+    columns = {"ms": [0.5], "locked": {"bound": ["memory"], "hardware_ms": [0.25]}}
+    (payloads / "kernel_limits_leaves.json").write_text(
+        json.dumps({"available": True, "rows": [{**row, **columns}]})
+    )
+    assert predict._leaf_limits(tmp_path) == ({(1, "iter", 0): columns}, None)
+    reason = "cost_log holds 2048 rows (> 1024)"
+    (payloads / "kernel_limits_leaves.json").write_text(
+        json.dumps({"available": False, "meta": {"reason": reason}})
+    )
+    assert predict._leaf_limits(tmp_path) == ({}, reason)
+    limits, why = predict._leaf_limits(tmp_path / "missing")
+    assert limits == {}
+    assert why.startswith("kernel-limits payload unreadable")

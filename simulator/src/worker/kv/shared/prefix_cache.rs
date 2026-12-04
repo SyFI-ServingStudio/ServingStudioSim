@@ -26,7 +26,9 @@
 //! that a decode run elsewhere hands back extends the prompt's entry, its
 //! prompt-end state kept as the retention picks it ([`PrefixCache::hand_back`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+use crate::common::IdMap;
 
 use serde::Deserialize;
 
@@ -267,10 +269,10 @@ pub(crate) struct PrefixCache {
     /// Context tokens the entries keep; reported in receipts.
     used_tokens: u64,
     policy: PrefixCachePolicy,
-    entries: HashMap<u32, PrefixEntry>,
+    entries: IdMap<u32, PrefixEntry>,
     /// The states a running request of the session carries from the entry it
     /// took, until its context returns.
-    carried: HashMap<u32, Carried>,
+    carried: IdMap<u32, Carried>,
     /// `entries` ordered by the policy's eviction key, session id last, so the
     /// victim is the first element. A retained entry never changes (a hit
     /// removes it), so only insert and remove touch this.
@@ -289,8 +291,8 @@ impl PrefixCache {
             used_units: 0,
             used_tokens: 0,
             policy: budget.policy,
-            entries: HashMap::new(),
-            carried: HashMap::new(),
+            entries: IdMap::default(),
+            carried: IdMap::default(),
             eviction_order: BTreeSet::new(),
             next_sequence: 0,
         }
@@ -855,8 +857,16 @@ mod tests {
     /// [`end_state_cache`] keeping the round-end states `retention` picks.
     fn retention_cache(capacity: u64, retention: StateRetention) -> PrefixCache {
         let layout = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("kv", 1))
-            .with_part(KvCachePart::per_request("state", 500));
+            .with_part(KvCachePart::per_token(
+                "kv",
+                1,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::per_request(
+                "state",
+                500,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ));
         let accounting = KvAccounting::resolve(
             &layout,
             KvAccountingOptions {
@@ -880,7 +890,11 @@ mod tests {
     #[test]
     fn runtime_config_resolves_disabled_uncapped_and_bounded_unit_limits() {
         // 2000-byte units, 1000 of them over two shards.
-        let layout = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 2_000));
+        let layout = KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "kv",
+            2_000,
+            crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+        ));
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 2_000_000).unwrap();
         assert_eq!(

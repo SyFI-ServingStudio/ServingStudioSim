@@ -25,18 +25,18 @@
 
 use std::collections::HashMap;
 
-use crate::common::RequestId;
+use crate::common::{IdMap, RequestId};
 use crate::worker::kv::ResolvedPrefillContext;
 use crate::worker::shared::advance_scope::PartitionId;
 
 pub(crate) struct RequestLedger {
     /// Reserved-but-not-yet-resident footprints, as `(partition, charge)`,
     /// with the sequence number each was promised at.
-    promised: HashMap<RequestId, (PartitionId, u64, u64)>,
+    promised: IdMap<RequestId, (PartitionId, u64, u64)>,
     /// The sequence number the next promise gets.
     next_promise: u64,
     /// Full-footprint reservations held across partial-prefill iterations.
-    chunked_prefill: HashMap<RequestId, (PartitionId, u64)>,
+    chunked_prefill: IdMap<RequestId, (PartitionId, u64)>,
     /// Charge and count of `promised` plus `chunked_prefill`, per partition.
     reserved_by_partition: Vec<(u64, u32)>,
     /// Context tokens a host tier holds for a request of `promised` or
@@ -46,16 +46,16 @@ pub(crate) struct RequestLedger {
     reserved_context_by_partition: Vec<u64>,
     /// Prefilled KV awaiting a decode-side pull acknowledgement, as
     /// `(partition, units, context tokens)`.
-    held: HashMap<RequestId, (PartitionId, u64, u64)>,
+    held: IdMap<RequestId, (PartitionId, u64, u64)>,
     held_by_partition: Vec<u64>,
     /// Units kept free per partition for staged tier reads: the partition's
     /// held amount is at least this, so holds inside it add nothing.
     loading_area_by_partition: Vec<u64>,
     /// Sticky placement. Outlives `promised`; cleared on release.
-    placement: HashMap<RequestId, PartitionId>,
+    placement: IdMap<RequestId, PartitionId>,
     /// Runtime prefill facts stay beside placement; the shared request record
     /// carries only the immutable declaration.
-    resolved_prefill_contexts: HashMap<RequestId, ResolvedPrefillContext>,
+    resolved_prefill_contexts: IdMap<RequestId, ResolvedPrefillContext>,
     /// Charges a request holds on partitions other than (or beside) its own,
     /// as `(partition mask, units per partition)`: a phase-switched server's
     /// TP-prefill replica, the KDA slices awaiting a gather, a decode's KDA
@@ -107,17 +107,17 @@ impl CrossCharge {
 impl RequestLedger {
     pub(crate) fn new(num_partitions: usize) -> Self {
         Self {
-            promised: HashMap::new(),
+            promised: IdMap::default(),
             next_promise: 0,
-            chunked_prefill: HashMap::new(),
+            chunked_prefill: IdMap::default(),
             reserved_by_partition: vec![(0, 0); num_partitions],
             reserved_context: HashMap::new(),
             reserved_context_by_partition: vec![0; num_partitions],
-            held: HashMap::new(),
+            held: IdMap::default(),
             held_by_partition: vec![0; num_partitions],
             loading_area_by_partition: vec![0; num_partitions],
-            placement: HashMap::new(),
-            resolved_prefill_contexts: HashMap::new(),
+            placement: IdMap::default(),
+            resolved_prefill_contexts: IdMap::default(),
             cross: HashMap::new(),
             cross_by_partition: vec![0; num_partitions],
             cp_copy_by_partition: vec![0; num_partitions],

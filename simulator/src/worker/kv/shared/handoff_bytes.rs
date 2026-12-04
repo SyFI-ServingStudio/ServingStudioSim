@@ -192,9 +192,9 @@ mod tests {
 
     fn stage(mla: u64, kda: u64) -> KvCacheLayout {
         KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("mla", mla))
-            .with_part(KvCachePart::compressed("indexer", 4, mla / 4))
-            .with_part(KvCachePart::per_request("kda", kda))
+            .with_part(KvCachePart::per_token("mla", mla, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+            .with_part(KvCachePart::compressed("indexer", 4, mla / 4, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+            .with_part(KvCachePart::per_request("kda", kda, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
     fn a_decode_layout_must_cache_the_same_per_token_bytes() {
         let stages = [stage(1_024, 300), stage(512, 200)];
         // The decode keeps eight state copies and a drafter's state.
-        let decode = stage(1_536, 4_000).with_part(KvCachePart::per_request("draft", 64));
+        let decode = stage(1_536, 4_000).with_part(KvCachePart::per_request("draft", 64, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         let check = check_handoff_layouts(&stages, &decode).unwrap();
         assert_eq!(check.sent_state_bytes, 500);
         assert_eq!(check.received_state_bytes, 4_064);
@@ -248,11 +248,11 @@ mod tests {
         assert_eq!(check.per_token_bytes, 1_536 + 384 / 4);
 
         assert!(check_handoff_layouts(&stages, &stage(1_024, 500)).is_err());
-        let per_token_draft = stage(1_536, 500).with_part(KvCachePart::per_token("draft", 8));
+        let per_token_draft = stage(1_536, 500).with_part(KvCachePart::per_token("draft", 8, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         assert!(check_handoff_layouts(&stages, &per_token_draft).is_err());
         let no_state = KvCacheLayout::new()
-            .with_part(KvCachePart::per_token("mla", 1_536))
-            .with_part(KvCachePart::compressed("indexer", 4, 384));
+            .with_part(KvCachePart::per_token("mla", 1_536, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+            .with_part(KvCachePart::compressed("indexer", 4, 384, crate::arch::kv_layout::KvPrecision::FP8_E4M3));
         assert!(check_handoff_layouts(&stages, &no_state).is_err());
     }
 }

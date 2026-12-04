@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use crate::common::{RequestId, SessionInput};
+use crate::common::{IdMap, RequestId, SessionInput};
 
 /// The thresholds of [`CacheAwareRouter`]; [`Default`] is vllm-router's.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,7 +61,7 @@ pub struct CacheAwareRouter {
     /// Requests routed to each instance and not yet complete.
     load: Vec<u32>,
     /// Each outstanding request's instance.
-    routed: HashMap<RequestId, usize>,
+    routed: IdMap<RequestId, usize>,
     /// Each session's last instance and that request's input tokens.
     tree: HashMap<u32, (usize, u64)>,
 }
@@ -72,7 +72,7 @@ impl CacheAwareRouter {
         Self {
             config,
             load: vec![0; instances],
-            routed: HashMap::new(),
+            routed: IdMap::default(),
             tree: HashMap::new(),
         }
     }

@@ -186,7 +186,7 @@ fn cost_log_coverage_from_run_meta(json: &Value) -> CostLogCoverage {
 /// covers the one worker it folds per pool. Callers that need the run's GPU
 /// identity should try [`read_run_meta`] first and fall back here; without the
 /// fallback a prediction has no hardware peaks at all, which silently collapses
-/// the R5 hardware limit onto R4 and leaves the R6/R7 floors unattributed.
+/// the R5 hardware limit onto R4b and leaves the R6/R7 floors unattributed.
 pub fn read_prediction_gpu(log_dir: &Path) -> Option<(usize, String)> {
     let path = resolve_artifact_path(log_dir, "prediction.meta.json");
     let text = fs::read_to_string(path).ok()?;
@@ -391,6 +391,26 @@ pub fn read_worker_gpu_counts(log_dir: &Path) -> Option<Vec<(String, u16, usize)
         })
         .collect();
     (!rows.is_empty()).then_some(rows)
+}
+
+/// Physical GPU count of each worker the caller folds, from whichever producer
+/// wrote the run: a simulation's `run_meta.json` roster, else a timing
+/// prediction's single `prediction.meta.json` `gpu_count` (a prediction folds one
+/// worker per pool, so that count describes every worker its manifests name).
+/// `None` when neither sidecar names a GPU count.
+pub fn resolve_worker_gpu_counts<'a>(
+    log_dir: &Path,
+    workers: impl IntoIterator<Item = &'a (String, u16)>,
+) -> Option<Vec<(String, u16, usize)>> {
+    read_worker_gpu_counts(log_dir).or_else(|| {
+        let (gpu_count, _) = read_prediction_gpu(log_dir)?;
+        Some(
+            workers
+                .into_iter()
+                .map(|(pool_tag, worker_id)| (pool_tag.clone(), *worker_id, gpu_count))
+                .collect(),
+        )
+    })
 }
 
 pub fn report_path(log_dir: &Path, name: &str) -> PathBuf {
