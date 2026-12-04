@@ -513,7 +513,7 @@ struct DraftLayer {
     mlp_ar: Option<DraftTpAllReduce>,
 }
 
-struct DraftStage {
+pub(crate) struct DraftStage {
     num_layers: u32,
     block: u32,
     window: u32,
@@ -529,14 +529,14 @@ struct DraftStage {
 }
 
 #[derive(Clone, Debug, Default)]
-struct DraftStep {
-    requests: u32,
-    context_rows: u32,
-    mean_context: u32,
+pub(crate) struct DraftStep {
+    pub(crate) requests: u32,
+    pub(crate) context_rows: u32,
+    pub(crate) mean_context: u32,
 }
 
 impl DraftStage {
-    fn build(
+    pub(crate) fn build(
         name: &str,
         d: &ErgoDsparkCfg,
         parallel: &ErgoParallel,
@@ -760,7 +760,7 @@ impl DraftStage {
         })
     }
 
-    fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+    pub(crate) fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
         let mut children = vec![
             self.fc.compile(b),
             self.hidden_norm.compile(b),
@@ -813,7 +813,7 @@ impl DraftStage {
         }
     }
 
-    fn eval(&self, step: &DraftStep, ev: &mut Evaluator) {
+    pub(crate) fn eval(&self, step: &DraftStep, ev: &mut Evaluator) {
         let r = step.requests;
         let q = r * self.block;
         let ctx = step.context_rows;
