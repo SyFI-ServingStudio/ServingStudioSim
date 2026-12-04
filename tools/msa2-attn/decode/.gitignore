@@ -1,0 +1,3 @@
+profile/*/reports/
+profile/*/analysis/raw.csv
+__pycache__/
