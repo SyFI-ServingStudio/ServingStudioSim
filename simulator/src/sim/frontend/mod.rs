@@ -740,12 +740,17 @@ mod tests {
         });
         assert_eq!(
             sent,
-            vec![(RequestId(0), 5.0, Some(0.0)), (RequestId(1), 5.01, Some(1.0))]
+            vec![
+                (RequestId(0), 5.0, Some(0.0)),
+                (RequestId(1), 5.01, Some(1.0))
+            ]
         );
 
         // Without a front end nothing is stamped: arrival is the send.
         let mut plain = load_text(&[big_then_small(dir.path())], 1.0).unwrap();
-        plain.drain_due(Time::from_ms(0.0), |request| assert_eq!(request.core.sent_time, None));
+        plain.drain_due(Time::from_ms(0.0), |request| {
+            assert_eq!(request.core.sent_time, None)
+        });
     }
 
     #[test]

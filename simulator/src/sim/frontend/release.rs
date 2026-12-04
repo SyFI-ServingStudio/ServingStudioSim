@@ -179,7 +179,10 @@ impl FrontEndQueue {
     /// `index` was sent at `sent`: it starts on the first free worker.
     fn enter(&mut self, index: usize, sent: Time) {
         self.sent[index] = sent;
-        let Reverse(free) = self.free_at.pop().expect("front end has at least one worker");
+        let Reverse(free) = self
+            .free_at
+            .pop()
+            .expect("front end has at least one worker");
         let done = sent.max(free) + self.service[index];
         self.free_at.push(Reverse(done));
         self.leaving.push(Reverse((done, index as u32)));
@@ -397,7 +400,11 @@ impl ReplayScheduler {
     /// Only independent requests are supported: a chained round's send time
     /// depends on its predecessor's completion, which this queue does not see.
     /// Refused rather than approximated.
-    pub(super) fn install_front_end(&mut self, spec: ServerFrontEnd, service: Vec<Time>) -> Result<()> {
+    pub(super) fn install_front_end(
+        &mut self,
+        spec: ServerFrontEnd,
+        service: Vec<Time>,
+    ) -> Result<()> {
         if matches!(self.dependency, SessionDependencyState::Chained { .. }) {
             bail!("workload.frontend_workers is supported only for traces without sessions");
         }
@@ -510,7 +517,10 @@ impl ReplayScheduler {
             release_time = release_time.max(now);
         }
         // Behind a front end the request was sent before it was released.
-        let sent = self.front_end.as_ref().map(|front_end| front_end.sent[index]);
+        let sent = self
+            .front_end
+            .as_ref()
+            .map(|front_end| front_end.sent[index]);
         self.admit(releases, index, release_time)
             .map(|(index, release_time)| (index, release_time, sent))
     }

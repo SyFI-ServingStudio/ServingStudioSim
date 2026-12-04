@@ -567,7 +567,8 @@ mod tests {
 
     #[test]
     fn without_a_send_time_ttft_counts_from_arrival() {
-        let mut record = RequestRecord::from_request(text_request(RequestId(0), 10, 2, Time::from_ms(600.0)));
+        let mut record =
+            RequestRecord::from_request(text_request(RequestId(0), 10, 2, Time::from_ms(600.0)));
         record.record_first_token(Time::from_ms(700.0), false);
 
         let row = slo_entry(RequestId(0), Time::from_ms(700.0), &record);
