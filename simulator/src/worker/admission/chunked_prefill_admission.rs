@@ -1114,8 +1114,7 @@ where
                 now,
             );
             // vLLM records this on every step that was not deferred.
-            self.prefill_capacity_bound[partition] =
-                self.partition_policies[partition].0.len() > 0;
+            self.prefill_capacity_bound[partition] = self.partition_policies[partition].0.len() > 0;
         }
 
         let mut had_prefill = false;
@@ -1313,10 +1312,16 @@ where
         let num_partitions = kv_store.num_partitions();
         if num_partitions > 1
             && self.prefill_schedule_interval > 1
-            && self.partition_policies.iter().all(|(policy, _)| policy.len() == 0)
+            && self
+                .partition_policies
+                .iter()
+                .all(|(policy, _)| policy.len() == 0)
             && self.reads.len() == 0
             && self.started_prefills.iter().all(Vec::is_empty)
-            && self.back.as_ref().is_none_or(|back| back.waiting.is_empty())
+            && self
+                .back
+                .as_ref()
+                .is_none_or(|back| back.waiting.is_empty())
             && (0..num_partitions as u16).all(|partition| !kv_store.has_live_decode(partition))
         {
             self.executed_steps = 0;

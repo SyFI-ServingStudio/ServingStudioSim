@@ -687,7 +687,10 @@ mod tests {
 
     // ---- prefill schedule interval (vLLM --prefill-schedule-interval) ------
 
-    fn interval_worker(store: SharedRequests, max_batch_tokens: u32) -> ChunkedPrefillWorker<FakeModel> {
+    fn interval_worker(
+        store: SharedRequests,
+        max_batch_tokens: u32,
+    ) -> ChunkedPrefillWorker<FakeModel> {
         chunked_worker_with(
             store,
             FakeModel::for_ms(1.0),
