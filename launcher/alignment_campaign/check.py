@@ -609,6 +609,8 @@ def capture_stand_in(pack: Pack, case: Case) -> Case:
             stand_in: object = 1.0
         elif name == "speculative_acceptance":
             stand_in = [0.5] * depth
+        elif name == "speculative_acceptance_per_request":
+            stand_in = {}
         else:
             stand_in = [{"from": 1, "p": [1 / (depth + 1)] * (depth + 1)}]
         changes[name] = Calibrated(value=stand_in, status="measured", derived_from="check stand-in")
@@ -627,6 +629,10 @@ def _check_rendering(pack: Pack, host: HostProfile) -> list[Finding]:
             if case.variant not in pack.variants:
                 continue  # already reported by _check_identity
             where = f"cases[{case.slug}]"
+            # Which inputs come from the capture is part of the experiment: a
+            # case replaying per-request acceptance renders the same configs
+            # as its predictive twin until the capture fills them in.
+            capture_names = ",".join(sorted(case.capture_fields))
             case = capture_stand_in(pack, case)
             case_dir = out_root / case.slug
             case_dir.mkdir(parents=True, exist_ok=True)
@@ -645,7 +651,7 @@ def _check_rendering(pack: Pack, host: HostProfile) -> list[Finding]:
             findings += _load_rendered(pack, case, case_dir)
             findings += _check_cross_phase(pack, case, documents)
 
-            key = _config_signature(documents, traces)
+            key = _config_signature(documents, traces) + "|" + capture_names
             if key in signatures:
                 findings.append(
                     Finding("error", where,

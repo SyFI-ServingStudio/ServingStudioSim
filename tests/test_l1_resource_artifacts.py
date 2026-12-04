@@ -572,6 +572,8 @@ def test_measured_gpu_identity_mismatch_rejected_programmatically() -> None:
 
     # Same canonical SKU via alias → ok.
     _validate_measured_gpu_identity("H200-SXM-141GB", "NVIDIA H200")
+    # HGX B300 reports itself to torch/NVML as "NVIDIA B300 SXM6 AC"; DB rows are keyed "NVIDIA B300".
+    _validate_measured_gpu_identity("NVIDIA B300", "NVIDIA B300 SXM6 AC")
 
     # Cache-only (no observed GPU) → ok, nothing fabricated.
     _validate_measured_gpu_identity("NVIDIA H200", None)

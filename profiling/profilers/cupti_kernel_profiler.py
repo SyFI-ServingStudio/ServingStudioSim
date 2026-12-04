@@ -110,6 +110,14 @@ def _site_roots() -> list[Path]:
 def _resolve_cupti_paths() -> tuple[Path, Path]:
     candidates: list[tuple[Path, Path]] = []
     for root in _site_roots():
+        # CUDA 13 wheels (torch cu130) install CUPTI under nvidia/cu13. Prefer it
+        # to Triton's bundled CUPTI 12, which rejects SM103 (B300) with
+        # CUPTI_ERROR_INVALID_DEVICE.
+        cu13 = root / "nvidia" / "cu13"
+        if (cu13 / "include" / "cupti.h").exists() and any(
+            (cu13 / "lib").glob("libcupti.so*")
+        ):
+            candidates.append((cu13 / "include", cu13 / "lib"))
         include_dir = root / "nvidia" / "cuda_cupti" / "include"
         lib_dir = root / "nvidia" / "cuda_cupti" / "lib"
         if (include_dir / "cupti.h").exists() and any(lib_dir.glob("libcupti.so*")):

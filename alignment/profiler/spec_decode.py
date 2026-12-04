@@ -15,8 +15,12 @@ def replay_delta(before: dict, after: dict) -> dict:
         name: delta(name, before[name], after[name])
         for name in ("num_drafts", "num_draft_tokens", "num_accepted_tokens")
     }
-    left_positions = before["accepted_per_position"]
-    right_positions = after["accepted_per_position"]
+    left_positions = dict(before["accepted_per_position"])
+    right_positions = dict(after["accepted_per_position"])
+    # A lazily labelled exporter (vllm-rs) has no position rows until a position is
+    # first counted; a missing row is a zero counter, not a changed population.
+    if not left_positions and before["num_drafts"] == 0:
+        left_positions = {position: 0 for position in right_positions}
     if left_positions.keys() != right_positions.keys():
         raise ValueError("spec-decode position population changed across replay")
     positions = {

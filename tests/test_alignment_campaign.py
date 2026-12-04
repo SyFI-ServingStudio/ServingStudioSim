@@ -87,6 +87,22 @@ CAPTURED_SPEC_METRICS = {
             "7": 9045,
         },
     },
+    "ergo_mxfp4_b300_tp8_ep8": {
+        "schema_version": 1,
+        "num_drafts": 29027,
+        "draft_tokens": 232216,
+        "accepted_tokens": 106345,
+        "accepted_tokens_per_position": {
+            "0": 21778,
+            "1": 17129,
+            "2": 14175,
+            "3": 12399,
+            "4": 11244,
+            "5": 10404,
+            "6": 9863,
+            "7": 9353,
+        },
+    },
     "kimi_k31_pro_nvfp4_b200x2_tp8dp2_ep16": {
         "schema_version": 1,
         "num_drafts": 30990,

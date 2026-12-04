@@ -127,6 +127,9 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
     back: Option<BackBatching>,
+    /// vLLM `max_num_seqs`: running requests (resident decodes plus started
+    /// prompts) per partition. `None` leaves only the token cap.
+    max_num_seqs: Option<u32>,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -230,7 +233,16 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             session_partitions: None,
             external_decode: None,
             back: None,
+            max_num_seqs: None,
         }
+    }
+
+    /// Cap each partition's running requests at vLLM's `max_num_seqs`: a
+    /// prompt that would make one more waits, as in vLLM's scheduler.
+    pub(crate) fn with_max_num_seqs(mut self, max_num_seqs: Option<u32>) -> Self {
+        assert!(max_num_seqs != Some(0), "max_num_seqs must be positive");
+        self.max_num_seqs = max_num_seqs;
+        self
     }
 
     /// Batch the back pass of a bounded-replay arch through `stash`.
@@ -1008,14 +1020,20 @@ where
         // One short prompt can create a whole verify window next iteration.
         // Reserve those future query slots before admitting its prefill; an
         // unfinished started prompt keeps its reservation across iterations.
-        let future_decode_slots = (query_width > 1).then(|| {
+        // `max_num_seqs` bounds the same slots: a request that will decode
+        // holds one from admission until it finishes.
+        let token_slots = self.max_batch_tokens / decode_budget;
+        let decode_slots = self
+            .max_num_seqs
+            .map_or(token_slots, |cap| cap.min(token_slots));
+        let future_decode_slots = (query_width > 1 || self.max_num_seqs.is_some()).then(|| {
             (0..num_partitions)
                 .map(|partition| {
                     let started = self.started_prefills[partition]
                         .iter()
                         .filter(|candidate| candidate.remaining_output_tokens > 1)
                         .count() as u32;
-                    (self.max_batch_tokens / decode_budget)
+                    decode_slots
                         .saturating_sub(kv_store.live_decode_count(partition as u16))
                         .saturating_sub(started)
                 })

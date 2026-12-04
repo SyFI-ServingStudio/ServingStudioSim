@@ -595,6 +595,8 @@ def run_profile(cfg: ProfileConfig, *, resume: bool = False, warm_only: bool = F
         capture_timer_cancelled = threading.Event()
         capture_timer: threading.Thread | None = None
         capture_timer_errors: list[BaseException] = []
+        window_spans = cfg.nsys.capture_window_spans() if is_nsys else None
+        window_scheduler: nsys_capture.CaptureWindowScheduler | None = None
         try:
             if peers is not None:
                 peers.wait_started(600.0)
@@ -622,13 +624,21 @@ def run_profile(cfg: ProfileConfig, *, resume: bool = False, warm_only: bool = F
 
             def measurement_ready() -> None:
                 nonlocal cuda_profile_active, capture_timer, counters_before
-                nonlocal replay_start_monotonic_ns, measurement_log_offset
+                nonlocal replay_start_monotonic_ns, measurement_log_offset, window_scheduler
                 if not driver.wait_for_idle(base_url, cfg.idle, cfg.server):
                     raise RuntimeError("server did not drain before measurement")
                 measurement_log_offset = server_log.stat().st_size
                 if peers is not None:
                     peer_marks.update(peers.mark())
-                if is_nsys and cfg.nsys.capture_mode == "cuda_profiler_api":
+                if window_spans is not None:
+                    # Several windows: a scheduler thread opens and closes each
+                    # one; a window at offset 0 is open before the replay starts.
+                    window_scheduler = nsys_capture.CaptureWindowScheduler(
+                        window_spans,
+                        lambda active: driver.set_cuda_profile(base_url, active=active),
+                    )
+                    window_scheduler.start()
+                elif is_nsys and cfg.nsys.capture_mode == "cuda_profiler_api":
                     driver.set_cuda_profile(base_url, active=True)
                     cuda_profile_active = True
                 if cuda_profile_active and cfg.nsys.capture_duration_seconds is not None:
@@ -683,6 +693,13 @@ def run_profile(cfg: ProfileConfig, *, resume: bool = False, warm_only: bool = F
                 capture_timer.join()
             if capture_timer_errors:
                 raise RuntimeError("bounded NSYS capture stop failed") from capture_timer_errors[0]
+            if window_scheduler is not None:
+                drive_summary["nsys_capture_windows"] = window_scheduler.finish()
+                print(
+                    f"[profile] capture windows: {window_scheduler.started_windows}/"
+                    f"{len(window_spans)} started",
+                    flush=True,
+                )
             drive_summary["reached_idle"] = driver.wait_for_idle(base_url, cfg.idle, cfg.server)
             if speculative:
                 if not drive_summary["reached_idle"]:
@@ -713,6 +730,10 @@ def run_profile(cfg: ProfileConfig, *, resume: bool = False, warm_only: bool = F
             capture_timer_cancelled.set()
             if capture_timer is not None:
                 capture_timer.join()
+            if window_scheduler is not None:
+                # Idempotent after a clean finish; on an error path it closes an
+                # open window without masking the original error.
+                window_scheduler.finish(raise_errors=False)
             if cuda_profile_active:
                 # Preserve the original workload error if the emergency stop
                 # also fails; `_shutdown` still lets nsys finalize its report.
@@ -802,18 +823,20 @@ def _fold_peers(
     drive_summary = {**drive_summary, "measurement_log_offset": merged_offset, "multinode": folded}
     if nsys_executable is not None:
         local = cfg.local_gpu_count
-        head_rep = out_rep.with_suffix(".nsys-rep")
-        head_sqlite = nsys_capture.export_sqlite(nsys_executable, head_rep)
+        windows = _capture_window_count(drive_summary)
+        head_sqlite = nsys_capture.export_capture(nsys_executable, out_rep, windows)
         node0_sqlite = nsys_dir / f"{cfg.name}_node0.sqlite"
         os.replace(head_sqlite, node0_sqlite)
         peer_sqlite = {
-            k: nsys_capture.export_sqlite(
-                nsys_executable, nsys_dir / f"{cfg.name}_node{k}.nsys-rep"
+            k: nsys_capture.export_capture(
+                nsys_executable, nsys_dir / f"{cfg.name}_node{k}", windows
             )
             for k in k_range
         }
+        # Window provenance rides in node 0's export (all nodes share the
+        # windows; peers move onto node 0's timeline here).
         folded["nsys_merge"] = multinode.merge_nsys_sqlite(
-            node0_sqlite, peer_sqlite, local, head_rep.with_suffix(".sqlite")
+            node0_sqlite, peer_sqlite, local, out_rep.with_suffix(".sqlite")
         )
     drive_summary_path.write_text(json.dumps(drive_summary, indent=2))
     return drive_summary
@@ -1015,20 +1038,31 @@ def _finalize_profile(
         )
         return result
 
-    rep_alt = out_rep.with_suffix(".nsys-rep")
-    rep = rep_alt if rep_alt.exists() else out_rep
-    exported_sqlite = rep.with_suffix(".sqlite")
-    if nsys_executable is None:
-        # Resume path: the SQLite export is a pure function of the immutable
-        # `.nsys-rep`, so an existing one is reused rather than re-derived.
-        if not exported_sqlite.is_file():
-            raise FileNotFoundError(
-                f"cannot resume: no SQLite export beside {rep}; re-run `alignment profile` "
-                "without --resume, or export it with `nsys export --type sqlite`"
-            )
-        sqlite_path = exported_sqlite
+    if nsys_executable is not None and os.environ.get("VIBESIM_NSYS_CAPTURE_ONLY") == "1":
+        # Capture host only: leave the export and parse to `alignment profile --resume`
+        # on another machine (the GPU node is the expensive part).
+        (log_dir / "CAPTURE_ONLY").write_text("export/parse skipped; run alignment profile --resume\n")
+        print("[profile] capture only: skipping SQLite export and parse (VIBESIM_NSYS_CAPTURE_ONLY=1)")
+        return {"capture_only": True, "log_dir": str(log_dir)}
+
+    window_count = _capture_window_count(drive_summary)
+    if window_count is not None:
+        sqlite_path = _windowed_capture_sqlite(out_rep, window_count, nsys_executable)
     else:
-        sqlite_path = nsys_capture.export_sqlite(nsys_executable, rep)
+        rep_alt = out_rep.with_suffix(".nsys-rep")
+        rep = rep_alt if rep_alt.exists() else out_rep
+        exported_sqlite = rep.with_suffix(".sqlite")
+        if nsys_executable is None:
+            # Resume path: the SQLite export is a pure function of the immutable
+            # `.nsys-rep`, so an existing one is reused rather than re-derived.
+            if not exported_sqlite.is_file():
+                raise FileNotFoundError(
+                    f"cannot resume: no SQLite export beside {rep}; re-run `alignment profile` "
+                    "without --resume, or export it with `nsys export --type sqlite`"
+                )
+            sqlite_path = exported_sqlite
+        else:
+            sqlite_path = nsys_capture.export_sqlite(nsys_executable, rep)
     validation = nsys_capture.validate_export(sqlite_path)
     print(
         f"[profile] export ok: sqlite={sqlite_path.name} "
@@ -1066,6 +1100,16 @@ def _finalize_profile(
         raise RuntimeError(
             "normalized NSYS DP-rank population does not match server parallelism: "
             f"dp_ranks={observed_dp_ranks} dp_size={cfg.server.dp_size}"
+        )
+    capture_windows = nsys_capture.read_capture_windows(sqlite_path)
+    if capture_windows is not None:
+        nsys_capture.tag_capture_windows(parsed, capture_windows)
+        print(
+            "[profile] capture windows: "
+            + ", ".join(
+                f"#{w['window']}: {w['iterations']} iteration(s)"
+                for w in parsed["capture_windows"]
+            )
         )
     write_parsed(parsed_path, parsed)
     kernel_sequences_path = log_dir / "kernel_sequences.json"
@@ -1115,6 +1159,11 @@ def _finalize_profile(
         "replay_result": str(prepared_replay.log_path.resolve()),
         "drive_summary": drive_summary,
         "validation": validation,
+        **(
+            {"nsys_capture_windows": parsed["capture_windows"]}
+            if capture_windows is not None
+            else {}
+        ),
         # The profiler that produced the capture, never the one this process can
         # see. A resume reads it back from the capture's own launch metadata and
         # reports null when that capture predates the field — an unrecorded fact
@@ -1129,6 +1178,50 @@ def _finalize_profile(
             json.dumps(artifact_paths.record(result, log_dir), indent=2)
         )
     return result
+
+
+def _capture_window_count(drive_summary: dict) -> int | None:
+    """How many capture windows the replay opened, or None for a single capture."""
+    windows = drive_summary.get("nsys_capture_windows")
+    if windows is None:
+        return None
+    count = int(windows["started_windows"])
+    if count < 1:
+        raise RuntimeError(
+            "no NSYS capture window opened before the replay ended; move the first "
+            "nsys.capture_windows start earlier"
+        )
+    return count
+
+
+def _windowed_capture_sqlite(out_rep: Path, window_count: int, nsys_executable) -> Path:
+    """The merged export of a windowed capture, derived from what exists.
+
+    A live run exports every ``<stem>.<k>.nsys-rep`` and merges them. A resume
+    reuses the merged ``<stem>.sqlite``; failing that it merges existing
+    per-window exports (no Nsight needed), and failing that it exports the
+    window reports with the Nsight named by ``NSYS_BIN``, if any. That last
+    step lets a host that did not capture (copied reports only) finish a parse.
+    """
+    merged = Path(f"{out_rep}.sqlite")
+    if nsys_executable is not None:
+        return nsys_capture.export_capture(nsys_executable, out_rep, window_count)
+    if merged.is_file() and nsys_capture.read_capture_windows(merged) is not None:
+        return merged
+    window_sqlite = [
+        nsys_capture.window_report_path(out_rep, k).with_suffix(".sqlite")
+        for k in range(window_count)
+    ]
+    if all(path.is_file() for path in window_sqlite):
+        return nsys_capture.merge_window_sqlite(window_sqlite, merged)
+    if os.environ.get("NSYS_BIN"):
+        executable = nsys_capture.resolve_nsys_executable(None)
+        return nsys_capture.export_capture(executable, out_rep, window_count)
+    raise FileNotFoundError(
+        f"cannot resume: no merged export {merged}, no per-window exports "
+        f"{window_sqlite[0].name}..., and NSYS_BIN is unset to export the "
+        f"{window_count} window report(s) {nsys_capture.window_report_path(out_rep, 0).name}..."
+    )
 
 
 def _captured_nsys_provenance(launch_metadata: Path) -> dict | None:

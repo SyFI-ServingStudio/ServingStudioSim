@@ -32,7 +32,7 @@ from pathlib import Path
 
 from profiling.runners.moe.flashinfer_mnnvl_alltoall import TorchDistCommBackend
 
-_JIT_MODULE_NAME = "vibesim_mnnvl_fixed_exchange_sm100a"
+_JIT_MODULE_NAME = "vibesim_mnnvl_fixed_exchange_{arch}"
 _CSRC = Path(__file__).resolve().parent / "csrc"
 MAX_RANKS = 8
 STATE_BYTES = 64
@@ -51,13 +51,20 @@ _CAPSULES: list = []
 @functools.cache
 def load_module():
     """JIT-build (once per JIT cache) and load the launchers."""
+    import torch
     from flashinfer.jit import env as jit_env
-    from flashinfer.jit.core import gen_jit_spec, sm100a_nvcc_flags
+    from flashinfer.jit.core import gen_jit_spec, sm100a_nvcc_flags, sm103a_nvcc_flags
 
+    # Arch-specific build for the device it runs on: an sm_100a cubin has no
+    # image for SM103 (B300) and fails with cudaErrorNoKernelImageForDevice.
+    if tuple(torch.cuda.get_device_capability()) == (10, 3):
+        arch, flags = "sm103a", sm103a_nvcc_flags
+    else:
+        arch, flags = "sm100a", sm100a_nvcc_flags
     return gen_jit_spec(
-        _JIT_MODULE_NAME,
+        _JIT_MODULE_NAME.format(arch=arch),
         [_CSRC / "mnnvl_fixed_exchange.cu"],
-        extra_cuda_cflags=sm100a_nvcc_flags + ["-lineinfo"],
+        extra_cuda_cflags=flags + ["-lineinfo"],
         extra_include_paths=[_CSRC, jit_env.FLASHINFER_CSRC_DIR],
     ).build_and_load()
 

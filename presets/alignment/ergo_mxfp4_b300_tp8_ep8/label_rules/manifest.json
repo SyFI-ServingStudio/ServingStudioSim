@@ -1,0 +1,7 @@
+{
+  "schema_version": 2,
+  "rule_files": [
+    "rules.json"
+  ],
+  "note": "Amazon Ergo MXFP4 + DSpark (TP8 attention / EP8 Mega-MoE, B300) alignment label rules mapped to the 85 CostTree leaves of ergo_vllm_mxfp4_tp_attn_ep_moe_dspark."
+}

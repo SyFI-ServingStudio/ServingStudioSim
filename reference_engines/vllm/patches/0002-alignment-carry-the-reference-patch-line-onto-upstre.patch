@@ -22,11 +22,52 @@ two DP ranks stopped naming the same global step. The override now wraps the
 executor call in log_dummy_forward too. tests/v1/engine/test_iteration_logging.py
 covers the busy loop's path: one ordinal and one record per dummy forward,
 the GPU timings still published, and nothing recorded with logging off.
+
+Ported onto the amazon-fmr-ergo image source (upstream bafe5cc plus the
+image commit before this one) on 2026-12-02. Three files did not apply
+as they were; the alignment semantics are unchanged:
+
+- v1/worker/gpu/eplb_utils.py: upstream dropped the DSpark-specific
+  dspark_draft_supports_eplb import (draft EPLB support is now asked of
+  the speculator config's class); only the alignment_phase import is
+  added next to it.
+- v1/worker/gpu/model_runner.py: the alignment scopes re-indent the
+  execute_model body, and the image changed the dummy-run block inside it
+  (num_blocks is now a per-KV-cache-group list for private pools). The
+  image's code is kept, one indent deeper, with its long condition
+  wrapped; every other image change (logits processors, batch-sharded
+  sampling, per-pool KV block copies) merged outside the scopes.
+- entrypoints/scale_out/token_in_token_out/serving.py: context drift
+  only; a three-way merge applied the same hunks.
+- tests/.../token_in_token_out/test_generate_stream.py: the API-timing
+  test builds ServingTokens with object.__new__; upstream (after c5db9bd)
+  reads self.enable_force_include_usage, so the test sets it to False.
+
+Per file, the whitespace-insensitive added/removed lines over the image
+source equal those of the c5db9bd patch over c5db9bd, except the
+wrapped line above.
+
+VibeSimAlignmentRequestTiming moves from the Python frontend's
+OutputProcessor to EngineCore (2026-12-02). The Amazon-FMR/Ergo recipe
+serves with VLLM_USE_RUST_FRONTEND=1, where vllm-rs replaces AsyncLLM and
+OutputProcessor and the record was never written. EngineCore runs under
+both frontends: v1/engine/alignment.py's RequestTimingTracker reads, after
+each Scheduler.update_from_output, the same inputs OutputProcessor read
+(each EngineCoreOutputs batch timestamp, the QUEUED and first SCHEDULED
+events, len(new_token_ids) as trimmed by the scheduler at max_tokens/stop)
+and logs the same schema-2 record when an output carries a finish reason.
+The id is the request's external_req_id (`cmpl-<id>-0` from Python,
+`cmpl-<id>` from Rust; the extractor unwraps both). OutputProcessor no
+longer emits it, so each request has one record; its helper remains as the
+reference the engine record is tested equal to. Requests the frontend ends
+itself (stop strings, client aborts) get no record. API timing
+(VibeSimAlignmentApiRequestTiming) stays Python-frontend-only.
 ---
  ALIGNMENT.md                                  |  223 ++++
  .../completion/test_alignment_api_timing.py   |   50 +
- .../test_generate_stream.py                   |   94 +-
+ .../test_generate_stream.py                   |   95 +-
  .../test_qwen4_mtp_routing_config.py          |   96 ++
+ .../engine/test_alignment_request_timing.py   |  176 +++
  tests/v1/engine/test_iteration_logging.py     |   93 +-
  tests/v1/engine/test_output_processor.py      |   40 +-
  tests/v1/worker/test_alignment_trace.py       |  170 +++
@@ -42,21 +83,22 @@ the GPU timings still published, and nothing recorded with logging off.
  vllm/utils/numa_utils.py                      |   18 +-
  vllm/v1/core/sched/output.py                  |   14 +
  vllm/v1/core/sched/scheduler.py               |    4 +
- vllm/v1/engine/alignment.py                   |  101 ++
+ vllm/v1/engine/alignment.py                   |  243 ++++
  vllm/v1/engine/async_llm.py                   |   14 +
- vllm/v1/engine/core.py                        |  186 ++-
- vllm/v1/engine/output_processor.py            |   88 ++
+ vllm/v1/engine/core.py                        |  208 ++-
+ vllm/v1/engine/output_processor.py            |   45 +
  vllm/v1/metrics/stats.py                      |    9 +
  vllm/v1/worker/alignment_trace.py             |  405 ++++++
  vllm/v1/worker/gpu/async_utils.py             |   17 +
  vllm/v1/worker/gpu/eplb_utils.py              |   11 +-
- vllm/v1/worker/gpu/model_runner.py            | 1148 +++++++++--------
+ vllm/v1/worker/gpu/model_runner.py            | 1159 +++++++++--------
  .../spec_decode/autoregressive/speculator.py  |   14 +
  vllm/v1/worker/gpu_worker.py                  |    7 +
- 30 files changed, 2832 insertions(+), 569 deletions(-)
+ 31 files changed, 3135 insertions(+), 575 deletions(-)
  create mode 100644 ALIGNMENT.md
  create mode 100644 tests/entrypoints/openai/completion/test_alignment_api_timing.py
  create mode 100644 tests/model_executor/test_qwen4_mtp_routing_config.py
+ create mode 100644 tests/v1/engine/test_alignment_request_timing.py
  create mode 100644 tests/v1/worker/test_alignment_trace.py
  create mode 100644 vllm/v1/engine/alignment.py
  create mode 100644 vllm/v1/worker/alignment_trace.py
@@ -347,7 +389,7 @@ index 0000000000000000000000000000000000000000..fc3d6ca9e9073774b97c9cd861547f79
 +    assert record["engine_core_decode_ms"] == pytest.approx(200.0)
 +    assert record["first_token_event_tokens"] == 2
 diff --git a/tests/entrypoints/scale_out/token_in_token_out/test_generate_stream.py b/tests/entrypoints/scale_out/token_in_token_out/test_generate_stream.py
-index 4243dfc5436803a28d0f48d41cacbf8c3081c856..a0c3558e25f6477fe398ecb19238dc1abe0ab437 100644
+index 4243dfc5436803a28d0f48d41cacbf8c3081c856..0de62289e9c9e504aef378062ec2edaa59bb50fd 100644
 --- a/tests/entrypoints/scale_out/token_in_token_out/test_generate_stream.py
 +++ b/tests/entrypoints/scale_out/token_in_token_out/test_generate_stream.py
 @@ -5,15 +5,21 @@ import asyncio
@@ -399,7 +441,7 @@ index 4243dfc5436803a28d0f48d41cacbf8c3081c856..a0c3558e25f6477fe398ecb19238dc1a
          lora_request=None,
          encoder_prompt=None,
          encoder_prompt_token_ids=None,
-@@ -997,6 +1004,87 @@ async def test_stream_parallel_sampling_first_output_missing_a_choice():
+@@ -997,6 +1004,88 @@ async def test_stream_parallel_sampling_first_output_missing_a_choice():
      assert parsed[-2]["usage"]["completion_tokens"] == 2
  
  
@@ -430,6 +472,7 @@ index 4243dfc5436803a28d0f48d41cacbf8c3081c856..a0c3558e25f6477fe398ecb19238dc1a
 +    serving = object.__new__(ServingTokens)
 +    serving.enable_prompt_tokens_details = False
 +    serving.return_tokens_as_token_ids = False
++    serving.enable_force_include_usage = False
 +    logger_info = MagicMock()
 +    monkeypatch.setattr(serving_module.logger, "info", logger_info)
 +    monotonic_values = iter(
@@ -589,6 +632,188 @@ index 0000000000000000000000000000000000000000..efb37b4c781de852fded3aaddd722882
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/tests/v1/engine/test_alignment_request_timing.py b/tests/v1/engine/test_alignment_request_timing.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5686a249bc43b7b3d261927a3a5d6641d3b4952
+--- /dev/null
++++ b/tests/v1/engine/test_alignment_request_timing.py
+@@ -0,0 +1,176 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""EngineCore's VibeSimAlignmentRequestTiming record (alignment.RequestTimingTracker)."""
++
++import json
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from vllm.v1.engine import (
++    EngineCoreEvent,
++    EngineCoreEventType,
++    EngineCoreOutput,
++    EngineCoreOutputs,
++    FinishReason,
++)
++from vllm.v1.engine.alignment import RequestTimingTracker
++from vllm.v1.engine.output_processor import OutputProcessor
++from vllm.v1.metrics.stats import RequestStateStats
++
++
++def _batch(timestamp, *outputs):
++    return {0: EngineCoreOutputs(outputs=list(outputs), timestamp=timestamp)}
++
++
++def _records(logger):
++    return [
++        json.loads(call.args[1])
++        for call in logger.info.call_args_list
++        if call.args[0] == "VibeSimAlignmentRequestTiming %s"
++    ]
++
++
++def test_tracker_emits_one_record_from_engine_core_outputs():
++    logger = MagicMock()
++    tracker = RequestTimingTracker(logger)
++    tracker.register("cmpl-s_round_000001-ab12cd34", "cmpl-s_round_000001")
++    rid = "cmpl-s_round_000001-ab12cd34"
++    tracker.observe(
++        _batch(
++            10.0125,
++            EngineCoreOutput(
++                rid,
++                [7],
++                events=[
++                    EngineCoreEvent(EngineCoreEventType.QUEUED, 10.0),
++                    EngineCoreEvent(EngineCoreEventType.SCHEDULED, 10.003),
++                ],
++            ),
++        )
++    )
++    # A preemption's re-SCHEDULED must not move the first schedule.
++    tracker.observe(
++        _batch(
++            10.05,
++            EngineCoreOutput(
++                rid,
++                [8, 9, 10],  # accepted drafts, already trimmed by the scheduler
++                events=[EngineCoreEvent(EngineCoreEventType.SCHEDULED, 10.04)],
++            ),
++        )
++    )
++    assert _records(logger) == []
++    tracker.observe(
++        _batch(10.1925, EngineCoreOutput(rid, [11] * 6, finish_reason=FinishReason.LENGTH))
++    )
++    (record,) = _records(logger)
++    assert record["schema_version"] == 2
++    assert record["engine_request_id"] == "cmpl-s_round_000001"
++    assert record["engine_core_ttft_ms"] == pytest.approx(12.5)
++    assert record["engine_queue_wait_ms"] == pytest.approx(3.0)
++    assert record["engine_first_schedule_to_first_token_ms"] == pytest.approx(9.5)
++    assert record["engine_core_decode_ms"] == pytest.approx(180.0)
++    assert record["num_output_tokens"] == 10
++    assert record["engine_core_tpot_ms"] == pytest.approx(20.0)
++    # Finished requests are forgotten: a stray later output emits nothing.
++    tracker.observe(_batch(11.0, EngineCoreOutput(rid, [1], finish_reason=FinishReason.STOP)))
++    assert len(_records(logger)) == 1
++
++
++def test_tracker_matches_the_frontend_record_exactly():
++    """Same timestamps and token count give the record OutputProcessor wrote."""
++    engine_logger = MagicMock()
++    tracker = RequestTimingTracker(engine_logger)
++    tracker.register("r-1", "cmpl-vibesim_7-0")
++    tracker.observe(
++        _batch(
++            100.25,
++            EngineCoreOutput(
++                "r-1",
++                [1, 2],
++                events=[
++                    EngineCoreEvent(EngineCoreEventType.QUEUED, 100.0),
++                    EngineCoreEvent(EngineCoreEventType.SCHEDULED, 100.125),
++                ],
++            ),
++        )
++    )
++    tracker.observe(_batch(100.75, EngineCoreOutput("r-1", [3], finish_reason=FinishReason.STOP)))
++    request_state = SimpleNamespace(
++        external_req_id="cmpl-vibesim_7-0",
++        stats=RequestStateStats(
++            num_generation_tokens=3,
++            queued_ts=100.0,
++            scheduled_ts=100.125,
++            first_token_ts=100.25,
++            last_token_ts=100.75,
++        ),
++    )
++    with patch("vllm.v1.engine.output_processor.logger") as frontend_logger:
++        OutputProcessor._log_alignment_request_timing(request_state)
++    assert _records(engine_logger) == _records(frontend_logger)
++
++
++def test_tracker_one_token_unregistered_and_aborted_requests():
++    logger = MagicMock()
++    tracker = RequestTimingTracker(logger)
++    tracker.register("one", None)
++    tracker.register("aborted", "cmpl-aborted")
++    events = [
++        EngineCoreEvent(EngineCoreEventType.QUEUED, 1.0),
++        EngineCoreEvent(EngineCoreEventType.SCHEDULED, 1.5),
++    ]
++    tracker.observe(
++        _batch(
++            2.0,
++            EngineCoreOutput("aborted", [5], events=list(events)),
++            EngineCoreOutput("unregistered", [5], finish_reason=FinishReason.STOP),
++        )
++    )
++    tracker.discard(["aborted"])
++    tracker.observe(
++        _batch(
++            3.0,
++            EngineCoreOutput("one", [5], events=events, finish_reason=FinishReason.LENGTH),
++            EngineCoreOutput("aborted", [], finish_reason=FinishReason.ABORT),
++        )
++    )
++    (record,) = _records(logger)
++    assert record["engine_request_id"] == "one"
++    assert record["num_output_tokens"] == 1
++    assert record["engine_core_tpot_ms"] is None
++    assert record["engine_core_decode_ms"] == 0.0
++
++
++def test_tracker_warns_without_stats_events():
++    """Without stats logging there are no QUEUED/SCHEDULED events: no record."""
++    logger = MagicMock()
++    tracker = RequestTimingTracker(logger)
++    tracker.register("r", "cmpl-r")
++    tracker.observe(_batch(2.0, EngineCoreOutput("r", [1], finish_reason=FinishReason.STOP)))
++    assert _records(logger) == []
++    logger.warning.assert_called_once()
++
++
++def test_engine_core_registers_on_add_and_forgets_on_abort():
++    from vllm.v1.engine.core import EngineCore
++
++    engine = object.__new__(EngineCore)
++    engine.scheduler = MagicMock()
++    engine.alignment_request_timing = RequestTimingTracker(MagicMock())
++    request = SimpleNamespace(
++        request_id="cmpl-x-0-ab12cd34",
++        alignment_external_req_id="cmpl-x-0",
++        pooling_params=None,
++        kv_transfer_params=None,
++        ec_transfer_params=None,
++        abort_immediately=False,
++    )
++    EngineCore.add_request(engine, request)
++    engine.scheduler.add_request.assert_called_once_with(request)
++    states = engine.alignment_request_timing._requests
++    assert states["cmpl-x-0-ab12cd34"].external_req_id == "cmpl-x-0"
++    EngineCore.abort_requests(engine, ["cmpl-x-0-ab12cd34"])
++    assert states == {}
 diff --git a/tests/v1/engine/test_iteration_logging.py b/tests/v1/engine/test_iteration_logging.py
 index fb4ffd60ea4f5a37f00d15945c7f63d0a4e29a32..530635f78992bd895f5e3d36936bb17530df04fa 100644
 --- a/tests/v1/engine/test_iteration_logging.py
@@ -1426,7 +1651,7 @@ index ad0b7dea7807776018b480530828a556750df13f..2ad7c8753a88b3685194de3b0873c682
  
      def request_output_to_completion_response(
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
-index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e622c441f 100644
+index 26e71a37b10629e7a0345f53fb5ab5d77e2f3011..7c68ec81761112ac08ffdbbde156c92cd7c30d7d 100644
 --- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
 +++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
 @@ -4,6 +4,7 @@
@@ -1450,7 +1675,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
  from vllm.entrypoints.serve.utils.request_logger import RequestLogger
  from vllm.exceptions import (
      GenerationError,
-@@ -229,6 +234,7 @@ class ServingTokens(GenerateBaseServing):
+@@ -231,6 +236,7 @@ class ServingTokens(GenerateBaseServing):
          | ErrorResponse
          | AsyncGenerator[str, None]
      ):
@@ -1458,7 +1683,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
          error_check_ret = await self._check_model(request)
          if error_check_ret is not None:
              logger.error("Error with model %s", error_check_ret)
-@@ -509,6 +515,7 @@ class ServingTokens(GenerateBaseServing):
+@@ -510,6 +516,7 @@ class ServingTokens(GenerateBaseServing):
          )
  
          assert result_generator is not None
@@ -1466,7 +1691,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
  
          if request.stream:
              return self.serve_tokens_stream_generator(
-@@ -518,6 +525,8 @@ class ServingTokens(GenerateBaseServing):
+@@ -519,6 +526,8 @@ class ServingTokens(GenerateBaseServing):
                  model_name,
                  request_metadata,
                  processors=processors,
@@ -1475,7 +1700,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
              )
  
          return await self.serve_tokens_full_generator(
-@@ -774,6 +783,8 @@ class ServingTokens(GenerateBaseServing):
+@@ -775,6 +784,8 @@ class ServingTokens(GenerateBaseServing):
          model_name: str,
          request_metadata: RequestResponseMetadata,
          processors: list[ChatStreamProcessor] | None = None,
@@ -1484,7 +1709,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
      ) -> AsyncGenerator[str, None]:
          num_prompt_tokens = 0
          first_iteration = True
-@@ -797,6 +808,13 @@ class ServingTokens(GenerateBaseServing):
+@@ -798,6 +809,13 @@ class ServingTokens(GenerateBaseServing):
          response_cls = _STREAM_RESPONSE_CLS[request.output_mode]
          role_sent = [False] * sampling_params.n
          finish_reason_sent = [False] * sampling_params.n
@@ -1497,8 +1722,8 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
 +        final_request_stats = None
  
          include_usage, include_continuous_usage = should_include_usage(
-             request.stream_options, False
-@@ -805,6 +823,9 @@ class ServingTokens(GenerateBaseServing):
+             request.stream_options, self.enable_force_include_usage
+@@ -806,6 +824,9 @@ class ServingTokens(GenerateBaseServing):
          try:
              async for res in result_generator:
                  last_res = res
@@ -1508,7 +1733,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
                  if first_iteration:
                      if res.prompt_token_ids is not None:
                          num_prompt_tokens = len(res.prompt_token_ids)
-@@ -945,7 +966,22 @@ class ServingTokens(GenerateBaseServing):
+@@ -946,7 +967,22 @@ class ServingTokens(GenerateBaseServing):
                          )
                          if getattr(chunk, name) is None
                      }
@@ -1532,7 +1757,7 @@ index a566c977acd0c03dd4a5158a5cb5fd2b3d1f441e..4282359c1b86de8e8072a951627e604e
  
              total_completion_tokens = sum(num_generated_tokens)
              final_usage_info = UsageInfo(
-@@ -999,6 +1035,57 @@ class ServingTokens(GenerateBaseServing):
+@@ -1000,6 +1036,57 @@ class ServingTokens(GenerateBaseServing):
              task.add_done_callback(_background_tasks.discard)
              data = self.create_streaming_error_response(e)
              yield f"data: {data}\n\n"
@@ -1979,7 +2204,7 @@ index 8e34cb0ecb975b002ca734f78732ea3f0c48d414..5262e78530c8ad9852042b724fd5d51a
  
  def _get_numactl_executable() -> tuple[str, str]:
 diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
-index 8a3e5e4401bfb54cdc69145e25e66b730173b478..9974043e8746f739fb1666e2c5dcd3fdf39b3b4c 100644
+index 4c46c6c2de0752ccedf286381993065da0182269..0963bffbd143d7767d0a48d7225e67ae3a608ffb 100644
 --- a/vllm/v1/core/sched/output.py
 +++ b/vllm/v1/core/sched/output.py
 @@ -201,6 +201,10 @@ class IterationDetails:
@@ -2011,10 +2236,10 @@ index 8a3e5e4401bfb54cdc69145e25e66b730173b478..9974043e8746f739fb1666e2c5dcd3fd
      kv_connector_metadata: KVConnectorMetadata | None = None
  
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 56076e429c0a55ad1ff367b993bd5e13b8cbfe94..6ceb4920bbd24f484a9a5943803743884d6bad3b 100644
+index 4d5feb30a89755658389e587d57326e4a256414d..255a97fcad8bd02bcd4ed8dc2e6f963242168084 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -2034,6 +2034,10 @@ class Scheduler(SchedulerInterface):
+@@ -2040,6 +2040,10 @@ class Scheduler(SchedulerInterface):
                  # Count decode requests here; all other scheduled reqs are prefills
                  iteration_details.num_decode_requests += 1
                  iteration_details.num_decode_tokens += num_scheduled_tokens[req_id]
@@ -2027,20 +2252,22 @@ index 56076e429c0a55ad1ff367b993bd5e13b8cbfe94..6ceb4920bbd24f484a9a594380374388
              req_ids=req_ids,
 diff --git a/vllm/v1/engine/alignment.py b/vllm/v1/engine/alignment.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5769b0bfeae96ff2319772c48d9f1ab01216a1b5
+index 0000000000000000000000000000000000000000..2fb0ef3818174e33a6378f278f61c58a021f3d8a
 --- /dev/null
 +++ b/vllm/v1/engine/alignment.py
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,243 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Request-level alignment observations before scheduler output is committed."""
 +
++import json
 +import re
 +from collections.abc import Mapping
 +from typing import TYPE_CHECKING, Any
 +
 +if TYPE_CHECKING:
 +    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.engine import EngineCoreOutputs
 +    from vllm.v1.outputs import ModelRunnerOutput
 +    from vllm.v1.request import Request
 +
@@ -2132,6 +2359,146 @@ index 0000000000000000000000000000000000000000..5769b0bfeae96ff2319772c48d9f1ab0
 +        "decode_query_lens": [request["query_len"] for request in progress],
 +        "decode_request_progress": progress,
 +    }
++
++
++def request_timing_record(
++    engine_request_id: str,
++    queued_ts: float,
++    scheduled_ts: float,
++    first_token_ts: float,
++    last_token_ts: float,
++    num_output_tokens: int,
++) -> dict[str, Any] | str:
++    """The schema-2 `VibeSimAlignmentRequestTiming` record, or why there is none.
++
++    Every timestamp is on EngineCore's monotonic clock: QUEUED and the first
++    SCHEDULED are the scheduler's request events, and the first/last token
++    timestamps are those of the `EngineCoreOutputs` batches that carried the
++    request's first and last outputs.
++    """
++    timestamps = (queued_ts, scheduled_ts, first_token_ts, last_token_ts)
++    if any(timestamp <= 0.0 for timestamp in timestamps) or num_output_tokens <= 0:
++        return (
++            "unavailable: queued_ts=%s scheduled_ts=%s first_token_ts=%s "
++            "last_token_ts=%s num_output_tokens=%s"
++            % (*timestamps, num_output_tokens)
++        )
++    if not queued_ts <= scheduled_ts <= first_token_ts <= last_token_ts:
++        return (
++            "timestamps out of order: queued_ts=%s scheduled_ts=%s "
++            "first_token_ts=%s last_token_ts=%s" % timestamps
++        )
++    decode_ms = (last_token_ts - first_token_ts) * 1000.0
++    return {
++        "schema_version": 2,
++        # OpenAI completions wraps the caller's X-Request-Id as `cmpl-<id>-0`
++        # (Python frontend) or `cmpl-<id>` (Rust frontend); the profile
++        # extractor removes that envelope and keeps this raw id for audit.
++        "engine_request_id": engine_request_id,
++        "engine_core_ttft_ms": (first_token_ts - queued_ts) * 1000.0,
++        "engine_queue_wait_ms": (scheduled_ts - queued_ts) * 1000.0,
++        "engine_first_schedule_to_first_token_ms": (first_token_ts - scheduled_ts)
++        * 1000.0,
++        "engine_core_decode_ms": decode_ms,
++        "num_output_tokens": num_output_tokens,
++        # One-token requests have no inter-token interval and therefore no
++        # TPOT sample; JSON null preserves that distinction from zero time.
++        "engine_core_tpot_ms": (
++            decode_ms / (num_output_tokens - 1) if num_output_tokens > 1 else None
++        ),
++    }
++
++
++def log_request_timing(logger: Any, engine_request_id: str, *args: Any) -> None:
++    record = request_timing_record(engine_request_id, *args)
++    if isinstance(record, str):
++        logger.warning(
++            "VibeSim alignment request timing for %s %s", engine_request_id, record
++        )
++        return
++    logger.info(
++        "VibeSimAlignmentRequestTiming %s",
++        json.dumps(record, separators=(",", ":")),
++    )
++
++
++class _RequestTiming:
++    __slots__ = (
++        "external_req_id",
++        "queued_ts",
++        "scheduled_ts",
++        "first_token_ts",
++        "last_token_ts",
++        "num_output_tokens",
++    )
++
++    def __init__(self, external_req_id: str) -> None:
++        self.external_req_id = external_req_id
++        self.queued_ts = 0.0
++        self.scheduled_ts = 0.0
++        self.first_token_ts = 0.0
++        self.last_token_ts = 0.0
++        self.num_output_tokens = 0
++
++
++class RequestTimingTracker:
++    """Emits one `VibeSimAlignmentRequestTiming` per request from EngineCore.
++
++    EngineCore runs under both the Python and the Rust (`vllm-rs`) frontends,
++    so the record no longer depends on Python's OutputProcessor, which the Rust
++    frontend replaces. It reads exactly what OutputProcessor read: the batch
++    timestamp of each `EngineCoreOutputs`, the QUEUED/SCHEDULED events (sent
++    when stats logging is on), and `len(new_token_ids)`, which the scheduler
++    has already trimmed at max_tokens / EOS / stop ids, so drafts accepted
++    past a stop are not counted. A request finished by the frontend itself (a
++    stop string, a client abort) reaches no engine finish and gets no record.
++    """
++
++    def __init__(self, logger: Any) -> None:
++        self._logger = logger
++        self._requests: dict[str, _RequestTiming] = {}
++
++    def register(self, request_id: str, external_req_id: str | None) -> None:
++        self._requests[request_id] = _RequestTiming(external_req_id or request_id)
++
++    def discard(self, request_ids: Any) -> None:
++        for request_id in request_ids:
++            self._requests.pop(request_id, None)
++
++    def observe(self, engine_core_outputs: "Mapping[int, EngineCoreOutputs]") -> None:
++        from vllm.v1.engine import EngineCoreEventType
++
++        for outputs in engine_core_outputs.values():
++            timestamp = outputs.timestamp
++            for output in outputs.outputs:
++                state = self._requests.get(output.request_id)
++                if state is None:
++                    continue
++                for event in output.events or ():
++                    if event.type == EngineCoreEventType.QUEUED:
++                        state.queued_ts = event.timestamp
++                    elif (
++                        event.type == EngineCoreEventType.SCHEDULED
++                        and state.scheduled_ts == 0.0  # ignore preemptions
++                    ):
++                        state.scheduled_ts = event.timestamp
++                # The first output a request returns is its first-token batch,
++                # as OutputProcessor's `is_prefilling` reads it.
++                if state.first_token_ts == 0.0:
++                    state.first_token_ts = timestamp
++                state.last_token_ts = timestamp
++                state.num_output_tokens += len(output.new_token_ids)
++                if output.finish_reason is not None:
++                    del self._requests[output.request_id]
++                    log_request_timing(
++                        self._logger,
++                        state.external_req_id,
++                        state.queued_ts,
++                        state.scheduled_ts,
++                        state.first_token_ts,
++                        state.last_token_ts,
++                        state.num_output_tokens,
++                    )
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
 index 5ce033688a3ece19a003888134d9232dc12045a8..0b363cad47a43003805835ac2f9059d9d5edfdbb 100644
 --- a/vllm/v1/engine/async_llm.py
@@ -2186,7 +2553,7 @@ index 5ce033688a3ece19a003888134d9232dc12045a8..0b363cad47a43003805835ac2f9059d9
                          # NOTE: RequestOutputs are pushed to their queues.
                          assert not processed_outputs.request_outputs
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763caeaa776 100644
+index 6c83d46bb199dd3cff09eab1293f56899d7e7a62..163f0fe0e8b570739934746a342b95cd29c3c1dc 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1,6 +1,7 @@
@@ -2197,23 +2564,24 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
  import os
  import queue
  import signal
-@@ -95,6 +96,7 @@ from vllm.v1.engine import (
+@@ -74,7 +75,7 @@ from vllm.v1.core.kv_cache_utils import (
+     update_kv_cache_capacity,
+ )
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+-from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.core.sched.output import IterationDetails, SchedulerOutput
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     FullAttentionManager,
+     get_kv_cache_kind,
+@@ -96,6 +97,7 @@ from vllm.v1.engine import (
      UtilityOutput,
      UtilityResult,
  )
-+from vllm.v1.engine.alignment import iteration_request_details
++from vllm.v1.engine.alignment import RequestTimingTracker, iteration_request_details
  from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
  from vllm.v1.engine.utils import (
      EngineHandshakeMetadata,
-@@ -116,6 +118,7 @@ from vllm.v1.outputs import ModelRunnerOutput
- from vllm.v1.request import Request, RequestStatus
- from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
- from vllm.v1.structured_output import StructuredOutputManager
-+from vllm.v1.core.sched.output import IterationDetails
- from vllm.version import __version__ as VLLM_VERSION
- 
- logger = init_logger(__name__)
-@@ -126,6 +129,13 @@ HANDSHAKE_TIMEOUT_MINS = 5
+@@ -127,6 +129,13 @@ HANDSHAKE_TIMEOUT_MINS = 5
  _R = TypeVar("_R")  # Return type for collective_rpc
  
  
@@ -2227,7 +2595,42 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
  class EngineCore:
      """Inner loop of vLLM's Engine."""
  
-@@ -626,6 +636,156 @@ class EngineCore:
+@@ -158,6 +167,13 @@ class EngineCore:
+             )
+ 
+         self.log_stats = log_stats
++        # One VibeSimAlignmentRequestTiming per finished request, emitted here
++        # so it exists under the Rust frontend too (alignment.py).
++        self.alignment_request_timing = (
++            RequestTimingTracker(logger)
++            if envs.VLLM_NVTX_SCOPES_FOR_PROFILING and log_stats
++            else None
++        )
+         # Opaque weight version supplied by the caller.
+         self._weight_version = "default"
+ 
+@@ -603,6 +619,11 @@ class EngineCore:
+                 "Disabling ECTransfer for this request."
+             )
+ 
++        if self.alignment_request_timing is not None:
++            self.alignment_request_timing.register(
++                request.request_id,
++                getattr(request, "alignment_external_req_id", None),
++            )
+         self.scheduler.add_request(request)
+         if request.abort_immediately:
+             # Immediately abort so the connector's request_finished hook runs
+@@ -615,6 +636,8 @@ class EngineCore:
+         # specific finish reason, TBD whether we propagate that
+         # (i.e. client-aborted vs stop criteria met).
+         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
++        if self.alignment_request_timing is not None:
++            self.alignment_request_timing.discard(request_ids)
+ 
+     @contextmanager
+     def log_error_detail(self, scheduler_output: SchedulerOutput):
+@@ -632,6 +655,156 @@ class EngineCore:
              )
              raise err
  
@@ -2384,7 +2787,7 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
      def _untimed_iteration_details(
          self, scheduler_output: SchedulerOutput | None
      ) -> SchedulerIterationDetails | None:
-@@ -716,14 +876,19 @@ class EngineCore:
+@@ -722,14 +895,19 @@ class EngineCore:
          if not self.scheduler.has_requests():
              return {}, False
          scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
@@ -2405,7 +2808,16 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
          iteration_details = self._untimed_iteration_details(scheduler_output)
  
          # Before processing the model output, process any aborts that happened
-@@ -778,6 +943,7 @@ class EngineCore:
+@@ -740,6 +918,8 @@ class EngineCore:
+         )
+         self._attach_iteration_details(engine_core_outputs, iteration_details)
+         self._attach_weight_version(engine_core_outputs)
++        if self.alignment_request_timing is not None:
++            self.alignment_request_timing.observe(engine_core_outputs)
+ 
+         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+ 
+@@ -784,6 +964,7 @@ class EngineCore:
          # Workers need a deferred step's sample_tokens() before the next step.
          if self.deferred_step is None and self.scheduler.has_requests():
              scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
@@ -2413,7 +2825,7 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
              with self.log_error_detail(scheduler_output):
                  exec_future = self.model_executor.execute_model(
                      scheduler_output, non_block=True
-@@ -829,13 +995,17 @@ class EngineCore:
+@@ -835,13 +1016,17 @@ class EngineCore:
  
          # Block until the next result is available.
          future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -2432,7 +2844,16 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
          iteration_details = self._untimed_iteration_details(scheduler_output)
  
          # Before processing the model output, process any aborts that happened
-@@ -1219,7 +1389,11 @@ class EngineCore:
+@@ -852,6 +1037,8 @@ class EngineCore:
+         )
+         self._attach_iteration_details(engine_core_outputs, iteration_details)
+         self._attach_weight_version(engine_core_outputs)
++        if self.alignment_request_timing is not None:
++            self.alignment_request_timing.observe(engine_core_outputs)
+ 
+         # NOTE(nick): We can either handle the deferred tasks here or save
+         # in a field and do it immediately once step_with_batch_queue is
+@@ -1225,7 +1412,11 @@ class EngineCore:
          )
  
      def execute_dummy_batch(self):
@@ -2445,7 +2866,17 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
  
      def compute_weight_checksums(self) -> list[dict[str, str]]:
          return self.collective_rpc("compute_weight_checksums")
-@@ -1867,7 +2041,11 @@ class EngineCoreProc(EngineCore):
+@@ -1301,6 +1492,9 @@ class EngineCore:
+         req = Request.from_engine_core_request(
+             request, self.request_block_hasher, frontend_hashes
+         )
++        # The id the frontend's client sees (`cmpl-<X-Request-Id>[-0]`), before
++        # the frontend's random suffix; read by the alignment timing record.
++        req.alignment_external_req_id = request.external_req_id
+         if req.use_structured_output:
+             # Note on thread safety: no race condition.
+             # `grammar_init` is only invoked in input processing thread. For
+@@ -1873,7 +2067,11 @@ class EngineCoreProc(EngineCore):
              self._handle_client_request(*req)
  
      def execute_dummy_batch(self) -> None:
@@ -2459,28 +2890,34 @@ index 58960d302abd4384e5f798f98a4143efec4cfe0a..5aba1e05196a96064cf764372dd81763
          if records and (stats := self.scheduler.make_stats()) is not None:
              stats.iteration_records = records
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 784d0697ed7f0bd1434f2e4ddd2d04414d3e847f..53689cdd18c7dd191ecea8a41cad93cbfa15b161 100644
+index 784d0697ed7f0bd1434f2e4ddd2d04414d3e847f..8cfb5eaf024d2a530943b90be7b8508adde8d882 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
-@@ -2,6 +2,8 @@
+@@ -2,6 +2,7 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  
  import asyncio
-+import json
 +import time
  from collections import defaultdict, deque
  from collections.abc import Iterable
  from dataclasses import dataclass
-@@ -10,6 +12,8 @@ from typing import TYPE_CHECKING, Any, cast
+@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
  import numpy as np
  import torch
  
-+import vllm.envs as envs
 +from vllm.logger import init_logger
  from vllm.lora.request import LoRARequest
  from vllm.outputs import (
      STREAM_FINISHED,
-@@ -49,6 +53,7 @@ if TYPE_CHECKING:
+@@ -32,6 +34,7 @@ from vllm.tracing import (
+ from vllm.utils import length_from_prompt_token_ids_or_embeds
+ from vllm.utils.gc_utils import gc_untrack
+ from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
++from vllm.v1.engine.alignment import log_request_timing
+ from vllm.v1.engine.detokenizer import IncrementalDetokenizer
+ from vllm.v1.engine.logprobs import LogprobsProcessor
+ from vllm.v1.engine.parallel_sampling import ParentRequest
+@@ -49,6 +52,7 @@ if TYPE_CHECKING:
  
  # shared empty CPU tensor used as a placeholder pooling output
  EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
@@ -2488,7 +2925,7 @@ index 784d0697ed7f0bd1434f2e4ddd2d04414d3e847f..53689cdd18c7dd191ecea8a41cad93cb
  
  
  class RequestOutputCollector:
-@@ -69,6 +74,13 @@ class RequestOutputCollector:
+@@ -69,6 +73,13 @@ class RequestOutputCollector:
  
      def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
          """Non-blocking put operation."""
@@ -2502,7 +2939,7 @@ index 784d0697ed7f0bd1434f2e4ddd2d04414d3e847f..53689cdd18c7dd191ecea8a41cad93cb
          if self.output is None or isinstance(output, Exception):
              self.output = output
              self.ready.set()
-@@ -734,6 +746,7 @@ class OutputProcessor:
+@@ -734,6 +745,7 @@ class OutputProcessor:
          engine_core_timestamp: float | None = None,
          iteration_stats: IterationStats | None = None,
          weight_version: str | None = None,
@@ -2510,7 +2947,7 @@ index 784d0697ed7f0bd1434f2e4ddd2d04414d3e847f..53689cdd18c7dd191ecea8a41cad93cb
      ) -> OutputProcessorOutput:
          """Process the EngineCoreOutputs:
          1) Compute stats for logging
-@@ -774,6 +787,18 @@ class OutputProcessor:
+@@ -774,6 +786,18 @@ class OutputProcessor:
                      reqs_to_abort.append(req_id)
                  continue
  
@@ -2529,77 +2966,30 @@ index 784d0697ed7f0bd1434f2e4ddd2d04414d3e847f..53689cdd18c7dd191ecea8a41cad93cb
              # 1) Compute stats for this iteration.
              self._update_stats_from_output(
                  req_state, engine_core_output, engine_core_timestamp, iteration_stats
-@@ -1043,8 +1068,71 @@ class OutputProcessor:
-             req_stats=req_state.stats,
-             num_cached_tokens=req_state.num_cached_tokens,
-         )
-+        if envs.VLLM_NVTX_SCOPES_FOR_PROFILING:
-+            self._log_alignment_request_timing(req_state)
-         self.lora_states.request_finished(req_state.request_id, req_state.lora_name)
- 
+@@ -1048,3 +1072,24 @@ class OutputProcessor:
          ParentRequest.observe_finished_request(
              req_state.parent_req, iteration_stats, req_state.stats.num_generation_tokens
          )
 +
 +    @staticmethod
 +    def _log_alignment_request_timing(req_state: RequestState) -> None:
-+        """Emit one complete EngineCore timing record for an alignment request."""
++        """Emit the EngineCore timing record from this frontend's request stats.
++
++        Not called in serving: EngineCore emits the record itself
++        (`vllm.v1.engine.alignment.RequestTimingTracker`), so it exists under the
++        Rust frontend and is written once. Kept as the reference the EngineCore
++        record must equal (same timestamps, same arithmetic).
++        """
 +        assert req_state.stats is not None
 +        request_stats = req_state.stats
-+        timestamps = (
++        log_request_timing(
++            logger,
++            req_state.external_req_id,
 +            request_stats.queued_ts,
 +            request_stats.scheduled_ts,
 +            request_stats.first_token_ts,
 +            request_stats.last_token_ts,
-+        )
-+        num_output_tokens = request_stats.num_generation_tokens
-+        if any(timestamp <= 0.0 for timestamp in timestamps) or num_output_tokens <= 0:
-+            logger.warning(
-+                "VibeSim alignment request timing unavailable for %s: "
-+                "queued_ts=%s scheduled_ts=%s first_token_ts=%s "
-+                "last_token_ts=%s num_output_tokens=%s",
-+                req_state.external_req_id,
-+                *timestamps,
-+                num_output_tokens,
-+            )
-+            return
-+
-+        queued_ts, scheduled_ts, first_token_ts, last_token_ts = timestamps
-+        if not queued_ts <= scheduled_ts <= first_token_ts <= last_token_ts:
-+            logger.warning(
-+                "VibeSim alignment request timing timestamps are out of order for %s: "
-+                "queued_ts=%s scheduled_ts=%s first_token_ts=%s last_token_ts=%s",
-+                req_state.external_req_id,
-+                *timestamps,
-+            )
-+            return
-+
-+        # Every boundary below is on EngineCore's monotonic clock. QUEUED is
-+        # recorded when Scheduler.add_request appends to waiting. The first/last
-+        # token timestamps are the EngineCoreOutputs timestamps created after
-+        # the iterations producing those tokens have returned and been processed.
-+        decode_ms = (last_token_ts - first_token_ts) * 1000.0
-+        timing_record = {
-+            "schema_version": 2,
-+            # OpenAI completions wraps the caller's X-Request-Id as
-+            # `cmpl-<source-id>-0`; the profile extractor owns removing that
-+            # wire-protocol envelope and retains this raw id for audit.
-+            "engine_request_id": req_state.external_req_id,
-+            "engine_core_ttft_ms": (first_token_ts - queued_ts) * 1000.0,
-+            "engine_queue_wait_ms": (scheduled_ts - queued_ts) * 1000.0,
-+            "engine_first_schedule_to_first_token_ms": (first_token_ts - scheduled_ts)
-+            * 1000.0,
-+            "engine_core_decode_ms": decode_ms,
-+            "num_output_tokens": num_output_tokens,
-+            # One-token requests have no inter-token interval and therefore no
-+            # TPOT sample; JSON null preserves that distinction from zero time.
-+            "engine_core_tpot_ms": (
-+                decode_ms / (num_output_tokens - 1) if num_output_tokens > 1 else None
-+            ),
-+        }
-+        logger.info(
-+            "VibeSimAlignmentRequestTiming %s",
-+            json.dumps(timing_record, separators=(",", ":")),
++            request_stats.num_generation_tokens,
 +        )
 diff --git a/vllm/v1/metrics/stats.py b/vllm/v1/metrics/stats.py
 index 135659d6d299f710452334bedc441e57e637c1bb..3441e2844c4b50fa232cfd662069786cd3b69a8d 100644
@@ -3061,18 +3451,18 @@ index 21c5a8c22068b3354d00fd7862afdb1530303386..1d60163e62a02010f17b2a3c9e3d5190
          self.copy_event.synchronize()
  
 diff --git a/vllm/v1/worker/gpu/eplb_utils.py b/vllm/v1/worker/gpu/eplb_utils.py
-index 6870fb0d952cc3867bdc3830c8c7a41bf26b5211..56238322ef41c3e3707b300cdfc871096b6c688b 100644
+index 274843a36b63ea73b309480fdeb06622626c7680..0fd1ac5c128422d45fc98a18fa1135018da2a2bc 100644
 --- a/vllm/v1/worker/gpu/eplb_utils.py
 +++ b/vllm/v1/worker/gpu/eplb_utils.py
-@@ -17,6 +17,7 @@ from vllm.model_executor.models.interfaces import (
+@@ -16,6 +16,7 @@ from vllm.model_executor.models.interfaces import (
+     MixtureOfExperts,
      get_mixture_of_experts_model,
  )
- from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
 +from vllm.v1.worker.alignment_trace import alignment_phase
  
  if TYPE_CHECKING:
      from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-@@ -58,7 +59,11 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
+@@ -57,7 +58,11 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
  
              result = fn(self, *args, **kwargs)
              is_profile = kwargs.get("is_profile", False) if is_dummy else False
@@ -3085,7 +3475,7 @@ index 6870fb0d952cc3867bdc3830c8c7a41bf26b5211..56238322ef41c3e3707b300cdfc87109
              return result
  
          return wrapper
-@@ -155,6 +160,8 @@ class EPLBController:
+@@ -154,6 +159,8 @@ class EPLBController:
              draft_moe_model,
              draft_model_config,
              model_name=eplb_draft_model_name(draft_model_config),
@@ -3094,7 +3484,7 @@ index 6870fb0d952cc3867bdc3830c8c7a41bf26b5211..56238322ef41c3e3707b300cdfc87109
          )
          speculator.set_eplb_state(self.state)
          self._has_registered_models = True
-@@ -172,7 +179,7 @@ class EPLBController:
+@@ -171,7 +178,7 @@ class EPLBController:
              "EPLB is enabled for MoE part of model %s.", model_config.model
          )
          assert self.state is not None
@@ -3104,7 +3494,7 @@ index 6870fb0d952cc3867bdc3830c8c7a41bf26b5211..56238322ef41c3e3707b300cdfc87109
          return True
  
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e0291277d779bec 100644
+index 6ab98e77554dbcebedf3db61f01bf22ec689fdb1..2531dbc7bc12b3ebfcbd5f73a7a735fafe7bad6b 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -54,6 +54,10 @@ from vllm.distributed.parallel_state import (
@@ -3133,7 +3523,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
  from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
  from vllm.v1.worker.extensible_kv_cache import (
      ExtensibleKVCache,
-@@ -174,6 +186,9 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+@@ -177,6 +189,9 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
      maybe_create_adaptive_verification_manager,
      resolve_adaptive_cudagraph_mode,
  )
@@ -3143,7 +3533,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
  from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
      set_eagle3_aux_hidden_state_layers,
  )
-@@ -378,6 +393,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -382,6 +397,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          self.eplb = EPLBController(self.parallel_config, self.device)
          # The AuxOutput Connector owns R3 capture, copying, and storage.
          self.aux_output_connector: AuxOutputWorkerConnector | None = None
@@ -3156,7 +3546,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
  
          set_offloader(create_offloader(self.vllm_config.offload_config))
  
-@@ -387,6 +408,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -391,6 +412,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          if self.speculator is not None:
              self.speculator.update_max_model_len(max_model_len)
  
@@ -3179,7 +3569,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
      def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
          tasks: list[SupportedTask] = []
          if self.model_config.runner_type == "generate":
-@@ -892,6 +929,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -910,6 +947,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                          self.model, self.vllm_config
                      )
                  self.aux_output_connector.initialize_output_storage(kv_cache_config)
@@ -3202,9 +3592,9 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                bind_routed_experts_capturer(self.model, capturer)
 +                self.alignment_routing_capturer = capturer
  
-     def _init_kv_zero_meta(self) -> None:
-         """Build KV-block zeroing metadata; invoked from gpu_worker."""
-@@ -1864,406 +1919,454 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+     def set_kv_caches_by_pool(self, kv_caches_by_layer: dict[str, Any]) -> None:
+         """Group the device KV caches by private pool for block copies; called
+@@ -1913,412 +1968,461 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          valid_dummy_state_slots: bool = False,
          randomize_inputs: bool = False,
      ) -> ModelRunnerOutput | IntermediateTensors | None:
@@ -3427,11 +3817,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                empty_output = self.kv_connector.no_forward(scheduler_output)
 +                return self._merge_ec_connector_no_forward(
 +                    scheduler_output, empty_output
-                 )
--            if skip_attn_for_dummy_run:
--                assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
--                    "Attention metadata must be prepared for dummy runs when using "
--                    "FULL cudagraph mode."
++                )
 +
 +            cudagraph_stats = None
 +            if not dummy_run:
@@ -3442,7 +3828,11 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                assert batch_req_state is not None
 +                input_batch = self.prepare_inputs(
 +                    scheduler_output, batch_req_state, batch_desc, num_active_loras
-+                )
+                 )
+-            if skip_attn_for_dummy_run:
+-                assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
+-                    "Attention metadata must be prepared for dummy runs when using "
+-                    "FULL cudagraph mode."
 +                block_tables, slot_mappings = self.prepare_attn(input_batch)
 +                # Mamba prefix-cache pre-copy: migrate recurrent state across block
 +                # boundaries before the forward. Runs only on real batches, and
@@ -3474,19 +3864,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                needed_num_reqs = max(
 +                    batch_desc.num_reqs or num_reqs,
 +                    cdiv(batch_desc.num_tokens, self.max_model_len),
-                 )
--                if context_len:
--                    if self.extensible_kv_cache is not None:
--                        num_blocks = self.extensible_kv_cache.num_committed_blocks
--                    else:
--                        num_blocks = self.kv_cache_config.num_blocks
--                    set_dummy_context(
--                        input_batch,
--                        self.block_tables,
--                        context_len,
--                        num_blocks,
--                        self.max_model_len,
--                        input_block_tables=block_tables,
++                )
 +                dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
 +                input_batch = InputBatch.make_dummy(
 +                    dummy_num_reqs,
@@ -3496,7 +3874,16 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                    # Profiling and warmup must route the dummy tokens to experts
 +                    # so MoE memory is measured and MoE kernels are exercised.
 +                    is_padding=not is_profile,
-+                )
+                 )
+-                if context_len:
+-                    # An extensible cache addresses its committed shared
+-                    # blocks; private pools are allocated in full.
+-                    num_blocks = [
+-                        self.extensible_kv_cache.num_committed_blocks
+-                        if self.extensible_kv_cache is not None and not group.pool_id
+-                        else self.kv_cache_config.num_blocks_of_group(group_id)
+-                        for group_id, group in enumerate(
+-                            self.kv_cache_config.kv_cache_groups
 +                if randomize_inputs:
 +                    # All-zero input_ids route every token to the same experts.
 +                    input_batch.input_ids.random_(0, self.vocab_size)
@@ -3504,7 +3891,15 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                    input_batch = (
 +                        self.pcp_manager.prepare_inputs_for_capture_or_profile(
 +                            input_batch
-+                        )
+                         )
+-                    ]
+-                    set_dummy_context(
+-                        input_batch,
+-                        self.block_tables,
+-                        context_len,
+-                        num_blocks,
+-                        self.max_model_len,
+-                        input_block_tables=block_tables,
                      )
 +                if skip_attn_for_dummy_run:
 +                    assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
@@ -3517,10 +3912,17 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 +                        input_batch, valid_dummy_state_slots
 +                    )
 +                    if context_len:
-+                        if self.extensible_kv_cache is not None:
-+                            num_blocks = self.extensible_kv_cache.num_committed_blocks
-+                        else:
-+                            num_blocks = self.kv_cache_config.num_blocks
++                        # An extensible cache addresses its committed shared
++                        # blocks; private pools are allocated in full.
++                        num_blocks = [
++                            self.extensible_kv_cache.num_committed_blocks
++                            if self.extensible_kv_cache is not None
++                            and not group.pool_id
++                            else self.kv_cache_config.num_blocks_of_group(group_id)
++                            for group_id, group in enumerate(
++                                self.kv_cache_config.kv_cache_groups
++                            )
++                        ]
 +                        set_dummy_context(
 +                            input_batch,
 +                            self.block_tables,
@@ -3817,16 +4219,16 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
 -            assert self.cudagraph_manager is not None
 -            self.kv_connector.pre_forward(
 -                scheduler_output, input_batch, attn_metadata=attn_metadata
-+            self.step_timing.record_batch(
-+                input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
-             )
+-            )
 -            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
 -        else:
 -            # For piecewise and eager mode, just call model().
 -            batch_descriptor = BatchDescriptor(
 -                num_tokens=input_batch.num_tokens_after_padding,
 -                num_active_loras=batch_desc.num_active_loras,
--            )
++            self.step_timing.record_batch(
++                input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+             )
 -
 -            with set_forward_context(
 -                attn_metadata,
@@ -4030,7 +4432,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
  
      @torch.inference_mode()
      @step_eplb_after()
-@@ -2283,6 +2386,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2338,6 +2442,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          finished_req_ids = self.execute_model_state.finished_req_ids
          ec_connector_output = self.execute_model_state.ec_connector_output
          cudagraph_stats = self.execute_model_state.cudagraph_stats
@@ -4038,7 +4440,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
          num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
          self.execute_model_state = None
  
-@@ -2310,164 +2414,191 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2365,164 +2470,191 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
              return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
  
@@ -4367,7 +4769,7 @@ index 1f831da6ff2e1b95bef09da61eb2a41db85a090b..31bcd02b8630409e480820524e029127
  
      def _get_num_drafted_and_verified(
          self, input_batch: InputBatch
-@@ -2636,6 +2767,7 @@ class ExecuteModelState(NamedTuple):
+@@ -2693,6 +2825,7 @@ class ExecuteModelState(NamedTuple):
      ec_connector_output: ECConnectorOutput | None
      cudagraph_stats: CUDAGraphStat | None
      num_spec_tokens_to_schedule: int
@@ -4422,10 +4824,10 @@ index f1e9fd01301de152d9627ce77e6b76cfc29959cd..d859c99836c0774eca3f90e691248364
          self,
          num_reqs: int,
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index fdad9fb9762c64c55aa91328fa4ac8c5b3a10f01..1c574aaf543547f6acc6ee58aeed63d7a547d9a1 100644
+index 8cf4c22970a9c81b644983c4c80030aa574a9126..0d8b79228c84d2ca45f2acf967c316209d15f9ac 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
-@@ -118,6 +118,7 @@ from vllm.v1.outputs import (
+@@ -117,6 +117,7 @@ from vllm.v1.outputs import (
      ModelRunnerOutput,
  )
  from vllm.v1.utils import report_usage_stats
@@ -4433,7 +4835,7 @@ index fdad9fb9762c64c55aa91328fa4ac8c5b3a10f01..1c574aaf543547f6acc6ee58aeed63d7
  from vllm.v1.worker.extensible_kv_cache import (
      extend_kv_cache,
      kv_cache_export_handle_types,
-@@ -279,6 +280,12 @@ class Worker(WorkerBase):
+@@ -278,6 +279,12 @@ class Worker(WorkerBase):
          self.profiler: Any | None = None
          self.profiler_config = vllm_config.profiler_config
          self._validate_profiler_config()

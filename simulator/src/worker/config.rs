@@ -1318,6 +1318,11 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "round-robin", choices = DP_PLACEMENT_CHOICES)]
         dp_placement: DpPlacement,
+        /// vLLM `--max-num-seqs`: running requests (decoding or mid-prefill)
+        /// per attention DP partition; a waiting prompt is not admitted past
+        /// it. Absent: only `max_batch_tokens` bounds the running set.
+        #[serde(default)]
+        max_num_seqs: Option<u32>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and

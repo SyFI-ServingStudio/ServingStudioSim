@@ -325,6 +325,16 @@ predictive: it pools every request by position and reads only the trace's
 output length. Replaying each request's own realized acceptance would condition
 on the measured run.
 
+Opt-in `speculative_acceptance_per_request: {status: from_capture}` goes one
+step further: each request the workload pass decoded gets its own chain, from
+its own verify rounds' accepted-draft counts in `decode_request_progress`
+(`calibration.per_request_chains`; requests it did not decode keep the chain
+above). Per-request acceptance varies a lot (Ergo DSpark on diverse_100:
+p10/p50/p90 accepted length 2.2/3.9/7.1), and since TPOT is per request, a
+pooled chain reads TPOT low. This replays the measured run's spread, so it
+explains a capture rather than predicting a new workload; keep it out of
+Phase 1 cases.
+
 Two case fields carry more weight than their size suggests:
 
 - **`attn_gpu_memory_gb` and `rate` are `Calibrated`**, not plain numbers. Each

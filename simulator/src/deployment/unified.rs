@@ -190,6 +190,10 @@ impl Deployment for UnifiedDeployment {
             max_model_len: g.arch.max_model_len().ok(),
             speculative_draft_tokens: speculative_draft_tokens(&g.worker),
             speculative_acceptance_seed: speculative_acceptance_seed(&g.worker),
+            max_num_seqs: match &g.worker {
+                IterWorkerSel::Speculative { max_num_seqs, .. } => *max_num_seqs,
+                _ => None,
+            },
             dp_placement: match &g.worker {
                 IterWorkerSel::ChunkedPrefill { dp_placement, .. }
                 | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
@@ -1755,6 +1759,7 @@ pools:
             kv_accounting: Default::default(),
             prefill_chunk_alignment: None,
             dp_placement: DpPlacement::RoundRobin,
+            max_num_seqs: None,
         }
     }
 

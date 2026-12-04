@@ -68,8 +68,12 @@ def _validated_shape(
                 f"{context}: speculative/multi-token decode requires a speculative arch"
             )
         return pairs, decode_kv_lens, prefill_tokens + decode_requests
-    if metric["input_adapter"] != "vllm_text":
-        raise ValueError(f"{context}: speculative shape lowering is only defined for vllm_text")
+    # sglang_text speculative rows (schema 4, Ergo DSpark port) use vLLM's field meanings:
+    # decode_kv_lens = context before the verify, decode_query_lens = verify width.
+    if metric["input_adapter"] not in ("vllm_text", "sglang_text"):
+        raise ValueError(
+            f"{context}: speculative shape lowering is only defined for vllm_text and sglang_text"
+        )
     queries = metric.get("decode_query_lens")
     if metric["schema_version"] < 3 or not isinstance(queries, list):
         raise ValueError(f"{context}: speculative prediction requires recorded decode_query_lens")
