@@ -108,7 +108,7 @@ register(
         # hardcodes .to(tl.bfloat16) and residual_out is stored as fp32 without
         # casting, so compute dtype is bf16 only.
         supports=BackendSupport(compute=frozenset({DType.BF16})),
-        subprocess_env="vllm_env",
+        subprocess_env="vllm_ergo_env",
         doc=BackendDoc(
             summary=(
                 "vLLM's fused Triton _residual_norm_kernel (one program per row, "

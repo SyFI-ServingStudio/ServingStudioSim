@@ -32,7 +32,7 @@ def test_schema_coercion_and_distinct_args_hash_for_has_shared() -> None:
     # coerced identically across distinct configs.
     spec = find_kernel_profiler_spec(KIND, "vllm_triton")
     assert spec.args_schema is SandwichGatedResidualRmsNormArgs
-    assert spec.subprocess_env == "vllm_env"
+    assert spec.subprocess_env == "vllm_ergo_env"  # vllm.models.ergo: the Ergo image only
 
     a = coerce_args(
         SandwichGatedResidualRmsNormArgs,

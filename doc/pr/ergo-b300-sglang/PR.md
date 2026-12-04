@@ -6,11 +6,14 @@ Extend the Ergo MXFP4 model (#147: vLLM on B200) to HGX B300 NVL8, and add SGLan
 second serving engine. Both are checked against B300 captures of `trace/diverse_100.csv`.
 
 - **vLLM on B300.**
-  - `reference_engines/vllm` moves to the Ergo image `vllm/vllm-openai:amazon-fmr-ergo`.
-    0001 (`image:`) is the image's own vLLM source over the nearest public main commit
-    `bafe5cc`; it is reverse-checked, not applied. 0002 is the alignment patch line,
-    moved onto that source. **This changes the vLLM image for every model**: see *Changes
-    that reach other models*.
+  - New engine variant `reference_engines/vllm-ergo` on the Ergo image
+    `vllm/vllm-openai:amazon-fmr-ergo`. 0001 (`image:`) is the image's own vLLM source
+    over the nearest public main commit `bafe5cc`; it is reverse-checked, not applied.
+    0002 is the alignment patch line, moved onto that source.
+  - `reference_engines/vllm` stays at main's base (`c5db9bd`) unchanged.
+  - Both Ergo vLLM packs (B200 and B300) select the variant with
+    `reference_engine: vllm-ergo`. It serves `vllm_ergo_env`; the one backend that needs
+    `vllm.models.ergo` (`sandwich_gated_residual_rms_norm/vllm_triton`) runs there.
   - Profiler and runner: multi-window nsys capture, capture-only mode, the SGLang admin
     key, vllm-rs spec-decode counters, and `sglang_text` speculative lowering.
   - `alignment-campaign`: opt-in `speculative_acceptance_per_request`.
@@ -84,6 +87,16 @@ Not run: the GPU tier (`just test-gpu`), `just test-bench`, and alignment Phase 
   The drift is already present at 7adb5a02, so it comes from origin/main moving
   (d6e0c138 → 54c203a7), from the ergo-align commits after 2d75ac3f, or from the DB. It
   was not bisected.
+- **`vllm-ergo` image build** (cayenne, `vibesim-profiler-vllm-ergo:cd0f646fcf46e651`):
+  - patch 0001 reverse-checks against the image;
+  - 0002 applies;
+  - the `vllm_ergo_env` selfcheck loads its runner;
+  - in the image, `vllm.v1.worker.alignment_trace`, `vllm.models.ergo.ops` and the
+    sandwich-norm runner import.
+- **vLLM Phase 1 is not rerun after the split.** Re-rendering the B300 vLLM pack changes
+  only its three capture configs, each gaining `reference_engine: vllm-ergo`.
+  `timing_predict.yaml`, `analyze_*.yaml` and `trace.csv` are byte-identical, so the
+  simulation inputs are unchanged.
 - **`sglang-ergo` image build** (cayenne, `vibesim-profiler-sglang-ergo:e9eca433c59910e6`):
   - patch 0001 applies to the image's checkout;
   - the `sglang_ergo_env` selfcheck loads its runner;
@@ -148,10 +161,17 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
 
 ## Changes that reach other models
 
-- **`reference_engines/vllm` base is the Ergo image.** Every vLLM capture and fill now
-  builds from `vllm/vllm-openai:amazon-fmr-ergo`, not the post-merge CI image at
-  `c5db9bd`. Other models' vLLM packs have not been recaptured or refilled on it. If that
-  is not wanted, split it the way SGLang is split (a `vllm-ergo` variant).
+- **Reference engines.** `reference_engines/vllm` and `reference_engines/sglang` are main's,
+  byte for byte. The Ergo engines are separate variants that only Ergo packs select.
+  Every engine image's tag still changes, because the `req-frontend` submodule pin
+  (2cd7990c → ebe41ac, the dependency tag) is an input of each tag: `vllm` is now
+  `vibesim-profiler-vllm:a6d3b28406f01dc2`.
+- **`ergo_mxfp4_b200_tp8_ep8` (#147's pack)** gains `reference_engine: vllm-ergo`: its
+  captures ran the Ergo image, which main's `vllm` engine is not. Its rendered simulation
+  inputs are unchanged.
+- **`sandwich_gated_residual_rms_norm/vllm_triton`** moves from `vllm_env` to
+  `vllm_ergo_env`, because `vllm.models.ergo` exists only in the Ergo image. Its rows are
+  unchanged.
 - **B300 profiling fixes** apply to every model profiled on B300: CUDA 13 CUPTI on SM103,
   sm_103a MNNVL, the SM103 all-reduce fusion budget, and the `gpu/spec.json` alias.
   Existing B300 rows are unchanged.
@@ -164,8 +184,11 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
 
 ## Dependencies
 
-- **req-frontend** submodule at `ebe41ac` (the dependency tag). It exists only in a local
-  branch and must be pushed before merge.
+- **req-frontend** submodule at `ebe41ac` (the dependency tag; parent `2cd7990c`). It is not
+  on `uw-syfi/request-factory`: checked 2026-12-04, no remote branch contains it and none
+  has the tag's `spawned_by` column. It exists only in the local branch `dependency-tag`
+  (also in wt-pd-cluster's submodule) and must be pushed before merge. Its parent
+  `2cd7990c` is on the remote branch `build/vendored-openssl`.
 - **Hugging Face.** Nothing new is published. The B300 route corpus
   (`logs/20261202_2_ergo_b300_vllm_diverse100/profile_corpus`) is not on
   `UW-SyFI/servingstudio-workload`, so:
@@ -208,4 +231,4 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
       contribution can be merged.
 
 Third-party material included or adapted here: the SGLang and vLLM alignment patches modify
-Apache-2.0 sources (sgl-project/sglang `f27c133c`; vLLM as shipped in the Ergo image).
+Apache-2.0 sources (sgl-project/sglang `f27c133c`; vLLM as shipped in the Ergo image, `reference_engines/vllm-ergo`).

@@ -1618,6 +1618,7 @@ def test_documented_profile_env_registry_complete():
         "sglang_env",
         "sglang_ergo_env",
         "vllm_env",
+        "vllm_ergo_env",
     }
     assert set(ENV_REGISTRY) == expected_envs
     assert (

@@ -85,7 +85,9 @@ def _engine_image(name: str) -> EngineImage:
     return EngineImage(name, PurePosixPath(image.python), PurePosixPath(image.capture_python))
 
 
-ENGINE_IMAGES = {engine: _engine_image(engine) for engine in ("vllm", "sglang", "sglang-ergo")}
+ENGINE_IMAGES = {
+    engine: _engine_image(engine) for engine in ("vllm", "vllm-ergo", "sglang", "sglang-ergo")
+}
 
 
 def in_image() -> bool:

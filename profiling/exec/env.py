@@ -124,6 +124,9 @@ _VLLM_FORK_CHECKOUT = Path(
     os.environ.get("VIBESIM_VLLM_FORK_ROOT", _PROJECT_ROOT / "reference_engines" / "vllm" / "src")
 )
 _VLLM_FORK_PYTHON = _VLLM_FORK_CHECKOUT / ".venv" / "bin" / "python"
+# The Ergo variant (reference_engines/vllm-ergo), materialized the same way.
+_VLLM_ERGO_CHECKOUT = _PROJECT_ROOT / "reference_engines" / "vllm-ergo" / "src"
+_VLLM_ERGO_PYTHON = _VLLM_ERGO_CHECKOUT / ".venv" / "bin" / "python"
 _VLLM_FORK_TORCH_LIB = (
     _VLLM_FORK_CHECKOUT / ".venv" / "lib" / "python3.12" / "site-packages" / "torch" / "lib"
 )
@@ -207,6 +210,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _VLLM_FORK_PYTHON,
         additional_python_paths=(_VLLM_FORK_CHECKOUT,),
         additional_library_paths=(_VLLM_FORK_TORCH_LIB,),
+        isolated_site_packages=True,
+    ),
+    # The vLLM of Amazon Ergo's image (reference_engines/vllm-ergo): only it has
+    # `vllm.models.ergo`. In its image the interpreter is the image's own.
+    "vllm_ergo_env": ProfileEnv(
+        "vllm_ergo_env",
+        _VLLM_ERGO_PYTHON,
+        additional_python_paths=(_VLLM_ERGO_CHECKOUT,),
         isolated_site_packages=True,
     ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the

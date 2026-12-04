@@ -8,7 +8,7 @@ Hardware: one HGX B300 NVL8 (8x B300 SXM6 AC, SM103), on lor compute nebius uk-s
 
 | | vLLM | SGLang |
 |---|---|---|
-| Image | `vllm/vllm-openai:amazon-fmr-ergo` (private `7fd7b0f`) | `lmsysorg/sglang:ergo` sha256:0fc59d2f (private build; nearest public commit `f27c133c`) |
+| Image | `vllm/vllm-openai:amazon-fmr-ergo` (private `7fd7b0f`; engine `vllm-ergo`) | `lmsysorg/sglang:ergo` sha256:0fc59d2f (private build; nearest public commit `f27c133c`; engine `sglang-ergo`) |
 | Attention | TP8, sequence parallel, FP8 KV on global layers only | TP8 over every token, FP8 Q and KV on every layer (`trtllm_mha`) |
 | MoE | `deep_gemm_mega_moe` EP8 | MegaMoE EP8 (`SGLANG_ERGO_MEGAMOE_IMPL=deepgemm`), rank slice `ceil(T/8)`, `broadcast_y` |
 | Shared expert | fused in MegaMoE | TP-sharded outside MegaMoE (`--enable-shared-experts-attn-tp`) |
@@ -125,14 +125,17 @@ The tables are in `PR.md`.
 
 ## 6. Changes that reach other models
 
-See `PR.md`. The one with consequences is the vLLM reference-engine base, which is now the
-Ergo image. Everything else is opt-in, B300-only or additive. Two checks back this:
+See `PR.md`. Main's `vllm` and `sglang` engines are unchanged; the Ergo engines are separate
+variants (`vllm-ergo`, `sglang-ergo`). Everything else is opt-in, B300-only or additive. Two
+checks back this:
 
 - vLLM simulator outputs are byte-identical to the vLLM-only commit;
 - the campaign tests render and calibrate every pack as before.
 
 ## 7. Modeling choices
 
+- **vLLM is its own engine variant too**, `reference_engines/vllm-ergo`. Main's `vllm`
+  (`c5db9bd`) serves every other model; the Ergo packs set `reference_engine: vllm-ergo`.
 - **SGLang is its own engine variant**, `reference_engines/sglang-ergo`, not a new `sglang`
   base. The nightly `9d547e19` and patches 0001–0008 serve every other SGLang pack and
   fill. A pack selects the variant with `reference_engine: sglang-ergo`; `engine` stays
@@ -186,5 +189,6 @@ for P in ergo_mxfp4_b300_tp8_ep8 ergo_mxfp4_b300_sglang_tp8_ep8; do
   uv run python -m launcher alignment-campaign extract --pack $P --runs logs/<exp> --out logs/<exp>/metrics_phase1.json --alignment-phase 1
   uv run python -m launcher alignment-campaign compare --pack $P --measured logs/<exp>/metrics_phase1.json --alignment-phase 1 --markdown
 done
+just ref build-image vllm-ergo
 just ref build-image sglang-ergo
 ```

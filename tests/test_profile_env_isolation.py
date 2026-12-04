@@ -49,4 +49,4 @@ def test_only_the_envs_with_their_own_torch_are_isolated():
         for name, env in ENV_REGISTRY.items()
         if isinstance(env, ProfileEnv) and env.isolated_site_packages
     }
-    assert isolated == {"vllm_env", "flashinfer_kda_env", "deepinfer_env"}
+    assert isolated == {"vllm_env", "vllm_ergo_env", "flashinfer_kda_env", "deepinfer_env"}

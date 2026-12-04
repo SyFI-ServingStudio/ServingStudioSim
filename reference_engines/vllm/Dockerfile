@@ -11,10 +11,7 @@
 # above them. The official image already carries vLLM's wheel at that commit
 # (system Python: /usr/bin/python3, 3.14 since mid-November 2026, its
 # dist-packages), FlashInfer with
-# every cubin and its AOT JIT cache, and nvtx. On branch ergo-align the base is
-# vllm/vllm-openai:amazon-fmr-ergo (Inferact's private commit 7fd7b0f, not on
-# vllm-project/vllm); BASE.yaml names the nearest public main commit and patch
-# 0001 is the image's own source over it (see the patch step below).
+# every cubin and its AOT JIT cache, and nvtx.
 
 ARG BASE_IMAGE
 
@@ -37,13 +34,12 @@ FROM ${BASE_IMAGE}
 
 # Nsight Systems at the version the host captures use, from the CUDA apt
 # repository the base already configures (/opt/nvidia/nsight-systems/2025.5.2);
-# gdb and ps for a watchdog's hang stacks; git for `git apply` of the patches
-# (the amazon-fmr-ergo image has none; the CI image did).
+# gdb and ps for a watchdog's hang stacks.
 ARG NSYS_PACKAGE=nsight-systems-2025.5.2
 ARG NSYS_VERSION=2025.5.2.266-255236693005v0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        "${NSYS_PACKAGE}=${NSYS_VERSION}" gdb procps git \
+        "${NSYS_PACKAGE}=${NSYS_VERSION}" gdb procps \
     && rm -rf /var/lib/apt/lists/* \
     && /opt/nvidia/nsight-systems/2025.5.2/bin/nsys --version
 
@@ -91,22 +87,9 @@ COPY --from=req-frontend /src/req-frontend/target/release/session_runner \
 # own files apply (the fork's tests and notes are not installed; `build` refuses
 # patches that change anything else, e.g. csrc/); a patch that
 # does not apply means the image is not BASE.yaml's commit.
-#
-# A patch whose subject starts with `image:` describes source the official
-# image already carries but BASE.yaml's public upstream commit does not (the
-# Amazon-FMR/Ergo image is built from a private commit; that patch is its
-# vllm/ tree over the nearest upstream main commit). It must reverse-apply
-# (the installed files are exactly its result) and is not applied again.
 COPY reference_engines/vllm/patches /opt/vibesim/reference_engines/vllm/patches
 RUN cd "$(python3 -c "import importlib.util, os; print(os.path.dirname(os.path.dirname(importlib.util.find_spec('vllm').origin)))")" \
-    && for patch in /opt/vibesim/reference_engines/vllm/patches/*.patch; do \
-        if grep -q '^Subject: \[PATCH\] image: ' "$patch"; then \
-            git apply --include='vllm/*' --reverse --check "$patch" \
-                || { echo "the image does not carry $patch" >&2; exit 1; }; \
-        else \
-            git apply --include='vllm/*' "$patch" || exit 1; \
-        fi; \
-    done \
+    && git apply --include='vllm/*' /opt/vibesim/reference_engines/vllm/patches/*.patch \
     && python3 -c "import vllm.v1.worker.alignment_trace"
 
 COPY profiling /opt/vibesim/profiling
@@ -118,9 +101,9 @@ COPY reference_engines/autotune_guard.py /opt/vibesim/reference_engines/autotune
 
 # The envs images.py assigns this image (`selfcheck` loads their runners).
 ARG VIBESIM_PROFILE_ENVS
-# The amazon-fmr-ergo image ships torch 2.14.0+cu130 (on a CUDA 13.2 userland),
-# which a 580 driver (CUDA 13.0) runs natively. The c5db9bd CI image had cu132.
-RUN python3 -c "import torch; assert torch.version.cuda == '13.0', torch.version.cuda" \
+# torch 2.14+cu132 since c5db9bd; a 580 driver (CUDA 13.0) runs it under CUDA's
+# minor-version compatibility.
+RUN python3 -c "import torch; assert torch.version.cuda == '13.2', torch.version.cuda" \
     && python3 -m profiling.container.selfcheck ${VIBESIM_PROFILE_ENVS}
 
 # Last, so a new commit only rewrites the manifest and labels.

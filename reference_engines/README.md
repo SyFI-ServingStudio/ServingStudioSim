@@ -14,6 +14,7 @@ kept as an official base plus our patches. One directory per engine:
 | Engine | Upstream base | Official image |
 | --- | --- | --- |
 | `vllm` | main `c5db9bd` (2026-11-19) | `public.ecr.aws/q9t5s3a7/vllm-ci-postmerge-repo:c5db9bd…` (vLLM's post-merge CI image); arm64: `…:c5db9bd…-arm64` |
+| `vllm-ergo` | main `bafe5cc` + the image's source (patch 0001, private `7fd7b0f`) | `vllm/vllm-openai:amazon-fmr-ergo` |
 | `sglang` | main `9d547e19` (2026-11-08) | `lmsysorg/sglang:nightly-dev-cu13-20261108-9d547e19` |
 | `sglang-ergo` | `f27c133c` (2026-12-01, Amazon Ergo day-0) | `lmsysorg/sglang:ergo` (amd64 only) |
 | `deepinfer` | main `a679bb8` | none; built from source on `nvidia/cuda:13.3.1-devel-ubuntu24.04` |
@@ -21,6 +22,13 @@ kept as an official base plus our patches. One directory per engine:
 vLLM's CI publishes an arm64 image of `c5db9bd` under the `-arm64` tag
 (BASE.yaml: `platforms.linux/arm64` has its own `image`). SGLang's tag is a
 multi-platform index; BASE.yaml pins both platforms' manifests. The vLLM arm64 image is run on GB200; the SGLang arm64 image is build-verified only.
+
+`vllm-ergo` is likewise a second vLLM engine: Amazon Ergo's vLLM support
+(`vllm.models.ergo`) is in Inferact's private build only. BASE.yaml names the
+nearest public main commit; patch 0001 (`image:`) is the image's own `vllm/`
+source over it and is checked by reverse-apply, not applied; 0002 is the
+alignment patch line on that source. The Ergo packs select it with
+`reference_engine: vllm-ergo`.
 
 `sglang-ergo` is a second SGLang engine, not a new `sglang` base: Ergo's
 SGLang support (and its MegaMoE path, `sglang_ergo_env`) exists only in the Ergo

@@ -1,0 +1,12 @@
+# vLLM reference engine for Amazon Ergo: the upstream commit patches/ apply to and its official image.
+# Read by reference_engines (README.md); change it with `just ref bump-base vllm-ergo`.
+upstream_repo: https://github.com/vllm-project/vllm.git
+upstream_commit: bafe5cc3e803601b490ea6090c52b9b1e4e53497
+image: vllm/vllm-openai:amazon-fmr-ergo
+platforms:
+  linux/amd64:
+    note: Built from Inferact's private commit 7fd7b0f9381e (aag-ergo1-day0, a dirty tree), not on vllm-project/vllm. upstream_commit is the nearest public main commit; patch 0001 (`image:`) is the image's vllm/ source over it, checked by reverse-apply, not applied.
+    digest: sha256:ff45b54f0a0b04ff40c4d7f114dffe4110003767d275907331e310dab360ed37
+  linux/arm64:
+    note: Same tag as amd64; not pulled or built here (2026-12-02). Patch 0001's reverse-apply check at build time is what shows it carries the same source.
+    digest: sha256:76fa1e0c83d260a2c2590af53b7a699037bc1f7c2bbcc34f12a6707aabad16bc

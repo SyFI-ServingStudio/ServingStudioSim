@@ -72,6 +72,10 @@ _BASE_HEADER = {
         "SGLang reference engine: the upstream commit patches/ apply to and its official image.\n"
         "Read by reference_engines (README.md); change it with `just ref bump-base sglang`."
     ),
+    "vllm-ergo": (
+        "vLLM reference engine for Amazon Ergo: the upstream commit patches/ apply to and its official image.\n"
+        "Read by reference_engines (README.md); change it with `just ref bump-base vllm-ergo`."
+    ),
     "sglang-ergo": (
         "SGLang reference engine for Amazon Ergo: the upstream commit patches/ apply to and its official image.\n"
         "Read by reference_engines (README.md); change it with `just ref bump-base sglang-ergo`."

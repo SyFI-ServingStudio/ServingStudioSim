@@ -1,6 +1,6 @@
 """The serving engines alignment captures and L1 kernels run: an official base plus our patches.
 
-Each engine is a directory beside this file (`vllm/`, `sglang/`, `sglang-ergo/`, `deepinfer/`):
+Each engine is a directory beside this file (`vllm/`, `vllm-ergo/`, `sglang/`, `sglang-ergo/`, `deepinfer/`):
 
 - `BASE.yaml`: the upstream commit the patches apply to and the official image
   built from it, pinned by one digest per platform (`read_base`).
@@ -29,7 +29,7 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-ENGINES = ("vllm", "sglang", "sglang-ergo", "deepinfer")
+ENGINES = ("vllm", "vllm-ergo", "sglang", "sglang-ergo", "deepinfer")
 
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -264,6 +264,7 @@ def format_base(base: Base, header: str) -> str:
 # source (native extensions included), so every path is installed.
 _INSTALLED = {
     "vllm": ("vllm/",),
+    "vllm-ergo": ("vllm/",),
     "sglang": ("python/sglang/",),
     "sglang-ergo": ("python/sglang/",),
     "deepinfer": ("",),

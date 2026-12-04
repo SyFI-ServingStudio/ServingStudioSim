@@ -30,6 +30,8 @@ variants:
     checkpoint: ergo_mxfp4
     draft_checkpoint: ergo_dspark
     engine: vllm
+    # Ergo's vLLM exists only in the Ergo image (reference_engines/vllm-ergo).
+    reference_engine: vllm-ergo
     backend: openai
     run_name_prefix: ergo_mxfp4_b300_tp8_ep8
     python_runtime:
