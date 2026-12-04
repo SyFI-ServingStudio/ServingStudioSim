@@ -5,13 +5,31 @@ use crate::timing::cache::interp::{
 use crate::timing::cache::{peak_over_cells, Cache, OutlierKind, OutlierWarning, PeakRates};
 use crate::timing::sweep::SweepGrid;
 
+/// Fraction of the axis maximum below which a sample is left out of the
+/// above-grid slope fit, as in the 2D `Weighted` policy: the small-shape end of
+/// a profile grid is a launch-overhead plateau whose slope says nothing about
+/// the far field.
+const UPPER_BAND_FRACTION: f32 = 0.25;
+
 /// Piecewise-linear interpolation over one monotonic axis. Stored struct-of-
 /// arrays: `xs` is the dense ascending search key (so the branchless `locate`
 /// scans a contiguous f32 slice), `metrics` holds the parallel sample values.
+///
+/// Past the top of the grid the cache continues from the last measured point
+/// with a slope fitted by least squares over the grid's top band (samples at or
+/// above a quarter of the largest x), one slope per metric. Continuing the last
+/// segment instead lets one noisy end point set the cost of everything above
+/// the grid: on the B200 `flashinfer_mxfp8` GEMM (n 25600, k 6144) the
+/// 7680 -> 8192 segment runs at 1540 TFLOP/s against 2450-2750 across the top
+/// band, and carried to m = 65536 it charged 12.8 ms where the band gives 8.2.
+/// With fewer than three band samples the last segment is still used. Below the
+/// grid the first segment continues as before.
 #[derive(Clone, Debug)]
 pub struct Cache1DLinear {
     xs: Vec<f32>,
     metrics: Vec<Metrics4>,
+    /// Per-metric slope above the grid; `None` when the top band is too thin.
+    upper_slope: Option<Metrics4>,
 }
 
 impl Cache for Cache1DLinear {
@@ -57,9 +75,17 @@ impl Cache for Cache1DLinear {
             }
         }
 
-        let xs = rows.iter().map(|row| row.0).collect();
-        let metrics = rows.iter().map(|row| row.1).collect();
-        (Self { xs, metrics }, warnings)
+        let xs: Vec<f32> = rows.iter().map(|row| row.0).collect();
+        let metrics: Vec<Metrics4> = rows.iter().map(|row| row.1).collect();
+        let upper_slope = fit_upper_slope(&xs, &metrics);
+        (
+            Self {
+                xs,
+                metrics,
+                upper_slope,
+            },
+            warnings,
+        )
     }
 
     fn eval(&self, sweep: &[f64]) -> LeafMetrics {
@@ -74,7 +100,16 @@ impl Cache for Cache1DLinear {
             // 0-time result can't pass silently as a real measurement downstream.
             return LeafMetrics::MISS;
         }
-        let (m, extrapolated) = self.interpolate(x as f32);
+        let (m, extrapolated) = match (self.upper_slope, self.xs.last()) {
+            (Some(slope), Some(&top)) if (x as f32) > top => {
+                let mut m = slope;
+                m.scale(x as f32 - top);
+                let mut value = *self.metrics.last().expect("xs and metrics are parallel");
+                value.add_scaled(m, 1.0);
+                (value, true)
+            }
+            _ => self.interpolate(x as f32),
+        };
         LeafMetrics {
             m: m.clamped(),
             coverage: if extrapolated {
@@ -89,6 +124,48 @@ impl Cache for Cache1DLinear {
     fn peak_rates(&self) -> PeakRates {
         peak_over_cells(self.metrics.iter().copied())
     }
+}
+
+/// Least-squares slope of each metric against x over the samples at or above
+/// `UPPER_BAND_FRACTION` of the largest x. `None` with fewer than three such
+/// samples, no spread in x, or a time slope that is not positive: the caller
+/// then keeps the last-segment slope.
+fn fit_upper_slope(xs: &[f32], metrics: &[Metrics4]) -> Option<Metrics4> {
+    let top = *xs.last()?;
+    let band: Vec<(f64, Metrics4)> = xs
+        .iter()
+        .zip(metrics)
+        .filter(|(&x, _)| x >= top * UPPER_BAND_FRACTION)
+        .map(|(&x, &m)| (f64::from(x), m))
+        .collect();
+    if band.len() < 3 {
+        return None;
+    }
+    let count = band.len() as f64;
+    let mean_x = band.iter().map(|(x, _)| x).sum::<f64>() / count;
+    let sxx: f64 = band.iter().map(|(x, _)| (x - mean_x).powi(2)).sum();
+    if !sxx.is_finite() || sxx <= 0.0 {
+        return None;
+    }
+    let slope_of = |value: &dyn Fn(&Metrics4) -> f32| -> f32 {
+        let mean_y = band.iter().map(|(_, m)| f64::from(value(m))).sum::<f64>() / count;
+        let sxy: f64 = band
+            .iter()
+            .map(|(x, m)| (x - mean_x) * (f64::from(value(m)) - mean_y))
+            .sum();
+        (sxy / sxx) as f32
+    };
+    let time_ms = slope_of(&|m| m.time_ms);
+    // Time that falls with size has no asymptote to extend; keep the old path.
+    if !time_ms.is_finite() || time_ms <= 0.0 {
+        return None;
+    }
+    Some(Metrics4 {
+        time_ms,
+        flops: slope_of(&|m| m.flops),
+        bytes: slope_of(&|m| m.bytes),
+        energy_j: slope_of(&|m| m.energy_j),
+    })
 }
 
 impl Cache1DLinear {
@@ -152,6 +229,60 @@ mod tests {
         let outside = cache.eval(&[3.0]);
         assert_eq!(outside.m.time_ms, 5.0);
         assert!(outside.coverage.contains(CoverageFlags::EXTRAPOLATED));
+    }
+
+    /// x = 1..=8 at 1 ms per unit, except the last point measured 1 ms slow.
+    fn noisy_last_point() -> Cache1DLinear {
+        let xs: Vec<f64> = (1..=8).map(f64::from).collect();
+        let samples = xs
+            .iter()
+            .map(|&x| finite_sample(if x == 8.0 { 9.0 } else { x }))
+            .collect::<Vec<_>>();
+        Cache1DLinear::from_samples(&SweepGrid::new(vec![xs]), &samples).0
+    }
+
+    #[test]
+    fn above_the_grid_one_noisy_last_segment_does_not_set_the_slope() {
+        let cache = noisy_last_point();
+        // The last segment (7 -> 8) costs 2 ms per unit; the top band
+        // (x >= 2) fits about 1.08 ms per unit. From the measured 9 ms at x = 8,
+        // x = 16 lands near 17.6 ms, not the 25 ms the last segment would give.
+        let far = cache.eval(&[16.0]);
+        assert!(far.coverage.contains(CoverageFlags::EXTRAPOLATED));
+        assert!(
+            far.m.time_ms > 17.0 && far.m.time_ms < 18.5,
+            "{}",
+            far.m.time_ms
+        );
+    }
+
+    #[test]
+    fn above_the_grid_the_curve_starts_at_the_last_measurement() {
+        let cache = noisy_last_point();
+        let at_edge = cache.eval(&[8.0]).m.time_ms;
+        let just_past = cache.eval(&[8.001]).m.time_ms;
+        assert_eq!(at_edge, 9.0);
+        assert!((just_past - 9.0).abs() < 0.01, "{just_past}");
+        // Inside the grid nothing changes: x = 7.5 still lies on the 7 -> 8 segment.
+        assert_eq!(cache.eval(&[7.5]).m.time_ms, 8.0);
+    }
+
+    #[test]
+    fn a_thin_or_falling_top_band_keeps_the_last_segment() {
+        // Two points: no band fit, the old two-point line.
+        let two = Cache1DLinear::from_samples(
+            &SweepGrid::new(vec![vec![1.0, 2.0]]),
+            &[finite_sample(1.0), finite_sample(3.0)],
+        )
+        .0;
+        assert_eq!(two.eval(&[3.0]).m.time_ms, 5.0);
+        // Time falling across the band: no positive slope to extend.
+        let falling = Cache1DLinear::from_samples(
+            &SweepGrid::new(vec![vec![4.0, 5.0, 6.0]]),
+            &[finite_sample(3.0), finite_sample(2.0), finite_sample(1.5)],
+        )
+        .0;
+        assert_eq!(falling.eval(&[7.0]).m.time_ms, 1.0);
     }
 
     #[test]
