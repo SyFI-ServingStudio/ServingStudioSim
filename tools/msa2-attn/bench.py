@@ -24,6 +24,18 @@ def run(r, c, h, group, backends):
 
             def launch():
                 return kernel(*args)
+        elif backend.startswith("swap"):
+            from profiling.runners.attention.sparse_shared_kv_swap import make_launch
+
+            launch = make_launch(args, 16, spec=backend == "swap")
+        elif backend == "gluon":
+            from profiling.runners.attention.sparse_shared_kv_gluon import make_launch
+
+            launch = make_launch(args, 16)
+        elif backend == "umma":
+            from profiling.runners.attention.sparse_shared_kv_triton import make_launch
+
+            launch = make_launch(args, 16, override_bh=64, override_bn=128)
         elif backend == "triton":
             from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 
