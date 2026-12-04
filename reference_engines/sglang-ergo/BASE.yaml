@@ -5,5 +5,5 @@ upstream_commit: f27c133cb24dbfc9c139628b81582212ff533d83
 image: docker.io/lmsysorg/sglang:ergo
 platforms:
   linux/amd64:
-    note: The Ergo image (SGLang 0.0.0.dev1+gf27c133cb, upstream commit "Add Day-0 support for Amazon Ergo"). The B300 captures and kernel fills of 2026-12-02..04 ran it. Its own Dockerfile was not rebuilt here.
+    note: 'The Ergo image (SGLang 0.0.0.dev1+gf27c133cb). Its /sgl-workspace/sglang checkout is 64f2f82a2c (68 commits before f27c133c) with uncommitted edits: a private build, not exactly a public commit. upstream_commit is the public Ergo day-0 commit; its python/ tree is closer to the image tree than 64f2f82a2c is (76 vs 222 of 6,953 shared files differ, scheduler.py among the 76); patch 0001 applies to both. The B300 captures and kernel fills of 2026-12-02..04 ran this image.'
     digest: sha256:0fc59d2f427fc08d11bae51319494461c00bdfb9481e634c27345de012a1ce26

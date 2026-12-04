@@ -29,8 +29,12 @@ image, while every other SGLang pack and kernel fill runs `sglang`'s nightly
 instrumentation ported to `f27c133c` (the v3 patch the Ergo B300 captures ran).
 A pack selects its image with `reference_engine: sglang-ergo` on the variant;
 `engine` stays `sglang`, so launch and log parsing are unchanged. Its Dockerfile
-mirrors `sglang/Dockerfile` and has not been built here: the captures ran the
-image with the patch applied in place.
+mirrors `sglang/Dockerfile`; on 2026-12-04 it built on cayenne
+(the patch applies, the
+`sglang_ergo_env` selfcheck loads its runner). The 2026-12-02 captures ran the
+base image with the same patch applied in place. The image's own checkout is a
+private build (64f2f82a2c plus uncommitted edits); BASE.yaml names the public
+Ergo day-0 commit, whose tree is closer to it, as for vLLM's Ergo base.
 
 Serving Ergo on it: SGLang keeps the 48 sliding-window layers' KV in its own
 pool sized by `--swa-full-tokens-ratio`. The cookbook's 0.03-0.05 is too small
