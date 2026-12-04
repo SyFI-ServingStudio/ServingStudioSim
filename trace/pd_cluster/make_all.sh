@@ -6,6 +6,8 @@ set -euo pipefail
 OUT=trace/pd_cluster
 AGENTX_PY=${AGENTX_PY:-/raid/kanzhu/ServingStudio/pp-impl/third_party/agentx-venv/bin/python}   # agentx-harness 1.0.7
 WEKA=${WEKA:-/raid/hf/hub/datasets--semianalysisai--cc-traces-weka-062126-256k/snapshots/8fecd2fc56694469f758f0afbbb6335ad3043740/traces.jsonl}
+# Uncapped corpus (InferenceX's AgentX corpus for GLM-5.3 and every model outside its 256k list; infx/bench/agentic/traces.py)
+WEKA_FULL=${WEKA_FULL:-/raid/hf/hub/datasets--semianalysisai--cc-traces-weka-062126/snapshots/23f152f6f0f9399a85901b89a6458def0ef16729/traces.jsonl}
 V31=${V31:-/raid/kanzhu/ServingStudio/data/tracelab-v3.1-pd}
 # GLM-5.3 DFlash2 per-position acceptance chain (presets/glm53_dflash2_smoke.csv)
 ACCEPT='[0.753741, 0.689062, 0.702976, 0.761511, 0.822258, 0.863517, 0.909175]'
@@ -17,14 +19,20 @@ for c in 128 256 512; do
   for mode in prefill-only full; do
     uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_256k.json.gz" "$WEKA" \
       "$OUT/agentx_${mode}_c${c}.csv" --concurrency "$c" --mode "$mode" --warmup-per-lane "$w" \
-      --accept-rate "$ACCEPT"
+      --accept-rate "$ACCEPT" --no-cross-stream-prefix
   done
 done
 
 # Study trace (2026-12-03): one AgentX trace for every load, 150k trees from turn 0 (no snapshot lanes); the load is the
 # preset's max_concurrency. ~5 min. Published zstd-compressed to UW-SyFI/servingstudio-workload traces/agentx_pd.
 uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_256k.json.gz" "$WEKA" \
-  "$OUT/agentx_turn0_150k.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT"
+  "$OUT/agentx_turn0_150k.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT" \
+  --no-cross-stream-prefix
+# The same on the uncapped corpus (2026-12-04): mean decode context 230k vs 100k, max 990k. ~9 min.
+"$AGENTX_PY" -I trace/agentx/aiperf_graph.py "$WEKA_FULL" "$OUT/agentx_graph_062126_full.json.gz"
+uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_full.json.gz" "$WEKA_FULL" \
+  "$OUT/agentx_full_turn0_150k.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT" \
+  --no-cross-stream-prefix
 
 # TraceLab v3.1: the two user-verified files with the accept_rate column (and the prefill-only transform for d150).
 uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_preserving_spec.csv" \

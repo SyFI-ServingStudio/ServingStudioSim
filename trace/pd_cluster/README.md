@@ -21,6 +21,18 @@ the stage-1 graph at `hf://datasets/UW-SyFI/servingstudio-workload@c3b749ffec959
 a5622cfe), which ran out of trees before 180 min at low load and under-reported throughput (PD at 64/GPU by 12-16%).
 Checked with 6 h runs: 60-180 vs 180-360 min within ~2%; this trace vs dedicated 16x-recycle per-load traces within ~1%.
 
+**Uncapped study trace (2026-12-04): `agentx_full_turn0_150k.csv`**, the same construction on the uncapped corpus
+`semianalysisai/cc-traces-weka-062126` (393 traces, 98,827 requests; per-request input up to 990,016 tokens), which is
+the corpus InferenceX replays for GLM-5.3 (its `infx/bench/agentic/traces.py` caps only dsr1 / qwen3.5 / qwen3.8next).
+37,720,188 rows, mean prompt 218,943 / output 1,078 tokens per request (the 256k trace: 100,936 / 860). Published at
+`hf://datasets/UW-SyFI/servingstudio-workload@762bc15e970a73d34eff0c3e38ea9a0cdd8d7d54/traces/agentx_pd/` with its
+graph `agentx_graph_062126_full.json.gz`. Use it to compare with InferenceX; its 60-180 min steady state has not been
+re-checked (the 256k trace's was).
+
+Both study traces are generated with `--no-cross-stream-prefix` (no `prefix_from` columns). Without it the generator
+declares a stream head's prompt shared with earlier streams (cross-stream prefix, `prefix_from/prefix_from_len`), as
+the GLM-5.3 non-Flash study's per-load `agentx_long_xprefix_*` traces do.
+
 `agentx_{prefill-only,full}_c{128,256,512}.csv` are the earlier release-shaped traces (snapshot lanes + warm-up),
 kept for the release-comparison presets.
 
