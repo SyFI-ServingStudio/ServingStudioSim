@@ -84,7 +84,14 @@ Not run: the GPU tier (`just test-gpu`), `just test-bench`, and alignment Phase 
   The drift is already present at 7adb5a02, so it comes from origin/main moving
   (d6e0c138 → 54c203a7), from the ergo-align commits after 2d75ac3f, or from the DB. It
   was not bisected.
-- **`sglang-ergo` image build:** see the README, *Reference engine*.
+- **`sglang-ergo` image build** (cayenne, `vibesim-profiler-sglang-ergo:e9eca433c59910e6`):
+  - patch 0001 applies to the image's checkout;
+  - the `sglang_ergo_env` selfcheck loads its runner;
+  - in the image, `sglang.srt.observability.vibesim_alignment`, `deep_gemm.mega` and the
+    SGLang runners import.
+
+  Nothing was run on a GPU. The image's checkout is a private build, `64f2f82a2c` plus
+  edits (README, Modeling choices).
 
 ### Alignment Phase 1, vLLM B300 (`ergo_mxfp4_b300_tp8_ep8`)
 
