@@ -96,7 +96,12 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     let admission = ChunkedPrefillAdmission::new(
         (0..num_partitions)
-            .map(|_| (PendingOrder::new_aged(config.pending_order, config.pending_order_aging), ()))
+            .map(|_| {
+                (
+                    PendingOrder::new_aged(config.pending_order, config.pending_order_aging),
+                    (),
+                )
+            })
             .collect(),
         max_batch_tokens,
         config.batch_policy,

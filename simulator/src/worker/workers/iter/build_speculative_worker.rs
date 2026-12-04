@@ -107,7 +107,12 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     let acceptance_seed = config.speculative_acceptance_seed.unwrap_or(0);
     let admission = ChunkedPrefillAdmission::with_decode_completion(
         (0..num_partitions)
-            .map(|_| (PendingOrder::new_aged(config.pending_order, config.pending_order_aging), ()))
+            .map(|_| {
+                (
+                    PendingOrder::new_aged(config.pending_order, config.pending_order_aging),
+                    (),
+                )
+            })
             .collect(),
         max_batch_tokens,
         config.batch_policy,

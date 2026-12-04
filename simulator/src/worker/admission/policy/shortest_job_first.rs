@@ -233,6 +233,42 @@ mod tests {
     }
 
     #[test]
+    fn aging_lets_a_long_waiter_pass_a_shorter_late_arrival() {
+        // A (50 tokens) waits; B (10) goes first and hands out 10 prefill tokens.
+        // C (45) arrives after that: pure shortest-first takes C, but A has aged
+        // by 1.0 x 10 tokens since C's clock started, so A (50) beats C (45 + 10).
+        let order = |aging: f64| {
+            let mut policy = if aging > 0.0 {
+                ShortestJobFirst::by_aged(JobSize::PrefillTokens, aging)
+            } else {
+                ShortestJobFirst::by(JobSize::PrefillTokens)
+            };
+            policy.push(candidate(0, 0, 50, 1), &mut ());
+            policy.push(candidate(1, 1, 10, 1), &mut ());
+            assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+            policy.push(candidate(2, 2, 45, 1), &mut ());
+            [policy.pop(&mut ()), policy.pop(&mut ())].map(|c| c.unwrap().request_id.0)
+        };
+        assert_eq!(order(0.0), [2, 0]);
+        assert_eq!(order(1.0), [0, 2]);
+        // Too little aging to close the 5-token gap: still shortest-first.
+        assert_eq!(order(0.4), [2, 0]);
+    }
+
+    #[test]
+    fn aged_ordering_is_chosen_only_for_shortest_prefill_first() {
+        use crate::worker::admission::policy::{PendingOrder, PendingOrderKind};
+        assert!(matches!(
+            PendingOrder::new_aged(PendingOrderKind::ShortestPrefillFirst, 0.5),
+            PendingOrder::ShortestJobFirst(ShortestJobFirst { aging, .. }) if aging == 0.5
+        ));
+        assert!(matches!(
+            PendingOrder::new_aged(PendingOrderKind::Fifo, 0.5),
+            PendingOrder::Fifo(_)
+        ));
+    }
+
+    #[test]
     fn remove_updates_membership_and_queued_kv() {
         let mut policy = ShortestJobFirst::new();
         policy.push(candidate(0, 0, 10, 2), &mut ());

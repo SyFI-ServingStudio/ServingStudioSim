@@ -687,7 +687,10 @@ mod tests {
 
     // ---- prefill schedule interval (vLLM --prefill-schedule-interval) ------
 
-    fn interval_worker(store: SharedRequests, max_batch_tokens: u32) -> ChunkedPrefillWorker<FakeModel> {
+    fn interval_worker(
+        store: SharedRequests,
+        max_batch_tokens: u32,
+    ) -> ChunkedPrefillWorker<FakeModel> {
         chunked_worker_with(
             store,
             FakeModel::for_ms(1.0),
@@ -804,6 +807,135 @@ mod tests {
             assert_eq!(step(&mut worker, ms), [vec![], vec![]], "step at {ms} ms");
         }
         assert_eq!(step(&mut worker, 14.0), [vec![], vec![(0, 10)]]);
+    }
+
+    // ---- SGLang scheduling (--prefill-decode-interval and friends) ---------
+
+    fn sglang_worker(
+        store: SharedRequests,
+        max_batch_tokens: u32,
+        config: WorkerConfig,
+    ) -> ChunkedPrefillWorker<FakeModel> {
+        chunked_worker_with(
+            store,
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(max_batch_tokens),
+                prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Sglang,
+                ..config
+            },
+        )
+    }
+
+    #[test]
+    fn sglang_owes_decode_rounds_after_each_prefill_even_with_a_backlog() {
+        // Same setup as the vLLM backlog test above, interval 2: in SGLang a
+        // waiting request does not lift the interval.
+        let store = shared_with(&[(0, 10, 100), (1, 10, 100), (2, 10, 100)]);
+        let mut worker = sglang_worker(
+            Rc::clone(&store),
+            11,
+            WorkerConfig {
+                prefill_schedule_interval: 2,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        // The prefill batch owes the next two rounds to decode.
+        for ms in [1.0, 2.0] {
+            assert_eq!(interval_step(&mut worker, ms), [], "round at {ms} ms");
+        }
+        assert_eq!(interval_step(&mut worker, 3.0), [(0, 10)]);
+        // Request 2 is still waiting, but this prefill owes two rounds too.
+        for ms in [4.0, 5.0] {
+            assert_eq!(interval_step(&mut worker, ms), [], "round at {ms} ms");
+        }
+        assert_eq!(interval_step(&mut worker, 6.0), [(0, 9)]);
+    }
+
+    #[test]
+    fn sglang_admits_prefill_when_nothing_decodes() {
+        // Request 0 finishes at its first token: no decode to protect.
+        let store = shared_with(&[(0, 10, 1), (1, 10, 100)]);
+        let mut worker = sglang_worker(
+            Rc::clone(&store),
+            64,
+            WorkerConfig {
+                prefill_schedule_interval: 4,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(interval_step(&mut worker, 1.0), [(0, 10)]);
+    }
+
+    #[test]
+    fn sglang_min_decodes_applies_the_interval_only_to_a_large_enough_batch() {
+        let run = |min_decodes: u32| {
+            let store = shared_with(&[(0, 10, 100), (1, 10, 100)]);
+            let mut worker = sglang_worker(
+                Rc::clone(&store),
+                64,
+                WorkerConfig {
+                    prefill_schedule_interval: 4,
+                    prefill_schedule_min_decodes: min_decodes,
+                    ..WorkerConfig::default()
+                },
+            );
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+            assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+            interval_step(&mut worker, 1.0)
+        };
+        // One request decoding: below a minimum of 2, prefill is not deferred.
+        assert_eq!(run(2), [(0, 10)]);
+        assert_eq!(run(1), []);
+        assert_eq!(run(0), []);
+    }
+
+    #[test]
+    fn max_running_requests_caps_decoding_plus_started_prefills() {
+        // Request 0 decodes once and finishes; 1 and 2 decode for a long time.
+        let store = shared_with(&[(0, 10, 2), (1, 10, 100), (2, 10, 100)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                max_running_requests: Some(2),
+                ..WorkerConfig::default()
+            },
+        );
+        for id in 0..3 {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        // Budget for all three, but the cap admits two.
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10), (0, 10)]);
+        // Two running: request 2 waits while request 0 takes its last token.
+        assert_eq!(interval_step(&mut worker, 1.0), []);
+        assert!(store.borrow()[RequestId(0)].lifecycle.completed);
+        // Request 0 is done: one slot frees.
+        assert_eq!(interval_step(&mut worker, 2.0), [(0, 10)]);
+
+        // Without the cap all three start at once.
+        let store = shared_with(&[(0, 10, 2), (1, 10, 100), (2, 10, 100)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                ..WorkerConfig::default()
+            },
+        );
+        for id in 0..3 {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10), (0, 10), (0, 10)]);
     }
 
     /// Form one iteration at `now`; returns each DP group's prefill chunks.
