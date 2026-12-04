@@ -147,6 +147,7 @@ from profiling.kernels import (
     sigmoid_gated_rms_norm,  # noqa: F401
     silu_and_mul,  # noqa: F401
     single_gemm,  # noqa: F401
+    sparse_shared_kv_mqa_attention,  # noqa: F401
     sparse_gqa_paged_attention,  # noqa: F401
     sparse_index_expand,  # noqa: F401
     sparse_indexer_logits_decode,  # noqa: F401

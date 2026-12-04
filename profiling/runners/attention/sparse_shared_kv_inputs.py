@@ -1,0 +1,89 @@
+"""Synthetic paged MQA inputs and an independent FP32 attention reference."""
+
+import math
+
+import numpy as np
+import torch
+
+
+def make_inputs(
+    rows, context, heads, qk_dim, v_dim, page, topk, rows_per_request, *, device="cuda"
+):
+    """context is the final visible length in a group of successive query rows.
+
+    Each request's page table is randomly permuted. Bound the synthetic cache,
+    not the queried geometry: if the nominal cache exceeds 1 GiB, cycle request
+    tables. Random choices per row are still independent. Never store an R×C
+    tensor of scores or a full projection tensor for the KV input.
+    """
+    width = min(topk, math.ceil(context / page))
+    group = min(rows, context, rows_per_request or rows)
+    pages = math.ceil(context / page)
+    requests = math.ceil(rows / group)
+    tables = max(1, min(requests, (1 << 30) // (pages * page * qk_dim)))
+    rng = np.random.default_rng(1905)
+    table = rng.permutation(pages * tables).astype(np.int32).reshape(tables, pages)
+    req = np.arange(rows, dtype=np.int32) // group % tables
+    pos = context - group + np.arange(rows, dtype=np.int32) % group
+    blocks = np.full((rows, width), -1, dtype=np.int32)
+    for i, p in enumerate(pos):
+        last = int(p) // page
+        if last < width:
+            blocks[i, : last + 1] = np.arange(last + 1)
+        else:
+            # First and last two local pages are always selected if space permits.
+            fixed = [last, 0, last - 1][:width]
+            rest = rng.choice(last - 2, width - len(fixed), replace=False) + 1 if width > 3 else []
+            blocks[i] = rng.permutation(np.asarray([*fixed, *rest], dtype=np.int32))
+    generator = torch.Generator(device=device).manual_seed(1719)
+    # Bounded, signed E4M3 bytes; initialize directly without a large FP32 cache.
+    cache = (
+        torch.randint(
+            0,
+            256,
+            (pages * tables * page, qk_dim),
+            dtype=torch.uint8,
+            generator=generator,
+            device=device,
+        )
+        .bitwise_and_(0xBF)
+        .view(torch.float8_e4m3fn)
+    )
+    q = torch.randn(
+        (rows, heads, qk_dim), generator=generator, device=device, dtype=torch.bfloat16
+    ).to(torch.float8_e4m3fn)
+    meta = [torch.as_tensor(a, device=device) for a in (blocks, table, req, pos)]
+    out = torch.empty((rows, heads, v_dim), dtype=torch.bfloat16, device=device)
+    return q, cache, *meta, out
+
+
+def reference(args, page, row):
+    q, kv, blocks, tables, req, pos, out = args
+    ids = blocks[row].long()
+    ids = ids[ids >= 0]
+    tokens = ids[:, None] * page + torch.arange(page, device=q.device)
+    tokens = tokens[tokens <= pos[row]]
+    if tokens.numel() == 0:
+        return torch.zeros_like(out[row])
+    physical = tables[req[row].long(), tokens // page].long() * page + tokens % page
+    # Index bytes (also works on CPU backends without FP8 advanced indexing).
+    k = kv.view(torch.uint8)[physical].view(kv.dtype).float()
+    s = (q[row].float() @ k.T) / math.sqrt(k.shape[-1])
+    return (s.softmax(dim=-1) @ k[:, -out.shape[-1] :]).to(out.dtype)
+
+
+def check_output(actual, expected):
+    """E4M3 probability rounding: check *each head's* relative L2 norm error.
+
+    FP8 PV rounds each online tile's unnormalized probabilities to E4M3
+    (unit roundoff 1/16). Componentwise relative errors near cancellation
+    do not measure attention accuracy. Also require exactly zero empty rows.
+    """
+    actual, expected = actual.float(), expected.float()
+    scale = torch.linalg.vector_norm(expected, dim=-1)
+    err = torch.linalg.vector_norm(actual - expected, dim=-1)
+    torch.testing.assert_close(actual[scale == 0], expected[scale == 0], atol=0, rtol=0)
+    if not torch.all(err <= 0.06 * scale):
+        raise AssertionError(
+            f"max per-head relative L2 error: {(err / scale.clamp_min(1e-30)).max().item()}"
+        )
