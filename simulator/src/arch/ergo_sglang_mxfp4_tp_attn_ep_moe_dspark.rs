@@ -1356,7 +1356,7 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         // 16 global layers x 2 x 8 heads x 128 x 1 B = 4096 B per GPU at TP8,
         // SGLang's "Full KV Cache ... K size 41.39 GB" for 21.7 M tokens; the
-        // SWA pool is the worker's.
+        // SWA pool is not modelled (assumed large enough).
         assert!(json.contains("\"bytes_per_entry\":32768"), "{json}");
         assert!(!json.contains("target_swa"), "{json}");
     }

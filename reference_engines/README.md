@@ -32,6 +32,14 @@ A pack selects its image with `reference_engine: sglang-ergo` on the variant;
 mirrors `sglang/Dockerfile` and has not been built here: the captures ran the
 image with the patch applied in place.
 
+Serving Ergo on it: SGLang keeps the 48 sliding-window layers' KV in its own
+pool sized by `--swa-full-tokens-ratio`. The cookbook's 0.03-0.05 is too small
+under multi-turn, long-session load: idle sessions lose their windows, the
+prefix hit rate drops and TTFT grows (B300 AgentX c64, 2026-12-03: ratio 0.2
+instead of 0.05 took fresh/ideal prefill from 1.38 to 1.18 and mean TTFT from
+7.2 s to 4.6 s). Use 0.2. The simulator does not model that pool: it predicts
+the result with the pool large enough.
+
 DeepInfer publishes no image (its README builds from source with
 `scripts/build.sh`), so its BASE.yaml pins the CUDA devel image its Dockerfile
 builds on, and records under `submodules` the commits `a679bb8` pins the four

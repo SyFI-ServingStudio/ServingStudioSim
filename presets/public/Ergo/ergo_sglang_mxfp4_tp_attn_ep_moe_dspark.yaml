@@ -4,7 +4,8 @@
 # SGLang's MegaMoE (--moe-a2a-backend megamoe, SGLANG_ERGO_MEGAMOE_IMPL=deepgemm)
 # on each rank's ceil(T/8) slice (presets/alignment/ergo_mxfp4_b300_sglang_tp8_ep8).
 # Routing is uniform: the MegaMoE rows are measured for uniform routes; the
-# B300 route corpus is not published yet. max_model_len 262144 is the capture's
+# B300 route corpus is not published yet. Uniform routing prices a decode step
+# ~15% above the captured routes (bs 4-12, 100K context, block 6). max_model_len 262144 is the capture's
 # --context-length.
 # SGLang keeps the sliding-window layers' KV in a separate pool
 # (--swa-full-tokens-ratio); the model assumes it is large enough. A small ratio
