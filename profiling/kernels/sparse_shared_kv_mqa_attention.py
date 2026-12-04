@@ -90,6 +90,11 @@ for backend, summary, url in (
         None,
     ),
     (
+        "split_decode",
+        "Block-split FP8 MQA decode and multi-token verification, including partial reduction.",
+        None,
+    ),
+    (
         "tilelang",
         "TileLang row-outer FP8 online softmax; one CTA per query/head tile.",
         "https://github.com/tile-ai/tilelang/blob/197b311a865db9f24311cf0afdd9208227ba7004/examples/deepseek_v32/sparse_mla_fwd_fp8.py",

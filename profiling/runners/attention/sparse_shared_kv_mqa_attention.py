@@ -60,6 +60,10 @@ def _profile(
             from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 
             launch = make_launch(args, block_size)
+        elif backend == "split_decode":
+            from profiling.runners.attention.sparse_shared_kv_decode import make_launch
+
+            launch = make_launch(args, block_size)
         else:
             from profiling.runners.attention.sparse_shared_kv_tilelang import compile_kernel
 
@@ -100,3 +104,7 @@ def profile_triton(**kwargs):
 
 def profile_tilelang(**kwargs):
     return _profile("tilelang", **kwargs)
+
+
+def profile_split_decode(**kwargs):
+    return _profile("split_decode", **kwargs)
