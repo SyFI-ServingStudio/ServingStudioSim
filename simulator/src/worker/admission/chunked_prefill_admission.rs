@@ -139,6 +139,10 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     /// SGLang mode: decode-only rounds still owed by the last prefill batch
     /// (`Scheduler._prefill_decode_interval_remaining`).
     decode_rounds_owed: u64,
+    /// SGLang mode: the interval applies only while this many requests decode.
+    prefill_schedule_min_decodes: u32,
+    /// Engine-side running cap (decoding + started prefills), per partition.
+    max_running_requests: Option<u32>,
     /// Per partition: requests were still waiting after its last step that
     /// ran prefill, which lifts the throttle (vLLM `prefill_capacity_bound`).
     prefill_capacity_bound: Vec<bool>,
@@ -151,6 +155,8 @@ pub(super) struct FreshAdmissionStep {
     admits: bool,
     /// Future verify-window slots left (speculative decode only).
     future_decode_slots: Option<u32>,
+    /// Fresh prompts the engine-side running cap still allows this step.
+    running_slots: Option<u32>,
 }
 
 /// A chunked-prefill lifecycle's back-pass batching state (see
@@ -249,6 +255,8 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             executed_steps: 0,
             prefill_schedule_mode: PrefillScheduleMode::Vllm,
             decode_rounds_owed: 0,
+            prefill_schedule_min_decodes: 0,
+            max_running_requests: None,
             prefill_capacity_bound: Vec::new(),
         }
     }
@@ -271,6 +279,20 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
     /// SGLang's `--prefill-decode-interval`; a backlog does not lift it.
     pub(crate) fn with_prefill_schedule_mode(mut self, mode: PrefillScheduleMode) -> Self {
         self.prefill_schedule_mode = mode;
+        self
+    }
+
+    /// SGLang `--prefill-decode-interval-min-bs`: below this many decoding
+    /// requests the interval is not applied.
+    pub(crate) fn with_prefill_schedule_min_decodes(mut self, min_decodes: u32) -> Self {
+        self.prefill_schedule_min_decodes = min_decodes;
+        self
+    }
+
+    /// SGLang `--max-running-requests`: admit a fresh prompt only while the
+    /// partition's decoding plus started-prefill requests are below `cap`.
+    pub(crate) fn with_max_running_requests(mut self, cap: Option<u32>) -> Self {
+        self.max_running_requests = cap;
         self
     }
 
@@ -805,6 +827,9 @@ where
             if candidate.remaining_output_tokens > 1 && step.future_decode_slots == Some(0) {
                 break;
             }
+            if step.running_slots == Some(0) {
+                break;
+            }
             let resolved_prefill = kv_store.preview_prefill_context(
                 partition,
                 candidate.fresh_prompt_tokens,
@@ -881,6 +906,9 @@ where
                 if let Some(slots) = step.future_decode_slots.as_mut() {
                     *slots -= 1;
                 }
+            }
+            if let Some(slots) = step.running_slots.as_mut() {
+                *slots -= 1;
             }
             kv_store.reserve_chunked_prefill_context(
                 candidate.request_id,
@@ -1110,9 +1138,10 @@ where
         let throttled = if sglang {
             // `_should_defer_prefill`: nothing owed, or nothing decoding (no
             // decode to protect), admits prefill and clears the debt.
+            let decoding: u32 = (0..num_partitions as u16).map(|p| kv_store.live_decode_count(p)).sum();
             if self.decode_rounds_owed == 0 {
                 false
-            } else if !(0..num_partitions as u16).any(|p| kv_store.has_live_decode(p)) {
+            } else if decoding == 0 || decoding < self.prefill_schedule_min_decodes {
                 self.decode_rounds_owed = 0;
                 false
             } else {
@@ -1134,6 +1163,10 @@ where
             let mut step = FreshAdmissionStep {
                 admits: !retracted_before_admission,
                 future_decode_slots: future_decode_slots.as_ref().map(|slots| slots[partition]),
+                running_slots: self.max_running_requests.map(|cap| {
+                    cap.saturating_sub(kv_store.live_decode_count(partition as u16))
+                        .saturating_sub(self.started_prefills[partition].len() as u32)
+                }),
             };
             self.fill_prefill(
                 self.started_order,

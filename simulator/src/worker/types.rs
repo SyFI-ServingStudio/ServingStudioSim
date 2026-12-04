@@ -676,6 +676,12 @@ pub struct WorkerConfig {
     /// Whose rule `prefill_schedule_interval` follows (vLLM's step cadence or
     /// SGLang's decode rounds after each prefill batch).
     pub prefill_schedule_mode: crate::worker::config::PrefillScheduleMode,
+    /// SGLang `--prefill-decode-interval-min-bs` (0 = always apply).
+    pub prefill_schedule_min_decodes: u32,
+    /// SGLang `--max-running-requests`: decoding + started prefills.
+    pub max_running_requests: Option<u32>,
+    /// SGLang `--shortest-prefill-aging-factor` for shortest-prefill-first.
+    pub pending_order_aging: f64,
 }
 
 impl Default for WorkerConfig {
@@ -726,6 +732,9 @@ impl Default for WorkerConfig {
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
             prefill_schedule_interval: 1,
             prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: 0,
+            max_running_requests: None,
+            pending_order_aging: 0.0,
         }
     }
 }

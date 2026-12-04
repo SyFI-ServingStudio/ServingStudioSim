@@ -1203,6 +1203,22 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "vllm", choices = PREFILL_SCHEDULE_MODE_CHOICES)]
         prefill_schedule_mode: PrefillScheduleMode,
+        /// `sglang` mode only: apply the interval only while at least this many
+        /// requests decode (SGLang `--prefill-decode-interval-min-bs`); below
+        /// it, prefill is admitted every round. 0 (default) applies it always.
+        #[serde(default)]
+        prefill_schedule_min_decodes: Option<u32>,
+        /// Engine-side cap on running requests: a fresh prompt is admitted only
+        /// while decoding + started-prefill requests are below it (SGLang
+        /// `--max-running-requests`, which does not count requests still
+        /// waiting for their first chunk; `workload.max_concurrency` does).
+        /// Absent: no engine-side cap.
+        #[serde(default)]
+        max_running_requests: Option<u32>,
+        /// With `pending_order: shortest-prefill-first`: SGLang's
+        /// `--shortest-prefill-aging-factor` (0 / absent: pure shortest-first).
+        #[serde(default)]
+        pending_order_aging: Option<f64>,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]
@@ -1321,6 +1337,12 @@ pub enum IterWorkerSel {
         /// selects which deterministic stream, not whether there is one.
         #[serde(default)]
         acceptance_seed: Option<u64>,
+        /// Waiting-request order (SGLang `--schedule-policy`): `fifo` (fcfs,
+        /// the default) or `shortest-prefill-first`, optionally aged by
+        /// `pending_order_aging`.
+        #[serde(default = "default_fifo_pending_order")]
+        #[param(string, default = "fifo", choices = PENDING_ORDER_CHOICES)]
+        pending_order: PendingOrderKind,
         /// How resident decode shares an iteration with chunked prefill. See
         /// [`IterWorkerSel::ChunkedPrefill`]. Defaults to mixed batches;
         /// separate-prefill-priority also works and defers resident decode
@@ -1347,6 +1369,22 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "vllm", choices = PREFILL_SCHEDULE_MODE_CHOICES)]
         prefill_schedule_mode: PrefillScheduleMode,
+        /// `sglang` mode only: apply the interval only while at least this many
+        /// requests decode (SGLang `--prefill-decode-interval-min-bs`); below
+        /// it, prefill is admitted every round. 0 (default) applies it always.
+        #[serde(default)]
+        prefill_schedule_min_decodes: Option<u32>,
+        /// Engine-side cap on running requests: a fresh prompt is admitted only
+        /// while decoding + started-prefill requests are below it (SGLang
+        /// `--max-running-requests`, which does not count requests still
+        /// waiting for their first chunk; `workload.max_concurrency` does).
+        /// Absent: no engine-side cap.
+        #[serde(default)]
+        max_running_requests: Option<u32>,
+        /// With `pending_order: shortest-prefill-first`: SGLang's
+        /// `--shortest-prefill-aging-factor` (0 / absent: pure shortest-first).
+        #[serde(default)]
+        pending_order_aging: Option<f64>,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]

@@ -96,7 +96,7 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     let admission = ChunkedPrefillAdmission::new(
         (0..num_partitions)
-            .map(|_| (PendingOrder::new(config.pending_order), ()))
+            .map(|_| (PendingOrder::new_aged(config.pending_order, config.pending_order_aging), ()))
             .collect(),
         max_batch_tokens,
         config.batch_policy,
@@ -111,7 +111,9 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     .with_budget_tally(id.0)
     .with_started_order(config.started_order)
     .with_prefill_schedule_interval(config.prefill_schedule_interval)
-    .with_prefill_schedule_mode(config.prefill_schedule_mode);
+    .with_prefill_schedule_mode(config.prefill_schedule_mode)
+    .with_prefill_schedule_min_decodes(config.prefill_schedule_min_decodes)
+    .with_max_running_requests(config.max_running_requests);
     let mut admission = match config.force_schedule {
         Some(schedule) => admission.with_force_schedule(schedule),
         None => admission,

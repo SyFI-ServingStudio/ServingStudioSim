@@ -42,7 +42,7 @@ use crate::worker::config::PrefixTierSpec;
 use crate::worker::{
     build_barebone_worker, build_chunked_prefill_worker, build_hp_worker, build_speculative_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
-    KvAdmissionConfig, PendingOrderKind, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
+    KvAdmissionConfig, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
 use super::Deployment;
@@ -145,6 +145,7 @@ impl Deployment for UnifiedDeployment {
                 batch_policy,
                 kv_admission,
                 gpu_time_multiplier,
+                pending_order,
                 // Read by the two helpers below so this arm keeps the same
                 // bindings as its siblings.
                 ..
@@ -152,7 +153,7 @@ impl Deployment for UnifiedDeployment {
                 *attn_gpu_memory_gb,
                 *gpu_time_multiplier,
                 Some(*max_batch_tokens),
-                PendingOrderKind::Fifo,
+                *pending_order,
                 PrefixCacheMode::Opportunistic,
                 PrefixCachePolicy::Lru,
                 None,
@@ -173,19 +174,43 @@ impl Deployment for UnifiedDeployment {
             prefix_cache_max_gpu_memory_gb,
             attn_gpu_memory_gb,
         )?;
-        let (prefill_schedule_interval, prefill_schedule_mode) = match &g.worker {
+        let (
+            prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            max_running_requests,
+            pending_order_aging,
+        ) = match &g.worker {
             IterWorkerSel::ChunkedPrefill {
                 prefill_schedule_interval,
                 prefill_schedule_mode,
+                prefill_schedule_min_decodes,
+                max_running_requests,
+                pending_order_aging,
                 ..
             }
             | IterWorkerSel::Speculative {
                 prefill_schedule_interval,
                 prefill_schedule_mode,
+                prefill_schedule_min_decodes,
+                max_running_requests,
+                pending_order_aging,
                 ..
-            } => (*prefill_schedule_interval, *prefill_schedule_mode),
-            _ => (1, crate::worker::config::PrefillScheduleMode::Vllm),
+            } => (
+                *prefill_schedule_interval,
+                *prefill_schedule_mode,
+                prefill_schedule_min_decodes.unwrap_or(0),
+                *max_running_requests,
+                pending_order_aging.unwrap_or(0.0),
+            ),
+            _ => (1, crate::worker::config::PrefillScheduleMode::Vllm, 0, None, 0.0),
         };
+        if !(pending_order_aging >= 0.0 && pending_order_aging.is_finite()) {
+            bail!("unified: worker.pending_order_aging must be >= 0");
+        }
+        if max_running_requests == Some(0) {
+            bail!("unified: worker.max_running_requests must be at least 1");
+        }
         if prefill_schedule_interval == 0 {
             bail!("unified: worker.prefill_schedule_interval must be at least 1");
         }
@@ -213,6 +238,9 @@ impl Deployment for UnifiedDeployment {
             },
             prefill_schedule_interval,
             prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            max_running_requests,
+            pending_order_aging,
             back_batching: match &g.worker {
                 IterWorkerSel::ChunkedPrefill {
                     back_flush,
@@ -1581,6 +1609,9 @@ mod tests {
             kv_admission: crate::worker::config::KvAdmissionSpec::default(),
             prefill_schedule_interval: 1,
             prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: None,
+            max_running_requests: None,
+            pending_order_aging: None,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             dp_placement: DpPlacement::RoundRobin,
@@ -1767,11 +1798,15 @@ pools:
             attn_gpu_memory_gb: 180.0,
             max_batch_tokens: 8192,
             draft_tokens,
+            pending_order: crate::worker::PendingOrderKind::Fifo,
             acceptance_seed: Some(7),
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
             prefill_schedule_interval: 1,
             prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: None,
+            max_running_requests: None,
+            pending_order_aging: None,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             kv_accounting: Default::default(),

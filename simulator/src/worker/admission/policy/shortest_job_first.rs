@@ -69,6 +69,14 @@ pub struct ShortestJobFirst {
     queued_kv_tokens: u64,
     queued_prompt_tokens: u64,
     size: JobSize,
+    /// SGLang `--shortest-prefill-aging-factor`: each prefill token handed out
+    /// while a request waits lowers its rank by this many tokens. Every waiter
+    /// ages by the same count, so the rank is the static key
+    /// `work + aging * handed_out_at_enqueue`. 0 is pure shortest-first.
+    aging: f64,
+    /// Prefill work (this policy's `size`) popped so far: SGLang's processed
+    /// prefill tokens, counted at admission rather than per chunk.
+    handed_out: u64,
 }
 
 impl ShortestJobFirst {
@@ -83,6 +91,16 @@ impl ShortestJobFirst {
             ..Self::default()
         }
     }
+
+    /// Order by `size`, aged as SGLang's `--shortest-prefill-aging-factor`.
+    pub fn by_aged(size: JobSize, aging: f64) -> Self {
+        assert!(aging >= 0.0 && aging.is_finite(), "aging must be >= 0");
+        Self {
+            size,
+            aging,
+            ..Self::default()
+        }
+    }
 }
 
 impl PendingOrderPolicy for ShortestJobFirst {
@@ -91,7 +109,7 @@ impl PendingOrderPolicy for ShortestJobFirst {
     fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
-        let work = self.size.of(&candidate);
+        let work = self.size.of(&candidate) + (self.aging * self.handed_out as f64) as u64;
         self.queue.push(ShortestWorkFirst { candidate, work });
     }
 
@@ -101,6 +119,7 @@ impl PendingOrderPolicy for ShortestJobFirst {
 
     fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
         let candidate = self.queue.pop()?.candidate;
+        self.handed_out += self.size.of(&candidate);
         self.queued_kv_tokens -= candidate.queued_kv_tokens();
         self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
         Some(candidate)

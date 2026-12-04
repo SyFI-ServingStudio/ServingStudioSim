@@ -67,6 +67,17 @@ pub enum PendingOrder {
 }
 
 impl PendingOrder {
+    /// `kind`, with SGLang's shortest-prefill aging when it is
+    /// shortest-prefill-first and `aging > 0`.
+    pub fn new_aged(kind: PendingOrderKind, aging: f64) -> Self {
+        match kind {
+            PendingOrderKind::ShortestPrefillFirst if aging > 0.0 => {
+                Self::ShortestJobFirst(ShortestJobFirst::by_aged(JobSize::PrefillTokens, aging))
+            }
+            _ => Self::new(kind),
+        }
+    }
+
     pub fn new(kind: PendingOrderKind) -> Self {
         match kind {
             PendingOrderKind::SessionStart => Self::SessionStart(SessionStartOrder::new()),
