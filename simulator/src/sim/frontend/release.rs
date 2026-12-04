@@ -35,6 +35,22 @@ pub use req_frontend::release::ArrivalMode;
 pub struct ArrivalSchedule {
     mode: ArrivalMode,
     request_rate: f64,
+    idle_caps: IdleCaps,
+}
+
+/// AIPerf's agentic-replay idle caps (opt-in; both `None` by default). While
+/// nothing of a session *tree* (the `dependency` tag's root and every session
+/// it spawned) is in flight, its pending tool-wait / spawn timers shift so the
+/// tree idles at most `tree` (`trace_idle_gap_cap_seconds`, 300 s in the
+/// agentx scenario); while nothing at all is in flight, every pending timer
+/// shifts so the system idles at most `system`
+/// (`system_idle_gap_cap_seconds`, 10 s). A trace row cannot express either
+/// (it does not know what else is in flight), so the trace carries the
+/// recorded, uncapped waits and the replay applies the caps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IdleCaps {
+    pub tree: Option<Time>,
+    pub system: Option<Time>,
 }
 
 impl ArrivalSchedule {
@@ -45,7 +61,18 @@ impl ArrivalSchedule {
         if mode == ArrivalMode::TraceTimed && !(request_rate.is_finite() && request_rate > 0.0) {
             bail!("request_rate must be finite and > 0 (got {request_rate})");
         }
-        Ok(Self { mode, request_rate })
+        Ok(Self {
+            mode,
+            request_rate,
+            idle_caps: IdleCaps::default(),
+        })
+    }
+
+    /// Apply AIPerf's idle caps (see [`IdleCaps`]); they need the `dependency`
+    /// tag's session trees.
+    pub fn with_idle_caps(mut self, idle_caps: IdleCaps) -> Self {
+        self.idle_caps = idle_caps;
+        self
     }
 
     pub fn trace_timed(request_rate: f64) -> Result<Self> {
@@ -58,6 +85,7 @@ impl ArrivalSchedule {
             // Unused in saturated mode; finite so debugging never shows a
             // sentinel value that resembles a real arithmetic failure.
             request_rate: 1.0,
+            idle_caps: IdleCaps::default(),
         }
     }
 }
@@ -141,6 +169,10 @@ pub(super) struct ReplayScheduler {
     /// request with the permit time and incorrectly charge its deferred peers
     /// from their original trace arrival.
     capacity_backlogged: bool,
+    /// Requests in flight per session tree and in total, kept only when an
+    /// idle cap is set.
+    tree_in_flight: HashMap<u32, u32>,
+    total_in_flight: u64,
 }
 
 /// Which top-level units currently hold a capacity slot.
@@ -408,7 +440,13 @@ impl ReplayScheduler {
             dependency,
             active,
             capacity_backlogged: false,
+            tree_in_flight: HashMap::new(),
+            total_in_flight: 0,
         }
+    }
+
+    fn idle_caps_on(&self) -> bool {
+        self.arrival.idle_caps.tree.is_some() || self.arrival.idle_caps.system.is_some()
     }
 
     /// The next arrival that may enter right now: its index into `arrivals` plus
@@ -525,6 +563,15 @@ impl ReplayScheduler {
         };
         self.active
             .on_release(&releases[index], has_predecessor, trees);
+        if self.arrival.idle_caps.tree.is_some() || self.arrival.idle_caps.system.is_some() {
+            self.total_in_flight += 1;
+            if let (Some(trees), Some(session)) = (trees, releases[index].session) {
+                *self
+                    .tree_in_flight
+                    .entry(trees.root_of(session.session_id))
+                    .or_default() += 1;
+            }
+        }
         Some((index, release_time))
     }
 
@@ -565,13 +612,83 @@ impl ReplayScheduler {
             next.is_some(),
             gate.as_ref().map(|gate| &gate.edges),
         );
-        let Some(next) = next else {
+        if let Some(next) = next {
+            let tool_wait_after = releases[finished]
+                .session
+                .map_or(Time::ZERO, |session| session.tool_wait_after);
+            ready.push(Reverse((now + tool_wait_after, next)));
+        }
+        if self.idle_caps_on() {
+            self.apply_idle_caps(releases, finished, now);
+        }
+    }
+
+    /// AIPerf's idle caps, right after `finished` completed at `now`: if its
+    /// tree now has nothing in flight, the tree's pending timers move earlier
+    /// so its earliest fires at most `tree` from now; if nothing at all is in
+    /// flight, every pending timer moves so the earliest fires at most
+    /// `system` from now. Nothing can join a tree or the system while it is
+    /// idle except through these timers, so shifting them once is the whole
+    /// idle period.
+    fn apply_idle_caps(&mut self, releases: &[ReleaseMetadata], finished: usize, now: Time) {
+        let caps = self.arrival.idle_caps;
+        let SessionDependencyState::Chained { ready, gate, .. } = &mut self.dependency else {
             return;
         };
-        let tool_wait_after = releases[finished]
-            .session
-            .map_or(Time::ZERO, |session| session.tool_wait_after);
-        ready.push(Reverse((now + tool_wait_after, next)));
+        self.total_in_flight = self.total_in_flight.saturating_sub(1);
+        let root_of = |index: u32| -> Option<u32> {
+            let gate = gate.as_ref()?;
+            let session = releases[index as usize].session?;
+            Some(gate.edges.root_of(session.session_id))
+        };
+        if let (Some(cap), Some(root)) = (caps.tree, root_of(finished as u32)) {
+            let live = self.tree_in_flight.get_mut(&root).map(|n| {
+                *n = n.saturating_sub(1);
+                *n
+            });
+            if live == Some(0) {
+                self.tree_in_flight.remove(&root);
+                let entries: Vec<(Time, u32)> = ready.drain().map(|Reverse(e)| e).collect();
+                let earliest = entries
+                    .iter()
+                    .filter(|(_, i)| root_of(*i) == Some(root))
+                    .map(|(due, _)| *due)
+                    .min();
+                let shift = earliest
+                    .map(|due| excess(due, now + cap))
+                    .unwrap_or(Time::ZERO);
+                for (due, index) in entries {
+                    let due = if shift > Time::ZERO && root_of(index) == Some(root) {
+                        due - shift
+                    } else {
+                        due
+                    };
+                    ready.push(Reverse((due, index)));
+                }
+            }
+        }
+        if let Some(cap) = caps.system {
+            if self.total_in_flight == 0 {
+                if let Some(&Reverse((earliest, _))) = ready.peek() {
+                    let shift = excess(earliest, now + cap);
+                    if shift > Time::ZERO {
+                        let entries: Vec<(Time, u32)> = ready.drain().map(|Reverse(e)| e).collect();
+                        for (due, index) in entries {
+                            ready.push(Reverse((due - shift, index)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How far `due` lies past `limit` (zero when it does not).
+fn excess(due: Time, limit: Time) -> Time {
+    if due > limit {
+        due - limit
+    } else {
+        Time::ZERO
     }
 }
 

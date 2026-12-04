@@ -24,13 +24,13 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use simulator::common::{RequestStore, SharedRequests, TooLong};
+use simulator::common::{RequestStore, SharedRequests, Time, TooLong};
 use simulator::deployment::{build_flow, check_trace, pool_bounds, RunConfig, WorkloadSpec};
 use simulator::log::LoggerSession;
 use simulator::schema::list_params;
 use simulator::sim::{
-    run_sim, trace_formats, ArrivalSchedule, CapacityLimit, InputFileFormat, InputFileSchema,
-    LoadedTrace, TickCfg, TraceFrontend, TraceTag,
+    run_sim, trace_formats, ArrivalSchedule, CapacityLimit, IdleCaps, InputFileFormat,
+    InputFileSchema, LoadedTrace, TickCfg, TraceFrontend, TraceTag,
 };
 use simulator::timing::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
@@ -219,7 +219,11 @@ fn load_frontend(workload: &WorkloadSpec) -> Result<TraceFrontend> {
         .map(|tag| TraceTag::parse(tag))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let input_file_schema = InputFileSchema::new(input_file_format, input_file_tags)?;
-    let arrival = ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?;
+    let arrival = ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?
+        .with_idle_caps(IdleCaps {
+            tree: workload.tree_idle_cap_s.map(Time::from_s),
+            system: workload.system_idle_cap_s.map(Time::from_s),
+        });
     let capacity = CapacityLimit::parse(workload.max_concurrency.map(|n| n as usize))?;
     LoadedTrace::load(&workload.trace_files, &input_file_schema, arrival, capacity)?
         .into_current_text_frontend()

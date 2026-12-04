@@ -89,6 +89,17 @@ pub struct WorkloadSpec {
     /// either arrival mode; omit for no cap.
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// AIPerf agentic-replay idle cap per session tree (s): while nothing of a
+    /// tree (`dependency` tag) is in flight, its pending waits shift so it
+    /// idles at most this long (`trace_idle_gap_cap_seconds`, 300 in the
+    /// agentx scenario). Needs the `dependency` tag. Omit for none.
+    #[serde(default)]
+    pub tree_idle_cap_s: Option<f64>,
+    /// AIPerf's system idle cap (s): while nothing at all is in flight, every
+    /// pending wait shifts so the system idles at most this long
+    /// (`system_idle_gap_cap_seconds`, 10 in the agentx scenario). Omit for none.
+    #[serde(default)]
+    pub system_idle_cap_s: Option<f64>,
     /// When a new top-level unit becomes eligible: `trace_timed` replays the
     /// trace's own arrival timeline, `saturated` makes every unit eligible at
     /// once. Independent of `max_concurrency`, which caps how many may be
