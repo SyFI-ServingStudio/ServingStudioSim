@@ -233,6 +233,14 @@ pub struct ErgoNeuronParallel {
     pub prefill_region_ms: f32,
     /// Prefill regions per layer at prefill_block_layers = 1 (j186: 194 per step).
     pub prefill_regions_per_layer: f32,
+    /// Decode calibration on the engine (j226-j256): NKI decode MoE ms per layer,
+    /// embed region ms per decode step, unattributed device ms per decode step,
+    /// host ms per step outside the device, scale on the fused-collective `b`.
+    pub decode_moe_ms: f32,
+    pub decode_embed_ms: f32,
+    pub decode_step_extra_ms: f32,
+    pub host_step_ms: f32,
+    pub coll_b_scale: f32,
     /// Engine prefill MoE per 1k gathered rows (0 = the moe_partial rows).
     pub prefill_moe_ms_per_k: f32,
     /// Fixed per-1k-token chunk work per global / local prefill layer (j186).
@@ -296,6 +304,11 @@ impl ErgoNeuronParallel {
             prefill_block_layers: 0,
             prefill_region_ms: 0.0,
             prefill_regions_per_layer: 1.0,
+            decode_moe_ms: 0.0,
+            decode_embed_ms: 0.0,
+            decode_step_extra_ms: 0.0,
+            host_step_ms: 0.0,
+            coll_b_scale: 1.0,
             prefill_moe_ms_per_k: 0.0,
             global_prefill_fixed_ms: 0.0,
             local_prefill_fixed_ms: 0.0,
@@ -1769,6 +1782,11 @@ impl ErgoNeuronCore {
                 for g in &shape.groups {
                     take(rows_eval(&k.embed, g.rows(), &mut note));
                 }
+                if self.forwards[plan.forward].view == View::Decode && p.decode_embed_ms > 0.0 {
+                    // Engine embed region per decode step (j234/j239, incl. its world
+                    // collectives), plus the unattributed per-step device term.
+                    worst.m.time_ms = p.decode_embed_ms + p.decode_step_extra_ms;
+                }
             }
             Op::EmbedRs | Op::RsTp | Op::FfnRsTp => {
                 for g in &shape.groups {
@@ -1916,6 +1934,14 @@ impl ErgoNeuronCore {
                 };
                 let mut x = rows_eval(r, n, &mut note);
                 if ffn == Ffn::Moe
+                    && self.forwards[plan.forward].view == View::Decode
+                    && p.decode_moe_ms > 0.0
+                    && n > 0
+                {
+                    // NKI decode MoE measured per layer in chained blocks (j226/j238).
+                    x.m.time_ms = p.decode_moe_ms;
+                }
+                if ffn == Ffn::Moe
                     && self.forwards[plan.forward].view == View::Prefill
                     && p.prefill_moe_ms_per_k > 0.0
                     && gathered > 0
@@ -2038,6 +2064,11 @@ impl ErgoNeuronCore {
         let mut skew = 0.0;
         if p.fused_coll && fw.view == View::Decode && decode_rows > 0 {
             let (local, global, moe) = fused_coll_ab(decode_rows, p.moe_tp);
+            let (local, global, moe) = (
+                (local.0, local.1 * p.coll_b_scale),
+                (global.0, global.1 * p.coll_b_scale),
+                (moe.0, moe.1 * p.coll_b_scale),
+            );
             skew = match p.region_granularity {
                 RegionGranularity::Layer => fw
                     .layers
@@ -2154,7 +2185,7 @@ impl ErgoNeuronCore {
         }
         if let Some(slot) = self.leaves.iter().position(|l| l.op == Op::Step) {
             slots[slot].m.time_ms = if any {
-                self.parallel.step_overhead_ms
+                self.parallel.step_overhead_ms + self.parallel.host_step_ms
             } else {
                 0.0
             };

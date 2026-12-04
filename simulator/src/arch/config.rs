@@ -469,6 +469,21 @@ pub struct ErgoNeuronSpec {
     pub prefill_moe_ms_per_k: f64,
     #[serde(default)]
     #[param(default = 0.0)]
+    pub decode_moe_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub decode_embed_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub decode_step_extra_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub host_step_ms: f64,
+    #[serde(default = "default_ergo_one")]
+    #[param(default = 1.0)]
+    pub coll_b_scale: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
     pub global_prefill_fixed_ms: f64,
     #[serde(default)]
     #[param(default = 0.0)]
