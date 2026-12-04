@@ -79,3 +79,5 @@ kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark:
   name: "vLLM, TP attention, EP MoE, DSpark speculative decoding"
 ergo_vllm_mxfp4_tp_attn_ep_moe_dspark:
   name: "vLLM, TP attention, EP MoE, DSpark speculative decoding"
+ergo_sglang_mxfp4_tp_attn_ep_moe_dspark:
+  name: "SGLang, TP attention, MegaMoE EP, DSpark speculative decoding"

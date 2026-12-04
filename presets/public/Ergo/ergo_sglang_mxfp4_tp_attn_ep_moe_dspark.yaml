@@ -1,0 +1,27 @@
+# SGLang (lmsysorg/sglang:ergo, f27c133c; reference_engines/sglang-ergo) Ergo
+# MXFP4 verifying the DSpark draft (block 8) on one HGX B300 NVL8 node: TP8
+# attention with FP8 KV (trtllm_mha), the routed experts EP8 over NVLink in
+# SGLang's MegaMoE (--moe-a2a-backend megamoe, SGLANG_ERGO_MEGAMOE_IMPL=deepgemm)
+# on each rank's ceil(T/8) slice (presets/alignment/ergo_mxfp4_b300_sglang_tp8_ep8).
+# Routing is uniform: the MegaMoE rows are measured for uniform routes; the
+# B300 route corpus is not published yet. max_model_len 262144 is the capture's
+# --context-length.
+# SGLang keeps the sliding-window layers' KV in a separate pool
+# (--swa-full-tokens-ratio); the model assumes it is large enough. A small ratio
+# (the cookbook's 0.03-0.05) evicts multi-turn prefixes and inflates TTFT under
+# long-session load; serve with 0.2 or more.
+checkpoint: Amazon-FMR/Ergo
+gpu: NVIDIA B300
+arch:
+  type: ergo_sglang_mxfp4_tp_attn_ep_moe_dspark
+  draft_tokens: 8
+  tp_size: 8
+  max_model_len: ${max_model_len}
+  chunked_prefill_size: 16384
+  routing: ${routing}
+sweep:
+  max_model_len: [262144]
+compound:
+  workload:
+    uniform:
+      routing: uniform
