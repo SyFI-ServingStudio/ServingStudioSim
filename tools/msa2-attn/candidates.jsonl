@@ -1,0 +1,2 @@
+{"candidate":"tilelang","parent":"tilelang sparse_mla_fwd_fp8 upstream","status":"reference","evidence":"B200 H16 R1 C2048: 116.4 us. Nsight grid 1, 0.11% SM throughput. SASS uses HMMA.16816.F32, not tcgen05."}
+{"candidate":"triton","parent":"tilelang","status":"validated","evidence":"B200 H16 R1 C2048 8.6 us, H128 R9 C32768 33.0 us. All-empty, padding and future pages tested against FP32; saturating H128 prefill is slower than reference."}

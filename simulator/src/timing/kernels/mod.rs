@@ -142,6 +142,7 @@ pub mod sigmoid_gated_rms_norm;
 pub mod silu_and_mul;
 pub mod single_gemm;
 pub mod sparse_gqa_paged_attention;
+pub mod sparse_shared_kv_mqa_attention;
 pub mod sparse_index_expand;
 pub mod sparse_indexer_logits_decode;
 pub mod sparse_indexer_logits_prefill;
@@ -619,6 +620,7 @@ pub use silu_and_mul::{
 pub use single_gemm::{
     SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput, SingleGemmSpec,
 };
+pub use sparse_shared_kv_mqa_attention::{SparseSharedKvMqaAttentionKernel, SparseSharedKvMqaAttentionKernelConfig, SparseSharedKvMqaAttentionKernelInput, SparseSharedKvMqaAttentionSpec};
 pub use sparse_gqa_paged_attention::{
     SparseGqaPagedAttentionKernel, SparseGqaPagedAttentionKernelConfig,
     SparseGqaPagedAttentionKernelInput, SparseGqaPagedAttentionSpec,
