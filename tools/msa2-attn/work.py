@@ -11,7 +11,7 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--gpu", default="NVIDIA B300")
     p.add_argument("--sim", default="target/release/simulator")
-    p.add_argument("--backend", default="triton", choices=["triton", "tilelang"])
+    p.add_argument("--backend", default="triton", choices=["triton", "tilelang", "trtllm_selected_pages"])
     p.add_argument("--group", type=int, nargs="+", default=[0, 1, 9])
     p.add_argument("--heads", type=int, nargs="+", default=[16, 128])
     p.add_argument("--smoke", action="store_true", help="Only 3 representative rows per geometry.")

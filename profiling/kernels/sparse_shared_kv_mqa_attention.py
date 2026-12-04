@@ -90,6 +90,12 @@ for backend, summary, url in (
         None,
     ),
     (
+        "trtllm_selected_pages",
+        "Remap each query into a paged virtual sequence, run TRTLLM-Gen with aliased K/V, "
+        "and write the compact nonrotary suffix. All three launches count.",
+        None,
+    ),
+    (
         "split_decode",
         "Block-split FP8 MQA decode and multi-token verification, including partial reduction.",
         None,
