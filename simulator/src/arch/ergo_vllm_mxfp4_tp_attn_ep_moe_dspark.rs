@@ -551,20 +551,32 @@ impl SglangTpAllReduce {
             fused_token_limit: Some(limit),
         };
         Ok(Self {
-            oneshot: atomic(prefix, &format!("{suffix}_oneshot"),
-                            cfg("flashinfer_mnnvl", SGLANG_ONESHOT_MAX_ROWS),
-                            AllReduceFusionKernel::build, bridge)?,
-            twoshot: atomic(prefix, &format!("{suffix}_twoshot"),
-                            cfg("flashinfer_mnnvl_unbudgeted_twoshot", custom_max_rows),
-                            AllReduceFusionKernel::build, bridge)?,
-            nccl: atomic(prefix, &format!("{suffix}_nccl"),
-                         AllReduceKernelConfig {
-                             backends: vec!["nccl"],
-                             gpu_name: parallel.gpu_name.clone(),
-                             num_gpus: tp,
-                             fabric: Fabric::Nvlink,
-                         },
-                         AllReduceKernel::build, bridge)?,
+            oneshot: atomic(
+                prefix,
+                &format!("{suffix}_oneshot"),
+                cfg("flashinfer_mnnvl", SGLANG_ONESHOT_MAX_ROWS),
+                AllReduceFusionKernel::build,
+                bridge,
+            )?,
+            twoshot: atomic(
+                prefix,
+                &format!("{suffix}_twoshot"),
+                cfg("flashinfer_mnnvl_unbudgeted_twoshot", custom_max_rows),
+                AllReduceFusionKernel::build,
+                bridge,
+            )?,
+            nccl: atomic(
+                prefix,
+                &format!("{suffix}_nccl"),
+                AllReduceKernelConfig {
+                    backends: vec!["nccl"],
+                    gpu_name: parallel.gpu_name.clone(),
+                    num_gpus: tp,
+                    fabric: Fabric::Nvlink,
+                },
+                AllReduceKernel::build,
+                bridge,
+            )?,
             oneshot_max_rows: SGLANG_ONESHOT_MAX_ROWS,
             custom_max_rows,
             bytes_per_row,
@@ -573,11 +585,17 @@ impl SglangTpAllReduce {
     }
 
     fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
-        CostNode::Sum(vec![self.oneshot.compile(b), self.twoshot.compile(b), self.nccl.compile(b)])
+        CostNode::Sum(vec![
+            self.oneshot.compile(b),
+            self.twoshot.compile(b),
+            self.nccl.compile(b),
+        ])
     }
 
-    fn eval(&self, rows: u32, ev: &mut Evaluator) {
-        let tier = if rows == 0 {
+    /// Which path SGLang takes for a `rows`-row all-reduce: 0 none, 1 one-shot
+    /// IPC, 2 two-shot IPC, 3 NCCL.
+    fn tier(&self, rows: u32) -> u8 {
+        if rows == 0 {
             0
         } else if rows <= self.oneshot_max_rows {
             1
@@ -585,11 +603,31 @@ impl SglangTpAllReduce {
             2
         } else {
             3
+        }
+    }
+
+    fn eval(&self, rows: u32, ev: &mut Evaluator) {
+        let tier = self.tier(rows);
+        push(
+            &self.oneshot,
+            AllReduceFusionKernelInput { num_tokens: rows },
+            tier != 1,
+            ev,
+        );
+        push(
+            &self.twoshot,
+            AllReduceFusionKernelInput { num_tokens: rows },
+            tier != 2,
+            ev,
+        );
+        let input = AllReduceKernelInput {
+            message_size_bytes: u64::from(rows) * self.bytes_per_row,
         };
-        push(&self.oneshot, AllReduceFusionKernelInput { num_tokens: rows }, tier != 1, ev);
-        push(&self.twoshot, AllReduceFusionKernelInput { num_tokens: rows }, tier != 2, ev);
-        let input = AllReduceKernelInput { message_size_bytes: u64::from(rows) * self.bytes_per_row };
-        let mut metrics = if tier == 3 { self.nccl.kernel.eval(&input) } else { LeafMetrics::ZERO };
+        let mut metrics = if tier == 3 {
+            self.nccl.kernel.eval(&input)
+        } else {
+            LeafMetrics::ZERO
+        };
         metrics.m.time_ms *= self.nccl_time_scale;
         metrics.m.energy_j *= self.nccl_time_scale;
         ev.push(metrics, || input.clone().into());
@@ -620,7 +658,13 @@ struct ReplicatedAllReduces {
 }
 
 impl ReplicatedAllReduces {
-    fn eval_moe(a: &SglangTpAllReduce, b: &SglangTpAllReduce, rows: u32, extend: bool, ev: &mut Evaluator) {
+    fn eval_moe(
+        a: &SglangTpAllReduce,
+        b: &SglangTpAllReduce,
+        rows: u32,
+        extend: bool,
+        ev: &mut Evaluator,
+    ) {
         if extend {
             a.eval(rows, ev);
             b.eval(rows, ev);
@@ -1481,10 +1525,20 @@ fn build_inner(
             global_attn: ar("global_moe_layers.attn", "wo_ar")?,
             global_moe_a: ar("global_moe_layers.moe", "shared_or_packed_ar")?,
             global_moe_b: ar("global_moe_layers.moe", "routed_ar")?,
-            swa_shared_norm: atomic(&format!("{name}.swa_moe_layers.moe"), "shared_out_norm",
-                                    norm(b, g, h), RmsNormKernel::build, bridge)?,
-            global_shared_norm: atomic(&format!("{name}.global_moe_layers.moe"), "shared_out_norm",
-                                       norm(b, g, h), RmsNormKernel::build, bridge)?,
+            swa_shared_norm: atomic(
+                &format!("{name}.swa_moe_layers.moe"),
+                "shared_out_norm",
+                norm(b, g, h),
+                RmsNormKernel::build,
+                bridge,
+            )?,
+            global_shared_norm: atomic(
+                &format!("{name}.global_moe_layers.moe"),
+                "shared_out_norm",
+                norm(b, g, h),
+                RmsNormKernel::build,
+                bridge,
+            )?,
         })
     } else {
         None
@@ -1947,7 +2001,12 @@ impl ErgoModel {
         self.swa_moe_ffn.eval(&moe_in, ev);
         if let Some(ar) = &self.tp_ar {
             ReplicatedAllReduces::eval_moe(&ar.swa_moe_a, &ar.swa_moe_b, total_rows, extend, ev);
-            push(&ar.swa_shared_norm, RmsNormKernelInput { m: total_rows }, total_rows == 0, ev);
+            push(
+                &ar.swa_shared_norm,
+                RmsNormKernelInput { m: total_rows },
+                total_rows == 0,
+                ev,
+            );
         }
 
         // 4. Global MoE layers (x16): per-DP-group attn -> synchronized EP MegaMoE
@@ -1959,8 +2018,19 @@ impl ErgoModel {
         }
         self.global_moe_ffn.eval(&moe_in, ev);
         if let Some(ar) = &self.tp_ar {
-            ReplicatedAllReduces::eval_moe(&ar.global_moe_a, &ar.global_moe_b, total_rows, extend, ev);
-            push(&ar.global_shared_norm, RmsNormKernelInput { m: total_rows }, total_rows == 0, ev);
+            ReplicatedAllReduces::eval_moe(
+                &ar.global_moe_a,
+                &ar.global_moe_b,
+                total_rows,
+                extend,
+                ev,
+            );
+            push(
+                &ar.global_shared_norm,
+                RmsNormKernelInput { m: total_rows },
+                total_rows == 0,
+                ev,
+            );
         }
 
         // 5. DSpark target hidden-state gathers (x5; per DP group, only when tp > 1 & speculative)
@@ -2347,7 +2417,7 @@ mod tests {
                 fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
                 sequence_parallel: true,
                 nccl_allreduce_time_scale: 1.0,
-            prefill_attn_time_scale: 1.0,
+                prefill_attn_time_scale: 1.0,
                 backends: ErgoBackends::default(),
             };
             let model = build(
@@ -2445,7 +2515,7 @@ mod tests {
                 fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
                 sequence_parallel: true,
                 nccl_allreduce_time_scale: 1.0,
-            prefill_attn_time_scale: 1.0,
+                prefill_attn_time_scale: 1.0,
                 backends: ErgoBackends::default(),
             };
             let model = build_nospec(
@@ -2821,5 +2891,228 @@ mod tests {
             _ => panic!("nospec: expected empty prefill for (100_000, 1)"),
         }
         assert_eq!(slots[ns_pre].m.time_ms, 0.0);
+    }
+
+    // ---- replicated residual (SGLang TP + all-reduce EP) ---------------------
+
+    fn parallel_with(tp_size: u16, dp_size: u16, sequence_parallel: bool) -> ErgoParallel {
+        ErgoParallel {
+            tp_size,
+            dp_size,
+            gpu_name: "NVIDIA B200".to_string(),
+            ep_fabric: Fabric::Nvlink,
+            max_model_len: 131_072,
+            max_batch_tokens: 8192,
+            cudagraph_capture_sizes: vec![],
+            draft_tokens: 8,
+            fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
+            fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
+            sequence_parallel,
+            nccl_allreduce_time_scale: 1.0,
+            prefill_attn_time_scale: 1.0,
+            backends: ErgoBackends::default(),
+        }
+    }
+
+    fn build_with(parallel: ErgoParallel) -> std::result::Result<ErgoModel, BuildError> {
+        let m = load_target();
+        let d = load_draft();
+        let routing = RoutingDistribution::uniform(m.num_experts);
+        let demand = ExpertDemand::popularity(&routing, m.num_moe_layers());
+        let bridge = PerfApiBridge::structure_only();
+        build("ergo".to_string(), &m, &d, parallel, &demand, &bridge)
+    }
+
+    fn eval_inputs(model: &ErgoModel, batch: &SpeculativeArchInput) -> Vec<SlotInput> {
+        let mut slots = Vec::new();
+        let mut scratch = Vec::new();
+        let mut inputs = Vec::new();
+        model.eval_speculative_iter_with_inputs(batch, &mut slots, &mut scratch, &mut inputs);
+        assert_eq!(inputs.len(), model.cost_log_manifest().slots.len());
+        inputs
+    }
+
+    fn prefill_batch(t: u32) -> SpeculativeArchInput {
+        SpeculativeArchInput {
+            groups: vec![SpeculativeArchGroupInput {
+                batch_tokens: t,
+                prefill_tokens: t,
+                decode_tokens: 0,
+                prefill_chunk_pairs: vec![(0, t)],
+                decode_requests: vec![],
+                total_kv_len: t,
+            }],
+            tokens_per_source_rank: vec![t],
+            draft_tokens: 8,
+        }
+    }
+
+    fn verify_batch(requests: u32) -> SpeculativeArchInput {
+        let reqs: Vec<SpeculativeDecodeInput> = (0..requests)
+            .map(|_| SpeculativeDecodeInput {
+                kv_len: 4096,
+                query_len: 9,
+                committed_rows: 1,
+            })
+            .collect();
+        let rows = requests * 9;
+        SpeculativeArchInput {
+            groups: vec![SpeculativeArchGroupInput {
+                batch_tokens: rows,
+                prefill_tokens: 0,
+                decode_tokens: rows,
+                prefill_chunk_pairs: vec![],
+                decode_requests: reqs,
+                total_kv_len: requests * 4096,
+            }],
+            tokens_per_source_rank: vec![rows],
+            draft_tokens: 8,
+        }
+    }
+
+    fn slot(model: &ErgoModel, name: &str) -> usize {
+        let manifest = model.cost_log_manifest();
+        manifest
+            .slots
+            .iter()
+            .position(|s| s.name == name)
+            .unwrap_or_else(|| {
+                let names: Vec<&str> = manifest.slots.iter().map(|s| s.name.as_str()).collect();
+                panic!("missing leaf {name}; leaves: {names:#?}")
+            })
+    }
+
+    fn fusion_rows(input: &SlotInput) -> u32 {
+        match input {
+            SlotInput::AllReduceFusion(x) => x.num_tokens,
+            _ => panic!("expected an AllReduceFusion input"),
+        }
+    }
+
+    #[test]
+    fn replicated_residual_swaps_sp_collectives_for_tp_all_reduces() {
+        let replicated = build_with(parallel_with(8, 1, false)).unwrap();
+        let manifest = replicated.cost_log_manifest();
+        // The draft keeps vLLM's pricing; only the target's leaves change.
+        let target: Vec<&str> = manifest
+            .slots
+            .iter()
+            .map(|s| s.name.as_str())
+            .filter(|n| !n.contains(".draft."))
+            .collect();
+        for forbidden in [
+            "embed_rs",
+            "wqkv_ag",
+            "wqkv_fused_ag",
+            "wo_rs",
+            "wo_fused_rs",
+            "up_ag",
+            "down_rs",
+            "aux_gather",
+            "final_ag",
+        ] {
+            assert!(
+                !target.iter().any(|n| n.contains(forbidden)),
+                "a replicated residual has no SP collective {forbidden}"
+            );
+        }
+        for needed in [
+            "ergo.prologue.embed_ar_oneshot",
+            "ergo.layer_0.attn.wo_ar_twoshot",
+            "ergo.layer_0.dense_mlp.down_ar_nccl",
+            "ergo.swa_moe_layers.moe.shared_or_packed_ar_oneshot",
+            "ergo.swa_moe_layers.moe.routed_ar_nccl",
+            "ergo.global_moe_layers.attn.wo_ar_twoshot",
+            "ergo.global_moe_layers.moe.shared_out_norm",
+        ] {
+            slot(&replicated, needed);
+        }
+
+        // The default (sequence-parallel) model is unchanged: no TP all-reduce leaves.
+        let sp = build_with(parallel_with(8, 1, true)).unwrap();
+        assert!(!sp
+            .cost_log_manifest()
+            .slots
+            .iter()
+            .any(|s| s.name.contains("_ar_oneshot") || s.name.contains("shared_out_norm")));
+    }
+
+    #[test]
+    fn replicated_residual_requires_one_dp_group() {
+        match build_with(parallel_with(4, 2, false)) {
+            Ok(_) => panic!("replicated residual with dp_size 2 must be refused"),
+            Err(error) => assert!(
+                format!("{error:?}").contains("dp_size must be 1"),
+                "{error:?}"
+            ),
+        }
+        assert!(build_with(parallel_with(4, 2, true)).is_ok());
+    }
+
+    #[test]
+    fn replicated_moe_all_reduces_split_on_extend_and_pack_on_verify() {
+        let model = build_with(parallel_with(8, 1, false)).unwrap();
+        let packed = slot(
+            &model,
+            "ergo.swa_moe_layers.moe.shared_or_packed_ar_twoshot",
+        );
+        let routed = slot(&model, "ergo.swa_moe_layers.moe.routed_ar_twoshot");
+        let attn_ar = slot(&model, "ergo.swa_moe_layers.attn.wo_ar_twoshot");
+
+        // Extend: shared and routed each reduce all T rows, separately.
+        let inputs = eval_inputs(&model, &prefill_batch(256));
+        assert_eq!(fusion_rows(&inputs[packed]), 256);
+        assert_eq!(fusion_rows(&inputs[routed]), 256);
+        assert_eq!(fusion_rows(&inputs[attn_ar]), 256);
+
+        // Verify: one packed 2T-row all-reduce, nothing on the routed leaf.
+        let inputs = eval_inputs(&model, &verify_batch(4));
+        assert_eq!(fusion_rows(&inputs[packed]), 2 * 36);
+        assert_eq!(fusion_rows(&inputs[routed]), 0);
+        assert_eq!(fusion_rows(&inputs[attn_ar]), 36);
+    }
+
+    #[test]
+    fn replicated_residual_runs_norms_on_all_rows_and_experts_on_the_ep_shard() {
+        let replicated = build_with(parallel_with(8, 1, false)).unwrap();
+        let sp = build_with(parallel_with(8, 1, true)).unwrap();
+        let batch = prefill_batch(1024);
+        let rep_in = eval_inputs(&replicated, &batch);
+        let sp_in = eval_inputs(&sp, &batch);
+
+        let norm_rows = |model: &ErgoModel, inputs: &[SlotInput]| match &inputs
+            [slot(model, "ergo.prologue.l0_in_norm")]
+        {
+            SlotInput::RmsNorm(x) => x.m,
+            _ => panic!("expected an RmsNorm input"),
+        };
+        let expert_rows = |model: &ErgoModel, inputs: &[SlotInput]| match &inputs
+            [slot(model, "ergo.swa_moe_layers.mega_moe.mega_moe")]
+        {
+            SlotInput::MegaMoeRelu2Postnorm(x) => x.num_tokens,
+            _ => panic!("expected a MegaMoeRelu2Postnorm input"),
+        };
+
+        // Sequence parallel: the residual is a cdiv(T, tp) shard.
+        assert_eq!(norm_rows(&sp, &sp_in), 1024 / 8);
+        // Replicated: every rank holds all T rows...
+        assert_eq!(norm_rows(&replicated, &rep_in), 1024);
+        // ...but runs the same expert work as EP dispatch of the shard.
+        assert_eq!(expert_rows(&replicated, &rep_in), expert_rows(&sp, &sp_in));
+    }
+
+    #[test]
+    fn sglang_all_reduce_routes_by_message_size() {
+        let bridge = PerfApiBridge::structure_only();
+        let ar = SglangTpAllReduce::build("t", "ar", &parallel_with(8, 1, false), 8192, &bridge)
+            .unwrap();
+        // 8 MiB of BF16 rows at hidden 8192 is 512 rows.
+        assert_eq!(ar.custom_max_rows, 512);
+        assert_eq!(ar.tier(0), 0);
+        assert_eq!(ar.tier(1), 1);
+        assert_eq!(ar.tier(SGLANG_ONESHOT_MAX_ROWS), 1);
+        assert_eq!(ar.tier(SGLANG_ONESHOT_MAX_ROWS + 1), 2);
+        assert_eq!(ar.tier(512), 2);
+        assert_eq!(ar.tier(513), 3);
     }
 }
