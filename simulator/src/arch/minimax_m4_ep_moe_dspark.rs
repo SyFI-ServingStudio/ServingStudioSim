@@ -247,7 +247,10 @@ pub struct MinimaxM4Backends {
     pub sp_collective: Vec<&'static str>,
     pub mega_gate: Vec<&'static str>,
     pub mega_moe: Vec<&'static str>,
-    pub sparse_attn: Vec<&'static str>,
+    /// MSA2 attention, decode/verify launch (Gluon split decode).
+    pub sparse_attn_decode: Vec<&'static str>,
+    /// MSA2 attention, prefill chunk launch (TRT-LLM-gen MLA over remapped pages).
+    pub sparse_attn_prefill: Vec<&'static str>,
     pub fused_ag_gemm: Vec<&'static str>,
     pub cute_gemm_rs: Vec<&'static str>,
 }
@@ -263,7 +266,8 @@ impl Default for MinimaxM4Backends {
             sp_collective: vec!["mnnvl_lamport"],
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe: vec!["deepgemm_sm100"],
-            sparse_attn: vec!["triton"],
+            sparse_attn_decode: vec!["split_decode"],
+            sparse_attn_prefill: vec!["trtllm_selected_pages"],
             fused_ag_gemm: vec!["vllm_symm_mem"],
             cute_gemm_rs: vec!["vllm_cutedsl"],
         }
@@ -567,7 +571,8 @@ pub fn build(
         norm_backends: b.norm.clone(),
         elementwise_backends: b.elementwise.clone(),
         sp_collective_backends: b.sp_collective.clone(),
-        attn_backends: b.sparse_attn.clone(),
+        attn_decode_backends: b.sparse_attn_decode.clone(),
+        attn_prefill_backends: b.sparse_attn_prefill.clone(),
     };
     let dense_attn = MinimaxM4AttnTpWorklet::build(
         format!("{name}.dense_layers.attn"),

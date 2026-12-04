@@ -18,9 +18,9 @@
 //!                    FP8 KV write (page 16)                         (indexer lane's glue kind)
 //! indexer_select     index q/k norm+rope+FP4, 4:1 key compression,  PLACEHOLDER
 //!                    logits, block max, top-128 blocks              (indexer lane's op)
-//! attn_decode        MQA over the 128 selected blocks, decode/verify rows
+//! attn_decode        MQA over the 128 selected blocks, decode/verify rows (split_decode)
 //!                    (`decode_q_len` rows per request)           (sparse_shared_kv_mqa_attention)
-//! attn_prefill       the same kernel per prefill chunk            (sparse_shared_kv_mqa_attention)
+//! attn_prefill       the same kind per prefill chunk (trtllm_selected_pages)
 //! o_proj             FP8 GEMM  T x 7168 x heads/tp*192             (single_gemm, deepgemm)
 //! rs                 [tp>1] reduce-scatter T -> T_shard, BF16      (moe_ep_reduce_scatter)
 //! fused_rs           [tp>1] o_proj as one BF16 GEMM + reduce-scatter when
@@ -109,7 +109,10 @@ pub struct MinimaxM4AttnTpWorkletConfig {
     pub norm_backends: Vec<&'static str>,
     pub elementwise_backends: Vec<&'static str>,
     pub sp_collective_backends: Vec<&'static str>,
-    pub attn_backends: Vec<&'static str>,
+    /// Backend of the decode/verify launch (`rows_per_request` = decode_q_len).
+    pub attn_decode_backends: Vec<&'static str>,
+    /// Backend of the per-chunk prefill launch (`rows_per_request` = 0).
+    pub attn_prefill_backends: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -205,8 +208,8 @@ impl MinimaxM4AttnTpWorklet {
         let hd = cfg.head_dim;
         let proj_n = heads * hd + hd + cfg.index_heads * cfg.index_head_dim + cfg.index_head_dim;
         let o_k = heads * cfg.v_head_dim;
-        let attn = |rows_per_request: u32| SparseSharedKvMqaAttentionKernelConfig {
-            backends: cfg.attn_backends.clone(),
+        let attn = |rows_per_request: u32, backends: &Vec<&'static str>| SparseSharedKvMqaAttentionKernelConfig {
+            backends: backends.clone(),
             gpu_name: gpu.clone(),
             num_q_heads: heads.into(),
             qk_dim: hd.into(),
@@ -247,8 +250,8 @@ impl MinimaxM4AttnTpWorklet {
             qk_glue_placeholder: ew(2 * (heads + 1) * hd, heads * hd + hd),
             // One compressed index key read per key (FP4 + scales), FP16 score out.
             indexer_placeholder: ew(index_key_bytes(cfg.index_head_dim), 2),
-            attn_decode: attn(cfg.decode_q_len),
-            attn_prefill: attn(0),
+            attn_decode: attn(cfg.decode_q_len, &cfg.attn_decode_backends),
+            attn_prefill: attn(0, &cfg.attn_prefill_backends),
             o_proj: fp8_gemm(cfg.hidden_size, o_k),
             rs: has_tp.then(|| MoeEpReduceScatterKernelConfig {
                 backends: cfg.sp_collective_backends.clone(),
@@ -539,7 +542,8 @@ mod tests {
             norm_backends: vec!["vllm_cuda"],
             elementwise_backends: vec!["triton_vllm"],
             sp_collective_backends: vec!["mnnvl_lamport"],
-            attn_backends: vec!["triton"],
+            attn_decode_backends: vec!["split_decode"],
+            attn_prefill_backends: vec!["trtllm_selected_pages"],
         }
     }
 
