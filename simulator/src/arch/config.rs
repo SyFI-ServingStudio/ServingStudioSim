@@ -2072,6 +2072,25 @@ pub enum IterArchSel {
         #[serde(default = "default_ergo_fused_rs_min_rows")]
         #[param(default = 1024, cache_key)]
         fused_rs_min_rows: u32,
+        /// How the TP group carries the residual stream. `sequence_parallel`
+        /// (default): vLLM amazon-fmr-ergo, each rank holds `cdiv(T, tp)` rows,
+        /// all-gather before and reduce-scatter after each TP projection.
+        /// `replicated`: SGLang's Ergo (`--moe-a2a-backend none`, all-reduce EP,
+        /// `--enable-shared-experts-attn-tp`), every rank holds all `T` rows in
+        /// FP32, and each sublayer ends in a TP all-reduce (attention `wo`, the
+        /// dense MLP, and the MoE: shared and routed reduced separately on an
+        /// extend, packed into one 2T-row all-reduce on decode / verify).
+        #[serde(default)]
+        #[param(cache_key)]
+        residual: Option<String>,
+        /// Multiplies every large-message NCCL all-reduce (above the fused
+        /// one-shot limit) priced from the profile DB. 1.0 by default. Set it
+        /// when the serving container's NCCL runs another algorithm than the
+        /// profiling box did: one SGLang Ergo image we measured runs `AllReduce_bf16_RING`
+        /// at 0.511 ms per 128 MiB on 8xB200 against the DB's 0.3985 ms (1.283).
+        #[serde(default)]
+        #[param(cache_key)]
+        nccl_allreduce_time_scale: Option<f64>,
         #[serde(default)]
         #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
         routing: RoutingKind,

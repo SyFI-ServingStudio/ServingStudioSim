@@ -137,6 +137,11 @@ pub struct ErgoAttnTpWorkletConfig {
     pub kv_block_size: u32,
     /// Largest total token count across TP ranks for SP collective sweep grids.
     pub max_total_tokens: u32,
+    /// vLLM's sequence-parallel residual (`true`): row all-gather before `wqkv`,
+    /// reduce-scatter after `wo`, norms on `T_shard`. `false` is SGLang's TP
+    /// layout: the residual is replicated, `wqkv`/`wo` run on all `T` rows with
+    /// no gather/scatter, and the caller charges the all-reduce after `wo`.
+    pub sequence_parallel: bool,
     /// `VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS` (2048).
     pub fused_ag_min_rows: u32,
     /// `VLLM_ERGO_SP_FUSED_REDUCE_SCATTER_MIN_ROWS` (1024).
@@ -254,7 +259,7 @@ impl ErgoAttnTpWorklet {
         } else {
             None
         };
-        let has_tp = cfg.tp_size > 1;
+        let has_tp = cfg.tp_size > 1 && cfg.sequence_parallel;
         ErgoAttnTpWorkletResolved {
             tp_size: cfg.tp_size,
             is_global,

@@ -31,6 +31,9 @@ pub struct ErgoDenseMlpTpWorkletConfig {
     pub hidden_size: u32,
     pub intermediate_size: u32,
     pub max_total_tokens: u32,
+    /// See `ErgoAttnTpWorkletConfig::sequence_parallel`; `false` drops the
+    /// all-gather / reduce-scatter and the caller charges the all-reduce.
+    pub sequence_parallel: bool,
     pub gemm_backends: Vec<&'static str>,
     pub elementwise_backends: Vec<&'static str>,
     pub sp_collective_backends: Vec<&'static str>,
@@ -78,7 +81,7 @@ impl ErgoDenseMlpTpWorklet {
         );
         let inter_per_rank = cfg.intermediate_size / cfg.tp_size;
         let bf16_bytes = 2 * inter_per_rank;
-        let has_tp = cfg.tp_size > 1;
+        let has_tp = cfg.tp_size > 1 && cfg.sequence_parallel;
         ErgoDenseMlpTpWorkletResolved {
             tp_size: cfg.tp_size,
             inter_per_rank,

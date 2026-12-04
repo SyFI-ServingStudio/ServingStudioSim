@@ -5187,6 +5187,8 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         draft_tokens,
         fused_ag_min_rows,
         fused_rs_min_rows,
+        residual,
+        nccl_allreduce_time_scale,
         routing,
         routing_seed,
         expert_popularity_file,
@@ -5239,6 +5241,16 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         draft_tokens: *draft_tokens,
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
+        sequence_parallel: match residual.as_deref().unwrap_or("sequence_parallel") {
+            "sequence_parallel" => true,
+            "replicated" => false,
+            other => bail!("residual must be sequence_parallel or replicated, got {other:?}"),
+        },
+        nccl_allreduce_time_scale: {
+            let x = nccl_allreduce_time_scale.unwrap_or(1.0);
+            anyhow::ensure!(x > 0.0 && x.is_finite(), "nccl_allreduce_time_scale must be > 0, got {x}");
+            x as f32
+        },
         backends: Default::default(),
     };
     ergo::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
@@ -5307,6 +5319,8 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe(
         draft_tokens: 0,
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
+        nccl_allreduce_time_scale: 1.0,
+        sequence_parallel: true,
         backends: Default::default(),
     };
     ergo::build_nospec(name.to_string(), &model, parallel, &demand, bridge)
