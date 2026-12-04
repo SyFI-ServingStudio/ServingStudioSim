@@ -48,60 +48,76 @@ if triton is not None:
         QKV, QW, KW, POS, ROPE, OQ, CACHE, SLOTS, QS, KS, M,
         QKV_STRIDE: tl.constexpr, CACHE_BLOCK_STRIDE: tl.constexpr,
         CACHE_HEAD_STRIDE: tl.constexpr, CACHE_TOKEN_STRIDE: tl.constexpr,
-        PAGE_SIZE: tl.constexpr, TOKENS: tl.constexpr, Q_HEADS: tl.constexpr,
+        PAGE_SIZE: tl.constexpr, ROWS: tl.constexpr, Q_HEADS: tl.constexpr, HEADS: tl.constexpr,
         DIM: tl.constexpr, ROPE_DIM: tl.constexpr, EPS: tl.constexpr, FP8_MAX: tl.constexpr,
     ):
-        token = tl.program_id(0).to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
-        head = tl.program_id(1)
-        c = tl.arange(0, DIM)
-        rows = token < M
-        mask = rows[:, None] & (c[None, :] < DIM)
+        # One program = ROWS (token, head) rows of the flattened [M * HEADS, DIM] view.
+        r = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        live = r < M * HEADS
+        token = r // HEADS
+        head = r % HEADS
         is_q = head < Q_HEADS
-        x = tl.load(QKV + token[:, None] * QKV_STRIDE + head * DIM + c[None, :], mask, 0).to(tl.float32)
-        y = x * tl.rsqrt(tl.sum(x * x, 1) / DIM + EPS)[:, None]
-        w = tl.where(is_q, tl.load(QW + c).to(tl.float32), tl.load(KW + c).to(tl.float32))
-        y = y.to(QKV.dtype.element_ty).to(tl.float32) * w[None, :]
+        base = token * QKV_STRIDE + head * DIM
+        c = tl.arange(0, DIM)
+        mask = live[:, None]
+        x = tl.load(QKV + base[:, None] + c[None, :], mask, 0).to(tl.float32)
+        inv = tl.rsqrt(tl.sum(x * x, 1) / DIM + EPS)
+        qw = tl.load(QW + c).to(tl.float32)
+        kw = tl.load(KW + c).to(tl.float32)
+        w = tl.where(is_q[:, None], qw[None, :], kw[None, :])
+        y = (x * inv[:, None]).to(QKV.dtype.element_ty).to(tl.float32) * w
         y = y.to(QKV.dtype.element_ty).to(tl.float32)
-        # NeoX RoPE on the leading ROPE_DIM elements; the rest pass through.
-        half: tl.constexpr = ROPE_DIM // 2
-        in_rope = c < ROPE_DIM
-        partner = tl.where(c < half, c + half, tl.where(in_rope, c - half, c))
-        other = tl.gather(y, tl.broadcast_to(partner[None, :], (TOKENS, DIM)), axis=1)
-        offset = tl.where(in_rope, c % half, 0)
-        pos = tl.load(POS + token, rows, 0).to(tl.int64)
-        rmask = mask & in_rope[None, :]
-        cos = tl.load(ROPE + pos[:, None] * ROPE_DIM + offset[None, :], rmask, 1.0).to(tl.float32)
-        sin = tl.load(ROPE + pos[:, None] * ROPE_DIM + half + offset[None, :], rmask, 0.0).to(tl.float32)
-        rot = tl.where((c >= half)[None, :], other * sin + y * cos, y * cos - other * sin)
-        y = tl.where(in_rope[None, :], rot.to(QKV.dtype.element_ty).to(tl.float32), y)
-        if is_q:
-            qv = tl.minimum(tl.maximum(y / tl.load(QS), -FP8_MAX), FP8_MAX)
-            tl.store(OQ + (token[:, None] * Q_HEADS + head) * DIM + c[None, :], qv.to(OQ.dtype.element_ty), mask)
-        else:
-            h = head - Q_HEADS
-            slot = tl.load(SLOTS + token, rows, -1).to(tl.int64)
-            cmask = mask & (slot[:, None] >= 0)
-            address = (slot[:, None] // PAGE_SIZE * CACHE_BLOCK_STRIDE
-                       + slot[:, None] % PAGE_SIZE * CACHE_TOKEN_STRIDE
-                       + h * CACHE_HEAD_STRIDE + c[None, :])
-            kv = tl.minimum(tl.maximum(y / tl.load(KS), -FP8_MAX), FP8_MAX)
-            tl.store(CACHE + address, kv.to(CACHE.dtype.element_ty), cmask)
+        # NeoX RoPE on the leading ROPE_DIM elements: the two halves are reloaded
+        # (L1/L2 hits) instead of gathered across the row.
+        HALF: tl.constexpr = ROPE_DIM // 2
+        h = tl.arange(0, HALF)
+        x1 = tl.load(QKV + base[:, None] + h[None, :], mask, 0).to(tl.float32)
+        x2 = tl.load(QKV + base[:, None] + HALF + h[None, :], mask, 0).to(tl.float32)
+        w1 = tl.where(is_q[:, None], tl.load(QW + h).to(tl.float32)[None, :], tl.load(KW + h).to(tl.float32)[None, :])
+        w2 = tl.where(is_q[:, None], tl.load(QW + HALF + h).to(tl.float32)[None, :],
+                      tl.load(KW + HALF + h).to(tl.float32)[None, :])
+        y1 = ((x1 * inv[:, None]).to(QKV.dtype.element_ty).to(tl.float32) * w1).to(QKV.dtype.element_ty).to(tl.float32)
+        y2 = ((x2 * inv[:, None]).to(QKV.dtype.element_ty).to(tl.float32) * w2).to(QKV.dtype.element_ty).to(tl.float32)
+        pos = tl.load(POS + token, live, 0).to(tl.int64)
+        cos = tl.load(ROPE + pos[:, None] * ROPE_DIM + h[None, :], mask, 1.0).to(tl.float32)
+        sin = tl.load(ROPE + pos[:, None] * ROPE_DIM + HALF + h[None, :], mask, 0.0).to(tl.float32)
+        r1 = (y1 * cos - y2 * sin).to(QKV.dtype.element_ty).to(tl.float32)
+        r2 = (y2 * cos + y1 * sin).to(QKV.dtype.element_ty).to(tl.float32)
+        scale = tl.where(is_q, tl.load(QS), tl.load(KS))
+        # Destinations: a query row goes to OQ[token, head], the shared vector to its cache slot.
+        slot = tl.load(SLOTS + token, live & ~is_q, -1).to(tl.int64)
+        k_dst = (slot // PAGE_SIZE * CACHE_BLOCK_STRIDE + slot % PAGE_SIZE * CACHE_TOKEN_STRIDE
+                 + (head - Q_HEADS) * CACHE_HEAD_STRIDE)
+        q_dst = (token * Q_HEADS + head) * DIM
+        q_rows = live & is_q
+        k_rows = live & ~is_q & (slot >= 0)
+        tail = c >= ROPE_DIM
+        v = (tl.minimum(tl.maximum(y / scale[:, None], -FP8_MAX), FP8_MAX)).to(OQ.dtype.element_ty)
+        tl.store(OQ + q_dst[:, None] + c[None, :], v, q_rows[:, None] & tail[None, :])
+        tl.store(CACHE + k_dst[:, None] + c[None, :], v.to(CACHE.dtype.element_ty), k_rows[:, None] & tail[None, :])
+        v1 = (tl.minimum(tl.maximum(r1 / scale[:, None], -FP8_MAX), FP8_MAX)).to(OQ.dtype.element_ty)
+        v2 = (tl.minimum(tl.maximum(r2 / scale[:, None], -FP8_MAX), FP8_MAX)).to(OQ.dtype.element_ty)
+        tl.store(OQ + q_dst[:, None] + h[None, :], v1, q_rows[:, None])
+        tl.store(OQ + q_dst[:, None] + HALF + h[None, :], v2, q_rows[:, None])
+        tl.store(CACHE + k_dst[:, None] + h[None, :], v1.to(CACHE.dtype.element_ty), k_rows[:, None])
+        tl.store(CACHE + k_dst[:, None] + HALF + h[None, :], v2.to(CACHE.dtype.element_ty), k_rows[:, None])
 
 
 def qk_norm_partial_rope_fp8_shared_kv(
     qkv, q_weight, k_weight, eps, positions, cos_sin, cache_fp8, slots, q_scale, k_scale,
-    q_heads, kv_heads, head_dim, rope_dim, out_q=None, tokens=4, warps=4,
+    q_heads, kv_heads, head_dim, rope_dim, out_q=None, rows=8, warps=4,
 ):
     """q -> fp8 [M, q_heads, D]; shared vector (normed, partially roped) -> fp8 cache [pages, kv_heads, page, D]."""
     import torch
 
     m = qkv.shape[0]
+    heads = q_heads + kv_heads
     if out_q is None:
         out_q = torch.empty(m, q_heads, head_dim, dtype=torch.float8_e4m3fn, device=qkv.device)
-    _qk_norm_partial_rope_fp8_kernel[(triton.cdiv(m, tokens), q_heads + kv_heads)](
+    _qk_norm_partial_rope_fp8_kernel[(triton.cdiv(m * heads, rows),)](
         qkv, q_weight, k_weight, positions, cos_sin, out_q, cache_fp8, slots, q_scale, k_scale, m,
         qkv.stride(0), cache_fp8.stride(0), cache_fp8.stride(1), cache_fp8.stride(2),
-        cache_fp8.shape[2], tokens, q_heads, head_dim, rope_dim, eps, _FP8_MAX,
+        cache_fp8.shape[2], rows, q_heads, heads, head_dim, rope_dim, eps, _FP8_MAX,
         num_warps=warps, enable_fp_fusion=False,
     )
     return out_q
