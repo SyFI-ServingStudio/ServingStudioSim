@@ -51,6 +51,23 @@ pub enum DpPlacement {
 
 const DP_PLACEMENT_CHOICES: [&str; 2] = ["round-robin", "vllm-least-loaded"];
 
+/// How `prefill_schedule_interval` throttles prefill. `vllm` is vLLM's
+/// `--prefill-schedule-interval`: prefill only on every Nth executed step, the
+/// throttle lifted while the last prefill-bearing step left requests waiting.
+/// `sglang` is SGLang's `--prefill-decode-interval` (`Scheduler.
+/// _should_defer_prefill` / `_arm_prefill_decode_interval`): every batch that
+/// runs prefill arms N decode-only rounds that follow it, waiting requests or
+/// not; a round with nothing decoding disarms it and admits prefill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrefillScheduleMode {
+    #[default]
+    Vllm,
+    Sglang,
+}
+
+const PREFILL_SCHEDULE_MODE_CHOICES: [&str; 2] = ["vllm", "sglang"];
+
 /// Back-pass batching on a bounded-replay arch; see
 /// [`crate::worker::shared::back_stash`]. `off` is the ordinary forward.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1180,6 +1197,12 @@ pub enum IterWorkerSel {
         #[serde(default = "default_prefill_schedule_interval")]
         #[param(default = 1)]
         prefill_schedule_interval: u32,
+        /// Whose rule the interval follows: `vllm` (every Nth step) or
+        /// `sglang` (N decode-only rounds after each prefill batch). See
+        /// [`PrefillScheduleMode`].
+        #[serde(default)]
+        #[param(string, default = "vllm", choices = PREFILL_SCHEDULE_MODE_CHOICES)]
+        prefill_schedule_mode: PrefillScheduleMode,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]
@@ -1318,6 +1341,12 @@ pub enum IterWorkerSel {
         #[serde(default = "default_prefill_schedule_interval")]
         #[param(default = 1)]
         prefill_schedule_interval: u32,
+        /// Whose rule the interval follows: `vllm` (every Nth step) or
+        /// `sglang` (N decode-only rounds after each prefill batch). See
+        /// [`PrefillScheduleMode`].
+        #[serde(default)]
+        #[param(string, default = "vllm", choices = PREFILL_SCHEDULE_MODE_CHOICES)]
+        prefill_schedule_mode: PrefillScheduleMode,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]

@@ -120,7 +120,8 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
     }
-    .with_prefill_schedule_interval(config.prefill_schedule_interval);
+    .with_prefill_schedule_interval(config.prefill_schedule_interval)
+    .with_prefill_schedule_mode(config.prefill_schedule_mode);
 
     IterBatchWorker::from_components(
         essentials.context,

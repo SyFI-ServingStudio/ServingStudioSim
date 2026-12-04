@@ -5189,6 +5189,7 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         fused_rs_min_rows,
         residual,
         nccl_allreduce_time_scale,
+        prefill_attn_time_scale,
         routing,
         routing_seed,
         expert_popularity_file,
@@ -5249,6 +5250,11 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         nccl_allreduce_time_scale: {
             let x = nccl_allreduce_time_scale.unwrap_or(1.0);
             anyhow::ensure!(x > 0.0 && x.is_finite(), "nccl_allreduce_time_scale must be > 0, got {x}");
+            x as f32
+        },
+        prefill_attn_time_scale: {
+            let x = prefill_attn_time_scale.unwrap_or(1.0);
+            anyhow::ensure!(x > 0.0 && x.is_finite(), "prefill_attn_time_scale must be > 0, got {x}");
             x as f32
         },
         backends: Default::default(),
@@ -5320,6 +5326,7 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe(
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
         nccl_allreduce_time_scale: 1.0,
+        prefill_attn_time_scale: 1.0,
         sequence_parallel: true,
         backends: Default::default(),
     };

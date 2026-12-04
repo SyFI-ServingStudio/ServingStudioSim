@@ -692,6 +692,7 @@ pub fn build(
         kv_block_size: KV_BLOCK_TOKENS,
         max_total_tokens: max_tokens,
         sequence_parallel: true,
+        prefill_attn_time_scale: 1.0,
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
         gemm_backends: b.bf16_gemm.clone(),

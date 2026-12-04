@@ -673,6 +673,9 @@ pub struct WorkerConfig {
     /// `--prefill-schedule-interval`); 1 runs it on every step. Only the
     /// chunked-prefill and speculative recipes read it.
     pub prefill_schedule_interval: u32,
+    /// Whose rule `prefill_schedule_interval` follows (vLLM's step cadence or
+    /// SGLang's decode rounds after each prefill batch).
+    pub prefill_schedule_mode: crate::worker::config::PrefillScheduleMode,
 }
 
 impl Default for WorkerConfig {
@@ -722,6 +725,7 @@ impl Default for WorkerConfig {
             speculative_acceptance_seed: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
             prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
         }
     }
 }

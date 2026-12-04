@@ -173,16 +173,18 @@ impl Deployment for UnifiedDeployment {
             prefix_cache_max_gpu_memory_gb,
             attn_gpu_memory_gb,
         )?;
-        let prefill_schedule_interval = match &g.worker {
+        let (prefill_schedule_interval, prefill_schedule_mode) = match &g.worker {
             IterWorkerSel::ChunkedPrefill {
                 prefill_schedule_interval,
+                prefill_schedule_mode,
                 ..
             }
             | IterWorkerSel::Speculative {
                 prefill_schedule_interval,
+                prefill_schedule_mode,
                 ..
-            } => *prefill_schedule_interval,
-            _ => 1,
+            } => (*prefill_schedule_interval, *prefill_schedule_mode),
+            _ => (1, crate::worker::config::PrefillScheduleMode::Vllm),
         };
         if prefill_schedule_interval == 0 {
             bail!("unified: worker.prefill_schedule_interval must be at least 1");
@@ -210,6 +212,7 @@ impl Deployment for UnifiedDeployment {
                 _ => DpPlacement::RoundRobin,
             },
             prefill_schedule_interval,
+            prefill_schedule_mode,
             back_batching: match &g.worker {
                 IterWorkerSel::ChunkedPrefill {
                     back_flush,
@@ -1577,6 +1580,7 @@ mod tests {
             batch_policy: BatchPolicy::Mix,
             kv_admission: crate::worker::config::KvAdmissionSpec::default(),
             prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             dp_placement: DpPlacement::RoundRobin,
@@ -1767,6 +1771,7 @@ pools:
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
             prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             kv_accounting: Default::default(),

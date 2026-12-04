@@ -327,6 +327,8 @@ pub struct ErgoParallel {
     pub sequence_parallel: bool,
     /// Scale on large-message NCCL all-reduces (see the arch config field).
     pub nccl_allreduce_time_scale: f32,
+    /// Scale on the prefill-attention kernel (see the arch config field).
+    pub prefill_attn_time_scale: f32,
     pub backends: ErgoBackends,
 }
 
@@ -1296,6 +1298,7 @@ fn build_inner(
         kv_block_size: KV_BLOCK_TOKENS,
         max_total_tokens: max_total,
         sequence_parallel: parallel.sequence_parallel,
+        prefill_attn_time_scale: parallel.prefill_attn_time_scale,
         fused_ag_min_rows: parallel.fused_ag_min_rows,
         fused_rs_min_rows: parallel.fused_rs_min_rows,
         gemm_backends: b.bf16_gemm.clone(),
@@ -2203,6 +2206,7 @@ mod tests {
             fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
             sequence_parallel: true,
             nccl_allreduce_time_scale: 1.0,
+            prefill_attn_time_scale: 1.0,
             backends: ErgoBackends::default(),
         };
         let routing = RoutingDistribution::uniform(m.num_experts);
@@ -2343,6 +2347,7 @@ mod tests {
                 fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
                 sequence_parallel: true,
                 nccl_allreduce_time_scale: 1.0,
+            prefill_attn_time_scale: 1.0,
                 backends: ErgoBackends::default(),
             };
             let model = build(
@@ -2440,6 +2445,7 @@ mod tests {
                 fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
                 sequence_parallel: true,
                 nccl_allreduce_time_scale: 1.0,
+            prefill_attn_time_scale: 1.0,
                 backends: ErgoBackends::default(),
             };
             let model = build_nospec(
@@ -2679,6 +2685,7 @@ mod tests {
             fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
             sequence_parallel: true,
             nccl_allreduce_time_scale: 1.0,
+            prefill_attn_time_scale: 1.0,
             backends: ErgoBackends::default(),
         };
         let model = build(

@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use crate::common::{RequestId, SessionInput, Time, UnifiedStage};
 use crate::worker::config::{
     BatchPolicy, BoundedFutureKvAdmissionConfig, DecodeRetractionPolicy, KvAdmissionConfig,
+    PrefillScheduleMode,
 };
 use crate::worker::kv::{ChunkedPrefillKv, ResolvedPrefillContext, TieredPrefixKv};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
@@ -133,6 +134,11 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     /// Steps that ran a batch: the engine's `num_executed_steps`, shared by
     /// every partition as the DP engine core shares its step counter.
     executed_steps: u64,
+    /// Whose rule the interval follows; see [`PrefillScheduleMode`].
+    prefill_schedule_mode: PrefillScheduleMode,
+    /// SGLang mode: decode-only rounds still owed by the last prefill batch
+    /// (`Scheduler._prefill_decode_interval_remaining`).
+    decode_rounds_owed: u64,
     /// Per partition: requests were still waiting after its last step that
     /// ran prefill, which lifts the throttle (vLLM `prefill_capacity_bound`).
     prefill_capacity_bound: Vec<bool>,
@@ -241,6 +247,8 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             back: None,
             prefill_schedule_interval: 1,
             executed_steps: 0,
+            prefill_schedule_mode: PrefillScheduleMode::Vllm,
+            decode_rounds_owed: 0,
             prefill_capacity_bound: Vec::new(),
         }
     }
@@ -255,6 +263,14 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
     pub(crate) fn with_prefill_schedule_interval(mut self, interval: u32) -> Self {
         assert!(interval > 0, "prefill_schedule_interval must be positive");
         self.prefill_schedule_interval = u64::from(interval);
+        self
+    }
+
+    /// Follow `mode`'s rule for the interval. In [`PrefillScheduleMode::Sglang`]
+    /// the interval counts decode-only rounds after each prefill batch, as
+    /// SGLang's `--prefill-decode-interval`; a backlog does not lift it.
+    pub(crate) fn with_prefill_schedule_mode(mut self, mode: PrefillScheduleMode) -> Self {
+        self.prefill_schedule_mode = mode;
         self
     }
 
@@ -1090,12 +1106,27 @@ where
         // Started prompts keep partition-local priority, in start order, until
         // their prompt is complete unless the started order is shortest-remaining,
         // matching one EngineCore scheduler queue per DP partition.
-        let throttled = self.prefill_schedule_interval > 1
-            && self.executed_steps % self.prefill_schedule_interval != 0;
+        let sglang = self.prefill_schedule_mode == PrefillScheduleMode::Sglang;
+        let throttled = if sglang {
+            // `_should_defer_prefill`: nothing owed, or nothing decoding (no
+            // decode to protect), admits prefill and clears the debt.
+            if self.decode_rounds_owed == 0 {
+                false
+            } else if !(0..num_partitions as u16).any(|p| kv_store.has_live_decode(p)) {
+                self.decode_rounds_owed = 0;
+                false
+            } else {
+                self.decode_rounds_owed -= 1;
+                true
+            }
+        } else {
+            self.prefill_schedule_interval > 1
+                && self.executed_steps % self.prefill_schedule_interval != 0
+        };
         self.prefill_capacity_bound.resize(num_partitions, false);
         for (partition, budget) in remaining_budgets.into_iter().enumerate() {
             if throttled
-                && !self.prefill_capacity_bound[partition]
+                && (sglang || !self.prefill_capacity_bound[partition])
                 && kv_store.has_live_decode(partition as u16)
             {
                 continue;
@@ -1125,6 +1156,12 @@ where
             if !mixes_prefill_with_decode && partition_has_prefill {
                 batch_plan.set_partition_runs_decode(partition, false);
             }
+        }
+
+        // `_arm_prefill_decode_interval`: a batch that runs prefill owes the
+        // next `interval` rounds to decode.
+        if sglang && had_prefill {
+            self.decode_rounds_owed = self.prefill_schedule_interval;
         }
 
         let had_decode = match bounded_config {
