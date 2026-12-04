@@ -349,6 +349,19 @@ def test_buckets_from_metrics_bins_by_output_position(tmp_path):
     assert [hi for _lo, hi, _p in buckets] == [128, None]
 
 
+def test_counters_from_metrics_count_drafts_that_accept_past_each_position(tmp_path):
+    lines = [
+        {"decode_request_progress": [{"accepted_draft_tokens": 0}, {"accepted_draft_tokens": 3}]},
+        {"decode_request_progress": [{"accepted_draft_tokens": 9}, {"request_id": "no count"}]},
+    ]
+    path = tmp_path / "metrics.jsonl"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    counters = calibration.counters_from_metrics(path, 4)
+    # drafts accepting 0, 3 and 9 (capped at 4): more than k for k = 0..3 -> 2, 2, 2, 1
+    assert counters == {"num_drafts": 3, "accepted_tokens_per_position": {"0": 2, "1": 2, "2": 2, "3": 1}}
+    assert calibration.acceptance_chain(counters) == [0.666667, 1.0, 1.0, 0.5]
+
+
 def test_per_request_chains_reproduce_each_requests_own_acceptance(tmp_path):
     def step(request, accepted):
         return {"request_id": request, "accepted_draft_tokens": accepted, "output_tokens_before": 1}

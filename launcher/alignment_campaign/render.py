@@ -19,6 +19,7 @@ copy of; configs are built as dicts and dumped, so a malformed nesting is a
 | `server.gpu_memory_utilization`      | case (it decides KV capacity)           |
 | `server.extra_args`                  | variant + `--max-model-len` from case   |
 | `--speculative-config` `model`       | host `checkpoints[variant.draft_checkpoint]` |
+| SGLang `--speculative-draft-model-path` | the same, appended                    |
 | `arch.max_model_len`                 | case                                    |
 | `worker.attn_gpu_memory_gb`          | case (calibrated; a `from_capture` one  |
 |                                      | is read from the case's workload pass,  |
@@ -263,10 +264,12 @@ def _tracked_trace_text(
 # ── config bodies ────────────────────────────────────────────────────────────
 
 SPECULATIVE_CONFIG_FLAG = "--speculative-config"
+SGLANG_DRAFT_MODEL_FLAG = "--speculative-draft-model-path"
 
 
 def _with_draft_checkpoint(variant: Variant, host: HostProfile, args: list[str]) -> list[str]:
-    """Point the variant's `--speculative-config` at its proposer checkpoint.
+    """Point the variant's `--speculative-config` (SGLang: `--speculative-draft-model-path`)
+    at its proposer checkpoint.
 
     The pack names the proposer by host checkpoint key, never by path, and the
     config it writes must leave `model` to this function -- a path there would
@@ -275,6 +278,19 @@ def _with_draft_checkpoint(variant: Variant, host: HostProfile, args: list[str])
     if variant.draft_checkpoint is None:
         return args
     where = f"variants.{variant.name}"
+    if variant.engine == "sglang":
+        # SGLang names the proposer with its own flag, which rendering appends.
+        if any(
+            argument.partition("=")[0].replace("_", "-") == SGLANG_DRAFT_MODEL_FLAG
+            for argument in args
+        ):
+            raise PackError(
+                f"{where}.server.extra_args must not set {SGLANG_DRAFT_MODEL_FLAG} when "
+                f"draft_checkpoint is set; rendering supplies the path"
+            )
+        # Before the context limit, which stays the last pair (`check`).
+        draft = [SGLANG_DRAFT_MODEL_FLAG, host.checkpoint_path(variant.draft_checkpoint)]
+        return [*args[:-2], *draft, *args[-2:]]
     positions = [
         index
         for index, argument in enumerate(args)

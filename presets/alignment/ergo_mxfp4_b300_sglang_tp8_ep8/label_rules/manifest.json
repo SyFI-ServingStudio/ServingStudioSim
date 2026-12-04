@@ -1,0 +1,7 @@
+{
+  "schema_version": 2,
+  "rule_files": [
+    "rules.json"
+  ],
+  "note": "Amazon Ergo MXFP4 + DSpark under SGLang (TP8 attention / MegaMoE EP8, B300) alignment label rules mapped to the CostTree slots of ergo_sglang_mxfp4_tp_attn_ep_moe_dspark; 98.9% of the diverse_100 capture's forward kernel time is mapped."
+}

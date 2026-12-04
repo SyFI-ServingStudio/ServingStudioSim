@@ -89,6 +89,32 @@ def acceptance_chain(metrics: dict[str, Any]) -> list[float]:
     return [round(value, 6) for value in chain]
 
 
+def counters_from_metrics(path: Path, K: int) -> dict[str, Any]:
+    """vLLM-style spec-decode counters from one metrics JSONL's verify rounds.
+
+    Every `decode_request_progress` row with `accepted_draft_tokens` is one
+    draft; position `k` counts the drafts that accepted more than `k` tokens
+    (accepted counts above `K` count as `K`), as vLLM's
+    `accepted_tokens_per_position` does.
+    """
+    drafts = 0
+    accepted = [0] * K
+    for line in open(path):
+        for p in json.loads(line).get("decode_request_progress") or ():
+            a = p.get("accepted_draft_tokens")
+            if a is None:
+                continue
+            drafts += 1
+            for position in range(min(int(a), K)):
+                accepted[position] += 1
+    if not drafts:
+        raise CalibrationError(f"{path.name} has no decode_request_progress rows with accepted_draft_tokens")
+    return {
+        "num_drafts": drafts,
+        "accepted_tokens_per_position": {str(k): n for k, n in enumerate(accepted)},
+    }
+
+
 #: Lower bounds of the `output_tokens_before` buckets, and the fewest verify
 #: rounds a bucket may hold before it merges into the previous one.
 EDGES = (1, 32, 128, 512, 1024, 2048, 4096, 8192)
@@ -266,8 +292,20 @@ def resolve(pack: Pack, case: Case, case_dir: Path) -> dict[str, dict[str, Any]]
 
     resolved: dict[str, dict[str, Any]] = {}
     if "speculative_acceptance" in fields:
-        source = _artifact(directory, result, "spec_decode_metrics_json")
-        metrics = json.loads(source.read_text())
+        if result.get("spec_decode_metrics_json") is None and engine == "sglang":
+            # SGLang's DSpark exposes no spec-decode counters to snapshot; its
+            # per-round records give the same counts.
+            depth = pack.variant_of(case).arch.get("draft_tokens")
+            if not isinstance(depth, int) or depth < 1:
+                raise CalibrationError(
+                    f"speculative_acceptance: from_capture needs the variant's "
+                    f"arch.draft_tokens (got {depth!r})"
+                )
+            source = _artifact(directory, result, "metrics_jsonl")
+            metrics = counters_from_metrics(source, depth)
+        else:
+            source = _artifact(directory, result, "spec_decode_metrics_json")
+            metrics = json.loads(source.read_text())
         resolved["speculative_acceptance"] = {
             "value": acceptance_chain(metrics),
             "source": str(source.relative_to(case_dir)),
