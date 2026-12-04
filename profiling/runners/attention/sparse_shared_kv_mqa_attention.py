@@ -60,6 +60,10 @@ def _profile(
             from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 
             launch = make_launch(args, block_size)
+        elif backend == "trtllm_selected_pages":
+            from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
+
+            launch = make_launch(args, block_size)
         elif backend == "split_decode":
             from profiling.runners.attention.sparse_shared_kv_decode import make_launch
 
@@ -108,3 +112,7 @@ def profile_tilelang(**kwargs):
 
 def profile_split_decode(**kwargs):
     return _profile("split_decode", **kwargs)
+
+
+def profile_trtllm_selected_pages(**kwargs):
+    return _profile("trtllm_selected_pages", **kwargs)
