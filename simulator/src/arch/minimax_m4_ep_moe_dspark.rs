@@ -1,0 +1,1416 @@
+//! MiniMax-M4 (speculative: no checkpoint, no framework implementation; the
+//! tech report is the only source, see `model/config/minimax_m4.README.md`)
+//! on one 8-GPU NVLink node verifying its DSpark block proposer, as a
+//! well-configured engine would run it (best available kernels, user rule):
+//!
+//! - `minimax_m4_tp_attn_ep_moe_dspark`: TP8 attention + dense FFN with a
+//!   sequence-parallel residual (all-gather before, reduce-scatter after
+//!   each TP section), MegaMoE EP8 on each rank's residual shard;
+//! - `minimax_m4_dp_attn_ep_moe_dspark`: DP8 attention + dense FFN (each
+//!   rank its own requests, all 128 heads), MegaMoE EP8 on each rank's batch.
+//!
+//! Both are this one model at `tp_size x dp_size = 8` (the selectors fix the
+//! split); the DP arch is the TP graph at `tp_size = 1` fanned out over 8
+//! attention DP groups, exactly as Ergo's TP x DP arch does.
+//!
+//! ```text
+//! prologue        embed_lookup (BF16, vocab-parallel), [tp>1] embed_rs
+//! layer_0         MSA2 attention (+ the step's paged-logits schedule) + dense FFN
+//! dense_layers    MSA2 attention + SwiGLU FP8 dense FFN            (x3)
+//! moe_layers      MSA2 attention + routed/shared MoE over EP        (x64):
+//!                 `moe_path = ag_rs` (default) gate + MXFP8 all-gather + TRT-LLM
+//!                 MXFP4 MoE + reduce-scatter + FP8 shared expert; `mega_moe`
+//!                 gate + DeepGEMM MegaMoE (cannot instantiate intermediate 5120
+//!                 today: its readiness mask holds 64 L1 N blocks)
+//! aux_gather      [tp>1] row_all_gather of the 5 DSpark target layers
+//! epilogue        final_norm, [tp>1] final_ag, lm_head, batch-sharded sampling
+//! draft           DSpark: fc, 5 SWA-32768 BF16 layers, lm_head, 8 Markov steps
+//!                 (Ergo's draft stage, `ergo_vllm_mxfp4_tp_attn_ep_moe_dspark`)
+//! ```
+
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+
+use crate::arch::contract::{split_short_appends, SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
+    graph_padded, DraftStage, DraftStep, ErgoBackends, ErgoDsparkCfg, ErgoParallel,
+};
+use crate::arch::kv_layout::{
+    ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
+};
+use crate::common::Fabric;
+use crate::op::Op;
+use crate::timing::bridge::DType;
+use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::expert_placement::SlotPlacement;
+use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
+use crate::timing::kernels::{
+    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpReduceScatterKernel,
+    MoeEpReduceScatterKernelConfig, ResidualRmsNormKernel, ResidualRmsNormKernelConfig,
+    ResidualRmsNormKernelInput, RowAllGatherKernel, RowAllGatherKernelConfig, SingleGemmKernel,
+    SingleGemmKernelConfig, SingleGemmKernelInput,
+};
+use crate::timing::result::Probe;
+use crate::timing::{
+    BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
+    LeafMetrics, PerfApiBridge, SlotInput,
+};
+use crate::worklet::minimax_m4_ag_moe_ep::{
+    MinimaxM4AgMoeEpWorklet, MinimaxM4AgMoeEpWorkletConfig, MinimaxM4AgMoeEpWorkletInput,
+};
+use crate::worklet::minimax_m4_attn_tp::{
+    index_key_bytes, MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig,
+    MinimaxM4AttnTpWorkletInput,
+};
+use crate::worklet::minimax_m4_dense_mlp_tp::{
+    MinimaxM4DenseMlpTpWorklet, MinimaxM4DenseMlpTpWorkletConfig, MinimaxM4DenseMlpTpWorkletInput,
+};
+use crate::worklet::minimax_m4_mega_moe_ep::{
+    MinimaxM4MegaMoeEpWorklet, MinimaxM4MegaMoeEpWorkletConfig, MinimaxM4MegaMoeEpWorkletInput,
+};
+
+const ARCH_KIND: &str = "minimax_m4_ep_moe_dspark";
+
+/// KV page in tokens: one MSA2 selection block (report §3.1, "KV block size").
+pub const KV_BLOCK_TOKENS: u32 = 16;
+
+/// Compressed index keys per index-cache page (256 tokens): a page size the
+/// DeepGEMM SM100 paged logits kernel takes (32/64/128 keys).
+pub const INDEX_PAGE_KEYS: u32 = 64;
+
+fn fit_failed(reason: impl Into<String>) -> BuildError {
+    BuildError::FitFailed {
+        kind: ARCH_KIND,
+        reason: reason.into(),
+    }
+}
+
+fn u_field(obj: &Value, key: &str) -> Result<u32> {
+    let v = obj
+        .get(key)
+        .and_then(Value::as_u64)
+        .with_context(|| format!("missing integer field `{key}`"))?;
+    u32::try_from(v).with_context(|| format!("field `{key}` = {v} overflows u32"))
+}
+
+// ---------------------------------------------------------------------------
+// Model config
+
+#[derive(Clone, Debug)]
+pub struct MinimaxM4ModelCfg {
+    pub hidden_size: u32,
+    pub num_hidden_layers: u32,
+    pub first_k_dense_replace: u32,
+    pub intermediate_size: u32,
+    pub num_attention_heads: u32,
+    pub num_key_value_heads: u32,
+    pub head_dim: u32,
+    pub qk_rope_head_dim: u32,
+    pub v_head_dim: u32,
+    pub sparse_block_size: u32,
+    pub sparse_topk_blocks: u32,
+    pub index_n_heads: u32,
+    pub index_head_dim: u32,
+    pub index_rope_head_dim: u32,
+    pub index_compress_ratio: u32,
+    pub n_routed_experts: u32,
+    pub num_experts_per_tok: u32,
+    pub n_shared_experts: u32,
+    pub moe_intermediate_size: u32,
+    pub scoring_func: String,
+    pub vocab_size: u32,
+}
+
+impl MinimaxM4ModelCfg {
+    pub fn from_json(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading MiniMax-M4 config {}", path.display()))?;
+        let root: Value = serde_json::from_str(&text)
+            .with_context(|| format!("parsing MiniMax-M4 config {}", path.display()))?;
+        let cfg = Self {
+            hidden_size: u_field(&root, "hidden_size")?,
+            num_hidden_layers: u_field(&root, "num_hidden_layers")?,
+            first_k_dense_replace: u_field(&root, "first_k_dense_replace")?,
+            intermediate_size: u_field(&root, "intermediate_size")?,
+            num_attention_heads: u_field(&root, "num_attention_heads")?,
+            num_key_value_heads: u_field(&root, "num_key_value_heads")?,
+            head_dim: u_field(&root, "head_dim")?,
+            qk_rope_head_dim: u_field(&root, "qk_rope_head_dim")?,
+            v_head_dim: u_field(&root, "v_head_dim")?,
+            sparse_block_size: u_field(&root, "sparse_block_size")?,
+            sparse_topk_blocks: u_field(&root, "sparse_topk_blocks")?,
+            index_n_heads: u_field(&root, "index_n_heads")?,
+            index_head_dim: u_field(&root, "index_head_dim")?,
+            index_rope_head_dim: u_field(&root, "index_rope_head_dim")?,
+            index_compress_ratio: u_field(&root, "index_compress_ratio")?,
+            n_routed_experts: u_field(&root, "n_routed_experts")?,
+            num_experts_per_tok: u_field(&root, "num_experts_per_tok")?,
+            n_shared_experts: u_field(&root, "n_shared_experts")?,
+            moe_intermediate_size: u_field(&root, "moe_intermediate_size")?,
+            scoring_func: root
+                .get("scoring_func")
+                .and_then(Value::as_str)
+                .context("missing string field `scoring_func`")?
+                .to_string(),
+            vocab_size: u_field(&root, "vocab_size")?,
+        };
+        ensure!(
+            cfg.num_key_value_heads == 1,
+            "MSA2 caches one shared KV vector per token (num_key_value_heads 1), got {}",
+            cfg.num_key_value_heads
+        );
+        ensure!(
+            cfg.v_head_dim + cfg.qk_rope_head_dim == cfg.head_dim,
+            "V is the nope slice of the cached vector: v_head_dim {} + rope {} != head_dim {}",
+            cfg.v_head_dim,
+            cfg.qk_rope_head_dim,
+            cfg.head_dim
+        );
+        ensure!(
+            cfg.first_k_dense_replace < cfg.num_hidden_layers,
+            "first_k_dense_replace {} must leave MoE layers",
+            cfg.first_k_dense_replace
+        );
+        Ok(cfg)
+    }
+
+    pub fn num_dense_layers(&self) -> u32 {
+        self.first_k_dense_replace
+    }
+
+    pub fn num_moe_layers(&self) -> u32 {
+        self.num_hidden_layers - self.first_k_dense_replace
+    }
+
+    fn attn_params_per_layer(&self) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let q = u64::from(self.num_attention_heads) * u64::from(self.head_dim);
+        let kv = u64::from(self.head_dim);
+        let o = u64::from(self.num_attention_heads) * u64::from(self.v_head_dim);
+        let index = (u64::from(self.index_n_heads) + 1) * u64::from(self.index_head_dim);
+        (q + kv + o + index) * h
+    }
+
+    fn expert_params(&self) -> u64 {
+        3 * u64::from(self.moe_intermediate_size) * u64::from(self.hidden_size)
+    }
+
+    /// Total parameters (embedding and LM head included).
+    pub fn total_params(&self) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let layers = u64::from(self.num_hidden_layers);
+        let dense = u64::from(self.num_dense_layers()) * 3 * u64::from(self.intermediate_size) * h;
+        let moe = u64::from(self.num_moe_layers())
+            * (u64::from(self.n_routed_experts + self.n_shared_experts) * self.expert_params()
+                + u64::from(self.n_routed_experts) * h);
+        let embed_head = 2 * u64::from(self.vocab_size) * h;
+        layers * self.attn_params_per_layer() + dense + moe + embed_head
+    }
+
+    /// Parameters a token activates, embedding and LM head excluded.
+    pub fn active_params(&self) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let layers = u64::from(self.num_hidden_layers);
+        let dense = u64::from(self.num_dense_layers()) * 3 * u64::from(self.intermediate_size) * h;
+        let moe = u64::from(self.num_moe_layers())
+            * (u64::from(self.num_experts_per_tok + self.n_shared_experts) * self.expert_params()
+                + u64::from(self.n_routed_experts) * h);
+        layers * self.attn_params_per_layer() + dense + moe
+    }
+
+    /// Resident target weight bytes per GPU under attention/dense TP `tp` and
+    /// expert EP `ep`: BF16 embedding and LM head (vocab-parallel over TP),
+    /// FP8 attention, indexer, dense FFN and shared expert, MXFP4 routed
+    /// experts (17/32 B per element: E2M1 + a UE8M0 scale per 32), BF16 router.
+    pub fn per_gpu_weight_bytes(&self, tp: u32, ep: u32) -> u64 {
+        let h = u64::from(self.hidden_size);
+        let tp64 = u64::from(tp);
+        let embed_head = 2 * (u64::from(self.vocab_size) / tp64) * h * 2;
+        let heads = u64::from(self.num_attention_heads) / tp64;
+        let attn = u64::from(self.num_hidden_layers)
+            * (heads * u64::from(self.head_dim)
+                + u64::from(self.head_dim)
+                + heads * u64::from(self.v_head_dim)
+                + (u64::from(self.index_n_heads) + 1) * u64::from(self.index_head_dim))
+            * h;
+        let dense = u64::from(self.num_dense_layers())
+            * 3
+            * (u64::from(self.intermediate_size) / tp64)
+            * h;
+        let local_experts = u64::from(self.n_routed_experts / ep);
+        let moe = u64::from(self.num_moe_layers())
+            * (local_experts * self.expert_params() * 17 / 32
+                + u64::from(self.n_shared_experts) * self.expert_params()
+                + u64::from(self.n_routed_experts) * h * 2);
+        embed_head + attn + dense + moe
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backends & Parallelism
+
+#[derive(Clone, Debug)]
+pub struct MinimaxM4Backends {
+    pub fp8_gemm: Vec<&'static str>,
+    pub bf16_gemm: Vec<&'static str>,
+    pub elementwise: Vec<&'static str>,
+    pub norm: Vec<&'static str>,
+    pub act: Vec<&'static str>,
+    pub sp_collective: Vec<&'static str>,
+    pub mega_gate: Vec<&'static str>,
+    pub mega_moe: Vec<&'static str>,
+    /// `ag_rs` path: EP all-gather / reduce-scatter and the fused experts.
+    pub ep_dispatch: Vec<&'static str>,
+    pub ep_combine: Vec<&'static str>,
+    pub fused_moe: Vec<&'static str>,
+    /// MSA2 attention, decode/verify launch: Gluon split decode or Triton,
+    /// the faster per point.
+    pub sparse_attn_decode: Vec<&'static str>,
+    /// MSA2 attention, prefill chunk launch: Triton, TRT-LLM-gen over remapped
+    /// selected pages, or the native SM100 UMMA kernel, the faster per point.
+    pub sparse_attn_prefill: Vec<&'static str>,
+    /// MSA2 QK glue (`qk_norm_rope_fp8_kv_write`, shared-vector variant).
+    pub qk_glue: Vec<&'static str>,
+    /// `CompressedBlockIndexerOp` backends (see its config).
+    pub indexer_kv: Vec<&'static str>,
+    pub indexer_logits: Vec<&'static str>,
+    pub indexer_decode_logits: Vec<&'static str>,
+    pub indexer_block_max: Vec<&'static str>,
+    pub indexer_topk: Vec<&'static str>,
+    pub indexer_elementwise: Vec<&'static str>,
+    pub fused_ag_gemm: Vec<&'static str>,
+    pub cute_gemm_rs: Vec<&'static str>,
+}
+
+impl Default for MinimaxM4Backends {
+    fn default() -> Self {
+        Self {
+            fp8_gemm: vec!["deepgemm"],
+            bf16_gemm: vec!["torch_linear_vllm"],
+            elementwise: vec!["triton_vllm"],
+            norm: vec!["vllm_cuda"],
+            act: vec!["vllm_cuda"],
+            sp_collective: vec!["mnnvl_lamport"],
+            mega_gate: vec!["deepgemm_sm100"],
+            mega_moe: vec!["deepgemm_sm100"],
+            // The MNNVL Lamport quantized gather takes NVFP4 only (B200 fill).
+            ep_dispatch: vec!["vllm_pynccl"],
+            ep_combine: vec!["mnnvl_lamport"],
+            fused_moe: vec!["flashinfer_trtllm_sm100_mxfp4"],
+            sparse_attn_decode: vec!["split_decode", "triton"],
+            sparse_attn_prefill: vec!["triton", "trtllm_selected_pages", "sm100_paged_umma"],
+            qk_glue: vec!["triton_shared_kv"],
+            indexer_kv: vec!["tilelang"],
+            indexer_logits: vec!["deepgemm_sm100"],
+            indexer_decode_logits: vec!["deepgemm_fp4"],
+            indexer_block_max: vec!["tilelang"],
+            indexer_topk: vec!["deep_select"],
+            indexer_elementwise: vec!["triton"],
+            fused_ag_gemm: vec!["vllm_symm_mem"],
+            cute_gemm_rs: vec!["vllm_cutedsl"],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MinimaxM4Parallel {
+    pub tp_size: u16,
+    pub dp_size: u16,
+    pub gpu_name: String,
+    pub max_model_len: u32,
+    pub max_batch_tokens: u32,
+    pub cudagraph_capture_sizes: Vec<u32>,
+    pub draft_tokens: u32,
+    /// Padded rows from which TP sections use the fused BF16 all-gather +
+    /// GEMM / GEMM + reduce-scatter instead of the FP8 GEMM paths.
+    pub fused_ag_min_rows: u32,
+    pub fused_rs_min_rows: u32,
+    pub moe_path: MoePath,
+    pub backends: MinimaxM4Backends,
+}
+
+/// How the routed experts reach the EP group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoePath {
+    /// Gate, MXFP8 all-gather, TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8
+    /// shared expert (`MinimaxM4AgMoeEpWorklet`).
+    AgRs,
+    /// Gate + DeepGEMM MegaMoE with the shared expert fused
+    /// (`MinimaxM4MegaMoeEpWorklet`).
+    MegaMoe,
+}
+
+impl MoePath {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "ag_rs" => Ok(Self::AgRs),
+            "mega_moe" => Ok(Self::MegaMoe),
+            other => anyhow::bail!("moe_path must be ag_rs or mega_moe, got {other:?}"),
+        }
+    }
+}
+
+impl MinimaxM4Parallel {
+    pub fn ep_size(&self) -> u16 {
+        self.tp_size * self.dp_size
+    }
+
+    pub fn max_step_rows(&self) -> u32 {
+        self.cudagraph_capture_sizes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.max_batch_tokens)
+            .max(self.max_batch_tokens)
+    }
+
+    /// The Ergo parallel record the shared DSpark draft stage reads (TP,
+    /// GPU, step rows, draft tokens and the Ergo draft kernels).
+    fn draft_parallel(&self) -> ErgoParallel {
+        ErgoParallel {
+            tp_size: self.tp_size,
+            dp_size: self.dp_size,
+            gpu_name: self.gpu_name.clone(),
+            ep_fabric: Fabric::Nvlink,
+            max_model_len: self.max_model_len,
+            max_batch_tokens: self.max_batch_tokens,
+            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
+            draft_tokens: self.draft_tokens,
+            fused_ag_min_rows: u32::MAX,
+            fused_rs_min_rows: u32::MAX,
+            backends: ErgoBackends {
+                bf16_gemm: self.backends.bf16_gemm.clone(),
+                elementwise: self.backends.elementwise.clone(),
+                rms_norm: self.backends.norm.clone(),
+                act: self.backends.act.clone(),
+                ..ErgoBackends::default()
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KV cache layout
+
+/// Every part the model holds, per one copy, placed on the `tp` attention
+/// shards of a DP group:
+/// - `msa2_kv`: one 256-d FP8 E4M3 vector per token per layer (K = it, V =
+///   its nope slice; no block scale), replicated on every TP rank (one KV head);
+/// - `msa2_index`: one compressed index key per 4 tokens per layer, 128 FP4
+///   values + UE8M0 scales per 32 (ASSUMED MX layout), replicated;
+/// - not listed: the 4:1 key compressor's pending state (at most 3 index
+///   keys per layer, ~100 KB per request), which a prefix hit recomputes from
+///   the last <= 3 tokens; listing it as a window would make vLLM-style
+///   accounting charge its in-flight tokens (~0.5 GiB per request);
+/// - `dspark_draft`: 5 BF16 SWA-32768 GQA layers (8 KV heads x 128), its own
+///   pool (a well-configured engine sizes the draft pool to its window).
+pub fn kv_cache_layout(model: &MinimaxM4ModelCfg, draft: &ErgoDsparkCfg, tp_size: u16) -> KvCacheLayout {
+    let tp = u32::from(tp_size);
+    let layers = u64::from(model.num_hidden_layers);
+    let kv_bpt = layers * u64::from(model.head_dim); // FP8: 1 B/elem
+    let index_entry = layers * u64::from(index_key_bytes(model.index_head_dim));
+    let draft_bpt = u64::from(draft.num_hidden_layers)
+        * 2
+        * u64::from(draft.num_key_value_heads)
+        * u64::from(draft.head_dim)
+        * 2;
+    KvCacheLayout::new()
+        .with_part(KvCachePart::per_token("msa2_kv", kv_bpt, KvPrecision::FP8_E4M3).replicated(tp))
+        .with_part(
+            KvCachePart::compressed(
+                "msa2_index",
+                model.index_compress_ratio,
+                index_entry,
+                KvPrecision::block_scaled(ElementType::Fp4E2m1, ElementType::Ue8m0, 32),
+            )
+            .replicated(tp),
+        )
+        .with_part(
+            KvCachePart::sliding_window(
+                "dspark_draft",
+                draft.sliding_window,
+                draft_bpt,
+                KvPrecision::BF16,
+            )
+            .held_by(ModelRole::Draft)
+            .stored_in(PartStorage::OwnPool)
+            .sharded(tp),
+        )
+        .with_engine(EngineOverhead {
+            block_tokens: Some(KV_BLOCK_TOKENS),
+            fixed_device_bytes: 0,
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+/// The scoring function the mega gate kernel runs for the model's own: the
+/// kernel supports only `sqrtsoftplus`, which stands for `sigmoid` (proxy).
+fn gate_scoring_proxy(model_scoring: &str) -> String {
+    match model_scoring {
+        "sigmoid" | "sqrtsoftplus" => "sqrtsoftplus".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn atomic<K, C, F>(
+    prefix: &str,
+    suffix: &str,
+    cfg: C,
+    build: F,
+    bridge: &PerfApiBridge,
+) -> std::result::Result<Op<K>, BuildError>
+where
+    K: Probe,
+    F: FnOnce(String, C, &PerfApiBridge) -> std::result::Result<K, BuildError>,
+{
+    let name = format!("{prefix}.{suffix}");
+    Ok(Op::new(name.clone(), std::sync::Arc::new(build(name, cfg, bridge)?)))
+}
+
+fn push<K>(op: &Op<K>, input: K::Input, zero: bool, ev: &mut Evaluator)
+where
+    K: Probe,
+    K::Input: Clone + Into<SlotInput>,
+{
+    let metrics = if zero {
+        LeafMetrics::ZERO
+    } else {
+        op.kernel.eval(&input)
+    };
+    ev.push(metrics, || input.clone().into());
+}
+
+fn ew(b: &MinimaxM4Backends, gpu: &str, input: u32, output: u32) -> ElementwiseKernelConfig {
+    ElementwiseKernelConfig {
+        backends: b.elementwise.clone(),
+        gpu_name: gpu.to_string(),
+        input_bytes_per_token: input.into(),
+        output_bytes_per_token: output.into(),
+    }
+}
+
+fn row_all_gather(b: &MinimaxM4Backends, gpu: &str, tp: u32, h: u32, max_total: u32) -> RowAllGatherKernelConfig {
+    RowAllGatherKernelConfig {
+        backends: b.sp_collective.clone(),
+        gpu_name: gpu.to_string(),
+        num_gpus: tp,
+        hidden_size: h.into(),
+        dtype: DType::Bf16,
+        fabric: Fabric::Nvlink.as_str().to_string(),
+        max_total_tokens: max_total,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L4 model
+
+pub struct MinimaxM4Model {
+    name: String,
+    parallel: MinimaxM4Parallel,
+    num_dense_layers: u32,
+    num_moe_layers: u32,
+    num_aux_layers: u32,
+    embed_lookup: Op<ElementwiseKernel>,
+    embed_rs: Option<Op<MoeEpReduceScatterKernel>>,
+    layer0_attn: MinimaxM4AttnTpWorklet,
+    dense_attn: MinimaxM4AttnTpWorklet,
+    dense_mlp: MinimaxM4DenseMlpTpWorklet,
+    moe_attn: MinimaxM4AttnTpWorklet,
+    /// Exactly one of the two MoE paths is built (`MinimaxM4Parallel::moe_path`).
+    moe_mega: Option<MinimaxM4MegaMoeEpWorklet>,
+    moe_ag: Option<MinimaxM4AgMoeEpWorklet>,
+    aux_gather: Option<Op<RowAllGatherKernel>>,
+    final_norm: Op<ResidualRmsNormKernel>,
+    final_ag: Option<Op<RowAllGatherKernel>>,
+    lm_head: Op<SingleGemmKernel>,
+    batch_sharded_all_to_all: Option<Op<ElementwiseKernel>>,
+    batch_sharded_sample: Op<ElementwiseKernel>,
+    batch_sharded_gather: Option<Op<ElementwiseKernel>>,
+    draft: DraftStage,
+    cost_flat: Vec<FlatCostNode>,
+    n_slots: usize,
+    kv_cache_layout: KvCacheLayout,
+}
+
+#[derive(Clone, Debug)]
+struct GroupStep {
+    num_tokens: u32,
+    shard_tokens: u32,
+    decode_kv_lens: Vec<u32>,
+    prefill_chunks: Vec<(u32, u32)>,
+    logits_rows: u32,
+    requests: u32,
+    draft: DraftStep,
+}
+
+#[derive(Clone, Debug)]
+struct MultiStep {
+    groups: Vec<GroupStep>,
+    /// Tokens on the busiest EP rank: `cdiv(max_g padded rows, tp)`.
+    ep_rank_tokens: u32,
+    /// Tokens on each EP rank (group-major, `tp` ranks per group).
+    ep_per_rank_tokens: Vec<u32>,
+}
+
+pub fn build(
+    name: String,
+    model: &MinimaxM4ModelCfg,
+    draft_cfg: &ErgoDsparkCfg,
+    parallel: MinimaxM4Parallel,
+    demand: &ExpertDemand,
+    bridge: &PerfApiBridge,
+) -> std::result::Result<MinimaxM4Model, BuildError> {
+    let tp = u32::from(parallel.tp_size);
+    let dp = u32::from(parallel.dp_size);
+    if tp == 0 || dp == 0 {
+        return Err(fit_failed(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1")));
+    }
+    let ep = tp * dp;
+    for (what, v) in [
+        ("num_attention_heads", model.num_attention_heads),
+        ("intermediate_size", model.intermediate_size),
+        ("vocab_size", model.vocab_size),
+    ] {
+        if v % tp != 0 {
+            return Err(fit_failed(format!("{what} {v} must divide by TP {tp}")));
+        }
+    }
+    if model.n_routed_experts % ep != 0 {
+        return Err(fit_failed(format!(
+            "n_routed_experts {} must divide by EP {ep}",
+            model.n_routed_experts
+        )));
+    }
+    if parallel.draft_tokens != draft_cfg.block_size {
+        return Err(fit_failed(format!(
+            "DSpark drafts its whole block: draft_tokens must be {}, got {}",
+            draft_cfg.block_size, parallel.draft_tokens
+        )));
+    }
+    let has_tp = tp > 1;
+    let g = parallel.gpu_name.clone();
+    let g = g.as_str();
+    let b = parallel.backends.clone();
+    let h = model.hidden_size;
+    let max_total = parallel.max_step_rows().div_ceil(tp) * tp;
+    let decode_q_len = parallel.draft_tokens + 1;
+
+    // Prologue: BF16 vocab-parallel embedding, then its partial sums
+    // reduce-scattered onto the residual shards.
+    let pro = format!("{name}.prologue");
+    let embed_lookup = atomic(&pro, "embed_lookup", ew(&b, g, 8 + 2 * h, 2 * h), ElementwiseKernel::build, bridge)?;
+    let embed_rs = if has_tp {
+        Some(atomic(
+            &pro,
+            "embed_rs",
+            MoeEpReduceScatterKernelConfig {
+                backends: b.sp_collective.clone(),
+                gpu_name: g.to_string(),
+                num_gpus: tp,
+                hidden_size: h.into(),
+                dtype: DType::Bf16,
+                fabric: Fabric::Nvlink.as_str().to_string(),
+                max_total_tokens: max_total,
+                extra_total_tokens: Vec::new(),
+            },
+            MoeEpReduceScatterKernel::build,
+            bridge,
+        )?)
+    } else {
+        None
+    };
+
+    let attn_cfg = MinimaxM4AttnTpWorkletConfig {
+        gpu_name: g.to_string(),
+        tp_size: tp,
+        hidden_size: h,
+        num_q_heads: model.num_attention_heads,
+        head_dim: model.head_dim,
+        rope_dim: model.qk_rope_head_dim,
+        v_head_dim: model.v_head_dim,
+        index_heads: model.index_n_heads,
+        index_head_dim: model.index_head_dim,
+        index_rope_dim: model.index_rope_head_dim,
+        index_compress_ratio: model.index_compress_ratio,
+        index_page_keys: INDEX_PAGE_KEYS,
+        paged_metadata: false,
+        max_model_len: parallel.max_model_len,
+        select_block: model.sparse_block_size,
+        select_top_k: model.sparse_topk_blocks,
+        decode_q_len,
+        max_total_tokens: max_total,
+        fused_ag_min_rows: parallel.fused_ag_min_rows,
+        fused_rs_min_rows: parallel.fused_rs_min_rows,
+        gemm_backends: b.fp8_gemm.clone(),
+        fused_ag_backends: b.fused_ag_gemm.clone(),
+        fused_rs_backends: b.cute_gemm_rs.clone(),
+        norm_backends: b.norm.clone(),
+        sp_collective_backends: b.sp_collective.clone(),
+        glue_backends: b.qk_glue.clone(),
+        indexer_kv_backends: b.indexer_kv.clone(),
+        indexer_logits_backends: b.indexer_logits.clone(),
+        indexer_decode_logits_backends: b.indexer_decode_logits.clone(),
+        indexer_block_max_backends: b.indexer_block_max.clone(),
+        indexer_topk_backends: b.indexer_topk.clone(),
+        indexer_elementwise_backends: b.indexer_elementwise.clone(),
+        attn_decode_backends: b.sparse_attn_decode.clone(),
+        attn_prefill_backends: b.sparse_attn_prefill.clone(),
+    };
+    // Layer 0 also builds the step's DeepGEMM paged-logits schedule, which
+    // every layer's decode logits then reuse (same compressed-key counts).
+    let layer0_attn = MinimaxM4AttnTpWorklet::build(
+        format!("{name}.layer_0.attn"),
+        MinimaxM4AttnTpWorklet::resolve_config(&MinimaxM4AttnTpWorkletConfig {
+            paged_metadata: true,
+            ..attn_cfg.clone()
+        }),
+        bridge,
+    )?;
+    let dense_attn = MinimaxM4AttnTpWorklet::build(
+        format!("{name}.dense_layers.attn"),
+        MinimaxM4AttnTpWorklet::resolve_config(&attn_cfg),
+        bridge,
+    )?;
+    let dense_mlp = MinimaxM4DenseMlpTpWorklet::build(
+        format!("{name}.dense_layers.mlp"),
+        MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
+            gpu_name: g.to_string(),
+            tp_size: tp,
+            hidden_size: h,
+            intermediate_size: model.intermediate_size,
+            max_total_tokens: max_total,
+            fused_ag_min_rows: parallel.fused_ag_min_rows,
+            fused_rs_min_rows: parallel.fused_rs_min_rows,
+            gemm_backends: b.fp8_gemm.clone(),
+            fused_ag_backends: b.fused_ag_gemm.clone(),
+            fused_rs_backends: b.cute_gemm_rs.clone(),
+            act_backends: b.act.clone(),
+            sp_collective_backends: b.sp_collective.clone(),
+        }),
+        bridge,
+    )?;
+    let moe_attn = MinimaxM4AttnTpWorklet::build(
+        format!("{name}.moe_layers.attn"),
+        MinimaxM4AttnTpWorklet::resolve_config(&attn_cfg),
+        bridge,
+    )?;
+    let moe_mega = (parallel.moe_path == MoePath::MegaMoe)
+        .then(|| {
+            MinimaxM4MegaMoeEpWorklet::build(
+        format!("{name}.moe_layers.moe"),
+        MinimaxM4MegaMoeEpWorklet::resolve_config(&MinimaxM4MegaMoeEpWorkletConfig {
+            gpu_name: g.to_string(),
+            ep_size: ep,
+            hidden_size: h,
+            moe_intermediate_size: model.moe_intermediate_size,
+            num_experts: model.n_routed_experts,
+            num_shared_experts: model.n_shared_experts,
+            top_k: model.num_experts_per_tok,
+            // DeepGEMM's bf16 mega gate asserts `scoring_func == "sqrtsoftplus"`
+            // (csrc/apis/mega_gate.hpp:99, B200 warm run 26746). M4 scores with
+            // sigmoid: priced as the sqrtsoftplus launch (same GEMM, top-k and
+            // slot map; only the per-logit scoring op differs). Proxy.
+            scoring_func: gate_scoring_proxy(&model.scoring_func),
+            max_tokens_per_rank: max_total / tp,
+            expert_demand: demand.clone(),
+            placement: SlotPlacement::Contiguous,
+            gate_backends: b.mega_gate.clone(),
+            mega_moe_backends: b.mega_moe.clone(),
+        }),
+        bridge,
+    )
+        })
+        .transpose()?;
+    let moe_ag = (parallel.moe_path == MoePath::AgRs)
+        .then(|| {
+            MinimaxM4AgMoeEpWorklet::build(
+                format!("{name}.moe_layers.moe"),
+                MinimaxM4AgMoeEpWorklet::resolve_config(&MinimaxM4AgMoeEpWorkletConfig {
+                    gpu_name: g.to_string(),
+                    ep_size: ep,
+                    hidden_size: h,
+                    moe_intermediate_size: model.moe_intermediate_size,
+                    num_experts: model.n_routed_experts,
+                    num_shared_experts: model.n_shared_experts,
+                    top_k: model.num_experts_per_tok,
+                    gate_scoring_func: gate_scoring_proxy(&model.scoring_func),
+                    max_tokens_per_rank: max_total / tp,
+                    expert_demand: demand.clone(),
+                    gate_backends: b.mega_gate.clone(),
+                    dispatch_backends: b.ep_dispatch.clone(),
+                    combine_backends: b.ep_combine.clone(),
+                    moe_backends: b.fused_moe.clone(),
+                    gemm_backends: b.fp8_gemm.clone(),
+                    act_backends: b.act.clone(),
+                }),
+                bridge,
+            )
+        })
+        .transpose()?;
+
+    let aux_gather = if has_tp {
+        Some(atomic(
+            &name,
+            "aux_gather.row_all_gather",
+            row_all_gather(&b, g, tp, h, max_total),
+            RowAllGatherKernel::build,
+            bridge,
+        )?)
+    } else {
+        None
+    };
+
+    // Epilogue: final norm on the shard, gather, vocab-parallel LM head, then
+    // batch-sharded sampling (all-to-all [L, V/tp] -> [L/tp, V], local
+    // sampling, token-id gather), as Ergo's B300 path.
+    let epi = format!("{name}.epilogue");
+    let final_norm = atomic(
+        &epi,
+        "final_norm",
+        ResidualRmsNormKernelConfig {
+            backends: b.norm.clone(),
+            gpu_name: g.to_string(),
+            hidden: h.into(),
+            dtype: DType::Bf16,
+        },
+        ResidualRmsNormKernel::build,
+        bridge,
+    )?;
+    let final_ag = if has_tp {
+        Some(atomic(&epi, "final_ag", row_all_gather(&b, g, tp, h, max_total), RowAllGatherKernel::build, bridge)?)
+    } else {
+        None
+    };
+    let vocab_shard = model.vocab_size / tp;
+    let lm_head = atomic(
+        &epi,
+        "lm_head",
+        SingleGemmKernelConfig {
+            backends: b.bf16_gemm.clone(),
+            gpu_name: g.to_string(),
+            n: vocab_shard.into(),
+            k: h.into(),
+            dtype: DType::Bf16,
+        },
+        SingleGemmKernel::build,
+        bridge,
+    )?;
+    let batch_sharded_all_to_all = if has_tp {
+        Some(atomic(
+            &epi,
+            "batch_sharded_all_to_all",
+            ew(&b, g, 2 * vocab_shard, 2 * vocab_shard),
+            ElementwiseKernel::build,
+            bridge,
+        )?)
+    } else {
+        None
+    };
+    let batch_sharded_sample = atomic(
+        &epi,
+        "batch_sharded_sample",
+        ElementwiseKernelConfig {
+            backends: vec!["torch_vllm"],
+            gpu_name: g.to_string(),
+            input_bytes_per_token: (2 * model.vocab_size).into(),
+            output_bytes_per_token: 8.into(),
+        },
+        ElementwiseKernel::build,
+        bridge,
+    )?;
+    let batch_sharded_gather = if has_tp {
+        Some(atomic(
+            &epi,
+            "batch_sharded_gather",
+            ew(&b, g, 8 * (decode_q_len + 2), 8 * (decode_q_len + 2)),
+            ElementwiseKernel::build,
+            bridge,
+        )?)
+    } else {
+        None
+    };
+
+    let draft = DraftStage::build(&name, draft_cfg, &parallel.draft_parallel(), bridge)?;
+    let kv_layout = kv_cache_layout(model, draft_cfg, parallel.tp_size);
+
+    let mut out = MinimaxM4Model {
+        name,
+        parallel,
+        num_dense_layers: model.num_dense_layers(),
+        num_moe_layers: model.num_moe_layers(),
+        num_aux_layers: draft_cfg.num_aux_layers,
+        embed_lookup,
+        embed_rs,
+        layer0_attn,
+        dense_attn,
+        dense_mlp,
+        moe_attn,
+        moe_mega,
+        moe_ag,
+        aux_gather,
+        final_norm,
+        final_ag,
+        lm_head,
+        batch_sharded_all_to_all,
+        batch_sharded_sample,
+        batch_sharded_gather,
+        draft,
+        cost_flat: Vec::new(),
+        n_slots: 0,
+        kv_cache_layout: kv_layout,
+    };
+    let tree = out.cost_tree();
+    out.n_slots = tree.n_slots();
+    out.cost_flat = tree.flatten();
+    Ok(out)
+}
+
+impl MinimaxM4Model {
+    /// One copy per attention DP group, maxed (the groups run concurrently).
+    fn dp_max(
+        &self,
+        b: &mut CostTreeBuilder,
+        mut f: impl FnMut(&mut CostTreeBuilder) -> CostNode,
+    ) -> CostNode {
+        if self.parallel.dp_size == 1 {
+            f(b)
+        } else {
+            let children = (0..self.parallel.dp_size).map(|_| f(b)).collect();
+            CostNode::Max {
+                overlap: 1.0,
+                children,
+            }
+        }
+    }
+
+    pub fn cost_tree(&self) -> CostTree {
+        let mut b = CostTreeBuilder::new();
+        let prologue = self.dp_max(&mut b, |b| {
+            let mut ch = vec![self.embed_lookup.compile(b)];
+            if let Some(rs) = &self.embed_rs {
+                ch.push(rs.compile(b));
+            }
+            CostNode::Labeled {
+                label: "prologue".to_string(),
+                child: Box::new(CostNode::Sum(ch)),
+            }
+        });
+        let layer_0 = CostNode::Labeled {
+            label: "layer_0 [MSA2 + paged-logits schedule + SwiGLU FP8]".to_string(),
+            child: Box::new(CostNode::Sum(vec![
+                self.dp_max(&mut b, |b| self.layer0_attn.compile(b)),
+                self.dp_max(&mut b, |b| self.dense_mlp.compile(b)),
+            ])),
+        };
+        let dense_layers = CostNode::Labeled {
+            label: format!("dense_layers [x{} MSA2 + SwiGLU FP8]", self.num_dense_layers - 1),
+            child: Box::new(CostNode::Scale {
+                n: self.num_dense_layers - 1,
+                child: Box::new(CostNode::Sum(vec![
+                    self.dp_max(&mut b, |b| self.dense_attn.compile(b)),
+                    self.dp_max(&mut b, |b| self.dense_mlp.compile(b)),
+                ])),
+            }),
+        };
+        let moe_layers = CostNode::Labeled {
+            label: format!(
+                "moe_layers [x{} MSA2 + {}]",
+                self.num_moe_layers,
+                if self.moe_mega.is_some() { "MegaMoE" } else { "AG + MXFP4 MoE + RS" }
+            ),
+            child: Box::new(CostNode::Scale {
+                n: self.num_moe_layers,
+                child: Box::new(CostNode::Sum(vec![
+                    self.dp_max(&mut b, |b| self.moe_attn.compile(b)),
+                    match (&self.moe_mega, &self.moe_ag) {
+                        (Some(m), _) => m.compile(&mut b),
+                        (None, Some(a)) => a.compile(&mut b),
+                        (None, None) => unreachable!("one MoE path is built"),
+                    },
+                ])),
+            }),
+        };
+        let mut top = vec![prologue, layer_0, dense_layers, moe_layers];
+        if let Some(aux) = &self.aux_gather {
+            top.push(self.dp_max(&mut b, |b| CostNode::Labeled {
+                label: format!("aux_gather [x{} DSpark target layers]", self.num_aux_layers),
+                child: Box::new(CostNode::Scale {
+                    n: self.num_aux_layers,
+                    child: Box::new(aux.compile(b)),
+                }),
+            }));
+        }
+        top.push(self.dp_max(&mut b, |b| {
+            let mut ch = vec![self.final_norm.compile(b)];
+            if let Some(ag) = &self.final_ag {
+                ch.push(ag.compile(b));
+            }
+            ch.push(self.lm_head.compile(b));
+            if let Some(a2a) = &self.batch_sharded_all_to_all {
+                ch.push(a2a.compile(b));
+            }
+            ch.push(self.batch_sharded_sample.compile(b));
+            if let Some(gather) = &self.batch_sharded_gather {
+                ch.push(gather.compile(b));
+            }
+            CostNode::Labeled {
+                label: "epilogue [batch-sharded sampling]".to_string(),
+                child: Box::new(CostNode::Sum(ch)),
+            }
+        }));
+        top.push(self.dp_max(&mut b, |b| self.draft.compile(b)));
+        b.finish(CostNode::Labeled {
+            label: format!(
+                "{} (MinimaxM4Model) [TP{} x DP{} attention / EP{} MegaMoE; verify width {}]",
+                self.name,
+                self.parallel.tp_size,
+                self.parallel.dp_size,
+                self.parallel.ep_size(),
+                self.parallel.draft_tokens + 1
+            ),
+            child: Box::new(CostNode::Sum(top)),
+        })
+    }
+
+    fn normalize(&self, input: &SpeculativeArchInput) -> std::result::Result<MultiStep, String> {
+        let tp = u32::from(self.parallel.tp_size);
+        let dp = usize::from(self.parallel.dp_size);
+        if input.draft_tokens != self.parallel.draft_tokens {
+            return Err(format!(
+                "built for {} draft tokens, got {}",
+                self.parallel.draft_tokens, input.draft_tokens
+            ));
+        }
+        if input.groups.len() != dp {
+            return Err(format!("expected {dp} DP group(s), got {}", input.groups.len()));
+        }
+        let decode_q_len = 1 + self.parallel.draft_tokens;
+        let mut groups = Vec::with_capacity(dp);
+        let mut max_raw = 0u32;
+        for group in &input.groups {
+            let mut ctx_sum = 0u64;
+            let mut prefill_tokens = 0u32;
+            for &(prefix, append) in &group.prefill_chunk_pairs {
+                if append == 0 {
+                    return Err("a prefill chunk appends no tokens".into());
+                }
+                let context = prefix + append;
+                if context > self.parallel.max_model_len {
+                    return Err(format!("prefill context {context} exceeds max_model_len"));
+                }
+                prefill_tokens += append;
+                ctx_sum += u64::from(context);
+            }
+            let (prefill_chunks, short_appends) = split_short_appends(&group.prefill_chunk_pairs);
+            let mut decode_kv_lens =
+                Vec::with_capacity(group.decode_requests.len() + short_appends.len());
+            let mut decode_rows = 0u32;
+            for d in &group.decode_requests {
+                if d.kv_len == 0 || d.kv_len > self.parallel.max_model_len {
+                    return Err(format!("decode context {} out of range", d.kv_len));
+                }
+                decode_kv_lens.push(d.kv_len);
+                decode_rows += d.query_len;
+                ctx_sum += u64::from(d.kv_len);
+            }
+            decode_kv_lens.extend(short_appends.into_iter().map(|ctx| ctx.max(decode_q_len)));
+            let raw_tokens = prefill_tokens + decode_rows;
+            if raw_tokens != group.batch_tokens {
+                return Err(format!(
+                    "batch_tokens {} != prefill+decode rows {raw_tokens}",
+                    group.batch_tokens
+                ));
+            }
+            max_raw = max_raw.max(raw_tokens);
+            let num_tokens = graph_padded(&self.parallel.cudagraph_capture_sizes, raw_tokens);
+            let requests = group.request_count();
+            let mean_context = if requests == 0 {
+                0
+            } else {
+                (ctx_sum / u64::from(requests)) as u32
+            };
+            groups.push(GroupStep {
+                num_tokens,
+                shard_tokens: num_tokens.div_ceil(tp),
+                decode_kv_lens,
+                prefill_chunks,
+                logits_rows: decode_rows + group.prefill_chunk_pairs.len() as u32,
+                requests,
+                draft: DraftStep {
+                    requests,
+                    context_rows: raw_tokens,
+                    mean_context,
+                },
+            });
+        }
+        if max_raw == 0 {
+            return Err("an iteration must carry at least one token".into());
+        }
+        let ep_pad = graph_padded(&self.parallel.cudagraph_capture_sizes, max_raw);
+        let ep_per_rank_tokens = groups
+            .iter()
+            .flat_map(|g| std::iter::repeat(g.shard_tokens).take(tp as usize))
+            .collect();
+        Ok(MultiStep {
+            groups,
+            ep_rank_tokens: ep_pad.div_ceil(tp),
+            ep_per_rank_tokens,
+        })
+    }
+
+    fn eval_step(&self, step: MultiStep, ev: &mut Evaluator) {
+        let tp = u32::from(self.parallel.tp_size);
+        let sp_coll = |shard: u32| MoeEpCollectiveKernelInput {
+            per_rank_tokens: vec![shard; tp as usize],
+        };
+        for g in &step.groups {
+            let zero = g.num_tokens == 0;
+            push(&self.embed_lookup, ElementwiseKernelInput { num_tokens: g.num_tokens }, zero, ev);
+            if let Some(rs) = &self.embed_rs {
+                push(rs, sp_coll(g.shard_tokens), zero, ev);
+            }
+        }
+        let attn_inputs: Vec<MinimaxM4AttnTpWorkletInput> = step
+            .groups
+            .iter()
+            .map(|g| MinimaxM4AttnTpWorkletInput {
+                num_tokens: g.num_tokens,
+                shard_tokens: g.shard_tokens,
+                decode_kv_lens: g.decode_kv_lens.clone(),
+                prefill_chunks: g.prefill_chunks.clone(),
+            })
+            .collect();
+        let mlp_inputs: Vec<MinimaxM4DenseMlpTpWorkletInput> = step
+            .groups
+            .iter()
+            .map(|g| MinimaxM4DenseMlpTpWorkletInput {
+                num_tokens: g.num_tokens,
+                shard_tokens: g.shard_tokens,
+            })
+            .collect();
+        for attn in [&self.layer0_attn, &self.dense_attn] {
+            for a in &attn_inputs {
+                attn.eval(a, ev);
+            }
+            for m in &mlp_inputs {
+                self.dense_mlp.eval(m, ev);
+            }
+        }
+        for a in &attn_inputs {
+            self.moe_attn.eval(a, ev);
+        }
+        if let Some(m) = &self.moe_mega {
+            m.eval(
+                &MinimaxM4MegaMoeEpWorkletInput {
+                    rank_tokens: step.ep_rank_tokens,
+                },
+                ev,
+            );
+        }
+        if let Some(a) = &self.moe_ag {
+            a.eval(
+                &MinimaxM4AgMoeEpWorkletInput {
+                    per_rank_tokens: step.ep_per_rank_tokens.clone(),
+                },
+                ev,
+            );
+        }
+        if let Some(aux) = &self.aux_gather {
+            for g in &step.groups {
+                push(aux, sp_coll(g.shard_tokens), g.num_tokens == 0, ev);
+            }
+        }
+        for g in &step.groups {
+            push(
+                &self.final_norm,
+                ResidualRmsNormKernelInput { m: g.shard_tokens },
+                g.shard_tokens == 0,
+                ev,
+            );
+            if let Some(ag) = &self.final_ag {
+                push(ag, sp_coll(g.shard_tokens), g.num_tokens == 0, ev);
+            }
+            let l = g.logits_rows;
+            let zero_l = l == 0;
+            let local_r = if zero_l { 0 } else { g.requests.div_ceil(tp).max(1) };
+            push(&self.lm_head, SingleGemmKernelInput { m: l }, zero_l, ev);
+            if let Some(a2a) = &self.batch_sharded_all_to_all {
+                push(a2a, ElementwiseKernelInput { num_tokens: l }, zero_l, ev);
+            }
+            push(
+                &self.batch_sharded_sample,
+                ElementwiseKernelInput {
+                    num_tokens: l.div_ceil(tp),
+                },
+                zero_l,
+                ev,
+            );
+            if let Some(gather) = &self.batch_sharded_gather {
+                push(gather, ElementwiseKernelInput { num_tokens: local_r }, zero_l, ev);
+            }
+        }
+        for g in &step.groups {
+            self.draft.eval(&g.draft, ev);
+        }
+    }
+
+    fn eval_checked(
+        &self,
+        step: MultiStep,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+        inputs: Option<&mut Vec<SlotInput>>,
+    ) -> LeafMetrics {
+        slots.clear();
+        slots.resize(self.n_slots, LeafMetrics::ZERO);
+        let mut ev = match inputs {
+            Some(inputs) => Evaluator::with_inputs(slots, inputs),
+            None => Evaluator::new(slots),
+        };
+        self.eval_step(step, &mut ev);
+        assert_eq!(ev.filled(), self.n_slots, "eval must fill every compiled slot");
+        drop(ev);
+        CostTree::aggregate(&self.cost_flat, slots, scratch)
+    }
+}
+
+impl SpeculativeUnifiedModel for MinimaxM4Model {
+    fn check_input(&self, batch: &SpeculativeArchInput) -> std::result::Result<(), String> {
+        self.normalize(batch).map(|_| ())
+    }
+
+    fn eval_speculative_iter(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+    ) -> LeafMetrics {
+        let step = self
+            .normalize(batch)
+            .unwrap_or_else(|reason| panic!("invalid MinimaxM4Model input: {reason}"));
+        self.eval_checked(step, slots, scratch, None)
+    }
+
+    fn eval_speculative_iter_with_inputs(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+        inputs: &mut Vec<SlotInput>,
+    ) -> LeafMetrics {
+        inputs.clear();
+        let step = self
+            .normalize(batch)
+            .unwrap_or_else(|reason| panic!("invalid MinimaxM4Model input: {reason}"));
+        let total = self.eval_checked(step, slots, scratch, Some(inputs));
+        assert_eq!(inputs.len(), self.n_slots, "slot inputs must align with compiled slots");
+        total
+    }
+
+    fn cost_log_manifest(&self) -> CostManifest {
+        self.cost_tree().manifest()
+    }
+
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        self.kv_cache_layout.clone()
+    }
+
+    fn max_model_len(&self) -> u32 {
+        self.parallel.max_model_len
+    }
+
+    fn gpus_per_replica(&self) -> u16 {
+        self.parallel.ep_size()
+    }
+
+    fn num_attn_dp_groups(&self) -> u16 {
+        self.parallel.dp_size
+    }
+
+    fn num_attn_shards(&self) -> u16 {
+        self.parallel.tp_size
+    }
+
+    fn drafting_slots_per_request(&self) -> u32 {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::timing::routing::RoutingDistribution;
+
+    fn repo_root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn load_target() -> MinimaxM4ModelCfg {
+        MinimaxM4ModelCfg::from_json(&repo_root().join("model/config/minimax_m4.json")).unwrap()
+    }
+
+    fn load_draft() -> ErgoDsparkCfg {
+        ErgoDsparkCfg::from_json(&repo_root().join("model/config/minimax_m4_dspark.json")).unwrap()
+    }
+
+    fn parallel(tp: u16, dp: u16) -> MinimaxM4Parallel {
+        MinimaxM4Parallel {
+            tp_size: tp,
+            dp_size: dp,
+            gpu_name: "NVIDIA B300".to_string(),
+            max_model_len: 262_144,
+            max_batch_tokens: 8192,
+            cudagraph_capture_sizes: vec![],
+            draft_tokens: 8,
+            fused_ag_min_rows: u32::MAX,
+            fused_rs_min_rows: u32::MAX,
+            moe_path: MoePath::AgRs,
+            backends: MinimaxM4Backends::default(),
+        }
+    }
+
+    fn build_model(tp: u16, dp: u16) -> MinimaxM4Model {
+        build_model_with(tp, dp, MoePath::AgRs)
+    }
+
+    fn build_model_with(tp: u16, dp: u16, moe_path: MoePath) -> MinimaxM4Model {
+        let m = load_target();
+        let d = load_draft();
+        let routing = RoutingDistribution::uniform(m.n_routed_experts);
+        let demand = ExpertDemand::popularity(&routing, m.num_moe_layers());
+        let bridge = PerfApiBridge::structure_only();
+        let p = MinimaxM4Parallel {
+            moe_path,
+            ..parallel(tp, dp)
+        };
+        build(format!("m4_tp{tp}_dp{dp}"), &m, &d, p, &demand, &bridge).unwrap()
+    }
+
+    #[test]
+    fn config_reproduces_the_reports_parameter_counts() {
+        let m = load_target();
+        assert_eq!((m.num_dense_layers(), m.num_moe_layers()), (4, 64));
+        // Report: 2.74T total, 66B active (dense intermediate 18432 ASSUMED to fit it).
+        let total = m.total_params() as f64 / 1e12;
+        let active = m.active_params() as f64 / 1e9;
+        assert!((total - 2.74).abs() < 0.01, "total {total:.3}T");
+        assert!((active - 66.0).abs() < 0.5, "active {active:.2}B");
+        let d = load_draft();
+        assert_eq!((d.num_hidden_layers, d.hidden_size, d.block_size, d.num_aux_layers), (5, 7168, 8, 5));
+    }
+
+    #[test]
+    fn weights_fit_eight_b300_but_not_eight_b200() {
+        let m = load_target();
+        let d = load_draft();
+        let gb = 1e9;
+        let tp8 = (m.per_gpu_weight_bytes(8, 8) + d.per_gpu_weight_bytes(8)) as f64 / gb;
+        let dp8 = (m.per_gpu_weight_bytes(1, 8) + d.per_gpu_weight_bytes(1)) as f64 / gb;
+        assert!(tp8 > 180.0 && tp8 < 230.0, "TP8 weights {tp8:.1} GB/GPU");
+        assert!(dp8 > tp8 && dp8 < 260.0, "DP8 weights {dp8:.1} GB/GPU");
+        assert!(tp8 > 180.0, "routed experts alone exceed a B200's HBM");
+    }
+
+    #[test]
+    fn kv_layout_replicates_the_shared_vector_and_indexer_on_tp_ranks() {
+        let m = load_target();
+        let d = load_draft();
+        let tp8 = kv_cache_layout(&m, &d, 8);
+        tp8.check_placement(8).unwrap();
+        tp8.validate().unwrap();
+        assert_eq!(tp8.parts[0].name, "msa2_kv");
+        assert_eq!(tp8.parts[0].per_gpu_bytes_per_entry(), 68.0 * 256.0);
+        assert_eq!(tp8.parts[1].name, "msa2_index");
+        assert_eq!(tp8.parts[1].per_gpu_bytes_per_entry(), 68.0 * 68.0);
+        // draft KV is sharded (8 KV heads / TP8) and kept out of the shared pool
+        assert_eq!(tp8.parts[2].per_gpu_bytes_per_entry(), 5.0 * 2.0 * 128.0 * 2.0);
+        assert_eq!(tp8.parts[2].overhead.stored_in, PartStorage::OwnPool);
+        let dp = kv_cache_layout(&m, &d, 1);
+        dp.check_placement(1).unwrap();
+        assert_eq!(dp.parts[0].per_gpu_bytes_per_entry(), 68.0 * 256.0);
+    }
+
+    fn spec_input(dp: usize, decodes: u32, kv: u32, prefill: Option<(u32, u32)>) -> SpeculativeArchInput {
+        let group = || {
+            let decode_requests: Vec<SpeculativeDecodeInput> = (0..decodes)
+                .map(|_| SpeculativeDecodeInput {
+                    kv_len: kv,
+                    query_len: 9,
+                    committed_rows: 1,
+                })
+                .collect();
+            let prefill_chunk_pairs: Vec<(u32, u32)> = prefill.into_iter().collect();
+            let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|p| p.1).sum();
+            SpeculativeArchGroupInput {
+                batch_tokens: prefill_tokens + 9 * decodes,
+                prefill_tokens,
+                decode_tokens: 9 * decodes,
+                prefill_chunk_pairs,
+                decode_requests,
+                total_kv_len: kv * decodes,
+            }
+        };
+        SpeculativeArchInput {
+            draft_tokens: 8,
+            groups: (0..dp).map(|_| group()).collect(),
+            tokens_per_source_rank: vec![],
+        }
+    }
+
+    #[test]
+    fn tp8_and_dp8_build_and_evaluate_every_slot() {
+        for (tp, dp, path) in [
+            (8u16, 1u16, MoePath::AgRs),
+            (1, 8, MoePath::AgRs),
+            (8, 1, MoePath::MegaMoe),
+            (1, 8, MoePath::MegaMoe),
+        ] {
+            let model = build_model_with(tp, dp, path);
+            assert_eq!(model.gpus_per_replica(), 8);
+            assert_eq!(model.num_attn_dp_groups(), dp);
+            assert_eq!(model.num_attn_shards(), tp);
+            let mut slots = Vec::new();
+            let mut scratch = Vec::new();
+            let mut inputs = Vec::new();
+            for input in [
+                spec_input(dp as usize, 16, 32_768, None),
+                spec_input(dp as usize, 4, 8192, Some((4096, 4096))),
+            ] {
+                model.check_input(&input).unwrap();
+                model.eval_speculative_iter_with_inputs(&input, &mut slots, &mut scratch, &mut inputs);
+                assert_eq!(inputs.len(), model.n_slots);
+            }
+        }
+    }
+
+    #[test]
+    fn tp8_has_sp_collectives_and_dp8_has_none() {
+        let tp8 = build_model(8, 1).cost_tree().manifest();
+        let dp8 = build_model(1, 8).cost_tree().manifest();
+        let kinds = |m: &CostManifest| -> Vec<String> { m.slots.iter().map(|s| s.kind.clone()).collect() };
+        let (k8, k1) = (kinds(&tp8), kinds(&dp8));
+        assert!(k8.iter().any(|k| k == "row_all_gather"), "{k8:?}");
+        // DP attention has no sequence-parallel gather; its only collectives
+        // are the EP exchange's.
+        assert!(!k1.iter().any(|k| k == "row_all_gather"));
+        assert!(k1.iter().any(|k| k == "nvfp4_fused_moe"));
+        let mega = build_model_with(1, 8, MoePath::MegaMoe).cost_tree().manifest();
+        assert!(kinds(&mega).iter().any(|k| k == "mega_moe"));
+    }
+
+    #[test]
+    fn rejects_a_draft_width_other_than_the_block() {
+        let m = load_target();
+        let d = load_draft();
+        let mut p = parallel(8, 1);
+        p.draft_tokens = 4;
+        let routing = RoutingDistribution::uniform(m.n_routed_experts);
+        let demand = ExpertDemand::popularity(&routing, m.num_moe_layers());
+        assert!(build("x".into(), &m, &d, p, &demand, &PerfApiBridge::structure_only()).is_err());
+    }
+}

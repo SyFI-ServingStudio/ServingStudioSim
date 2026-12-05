@@ -59,9 +59,11 @@ impl KernelSpec for CandidateBlockMaxSpec {
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // 8 / 16: DeepInfer's wrapper; 4: the same TileLang kernel (a 4:1
+        // compressed index scored per 16-token block).
         anyhow::ensure!(
-            matches!(config.block_size, 8 | 16),
-            "block_size must be 8 or 16"
+            matches!(config.block_size, 4 | 8 | 16),
+            "block_size must be 4, 8 or 16"
         );
         Ok(())
     }

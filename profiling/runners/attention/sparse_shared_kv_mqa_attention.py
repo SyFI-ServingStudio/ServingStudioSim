@@ -1,0 +1,139 @@
+"""Time a paged, block-selected FP8 MQA call, including any split merge."""
+
+from profiling.db.args import DType
+from profiling.profilers.energy import Energy
+from profiling.profilers.timer import Timer
+from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
+from profiling.runners.metrics import ComputeMetrics
+
+
+def _profile(
+    backend,
+    num_rows,
+    context_len,
+    num_q_heads,
+    qk_dim,
+    rope_dim,
+    v_dim,
+    block_size,
+    top_k_blocks,
+    rows_per_request,
+    q_dtype,
+    kv_dtype,
+):
+    if DType(q_dtype) != DType.FP8_E4M3 or DType(kv_dtype) != DType.FP8_E4M3:
+        raise ProfilerNotImplemented("requires unscaled FP8 E4M3 queries and cache")
+    if (
+        min(num_rows, context_len, num_q_heads, block_size, top_k_blocks) < 1
+        or rows_per_request < 0
+    ):
+        raise ValueError("invalid sparse attention geometry")
+    if (
+        (qk_dim, rope_dim, v_dim) != (256, 64, 192)
+        or num_q_heads not in (16, 128)
+        or block_size != 16
+    ):
+        raise ProfilerNotImplemented(
+            "verified geometry: 16 or 128 heads, QK256/rope64/V192, block 16"
+        )
+    import torch
+
+    from profiling.runners.attention.sparse_shared_kv_inputs import (
+        check_output,
+        make_inputs,
+        reference,
+    )
+
+    try:
+        args = make_inputs(
+            num_rows,
+            context_len,
+            num_q_heads,
+            qk_dim,
+            v_dim,
+            block_size,
+            top_k_blocks,
+            rows_per_request,
+        )
+        q, cache, blocks, table, req, pos, out = args
+        if backend == "triton":
+            from profiling.runners.attention.sparse_shared_kv_triton import make_launch
+
+            launch = make_launch(args, block_size)
+        elif backend == "sm100_paged_umma":
+            if num_q_heads == 16:
+                from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
+
+                launch = make_launch(args, block_size, perpage=True, width=qk_dim)
+            else:
+                from profiling.runners.attention.sparse_shared_kv_ping import make_launch
+
+                launch = make_launch(args, block_size, normal=True)
+        elif backend == "trtllm_selected_pages":
+            from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
+
+            launch = make_launch(args, block_size)
+        elif backend == "cute_paged_decode":
+            from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+
+            launch = make_launch(args, block_size)
+        elif backend == "split_decode":
+            from profiling.runners.attention.sparse_shared_kv_decode import make_launch
+
+            launch = make_launch(args, block_size)
+        else:
+            from profiling.runners.attention.sparse_shared_kv_tilelang import compile_kernel
+
+            kernel = compile_kernel(num_q_heads, qk_dim, v_dim, block_size, blocks.shape[-1])
+
+            def launch():
+                return kernel(*args)
+
+        launch()
+        idx = sorted({0, num_rows // 2, num_rows - 1})
+        expected = torch.stack([reference(args, block_size, i) for i in idx])
+        check_output(out[idx], expected)
+        time_ms = Timer.cupti(launch, warmup=3)
+        energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
+        valid = (
+            ((pos[:, None] - blocks * block_size + 1).clamp(0, block_size) * (blocks >= 0))
+            .sum()
+            .item()
+        )
+    except torch.OutOfMemoryError as exc:
+        raise OOMError("sparse shared-vector attention ran out of CUDA memory") from exc
+    except Exception as exc:
+        raise KernelLaunchFailed(f"sparse shared-vector attention: {exc}") from exc
+
+    flops = 2 * valid * num_q_heads * (qk_dim + v_dim)
+    nbytes = valid * qk_dim + num_rows * num_q_heads * (qk_dim + 2 * v_dim)
+    return ComputeMetrics(
+        time_ms=time_ms,
+        tflops=flops / (1e9 * time_ms),
+        memory_bandwidth_gbps=nbytes / (1e6 * time_ms),
+        energy_j=energy,
+    )
+
+
+def profile_triton(**kwargs):
+    return _profile("triton", **kwargs)
+
+
+def profile_tilelang(**kwargs):
+    return _profile("tilelang", **kwargs)
+
+
+def profile_split_decode(**kwargs):
+    return _profile("split_decode", **kwargs)
+
+
+def profile_trtllm_selected_pages(**kwargs):
+    return _profile("trtllm_selected_pages", **kwargs)
+
+
+def profile_sm100_paged_umma(**kwargs):
+    return _profile("sm100_paged_umma", **kwargs)
+
+
+def profile_cute_paged_decode(**kwargs):
+    return _profile("cute_paged_decode", **kwargs)

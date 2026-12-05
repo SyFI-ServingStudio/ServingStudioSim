@@ -326,6 +326,7 @@ log_inputs! {
     StaticFp8Quant => StaticFp8QuantKernelInput,
     IndexedRowCopy => IndexedRowCopyKernelInput,
     QkRmsNormRopeGate => QkRmsNormRopeGateKernelInput,
+    SparseSharedKvMqaAttention => crate::timing::kernels::SparseSharedKvMqaAttentionKernelInput,
     SparseGqaPagedAttention => SparseGqaAttentionLog,
     SparseIndexerTopk => SparseIndexerTopkLog,
     SparseIndexExpand => SparseIndexExpandKernelInput,

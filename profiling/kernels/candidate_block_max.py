@@ -14,7 +14,9 @@ Why a new kind: a strided block max over a ragged logits matrix, with its
 task-list launch, matches no existing reduction kind.
 
 Key: one request's causal-tail chunk (as ``mqa_logits_prefill_chunk``) and
-the block size.
+the block size: 8 or 16 keys (DeepInfer's wrapper), or 4 (the same TileLang
+kernel called directly: a 4:1-compressed index scored per 16-token block, the
+MiniMax-M4 MSA2 indexer's eq. 5 block score).
 """
 
 from __future__ import annotations

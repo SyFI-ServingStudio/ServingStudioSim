@@ -1,0 +1,53 @@
+{
+  "architectures": [
+    "MiniMaxM4ForCausalLM"
+  ],
+  "model_type": "minimax_m4",
+  "_comment": "Speculative config from the MiniMax-M4 tech report (no checkpoint exists). Every field marked ASSUMED in minimax_m4.README.md is not stated by the report.",
+  "hidden_size": 7168,
+  "num_hidden_layers": 68,
+  "first_k_dense_replace": 4,
+  "intermediate_size": 18432,
+  "hidden_act": "silu",
+  "num_attention_heads": 128,
+  "num_key_value_heads": 1,
+  "head_dim": 256,
+  "qk_rope_head_dim": 64,
+  "qk_nope_head_dim": 192,
+  "v_head_dim": 192,
+  "attention_type": "msa2",
+  "sparse_block_size": 16,
+  "sparse_topk_blocks": 128,
+  "sparse_local_blocks": 1,
+  "index_n_heads": 16,
+  "index_head_dim": 128,
+  "index_rope_head_dim": 64,
+  "index_compress_ratio": 4,
+  "index_lookahead_layers": 2,
+  "n_routed_experts": 384,
+  "num_experts_per_tok": 4,
+  "n_shared_experts": 1,
+  "moe_intermediate_size": 5120,
+  "scoring_func": "sigmoid",
+  "topk_method": "noaux_tc",
+  "norm_topk_prob": true,
+  "routed_scaling_factor": 2.0,
+  "vocab_size": 200064,
+  "tie_word_embeddings": false,
+  "rms_norm_eps": 1e-06,
+  "rms_norm_zero_centered": true,
+  "rope_theta": 5000000.0,
+  "rope_scaling": {
+    "type": "yarn"
+  },
+  "max_position_embeddings": 1048576,
+  "kv_cache_dtype": "fp8_e4m3",
+  "quantization_config": {
+    "routed_experts": "mxfp4",
+    "attention_projections": "fp8_e4m3",
+    "shared_expert": "fp8_e4m3",
+    "dense_ffn": "fp8_e4m3",
+    "indexer": "fp4_block_scaled"
+  },
+  "torch_dtype": "bfloat16"
+}

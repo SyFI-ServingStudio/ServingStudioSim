@@ -39,6 +39,7 @@ pub mod llama3_dense_tp;
 pub mod llama3_dp_attn_tp_ffn;
 pub mod mimo_v2_model_cfg;
 pub mod mimo_v2_vllm_fp8_swa_moe;
+pub mod minimax_m4_ep_moe_dspark;
 pub mod model_cfg;
 pub mod moe_model_cfg;
 pub mod qwen35_model_cfg;
