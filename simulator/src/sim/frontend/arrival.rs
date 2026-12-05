@@ -43,11 +43,14 @@ pub struct ScheduledRequest<Definition: RequestDefinition> {
 
 impl<Definition: RequestDefinition> ScheduledRequest<Definition> {
     /// Stamp release-dependent core facts while preserving the typed definition.
-    pub fn realize_at(&self, arrival_time: Time) -> Request<Definition> {
+    /// `sent_time` is set only when something held the request between its
+    /// send and `arrival_time` (a workload front end).
+    pub fn realize_at(&self, arrival_time: Time, sent_time: Option<Time>) -> Request<Definition> {
         Request::new(
             RequestCore {
                 id: self.release.request_id,
                 arrival_time,
+                sent_time,
                 slo: self.slo,
                 scheduling: SchedulingContract {
                     priority: self.scheduling.priority,

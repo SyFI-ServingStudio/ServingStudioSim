@@ -89,6 +89,19 @@ pub struct WorkloadSpec {
     /// either arrival mode; omit for no cap.
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// Serving front end (API server: chat template + tokenize) in front of the
+    /// engine, as this many FIFO workers. Omit for none: requests reach the
+    /// engine at arrival. Applied before `max_concurrency`.
+    #[serde(default)]
+    pub frontend_workers: Option<u32>,
+    /// Front-end time per request (ms), on top of the per-token cost.
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub frontend_fixed_ms: f64,
+    /// Front-end time per prompt token (µs), counting `input_len + prefix_len`.
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub frontend_us_per_prompt_token: f64,
     /// When a new top-level unit becomes eligible: `trace_timed` replays the
     /// trace's own arrival timeline, `saturated` makes every unit eligible at
     /// once. Independent of `max_concurrency`, which caps how many may be
