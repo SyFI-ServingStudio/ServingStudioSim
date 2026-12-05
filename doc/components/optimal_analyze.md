@@ -258,6 +258,61 @@ critical-path load imbalance. It is not assigned to individual kernels because
 there is no unique additive leaf attribution for a `max - mean` critical-path
 gap.
 
+#### Routed-expert imbalance inside a fused EP MoE leaf
+
+A fused expert-parallel MoE call (`mega_moe`) is **one** leaf, not a `Max` over
+ranks: one kernel synchronizes the EP group, its profiled time is the slowest
+rank's (`max` over ranks per launch, median over launches), and the slot
+histogram that sets that rank's load is a key of the row. Replacing `Max` by the
+mean therefore never sees expert or rank routing imbalance; it sits inside the
+leaf's observed time. Before this section the leaf's FLOPs and HBM bytes were
+those the profiler counted on its rank 0, which `fold_layerwise_expert_counts`
+orders first: the rank with the most non-empty slots, ties broken by rows. That
+rank's routed rows lie between the mean and the busiest rank's (a DeepSeek-V4.1
+EP4 corpus layer at 1024 tokens per rank: 6300 against a mean of 6144 and a max
+of 6464), so part of the imbalance was counted as hardware-necessary work (R5)
+and the rest read as kernel gap.
+
+The leaf now also reports the same call at a balanced histogram:
+
+- **Simulator.** `MegaMoeLayersOp` also prices the call under forced-balance
+  routing (`MegaMoeKernelConfig::with_balanced_routing`: every token's `top_k`
+  distinct slots drawn uniformly over the same physical slots, DeepInfer's
+  `force_load_balance`), which has the same total routed rows and equal expected
+  rows on every slot and rank, from the same kernel cache. When the routed call
+  is slower, the leaf reports `LeafMetrics::routing_imbalance_ms = t_routed −
+  t_balanced` and logs the balanced call's FLOPs and bytes; its time and energy
+  stay the routed call's. A skewed router that touches fewer experts can make
+  the call faster than balanced; that leaf reports nothing. A forced-balance run
+  builds no reference and logs exactly what it did before. The value rides in the
+  `cost_log` column `slot_routing_imbalance_ms` (slot-aligned, null for a row in
+  which every slot is 0).
+- **Analyzer.** Every rung from R2 down takes the leaf at its balanced time,
+  `slot_time_ms − slot_routing_imbalance_ms`, with the balanced work, so
+  batching, kernel, power and hardware gaps are those of the balanced call. The
+  rows that carry a value are folded once more at observed times; the difference
+  is the routing share of `R1 − R2`:
+
+  ```text
+  imbalance_routing_w = A_w × (Σ_rows fold(observed) − Σ_rows fold(balanced R2)) / 1000
+  imbalance           = R1 − R2 = rank-Max imbalance + imbalance_routing
+  ```
+
+  The waterfall keeps one `imbalance` bucket (its buckets still sum to R0);
+  each level carries `imbalance_routing` beside it when non-zero, and each
+  `kernels[]` entry its additive share as `routing_imbalance` (observed minus
+  balanced contribution, so the shares add to the scope value). Scoped and
+  `kernel-limits` reports take the same balanced leaf time.
+
+The reference is a seeded draw, so at small token counts its own histogram is
+not perfectly flat; that residual stays inside the balanced time and
+understates the routing share. Even a `routing: uniform` run with EPLB slots
+reports a small share: its replicas sit on whichever experts the uniform history
+favoured. Applying this to another fused EP MoE kind
+(`mega_moe_relu2_postnorm`) or arch means building its MegaMoE leaf through
+`MegaMoeLayersOp` (or the same reference), and profiling the forced-balance
+rows of its configs.
+
 ### R3 — Per-config best
 
 R3 asks what the same fixed structural kernel configuration could cost at its
