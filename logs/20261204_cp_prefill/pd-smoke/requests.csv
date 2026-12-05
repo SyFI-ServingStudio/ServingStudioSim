@@ -1,0 +1,5 @@
+request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms
+session_0_round_000000,0,0,0,0,20480,3,5
+session_0_round_000001,0,1,0,20480,64,3,5
+session_0_round_000002,0,2,0,20480,12288,3,0
+session_1_round_000000,1,0,0,0,1024,3,0
