@@ -222,7 +222,10 @@ if __name__ == "__main__":
         from profiling.runners.attention.sparse_shared_kv_explorer_gluon import make_launch
     else:
         make_launch = default_launch
-    for h in (16, 128):
+    supported_heads = (128,) if cfg.backend == "gluon_paged_tcgen05" else (16, 128)
+    if any(h not in supported_heads for h in cfg.signed_heads or ()):
+        p.error(f"{cfg.backend} supports head counts {supported_heads}")
+    for h in supported_heads:
         for s in [(1, 2065, 1), (9, 32771, 9), (48, 2051, 9), (150, 8195, 1)]:
             check(s[0], s[1], h, s[2], make_launch=make_launch)
     for h in cfg.signed_heads or ():
