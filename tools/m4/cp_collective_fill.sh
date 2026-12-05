@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Run inside the designated 8-GPU allocation, with a writable scratch runner
 # snapshot for cold replays of the existing MNNVL hidden-state collectives.
+# Pass b300 to consume the B300 work files on a B300 host.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-source "$repo/../.env"
+gpu=${1:-b200}
+case "$gpu" in b200|b300) ;; *) echo "expected b200 or b300" >&2; exit 2 ;; esac
+if [[ -f "$repo/../.env" ]]; then source "$repo/../.env"; fi
 run=$repo/logs/20261204_cp_prefill/collective
-snapshot=$repo/tmp/cp-prefill/collective/src
+out=$run
+if [[ $gpu == b300 ]]; then out=$run/b300; fi
+snapshot=$repo/tmp/cp-prefill/collective/$gpu/src
 mkdir -p "$snapshot/profiling"
 rsync -a --exclude='profile_db*' --exclude=__pycache__ "$repo/profiling/" "$snapshot/profiling/"
 for module in launcher gpu reference_engines; do ln -sfn "$repo/$module" "$snapshot/$module"; done
@@ -26,8 +31,8 @@ runner.write_text(source[:start] + '''def _graph_time_ms(torch, run_once, bytes_
 
 ''' + source[end:])
 PY
-export VIBESIM_PROFILE_IMAGES='{"vllm_env":"vibesim-profiler-vllm:7fa5e1bfdafe6111"}'
+if [[ -z ${VIBESIM_PROFILE_IMAGES:-} ]]; then export VIBESIM_PROFILE_IMAGES='{"vllm_env":"vibesim-profiler-vllm:7fa5e1bfdafe6111"}'; fi
 uv run --project "$repo" --no-sync python -m launcher kernel-profile fill \
-    --work "$run/b200-work.json" --output-dir "$run/output" --db "$run/db"
+    --work "$run/$gpu-work.json" --output-dir "$out/output" --db "$out/db"
 uv run --project "$repo" --no-sync python -m launcher kernel-profile fill \
-    --work "$run/b200-large-hidden.json" --output-dir "$run/output-large" --db "$run/db"
+    --work "$run/$gpu-large-hidden.json" --output-dir "$out/output-large" --db "$out/db"
