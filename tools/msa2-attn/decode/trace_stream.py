@@ -41,6 +41,7 @@ NAMES = {
     "PREP_WAIT": "Wait for free query bank",
     "PROD_ROW_WAIT": "Wait for page map",
     "W_QUERY": "MMA wait for query TMA",
+    "W_DEN": "Wait for even denominator",
     "W_S": "Wait for score bank",
     "W_SCORE": "Wait for score bank",
     "W_SCORE_BANK": "Wait for score bank",
@@ -76,7 +77,12 @@ def segments(c):
     )
     commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];"
     span("mov.u32 ap,", commit, "Issue QK", after="W_QK:")
-    span("    rem.u32 ks,t,4;", commit, "Issue PV from the KV ring", after="W_P:")
+    span(
+        "mad.lo.u32 ks,iter,16,t;" if c.prefetch else "rem.u32 ks,t,4;",
+        commit,
+        "Issue PV from the KV ring",
+        after="W_P:",
+    )
     span(
         "    add.u32 tmp,scol,0;",
         "    mov.f32 fa,0ff149f2ca;",

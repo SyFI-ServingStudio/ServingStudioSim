@@ -1,7 +1,7 @@
 """Expand register-indexed instructions for the H128 SW64 attention kernel.
 
 Each lane in a softmax warpgroup owns one head and all 128 scores of a tile.
-The two warpgroups alternate tiles. QK and PV use the same four page slots.
+The two warpgroups alternate tiles. QK and PV use the same paged KV ring.
 PV reads the non-RoPE suffix and releases the slot. Persistent CTAs have
 independent QK and PV issue warps.
 """
@@ -10,6 +10,21 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+
+
+# Two query banks and five KV slots each occupy 32 KiB. Pack the CTA's
+# page maps, normalization state and barriers into the final 3 KiB.
+KV_BYTES = 32768
+PERSISTENT_SLOTS = 5
+CONTROL = (2 + PERSISTENT_SLOTS) * KV_BYTES
+PERSISTENT_BYTES = CONTROL + 3072
+TMEM_POINTER = CONTROL + 352
+PAGE_MAPS = CONTROL + 384
+ROW_MAXIMA = PAGE_MAPS + 1024
+FINAL_DEN = ROW_MAXIMA + 1024
+DEN_READY = FINAL_DEN + 512
+KV_READY = DEN_READY + 16
+KV_FREE = KV_READY + 8 * PERSISTENT_SLOTS
 
 
 @dataclass(frozen=True)
@@ -25,7 +40,7 @@ class Geometry:
 
     @property
     def shared_bytes(self):
-        return 212992 if self.prefetch else 172032
+        return PERSISTENT_BYTES if self.prefetch else 172032
 
 
 def _regs(name, count):
@@ -171,6 +186,14 @@ def _output_tiles(normalize, partial=False, direct=False):
 def _metadata(c, row, cursor, bank):
     pages_per_split = 128 // c.splits
     meta_offset = f"add.u32 sp,sp,{bank};" if bank else ""
+    if c.prefetch:
+        # A signed logical index is validated before translation. A physical
+        # page number uses fewer than 27 bits on both supported devices.
+        base = PAGE_MAPS
+        store = "bfi.b32 phys,valid,phys,27,5; st.shared.b32 [sp],phys;"
+    else:
+        base = 163968
+        store = "st.shared.u32 [sp],phys; st.shared.u32 [sp+1024],valid;"
     return f"""
     mov.u32 row,{row};
     mul.wide.u32 gp,row,4;
@@ -197,10 +220,9 @@ def _metadata(c, row, cursor, bank):
     max.s32 valid,valid,0;
     @!pred mov.u32 valid,0;
     mad.lo.u32 sp,{cursor},4,sm;
-    add.u32 sp,sp,163968;
+    add.u32 sp,sp,{base};
     {meta_offset}
-    st.shared.u32 [sp],phys;
-    st.shared.u32 [sp+1024],valid;
+    {store}
 """
 
 
@@ -262,7 +284,6 @@ def _row_schedule(c):
             "ROW_BANKS",
             "MAP_READY",
             "FIRST_RING",
-            "STAT_OFFSET",
             "PREFETCH_INIT",
             "WAIT_SCORE",
             "SCORE_READ",
@@ -301,9 +322,8 @@ def _row_schedule(c):
         return schedule
     banks = """
         and.b32 xx,iter,1;
-        mul.lo.u32 qbase,xx,172032;
-        mul.lo.u32 mbase,xx,40832;
-        mul.lo.u32 sbank,xx,40960;
+        mul.lo.u32 qbase,xx,32768;
+        mul.lo.u32 mbase,xx,512;
     """
     schedule.update(
         # Each 128-column score bank can be overwritten as soon as its
@@ -325,30 +345,30 @@ def _row_schedule(c):
         PV_ROW:
             mov.u32 t,0; bra MMA_PV;
         """,
-        WAIT_SCORE="""
+        WAIT_SCORE=f"""
             setp.lt.u32 pred,t,2; setp.eq.and.u32 pred,iter,0,pred; @pred bra SCORE_CLEAR;
             add.u32 xx,t,14; shr.u32 phase,xx,1; and.b32 phase,phase,1;
-            mad.lo.u32 br,side,8,sm; add.u32 br,br,169360;
+            mad.lo.u32 br,side,8,sm; add.u32 br,br,{CONTROL + 272};
         W_SCORE:
             mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SCORE;
         SCORE_CLEAR:
             tcgen05.fence::after_thread_sync;
         """,
-        SCORE_READ="""
+        SCORE_READ=f"""
             tcgen05.fence::before_thread_sync; bar.warp.sync 0xffffffff;
             setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
-            @pred mbarrier.arrive.shared::cta.b64 _,[br+169360];
+            @pred mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 272}];
         """,
         PV_OPERAND="mad.lo.u32 pcol,side,32,tbase; add.u32 pcol,pcol,448;",
         # The previous PV must consume both this P bank and its rescale
         # factor. At a row boundary wait for tile 15, whose softmax also read
         # the previous row's final even maximum before starting a new row.
-        STAT_CREDIT="""
+        STAT_CREDIT=f"""
             setp.eq.u32 pred,t,0; setp.eq.and.u32 pred,iter,0,pred; @pred bra P_FREE;
-            mad.lo.u32 xx,t,2,side; setp.eq.u32 pred,xx,0; add.u32 xx,xx,14;
-            @pred mov.u32 xx,15;
-            and.b32 yy,xx,3; shr.u32 phase,xx,2; and.b32 phase,phase,1;
-            mad.lo.u32 br,yy,8,sm; add.u32 br,br,169120;
+            mad.lo.u32 xx,t,2,side; setp.eq.u32 pred,xx,0;
+            mad.lo.u32 xx,iter,16,xx; sub.u32 xx,xx,2; @pred add.u32 xx,xx,1;
+            rem.u32 yy,xx,{PERSISTENT_SLOTS}; div.u32 phase,xx,{PERSISTENT_SLOTS};
+            and.b32 phase,phase,1; mad.lo.u32 br,yy,8,sm; add.u32 br,br,{KV_FREE};
         W_P_BANK:
             mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_P_BANK;
         P_FREE:
@@ -359,25 +379,28 @@ def _row_schedule(c):
         """,
         ROW_BANKS=banks,
         FIRST_RING="setp.eq.and.u32 pred,iter,0,pred;",
-        STAT_OFFSET="add.u32 sp,sp,sbank;",
-        PREFETCH_INIT="""
+        PREFETCH_INIT=f"""
             setp.lt.u32 pred,tid,4; @!pred bra CREDIT_END;
             mad.lo.u32 br,tid,8,sm;
             setp.lt.u32 p2,tid,2; selp.u32 tmp,1,8,p2;
-            mbarrier.init.shared::cta.b64 [br+169328],tmp;
+            mbarrier.init.shared::cta.b64 [br+{CONTROL + 240}],tmp;
         CREDIT_END:
+            setp.lt.u32 p2,tid,{PERSISTENT_SLOTS}; mad.lo.u32 br,tid,8,sm;
+            @p2 mbarrier.init.shared::cta.b64 [br+{KV_READY}],1;
+            @p2 mbarrier.init.shared::cta.b64 [br+{KV_FREE}],1;
+            setp.eq.u32 p2,tid,0; @p2 mbarrier.init.shared::cta.b64 [sm+{DEN_READY}],4;
             setp.lt.u32 p2,tid,2; mad.lo.u32 br,tid,8,sm;
-            @p2 mbarrier.init.shared::cta.b64 [br+169360],4;
+            @p2 mbarrier.init.shared::cta.b64 [br+{CONTROL + 272}],4;
         """,
         PREFETCH_NEXT=f"""
             setp.eq.u32 pred,warp,15; @pred bra PV_WARP;
-            setp.eq.u32 pred,lane,0; add.u32 br,sm,169328;
+            setp.eq.u32 pred,lane,0; add.u32 br,sm,{CONTROL + 240};
             @pred mbarrier.arrive.shared::cta.b64 _,[br];
             {_advance(c, "PREP_ROW")}
         PREP_ROW:
             {banks}
             setp.lt.u32 pred,iter,2; @pred bra PREP_FREE;
-            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169344;
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,{CONTROL + 256};
             shr.u32 phase,iter,1; sub.u32 phase,phase,1; and.b32 phase,phase,1;
         PREP_WAIT:
             mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra PREP_WAIT;
@@ -389,23 +412,120 @@ def _row_schedule(c):
             sub.u32 idx,tid,448;
             {_query("bi", 32, "NEXT_Q", "qbase")}
             fence.proxy.async.shared::cta; bar.warp.sync 0xffffffff;
-            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169328;
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,{CONTROL + 240};
             setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];
             {_advance(c, "PREP_ROW")}
         """,
-        MAP_READY="""
-            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169328;
+        MAP_READY=f"""
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,{CONTROL + 240};
             shr.u32 phase,iter,1; and.b32 phase,phase,1;
         PROD_ROW_WAIT:
             mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra PROD_ROW_WAIT;
         """,
-        RELEASE_BANK="""
+        RELEASE_BANK=f"""
             bar.warp.sync 0xffffffff;
-            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169344;
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,{CONTROL + 256};
             setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];
         """,
     )
     return schedule
+
+
+def _storage(c, tiles):
+    """Shared addresses and dependency epochs for split and persistent CTAs."""
+    persistent = c.prefetch
+    slots = PERSISTENT_SLOTS if persistent else 4
+    barriers = CONTROL if persistent else 169088
+    base = 2 * KV_BYTES if persistent else KV_BYTES
+    ready = KV_READY if persistent else 169088
+    free = KV_FREE if persistent else 169120
+    count_loads = []
+    for j in range(8):
+        count_loads.append(f"ld.shared.u32 vld{j},[sp+{j * 4}];")
+        if persistent:
+            count_loads.append(f"shr.u32 vld{j},vld{j},27;")
+    # The five-slot ring carries over the row boundary. A global tile
+    # number determines both its slot and its mbarrier generation.
+    tile = "ks" if persistent else "t"
+    phase_tile = "phase" if persistent else "t"
+    plan = dict(
+        KV_SLOTS=slots,
+        KV_BASE=base,
+        V_BASE=base + 512,
+        PIPE_BARRIERS=barriers,
+        KV_READY=ready,
+        KV_FREE=free,
+        SCORE_READY=barriers + 64,
+        P_READY=barriers + 80,
+        MAX_READY=barriers + 96,
+        TMEM_POINTER=TMEM_POINTER if persistent else 163840,
+        PAGES_BASE=PAGE_MAPS if persistent else 163968,
+        MASK_BASE=PAGE_MAPS if persistent else 164992,
+        STATE_BASE=ROW_MAXIMA if persistent else 166016,
+        MAX_BASE=ROW_MAXIMA if persistent else 168064,
+        UNPACK_PHYSICAL="and.b32 phys,phys,0x7FFFFFF;" if persistent else "",
+        LOAD_VALID="\n".join(count_loads),
+        KV_SLOT=("mad.lo.u32 ks,iter,16,t; " if persistent else "") + f"rem.u32 ks,{tile},{slots};",
+        KV_PHASE=("mad.lo.u32 phase,iter,16,t; " if persistent else "")
+        + f"div.u32 phase,{phase_tile},{slots};",
+        PREVIOUS_SLOT=("mad.lo.u32 tmp,iter,16,tmp; " if persistent else "")
+        + f"rem.u32 yy,tmp,{slots};",
+    )
+    if persistent:
+        plan.update(
+            PUBLISH_STATE="st.shared.f32 [sp],m;",
+            # Only the last pair of tiles publishes a denominator. Both
+            # groups contribute at the odd group's final running maximum.
+            PUBLISH_DEN=f"""
+                setp.ne.u32 pred,t,7; @pred bra DEN_DONE;
+                mad.lo.u32 sp,head,4,sm; setp.ne.u32 pred,side,0; @pred bra DEN_ODD;
+                st.shared.f32 [sp+{FINAL_DEN}],den; bar.warp.sync 0xffffffff;
+                setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[sm+{DEN_READY}];
+                bra DEN_DONE;
+            DEN_ODD:
+                and.b32 phase,iter,1;
+            W_DEN:
+                mbarrier.test_wait.parity.shared::cta.b64 ok,[sm+{DEN_READY}],phase;
+                @!ok bra W_DEN;
+                ld.shared.f32 tmpf,[sp+{FINAL_DEN}]; fma.rn.f32 tmpf,tmpf,alpha,den;
+                st.shared.f32 [sp+{FINAL_DEN}],tmpf;
+            DEN_DONE:
+            """,
+            CORRECTION=f"""
+                mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,{ROW_MAXIMA};
+                ld.shared.f32 m,[sp]; mov.f32 fa,old; mov.f32 old,m;
+                setp.eq.u32 pred,t,0; @pred bra CORR_SKIP;
+                setp.gt.f32 changed,m,fa; vote.sync.any.pred anychange,changed,0xffffffff;
+                @!anychange bra CORR_SKIP;
+                sub.f32 alpha,fa,m; mul.f32 alpha,alpha,0f3db8aa3b; ex2.approx.ftz.f32 alpha,alpha;
+                sub.u32 tmp,t,1;
+            """,
+            FINAL_DEN=f"ld.shared.f32 den,[sp+{FINAL_DEN}];",
+            LAST_PV=f"""
+                mad.lo.u32 xx,iter,16,15; rem.u32 yy,xx,{slots}; div.u32 phase,xx,{slots};
+                and.b32 phase,phase,1; mad.lo.u32 br,yy,8,sm; add.u32 br,br,{free};
+            """,
+        )
+    else:
+        plan.update(
+            PUBLISH_STATE="st.shared.f32 [sp],alpha; st.shared.f32 [sp+2048],m;",
+            PUBLISH_DEN="st.shared.f32 [sp+1024],den;",
+            CORRECTION="""
+                setp.lt.u32 pred,t,1; @pred bra CORR_SKIP;
+                mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,166016;
+                ld.shared.f32 alpha,[sp]; setp.lt.f32 changed,alpha,0f3f800000;
+                vote.sync.any.pred anychange,changed,0xffffffff; @!anychange bra CORR_SKIP;
+                sub.u32 tmp,t,1;
+            """,
+            FINAL_DEN="""
+                ld.shared.f32 den,[sp+167040]; ld.shared.f32 z,[sp+167552];
+                ld.shared.f32 m,[sp+168064]; ld.shared.f32 old,[sp+168576];
+                sub.f32 fa,m,old; mul.f32 fa,fa,0f3db8aa3b; ex2.approx.ftz.f32 fa,fa;
+                fma.rn.f32 den,den,fa,z;
+            """,
+            LAST_PV=f"add.u32 br,sm,{free + 8 * ((tiles - 1) % slots)}; mov.u32 phase,{((tiles - 1) // slots) % 2};",
+        )
+    return plan
 
 
 def _epilogue(c):
@@ -500,31 +620,33 @@ def generate(c, keep_ctas=0, reuse_tmem=False):
         "Q_BASE": "qbase" if c.prefetch else "0",
         "META_OFFSET": "add.u32 sp,sp,mbase;" if c.prefetch else "",
         **_row_schedule(c),
+        **_storage(c, tiles),
         "SPLITS": c.splits,
         "PAGES_PER_SPLIT": tiles * 8,
         "PAGES": c.pages,
         "ROWS": c.rows,
         "NT": tiles,
         "NHALF": tiles // 2,
-        "LASTBAR": 169120 + 8 * ((tiles - 1) % 4),
-        "LASTPHASE": ((tiles - 1) // 4) % 2,
         "STORE_STATS": "",
     }
     parts["ALLOCATE"] = (
         ""
         if reuse_tmem
-        else """
+        else f"""
     setp.eq.u32 pred,warp,12;
     @!pred bra ALLOC_END;
-    add.u32 tmp,sm,163840;
+    add.u32 tmp,sm,{parts["TMEM_POINTER"]};
     tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmp],512;
 ALLOC_END:
 """
     )
     parts["KEEP_TMEM"] = ""
     if keep_ctas:
+        # The following split specialization reads the handle at its own
+        # fixed offset, after the completed prefix releases shared storage.
+        handoff = "@pred st.shared.u32 [sm+163840],tbase;" if c.prefetch else ""
         parts["KEEP_TMEM"] = (
-            f"mov.u32 tmp,%ctaid.x; setp.lt.u32 pred,tmp,{keep_ctas}; @pred bra EXIT;"
+            f"mov.u32 tmp,%ctaid.x; setp.lt.u32 pred,tmp,{keep_ctas}; {handoff} @pred bra EXIT;"
         )
     if c.splits > 1:
         parts["STORE_STATS"] = f"""

@@ -22,6 +22,13 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     merge_partials,
     tail_geometry,
 )
+from profiling.runners.attention.sparse_shared_kv_cute_stream.ptx import (
+    CONTROL,
+    KV_BYTES,
+    KV_FREE,
+    KV_READY,
+    PERSISTENT_SLOTS,
+)
 from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 STAGES = ("setup", "ring", "scaffold", "qk", "softmax", "pv", "main", "full")
@@ -48,15 +55,16 @@ def body(c, stage):
         R_ROW:
         mov.u32 t,0; mov.u32 sums0,0;
         R_TILE:
-        and.b32 ks,t,3; shr.u32 phase,t,2; and.b32 phase,phase,1;
+        mad.lo.u32 xx,iter,16,t; rem.u32 ks,xx,{PERSISTENT_SLOTS};
+        div.u32 phase,xx,{PERSISTENT_SLOTS}; and.b32 phase,phase,1;
         mad.lo.u32 br,ks,8,sm;
-        R_WAIT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br+169088],phase; @!ok bra R_WAIT;
-        mad.lo.u32 sp,ks,32768,sm; ld.shared.u32 tmp,[sp+32768]; xor.b32 sums0,sums0,tmp;
-        mbarrier.arrive.shared::cta.b64 _,[br+169120];
+        R_WAIT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br+{KV_READY}],phase; @!ok bra R_WAIT;
+        mad.lo.u32 sp,ks,32768,sm; ld.shared.u32 tmp,[sp+{2 * KV_BYTES}]; xor.b32 sums0,sums0,tmp;
+        mbarrier.arrive.shared::cta.b64 _,[br+{KV_FREE}];
         add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra R_TILE;
         mul.wide.u32 gp,bi,49152;add.u64 gp,gp,optr;st.global.u32 [gp],sums0;
         and.b32 tmp,iter,1;mad.lo.u32 br,tmp,8,sm;
-        mbarrier.arrive.shared::cta.b64 _,[br+169344],8;
+        mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 256}],8;
         add.u32 bi,bi,{c.grid}; add.u32 iter,iter,1;
         setp.lt.u32 pred,bi,{c.rows}; @pred bra R_ROW; bra END;
         PREP:
@@ -73,7 +81,8 @@ def body(c, stage):
     cut(sync, "bar.sync 3,128;", sync, after="W_EPI:")
     if stage == "pv":
         return source
-    cut("rem.u32 ks,t,4;", "mad.lo.u32 br,ks,8,sm;", "rem.u32 ks,t,4;", after="W_P:")
+    slot = f"mad.lo.u32 ks,iter,16,t; rem.u32 ks,ks,{PERSISTENT_SLOTS};"
+    cut(slot, "mad.lo.u32 br,ks,8,sm;", slot, after="W_P:")
     cut(sync, "CORR_SKIP:", sync, after="W_PREV:")
     if stage == "softmax":
         return source
@@ -85,24 +94,22 @@ def body(c, stage):
     previous = source.rindex("setp.eq.u32 pred,t,0;", soft, source.index("W_P_BANK:", soft))
     stop = source.index(sync, source.index("P_FREE:", previous)) + len(sync)
     p_wait = source[previous:stop]
-    previous = source.index(
-        "mad.lo.u32 br,side,8,sm;", source.index("st.shared.f32 [sp+2048],m;", soft)
-    )
+    previous = source.index("mad.lo.u32 br,side,8,sm;", source.index("st.shared.f32 [sp],m;", soft))
     stop = source.index("@pred mbarrier.arrive.shared::cta.b64 _,[br];", previous) + len(
         "@pred mbarrier.arrive.shared::cta.b64 _,[br];"
     )
     max_ready = source[previous:stop]
     signal = f"""
         bar.warp.sync 0xffffffff; setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
-        @pred mbarrier.arrive.shared::cta.b64 _,[br+169360];
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 272}];
         {max_wait}
         {p_wait}
         {max_ready}
         mad.lo.u32 br,side,8,sm;
-        @pred mbarrier.arrive.shared::cta.b64 _,[br+169168];
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 80}];
     """
     cut(sync, "add.u32 t,t,1;", sync + signal, after="W_SOFT:")
-    cut("setp.lt.u32 pred,t,1;", "CORR_SKIP:", after="W_STAT:")
+    cut("mad.lo.u32 idx,side,128,head;", "CORR_SKIP:", after="W_STAT:")
     if stage == "scaffold":
         cut("mov.u32 ap,qbase;", "mad.lo.u32 br,side,8,sm;", after="SCORE_CLEAR:")
     return source
