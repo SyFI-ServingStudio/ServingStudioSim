@@ -14,10 +14,10 @@ p.add_argument("--smoke", action="store_true")
 p.add_argument(
     "--backend",
     default="split_decode",
-    choices=("split_decode", "cute_paged_decode", "gluon_paged_tcgen05"),
+    choices=("triton", "split_decode", "cute_paged_decode", "gluon_paged_tcgen05"),
 )
 p.add_argument("--heads", type=int, nargs="+", default=[16, 128])
-p.add_argument("--group", type=int, nargs="+", default=[1, 9])
+p.add_argument("--group", type=int, nargs="+", choices=range(1, 10), default=range(1, 10))
 args = p.parse_args()
 specs = []
 for h, g in product(args.heads, args.group):
