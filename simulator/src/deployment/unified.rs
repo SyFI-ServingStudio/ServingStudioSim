@@ -224,6 +224,8 @@ impl Deployment for UnifiedDeployment {
         } = &g.worker
         {
             apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?;
+        } else if let IterWorkerSel::Speculative { prefix_tiers, .. } = &g.worker {
+            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?;
         }
 
         let dp_cfg = SimpleDpConfig {
@@ -1771,6 +1773,7 @@ pools:
             max_batch_tokens: 8192,
             draft_tokens,
             acceptance_seed: Some(7),
+            prefix_tiers: Default::default(),
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
             gpu_time_multiplier: 1.0,

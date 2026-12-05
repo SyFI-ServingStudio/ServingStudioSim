@@ -490,7 +490,7 @@ impl StateRetentionSpec {
 
 /// Host tiers behind a prefix cache: DRAM, then SSD, each per GPU. Flattened
 /// into `pipeline_chunked_prefill` (one set per pipeline) and
-/// `chunked_prefill` (one set per attention DP rank); every key absent is no
+/// `chunked_prefill` or `speculative` (one set per attention DP rank); every key absent is no
 /// tier. A session request whose context is in a tier but not in HBM reads
 /// it back when admission reaches it, as vLLM's KV connector does; the rest
 /// is not vLLM.
@@ -1272,6 +1272,9 @@ pub enum IterWorkerSel {
         /// How the arch's KV layout is charged; see [`KvAccountingSpec`].
         #[serde(flatten)]
         kv_accounting: KvAccountingSpec,
+        /// Per-attention-rank host tiers behind the retained prefix cache.
+        #[serde(flatten)]
+        prefix_tiers: PrefixTierSpec,
         /// Chunked-prefill cap: max tokens per batch. Decode spends it in query
         /// rows, so a resident decode costs the whole verify width here, and
         /// every scheduled request also costs the arch's drafting slots

@@ -95,6 +95,7 @@ pub fn list_params() -> Value {
                         ("chunked_prefill", PrefixTierSpec::PARAMS),
                         ("chunked_prefill", SquareCostSpec::PARAMS),
                         ("speculative", KvAccountingSpec::PARAMS),
+                        ("speculative", PrefixTierSpec::PARAMS),
                         ("speculative", KvAdmissionSpec::PARAMS),
                         ("pipeline_chunked_prefill", KvAccountingSpec::PARAMS),
                         ("pipeline_chunked_prefill", MicrobatchBudgetSpec::PARAMS),

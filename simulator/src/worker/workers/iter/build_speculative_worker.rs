@@ -25,11 +25,13 @@ use crate::worker::admission::{
 };
 use crate::worker::execution::SpeculativeIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::kv::TierBytes;
 use crate::worker::types::WorkerConfig;
 
 use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials, resolve_kv_accounting,
+    with_host_tiers,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -63,8 +65,8 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     );
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
     let num_partitions = model.num_attn_dp_groups().max(1) as usize;
-    let kv_accounting =
-        resolve_kv_accounting(&model.kv_cache_layout(), model.num_attn_shards(), &config);
+    let layout = model.kv_cache_layout();
+    let kv_accounting = resolve_kv_accounting(&layout, model.num_attn_shards(), &config);
     let chunk_end_alignment =
         prefill_chunk_end_quantum(&kv_accounting, &config).map(|quantum| ChunkEndAlignment {
             quantum,
@@ -101,6 +103,14 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
+    let kv_store = with_host_tiers(
+        kv_store,
+        TierBytes::of_layout(&layout).per_gpu(model.num_attn_shards()),
+        &config,
+        essentials.tiers_reports,
+        pool_tag,
+        id,
+    );
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.
@@ -116,10 +126,17 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         SpeculativeDecodeCompletion::new(draft_tokens, model.max_model_len(), acceptance_seed),
         drafting_slots,
     );
-    let admission = match chunk_end_alignment {
+    let mut admission = match chunk_end_alignment {
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
     };
+
+    if !config.prefix_tiers.is_empty() {
+        admission = admission.with_sticky_sessions();
+    }
+    if let Some(read_wait) = config.prefix_tier_read_wait {
+        admission = admission.with_read_wait(read_wait);
+    }
 
     IterBatchWorker::from_components(
         essentials.context,
@@ -250,6 +267,48 @@ mod tests {
         // what rejects a mismatched KV / lifecycle / execution combination.
         fn assert_iter_worker<W: IterWorker>() {}
         assert_iter_worker::<SpeculativeWorker<FakeSpeculativeModel>>();
+    }
+
+    #[test]
+    fn speculative_prefill_waits_for_the_host_prefix() {
+        use crate::common::SessionInput;
+        use crate::worker::kv::{TierSpec, TierWrites};
+
+        let store = shared_with(&[(0, 8, 2)]);
+        {
+            let mut requests = store.borrow_mut();
+            let definition = &mut requests[RequestId(0)].request.definition;
+            definition.session = SessionInput::Session {
+                session_id: 0,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 32,
+            };
+            definition.decoding = DecodingStrategy::Speculative {
+                accept_rate: AcceptanceProfile::Uniform(1.0),
+            };
+        }
+        let mut worker = build(
+            WorkerConfig {
+                prefix_tiers: vec![TierSpec {
+                    name: "dram",
+                    capacity_gb: 1.0,
+                    read_gb_per_s: 0.032768,
+                    writes: TierWrites::EveryContext,
+                }],
+                prefix_tier_warm_start: true,
+                ..config(KvAdmissionConfig::FullFootprint)
+            },
+            store.clone(),
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        let mut events = Vec::new();
+        // 32 tokens at 1024 bytes each take 1 ms to load.
+        assert_eq!(worker.tick(Time::ZERO, &mut events), Some(Time::from_ms(1.0)));
+        for step in 1..=8 {
+            worker.tick(Time::from_ms(step as f64), &mut events);
+        }
+        assert_eq!(store.borrow()[RequestId(0)].telemetry.prefix_cache_hit_tokens, Some(32));
+        assert_eq!(events.len(), 1);
     }
 
     #[test]
