@@ -407,7 +407,16 @@ pub async fn run_optimality(
     );
 
     let level_entries = levels::levels_json(&tier_aggregates, necessary_work_floors);
-    let kernel_entries = kernel::kernel_levels_json(&kernel_locations, &kernel_rungs_by_location);
+    let routing_imbalance_by_location = kernel::aggregate_kernel_routing_imbalance(
+        &sampled_rungs_by_location_worker,
+        &tier_aggregates.worker_anchor_factors,
+        kernel_locations.len(),
+    );
+    let kernel_entries = kernel::kernel_levels_json(
+        &kernel_locations,
+        &kernel_rungs_by_location,
+        &routing_imbalance_by_location,
+    );
 
     let analysis_meta = json!({
         "log_dir": log_dir.display().to_string(),
@@ -510,7 +519,8 @@ fn definitions(lock_batch_size: bool) -> Value {
         "ladder": {
             "real": "span × G — GPU·s actually held (includes idle)",
             "busy": "Σ total_time_ms × G — no scheduler idle; gap vs real = idle",
-            "balanced": "real slot times, Max folded to mean — perfect load balance; gap = imbalance",
+            "balanced": "real slot times, Max folded to mean — perfect load balance; a leaf that logs slot_routing_imbalance_ms (a fused EP MoE call priced at its busiest rank) enters at its time under uniform routing, with that call's FLOPs/bytes; gap = imbalance",
+            "imbalance_routing": "the part of imbalance that is routed-expert imbalance inside such leaves: the fold at observed leaf times minus balanced; present only when non-zero (a kernels[] entry carries its share as routing_imbalance)",
             "per_config_best": per_config_best,
             "network": "communication leaves are limited like local ones, by their bytes moved per GPU: R3 at the config's grid bus bandwidth, R4a and R4b at the best grid bus bandwidth among the configs of the kind in this run's manifests (no sustained link rate is measured, so R4a = R4b for them), R5 at the one-way interconnect (half gpu/spec.json's bidirectional interconnect_bandwidth_gbps), except cross-node leaves (p2p_inter, NIC fabrics), whose R5 is their R4b because gpu/spec.json has no inter-node bandwidth; necessary work counts none of them",
             "sustained_limit": "R4a: active compute work / the back-to-back (power-capped) GEMM TFLOP/s of the leaf's dtype class, or active memory work / the back-to-back large-copy GB/s, from gpu/spec.json sustained; capped at achievable_limit's rate; same regime as hardware_limit; gap vs per_config_best = kernel_gap",

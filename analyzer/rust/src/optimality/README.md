@@ -28,6 +28,16 @@ its location (`KernelNecessaryWork::add_routed`) and to both floors at every
 scope (`Floors::add_routed`, scoped `routed_gpu_s`). Without the kind vocabulary
 R6/R7 are withheld.
 
+A fused EP MoE leaf hides routing imbalance inside one leaf (its time is the
+busiest rank's), so the simulator logs `slot_routing_imbalance_ms`: its time
+above the same call under forced-balance routing, with that balanced call's
+FLOPs/bytes. Every rung from R2 takes `slot_time_ms − slot_routing_imbalance_ms`
+(`fold::balanced_time_ms`); rows carrying a value are folded once more at
+observed times, and the difference is `imbalance_routing`, the routing part of
+`R1 − R2` (level field beside `imbalance`, per kernel `routing_imbalance`). See
+`doc/components/optimal_analyze.md`, "Routed-expert imbalance inside a fused EP
+MoE leaf". A log without the column folds as before.
+
 A communication leaf (`prepare::is_communication_kind`, the one list) is an
 ordinary leaf whose resource is the network: its bytes moved per GPU are divided
 by a link rate at every rung, and R6/R7 count it as unnecessary work (an ideal
