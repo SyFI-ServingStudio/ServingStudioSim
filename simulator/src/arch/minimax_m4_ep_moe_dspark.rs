@@ -48,6 +48,7 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
 use crate::arch::kv_layout::{
     ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
+pub mod pp;
 mod target;
 pub use target::MinimaxM4TargetModel;
 use crate::worklet::minimax_m4_attn_cp_tp::{collective, MinimaxM4AttnCpTpWorklet, CP_RANKS};
@@ -1632,6 +1633,42 @@ mod tests {
         let dp = kv_cache_layout(&m, &d, 1);
         dp.check_placement(1).unwrap();
         assert_eq!(dp.parts[0].per_gpu_bytes_per_entry(), 68.0 * 256.0);
+    }
+
+    #[test]
+    fn pp8_owns_all_layers_once_and_rejects_decode() {
+        use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+        let cfg = load_target();
+        let target = build_with(MinimaxM4Parallel {
+            draft_tokens: 0,
+            moe_path: MoePath::MegaMoe,
+            ..parallel(1, 1)
+        });
+        let pp = pp::Pipeline::new(target, &cfg, 8).unwrap();
+        assert_eq!(pp.activation_bytes_per_token(), 43008);
+        assert_eq!(pp.pipeline_kv_shares().unique.per_token_bytes(), 18564);
+        assert_eq!(pp.pipeline_kv_cache_layout().per_token_bytes(), 2457);
+        let chunk = UnifiedArchInput {
+            groups: vec![ArchGroupInput { batch_tokens: 513, prefill_tokens: 513,
+                prefill_chunk_pairs: vec![(65536, 512), (4096, 1)], ..Default::default() }],
+            ..Default::default()
+        };
+        for (index, stage) in pp.stages().iter().enumerate() {
+            let bpt = if index < 4 { 2457 } else { 2184 };
+            assert_eq!(stage.kv_cache_layout().per_token_bytes(), bpt);
+            assert_eq!(stage.gpus_per_replica(), 1);
+            let mut inputs = Vec::new();
+            stage.eval_iter_with_inputs(&chunk, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+            let manifest = stage.cost_log_manifest();
+            assert_eq!(inputs.len(), manifest.slots.len());
+            let text = serde_json::to_string(&manifest).unwrap();
+            assert_eq!(text.contains("embed_lookup"), index == 0);
+            assert_eq!(text.contains("epilogue.lm_head"), index == 7);
+            assert!(!text.contains("reduce_scatter"));
+        }
+        let mut decode = chunk;
+        decode.groups[0].decode_tokens = 1;
+        assert!(pp.whole.check_input(&decode).is_err());
     }
 
     fn spec_input(dp: usize, decodes: u32, kv: u32, prefill: Option<(u32, u32)>) -> SpeculativeArchInput {

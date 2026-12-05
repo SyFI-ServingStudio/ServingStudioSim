@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "reports": [
+    {
+      "log_dirs": [
+        "logs/minimax_m4_b300_pp8_prefill"
+      ],
+      "kv_cache": {
+        "schema_version": 1,
+        "pools": [
+          {
+            "pool_tag": "stage",
+            "pool": 0,
+            "worker_id": 0,
+            "group_id": 0,
+            "gpu_name": "NVIDIA B300",
+            "attention_shards": 1,
+            "layout": {
+              "parts": [
+                {
+                  "name": "msa2_kv",
+                  "model": "target",
+                  "precision": {
+                    "label": "fp8 e4m3",
+                    "tensors": [
+                      {
+                        "dtype": "fp8_e4m3"
+                      }
+                    ]
+                  },
+                  "growth": {
+                    "kind": "per_token",
+                    "tokens_per_entry": 1
+                  },
+                  "bytes_per_entry": 2304,
+                  "one_copy_bytes_per_entry": 2304,
+                  "per_gpu_bytes_per_entry": 2304.0,
+                  "prefix_reusable": true,
+                  "overhead": {
+                    "padded_bytes_per_entry": null,
+                    "copies": null,
+                    "stored_in": "shared_pool"
+                  },
+                  "placement": {
+                    "shards": 1,
+                    "replicas": 1
+                  }
+                },
+                {
+                  "name": "msa2_index",
+                  "model": "target",
+                  "precision": {
+                    "label": "fp4 e2m1 + ue8m0 scale per 32",
+                    "tensors": [
+                      {
+                        "dtype": "fp4_e2m1",
+                        "scale": {
+                          "dtype": "ue8m0",
+                          "per_values": 32
+                        }
+                      }
+                    ]
+                  },
+                  "growth": {
+                    "kind": "per_token",
+                    "tokens_per_entry": 4
+                  },
+                  "bytes_per_entry": 612,
+                  "one_copy_bytes_per_entry": 612,
+                  "per_gpu_bytes_per_entry": 612.0,
+                  "prefix_reusable": true,
+                  "overhead": {
+                    "padded_bytes_per_entry": null,
+                    "copies": null,
+                    "stored_in": "shared_pool"
+                  },
+                  "placement": {
+                    "shards": 1,
+                    "replicas": 1
+                  }
+                }
+              ],
+              "engine": {
+                "block_tokens": 16,
+                "fixed_device_bytes": 0
+              }
+            },
+            "options": {
+              "kv_overhead": "vllm",
+              "part_padding": [],
+              "prefix_caching": true,
+              "prefix_resume_points": "prompt_end",
+              "prefix_resume_interval_tokens": null,
+              "max_in_flight_tokens": 16384
+            },
+            "accounting": {
+              "budget_bytes": 36158799872,
+              "charged_fixed_device_bytes": 0,
+              "bytes_per_unit": 36,
+              "capacity_units": 1004411107,
+              "reserved_units": 0,
+              "charged_block_tokens": 16,
+              "parts": [
+                {
+                  "name": "msa2_kv",
+                  "charged_bytes_per_entry": 2304,
+                  "units_per_entry": 64,
+                  "held_copies": 1,
+                  "align_copy": null
+                },
+                {
+                  "name": "msa2_index",
+                  "charged_bytes_per_entry": 612,
+                  "units_per_entry": 17,
+                  "held_copies": 1,
+                  "align_copy": null
+                }
+              ]
+            },
+            "result": {
+              "max_model_len": 1048576,
+              "units_per_request_at_max_model_len": 71565312,
+              "admission_units_at_max_model_len": 71565312,
+              "request_parts": [
+                {
+                  "name": "msa2_kv",
+                  "tokens_held": 1048576,
+                  "entries": 1048576,
+                  "bytes": 2415919104,
+                  "per_gpu_bytes": 2415919104.0,
+                  "one_copy_bytes": 2415919104
+                },
+                {
+                  "name": "msa2_index",
+                  "tokens_held": 1048576,
+                  "entries": 262144,
+                  "bytes": 160432128,
+                  "per_gpu_bytes": 160432128.0,
+                  "one_copy_bytes": 160432128
+                }
+              ],
+              "one_copy_bytes_at_max_model_len": 2576351232,
+              "bytes_at_max_model_len": 2576351232,
+              "per_gpu_bytes_at_max_model_len": 2576351232.0,
+              "replication_at_max_model_len": 1.0,
+              "amplification_at_max_model_len": 1.0,
+              "max_concurrency_at_max_model_len": 14.034887558374649,
+              "other_kv_overhead": "none",
+              "other_max_concurrency_at_max_model_len": 14.034887558374649,
+              "capacity_tokens": 14716640
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

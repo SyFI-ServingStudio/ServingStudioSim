@@ -1,0 +1,35 @@
+--- a/profiling/runners/comm/p2p.py
++++ b/profiling/runners/comm/p2p.py
+@@ -69,5 +69,17 @@
+-            start = torch.cuda.Event(enable_timing=True)
+-            end = torch.cuda.Event(enable_timing=True)
+-            dist.barrier()
+-            start.record()
+-            for _ in range(rep):
++            # Verify every received value before collecting isolated cold sends.
++            tensor.fill_(3 if rank == 0 else -1)
++            if rank == 0:
++                dist.send(tensor, dst=1)
++            else:
++                dist.recv(tensor, src=0)
++                assert (tensor == 3).all().item()
++            from profiling.profilers.cupti_kernel_profiler import default_l2_flush_bytes
++            flush = torch.empty(max(256 << 20, default_l2_flush_bytes()), dtype=torch.uint8, device="cuda")
++            times = []
++            for i in range(rep):
++                flush.fill_(i % 256)
++                torch.cuda.synchronize()
++                dist.barrier()
++                start = torch.cuda.Event(enable_timing=True)
++                end = torch.cuda.Event(enable_timing=True)
++                start.record()
+@@ -78,4 +90,5 @@
+-            end.record()
+-            torch.cuda.synchronize()
+-            time_ms = start.elapsed_time(end) / rep
+-
++                end.record()
++                end.synchronize()
++                times.append(start.elapsed_time(end))
++            from statistics import median
++            time_ms = median(times)

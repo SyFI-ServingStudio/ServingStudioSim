@@ -1,0 +1,10 @@
+{
+  "work": "tmp/pp/mega-8192-work.json",
+  "specs": 1,
+  "gpus": [
+    0
+  ],
+  "units": 1,
+  "pieces": 1,
+  "failures": []
+}

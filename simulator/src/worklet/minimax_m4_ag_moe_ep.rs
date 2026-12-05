@@ -19,7 +19,9 @@
 //!                                                            (single_gemm, silu_and_mul)
 //! ```
 //!
-//! The shared expert is priced serially after the combine (no aux stream).
+//! At EP1 the norm producer supplies the local MXFP8 input (the same
+//! activation boundary as MegaMoE). The experts need no exchange. The
+//! shared expert runs serially with the routed work.
 
 use std::sync::Arc;
 
@@ -86,9 +88,9 @@ pub struct MinimaxM4AgMoeEpWorklet {
     pub name: String,
     ep_size: u32,
     gate: Op<MegaGateKernel>,
-    dispatch: Op<MoeEpQuantizedAllGatherKernel>,
+    dispatch: Option<Op<MoeEpQuantizedAllGatherKernel>>,
     experts: Op<Nvfp4FusedMoeKernel>,
-    combine: Op<MoeEpReduceScatterKernel>,
+    combine: Option<Op<MoeEpReduceScatterKernel>>,
     shared_gate_up: Op<SingleGemmKernel>,
     shared_act: Op<SiluAndMulKernel>,
     shared_down: Op<SingleGemmKernel>,
@@ -189,18 +191,22 @@ impl MinimaxM4AgMoeEpWorklet {
     ) -> Result<Self, BuildError> {
         let mk = |slot: &str| format!("{name}.{slot}");
         let gate = Op::new(mk("gate"), Arc::new(MegaGateKernel::build(mk("gate"), r.gate, bridge)?));
-        let dispatch = Op::new(
-            mk("dispatch"),
-            Arc::new(MoeEpQuantizedAllGatherKernel::build(mk("dispatch"), r.dispatch, bridge)?),
-        );
+        let dispatch = if r.ep_size > 1 {
+            let op = MoeEpQuantizedAllGatherKernel::build(mk("dispatch"), r.dispatch, bridge)?;
+            Some(Op::new(mk("dispatch"), Arc::new(op)))
+        } else {
+            None
+        };
         let experts = Op::new(
             mk("experts"),
             Arc::new(Nvfp4FusedMoeKernel::build(mk("experts"), r.experts, bridge)?),
         );
-        let combine = Op::new(
-            mk("combine"),
-            Arc::new(MoeEpReduceScatterKernel::build(mk("combine"), r.combine, bridge)?),
-        );
+        let combine = if r.ep_size > 1 {
+            let op = MoeEpReduceScatterKernel::build(mk("combine"), r.combine, bridge)?;
+            Some(Op::new(mk("combine"), Arc::new(op)))
+        } else {
+            None
+        };
         let shared_gate_up = Op::new(
             mk("shared_gate_up"),
             Arc::new(SingleGemmKernel::build(mk("shared_gate_up"), r.shared_gate_up, bridge)?),
@@ -227,20 +233,18 @@ impl MinimaxM4AgMoeEpWorklet {
     }
 
     pub fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+        let mut ops = vec![self.gate.compile(b)];
+        if let Some(dispatch) = &self.dispatch {
+            ops.push(dispatch.compile(b));
+        }
+        ops.push(self.experts.compile(b));
+        if let Some(combine) = &self.combine {
+            ops.push(combine.compile(b));
+        }
+        ops.extend([self.shared_gate_up.compile(b), self.shared_act.compile(b), self.shared_down.compile(b)]);
         CostNode::Labeled {
-            label: format!(
-                "{} (MinimaxM4AgMoeEpWorklet) [ep={}; MXFP8 AG + TRT-LLM MXFP4 MoE + RS, FP8 shared]",
-                self.name, self.ep_size
-            ),
-            child: Box::new(CostNode::Sum(vec![
-                self.gate.compile(b),
-                self.dispatch.compile(b),
-                self.experts.compile(b),
-                self.combine.compile(b),
-                self.shared_gate_up.compile(b),
-                self.shared_act.compile(b),
-                self.shared_down.compile(b),
-            ])),
+            label: format!("{} (MinimaxM4AgMoeEpWorklet) [ep={}; TRT-LLM MXFP4 MoE, FP8 shared]", self.name, self.ep_size),
+            child: Box::new(CostNode::Sum(ops)),
         }
     }
 
@@ -252,9 +256,9 @@ impl MinimaxM4AgMoeEpWorklet {
             per_rank_tokens: input.per_rank_tokens.clone(),
         };
         push(&self.gate, MegaGateKernelInput { num_tokens: busiest }, zero, ev);
-        push(&self.dispatch, coll.clone(), zero, ev);
+        if let Some(op) = &self.dispatch { push(op, coll.clone(), zero, ev); }
         push(&self.experts, Nvfp4FusedMoeKernelInput { num_tokens: total }, zero, ev);
-        push(&self.combine, coll, zero, ev);
+        if let Some(op) = &self.combine { push(op, coll, zero, ev); }
         push(&self.shared_gate_up, SingleGemmKernelInput { m: busiest }, zero, ev);
         push(&self.shared_act, SiluAndMulKernelInput { num_tokens: busiest }, zero, ev);
         push(&self.shared_down, SingleGemmKernelInput { m: busiest }, zero, ev);
