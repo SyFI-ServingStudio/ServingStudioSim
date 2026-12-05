@@ -1,0 +1,42 @@
+--- a/profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py
++++ b/profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py
+@@ -95,19 +95,6 @@
+             yield f"cvt.rn.satfinite.e4m3x2.f32 pair{k},x{i + 1},x{i};"
+         yield f"mov.b32 pk{lo // 4},{{pair0,pair1}};"
+ 
+-    # Materialize all high quartets before consuming either pair. The two
+-    # passes keep the actual rounded byte and its residual in agreement.
+-    for quartet in range(32):
+-        yield f"mov.b32 {{pair0,pair1}},pk{quartet};"
+-        for pair in range(2):
+-            lo = 4 * quartet + 2 * pair
+-            yield f"""
+-                cvt.rn.f16x2.e4m3x2 yy,pair{pair};
+-                cvt.rn.f16x2.f32 xx,x{lo + 1},x{lo};
+-                sub.rn.f16x2 xx,xx,yy;
+-                cvt.rn.satfinite.e4m3x2.f16x2 residual{pair},xx;
+-            """
+-        yield f"mov.b32 pk{quartet + 32},{{residual0,residual1}};"
+     yield from _reduce("add.f32", "sum")
+ 
+ 
+@@ -120,7 +107,7 @@
+             cvt.u64.u32 dsB,tmp;
+             or.b64 dsB,dsB,9223442955356864512;
+         """
+-        for plane in range(2):
++        for plane in range(1):
+             accumulate = "pred" if k == 0 and plane == 0 else "1"
+             yield f"""
+                 add.u32 tmp,pcol,{8 * k + 32 * plane};
+--- a/profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in
++++ b/profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in
+@@ -335,8 +335,6 @@
+     st.shared.f32 [sp+1024],den;
+     add.u32 pcol,scol,64;
+     tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, pk8, pk9, pk10, pk11, pk12, pk13, pk14, pk15, pk16, pk17, pk18, pk19, pk20, pk21, pk22, pk23, pk24, pk25, pk26, pk27, pk28, pk29, pk30, pk31};
+-    add.u32 pcol,pcol,32;
+-    tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk32, pk33, pk34, pk35, pk36, pk37, pk38, pk39, pk40, pk41, pk42, pk43, pk44, pk45, pk46, pk47, pk48, pk49, pk50, pk51, pk52, pk53, pk54, pk55, pk56, pk57, pk58, pk59, pk60, pk61, pk62, pk63};
+     tcgen05.wait::st.sync.aligned;
+     tcgen05.fence::before_thread_sync;
+     bar.warp.sync 0xffffffff;
