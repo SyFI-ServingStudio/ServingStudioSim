@@ -1,5 +1,7 @@
 # MiniMax-M4 integration
 
+2026-12-04 19:57 PT. All four layouts have run through timing-predict and Analyzer. Owner g4 target-only decode is 17.72 ms for 16 requests. With measured TP4 NCCL draft reductions, g4 verification is 36.00 ms for the 16-request case. The 29 MNNVL measurements remain queued. The H16 guarded prefill release is merged. Its new FA4 counterpart is being remeasured on H16 before the final comparison.
+
 2026-12-04 19:30 PT. The complete H16 FA4 grid (315 B200 rows) passed its FP32 checks and is in the integration DB. The normal timing-predict launcher and Analyzer now cover 15 iterations across TP8, DP8 and owner g8, including target-only decode at 16.13, 18.92 and 17.37 ms for 16 requests at 128 Ki tokens. The combined CPU gate passed 6354 Python and 2008 Rust tests. TileLang and owner g4 fills continue through the shared pool.
 
 2026-12-04 19:23 PT. The merged tree prices DSpark verification, mixed batches and prefill on TP8, DP8 and owner g8. Owner g4 still needs single-GPU draft/GEMM data and 29 small-message MNNVL all-reduces. The latter are queued through run8. A measured four-rank NCCL implementation is available as an explicit comparison. The first single-GPU pool pass filled the target-only compression grid. The CPU gate and the remaining fills are running.
