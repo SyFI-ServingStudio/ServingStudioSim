@@ -1,13 +1,18 @@
 """Check a registered native prefill implementation against independent FP32 attention."""
 
 import argparse
+import csv
+import sys
 
 import torch
 
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output as qualify
+from profiling.runners.attention.sparse_shared_kv_oracle import reference_rows
 
 
 def check(backend, require_native_extreme=False):
+    torch.set_float32_matmul_precision("highest")
     if backend == "sm100_paged_umma":
         from profiling.runners.attention.sparse_shared_kv_mqa_attention import (
             make_umma_launch as build,
@@ -18,6 +23,29 @@ def check(backend, require_native_extreme=False):
         from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch as build
 
         heads = 128
+
+    writer = None
+
+    def both(case, args, mode="default"):
+        nonlocal writer
+        expected = reference_rows(args, 16, score_mode=mode)
+        output = args[-1]
+        metrics = qualify(output, expected)
+        legacy = expected.exact.bfloat16()
+        check_output(output, legacy)
+        error = (output.float() - legacy.float()).norm(dim=-1)
+        scale = legacy.float().norm(dim=-1)
+        row = dict(
+            case=case,
+            mode=mode,
+            max_unconditional_l2=float((error / scale.clamp_min(1e-30)).max()),
+            **metrics,
+        )
+        if writer is None:
+            writer = csv.DictWriter(sys.stdout, fieldnames=row)
+            writer.writeheader()
+        writer.writerow(row)
+        return legacy
 
     # Common positive or negative offsets exceeding the FP16 finite range
     # cancel from softmax. Keep the value suffix random so a constant output
@@ -35,20 +63,9 @@ def check(backend, require_native_extreme=False):
         for sign in (1, -1):
             q[:, :, :64].fill_(sign * magnitude)
             kv[:, :64].fill_(magnitude)
-            expected = torch.stack(
-                [
-                    reference(
-                        args,
-                        16,
-                        row,
-                        ordered_dot=magnitude == 448 and heads == 128,
-                        center_keys=magnitude == 448 and heads == 16,
-                    )
-                    for row in range(len(q))
-                ]
-            )
             launch()
-            check_output(out, expected)
+            mode = "default" if magnitude < 448 else ("centered" if heads == 16 else "ordered")
+            expected = both(f"offset/{sign * magnitude}", args, mode)
             assert torch.equal(out[:2], expected[:2])
             if magnitude == 448:
                 native = torch.stack([reference(args, 16, row) for row in range(len(q))])
@@ -64,9 +81,8 @@ def check(backend, require_native_extreme=False):
         if magnitude == 448:
             q.fill_(448)
             kv.fill_(448)
-            expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
             launch()
-            check_output(out, expected)
+            expected = both("constant-max", args)
             assert torch.equal(out[:2], expected[:2])
             print(f"{backend} constant maximum E4M3 input passed", flush=True)
 
@@ -98,13 +114,39 @@ def check(backend, require_native_extreme=False):
             ids[7, 0] = 1
             pos[7] = 0
             q[6:].copy_((q[6:].float() * 16).to(q.dtype))
-        expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
         launch = build(args, 16)
-        for _ in range(3):
+        for rep in range(3):
             launch()
-            check_output(out, expected)
+            expected = both(f"context/{context}/{rep}", args)
             assert torch.equal(out[0], expected[0]) and torch.equal(out[1], expected[1])
         print(f"{backend} H{heads} context={context} all rows and heads passed", flush=True)
+
+    # Multiplicity matters even when both slots point at the causal tail.
+    args = make_inputs(4, 128, heads, 256, 192, 16, 8, 0)
+    q, kv, ids, table, _, pos, out = args
+    q.zero_()
+    kv.fill_(8)
+    ids.fill_(-1)
+    ids[:, :2] = 2
+    table[0] = torch.arange(table.shape[1], device=q.device)
+    kv[32:48].fill_(1)
+    pos.fill_(32)
+    build(args, 16)()
+    expected = both("duplicate-causal-tail", args)
+    assert torch.equal(out, expected) and bool((out == 1).all())
+
+    # With two keys, the 192 products of 1/4 sum to 48 in the centered
+    # dot. An ordered FP32 sum rounds each away after the common prefix.
+    q.fill_(1)
+    q[:, :, :64].fill_(448)
+    kv.zero_()
+    kv[:, :64].fill_(448)
+    kv[1, 64:].fill_(0.25)
+    ids.fill_(-1)
+    ids[:, -1] = 0
+    pos.fill_(1)
+    build(args, 16)()
+    both("two-token-common-offset", args, "centered" if heads == 16 else "ordered")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ def make_umma_launch(args, page):
 
         # All selected physical page IDs are prefetched by one warp. Keep one
         # warp's token reduction local to its heads (no inter-warp softmax).
-        return make_launch(args, page, perpage=True, width=q.shape[-1], swiz=128, lookup=2, soft=3)
+        return make_launch(args, page, perpage=True, width=q.shape[-1], swiz=128, lookup=2, soft=1)
     from profiling.runners.attention.sparse_shared_kv_ping import make_launch
 
     return make_launch(args, page, normal=True)
@@ -52,11 +52,8 @@ def _profile(
         )
     import torch
 
-    from profiling.runners.attention.sparse_shared_kv_inputs import (
-        check_output,
-        make_inputs,
-        reference,
-    )
+    from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+    from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
     try:
         args = make_inputs(
@@ -106,8 +103,13 @@ def _profile(
 
         launch()
         idx = sorted({0, num_rows // 2, num_rows - 1})
-        expected = torch.stack([reference(args, block_size, i) for i in idx])
-        check_output(out[idx], expected)
+        previous = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision("highest")
+            expected = reference_rows(args, block_size, idx)
+        finally:
+            torch.set_float32_matmul_precision(previous)
+        check_output(out[idx], expected, require_signal=True)
         flush_bytes = max(256 << 20, 2 * torch.cuda.get_device_properties(q.device).L2_cache_size)
         time_ms = Timer.cupti(
             launch, warmup=3, clear_l2_bytes=flush_bytes if rows_per_request == 0 else None
