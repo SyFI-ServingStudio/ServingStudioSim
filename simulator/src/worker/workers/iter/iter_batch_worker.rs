@@ -899,6 +899,37 @@ mod tests {
     }
 
     #[test]
+    fn shortest_prefill_aging_advances_by_scheduled_chunks() {
+        // L (64 tokens) chunks 8 per step for 8 steps. W (7) arrives after one
+        // chunk ran and N (5) after two: aged by chunk, W keys 7 + 8 = 15 and
+        // N 5 + 16 = 21, so the older W starts first. (Charging L's whole
+        // prompt when it was popped would key both at +64 and start N.)
+        let store = shared_with(&[(0, 64, 100), (1, 7, 100), (2, 5, 100)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(8),
+                pending_order: crate::worker::PendingOrderKind::ShortestPrefillFirst,
+                pending_order_aging: 1.0,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 8)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(interval_step(&mut worker, 1.0), [(8, 8)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        for (step, ms) in (2..8).zip(2..) {
+            assert_eq!(interval_step(&mut worker, f64::from(ms)), [(8 * step, 8)]);
+        }
+        // L is done: W (7 tokens) starts first. Charging L's whole prompt at
+        // pop would start N (5) here.
+        let pairs = formed_chunk_pairs(&mut worker, Time::from_ms(8.0));
+        assert_eq!(pairs[0].first(), Some(&(0, 7)));
+    }
+
+    #[test]
     fn max_running_requests_caps_decoding_plus_started_prefills() {
         // Request 0 decodes once and finishes; 1 and 2 decode for a long time.
         let store = shared_with(&[(0, 10, 2), (1, 10, 100), (2, 10, 100)]);

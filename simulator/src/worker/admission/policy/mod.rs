@@ -126,6 +126,11 @@ impl PendingOrderPolicy for PendingOrder {
     }
 
     #[inline]
+    fn on_prefill_scheduled(&mut self, tokens: u64) {
+        dispatch!(self, inner => inner.on_prefill_scheduled(tokens))
+    }
+
+    #[inline]
     fn peek(&self) -> Option<AdmissionCandidate> {
         dispatch!(self, inner => inner.peek())
     }
@@ -274,6 +279,12 @@ pub trait PendingOrderPolicy {
     /// nothing, and the lifecycle calls this unconditionally.
     fn refresh_head(&mut self, _resident_prefix_tokens: &mut dyn FnMut(AdmissionCandidate) -> u32) {
     }
+
+    /// `tokens` of prefill ran in this policy's partition in one step: every
+    /// scheduled chunk, a started prompt's continuation chunks included (SGLang
+    /// `Scheduler.run_batch` adds `batch.extend_num_tokens` to
+    /// `processed_tokens_counter`). Default no-op: only an aged order reads it.
+    fn on_prefill_scheduled(&mut self, _tokens: u64) {}
 
     fn peek(&self) -> Option<AdmissionCandidate>;
     fn pop(&mut self, context: &mut Self::Context) -> Option<AdmissionCandidate>;

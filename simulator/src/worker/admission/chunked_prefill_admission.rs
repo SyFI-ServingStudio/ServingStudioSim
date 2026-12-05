@@ -1155,6 +1155,13 @@ where
                 && self.executed_steps % self.prefill_schedule_interval != 0
         };
         self.prefill_capacity_bound.resize(num_partitions, false);
+        // Started prompts before this step's fill: their continuation chunks
+        // run this step too, and are not among the fresh prefill admits.
+        let started_before: Vec<Vec<RequestId>> = self
+            .started_prefills
+            .iter()
+            .map(|started| started.iter().map(|c| c.request_id).collect())
+            .collect();
         for (partition, budget) in remaining_budgets.into_iter().enumerate() {
             if throttled
                 && (sglang || !self.prefill_capacity_bound[partition])
@@ -1181,6 +1188,26 @@ where
             );
             // vLLM records this on every step that was not deferred.
             self.prefill_capacity_bound[partition] = self.partition_policies[partition].0.len() > 0;
+        }
+        // Tell each partition's order how much prefill this step runs: every
+        // scheduled chunk, continuation chunks included (an aged order's clock).
+        for partition in 0..num_partitions {
+            let mut running: Vec<RequestId> =
+                started_before.get(partition).cloned().unwrap_or_default();
+            kv_store.visit_prefill_admits(partition as u16, |request| running.push(request));
+            running.sort_unstable();
+            running.dedup();
+            let tokens: u64 = running
+                .iter()
+                .map(|&request| {
+                    u64::from(kv_store.resolved_prefill_context(request).active_chunk().1)
+                })
+                .sum();
+            if tokens > 0 {
+                self.partition_policies[partition]
+                    .0
+                    .on_prefill_scheduled(tokens);
+            }
         }
 
         let mut had_prefill = false;

@@ -649,6 +649,10 @@ impl<P: PendingOrderPolicy> PendingOrderPolicy for Deadline<P> {
         }
     }
 
+    fn on_prefill_scheduled(&mut self, tokens: u64) {
+        self.inner.on_prefill_scheduled(tokens);
+    }
+
     fn peek(&self) -> Option<AdmissionCandidate> {
         match self.overdue_head(false) {
             Some((candidate, _)) => Some(candidate),
