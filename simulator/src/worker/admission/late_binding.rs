@@ -63,6 +63,9 @@ pub(super) struct LateBinding<P: PendingOrderPolicy> {
     walk_index: HashMap<RequestId, u64>,
     /// Requests the walk passed over this formation.
     kept: Vec<(Queued, AdmissionCandidate)>,
+    /// Landed reads back in the queue: the rank holding their blocks and the
+    /// prefill tokens they compute.
+    pinned: HashMap<RequestId, (PartitionId, u32)>,
     tally: LateTally,
 }
 
@@ -74,6 +77,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             offers: (0..ranks).map(|_| RankOffers::default()).collect(),
             walk_index: HashMap::new(),
             kept: Vec::new(),
+            pinned: HashMap::new(),
             tally: LateTally {
                 worker,
                 ..LateTally::default()
@@ -176,30 +180,23 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
     }
 
     /// Walk the shared queue in its order and offer each request to a rank
-    /// or start its read (module docs). `ranks` holds each rank's work ahead
-    /// in `order`'s fill and gains what is offered; `budgets` are the ranks'
-    /// prefill budgets this step.
-    #[allow(clippy::too_many_arguments)]
+    /// (module docs). `ranks` holds each rank's work ahead in `order`'s fill
+    /// and gains what is offered; `budgets` are the ranks' prefill budgets
+    /// this step.
     pub(super) fn offer<K: SessionMigrationKv>(
         &mut self,
         kv_store: &mut K,
-        reads: &mut FreshReads,
         ranks: &mut [WorkAhead],
         budgets: &[u32],
         order: StartedOrder,
         now: Time,
     ) {
         let num_ranks = budgets.len();
-        let staged = kv_store.stages_tier_reads();
-        let read_wait = reads.read_wait();
-        let mut reading: Vec<u64> = (0..num_ranks)
-            .map(|rank| reads.reading_compute_tokens(rank as PartitionId))
-            .collect();
-        let mut reads_blocked = false;
         let after = self.queue.bound();
         for offers in &mut self.offers {
             offers.after = after;
         }
+        let mut blocked = false;
         loop {
             let store: &K = kv_store;
             let Some((candidate, from)) =
@@ -215,14 +212,19 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                 break;
             };
             let overdue = matches!(from, Queued::Overdue { .. });
-            let home = kv_store.session_home(candidate.session_input);
-            let read = home.and_then(|home| plan_read(kv_store, home, &candidate, now));
-            let compute = match &read {
-                Some(plan) => compute_after_read(&candidate, plan.hit_tokens),
-                None => ready_compute_tokens(kv_store, &candidate),
+            let pinned = self.pinned.get(&candidate.request_id).copied();
+            let (needs_read, compute) = match pinned {
+                Some((_, compute)) => (false, compute),
+                None => {
+                    let home = kv_store.session_home(candidate.session_input);
+                    match home.and_then(|home| plan_read(kv_store, home, &candidate, now)) {
+                        Some(plan) => (true, compute_after_read(&candidate, plan.hit_tokens)),
+                        None => (false, ready_compute_tokens(kv_store, &candidate)),
+                    }
+                }
             };
             // A request no rank's fill reaches ends the walk: nothing after it
-            // in the order is reached either, and no read starts past it.
+            // in the order is reached either.
             if !(0..num_ranks)
                 .any(|rank| ranks[rank].before(order, overdue, compute) < u64::from(budgets[rank]))
             {
@@ -232,71 +234,33 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
             self.queue.take_head(from, &mut self.context);
             self.walk_index
                 .insert(candidate.request_id, self.walk_index.len() as u64);
-            if read.is_some() {
-                if staged || reads_blocked {
-                    // Staged: its own loading pass starts the read.
+            if let Some((rank, _)) = pinned {
+                // A landed read: its blocks are on `rank`, which takes it when
+                // its fill reaches it; it keeps its place otherwise.
+                let rank = usize::from(rank);
+                if ranks[rank].before(order, overdue, compute) < u64::from(budgets[rank]) {
+                    if overdue {
+                        ranks[rank].offered_overdue += u64::from(compute);
+                    } else {
+                        ranks[rank].offered_pending += u64::from(compute);
+                    }
+                    self.offers[rank].entries.push_back((from, candidate));
+                    self.tally.offered += 1;
+                } else {
+                    self.tally.kept_landed += 1;
                     self.kept.push((from, candidate));
-                    continue;
                 }
-                let mut past_wait = false;
-                let target = (0..num_ranks as PartitionId)
-                    .filter(|&rank| {
-                        let Some(plan) = plan_read_on(kv_store, rank, &candidate, now) else {
-                            return false;
-                        };
-                        if read_wait.is_some_and(|read_wait| read_wait.exceeded(plan.queue_wait)) {
-                            past_wait = true;
-                            return false;
-                        }
-                        kv_store.fits(rank, &plan.hold)
-                    })
-                    .min_by_key(|&rank| {
-                        let rank_index = usize::from(rank);
-                        let load = ranks[rank_index].total() + reading[rank_index];
-                        // The home rank keeps the read while its fill still
-                        // reaches the request: moving it would only shuffle
-                        // contexts between ranks.
-                        let home_reaches =
-                            Some(rank) == home && load < u64::from(budgets[rank_index]);
-                        (!home_reaches, load, rank)
-                    });
-                match target {
-                    Some(rank) => {
-                        let started = self.start_read(
-                            kv_store,
-                            reads,
-                            rank,
-                            candidate,
-                            home,
-                            now,
-                            |kv, plan| {
-                                !read_wait
-                                    .is_some_and(|read_wait| read_wait.exceeded(plan.queue_wait))
-                                    && kv.fits(rank, &plan.hold)
-                            },
-                        );
-                        match started {
-                            Some(compute) => reading[usize::from(rank)] += u64::from(compute),
-                            None => self.kept.push((from, candidate)),
-                        }
-                    }
-                    None if past_wait => {
-                        self.tally.kept_read_wait += 1;
-                        if read_wait
-                            .is_some_and(|read_wait| read_wait.policy == ReadWaitPolicy::Block)
-                        {
-                            reads_blocked = true;
-                        }
-                        self.kept.push((from, candidate));
-                    }
-                    None => {
-                        // No rank can hold it: as vLLM's waiting loop stops at a
-                        // load that cannot allocate, the walk stops here.
-                        self.tally.stops_no_fit += 1;
-                        self.kept.push((from, candidate));
-                        break;
-                    }
-                }
+                continue;
+            }
+            if blocked {
+                self.kept.push((from, candidate));
+                continue;
+            }
+            if needs_read {
+                // Its read has not started (no rank had room or a channel in
+                // time when the prefetch pass reached it): it keeps its place.
+                self.tally.kept_unread += 1;
+                self.kept.push((from, candidate));
                 continue;
             }
             let resolved = kv_store.preview_prefill_context(
@@ -329,10 +293,13 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                 });
             let Some(rank) = target else {
                 // Reached but fits on no reaching rank: as a rank's fill stops
-                // at a prompt that cannot allocate, the walk stops here.
+                // at a prompt that cannot allocate, nothing after it takes
+                // space; only landed reads, whose space is theirs already,
+                // still go.
                 self.tally.stops_no_fit += 1;
                 self.kept.push((from, candidate));
-                break;
+                blocked = true;
+                continue;
             };
             if overdue {
                 ranks[rank].offered_overdue += u64::from(compute);
@@ -377,6 +344,145 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
         reads.start_reading(rank, candidate, compute);
         self.tally.reads += 1;
         Some(compute)
+    }
+
+    /// Landed reads rejoin the shared queue at their place in the order,
+    /// pinned to the rank holding their blocks (restored into its HBM when
+    /// that rank admits them).
+    pub(super) fn absorb_landed(
+        &mut self,
+        reads: &mut FreshReads,
+        requests: &crate::common::SharedRequests,
+        now: Time,
+    ) {
+        for (rank, candidate, compute) in reads.drain_landed() {
+            let arrival = requests.borrow()[candidate.request_id]
+                .request
+                .core
+                .arrival_time;
+            self.pinned.insert(candidate.request_id, (rank, compute));
+            self.queue
+                .reinsert(candidate, arrival, now, &mut self.context);
+        }
+    }
+
+    /// A pinned request's rank admitted it: its blocks become its context
+    /// there. Returns the rank it was pinned to.
+    pub(super) fn unpin(&mut self, request: RequestId) -> Option<PartitionId> {
+        self.pinned.remove(&request).map(|(rank, _)| rank)
+    }
+
+    /// Prefetch (after the formation's fill): walk the shared queue in its
+    /// order and start the read of every request that needs one, bounded only
+    /// by real resources. A read starts on a rank whose channel begins it
+    /// within the read-wait bound and which fits the request's footprint, the
+    /// one with the least read work bound to it (reading or landed), the
+    /// session's home on a tie; the context moves there first. A request
+    /// whose read fits on no rank stops the pass: a later read never takes
+    /// the space an earlier one waits for. One past the read-wait bound on
+    /// every rank keeps its place (or stops the pass under
+    /// [`ReadWaitPolicy::Block`]).
+    pub(super) fn prefetch_reads<K: SessionMigrationKv>(
+        &mut self,
+        kv_store: &mut K,
+        reads: &mut FreshReads,
+        num_ranks: usize,
+        now: Time,
+    ) {
+        let read_wait = reads.read_wait();
+        let mut load: Vec<u64> = (0..num_ranks)
+            .map(|rank| reads.reading_compute_tokens(rank as PartitionId))
+            .collect();
+        for &(rank, compute) in self.pinned.values() {
+            load[usize::from(rank)] += u64::from(compute);
+        }
+        let mut kept = Vec::new();
+        loop {
+            let store: &K = kv_store;
+            let Some((candidate, from)) =
+                self.queue
+                    .peek_head(QueueAccess::All, &mut self.context, &mut |candidate| {
+                        most_reusable_prefix_tokens(
+                            store,
+                            candidate.fresh_prompt_tokens,
+                            candidate.session_input,
+                        )
+                    })
+            else {
+                break;
+            };
+            self.queue.take_head(from, &mut self.context);
+            if self.pinned.contains_key(&candidate.request_id) {
+                kept.push((from, candidate));
+                continue;
+            }
+            let home = kv_store.session_home(candidate.session_input);
+            if home
+                .and_then(|home| plan_read(kv_store, home, &candidate, now))
+                .is_none()
+            {
+                // Ready: a read past it may not take the space it waits for.
+                let resolved = kv_store.preview_prefill_context(
+                    kv_store
+                        .retained_prefix_partition(candidate.session_input)
+                        .unwrap_or(0),
+                    candidate.fresh_prompt_tokens,
+                    candidate.session_input,
+                );
+                let footprint = kv_store.footprint(
+                    candidate.request_id,
+                    resolved.post_prefill_context_tokens(),
+                    candidate.remaining_output_tokens,
+                );
+                kept.push((from, candidate));
+                if !(0..num_ranks as PartitionId).any(|rank| kv_store.fits(rank, &footprint)) {
+                    break;
+                }
+                continue;
+            }
+            let mut past_wait = false;
+            let target = (0..num_ranks as PartitionId)
+                .filter(|&rank| {
+                    let Some(plan) = plan_read_on(kv_store, rank, &candidate, now) else {
+                        return false;
+                    };
+                    if read_wait.is_some_and(|read_wait| read_wait.exceeded(plan.queue_wait)) {
+                        past_wait = true;
+                        return false;
+                    }
+                    kv_store.fits(rank, &plan.hold)
+                })
+                .min_by_key(|&rank| (load[usize::from(rank)], Some(rank) != home, rank));
+            match target {
+                Some(rank) => {
+                    let started =
+                        self.start_read(kv_store, reads, rank, candidate, home, now, |kv, plan| {
+                            !read_wait.is_some_and(|read_wait| read_wait.exceeded(plan.queue_wait))
+                                && kv.fits(rank, &plan.hold)
+                        });
+                    match started {
+                        Some(compute) => load[usize::from(rank)] += u64::from(compute),
+                        None => kept.push((from, candidate)),
+                    }
+                }
+                None if past_wait => {
+                    self.tally.kept_read_wait += 1;
+                    kept.push((from, candidate));
+                    if read_wait.is_some_and(|read_wait| read_wait.policy == ReadWaitPolicy::Block)
+                    {
+                        break;
+                    }
+                }
+                None => {
+                    self.tally.stops_no_fit += 1;
+                    kept.push((from, candidate));
+                    break;
+                }
+            }
+        }
+        for (from, candidate) in kept.into_iter().rev() {
+            self.queue.return_head(candidate, from, &mut self.context);
+        }
     }
 
     /// End the formation: every request the walk passed over and every offer
@@ -551,6 +657,8 @@ struct LateTally {
     reads: u64,
     migrations: u64,
     kept_read_wait: u64,
+    kept_landed: u64,
+    kept_unread: u64,
     stops_no_budget: u64,
     stops_no_fit: u64,
     returned: u64,
@@ -588,6 +696,8 @@ impl LateTally {
                 reads = self.reads,
                 migrations = self.migrations,
                 kept_read_wait = self.kept_read_wait,
+                kept_landed = self.kept_landed,
+                kept_unread = self.kept_unread,
                 stops_no_budget = self.stops_no_budget,
                 stops_no_fit = self.stops_no_fit,
                 returned = self.returned,
@@ -601,6 +711,8 @@ impl LateTally {
         self.reads = 0;
         self.migrations = 0;
         self.kept_read_wait = 0;
+        self.kept_landed = 0;
+        self.kept_unread = 0;
         self.stops_no_budget = 0;
         self.stops_no_fit = 0;
         self.returned = 0;

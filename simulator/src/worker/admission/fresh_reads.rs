@@ -211,6 +211,28 @@ impl FreshReads {
             .sum()
     }
 
+    /// Late binding: every landed read, out of the landed queues, with its
+    /// partition and the prefill tokens it computes once admitted; it rejoins
+    /// the shared queue at its place in the order.
+    pub(super) fn drain_landed(&mut self) -> Vec<(PartitionId, AdmissionCandidate, u32)> {
+        let mut drained = Vec::new();
+        for (partition, landed) in self.landed.iter_mut().enumerate() {
+            for Landed {
+                candidate,
+                restored,
+            } in landed.drain(..)
+            {
+                debug_assert!(!restored, "late binding restores at admission");
+                let compute = self
+                    .compute_tokens
+                    .remove(&candidate.request_id)
+                    .unwrap_or(0);
+                drained.push((partition as PartitionId, candidate, compute));
+            }
+        }
+        drained
+    }
+
     /// Late binding: `partition`'s landed reads in the order admission offers
     /// them, each with the prefill tokens it computes.
     pub(super) fn landed_compute_tokens(

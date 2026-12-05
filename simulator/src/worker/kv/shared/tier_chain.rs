@@ -647,30 +647,82 @@ impl TierChain {
     }
 
     /// Place what `chains[from]`'s last tier evicted on the sibling rank whose
-    /// same tier has the most room, when that room holds it whole: a stage
-    /// drops a context only when no rank's tier has room for it. The entry
-    /// keeps its LRU stamp (the clock is shared), so it stays as old there as
-    /// it was. Returns the ranks that took entries (their events to log).
+    /// same tier has the most room. With no room anywhere, the stage's least
+    /// recent entries older than it leave first (the last tier then holds
+    /// the stage's most recent contexts, as one shared tier would); the
+    /// evicted entry itself leaves only when it is the least recent. It keeps
+    /// its LRU stamp (the clock is shared), so it stays as old there as it
+    /// was. Returns the ranks whose entries changed (their events to log).
     pub(crate) fn spill(chains: &mut [TierChain], from: usize) -> Vec<usize> {
         let Some(overflow) = chains[from].overflow.as_mut().map(std::mem::take) else {
             return Vec::new();
         };
         let mut took = Vec::new();
         for (tier, session_id, entry) in overflow {
-            let target = (0..chains.len())
+            let charge_on = |chain: &TierChain| {
+                chain.tiers[tier].charge(
+                    entry.tokens(),
+                    1 + entry.earlier.len(),
+                    chain.state_tokens,
+                )
+            };
+            let others: Vec<usize> = (0..chains.len())
                 .filter(|&rank| {
                     rank != from && !chains[rank].tiers[tier].entries.contains_key(&session_id)
                 })
-                .map(|rank| {
-                    let chain = &chains[rank];
-                    let state = &chain.tiers[tier];
-                    let charge =
-                        state.charge(entry.tokens(), 1 + entry.earlier.len(), chain.state_tokens);
-                    (rank, state.capacity.saturating_sub(state.used), charge)
-                })
-                .filter(|&(_, room, charge)| charge <= room)
-                .max_by_key(|&(rank, room, _)| (room, std::cmp::Reverse(rank)));
-            let Some((rank, _, _)) = target else {
+                .collect();
+            // The sibling with the most room, making room there by dropping
+            // the stage's least recent entries while they are older than this
+            // one: the stage drops its globally least recent contexts.
+            let rank = loop {
+                let roomiest = others
+                    .iter()
+                    .map(|&rank| {
+                        let state = &chains[rank].tiers[tier];
+                        (rank, state.capacity.saturating_sub(state.used))
+                    })
+                    .max_by_key(|&(rank, room)| (room, std::cmp::Reverse(rank)));
+                if let Some((rank, room)) = roomiest {
+                    if charge_on(&chains[rank]) <= room {
+                        break Some(rank);
+                    }
+                }
+                let oldest = others
+                    .iter()
+                    .filter_map(|&rank| {
+                        let (&stamp, &victim) = chains[rank].tiers[tier].lru.iter().next()?;
+                        Some((stamp, rank, victim))
+                    })
+                    .min()
+                    .filter(|&(stamp, _, _)| stamp < entry.stamp);
+                let Some((_, rank, victim)) = oldest else {
+                    break None;
+                };
+                let chain = &mut chains[rank];
+                let used_before = chain.used(tier);
+                let state_tokens = chain.state_tokens;
+                let dropped = chain.tiers[tier]
+                    .remove(victim, state_tokens)
+                    .expect("indexed entry");
+                chain.tiers[tier].counters.evicted_entries += 1;
+                chain.tiers[tier].counters.evicted_tokens += dropped.tokens();
+                chain.log(
+                    tier,
+                    TierEventKind::Evict,
+                    victim,
+                    (dropped.tokens(), 0),
+                    used_before,
+                    0,
+                    None,
+                );
+                if !took.contains(&rank) {
+                    took.push(rank);
+                }
+                if charge_on(&chains[rank]) > chains[rank].tiers[tier].capacity {
+                    break None;
+                }
+            };
+            let Some(rank) = rank else {
                 continue;
             };
             let chain = &mut chains[rank];
@@ -1753,11 +1805,25 @@ mod tests {
         assert_eq!(hit(&ranks[0], 2, 6_000), Some((0, 6_000)));
         assert_eq!(hit(&ranks[1], 1, 6_000), Some((0, 6_000)));
         assert!(ranks[1].tiers[0].entries[&1].stamp < ranks[0].tiers[0].entries[&2].stamp);
-        // Both full: the next eviction has nowhere to go and leaves.
+        // Both full: session 2, pushed out of rank 0, is newer than session 1
+        // on rank 1, so session 1 (the stage's least recent) leaves instead.
         ranks[1].store_round(3, round(4_000, 0));
         ranks[0].store_round(4, round(6_000, 0));
-        assert!(TierChain::spill(&mut ranks, 0).is_empty());
-        assert_eq!(hit(&ranks[0], 2, 6_000), None);
+        assert_eq!(TierChain::spill(&mut ranks, 0), vec![1]);
+        assert_eq!(hit(&ranks[1], 1, 6_000), None);
+        assert_eq!(hit(&ranks[1], 2, 6_000), Some((0, 6_000)));
+        // An entry older than everything a sibling holds leaves itself.
+        let session_2 = ranks[1].tiers[0].entries[&2].clone();
+        ranks[1].overflow.as_mut().unwrap().push((
+            0,
+            9,
+            TierEntry {
+                stamp: 0,
+                ..session_2
+            },
+        ));
+        assert!(TierChain::spill(&mut ranks, 1).is_empty());
+        assert_eq!(hit(&ranks[0], 9, 6_000), None);
         // Without shared space nothing waits to spill.
         let mut alone = vec![ssd(), ssd()];
         alone[0].store_round(1, round(6_000, 0));

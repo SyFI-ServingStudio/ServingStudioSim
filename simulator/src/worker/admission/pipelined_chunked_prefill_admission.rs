@@ -607,19 +607,17 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         budgets: &mut [u32],
         now: Time,
     ) {
+        self.late.as_mut().expect("late binding").absorb_landed(
+            &mut self.reads,
+            &context.requests,
+            now,
+        );
         let mut ranks = self.work_ahead(kv_store, context, now);
         let late = self.late.as_mut().expect("late binding");
         if kv_store.stages_tier_reads() {
             late.start_staged_reads(kv_store, &mut self.reads, &ranks, now);
         }
-        late.offer(
-            kv_store,
-            &mut self.reads,
-            &mut ranks,
-            budgets,
-            self.started_order,
-            now,
-        );
+        late.offer(kv_store, &mut ranks, budgets, self.started_order, now);
         if !self.even_rank_split {
             return;
         }
@@ -712,7 +710,19 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
             ) else {
                 break;
             };
-            let moves_here = offered && source != FreshSource::Landed;
+            // A landed read the walk offered its own rank: its blocks become
+            // its context here, as a landed read's do at the head of a rank.
+            let restored_here = offered
+                && self
+                    .late
+                    .as_mut()
+                    .and_then(|late| late.unpin(candidate.request_id))
+                    .inspect(|&rank| debug_assert_eq!(rank, partition))
+                    .is_some();
+            if restored_here {
+                kv_store.restore_landed_read(partition, candidate.request_id, now);
+            }
+            let moves_here = offered && !restored_here && source != FreshSource::Landed;
             if !moves_here {
                 match self.reads.at_head_in(
                     partition,
@@ -1157,6 +1167,9 @@ where
                 })
                 .collect();
             late.return_unadmitted(&scheduled, &remaining_budgets, now);
+            if !kv_store.stages_tier_reads() {
+                late.prefetch_reads(kv_store, &mut self.reads, num_partitions, now);
+            }
         }
         let has_front = (0..num_partitions as u16)
             .any(|partition| kv_store.has_prefill_admit(partition))

@@ -537,6 +537,34 @@ impl<P: PendingOrderPolicy> Deadline<P> {
         self.inner.push(candidate, context);
     }
 
+    /// Put a request taken out earlier back at its place in the order (late
+    /// binding: a landed read rejoins the shared queue): among the overdue
+    /// by arrival if it has waited past the bound by `now`, else into the
+    /// inner order under its own key. A policy without a key of its own
+    /// (FIFO) takes it at the back.
+    pub fn reinsert(
+        &mut self,
+        candidate: AdmissionCandidate,
+        arrival: Time,
+        now: Time,
+        context: &mut P::Context,
+    ) {
+        assert!(
+            self.ranked.is_none() && self.hits_first == HitsFirst::Off,
+            "reinsert keeps the plain deadline order"
+        );
+        if self.is_overdue(arrival, now) {
+            self.overdue_kv_tokens += candidate.queued_kv_tokens();
+            self.overdue_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
+            let at = self
+                .overdue
+                .partition_point(|queued| queued.enqueue_sequence < candidate.enqueue_sequence);
+            self.overdue.insert(at, candidate);
+        } else {
+            self.inner.push(candidate, context);
+        }
+    }
+
     /// Move every request that has waited past the bound by `now` out of the
     /// inner order into the overdue queue. `held` gives the prefix tokens HBM
     /// or a tier holds for a request; it is read only to split by class or,
