@@ -1,7 +1,7 @@
 {
   "active_decode_verify_b200": {
     "cute_paged_decode": 3006,
-    "gluon_paged_tcgen05": 1503,
+    "gluon_paged_tcgen05": 3006,
     "split_decode": 3006,
     "triton": 3006
   },
