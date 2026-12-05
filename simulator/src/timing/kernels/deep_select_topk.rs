@@ -32,21 +32,31 @@ const ROW_LEN_POINTS: [u32; 14] = [
 
 /// Short rows a top-k narrower than the first [`ROW_LEN_POINTS`] entry still
 /// selects from (a top-128 over 16-token blocks of a 2K-8K context): every
-/// point from `top_k` up, so a row no longer than `top_k` (a copy) is one
-/// grid point. Top-k of 512 and wider keep the axis unchanged.
+/// point from `top_k` up. A row no longer than `top_k` is a copy and one past
+/// it runs the selection, so the axis also holds `top_k + 1`: without it a
+/// 200-long top-128 row interpolated between the copy at 128 and 256 came out
+/// 18-29% low (B200, logs/20261204_3_fidelity). Top-k of 512 and wider keep
+/// the axis unchanged.
 const SHORT_ROW_LEN_POINTS: [u32; 3] = [128, 256, 384];
 
 /// The row-length axis up to the first point at or past `max_row_len`.
 pub(crate) fn row_len_points(top_k: u32, max_row_len: u32) -> Vec<u32> {
-    let short = SHORT_ROW_LEN_POINTS
+    let mut short: Vec<u32> = SHORT_ROW_LEN_POINTS
         .iter()
         .copied()
-        .filter(|&n| n >= top_k && n < ROW_LEN_POINTS[0]);
+        .filter(|&n| n >= top_k && n < ROW_LEN_POINTS[0])
+        .collect();
+    if short.first() == Some(&top_k) {
+        short.insert(1, top_k + 1);
+    }
     let cut = ROW_LEN_POINTS
         .iter()
         .position(|&n| n >= max_row_len)
         .map_or(ROW_LEN_POINTS.len(), |i| i + 1);
-    let mut points: Vec<u32> = short.chain(ROW_LEN_POINTS[..cut].iter().copied()).collect();
+    let mut points: Vec<u32> = short
+        .into_iter()
+        .chain(ROW_LEN_POINTS[..cut].iter().copied())
+        .collect();
     if let Some(i) = points.iter().position(|&n| n >= max_row_len) {
         points.truncate(i + 1);
     }
@@ -151,11 +161,11 @@ mod tests {
         assert_eq!(row_len_points(2048, 131072)[0], 512);
         assert_eq!(row_len_points(512, 131072).len(), 10);
         let narrow = row_len_points(128, 65536);
-        assert_eq!(&narrow[..4], &[128, 256, 384, 512]);
+        assert_eq!(&narrow[..5], &[128, 129, 256, 384, 512]);
         assert_eq!(narrow.last(), Some(&65536));
         assert_eq!(row_len_points(256, 65536)[0], 256);
         // A deployment whose rows never pass 300 blocks stops at 384.
-        assert_eq!(row_len_points(128, 300), vec![128, 256, 384]);
+        assert_eq!(row_len_points(128, 300), vec![128, 129, 256, 384]);
     }
 
     #[test]
