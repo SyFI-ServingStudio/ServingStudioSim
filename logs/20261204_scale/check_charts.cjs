@@ -1,0 +1,26 @@
+const {chromium}=require('/raid/kanzhu/ServingStudio/ServingStudioUI/app/node_modules/playwright');
+const {pathToFileURL}=require('url');
+(async()=>{
+ const b=await chromium.launch({headless:true,executablePath:process.env.STUDY_CHROMIUM,args:['--no-sandbox']});
+ const page=await b.newPage({viewport:{width:1280,height:1000}}),errors=[],external=[];
+ page.on('pageerror',e=>errors.push(e.message));
+ page.on('request',r=>{if(/^https?:/.test(r.url()))external.push(r.url())});
+ await page.goto(pathToFileURL(process.argv[2]).href);
+ await page.waitForFunction(()=>Chart.getChart('through')?.data.datasets.length>0);
+ await page.locator('#depth button').last().click();
+ await page.locator('#tr button').last().click();
+ await page.locator('#metric button').nth(1).click();
+ await page.locator('#depth button').first().click();
+ const c=await page.locator('#through').boundingBox();
+ const pos=await page.evaluate(()=>{const p=Chart.getChart('through').legend.legendHitBoxes[0];return [p.left+p.width/2,p.top+p.height/2]});
+ await page.mouse.click(c.x+pos[0],c.y+pos[1]);
+ await page.waitForFunction(()=>!Chart.getChart('through').isDatasetVisible(0));
+ await page.mouse.click(c.x+pos[0],c.y+pos[1]);
+ await page.waitForFunction(()=>Chart.getChart('through').isDatasetVisible(0));
+ await page.waitForTimeout(150);
+ const pt=await page.evaluate(()=>{const ch=Chart.getChart('through'),p=ch.getDatasetMeta(0).data[Math.floor(ch.getDatasetMeta(0).data.length/2)],box=ch.canvas.getBoundingClientRect();return [box.left+p.x,box.top+p.y]});
+ await page.mouse.move(pt[0],pt[1]);await page.waitForFunction(()=>Chart.getChart('through').tooltip.getActiveElements().length>0);
+ if(errors.length||external.length)throw Error([...errors,...external].join('\n'));
+ console.log('Offline rendering, metric/depth/trace controls, tooltip and clickable legend passed.');
+ await b.close();
+})().catch(e=>{console.error(e);process.exit(1)});

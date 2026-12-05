@@ -2,8 +2,20 @@
 import csv,json,subprocess,tempfile
 from pathlib import Path
 import yaml
-from prepare import D,R,TPL,budget,weights,WINDOW_BYTES,make
+from prepare import D,R,TPL,budget,weights,WINDOW_BYTES,make,S
 rows=[]
+for old in csv.DictReader((S/'capacity.csv').open()):
+    seq=int(old['seq_len'])
+    if seq not in (131072,262144,524288,1048576):continue
+    l=old['layout'];tp=TPL[l];wt,wd=weights(tp,8)
+    groups=8//tp
+    slots=64//groups
+    rows.append(dict(layout=l,ep=8,tp=tp,seq_len=seq,status='EP8_SIM',pools=int(old['pools']),
+        target_weight_GB=wt/1e9,draft_weight_GB=wd/1e9,weights_GB=(wt+wd)/1e9,
+        target_KV_GB=float(old['hbm_GB_gpu']),draft_GB=64*WINDOW_BYTES/8/1e9,draft_slots_per_projection_group=slots,
+        target_tokens_per_pool=int(old['hbm_tokens_pool']),target_bytes_per_request_per_gpu=float(old['target_bytes_gpu']),
+        target_active=int(old['hbm_target_only_limit']),active_with_draft=int(old['hbm_active_node']),
+        dram_GB_gpu=150,ssd_GB_gpu=2000,host_active_extra=0))
 for ep in [16,32,64]:
     for l,tp in TPL.items():
         _,preset=make('agentx',l,ep,8,1,'capacity_probe',100)
