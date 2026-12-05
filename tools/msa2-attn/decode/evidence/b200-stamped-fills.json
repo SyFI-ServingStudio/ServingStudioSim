@@ -1,0 +1,78 @@
+{
+  "fills": {
+    "split_decode-g6": {
+      "backend": "split_decode",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "c7ae00b190de36b132502083ad16a037b9d68cead1602b0f0b8d92b701353508",
+      "report_sha256": "2087f342f2d9caeb0db30cd7480f2fa90fff1d9c6146fc834bfa8da4eec6a638",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 342,
+      "work_sha256": "13f6dd82af1a9b2c6b35c58d55a4035d94a75210f40be4ec94b0be52037b9db7"
+    },
+    "split_decode-g7": {
+      "backend": "split_decode",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "1aed067dcb13a39c3f885170b95b017652702072e9e7ff2701e375173e4deffc",
+      "report_sha256": "4f447470312074c0de44bd7dbb2916a9b7a6eb6bcee4513e779ee90d7301ac77",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 342,
+      "work_sha256": "05defe881e99e4c4824a333a6fcf8d4a5321ff80bc740cbe048c05275da1f709"
+    },
+    "split_decode-g8": {
+      "backend": "split_decode",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "03d71809c9c26276b4b0e578f3fcf631cbbaf3d8ddcd5efeac39828d31402334",
+      "report_sha256": "67af38718683cc075174afcf7e7ab0af4ea5c7baa352e2dd8f90dfd02d71289f",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 324,
+      "work_sha256": "04c0bfdbb2c0b7c344a37a97aa380475ddcc009f8ca5ceb417b0cfae4c75ea52"
+    },
+    "triton-g5": {
+      "backend": "triton",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "6dcb726c6eeeba47519ef626d1391b1565d98154e3df804df1f1fd52125ab82e",
+      "report_sha256": "469c895eabbc6f7ff31502b9e6ba33c08e9f4cf1de1a9b524d5433ec82ebe9b4",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 342,
+      "work_sha256": "917cecb3cc3652bce2e6718a28fd22c625404c6744242262315529d9565b527a"
+    },
+    "triton-g6": {
+      "backend": "triton",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "95071bed0cb0b8e346abb1adf5bce59203ddcae9d294be0b7a58354e8f7f0050",
+      "report_sha256": "0b668f9aafb1f511fcd9ca12d000f395b3e84c801f67d7395f9fef7260f1ab0c",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 342,
+      "work_sha256": "f64cc5df68db7fce694a124013a1e00439cc36ddca2dfe8b34c4d315ba9e7671"
+    },
+    "triton-g7": {
+      "backend": "triton",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "2451c7f93c242fa3d6317d237d47d4d1e42ab43035be851a0a71ef54f4829c75",
+      "report_sha256": "d3e8ad5807b57de448b110f0ae807655a9ab9bfdc52abca41150a887615213db",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 342,
+      "work_sha256": "617e7fdae6232d9d71d69542a2d463928c7d6c3ea0890695aa927d2867a0b1f1"
+    },
+    "triton-g8": {
+      "backend": "triton",
+      "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
+      "measurement_sha256": "e7d3871c143b108199d31e05e288d6916dd581125bef61cd023eb1896889384a",
+      "report_sha256": "561055d7ce66259352e53099bb13307170deb27662c7be1a2d43025bb2528473",
+      "slurm_allocation": 26889,
+      "snapshot": "release",
+      "specs": 324,
+      "work_sha256": "ced234784a3e84f105969cc93f6e36876d9e2f0bcf86d611ca650dc37b48a741"
+    }
+  },
+  "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
+  "kind": "sparse_shared_kv_mqa_attention",
+  "runtime_image": "vibesim-profiler-vllm:7985875755474f91",
+  "timer_flush_bytes": "max(268435456, 2 * L2_cache_size)"
+}
