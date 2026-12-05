@@ -565,7 +565,7 @@ pub struct MinimaxM4Model {
     batch_sharded_all_to_all: Option<Op<ElementwiseKernel>>,
     batch_sharded_sample: Op<ElementwiseKernel>,
     batch_sharded_gather: Option<Op<ElementwiseKernel>>,
-    draft: DraftStage,
+    draft: Option<DraftStage>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
     kv_cache_layout: KvCacheLayout,
@@ -683,9 +683,9 @@ pub fn build(
             model.n_routed_experts
         )));
     }
-    if parallel.draft_tokens != draft_cfg.block_size {
+    if parallel.draft_tokens != 0 && parallel.draft_tokens != draft_cfg.block_size {
         return Err(fit_failed(format!(
-            "DSpark drafts its whole block: draft_tokens must be {}, got {}",
+            "draft_tokens must be zero for target-only decoding or {} for DSpark, got {}",
             draft_cfg.block_size, parallel.draft_tokens
         )));
     }
@@ -844,7 +844,7 @@ pub fn build(
         })
         .transpose()?;
 
-    let aux_gather = if has_tp {
+    let aux_gather = if has_tp && parallel.draft_tokens > 0 {
         Some(atomic(
             &name,
             "aux_gather.row_all_gather",
@@ -926,9 +926,14 @@ pub fn build(
         None
     };
 
-    let draft = DraftStage::build(&name, draft_cfg, &parallel.draft_parallel(), bridge)?;
-    let kv_layout = kv_cache_layout(model, draft_cfg, parallel.attn_shards());
+    let draft = (parallel.draft_tokens > 0)
+        .then(|| DraftStage::build(&name, draft_cfg, &parallel.draft_parallel(), bridge))
+        .transpose()?;
+    let mut kv_layout = kv_cache_layout(model, draft_cfg, parallel.attn_shards());
 
+    if draft.is_none() {
+        kv_layout.parts.retain(|part| part.model != ModelRole::Draft);
+    }
     let mut out = MinimaxM4Model {
         name,
         parallel,
@@ -1092,7 +1097,9 @@ impl MinimaxM4Model {
                 child: Box::new(CostNode::Sum(ch)),
             }
         }));
-        top.push(self.dp_max(&mut b, |b| self.draft.compile(b)));
+        if let Some(draft) = &self.draft {
+            top.push(self.dp_max(&mut b, |b| draft.compile(b)));
+        }
         b.finish(CostNode::Labeled {
             label: format!(
                 "{} (MinimaxM4Model) [TP{} x DP{} attention / EP{} MegaMoE; verify width {}]",
@@ -1296,8 +1303,10 @@ impl MinimaxM4Model {
                 push(gather, ElementwiseKernelInput { num_tokens: local_r }, zero_l, ev);
             }
         }
-        for g in &step.groups {
-            self.draft.eval(&g.draft, ev);
+        if let Some(draft) = &self.draft {
+            for group in &step.groups {
+                draft.eval(&group.draft, ev);
+            }
         }
     }
 
