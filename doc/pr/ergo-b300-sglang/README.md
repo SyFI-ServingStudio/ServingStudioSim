@@ -46,7 +46,6 @@ draft block   mask embedding + AR, 5 x (qkv, q/k norm+RoPE, KV store, BF16 SWA a
   it is assumed large enough (see Known gaps).
 - **Scheduler options** (speculative worker, all opt-in):
   - `prefill_decode_interval` / `_min_bs`: SGLang `--prefill-decode-interval`.
-  - `prefix_tiers`: HiCache DRAM tier.
   - `max_num_seqs`.
 - **Frontend.** The `dependency` tag replays AgentX trees: children spawn after their
   parent's turn, joins wait for their children. AIPerf's idle caps are workload options:
@@ -159,15 +158,15 @@ checks back this:
   ratio of 0.2 took fresh/ideal prefill from 1.38 to 1.18 and mean TTFT from 7.2 to 4.6 s.
   The simulator predicts the result for a pool large enough; use 0.2.
   `reference_engines/README.md` and the public preset say so.
-- **Public SGLang preset uses uniform routing.** The B300 route corpus is not on HF, and
-  uniform routing prices a decode step about 15% above the captured routes (bs 4–12,
-  100K context, block 6). There is no SGLang public sim preset, because one needs a
-  captured corpus on the hub. The B300 packs reference the corpus through a local `logs/`
-  path.
+- **No SGLang public preset.** A public workload row needs a routing capture keyed by
+  checkpoint + engine + proposer; the Ergo SGLang build cannot export expert routes, so
+  there is no SGLang capture. The SGLang pack prices MegaMoE with the vLLM B300 diverse_100
+  routes (same checkpoint, prompts and draft), which it references through a local `logs/`
+  path, as does the vLLM B300 pack.
 - **vLLM drift vs `ergo-align@2d75ac3f`.** The three Ergo vLLM presets move by at most
   1.4% (table in `PR.md`). The SGLang additions are excluded as the cause (byte-identical
   vs 7adb5a02); main's move and the merged DB are the candidates, not bisected.
-- **Not covered here:** Phase 2, other deployments (DP, PDI and HiCache settings beyond
+- **Not covered here:** Phase 2, other deployments (DP, PDI settings beyond
   the AgentX studies), and the GPU test tier.
 - **Throughput under closed-loop AgentX load is optimistic.** From the AgentX studies on
   the parent branches, not this PR's evidence: closed-loop throughput is 10–14% above

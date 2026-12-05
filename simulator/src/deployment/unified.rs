@@ -249,9 +249,6 @@ impl Deployment for UnifiedDeployment {
         {
             apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?;
         }
-        if let IterWorkerSel::Speculative { prefix_tiers, .. } = &g.worker {
-            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?;
-        }
 
         let dp_cfg = SimpleDpConfig {
             dp_pool: SimpleDpPoolConfig {
@@ -1793,7 +1790,6 @@ pools:
             batch_policy: BatchPolicy::Mix,
             prefill_decode_interval: 0,
             prefill_decode_interval_min_bs: 0,
-            prefix_tiers: serde_yaml::from_str("{}").unwrap(),
             kv_admission: Default::default(),
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,

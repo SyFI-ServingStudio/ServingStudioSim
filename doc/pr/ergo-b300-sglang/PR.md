@@ -30,12 +30,12 @@ second serving engine. Both are checked against B300 captures of `trace/diverse_
     all-gather, `sglang_deepgemm` MegaMoE.
   - Reference engine `reference_engines/sglang-ergo`. A pack selects it with
     `reference_engine: sglang-ergo`.
-  - Pack `presets/alignment/ergo_mxfp4_b300_sglang_tp8_ep8` and the public preset
-    `presets/public/Ergo/ergo_sglang_mxfp4_tp_attn_ep_moe_dspark.yaml`.
+  - Pack `presets/alignment/ergo_mxfp4_b300_sglang_tp8_ep8`. No public preset: a public
+    workload row needs a routing capture of this model (checkpoint + engine + proposer) on
+    the hub, and the Ergo SGLang build cannot export expert routes.
 - **SGLang scheduler options.** All opt-in; with defaults they leave every existing preset
   unchanged.
   - `prefill_decode_interval` + `_min_bs` (SGLang `--prefill-decode-interval`).
-  - HiCache DRAM prefix tier (`prefix_tiers`).
   - `--max-running-requests` maps to the existing `max_num_seqs`: in the simulator both
     cap the requests running per partition.
 - **Frontend.**
@@ -193,8 +193,7 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
   (`logs/20261202_2_ergo_b300_vllm_diverse100/profile_corpus`) is not on
   `UW-SyFI/servingstudio-workload`, so:
   - the B300 packs reference it through a local `logs/` path;
-  - the SGLang public preset uses uniform routing;
-  - no SGLang public sim preset is added.
+  - no SGLang public preset or public sim preset is added (no SGLang routing capture).
 - **profile_db:**
 
   | Kind | vLLM rows | SGLang rows |
