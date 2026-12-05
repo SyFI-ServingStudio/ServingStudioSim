@@ -10,7 +10,8 @@ import torch
 
 from profiling.profilers import cupti_kernel_profiler as cp
 from profiling.profilers.timer import Timer
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
+from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 
 def force_displacement(mib=256):
@@ -102,10 +103,10 @@ def run(b, c, h, g, repeats, backends, native_path=None, check_all=False):
     args = physical_inputs(r, c, h, g)
     if check_all:
         ix = slice(None)
-        expected = full_reference(args, 16)
+        expected = reference_rows(args, 16)
     else:
         ix = sorted({0, r // 2, r - 1})
-        expected = torch.stack([reference(args, 16, i) for i in ix])
+        expected = reference_rows(args, 16, ix)
     calls = []
     for name in backends:
         if name == "cute":
@@ -130,7 +131,7 @@ def run(b, c, h, g, repeats, backends, native_path=None, check_all=False):
         args[-1].fill_(float("nan"))
         f()
         torch.cuda.synchronize()
-        check_output(args[-1][ix], expected)
+        check_output(args[-1][ix], expected, require_signal=True)
         calls.append((name, f))
     for rep in range(repeats):
         for name, f in calls if rep % 2 == 0 else reversed(calls):

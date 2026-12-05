@@ -7,10 +7,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from batched import force_displacement, full_reference, two_cta
+from batched import force_displacement, two_cta
 
 from profiling.profilers.timer import Timer
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 DEFAULT_INPUTS = Path(__file__).with_name("evidence") / "workload-step-inputs.json"
 
@@ -140,14 +140,14 @@ def main():
             h = 128 if args.deployment == "dp8" else 16
             inputs = workload_inputs(lengths, h, args.seed, args.kv_distribution)
             size = byte_counts(inputs)
-            expected = full_reference(inputs, 16)
+            expected = reference_rows(inputs, 16)
             calls = []
             for name in args.backends:
                 fn = builders[name](inputs, 16)
                 inputs[-1].fill_(float("nan"))
                 fn()
                 try:
-                    check_output(inputs[-1], expected)
+                    check_output(inputs[-1], expected, require_signal=True)
                 except AssertionError as error:
                     failure = (name, s["regime"], len(lengths), s["target_mean"], str(error))
                     failures.append(failure)

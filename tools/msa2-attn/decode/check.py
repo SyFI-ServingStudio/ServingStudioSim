@@ -4,11 +4,20 @@ import argparse
 
 import torch
 
-from profiling.runners.attention.sparse_shared_kv_decode import make_launch as default_launch
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
+from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 
-def check(rows, context, heads, group, make_launch=default_launch):
+def compare(assess, case, actual, expected, *, require_signal=False):
+    if assess is not None:
+        return assess(case, actual, expected, require_signal=require_signal)
+    return check_output(actual, expected, require_signal=require_signal)
+
+
+def check(rows, context, heads, group, make_launch=None, *, assess=None):
+    if make_launch is None:
+        from profiling.runners.attention.sparse_shared_kv_decode import make_launch
+
     args = make_inputs(rows, context, heads, 256, 192, 16, 128, group)
     q, kv, blocks, table, req, pos, o = args
     launch = make_launch(args, 16)
@@ -32,18 +41,18 @@ def check(rows, context, heads, group, make_launch=default_launch):
             kv[phys * 16].fill_(96.0)
         if mode == "empty":
             blocks.fill_(-1)
-        expect = torch.stack([reference(args, 16, row) for row in range(rows)])
+        expect = reference_rows(args, 16)
         o.fill_(float("nan"))
         launch()
-        check_output(o, expect)
+        compare(assess, mode, o, expect, require_signal=mode == "normal")
         if mode == "empty":
             assert not o.count_nonzero().item()
         if mode in ("ragged", "outlier"):
-            assert torch.equal(o[-1], expect[-1])
+            assert torch.equal(o[-1], expect.exact[-1])
         print(f"OK H={heads} rows={rows} group={group} context={context} {mode}", flush=True)
 
 
-def check_signed(rows, heads, group, make_launch):
+def check_signed(rows, heads, group, make_launch, *, assess=None):
     """Signed, nearly cancelling values shared by several different queries."""
     args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
     q, kv, ids, tables, requests, pos, out = args
@@ -82,22 +91,20 @@ def check_signed(rows, heads, group, make_launch):
         ids.copy_(selected)
         out.fill_(float("nan"))
         graph.replay()
-        expected = torch.stack([reference(args, 16, row) for row in range(rows)])
-        check_output(out, expected)
+        expected = reference_rows(args, 16)
+        compare(assess, name, out, expected)
         if name == "signed":
-            assert torch.equal(out[:2], expected[:2])
-        error = (out.float() - expected.float()).norm(dim=-1)
-        norm = expected.float().norm(dim=-1)
+            assert torch.equal(out[:2], expected.exact[:2])
+        error = (out.float() - expected.exact).norm(dim=-1)
+        norm = expected.exact.norm(dim=-1)
         worst = (error / norm.clamp_min(1e-30)).max().item()
         print(
             f"OK signed H={heads} rows={rows} group={group} {name}: worst {worst:.5f}", flush=True
         )
 
 
-def check_split_cancellation(rows, heads, group, make_launch):
+def check_split_cancellation(rows, heads, group, make_launch, *, assess=None):
     """Small differences between positive and negative partials must survive merging."""
-    from batched import full_reference
-
     args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
     q, kv, blocks, tables, _, positions, out = args
     page = torch.arange(128, device=q.device)
@@ -118,21 +125,19 @@ def check_split_cancellation(rows, heads, group, make_launch):
     for delta in (2.0, 1.0, 0.5, 0.25, 0.125, 0.0625):
         values[:, :, 0] = torch.where(odd, delta, 0.0)
         kv.view(torch.uint8)[tokens] = values.to(kv.dtype).view(torch.uint8)
-        expected = full_reference(args, 16)
+        expected = reference_rows(args, 16)
         out.fill_(float("nan"))
         launch()
-        check_output(out, expected)
+        compare(assess, f"split_delta_{delta}", out, expected)
         print(
             f"OK split cancellation H={heads} rows={rows} group={group} delta={delta:g} "
-            f"expected={expected[0, 0, 0].item():g} got={out[0, 0, 0].item():g}",
+            f"expected={expected.exact[0, 0, 0].item():g} got={out[0, 0, 0].item():g}",
             flush=True,
         )
 
 
-def check_tile_cancellation(rows, heads, group, make_launch):
+def check_tile_cancellation(rows, heads, group, make_launch, *, assess=None):
     """Check both probability planes inside a tile, including exact zero residuals."""
-    from batched import full_reference
-
     args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
     q, kv, blocks, tables, _, positions, out = args
     pages = torch.arange(128, device=q.device)
@@ -145,6 +150,7 @@ def check_tile_cancellation(rows, heads, group, make_launch):
     launch = make_launch(args, 16)
     out.fill_(float("nan"))
     launch()
+    compare(assess, "unit-values", out, reference_rows(args, 16))
     assert torch.equal(out, torch.ones_like(out))
     q[:, :, 0].fill_(1)
     odd = offsets % 2 == 1
@@ -156,11 +162,54 @@ def check_tile_cancellation(rows, heads, group, make_launch):
         kv.view(torch.uint8)[tokens] = values.to(kv.dtype).view(torch.uint8)
         out.fill_(float("nan"))
         launch()
-        check_output(out, full_reference(args, 16))
+        compare(assess, f"tile_gap_{gap}", out, reference_rows(args, 16))
     print(f"OK tile cancellation H={heads} rows={rows} group={group}", flush=True)
 
 
-def check_small_score_cancellation(rows, heads, make_launch):
+def check_selection(rows, heads, make_launch, *, assess=None):
+    """Fingerprint request, physical page, token and channel across graph replays."""
+    args = make_inputs(rows, 2051, heads, 256, 192, 16, 128, 3)
+    q, kv, blocks, tables, req, positions, out = args
+    device = q.device
+    q.zero_()
+    blocks.fill_(-1)
+    blocks[:, :3] = torch.tensor([1, 0, 1], device=device)
+    # Page 1 occurs twice and is fully valid. Page 2 contributes one or
+    # several tokens. Poison unused pages and the causal tail distinctly.
+    blocks[:, -1] = 2
+    positions.copy_(32 + torch.arange(rows, device=device) % 16)
+    positions[::7] = 0
+    blocks[1::7].fill_(-1)
+    kv.fill_(64.0)
+    offsets = torch.arange(16, device=device)
+    channel = torch.arange(192, device=device)
+    for page in range(3):
+        physical = tables[:, page].long()[:, None] * 16 + offsets
+        request = torch.arange(len(tables), device=device)[:, None, None]
+        value = ((request * 5 + page * 7 + offsets[None, :, None] + channel) % 17 - 8).float()
+        if page == 2:
+            value[:, 1:] += 48
+        data = torch.zeros((*physical.shape, 256), device=device)
+        data[:, :, 64:] = value
+        kv.view(torch.uint8)[physical] = data.to(kv.dtype).view(torch.uint8)
+    launch = make_launch(args, 16)
+    launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for case in ("initial", "new-map"):
+        if case == "new-map":
+            req.copy_(req.flip(0))
+            tables.copy_(tables.roll(1, dims=1))
+            blocks[:, 0] = 0
+            positions[::4] = 3
+        out.fill_(float("nan"))
+        graph.replay()
+        compare(assess, case, out, reference_rows(args, 16))
+
+
+def check_small_score_cancellation(rows, heads, make_launch, *, assess=None):
     """Use the canonical per-row FP32 GEMM order near a zero signed numerator."""
     args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, 9)
     q, kv, ids, tables, _, pos, out = args
@@ -195,14 +244,23 @@ def check_small_score_cancellation(rows, heads, make_launch):
                 )
                 out.fill_(float("nan"))
                 launch()
-                expected = torch.stack([reference(args, 16, row) for row in range(rows)])
+                expected = reference_rows(args, 16)
                 try:
-                    check_output(out, expected)
+                    case = (
+                        f"amp={amp}/grouped={cross_split}/distractor={distractor}/padded={padding}"
+                    )
+                    stats = compare(assess, case, out, expected)
+                    print(
+                        f"cancellation H={heads} rows={rows} amp={amp} grouped={cross_split} "
+                        f"distractor={distractor} padded={padding} {stats}",
+                        flush=True,
+                    )
                 except AssertionError as error:
                     raise AssertionError(
                         f"H{heads}, rows={rows}, amplitude={amp}, cross_split={cross_split}, "
-                        f"distractor={distractor}, padded={padding}, first component {out[0, 0, 0].item()} "
-                        f"against {expected[0, 0, 0].item()}"
+                        f"distractor={distractor}, padded={padding}, "
+                        f"first component {out[0, 0, 0].item()} "
+                        f"against {expected.exact[0, 0, 0].item()}"
                     ) from error
 
 
@@ -210,7 +268,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--backend",
-        choices=["split_decode", "cute_paged_decode", "gluon_paged_tcgen05"],
+        choices=["triton", "split_decode", "cute_paged_decode", "gluon_paged_tcgen05"],
         default="split_decode",
     )
     p.add_argument("--signed-heads", type=int, choices=[16, 128], nargs="+")
@@ -220,8 +278,10 @@ if __name__ == "__main__":
         from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
     elif cfg.backend == "gluon_paged_tcgen05":
         from profiling.runners.attention.sparse_shared_kv_explorer_gluon import make_launch
+    elif cfg.backend == "triton":
+        from profiling.runners.attention.sparse_shared_kv_triton import make_launch
     else:
-        make_launch = default_launch
+        from profiling.runners.attention.sparse_shared_kv_decode import make_launch
     supported_heads = (128,) if cfg.backend == "gluon_paged_tcgen05" else (16, 128)
     if any(h not in supported_heads for h in cfg.signed_heads or ()):
         p.error(f"{cfg.backend} supports head counts {supported_heads}")
@@ -229,6 +289,7 @@ if __name__ == "__main__":
         for s in [(1, 2065, 1), (9, 32771, 9), (48, 2051, 9), (150, 8195, 1)]:
             check(s[0], s[1], h, s[2], make_launch=make_launch)
     for h in cfg.signed_heads or ():
+        check_selection(150, h, make_launch)
         check_small_score_cancellation(9, h, make_launch)
         for rows, group in ((9, 9), (36, 3), (72, 8), (159, 9)):
             check_signed(rows, h, group, make_launch)

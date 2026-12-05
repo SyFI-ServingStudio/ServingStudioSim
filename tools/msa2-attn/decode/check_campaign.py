@@ -1,0 +1,356 @@
+"""Run the registrar's frozen-artifact, registered-backend and workload qualification."""
+
+import argparse
+import csv
+import hashlib
+import importlib
+import importlib.util
+import json
+import math
+import sys
+from pathlib import Path
+
+import torch
+from batched import force_displacement
+from check import (
+    check,
+    check_selection,
+    check_signed,
+    check_small_score_cancellation,
+    check_split_cancellation,
+    check_tile_cancellation,
+)
+from check_freeze import verify
+from probability_reference import probability_model
+from workload_bench import DEFAULT_INPUTS, workload_inputs
+
+from profiling.profilers.timer import Timer
+from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+from profiling.runners.attention.sparse_shared_kv_oracle import (
+    evaluate,
+    normalized_error,
+    quantize_weight,
+    reference_rows,
+)
+
+HERE = Path(__file__).resolve().parent
+ATTENTION = "profiling.runners.attention"
+
+
+def load_path(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def builders(options):
+    if options.suite.startswith("prefill"):
+        # Import runner dependencies from precisely the prefill checkout in a fresh
+        # process. The independent oracle above always belongs to the registrar.
+        package = importlib.import_module(ATTENTION)
+        package.__path__.insert(0, str(options.prefill.resolve() / "profiling/runners/attention"))
+        umma = importlib.import_module(f"{ATTENTION}.sparse_shared_kv_mqa_attention")
+        result = {"sm100_paged_umma": (umma.make_umma_launch, (16, 128))}
+        for name, module, heads in [
+            ("triton", "triton", (16, 128)),
+            ("trtllm_selected_pages", "trtllm", (16, 128)),
+            ("fa4_paged_prefill", "fa4", (128,)),
+        ]:
+            result[name] = (
+                importlib.import_module(f"{ATTENTION}.sparse_shared_kv_{module}").make_launch,
+                heads,
+            )
+        return result
+
+    result = {}
+    # Pin standalone modules as well as complete manifests. Do not discover new
+    # releases by glob or silently accept a replacement kernel with the same name.
+    lines = (HERE / "evidence/stream-final/h16-withdrawal.txt").read_text().splitlines()
+    for line in lines:
+        if not line.startswith("FAIL "):
+            continue
+        _, filename, digest, _ = line.split(maxsplit=3)
+        path = options.frozen / filename
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Frozen SHA-256 mismatch: {path}")
+        if path.name == "kernel.py":
+            verify(path.parent, audit_only=True)
+        name = path.parent.name if path.name == "kernel.py" else path.stem
+        result[name] = (load_path(path, f"registrar_{name}").make_launch, (16,))
+    if len(result) != 9:
+        raise ValueError("Expected exactly nine pinned H16 Gluon artifacts")
+    for name, module, heads in [
+        ("cute_paged_decode", "cute_decode", (128,)),
+        ("split_decode", "decode", (16, 128)),
+        ("triton", "triton", (16, 128)),
+    ]:
+        result[name] = (
+            importlib.import_module(f"{ATTENTION}.sparse_shared_kv_{module}").make_launch,
+            heads,
+        )
+    for line in (options.flashmla / "SHA256SUMS").read_text().splitlines():
+        sha, filename = line.split()
+        if hashlib.sha256((options.flashmla / filename).read_bytes()).hexdigest() != sha:
+            raise ValueError(f"FlashMLA manifest mismatch: {filename}")
+    result["flashmla_port"] = (
+        load_path(options.flashmla / "backend.py", "registrar_flashmla").make_launch,
+        (16, 128),
+    )
+    return result
+
+
+class Report:
+    def __init__(self, path, suite):
+        self.file = path.open("w", buffering=1)
+        self.suite = suite
+        self.failed = False
+
+    def write(self, backend, heads_per_rank, case, **record):
+        if record.get("error") or any(
+            record.get(k, 0) for k in ("primary_fail", "secondary_fail", "zeroed_heads")
+        ):
+            self.failed = True
+        record = {
+            k: str(v) if isinstance(v, float) and not math.isfinite(v) else v
+            for k, v in record.items()
+        }
+        self.file.write(
+            json.dumps(
+                dict(
+                    suite=self.suite,
+                    backend=backend,
+                    heads_per_rank=heads_per_rank,
+                    case=case,
+                    **record,
+                )
+            )
+            + "\n"
+        )
+
+    def measure(
+        self, backend, heads, case, actual, ref, *, require_signal=False, distribution=False
+    ):
+        stats = evaluate(actual, ref, require_signal=require_signal)
+        if distribution:
+            # Deterministic, evenly spaced elements; exact maxima use all elements.
+            for name, error in (
+                ("format", (ref.fp8.bfloat16().float() - ref.exact).abs()),
+                ("kernel", (actual.float() - ref.exact).abs()),
+            ):
+                relative = normalized_error(error, ref.magnitude).flatten()
+                stride = max(1, (relative.numel() + 65535) // 65536)
+                sample = relative[::stride]
+                stats[f"{name}_sample"] = len(sample)
+                for q, value in zip(
+                    (50, 95, 99),
+                    sample.quantile(sample.new_tensor([0.5, 0.95, 0.99])).tolist(),
+                    strict=True,
+                ):
+                    stats[f"{name}_p{q}"] = value
+        if "amp=" in case or case == "p-encoding/periodic":
+            stats.update(
+                first_out=float(actual[0, 0, 0]),
+                first_ref=float(ref.exact[0, 0, 0]),
+                first_s=float(ref.magnitude[0, 0, 0]),
+                first_fp8=float(ref.fp8[0, 0, 0]),
+            )
+        self.write(backend, heads, case, **stats)
+        return stats
+
+
+def encoding_probe(args, backend):
+    """Repeat a nonuniform score pattern in every page. Every tile/split sees
+    the same maximum, including both alternating softmax warpgroups. Nonzero
+    value channels keep the compensated replay path on its FP8 fast path.
+    """
+    q, kv, blocks, _, _, pos, _ = args
+    q.zero_()
+    q[:, :, 0].fill_(1)
+    kv.zero_()
+    lanes = torch.arange(len(kv), device=q.device) % 4
+    key = torch.tensor([0.0, -1.0, -4.0, -8.0], device=q.device)[lanes]
+    kv[:, 0].copy_(key)
+    kv[:, 64:].copy_((lanes + 1)[:, None])
+    blocks[:] = torch.arange(blocks.shape[1], device=q.device)
+    pos.fill_(blocks.shape[1] * 16 - 1)
+    encoding, scale = "e4m3", 1.0
+    if backend.startswith("h16_compensated"):
+        encoding, scale = "gluon-pair", 0.5
+    elif backend == "cute_paged_decode":
+        encoding, scale = "cute-pair", 32.0
+    elif backend == "fa4_paged_prefill":
+        scale = 32.0
+
+    def model(score, value, valid, row):
+        weight = score.exp() * scale
+        return (quantize_weight(weight, encoding) @ value) / weight.sum(-1, keepdim=True)
+
+    return reference_rows(args, 16, p_model=model)
+
+
+def fixtures(name, build, h, report, prefill):
+    def record(case, actual, ref, **kwargs):
+        return report.measure(name, h, f"{family}/{case}", actual, ref, **kwargs)
+
+    families = [
+        ("cancellation", check_small_score_cancellation, (9, h)),
+        ("single-row", check, (1, 2065, h, 1)),
+        ("causal", check, (9, 32771, h, 9)),
+        ("multi-request", check, (150, 8195, h, 1)),
+        ("mapping", check_selection, (150, h)),
+        ("graph", check_signed, (36, h, 3)),
+        ("split", check_split_cancellation, (72, h, 8)),
+        ("tile", check_tile_cancellation, (9, h, 9)),
+    ]
+    if not prefill:
+        families.append(("cancellation-72", check_small_score_cancellation, (72, h)))
+    for family, test, inputs in families:
+        try:
+            test(*inputs, build, assess=record)
+        except (AssertionError, RuntimeError, ValueError) as exc:
+            report.write(name, h, family, error=repr(exc))
+    args = make_inputs(9, 8193, h, 256, 192, 16, 128, 0 if prefill else 9)
+    family = "p-encoding"
+    ref = encoding_probe(args, name)
+    args[-1].fill_(float("nan"))
+    build(args, 16)()
+    record("periodic", args[-1], ref, require_signal=True)
+    if prefill:
+        for sign in (1, -1):
+            a = make_inputs(9, 32768, h, 256, 192, 16, 128, 0)
+            a[0][:, :, :64].fill_(sign * 448.0)
+            a[1][:, :64].fill_(448.0)
+            a[2][0].fill_(-1)
+            a[2][2, ::3] = -1
+            a[-1].fill_(float("nan"))
+            build(a, 16)()
+            mode = "centered" if h == 16 else "ordered"
+            report.measure(
+                name,
+                h,
+                f"common-offset/{sign}/{mode}",
+                a[-1],
+                reference_rows(a, 16, score_mode=mode),
+            )
+
+
+def workloads(options, candidates, report):
+    prefill = options.suite == "prefill-workload"
+    if prefill:
+        with (
+            options.prefill / "tools/msa2-attn/profile/h16-prefill/workload-targets.csv"
+        ).open() as f:
+            steps = list(csv.DictReader(f))
+    else:
+        steps = json.loads(DEFAULT_INPUTS.read_text())
+    if options.paired_timings:
+        force_displacement()
+        times = options.paired_timings.open("w", buffering=1)
+        writer = csv.writer(times)
+        writer.writerow(["step", "regime", "requests", "weight", "repeat", "backend", "us"])
+    for step_id, step in enumerate(steps):
+        h = 128 if step["deployment"] == "dp8" else 16
+        for dist in ("bounded",) if prefill else ("bounded", "unit-normal"):
+            if prefill:
+                args = make_inputs(
+                    int(step["rows"]), int(step["end_context"]), h, 256, 192, 16, 128, 0
+                )
+            else:
+                args = workload_inputs(step["lengths"], h, 1729, dist)
+            rows = len(args[0])
+            ref = reference_rows(args, 16)
+            case = f"{step_id}/{step['regime']}/{rows}/{dist}"
+            calls = []
+            for name, (build, heads) in candidates.items():
+                if h not in heads:
+                    continue
+                try:
+                    args[-1].fill_(float("nan"))
+                    launch = build(args, 16)
+                    launch()
+                    out = args[-1]
+                    stats = report.measure(
+                        name, h, case, out, ref, require_signal=True, distribution=True
+                    )
+                    model = probability_model(name, build, args)
+                    if model is not None:
+                        probe_rows = sorted({0, rows // 2, rows - 1})
+                        arithmetic_ref = reference_rows(args, 16, probe_rows, p_model=model)
+                        report.measure(
+                            name,
+                            h,
+                            f"{case}/tile-p",
+                            args[-1][probe_rows],
+                            arithmetic_ref,
+                            require_signal=True,
+                        )
+                    if (
+                        options.paired_timings
+                        and dist == "bounded"
+                        and name in ("h16_compensated_replay", "h16_compensated_adaptive")
+                        and not any(
+                            stats[k] for k in ("primary_fail", "secondary_fail", "zeroed_heads")
+                        )
+                    ):
+                        calls.append((name, launch))
+                except (AssertionError, RuntimeError, ValueError) as exc:
+                    report.write(name, h, case, error=repr(exc))
+            if len(calls) == 2:
+                for rep in range(4):
+                    for name, launch in calls if rep % 2 == 0 else reversed(calls):
+                        us = 1000 * Timer.cupti(
+                            launch, warmup=3, min_duration_ms=5, min_rep=12, max_rep=64
+                        )
+                        writer.writerow(
+                            [
+                                step_id,
+                                step["regime"],
+                                step["requests"],
+                                step["weight"],
+                                rep,
+                                name,
+                                us,
+                            ]
+                        )
+            del calls
+            print("WORKLOAD", case, flush=True)
+            del ref, args
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("suite", choices=["decode", "decode-workload", "prefill", "prefill-workload"])
+    p.add_argument("out", type=Path)
+    p.add_argument("--frozen", type=Path, default=Path("../m4-explore/x-gluon-dec/frozen"))
+    p.add_argument(
+        "--flashmla", type=Path, default=Path("../m4-explore/x-flashmla-dec/frozen_final")
+    )
+    p.add_argument("--prefill", type=Path, default=Path("../wt-m4-attn"))
+    p.add_argument("--backend", nargs="+")
+    p.add_argument(
+        "--paired-timings", type=Path, help="Cold-L2 paired TP8 timings for replay and adaptive"
+    )
+    args = p.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    candidates = builders(args)
+    if args.backend:
+        candidates = {name: candidates[name] for name in args.backend}
+    report = Report(args.out, args.suite)
+    if args.suite.endswith("workload"):
+        workloads(args, candidates, report)
+    else:
+        for name, (build, heads) in candidates.items():
+            for h in heads:
+                print("CHECK", name, h, flush=True)
+                try:
+                    fixtures(name, build, h, report, args.suite == "prefill")
+                except (AssertionError, RuntimeError, ValueError) as exc:
+                    report.write(name, h, "fixture", error=repr(exc))
+    report.file.close()
+    return int(report.failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

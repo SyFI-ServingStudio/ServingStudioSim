@@ -46,13 +46,21 @@ def verify(directory, registered=None, *, audit_only=False):
         raise ValueError(f"Explorer suspended release: {hold.group()}")
     status = "  HOLD" if hold else ""
     print(
-        f"{directory.name}  {digest(root / 'kernel.py')}  {len(seen)} files  {len(table)} timings{status}"
+        f"{directory.name}  {digest(root / 'kernel.py')}  {len(seen)} files  "
+        f"{len(table)} timings{status}"
     )
 
 
-def check_frozen_cancellation(directory):
+def check_frozen_cancellation(directory, *, complete=False):
     import torch
-    from check import check_small_score_cancellation
+    from check import (
+        check,
+        check_selection,
+        check_signed,
+        check_small_score_cancellation,
+        check_split_cancellation,
+        check_tile_cancellation,
+    )
 
     spec = importlib.util.spec_from_file_location("frozen_h16_runner", directory / "kernel.py")
     module = importlib.util.module_from_spec(spec)
@@ -60,6 +68,13 @@ def check_frozen_cancellation(directory):
     spec.loader.exec_module(module)
     torch.backends.cuda.matmul.allow_tf32 = False
     check_small_score_cancellation(9, 16, module.make_launch)
+    if complete:
+        check(9, 32771, 16, 9, module.make_launch)
+        check(150, 8195, 16, 1, module.make_launch)
+        check_selection(150, 16, module.make_launch)
+        check_signed(36, 16, 3, module.make_launch)
+        check_split_cancellation(72, 16, 8, module.make_launch)
+        check_tile_cancellation(9, 16, 9, module.make_launch)
 
 
 if __name__ == "__main__":
@@ -72,7 +87,21 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cancellation", action="store_true", help="Run the B200 signed and padded H16 oracle"
     )
+    parser.add_argument(
+        "--qualify",
+        action="store_true",
+        help="Requalify a manifest-verified freeze under the contribution-scaled gate",
+    )
     args = parser.parse_args()
-    verify(args.directory, args.registered, audit_only=args.audit_only)
-    if args.cancellation:
-        check_frozen_cancellation(args.directory.resolve())
+    ready = (args.directory / "READY").read_text()
+    hold = re.search(r"^HOLD[^\n]*", ready, re.I | re.M)
+    previous_numerical_hold = (
+        hold and "near-cancellation input fails the per-head FP32 check" in hold.group()
+    )
+    verify(
+        args.directory,
+        args.registered,
+        audit_only=args.audit_only or (args.qualify and previous_numerical_hold),
+    )
+    if args.cancellation or args.qualify:
+        check_frozen_cancellation(args.directory.resolve(), complete=args.qualify)

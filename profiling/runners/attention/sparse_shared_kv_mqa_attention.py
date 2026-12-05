@@ -40,11 +40,8 @@ def _profile(
         raise ProfilerNotImplemented("gluon_paged_tcgen05 supports H128 only")
     import torch
 
-    from profiling.runners.attention.sparse_shared_kv_inputs import (
-        check_output,
-        make_inputs,
-        reference,
-    )
+    from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+    from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
     try:
         args = make_inputs(
@@ -84,8 +81,13 @@ def _profile(
 
         launch()
         idx = sorted({0, num_rows // 2, num_rows - 1})
-        expected = torch.stack([reference(args, block_size, i) for i in idx])
-        check_output(out[idx], expected)
+        precision = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision("highest")
+            expected = reference_rows(args, block_size, idx)
+        finally:
+            torch.set_float32_matmul_precision(precision)
+        check_output(out[idx], expected, require_signal=True)
         time_ms = Timer.cupti(launch, warmup=3)
         energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
         valid = (
