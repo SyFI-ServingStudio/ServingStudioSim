@@ -1,0 +1,7 @@
+shape_backend,gpu__time_duration.sum,launch__grid_size,launch__registers_per_thread,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram__bytes_read.sum,dram__bytes_write.sum,l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum
+32k-H128-wsp,804768.0,1024,120,7.7382054837613605,24.346253434871254,42611456.0,21179392.0,49414144.0,53182464.0
+32k-H16-wsp,121216.0,1024,120,6.428845441586141,30.310051441137226,13154048.0,0.0,0.0,0.0
+H128-native-full,432512.0,1024,120,12.811971901198973,28.31003880299979,42737408.0,21441536.0,8083636.0,7864320.0
+H16-page-full,108800.0,1024,120,7.233166877932032,33.999204374821,13153792.0,0.0,0.0,0.0
+h128-verify-baseline,197664.0,18,255,1.8817549409576122,2.161307646419699,4064000.0,0.0,,
+h16-decode-baseline,117440.0,1,216,0.04232837476815501,0.10749800980461688,582656.0,0.0,,

@@ -52,6 +52,23 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
         if c.rows_per_request > 1 && c.rows_per_request <= MAX_ROWS {
             rows.push(c.rows_per_request);
         }
+        // Bracket just the *prefill* split-count switches and first vendor CTA
+        // waves; don't smooth a discontinuity into its neighbouring intervals.
+        // At H128, R149 and R300 interpolated 24% and 17% too fast on B200.
+        if c.rows_per_request == 0 {
+            if let Some(sms) = crate::common::gpu::sm_count(&c.gpu_name) {
+                let head_groups = c.num_q_heads.get().div_ceil(32).max(1);
+                for split in [1, 2, 4, 8, 16, 32] {
+                    let last = sms / (head_groups * split);
+                    if last > 0 {
+                        rows.extend([last, last + 1]);
+                    }
+                }
+                for wave in [1, 2, 3, 4] {
+                    rows.extend([sms * wave, sms * wave + 1]);
+                }
+            }
+        }
         rows.sort_unstable();
         rows.dedup();
         let mut context = vec![
