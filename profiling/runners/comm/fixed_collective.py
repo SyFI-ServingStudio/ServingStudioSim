@@ -97,7 +97,9 @@ def _per_rank(*, rank, world_size, specs, warmup, rep):
     import torch
     import torch.distributed as dist
 
-    size = max(256 << 20, 2 * torch.cuda.get_device_properties(rank).L2_cache_size)
+    from profiling.profilers.cupti_kernel_profiler import default_l2_flush_bytes
+
+    size = max(256 << 20, default_l2_flush_bytes(rank))
     flush = torch.randint(0, 256, (size,), device="cuda", dtype=torch.uint8)
     results = [_measure(torch, dist, rank, world_size, spec, flush) for spec in specs]
     return results if rank == 0 else None
