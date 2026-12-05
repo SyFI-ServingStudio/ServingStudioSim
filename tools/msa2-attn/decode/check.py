@@ -129,6 +129,37 @@ def check_split_cancellation(rows, heads, group, make_launch):
         )
 
 
+def check_tile_cancellation(rows, heads, group, make_launch):
+    """Check both probability planes inside a tile, including exact zero residuals."""
+    from batched import full_reference
+
+    args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
+    q, kv, blocks, tables, _, positions, out = args
+    pages = torch.arange(128, device=q.device)
+    offsets = torch.arange(16, device=q.device)
+    tokens = tables[:, pages].long().flatten()[:, None] * 16 + offsets
+    blocks[:] = pages
+    positions.fill_(2047)
+    q.zero_()
+    kv.fill_(1)
+    launch = make_launch(args, 16)
+    out.fill_(float("nan"))
+    launch()
+    assert torch.equal(out, torch.ones_like(out))
+    q[:, :, 0].fill_(1)
+    odd = offsets % 2 == 1
+    values = torch.zeros((16, 256), device=q.device)
+    values[:, 64:] = torch.where(odd, 1.0, -1.0)[:, None]
+    for gap in (1.0, 0.5, 0.25, 0.125, 0.0625):
+        # The reference in each output channel is tanh(gap / 32).
+        values[:, 0] = torch.where(odd, gap, 0.0)
+        kv.view(torch.uint8)[tokens] = values.to(kv.dtype).view(torch.uint8)
+        out.fill_(float("nan"))
+        launch()
+        check_output(out, full_reference(args, 16))
+    print(f"OK tile cancellation H={heads} rows={rows} group={group}", flush=True)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -152,3 +183,4 @@ if __name__ == "__main__":
         for rows, group in ((9, 9), (36, 3), (72, 8), (159, 9)):
             check_signed(rows, h, group, make_launch)
             check_split_cancellation(rows, h, group, make_launch)
+            check_tile_cancellation(rows, h, group, make_launch)
