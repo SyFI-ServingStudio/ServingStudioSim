@@ -66,3 +66,4 @@ def profile_db_key(runtime):
         st = f.stat()
         parts.append(f"{f.name}:{st.st_size}:{st.st_mtime_ns}".encode())
     return b"\n".join(parts)
+

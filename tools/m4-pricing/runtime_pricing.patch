@@ -1,0 +1,1137 @@
+diff --git a/simulator/src/log/cost_logger.rs b/simulator/src/log/cost_logger.rs
+index d5d59637..2812945b 100644
+--- a/simulator/src/log/cost_logger.rs
++++ b/simulator/src/log/cost_logger.rs
+@@ -94,7 +94,7 @@ const MAX_ENCODE_THREADS: usize = 4;
+ /// Rows per chunk for a row of these sizes: [`CHUNK_BYTE_BUDGET`] worth, at
+ /// least one and at most [`STREAM_FLUSH_ROWS`].
+ fn rows_per_chunk(groups: usize, slots: usize, slot_inputs: usize) -> usize {
+-    let slot_bytes = 3 * std::mem::size_of::<f32>() + 2 * std::mem::size_of::<u8>();
++    let slot_bytes = 4 * std::mem::size_of::<f32>() + 2 * std::mem::size_of::<u8>();
+     let row_bytes = std::mem::size_of::<CostLogEntry>()
+         + groups * std::mem::size_of::<GroupInputLog>()
+         + slots * slot_bytes
+@@ -112,7 +112,7 @@ fn slot_list_column(column: &str) -> ColumnPath {
+ }
+ 
+ /// Every per-slot list column. One row carries ~1,271 slots on a GLM-5.2-class
+-/// deployment, so these six hold three orders of magnitude more cells than all
++/// deployment, so these seven hold three orders of magnitude more cells than all
+ /// the scalar columns combined — which is why their per-cell encoding options,
+ /// and only theirs, decide whether the writer thread keeps up with the sim.
+ fn slot_list_columns() -> Vec<ColumnPath> {
+@@ -123,6 +123,7 @@ fn slot_list_columns() -> Vec<ColumnPath> {
+         "slot_flops",
+         "slot_bytes",
+         "slot_backend",
++        "slot_routing_imbalance_ms",
+     ]
+     .iter()
+     .map(|column| slot_list_column(column))
+@@ -377,6 +378,7 @@ impl CostLogger {
+             self.buf.slot_flops.reserve(rows * slot_len);
+             self.buf.slot_bytes.reserve(rows * slot_len);
+             self.buf.slot_backends.reserve(rows * slot_len);
++            self.buf.slot_routing_imbalance.reserve(rows * slot_len);
+             self.buf.slot_inputs.reserve(rows * slot_input_len);
+         }
+         entry.group_len = group_len;
+@@ -393,6 +395,9 @@ impl CostLogger {
+         self.buf
+             .slot_backends
+             .extend(slots.iter().map(|l| l.backend_index));
++        self.buf
++            .slot_routing_imbalance
++            .extend(slots.iter().map(|l| l.routing_imbalance_ms));
+         self.buf.group_logs.append(groups);
+         self.buf.slot_inputs.extend_from_slice(slot_inputs);
+         self.buf.entries.push(entry);
+@@ -563,6 +568,7 @@ mod tests {
+                 chunk.slot_flops.push(seed * 977.0);
+                 chunk.slot_bytes.push(seed * 31.5);
+                 chunk.slot_backends.push((slot % 3) as u8);
++                chunk.slot_routing_imbalance.push(0.0);
+                 // Half short (`{"m":N}`, 9 B), half list-carrying (~34 B), for a
+                 // ~21 B/cell mean — the real 8h run's `slot_input` averaged 19.4 B
+                 // (24.0 GB uncompressed over 1.24e9 cells), and serde_json cost
+@@ -663,7 +669,7 @@ mod tests {
+         };
+         let rows = batch.num_rows();
+ 
+-        // Element paths of the six per-slot list columns — the ones carrying
++        // Element paths of the per-slot list columns — the ones carrying
+         // ~1.24e9 cells on the run that backpressured. Built part-by-part on
+         // purpose: `ColumnPath::from("a.list.item")` does NOT split on `.` (it
+         // makes a one-part path), so a dotted string silently matches nothing and
+@@ -855,6 +861,7 @@ mod tests {
+                 },
+                 coverage: CoverageFlags::EMPTY,
+                 backend_index: 0,
++                routing_imbalance_ms: 0.0,
+             }];
+             let mut groups = Vec::new();
+             let slot_inputs = vec![SingleGemmKernelInput { m: 1 }.into()];
+@@ -958,6 +965,7 @@ mod tests {
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: 0,
++            routing_imbalance_ms: 0.0,
+         }];
+         let mut groups = Vec::new();
+         let slot_inputs = Vec::new();
+@@ -1024,6 +1032,7 @@ mod tests {
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: 0,
++            routing_imbalance_ms: 0.0,
+         }];
+         for iter_id in 0..rows {
+             let entry = CostLogEntry {
+diff --git a/simulator/src/log/parquet_writer.rs b/simulator/src/log/parquet_writer.rs
+index 4fe3318f..ab7aa435 100644
+--- a/simulator/src/log/parquet_writer.rs
++++ b/simulator/src/log/parquet_writer.rs
+@@ -464,6 +464,7 @@ mod tests {
+             chunk.slot_flops.push(s as f32 * 1e9);
+             chunk.slot_bytes.push(s as f32 * 1e6);
+             chunk.slot_backends.push((s & 0xFF) as u8);
++            chunk.slot_routing_imbalance.push(0.0);
+         }
+         chunk.entries.push(CostLogEntry {
+             worker_id,
+diff --git a/simulator/src/log/rows.rs b/simulator/src/log/rows.rs
+index cdf1de63..99b85d24 100644
+--- a/simulator/src/log/rows.rs
++++ b/simulator/src/log/rows.rs
+@@ -252,6 +252,11 @@ pub struct CostLogChunk {
+     /// `backends`, or `255` (`LeafMetrics::NO_BACKEND`) for a leaf not executed
+     /// this row. Surfaced as the `slot_backend` cost-log column.
+     pub slot_backends: Vec<u8>,
++    /// Per-slot routing imbalance (ms), parallel to `slot_times` (same cursor,
++    /// same `slot_len`): `LeafMetrics::routing_imbalance_ms`, `0` for a leaf
++    /// that prices none. Surfaced as the `slot_routing_imbalance_ms` column,
++    /// null for a row whose slots are all `0`.
++    pub slot_routing_imbalance: Vec<f32>,
+     pub slot_inputs: Vec<SlotInput>,
+ }
+ 
+@@ -272,6 +277,7 @@ impl CostLogChunk {
+             slot_flops: Vec::with_capacity(slot_capacity),
+             slot_bytes: Vec::with_capacity(slot_capacity),
+             slot_backends: Vec::with_capacity(slot_capacity),
++            slot_routing_imbalance: Vec::with_capacity(slot_capacity),
+             slot_inputs: Vec::with_capacity(slot_input_capacity),
+         }
+     }
+@@ -409,7 +415,8 @@ fn cost_to_record_batches_within(
+                 && slot_end <= chunk.slot_covs.len()
+                 && slot_end <= chunk.slot_flops.len()
+                 && slot_end <= chunk.slot_bytes.len()
+-                && slot_end <= chunk.slot_backends.len(),
++                && slot_end <= chunk.slot_backends.len()
++                && slot_end <= chunk.slot_routing_imbalance.len(),
+             "cost_log slot slice exceeds chunk buffer"
+         );
+         let slot_input_end = slot_input_cursor + e.slot_input_len;
+@@ -458,8 +465,9 @@ fn cost_to_record_batches_within(
+             && slot_cursor == chunk.slot_covs.len()
+             && slot_cursor == chunk.slot_flops.len()
+             && slot_cursor == chunk.slot_bytes.len()
+-            && slot_cursor == chunk.slot_backends.len(),
+-        "cost_log chunk has unused slot time/coverage/flops/bytes/backend values"
++            && slot_cursor == chunk.slot_backends.len()
++            && slot_cursor == chunk.slot_routing_imbalance.len(),
++        "cost_log chunk has unused slot time/coverage/flops/bytes/backend/imbalance values"
+     );
+     if batch_first_row < chunk.entries.len() || batches.is_empty() {
+         batches.push(lists.finish(
+@@ -482,6 +490,9 @@ struct SlotListBuilders {
+     bytes: ListBuilder<Float32Builder>,
+     /// Selected backend per slot, slot-aligned to `time` (same cursor).
+     backend: ListBuilder<UInt8Builder>,
++    /// Routing imbalance per slot, slot-aligned to `time`; null for a row
++    /// without any.
++    routing_imbalance: ListBuilder<Float32Builder>,
+     input: ListBuilder<StringBuilder>,
+     /// String bytes appended to `input` since the last `finish`.
+     slot_input_bytes: usize,
+@@ -497,6 +508,8 @@ impl SlotListBuilders {
+             flops: ListBuilder::new(Float32Builder::new()).with_field(item(DataType::Float32)),
+             bytes: ListBuilder::new(Float32Builder::new()).with_field(item(DataType::Float32)),
+             backend: ListBuilder::new(UInt8Builder::new()).with_field(item(DataType::UInt8)),
++            routing_imbalance: ListBuilder::new(Float32Builder::new())
++                .with_field(item(DataType::Float32)),
+             input: ListBuilder::new(StringBuilder::new()).with_field(item(DataType::Utf8)),
+             slot_input_bytes: 0,
+         }
+@@ -527,8 +540,15 @@ impl SlotListBuilders {
+         self.bytes.append(true);
+         self.backend
+             .values()
+-            .append_slice(&chunk.slot_backends[slots]);
++            .append_slice(&chunk.slot_backends[slots.clone()]);
+         self.backend.append(true);
++        let imbalance = &chunk.slot_routing_imbalance[slots];
++        if imbalance.iter().any(|&ms| ms != 0.0) {
++            self.routing_imbalance.values().append_slice(imbalance);
++            self.routing_imbalance.append(true);
++        } else {
++            self.routing_imbalance.append_null();
++        }
+         let mut start = 0;
+         for &end in slot_input_ends {
+             let json = std::str::from_utf8(&slot_input_json[start..end]).unwrap_or("null");
+@@ -577,6 +597,7 @@ impl SlotListBuilders {
+                 Arc::new(self.flops.finish()),
+                 Arc::new(self.bytes.finish()),
+                 Arc::new(self.backend.finish()),
++                Arc::new(self.routing_imbalance.finish()),
+             ],
+         )?)
+     }
+@@ -1189,6 +1210,7 @@ mod tests {
+             slot_flops: vec![10.0, 20.0, 30.0, 40.0, 50.0, 0.0],
+             slot_bytes: vec![1.0, 2.0, 3.0, 4.0, 5.0, 0.0],
+             slot_backends: vec![0, 1, 0, 2, 0, 255],
++            slot_routing_imbalance: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.0],
+             slot_inputs: vec![],
+         })
+         .unwrap();
+@@ -1229,6 +1251,18 @@ mod tests {
+         let backend1 = backend_col.value(1);
+         let backend1 = backend1.as_any().downcast_ref::<UInt8Array>().unwrap();
+         assert_eq!(backend1.values(), &[2, 0, 255]);
++        // slot_routing_imbalance_ms is null for a row with none, else the
++        // slot-aligned values.
++        let imbalance_col = batch
++            .column_by_name("slot_routing_imbalance_ms")
++            .unwrap()
++            .as_any()
++            .downcast_ref::<ListArray>()
++            .unwrap();
++        assert!(imbalance_col.is_null(0));
++        let imbalance1 = imbalance_col.value(1);
++        let imbalance1 = imbalance1.as_any().downcast_ref::<Float32Array>().unwrap();
++        assert_eq!(imbalance1.values(), &[0.0, 0.25, 0.0]);
+         let pool = batch
+             .column(0)
+             .as_any()
+@@ -1336,6 +1370,7 @@ mod tests {
+                 chunk.slot_flops.push(0.0);
+                 chunk.slot_bytes.push(0.0);
+                 chunk.slot_backends.push(0);
++                chunk.slot_routing_imbalance.push(0.0);
+                 // Two-digit `m` so every row's JSON is the same length.
+                 chunk.slot_inputs.push(
+                     SingleGemmKernelInput {
+diff --git a/simulator/src/log/schemas.rs b/simulator/src/log/schemas.rs
+index 26227008..20b14f9b 100644
+--- a/simulator/src/log/schemas.rs
++++ b/simulator/src/log/schemas.rs
+@@ -152,6 +152,19 @@ pub fn cost_log_schema() -> Arc<Schema> {
+             false,
+         )
+         .with_metadata([("none".to_string(), LeafMetrics::NO_BACKEND.to_string())].into()),
++        // Per-slot routing imbalance (slot-aligned to `slot_time_ms`): the time
++        // a leaf spends above the same call at a balanced routed-expert
++        // histogram with the same total routed rows
++        // (`LeafMetrics::routing_imbalance_ms`; today only a fused EP MoE call,
++        // whose time is its busiest rank's). Such a leaf logs the balanced
++        // call's FLOPs / bytes in `slot_flops` / `slot_bytes`. Null for a row
++        // in which every slot is `0`, so a run without such a leaf stores
++        // nothing. Appended last: append-only, so old readers are unaffected.
++        Field::new(
++            "slot_routing_imbalance_ms",
++            DataType::List(Arc::new(Field::new("item", DataType::Float32, false))),
++            true,
++        ),
+     ]))
+ }
+ 
+diff --git a/simulator/src/op/attention/sparse_gqa.rs b/simulator/src/op/attention/sparse_gqa.rs
+index e6e91522..65c81fc8 100644
+--- a/simulator/src/op/attention/sparse_gqa.rs
++++ b/simulator/src/op/attention/sparse_gqa.rs
+@@ -459,6 +459,7 @@ mod tests {
+             },
+             coverage: crate::timing::CoverageFlags::EMPTY,
+             backend_index: 0,
++            routing_imbalance_ms: 0.0,
+         });
+         assert!((metrics.m.time_ms - (100.0 + 3.0 * 9000.0) / 4.0).abs() < 1e-3);
+         assert_eq!(metrics.backend_index, 0);
+diff --git a/simulator/src/op/mhc/terminal_post.rs b/simulator/src/op/mhc/terminal_post.rs
+index b78372a6..7862a571 100644
+--- a/simulator/src/op/mhc/terminal_post.rs
++++ b/simulator/src/op/mhc/terminal_post.rs
+@@ -171,6 +171,7 @@ mod tests {
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: 0,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+diff --git a/simulator/src/op/mod.rs b/simulator/src/op/mod.rs
+index 22e0f7ca..38f8d3eb 100644
+--- a/simulator/src/op/mod.rs
++++ b/simulator/src/op/mod.rs
+@@ -92,6 +92,7 @@ mod tests {
+                 },
+                 coverage: CoverageFlags::EMPTY,
+                 backend_index: 0,
++                routing_imbalance_ms: 0.0,
+             }
+         }
+         fn kind(&self) -> &'static str {
+diff --git a/simulator/src/op/moe/mega_moe_balanced.rs b/simulator/src/op/moe/mega_moe_balanced.rs
+new file mode 100644
+index 00000000..178a3541
+--- /dev/null
++++ b/simulator/src/op/moe/mega_moe_balanced.rs
+@@ -0,0 +1,114 @@
++//! The forced-balance reference of a fused EP MegaMoE call.
++//!
++//! The launch synchronizes the EP group inside one kernel, so its time is the
++//! busiest rank's and routing imbalance never shows as a `Max` over ranks in
++//! the CostTree. [`MegaMoeBalancedReference`] prices the same call under
++//! forced-balance routing ([`MegaMoeKernelConfig::with_balanced_routing`]:
++//! every token's `top_k` slots drawn uniformly over all physical slots, same
++//! total routed rows) and reports what the routed call spends above it as the
++//! leaf's [`LeafMetrics::routing_imbalance_ms`], logging the balanced call's
++//! FLOPs and bytes in its place. The Analyzer's Balanced rung removes that
++//! time the way it removes rank stragglers.
++//!
++//! Because the reference is uniform over every slot, the excess covers both
++//! the cross-rank imbalance (the busiest rank's rows above the mean) and the
++//! skew among one rank's own experts (hot experts' extra M blocks, cold ones'
++//! idle weights): at EP1 it is the within-rank skew alone.
++
++use std::sync::Arc;
++
++use crate::timing::kernels::{MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput};
++use crate::timing::{BuildError, LeafMetrics, PerfApiBridge};
++
++/// The call under forced-balance routing; `None` when the routed configs
++/// already route that way, so such a run logs exactly what it did.
++pub struct MegaMoeBalancedReference(Option<Arc<MegaMoeKernel>>);
++
++impl MegaMoeBalancedReference {
++    /// One reference for configs that differ only in demand and placement
++    /// (the layers of one folded body), built under the routed op's `name` so
++    /// a backend override for the role reaches it too.
++    pub fn build<'a>(
++        name: &str,
++        configs: impl IntoIterator<Item = &'a MegaMoeKernelConfig>,
++        bridge: &PerfApiBridge,
++    ) -> Result<Self, BuildError> {
++        let mut configs = configs.into_iter();
++        let first = configs.next().expect("a reference needs a routed config");
++        let reference = first.with_balanced_routing();
++        let already_balanced = std::iter::once(first)
++            .chain(configs)
++            .all(|config| config.placement == reference.placement);
++        if already_balanced {
++            return Ok(Self(None));
++        }
++        Ok(Self(Some(Arc::new(MegaMoeKernel::build(
++            name.to_string(),
++            reference,
++            bridge,
++        )?))))
++    }
++
++    /// Compare a routed leaf priced at `input` with the reference.
++    pub fn apply(&self, routed: &mut LeafMetrics, input: &MegaMoeKernelInput) {
++        if let Some(balanced) = &self.0 {
++            with_balanced_reference(routed, balanced.eval(input));
++        }
++    }
++}
++
++/// Report a routed call's time above its balanced reference. When the
++/// reference is no faster (a skewed router can touch fewer experts and read
++/// fewer weights), routing cost nothing and the leaf is left as priced.
++fn with_balanced_reference(routed: &mut LeafMetrics, balanced: LeafMetrics) {
++    let excess_ms = routed.m.time_ms - balanced.m.time_ms;
++    if excess_ms > 0.0 {
++        routed.routing_imbalance_ms = excess_ms;
++        routed.m.flops = balanced.m.flops;
++        routed.m.bytes = balanced.m.bytes;
++        routed.coverage |= balanced.coverage;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::with_balanced_reference;
++    use crate::timing::{CoverageFlags, LeafMetrics, Metrics4};
++
++    fn leaf(time_ms: f32, flops: f32, bytes: f32) -> LeafMetrics {
++        LeafMetrics {
++            m: Metrics4 {
++                time_ms,
++                flops,
++                bytes,
++                energy_j: 1.0,
++            },
++            coverage: CoverageFlags::EMPTY,
++            backend_index: 0,
++            routing_imbalance_ms: 0.0,
++        }
++    }
++
++    /// A slower routed call keeps its own time and energy, reports the excess,
++    /// and carries the balanced call's work.
++    #[test]
++    fn slower_routed_call_reports_excess_and_balanced_work() {
++        let mut routed = leaf(0.45, 9.0, 3.0);
++        with_balanced_reference(&mut routed, leaf(0.42, 8.0, 2.5));
++        assert_eq!(routed.m.time_ms, 0.45);
++        assert!((routed.routing_imbalance_ms - 0.03).abs() < 1e-6);
++        assert_eq!(
++            (routed.m.flops, routed.m.bytes, routed.m.energy_j),
++            (8.0, 2.5, 1.0)
++        );
++    }
++
++    /// A routed call no slower than balanced is left untouched.
++    #[test]
++    fn faster_routed_call_is_left_as_priced() {
++        let mut routed = leaf(0.40, 9.0, 3.0);
++        with_balanced_reference(&mut routed, leaf(0.42, 8.0, 2.5));
++        assert_eq!(routed.routing_imbalance_ms, 0.0);
++        assert_eq!((routed.m.flops, routed.m.bytes), (9.0, 3.0));
++    }
++}
+diff --git a/simulator/src/op/moe/mega_moe_layers.rs b/simulator/src/op/moe/mega_moe_layers.rs
+index 679b9610..b02e36f7 100644
+--- a/simulator/src/op/moe/mega_moe_layers.rs
++++ b/simulator/src/op/moe/mega_moe_layers.rs
+@@ -6,11 +6,15 @@
+ //! demand). A folded body is evaluated once per layer it stands for, so its one
+ //! leaf carries the mean over those layers: the step then sums every layer's
+ //! own busiest-rank time exactly, with no layer priced from another's routing.
++//!
++//! The launch synchronizes the EP group inside one kernel, so routing
++//! imbalance never shows as a `Max` over ranks; the op compares the mean leaf
++//! with its forced-balance reference ([`MegaMoeBalancedReference`]).
+ 
+ use std::sync::Arc;
+ 
+-use crate::timing::kernels::{MegaMoeKernel, MegaMoeKernelInput};
+-use crate::timing::kernels::MegaMoeKernelConfig;
++use super::MegaMoeBalancedReference;
++use crate::timing::kernels::{MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput};
+ use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe};
+ 
+ pub struct MegaMoeLayersOp {
+@@ -18,6 +22,7 @@ pub struct MegaMoeLayersOp {
+     /// One kernel per distinct layer config, with the number of layers using it.
+     kernels: Vec<(Arc<MegaMoeKernel>, u32)>,
+     num_layers: u32,
++    balanced: MegaMoeBalancedReference,
+ }
+ 
+ impl MegaMoeLayersOp {
+@@ -34,6 +39,8 @@ impl MegaMoeLayersOp {
+                 None => distinct.push((config.clone(), 1)),
+             }
+         }
++        // Layers differ only in their demand, so one reference serves all.
++        let balanced = MegaMoeBalancedReference::build(&name, layer_configs, bridge)?;
+         let kernels = distinct
+             .into_iter()
+             .map(|(config, count)| {
+@@ -46,6 +53,7 @@ impl MegaMoeLayersOp {
+             name,
+             kernels,
+             num_layers: layer_configs.len() as u32,
++            balanced,
+         })
+     }
+ 
+@@ -75,6 +83,7 @@ impl MegaMoeLayersOp {
+                 mean.backend_index = leaf.backend_index;
+             }
+         }
++        self.balanced.apply(&mut mean, input);
+         ev.push(mean, || input.clone().into());
+     }
+ 
+diff --git a/simulator/src/op/moe/mod.rs b/simulator/src/op/moe/mod.rs
+index 31420c9f..86e9429b 100644
+--- a/simulator/src/op/moe/mod.rs
++++ b/simulator/src/op/moe/mod.rs
+@@ -13,6 +13,7 @@
+ pub mod combine;
+ pub mod dispatch;
+ pub mod grouped_fp8_gemm;
++pub mod mega_moe_balanced;
+ pub mod mega_moe_layers;
+ pub mod sim;
+ 
+@@ -25,6 +26,7 @@ use crate::timing::routing::RoutingDistribution;
+ 
+ pub use combine::MoeCombineOp;
+ pub use dispatch::MoeDispatchOp;
++pub use mega_moe_balanced::MegaMoeBalancedReference;
+ pub use mega_moe_layers::MegaMoeLayersOp;
+ pub use grouped_fp8_gemm::{
+     GroupedFp8GemmWithQuantConfig, GroupedFp8GemmWithQuantInput, GroupedFp8GemmWithQuantOp,
+diff --git a/simulator/src/op/ssm/gdn_decode.rs b/simulator/src/op/ssm/gdn_decode.rs
+index 837378a5..f28ab5a5 100644
+--- a/simulator/src/op/ssm/gdn_decode.rs
++++ b/simulator/src/op/ssm/gdn_decode.rs
+@@ -176,6 +176,7 @@ mod tests {
+                 },
+                 coverage: CoverageFlags::EMPTY,
+                 backend_index: 0,
++                routing_imbalance_ms: 0.0,
+             }
+         }
+     }
+diff --git a/simulator/src/op/ssm/gdn_prefill.rs b/simulator/src/op/ssm/gdn_prefill.rs
+index 99e70245..e55c2460 100644
+--- a/simulator/src/op/ssm/gdn_prefill.rs
++++ b/simulator/src/op/ssm/gdn_prefill.rs
+@@ -321,6 +321,7 @@ mod tests {
+                 },
+                 coverage: CoverageFlags::EMPTY,
+                 backend_index: 0,
++                routing_imbalance_ms: 0.0,
+             }
+         }
+     }
+@@ -492,6 +493,7 @@ mod tests {
+                 },
+                 coverage: CoverageFlags::EMPTY,
+                 backend_index: 2,
++                routing_imbalance_ms: 0.0,
+             }
+         });
+         assert_eq!(seen, [(1, 3), (1, 65), (1, 2)]);
+diff --git a/simulator/src/test_helpers.rs b/simulator/src/test_helpers.rs
+index df1e3efb..e5fc40c3 100644
+--- a/simulator/src/test_helpers.rs
++++ b/simulator/src/test_helpers.rs
+@@ -30,6 +30,7 @@ pub(crate) fn lm(ms: f64) -> LeafMetrics {
+         },
+         coverage: CoverageFlags::EMPTY,
+         backend_index: LeafMetrics::NO_BACKEND,
++        routing_imbalance_ms: 0.0,
+     }
+ }
+ 
+@@ -115,6 +116,7 @@ impl IterwiseUnifiedModel for FakeModel {
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: LeafMetrics::NO_BACKEND,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+     fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+diff --git a/simulator/src/timing/cache/direct_1d.rs b/simulator/src/timing/cache/direct_1d.rs
+index e4f3081e..b86553b1 100644
+--- a/simulator/src/timing/cache/direct_1d.rs
++++ b/simulator/src/timing/cache/direct_1d.rs
+@@ -123,6 +123,7 @@ impl Cache for Cache1DDirect {
+                         CoverageFlags::EMPTY
+                     },
+                     backend_index: LeafMetrics::NO_BACKEND,
++                    routing_imbalance_ms: 0.0,
+                 }
+             }
+             // Landed bucket's fit-time sample was dropped as non-finite.
+diff --git a/simulator/src/timing/cache/interp.rs b/simulator/src/timing/cache/interp.rs
+index abbf1fe4..90be87f4 100644
+--- a/simulator/src/timing/cache/interp.rs
++++ b/simulator/src/timing/cache/interp.rs
+@@ -151,6 +151,15 @@ pub struct LeafMetrics {
+     pub m: Metrics4,
+     pub coverage: CoverageFlags,
+     pub backend_index: u8,
++    /// Time (ms) this call spends above the same call at a balanced
++    /// routed-expert histogram with the same total routed rows; `0` for every
++    /// leaf that does not price one (all but a fused EP MoE call whose time is
++    /// its busiest rank's). A leaf that reports it logs the balanced call's
++    /// FLOPs and bytes in `m`, so `m.time_ms - routing_imbalance_ms` with
++    /// `m.flops` / `m.bytes` describe one balanced call. Lives outside
++    /// [`Metrics4`] so the cache arrays stay four lanes; it fits the struct's
++    /// existing padding.
++    pub routing_imbalance_ms: f32,
+ }
+ 
+ impl LeafMetrics {
+@@ -163,6 +172,7 @@ impl LeafMetrics {
+         m: Metrics4::ZERO,
+         coverage: CoverageFlags::EMPTY,
+         backend_index: Self::NO_BACKEND,
++        routing_imbalance_ms: 0.0,
+     };
+ 
+     /// Cache-miss / empty placeholder: zero metrics flagged
+@@ -172,6 +182,7 @@ impl LeafMetrics {
+         m: Metrics4::ZERO,
+         coverage: CoverageFlags::NO_COVERAGE,
+         backend_index: Self::NO_BACKEND,
++        routing_imbalance_ms: 0.0,
+     };
+ 
+     /// Serial composition of aggregate NODES (a `Sum` / `Max` fold in
+@@ -182,6 +193,7 @@ impl LeafMetrics {
+     pub fn add(&mut self, other: LeafMetrics) {
+         self.m.add_scaled(other.m, 1.0);
+         self.coverage |= other.coverage;
++        self.routing_imbalance_ms += other.routing_imbalance_ms;
+     }
+ 
+     /// Fan-in of per-request LEAF evals into ONE aggregating leaf slot — the
+@@ -204,6 +216,7 @@ impl LeafMetrics {
+     /// through unchanged (the repeated layer has the same per-leaf coverage).
+     pub fn scale(&mut self, factor: f32) {
+         self.m.scale(factor);
++        self.routing_imbalance_ms *= factor;
+     }
+ }
+ 
+@@ -281,6 +294,7 @@ mod tests {
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: backend,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+diff --git a/simulator/src/timing/cache/linear_1d.rs b/simulator/src/timing/cache/linear_1d.rs
+index 34905546..033ffa3a 100644
+--- a/simulator/src/timing/cache/linear_1d.rs
++++ b/simulator/src/timing/cache/linear_1d.rs
+@@ -83,6 +83,7 @@ impl Cache for Cache1DLinear {
+                 CoverageFlags::EMPTY
+             },
+             backend_index: LeafMetrics::NO_BACKEND,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+diff --git a/simulator/src/timing/cache/linear_2d.rs b/simulator/src/timing/cache/linear_2d.rs
+index 3f68d5da..652db254 100644
+--- a/simulator/src/timing/cache/linear_2d.rs
++++ b/simulator/src/timing/cache/linear_2d.rs
+@@ -204,6 +204,7 @@ impl Cache for Cache2DLinear {
+                 CoverageFlags::EMPTY
+             },
+             backend_index: LeafMetrics::NO_BACKEND,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+diff --git a/simulator/src/timing/cache/linear_3d.rs b/simulator/src/timing/cache/linear_3d.rs
+index f45aed4d..6f3ddd37 100644
+--- a/simulator/src/timing/cache/linear_3d.rs
++++ b/simulator/src/timing/cache/linear_3d.rs
+@@ -105,6 +105,7 @@ impl Cache for Cache3DLinear {
+                 CoverageFlags::EMPTY
+             },
+             backend_index: LeafMetrics::NO_BACKEND,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+diff --git a/simulator/src/timing/cost_tree.rs b/simulator/src/timing/cost_tree.rs
+index bdeaa8f6..c87e628a 100644
+--- a/simulator/src/timing/cost_tree.rs
++++ b/simulator/src/timing/cost_tree.rs
+@@ -664,6 +664,7 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: LeafMetrics::NO_BACKEND,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+diff --git a/simulator/src/timing/expert_demand.rs b/simulator/src/timing/expert_demand.rs
+index 84b17e1d..c3409e2a 100644
+--- a/simulator/src/timing/expert_demand.rs
++++ b/simulator/src/timing/expert_demand.rs
+@@ -105,6 +105,13 @@ impl ExpertDemand {
+         }
+     }
+ 
++    /// Uniform routing over `num_experts` at one layer's resolution: the
++    /// source `routing: uniform` gives every layer (see [`Self::layer`]). The
++    /// demand a forced-balance reference carries, which it does not read.
++    pub fn uniform(num_experts: u32) -> Self {
++        Self::popularity_summed(&RoutingDistribution::uniform(num_experts))
++    }
++
+     /// Bind a recorded corpus to one MoE callable: its verify width and the
+     /// layers it covers. The fold seed is shared with the popularity path so
+     /// both sources are reproducible the same way.
+diff --git a/simulator/src/timing/kernels/mega_moe.rs b/simulator/src/timing/kernels/mega_moe.rs
+index 843203f3..b8a940a0 100644
+--- a/simulator/src/timing/kernels/mega_moe.rs
++++ b/simulator/src/timing/kernels/mega_moe.rs
+@@ -18,6 +18,16 @@
+ //! `max_tokens_per_rank` (the symmetric buffer's capacity, a kernel template
+ //! argument) only bounds the token axis; it is not a profiler key because an
+ //! A/B at fixed token count showed no timing effect.
++//!
++//! A group wider than one profiling node (`profiled_ep_size < ep_size`) is
++//! measured on a rig of `profiled_ep_size` ranks that holds the true group's
++//! busiest rank. The key then describes the rig: `ep_size` is the rig width,
++//! `num_experts` is `profiled_ep_size` times the true per-rank expert count,
++//! the first rank's slots are the true busiest rank's folded rows, and the
++//! other rig ranks are representative true ranks scaled to the rig's row
++//! total (see [`rig_histogram`]). The cache stays keyed by the true per-rank
++//! token count, so the simulator prices the rig rows through the same 1-D
++//! cache, FLOPs and bytes included.
+ 
+ use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+ use crate::timing::cache::CacheKind;
+@@ -51,6 +61,10 @@ pub struct MegaMoeKernelConfig {
+     /// Largest per-rank token count the deployment runs (the symmetric
+     /// buffer's capacity). Bounds the token axis only.
+     pub max_tokens_per_rank: u32,
++    /// GPUs the profiler runs the group on: `ep_size`, or the profiling
++    /// node's width ([`PROFILER_NODE_GPUS`]) for a wider group, whose busiest
++    /// rank is then measured on a rig this wide.
++    pub profiled_ep_size: u32,
+     /// Where the routed rows come from (over the logical experts).
+     pub expert_demand: ExpertDemand,
+     /// How the logical experts sit on the `num_experts` physical slots.
+@@ -63,6 +77,27 @@ pub struct MegaMoeKernelInput {
+     pub num_tokens: u32,
+ }
+ 
++impl MegaMoeKernelConfig {
++    /// The same call with every token's `top_k` distinct slots drawn uniformly
++    /// over all physical slots ([`SlotPlacement::ForcedBalance`], DeepInfer's
++    /// forced load balance): equal expected rows on every slot and rank, the
++    /// same total routed rows (`ep_size · num_tokens · top_k`). It is the
++    /// balanced reference a routed call's time is compared with
++    /// ([`crate::op::moe::MegaMoeBalancedReference`]). Forced balance ignores the
++    /// demand, so it is set to uniform: one reference serves every layer, and
++    /// a forced-balance run reads the same profile rows.
++    pub fn with_balanced_routing(&self) -> Self {
++        let num_experts = self.expert_demand.num_experts();
++        Self {
++            expert_demand: ExpertDemand::uniform(num_experts as u32),
++            placement: SlotPlacement::ForcedBalance {
++                num_redundant: (self.placement.num_slots(num_experts) - num_experts) as u32,
++            },
++            ..self.clone()
++        }
++    }
++}
++
+ pub struct MegaMoeSpec;
+ 
+ /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
+@@ -71,6 +106,111 @@ const SMALL_TOKENS: [u32; 5] = [1, 2, 4, 8, 16];
+ /// budget exceeds it.
+ const LARGE_TOKENS: [u32; 2] = [98304, 131072];
+ 
++/// GPUs on one profiling node: the widest EP group the MegaMoE profiler runs
++/// as itself. A wider group is measured on a rig this wide.
++pub const PROFILER_NODE_GPUS: u32 = 8;
++
++/// The width the profiler measures an `ep_size` group on.
++pub fn profiled_ep_size(ep_size: u32) -> u32 {
++    ep_size.min(PROFILER_NODE_GPUS)
++}
++
++/// Largest-remainder rounding of `heights` to integers summing to `total`
++/// (ties to the lower index). All-zero heights share `total` evenly.
++fn apportion(heights: &[u64], total: u64) -> Vec<u64> {
++    let even = heights.iter().all(|&h| h == 0);
++    let weight = |h: u64| if even { 1.0 } else { h as f64 };
++    let sum: f64 = heights.iter().map(|&h| weight(h)).sum();
++    let exact: Vec<f64> = heights
++        .iter()
++        .map(|&h| weight(h) * total as f64 / sum)
++        .collect();
++    let mut out: Vec<u64> = exact.iter().map(|x| x.floor() as u64).collect();
++    let mut order: Vec<usize> = (0..heights.len()).collect();
++    order.sort_by(|&a, &b| {
++        (exact[b] - exact[b].floor())
++            .total_cmp(&(exact[a] - exact[a].floor()))
++            .then(a.cmp(&b))
++    });
++    let short = total - out.iter().sum::<u64>();
++    for &i in order.iter().take(short as usize) {
++        out[i] += 1;
++    }
++    out
++}
++
++/// The rig key for one true-width group histogram at `tokens` per rank:
++/// `(rig tokens per rank, rig per-slot rows)`.
++///
++/// The rig keeps the true busiest rank (most rows) exactly as its first rank.
++/// Each rig source rank sends one row per token to an expert, so an expert
++/// holds at most `rig * rig_tokens` rows and the rig as a whole receives
++/// `top_k * rig * rig_tokens`; `rig_tokens` grows past `tokens` only when the
++/// busiest rank needs it. The other rig ranks are the true ranks at evenly
++/// spaced quantiles of the remaining ranks' rows, scaled to the rows the rig
++/// has left, each kept at or below the busiest rank and each expert at or
++/// below the per-expert bound.
++pub(crate) fn rig_histogram(
++    group: &[u32],
++    ep_size: usize,
++    rig: usize,
++    top_k: u32,
++    tokens: u32,
++) -> (u32, Vec<u32>) {
++    let local = group.len() / ep_size;
++    let ranks: Vec<&[u32]> = group.chunks(local).collect();
++    let sums: Vec<u64> = ranks
++        .iter()
++        .map(|r| r.iter().map(|&x| u64::from(x)).sum())
++        .collect();
++    let busiest = (0..ep_size)
++        .max_by(|&a, &b| sums[a].cmp(&sums[b]).then(b.cmp(&a)))
++        .expect("non-empty group");
++    let busy = ranks[busiest];
++    let busy_sum = sums[busiest];
++    let per_rig_token = u64::from(top_k) * rig as u64;
++    let max_expert = u64::from(*busy.iter().max().expect("local experts"));
++    let rig_tokens = u64::from(tokens)
++        .max(max_expert.div_ceil(rig as u64))
++        .max(busy_sum.div_ceil(per_rig_token));
++    let expert_cap = rig as u64 * rig_tokens;
++
++    let mut others: Vec<usize> = (0..ep_size).filter(|&r| r != busiest).collect();
++    others.sort_by_key(|&r| sums[r]);
++    let picked: Vec<usize> = (0..rig - 1)
++        .map(|j| others[((2 * j + 1) * others.len()) / (2 * (rig - 1))])
++        .collect();
++    let mut rows = apportion(
++        &picked.iter().map(|&r| sums[r]).collect::<Vec<_>>(),
++        per_rig_token * rig_tokens - busy_sum,
++    );
++    // A rig rank above the busiest would make it the critical rank instead.
++    loop {
++        let Some(i) = (0..rows.len()).find(|&i| rows[i] > busy_sum) else { break };
++        let j = (0..rows.len()).min_by_key(|&j| rows[j]).expect("rig ranks");
++        rows[i] -= 1;
++        rows[j] += 1;
++    }
++    let mut out: Vec<u32> = busy.to_vec();
++    for (&rank, &total) in picked.iter().zip(&rows) {
++        let shape: Vec<u64> = ranks[rank].iter().map(|&x| u64::from(x)).collect();
++        let mut reduced = apportion(&shape, total);
++        loop {
++            let excess: u64 = reduced.iter().map(|&x| x.saturating_sub(expert_cap)).sum();
++            if excess == 0 {
++                break;
++            }
++            reduced.iter_mut().for_each(|x| *x = (*x).min(expert_cap));
++            let room: Vec<usize> = (0..local).filter(|&e| reduced[e] < expert_cap).collect();
++            for (e, add) in room.iter().zip(apportion(&vec![0; room.len()], excess)) {
++                reduced[*e] += add;
++            }
++        }
++        out.extend(reduced.into_iter().map(|x| x as u32));
++    }
++    (rig_tokens as u32, out)
++}
++
+ /// The generic per-rank token axis, cut after the first point at or above
+ /// `max_tokens_per_rank` so the deployment's largest batch interpolates.
+ pub(crate) fn token_points(max_tokens_per_rank: u32) -> Vec<f64> {
+@@ -120,6 +260,13 @@ impl KernelSpec for MegaMoeSpec {
+             config.max_tokens_per_rank >= 1,
+             "max_tokens_per_rank must be positive"
+         );
++        anyhow::ensure!(
++            config.profiled_ep_size == config.ep_size
++                || (2..config.ep_size).contains(&config.profiled_ep_size),
++            "profiled_ep_size {} must equal ep_size {} or be a rig of 2..ep_size ranks",
++            config.profiled_ep_size,
++            config.ep_size
++        );
+         let slots = config
+             .placement
+             .num_slots(config.expert_demand.num_experts());
+@@ -151,22 +298,33 @@ impl KernelSpec for MegaMoeSpec {
+             )
+             .expect("validate_config proved this source readable")
+             .into_iter();
++        let rig = config.profiled_ep_size;
++        let rig_experts = config.num_experts / config.ep_size * rig;
+         grid.expand_1d(|num_tokens| {
++            let group = slots.next().expect("one histogram per grid point");
++            let (num_tokens, per_slot_rows) = if rig == config.ep_size {
++                (num_tokens as u32, group)
++            } else {
++                rig_histogram(
++                    &group,
++                    config.ep_size as usize,
++                    rig as usize,
++                    config.top_k,
++                    num_tokens as u32,
++                )
++            };
+             ArgsPayload::new()
+                 .with("backend", backend)
+-                .with("ep_size", config.ep_size)
+-                .with("num_tokens", num_tokens as u32)
++                .with("ep_size", rig)
++                .with("num_tokens", num_tokens)
+                 .with("hidden_size", config.hidden_size.get())
+                 .with("intermediate_size", config.intermediate_size.get())
+-                .with("num_experts", config.num_experts)
++                .with("num_experts", rig_experts)
+                 .with("num_shared_experts", config.num_shared_experts)
+                 .with("top_k", config.top_k)
+                 .with("activation_dtype", config.activation_dtype.as_str())
+                 .with("weight_dtype", config.weight_dtype.as_str())
+-                .with(
+-                    "per_slot_rows",
+-                    slots.next().expect("one histogram per grid point"),
+-                )
++                .with("per_slot_rows", per_slot_rows)
+         })
+     }
+ }
+@@ -191,6 +349,7 @@ mod tests {
+             activation_dtype: DType::Mxfp8E4m3,
+             weight_dtype: DType::Mxfp4E2m1,
+             max_tokens_per_rank,
++            profiled_ep_size: 4,
+             expert_demand: ExpertDemand::popularity(
+                 &crate::timing::routing::RoutingDistribution::uniform(384),
+                 2,
+@@ -253,6 +412,116 @@ mod tests {
+         assert!(token_points(1_000_000).len() <= 500);
+     }
+ 
++    /// A group wider than the profiling node is keyed as the rig: the true
++    /// busiest rank leads unchanged, the rig's rows match its width, and no
++    /// rig rank or expert exceeds what the rig can send.
++    #[test]
++    fn wide_group_is_keyed_as_a_rig_holding_the_busiest_rank() {
++        let mut config = dsv41_flash_ep4(8192);
++        config.ep_size = 32;
++        config.num_experts = 384;
++        config.placement = SlotPlacement::Contiguous;
++        config.profiled_ep_size = 8;
++        MegaMoeSpec::validate_config(&config).unwrap();
++        let tokens = [1u32, 64, 4096];
++        let payloads = MegaMoeSpec::enumerate(
++            &config,
++            &SweepGrid::new(vec![Axis::values(tokens)]),
++            "deepgemm_sm100",
++        );
++        let groups = config
++            .expert_demand
++            .per_slot_batches(6, &tokens.map(|t| t * 32), SlotPlacement::Contiguous, 32)
++            .unwrap();
++        for ((payload, group), &t) in payloads.iter().zip(&groups).zip(&tokens) {
++            let fields = payload.fields();
++            assert_eq!(fields["ep_size"], Value::from(8_u32));
++            assert_eq!(fields["num_experts"], Value::from(96_u32));
++            let rig_tokens = fields["num_tokens"].as_u64().unwrap();
++            assert!(rig_tokens >= u64::from(t));
++            let rows: Vec<u64> = fields["per_slot_rows"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .map(|v| v.as_u64().unwrap())
++                .collect();
++            assert_eq!(rows.len(), 96);
++            assert_eq!(rows.iter().sum::<u64>(), 6 * 8 * rig_tokens);
++            let sums: Vec<u64> = group
++                .chunks(12)
++                .map(|r| r.iter().map(|&x| u64::from(x)).sum())
++                .collect();
++            let first_max = sums.iter().position(|s| s == sums.iter().max().unwrap()).unwrap();
++            let busiest = &group[first_max * 12..(first_max + 1) * 12];
++            let lead: Vec<u64> = busiest.iter().map(|&x| u64::from(x)).collect();
++            assert_eq!(rows[..12], lead[..]);
++            let lead_sum: u64 = lead.iter().sum();
++            assert!(rows.chunks(12).all(|r| r.iter().sum::<u64>() <= lead_sum));
++            assert!(rows.iter().all(|&x| x <= 8 * rig_tokens));
++        }
++    }
++
++    #[test]
++    fn apportion_keeps_the_total_and_shares_zero_heights_evenly() {
++        assert_eq!(apportion(&[1, 1, 1], 4), vec![2, 1, 1]);
++        assert_eq!(apportion(&[0, 0], 3), vec![2, 1]);
++        assert_eq!(apportion(&[3, 1], 8), vec![6, 2]);
++    }
++
++    /// The balanced reference keeps the slot count and draws every layer the
++    /// same way, whatever the layer's demand, and is its own reference.
++    #[test]
++    fn balanced_reference_is_forced_balance_over_the_same_slots() {
++        let config = dsv41_flash_ep4(5760);
++        let balanced = config.with_balanced_routing();
++        assert_eq!(
++            balanced.placement,
++            SlotPlacement::ForcedBalance { num_redundant: 32 }
++        );
++        assert!(MegaMoeSpec::validate_config(&balanced).is_ok());
++        let mut skewed = config.clone();
++        skewed.expert_demand = ExpertDemand::Popularity {
++            layerwise_global_ppm: vec![(0..384)
++                .map(|e| if e < 8 { 50_000 } else { 1563 })
++                .collect()],
++        };
++        assert_eq!(skewed.with_balanced_routing(), balanced);
++        assert_eq!(balanced.with_balanced_routing(), balanced);
++        let mut contiguous = config;
++        contiguous.placement = SlotPlacement::Contiguous;
++        contiguous.num_experts = 384;
++        assert_eq!(
++            contiguous.with_balanced_routing().placement,
++            SlotPlacement::ForcedBalance { num_redundant: 0 }
++        );
++    }
++
++    /// A wide group's reference keeps the rig: forced balance over the true
++    /// group's slots, keyed on the same `profiled_ep_size`-rank rig.
++    #[test]
++    fn wide_group_reference_keys_through_the_rig() {
++        let mut config = dsv41_flash_ep4(8192);
++        config.ep_size = 32;
++        config.num_experts = 384;
++        config.placement = SlotPlacement::Contiguous;
++        config.profiled_ep_size = 8;
++        let balanced = config.with_balanced_routing();
++        assert_eq!(balanced.profiled_ep_size, 8);
++        assert_eq!(balanced.placement, SlotPlacement::ForcedBalance { num_redundant: 0 });
++        MegaMoeSpec::validate_config(&balanced).unwrap();
++        let payloads = MegaMoeSpec::enumerate(
++            &balanced,
++            &SweepGrid::new(vec![Axis::values([64u32, 4096])]),
++            "deepgemm_sm100",
++        );
++        for payload in &payloads {
++            let fields = payload.fields();
++            assert_eq!(fields["ep_size"], Value::from(8_u32));
++            assert_eq!(fields["num_experts"], Value::from(96_u32));
++            assert_eq!(fields["per_slot_rows"].as_array().unwrap().len(), 96);
++        }
++    }
++
+     #[test]
+     fn config_rejects_slots_the_placement_does_not_make() {
+         let mut config = dsv41_flash_ep4(4096);
+diff --git a/simulator/src/worker/cost_buffers.rs b/simulator/src/worker/cost_buffers.rs
+index 4a9a1e2d..6672a98f 100644
+--- a/simulator/src/worker/cost_buffers.rs
++++ b/simulator/src/worker/cost_buffers.rs
+@@ -619,6 +619,7 @@ mod tests {
+             },
+             coverage: CoverageFlags::EMPTY,
+             backend_index: LeafMetrics::NO_BACKEND,
++            routing_imbalance_ms: 0.0,
+         }
+     }
+ 
+@@ -841,6 +842,7 @@ mod tests {
+                     },
+                     coverage: CoverageFlags::EMPTY,
+                     backend_index: LeafMetrics::NO_BACKEND,
++                    routing_imbalance_ms: 0.0,
+                 }
+             }
+             fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+diff --git a/simulator/src/worklet/deepseek_v41_mega_moe_ffn_dp_ep.rs b/simulator/src/worklet/deepseek_v41_mega_moe_ffn_dp_ep.rs
+index d143e2d7..50528c3b 100644
+--- a/simulator/src/worklet/deepseek_v41_mega_moe_ffn_dp_ep.rs
++++ b/simulator/src/worklet/deepseek_v41_mega_moe_ffn_dp_ep.rs
+@@ -32,6 +32,7 @@ use crate::op::Op;
+ use crate::timing::bridge::DType;
+ use crate::timing::expert_demand::ExpertDemand;
+ use crate::timing::expert_placement::SlotPlacement;
++use crate::timing::kernels::mega_moe::profiled_ep_size;
+ use crate::timing::kernels::{
+     MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaMhcKernel,
+     MegaMhcKernelConfig, MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput,
+@@ -134,6 +135,7 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
+                 activation_dtype: DType::Mxfp8E4m3,
+                 weight_dtype: DType::Mxfp4E2m1,
+                 max_tokens_per_rank: cfg.max_rank_tokens,
++                profiled_ep_size: profiled_ep_size(cfg.ep_size),
+                 expert_demand: demand.clone(),
+                 placement: cfg.placement,
+             })
+diff --git a/simulator/src/worklet/minimax_m4_mega_moe_ep.rs b/simulator/src/worklet/minimax_m4_mega_moe_ep.rs
+index a163fafa..980146f6 100644
+--- a/simulator/src/worklet/minimax_m4_mega_moe_ep.rs
++++ b/simulator/src/worklet/minimax_m4_mega_moe_ep.rs
+@@ -12,17 +12,20 @@
+ //! Both run on each rank's own tokens: under the TP arch the residual shard
+ //! (`cdiv(T, tp)`, no outer all-gather / reduce-scatter, as Ergo's MegaMoE
+ //! layers), under the DP arch the rank's whole batch. The MegaMoE kernel
+-//! synchronizes the EP group, so it is priced at the busiest rank's count.
++//! synchronizes the EP group, so it is priced at the busiest rank's count and
++//! compared with its forced-balance reference ([`MegaMoeBalancedReference`]).
+ //! `mega_moe` runs clamped SwiGLU and its fused shared expert in the kernel's
+ //! own format; M4's plain SwiGLU and FP8 shared expert are epilogue / weight
+ //! format differences inside the same launch (proxy, same work shape).
+ 
+ use std::sync::Arc;
+ 
++use crate::op::moe::MegaMoeBalancedReference;
+ use crate::op::Op;
+ use crate::timing::bridge::DType;
+ use crate::timing::expert_demand::ExpertDemand;
+ use crate::timing::expert_placement::SlotPlacement;
++use crate::timing::kernels::mega_moe::profiled_ep_size;
+ use crate::timing::kernels::{
+     MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaMoeKernel, MegaMoeKernelConfig,
+     MegaMoeKernelInput,
+@@ -67,6 +70,7 @@ pub struct MinimaxM4MegaMoeEpWorklet {
+     ep_size: u32,
+     gate: Op<MegaGateKernel>,
+     mega_moe: Op<MegaMoeKernel>,
++    mega_moe_balanced: MegaMoeBalancedReference,
+ }
+ 
+ impl MinimaxM4MegaMoeEpWorklet {
+@@ -103,6 +107,7 @@ impl MinimaxM4MegaMoeEpWorklet {
+                 activation_dtype: DType::Mxfp8E4m3,
+                 weight_dtype: DType::Mxfp4E2m1,
+                 max_tokens_per_rank: cfg.max_tokens_per_rank,
++                profiled_ep_size: profiled_ep_size(cfg.ep_size),
+                 expert_demand: cfg.expert_demand.clone(),
+                 placement: cfg.placement.clone(),
+             },
+@@ -119,6 +124,8 @@ impl MinimaxM4MegaMoeEpWorklet {
+             mk("gate"),
+             Arc::new(MegaGateKernel::build(mk("gate"), r.gate, bridge)?),
+         );
++        let mega_moe_balanced =
++            MegaMoeBalancedReference::build(&mk("mega_moe"), [&r.mega_moe], bridge)?;
+         let mega_moe = Op::new(
+             mk("mega_moe"),
+             Arc::new(MegaMoeKernel::build(mk("mega_moe"), r.mega_moe, bridge)?),
+@@ -128,6 +135,7 @@ impl MinimaxM4MegaMoeEpWorklet {
+             ep_size: r.ep_size,
+             gate,
+             mega_moe,
++            mega_moe_balanced,
+         })
+     }
+ 
+@@ -148,7 +156,13 @@ impl MinimaxM4MegaMoeEpWorklet {
+         let m = input.rank_tokens;
+         let zero = m == 0;
+         push(&self.gate, MegaGateKernelInput { num_tokens: m }, zero, ev);
+-        push(&self.mega_moe, MegaMoeKernelInput { num_tokens: m }, zero, ev);
++        let input = MegaMoeKernelInput { num_tokens: m };
++        let mut metrics = LeafMetrics::ZERO;
++        if !zero {
++            metrics = self.mega_moe.kernel.eval(&input);
++            self.mega_moe_balanced.apply(&mut metrics, &input);
++        }
++        ev.push(metrics, || input.clone().into());
+     }
+ }
+ 

@@ -496,6 +496,32 @@ mod tests {
         );
     }
 
+    /// A wide group's reference keeps the rig: forced balance over the true
+    /// group's slots, keyed on the same `profiled_ep_size`-rank rig.
+    #[test]
+    fn wide_group_reference_keys_through_the_rig() {
+        let mut config = dsv41_flash_ep4(8192);
+        config.ep_size = 32;
+        config.num_experts = 384;
+        config.placement = SlotPlacement::Contiguous;
+        config.profiled_ep_size = 8;
+        let balanced = config.with_balanced_routing();
+        assert_eq!(balanced.profiled_ep_size, 8);
+        assert_eq!(balanced.placement, SlotPlacement::ForcedBalance { num_redundant: 0 });
+        MegaMoeSpec::validate_config(&balanced).unwrap();
+        let payloads = MegaMoeSpec::enumerate(
+            &balanced,
+            &SweepGrid::new(vec![Axis::values([64u32, 4096])]),
+            "deepgemm_sm100",
+        );
+        for payload in &payloads {
+            let fields = payload.fields();
+            assert_eq!(fields["ep_size"], Value::from(8_u32));
+            assert_eq!(fields["num_experts"], Value::from(96_u32));
+            assert_eq!(fields["per_slot_rows"].as_array().unwrap().len(), 96);
+        }
+    }
+
     #[test]
     fn config_rejects_slots_the_placement_does_not_make() {
         let mut config = dsv41_flash_ep4(4096);
