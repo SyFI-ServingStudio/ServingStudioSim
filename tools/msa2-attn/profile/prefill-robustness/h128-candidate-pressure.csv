@@ -1,0 +1,10 @@
+candidate,normal,zero,one,ten_pct,all,staggered
+robust_mass_clean,259.907,248.953,249.083,249.163,253.256,279.148
+robust_reserve_mass_clean,259.163,248.605,248.625,248.707,249.032,248.825
+robust_reserve_mass_clean25,266.528,256.789,256.945,257.04,257.419,257.208
+robust_reserve_mass_clean37,260.658,251.109,251.117,251.03,251.598,251.409
+robust_reserve_mass_clean62,277.769,268.734,269.004,269.017,269.371,269.452
+robust_reserve_mass_col,267.938,256.0,256.139,256.227,256.329,256.454
+robust_reserve_mass_col_early,256.973,244.43,244.765,244.855,245.208,245.099
+robust_reserve_mass_col16,257.084,245.349,245.368,245.483,245.771,245.75
+robust_reserve_mass_col_lut25,272.635,262.114,262.216,262.37,262.52,262.471
