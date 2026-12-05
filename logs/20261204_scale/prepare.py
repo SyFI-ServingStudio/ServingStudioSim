@@ -6,7 +6,7 @@ import yaml
 
 D=Path(__file__).resolve().parent
 R=D.parents[1]
-S=R.parent/'wt-m4-method/logs/20261204_method/step2'
+S=D.parent/'20261204_method/step2'  # this tree's Step 2 rerun (traces identical to the frozen ones)
 sys.path.insert(0,str(R/'tools/m4-pricing'))
 from m4_pricing import routed
 TPL={'owner_g8':8,'owner_g4':4,'dp8':1,'tp8':8}

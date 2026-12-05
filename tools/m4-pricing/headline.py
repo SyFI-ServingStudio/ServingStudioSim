@@ -64,6 +64,8 @@ def coordinates():
         if not r["best_ge100_c"]:
             continue
         key = (r["trace"], r["layout"], r["ep"], r["k"], r["best_ge100_c"])
+        if key not in fam:  # EP8 rows are Step 2 runs, reported under step2
+            continue
         rel = f"{fam[key]}/{r['trace']}/{r['layout']}_ep{r['ep']}_full_k{r['k']}_c{r['best_ge100_c']}"
         yield "scale_decode", f"{r['trace']} {r['layout']} EP{r['ep']} k{r['k']} c{r['best_ge100_c']} best>=100", OLD_SCALE / rel, NEW_SCALE / rel, False
     for r in rows(OLD_SCALE / "prefill.csv"):

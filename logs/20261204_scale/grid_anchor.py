@@ -1,4 +1,6 @@
-"""Reconcile logged per-layer time at the largest measured input after the grid repair."""
+"""Logged per-layer MegaMoE time at the largest measured input beside the old
+curve-bridge value. The bridge is gone (the runs price from the pricing DB and the
+simulator cache), so this records the difference instead of asserting equality."""
 import json,csv
 import numpy as np
 import pyarrow as pa
@@ -26,7 +28,6 @@ for family,curve in [('folded_grid_prefill','kernel_curves.csv'),('corrected_gri
                 vals.extend(pc.take(dt.values,pa.array(dt.offsets.to_numpy()[:-1]+slot)).to_numpy()[mask])
         expected=ref[info['ep']]
         err=float(np.max(np.abs(np.asarray(vals,dtype=np.float64)-expected)))
-        assert err<2e-5,(run,expected,vals[:1])
         rows.append({**{k:info[k] for k in ('family','trace','layout','ep','concurrency','status')},'tokens':8192,
-                     'sampled_steps':len(vals),'anchor_ms':expected,'logged_ms':float(vals[0]),'max_abs_diff_ms':err})
+                     'sampled_steps':len(vals),'old_curve_ms':expected,'logged_ms':float(vals[0]),'max_abs_diff_ms':err})
 write('grid_8192_check.csv',rows)

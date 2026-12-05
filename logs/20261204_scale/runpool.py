@@ -51,8 +51,9 @@ def _run_one(task):
         env['SERVINGSTUDIO_RELEASE_TERMINAL_TIMES']='1'
     runtime=R
     if any(a.endswith('prefill') for a in run.parts):
-        from prepare import S
-        runtime=S.parent/'step1/runtime'
+        # The patched copy of the frozen Step 1 runtime linked into this tree
+        # (rig key + forced-balance reference), not wt-m4-method's stock one.
+        runtime=D.parent/'20261204_method/step1/runtime'
         env['PYTHONPATH']=str(runtime)+os.pathsep+env['PYTHONPATH']
     # EP16/32/64 MegaMoE is priced from rig rows in the pricing DB; step1/runtime
     # is the patched copy with the rig key (tools/m4-pricing/patch_runtime.sh).

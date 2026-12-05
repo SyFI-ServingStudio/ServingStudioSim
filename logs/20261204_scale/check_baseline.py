@@ -1,7 +1,8 @@
 import json,csv
 from pathlib import Path
 from prepare import D,S
-ref={(r['trace'],r['layout'],r['k'],r['concurrency']):r for r in csv.DictReader((S/'points.csv').open()) if r['cohort']=='full'}
+# The Step 2 rerun in this tree (same pricing DB and routing), not the frozen one in S.
+ref={(r['trace'],r['layout'],r['k'],r['concurrency']):r for r in csv.DictReader((D.parent/'20261204_method/step2/points.csv').open()) if r['cohort']=='full'}
 errors={}
 for p in (D/'baseline').glob('*/*/metrics.json'):
     r=json.loads(p.read_text()); key=(r['trace'],r['layout'],str(r['k']),str(r['concurrency']))

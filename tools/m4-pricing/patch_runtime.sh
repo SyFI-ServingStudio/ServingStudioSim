@@ -14,9 +14,12 @@ set -euo pipefail
 src=$(realpath "$1"); here=$(cd "$(dirname "$0")" && pwd)
 dst=$(realpath -m "$2")/$(basename "$(dirname "$src")")/$(basename "$src")
 mkdir -p "$dst"
-rsync -a --delete --exclude=/target --exclude=/.venv --exclude=/logs --exclude=/profiling/profile_db "$src/" "$dst/"
+rsync -a --delete --exclude=/target --exclude=/.venv --exclude=/profiling/profile_db "$src/" "$dst/"
 ln -sfn "$src/.venv" "$dst/.venv"
-mkdir -p "$dst/profiling/profile_db" "$dst/logs"
+# The copy's profile_db is its pricing DB, so scripts that read it directly see
+# the rows the runs price from (VIBESIM_PROFILE_DB is still set per run).
+rm -rf "$dst/profiling/profile_db"
+[ -n "${M4_PRICING_DB:-}" ] && ln -s "$M4_PRICING_DB/$(basename "$(dirname "$src")")_$(basename "$src")" "$dst/profiling/profile_db"
 patch -d "$dst" -p1 --forward < "$here/runtime_pricing.patch"
 cd "$dst"
 export VIRTUAL_ENV="$src/.venv" PYO3_PYTHON="$src/.venv/bin/python"

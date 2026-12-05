@@ -78,7 +78,7 @@ def score(run):
     info=json.loads((run/'summary.json').read_text())
     assert info['cause']=='DurationReached' and info['sim_ms']==HI and info['num_gpus']==ep
     cfg=yaml.safe_load((raw/'run_config.yaml').read_text())
-    assert cfg['workload']['max_concurrency']==int(c) and cfg['pools']['main']['groups'][0]['arch']['routing']=='uniform'
+    assert cfg['workload']['max_concurrency']==int(c) and cfg['pools']['main']['groups'][0]['arch']['routing']=='popularity'
     ident=dict(trace=trace,cohort=cohort,layout=layout,ep=ep,k=int(k),concurrency=int(c),status='ESTIMATED' if ep>8 else 'EP8_SIM')
     req=fold.read_columns(raw/'request_slo.parquet',['arrival_time_ms','finish_decode_time_ms','ttft_ms','tpot_mean_ms','declared_prefix_tokens','fresh_prompt_tokens','num_output_tokens','target_output_tokens','completed','prefill_processed'])
     start=req['arrival_time_ms']+req['ttft_ms']
