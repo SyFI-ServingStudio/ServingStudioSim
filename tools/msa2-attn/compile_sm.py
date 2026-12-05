@@ -50,10 +50,15 @@ if opts.ping:
     )
 if opts.fast:
     const = dict(HT=opts.heads, H=opts.heads, K=128, P=16, B=128, ST=3, EMU=False, FR=32)
+q_sig = (
+    "*fp8e4nv" if opts.ping or opts.fast else f"tensordesc<fp8e4nv{[opts.heads, 256]},{layout!r}>"
+)
+if not (opts.ping or opts.fast):
+    const["q_row_offset"] = 0
 sig = dict(
     zip(
         _pipeline.arg_names,
-        ["*fp8e4nv", desc, "*i32", "*i32", "*i32", "*i32", "*bf16"]
+        [q_sig, desc, "*i32", "*i32", "*i32", "*i32", "*bf16"]
         + (["*i32"] if opts.fast else [])
         + ["i32"]
         + ["constexpr"] * len(const),
