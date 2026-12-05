@@ -1,0 +1,101 @@
+"""Fold one Git lane's changed kind files, or a fill directory, into profile_db."""
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+
+DB = Path("profiling/profile_db")
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def extract(rev, path, target):
+    blob = f"{rev}:{path}"
+    if subprocess.run(["git", "cat-file", "-e", blob], stderr=subprocess.DEVNULL).returncode == 0:
+        target.write_bytes(git("show", blob))
+
+
+def base_refresh(report, base, left, right):
+    """Retain independent measurements. Accept a refresh only against its exact ancestor."""
+    for conflict in report["conflicts"]:
+        table = conflict["table"]
+        if table.startswith("_"):
+            raise ValueError(f"Conflicting provenance in {table}")
+        filename = f"{table}.db"
+        query = " AND ".join(f'"{k}" IS ?' for k in conflict["key"])
+        key = tuple(conflict["key"].values())
+        columns = conflict["differing_columns"]
+        with closing(sqlite3.connect(f"file:{base / filename}?mode=ro", uri=True)) as conn:
+            fields = ", ".join(f'"{col}"' for col in columns)
+            old = conn.execute(f'SELECT {fields} FROM "{table}" WHERE {query}', key).fetchone()
+        for side, directory in [("left", left), ("right", right)]:
+            if old == tuple(conflict[side][col] for col in columns):
+                with closing(sqlite3.connect(directory / filename)) as conn:
+                    conn.execute(f'DELETE FROM "{table}" WHERE {query}', key)
+                    conn.commit()
+                break
+        else:
+            raise ValueError(f"Independent edits to {table} {key}. See {report['output']['path']}")
+
+
+def fold(args, temp):
+    left, right, base, out = [temp / n for n in ("left", "right", "base", "union")]
+    for directory in (left, right, base):
+        directory.mkdir()
+    if args.lane:
+        ancestor = git("merge-base", "HEAD", args.lane).decode().strip()
+        paths = git("diff", "--name-only", "--diff-filter=AM", ancestor, args.lane, "--", DB).decode().splitlines()
+        for path in map(Path, paths):
+            extract(args.lane, path, right / path.name)
+            extract(ancestor, path, base / path.name)
+    else:
+        for path in args.fill.glob("*.db"):
+            shutil.copy2(path, right / path.name)
+        if not list(right.iterdir()):
+            raise ValueError(f"No kind databases in {args.fill}")
+    if not list(right.iterdir()):
+        return
+    for path in right.iterdir():
+        dest = DB / path.name
+        if dest.exists():
+            shutil.copy2(dest, left / path.name)
+    cmd = ["uv", "run", "python", "-m", "launcher", "kernel-profile", "merge-db",
+           str(left), str(right), "--output", str(out), "--report", str(args.report)]
+    result = subprocess.run(cmd)
+    report = json.loads(args.report.read_text())
+    if not report["output"]["published"]:
+        if not args.lane or not report["conflicts"]:
+            result.check_returncode()
+            raise ValueError("Merge did not publish output")
+        shutil.copy2(args.report, args.report.with_suffix(".three-way.json"))
+        base_refresh(report, base, left, right)
+        subprocess.run(cmd, check=True)
+    else:
+        result.check_returncode()
+    for path in out.glob("*.db"):
+        dest = DB / path.name
+        # SQLite's backup API rewrites header counters even for identical contents.
+        if dest.exists():
+            with closing(sqlite3.connect(dest)) as a, closing(sqlite3.connect(path)) as b:
+                if a.serialize()[100:] == b.serialize()[100:]:
+                    continue
+                if list(a.iterdump()) == list(b.iterdump()):
+                    continue
+        shutil.copy2(path, dest)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--lane")
+    source.add_argument("--fill", type=Path)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        fold(args, Path(temp))

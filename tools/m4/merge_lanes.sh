@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Integrate snapshots of the live lanes. Resolve any novel code conflicts and
+# commit the pending merge, then rerun. Previously merged lane tips are skipped.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+[[ "$(git branch --show-current)" == minimax-m4 ]]
+git diff --quiet && git diff --cached --quiet || { echo "Commit tracked edits before integration" >&2; exit 1; }
+[[ ! -e "$(git rev-parse --git-path MERGE_HEAD)" ]]
+reports=logs/20261204_integrate/merges
+mkdir -p "$reports"
+db=profiling/profile_db
+flags() { git ls-files -z -- "$db" | xargs -0 -r git update-index "$1"; }
+flags --no-skip-worktree
+trap 'flags --skip-worktree' EXIT
+save_db() {
+    git add -- "$db"
+    if ! git diff --cached --quiet -- "$db"; then
+        git commit -m "data(profiling): $1" -- "$db"
+    fi
+}
+# Preserve any local measurement before Git touches the directory.
+save_db "preserve local profile rows before lane integration"
+for lane in m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload; do
+    tip=$(git rev-parse "$lane")
+    git merge-base --is-ancestor "$tip" HEAD && continue
+    uv run python tools/m4/merge_profiles.py --lane "$tip" --report "$reports/$lane-${tip:0:8}.json"
+    save_db "fold measured rows from $lane ${tip:0:8}"
+    git merge --no-commit --no-ff "$tip" || git rev-parse --verify -q MERGE_HEAD >/dev/null
+    # HEAD now contains the verified semantic union, including any row refresh.
+    git restore --source=HEAD --staged --worktree -- "$db"
+    if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+        git diff --name-only --diff-filter=U
+        echo "Resolve remaining code conflicts, commit the merge, and rerun." >&2
+        exit 1
+    fi
+    git commit -m "Merge $lane at ${tip:0:8}"
+done
+parallel_fill=../wt-m4-parallel/logs/20261204_parallel/fill
+mega_fill=../m4-explore/x-megamoe/results/b200/db
+for source in "$parallel_fill/db" "$parallel_fill/db_gemm_a" "$parallel_fill/db_gemm_b" "$mega_fill"; do
+    label=$(basename "$(dirname "$source")")-$(basename "$source")
+    uv run python tools/m4/merge_profiles.py --fill "$source" --report "$reports/$label.json"
+    save_db "fold $source"
+done
