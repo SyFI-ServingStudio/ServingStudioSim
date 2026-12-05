@@ -162,7 +162,8 @@ def price(job):
         sampled_real_total=float(point["gpu_ms_output"]),
         busy_sample_error_pct=100 * (71 * sum(r["total_time_ms"] for r in rr) / usage["busy_ms"] - 1),
     )
-    predict(out, cases, k, 8192)
+    # The grid bound must cover the largest replayed batch, so it prices on grid.
+    predict(out, cases, k, max(8192, audit["max_ideal_batch"]))
     sec, path = source_raw(out)
     assert json.loads((out / "raw/prediction_provenance.json").read_text())["gpu_count"] == 1
     moe = next(s["kernel_config"] for s in sec["slots"] if s["kind"] == "mega_moe")

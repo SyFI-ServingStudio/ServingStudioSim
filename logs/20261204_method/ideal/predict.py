@@ -14,6 +14,9 @@ WORK = HERE / "work"
 sys.path.insert(0, str(RUNTIME))
 from launcher.exec import _build_subprocess_env
 
+sys.path.insert(0, str(HERE.parents[2] / "tools/m4-pricing"))
+from m4_pricing import routed, pricing_env
+
 
 def predict(folder, cases, k, capacity):
     folder.mkdir(parents=True, exist_ok=True)
@@ -25,9 +28,9 @@ def predict(folder, cases, k, capacity):
         max_model_len=1048576,
         max_batch_tokens=capacity,
         draft_tokens=k,
-        routing="uniform",
         moe_path="mega_moe",
     )
+    routed(arch)
     config = dict(
         arch={"speculative_iter": arch}, gpu="NVIDIA B200", log_dir=str(folder), cases_file="cases.json"
     )
@@ -40,15 +43,15 @@ def predict(folder, cases, k, capacity):
         RAYON_NUM_THREADS="1",
         OPENBLAS_NUM_THREADS="1",
         OMP_NUM_THREADS="1",
-        VIBESIM_PROFILE_DB=str(WORK / "db"),
     )
+    pricing_env(env, RUNTIME)
     while int(Path("/proc/meminfo").read_text().split("MemFree:")[1].split()[0]) < 215 * 1024**2:
         time.sleep(5)
     with (folder / "predict.log").open("w") as log:
         subprocess.run(
-            [WORK / "build-pricer/release/simulator", "timing-predict", folder / "config.json"],
+            [RUNTIME / "target/release/simulator", "timing-predict", folder / "config.json"],
             check=True,
-            cwd=WORK,
+            cwd=RUNTIME,
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,

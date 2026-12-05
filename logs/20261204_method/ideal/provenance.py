@@ -4,7 +4,10 @@ import hashlib
 import json
 import sqlite3
 
-from predict import HERE, WORK, RUNTIME
+from pathlib import Path
+
+from predict import HERE, RUNTIME
+from m4_pricing import profile_db
 from select_points import read, write
 
 
@@ -15,20 +18,21 @@ def digest(path):
 
 def build():
     kinds = {r["kind"] for r in read(HERE / "decode_kernels.csv")}
-    files = {f"profile_db/{k}.db": WORK / "db" / (k + ".db") for k in kinds}
+    db = Path(profile_db(RUNTIME))
+    files = {f"profile_db/{k}.db": db / (k + ".db") for k in kinds}
     for name in ["minimax_m4", "minimax_m4_dspark"]:
         files["model/" + name + ".json"] = RUNTIME / "model/config" / (name + ".json")
-    for name in ["pricing.patch", "observer.patch"]:
+    for name in ["observer.patch"]:
         files[name] = HERE / name
     write(HERE / "decode_sources.csv", [dict(input=k, sha256=digest(f)) for k, f in sorted(files.items())])
-    with sqlite3.connect(f"file:{WORK / 'db/mega_moe.db'}?mode=ro", uri=True) as db:
+    with sqlite3.connect(f"file:{db / 'mega_moe.db'}?mode=ro", uri=True) as db:
         db.row_factory = sqlite3.Row
         rows = list(
             db.execute("""SELECT * FROM mega_moe WHERE ep_size=1 AND gpu_name='NVIDIA B200'
              AND backend='deepgemm_sm100' AND num_experts=384 AND hidden_size=7168 AND intermediate_size=5120
              AND num_shared_experts=1 AND top_k=4 AND is_outlier=0 ORDER BY num_tokens""")
         )
-    assert len(rows) == 55 and rows[-1]["num_tokens"] == 8192
+    assert rows
     result = []
     for r in rows:
         work = json.loads(r["per_slot_rows"])

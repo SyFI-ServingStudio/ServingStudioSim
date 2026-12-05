@@ -258,13 +258,11 @@ def main():
                 "ideal_points.csv",
                 "ideal_curves.csv",
                 "ideal.py",
-                "ideal_pricing.csv",
                 "runtime_pp/profiling/profile_db/mega_moe.db",
                 "ideal_packed.py",
                 "ideal_closed_loop_points.csv",
                 "owner_moe_reconciliation.csv",
                 "cp_final_head.txt",
-                "wide_pricing.csv",
                 "owner_projection_grid.patch",
             )
         ]

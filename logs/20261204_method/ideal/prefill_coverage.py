@@ -22,18 +22,9 @@ def resolved(value):
 
 
 def check_anchor():
-    path = STEP1 / "ideal_pricing.csv"
-    rows = read(path)
-    db_path = STEP1 / "runtime_pp/profiling/profile_db/mega_moe.db"
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
-        largest = db.execute("""SELECT max(num_tokens) FROM mega_moe WHERE gpu_name='NVIDIA B200'
-        AND backend='deepgemm_sm100' AND ep_size=1 AND num_experts=384 AND hidden_size=7168 AND intermediate_size=5120
-        AND top_k=4 AND num_shared_experts=1 AND is_outlier=0""").fetchone()[0]
-    anchors = {int(r["measured_anchor"]) for r in rows if r["kind"] == "mega_moe" and "anchored" in r["rule"]}
-    assert anchors == {largest}, f"EP1 pricing uses {anchors}; measured coverage extends to {largest}"
     points = STEP1 / "ideal_points.csv"
     closed = STEP1 / "ideal_closed_loop_points.csv"
-    assert points.stat().st_mtime_ns >= max(path.stat().st_mtime_ns, closed.stat().st_mtime_ns)
+    assert points.stat().st_mtime_ns >= closed.stat().st_mtime_ns
 
     def coordinates(table):
         return {(r["trace"], r["point"], r["c_lo"], r["c_hi"], r["weight_hi"]) for r in read(table)}
@@ -53,33 +44,17 @@ def upstream_coverage(name):
     assert not any(k.startswith(("dram_", "ssd_")) for k in group["worker"])
     assert (STEP1 / "runs_verified/ideal" / run.name / "success").exists()
     (file,) = list((run / "raw/cost_log").glob("*.parquet"))
-    pricing = read(STEP1 / "ideal_pricing.csv")
     sec = json.loads((run / "raw/cost_manifest" / (file.stem + ".json")).read_text())["sections"][0]
     coeff = weights(sec)
-    anchors = {}
-    for j, s in enumerate(sec["slots"]):
-        for r in pricing:
-            if r["kind"] != s["kind"] or "anchored" not in r["rule"]:
-                continue
-            spec = json.loads(r["source_spec"])
-            axis = "num_tokens" if "num_tokens" in spec else "m"
-            fixed = {k: v for k, v in spec.items() if k not in (axis, "per_slot_rows")}
-            if all(resolved(s["kernel_config"].get(k)) == v for k, v in fixed.items()):
-                anchors[j] = (axis, int(r["measured_anchor"]))
     tokens = 0.0
     extrap = np.zeros(len(GROUPS))
     for batch in pq.ParquetFile(file).iter_batches(
         batch_size=256,
-        columns=["wall_start_ms", "total_time_ms", "groups", "slot_time_ms", "slot_coverage", "slot_input"],
+        columns=["wall_start_ms", "total_time_ms", "groups", "slot_time_ms", "slot_coverage"],
     ):
         tokens += batch[2].flatten().field("prefill_tokens").to_numpy().sum()
         cost = matrix(batch[3])
         marked = (matrix(batch[4]) & 1) != 0
-        for j, (axis, edge) in anchors.items():
-            values = pc.list_element(batch[5], j)
-            num = pc.extract_regex(values, '"' + axis + '":(?P<n>[0-9]+)').field("n")
-            query = pc.fill_null(pc.cast(num, "int64"), 0).to_numpy()
-            marked[:, j] |= query > edge
         extrap += (cost * marked).sum(axis=0) @ coeff
     return dict(zip(GROUPS, extrap * 1000 / tokens))
 
