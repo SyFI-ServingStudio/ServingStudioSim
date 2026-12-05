@@ -11,6 +11,25 @@
     "sensitivity_seed": 1729,
     "sensitivity_shapes": 34
   },
+  "general_serving_status": {
+    "captured_workload_gates": "passed on all 34 representative steps",
+    "disposition": "hold",
+    "earlier_held_h16_freezes": [
+      "single_buffer",
+      "balanced",
+      "page_mask",
+      "adaptive"
+    ],
+    "evidence": [
+      "cancellation.csv",
+      "cancellation-graph.csv"
+    ],
+    "h128_cute": "d5c78147",
+    "h16_gluon_registered": "42bf249f",
+    "historical_profile_rows": "retained for simulator use on measured input distributions",
+    "reason": "Small signed head outputs exceed the canonical per-row FP32 relative L2 tolerance of 0.06.",
+    "regression": "tools/msa2-attn/decode/check.py --signed-heads"
+  },
   "gpu": "NVIDIA B200",
   "h128_cute": {
     "build": [
@@ -407,5 +426,32 @@
   "image": "vibesim-profiler-vllm:7985875755474f91",
   "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
   "timed_cache_displacement_bytes": 268435456,
-  "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference"
+  "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference",
+  "unregistered_h16_successor": {
+    "decision": "rejected for unrestricted use, no row refresh",
+    "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_replay",
+    "host_alternating_padding_grouped_sign_relative_error": [
+      0.375,
+      0.25
+    ],
+    "host_dense_suite": "pass",
+    "kernel_sha256": "827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642",
+    "manifest_sha256": "4307f8459e1ad88c1db5291820e2ff2495ac9229a9e929e40970ac817a80430e",
+    "pool": 26889,
+    "smoke": {
+      "failures": [],
+      "gpus": [
+        0
+      ],
+      "pieces": 1,
+      "specs": 12,
+      "units": 1,
+      "work": "work-gluon-smoke.json"
+    },
+    "verified_manifest_entries": 11,
+    "vllm_image_alternating_padding_grouped_sign_relative_error": [
+      1.0,
+      0.5
+    ]
+  }
 }
