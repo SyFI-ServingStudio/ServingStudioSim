@@ -2121,6 +2121,13 @@ pub enum IterArchSel {
         #[serde(default = "default_minimax_m4_fused_rs_min_rows")]
         #[param(default = 0, cache_key)]
         fused_rs_min_rows: u32,
+        /// Placement of the MSA2 block indexer on the TP ranks: `replicated`
+        /// (every rank scores every row) or `rows` (each rank scores and
+        /// selects 1/tp of the query rows, then the ranks all-gather the
+        /// selected block ids).
+        #[serde(default = "default_minimax_m4_indexer_split")]
+        #[param(string, default = "replicated", choices = MINIMAX_M4_INDEXER_SPLITS, cache_key)]
+        indexer_split: String,
         #[serde(default = "default_minimax_m4_max_model_len")]
         #[param(default = 1048576, cache_key)]
         max_model_len: u32,
@@ -3162,6 +3169,7 @@ fn default_minimax_m4_parallel() -> u16 {
 }
 
 const MINIMAX_M4_MOE_PATHS: [&str; 2] = ["ag_rs", "mega_moe"];
+const MINIMAX_M4_INDEXER_SPLITS: [&str; 2] = ["replicated", "rows"];
 
 fn default_minimax_m4_moe_path() -> String {
     "mega_moe".to_string()
@@ -3173,6 +3181,10 @@ fn default_minimax_m4_owner_dp() -> u16 {
 
 fn default_minimax_m4_fused_ag_min_rows() -> u32 {
     0
+}
+
+fn default_minimax_m4_indexer_split() -> String {
+    "replicated".to_string()
 }
 
 fn default_minimax_m4_fused_rs_min_rows() -> u32 {

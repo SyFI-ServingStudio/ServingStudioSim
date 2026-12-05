@@ -490,6 +490,7 @@ mod tests {
             indexer_elementwise_backends: vec!["triton"],
             attn_decode_backends: vec!["split_decode", "triton"],
             attn_prefill_backends: vec!["trtllm_selected_pages"],
+            indexer_split: Default::default(),
         }
     }
 

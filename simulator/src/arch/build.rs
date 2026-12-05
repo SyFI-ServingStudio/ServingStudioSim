@@ -5439,6 +5439,12 @@ pub fn minimax_m4_ep_moe_dspark(
         } => (fused_ag_min_rows, fused_rs_min_rows),
         _ => (&u32::MAX, &u32::MAX),
     };
+    let indexer_split = match sel {
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark { indexer_split, .. } => {
+            crate::worklet::minimax_m4_attn_tp::IndexerSplit::parse(indexer_split)?
+        }
+        _ => crate::worklet::minimax_m4_attn_tp::IndexerSplit::Replicated,
+    };
     let (routing, routing_seed, expert_popularity_file, moe_path) = match sel {
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
@@ -5492,6 +5498,7 @@ pub fn minimax_m4_ep_moe_dspark(
         }),
         cp_prefill: matches!(sel, IterArchSel::MinimaxM4CpPrefillEpMoe { .. }),
         owner_attention,
+        indexer_split,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
