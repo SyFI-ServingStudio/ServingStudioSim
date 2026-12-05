@@ -22,7 +22,10 @@ from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared,
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from profiling.runners.attention.sparse_shared_kv_layout import get_tmem_reg_layout
-from profiling.runners.attention.sparse_shared_kv_precision import _ordered_row
+from profiling.runners.attention.sparse_shared_kv_precision import (
+    _precise_row,
+    _selected_keys_exceed,
+)
 
 
 @gluon.jit
@@ -347,10 +350,11 @@ def _pipeline(
     # bounds every selected raw score before the 1/16 attention scale.
     q_layout: gl.constexpr = BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
     q_abs = gl.abs(q.load(gl.constexpr(q_layout)).to(gl.float32))
-    raw_score_bound = gl.max(gl.sum(q_abs, 1), 0) * 448.0
-    needs_ordered = raw_score_bound > 131072.0
-    if needs_ordered != 0:
-        _ordered_row(Q, KV, BLOCK, TAB, REQ, POS, OUT, C, H, K, P, q_row_offset)
+    query_l1 = gl.max(gl.sum(q_abs, 1), 0)
+    needs_replay = query_l1 * 448.0 > 131072.0
+    if needs_replay != 0:
+        if _selected_keys_exceed(KV, BLOCK, TAB, REQ, POS, C, K, P, query_l1):
+            _precise_row(Q, KV, BLOCK, TAB, REQ, POS, OUT, C, H, K, P, q_row_offset)
 
 
 def make_launch(

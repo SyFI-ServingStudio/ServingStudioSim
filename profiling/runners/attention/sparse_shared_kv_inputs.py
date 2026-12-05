@@ -57,7 +57,7 @@ def make_inputs(
     return q, cache, *meta, out
 
 
-def reference(args, page, row, *, ordered_dot=False):
+def reference(args, page, row, *, ordered_dot=False, center_keys=False):
     q, kv, blocks, tables, req, pos, out = args
     ids = blocks[row].long()
     ids = ids[ids >= 0]
@@ -69,15 +69,19 @@ def reference(args, page, row, *, ordered_dot=False):
     # Index bytes (also works on CPU backends without FP8 advanced indexing).
     k = kv.view(torch.uint8)[physical].view(kv.dtype).float()
     query = q[row].float()
+    # Subtracting one visible key adds a common per-head logit offset.
+    # This equivalent form retains the score differences of an input with a
+    # dominant common component while preserving the original values below.
+    score_keys = k - k[:1] if center_keys else k
     if ordered_dot:
         # cuBLAS chooses different reduction trees across CUDA releases. A
         # large common score can turn their rounding differences into different
         # probabilities. Define a reproducible FP32 oracle for such fixtures.
         scores = query.new_zeros((query.shape[0], k.shape[0]))
         for dim in range(k.shape[-1]):
-            scores.addcmul_(query[:, dim, None], k[None, :, dim])
+            scores.addcmul_(query[:, dim, None], score_keys[None, :, dim])
     else:
-        scores = query @ k.T
+        scores = query @ score_keys.T
     s = scores / math.sqrt(k.shape[-1])
     return (s.softmax(dim=-1) @ k[:, -out.shape[-1] :]).to(out.dtype)
 
