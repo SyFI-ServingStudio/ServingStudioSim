@@ -139,7 +139,7 @@ def main():
                 stats = evaluate(out, ref, require_signal=not diagnostic)
                 entry = dict(
                     backend=opts.backend,
-                    heads=heads,
+                    heads_per_rank=heads,
                     case=case,
                     seed=opts.seed,
                     report_only=diagnostic,
