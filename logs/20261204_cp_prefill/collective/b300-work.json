@@ -1,0 +1,1764 @@
+{
+  "schema_version": 1,
+  "units": [
+    {
+      "kernel_kind": "fixed_collective",
+      "gpu_name": "NVIDIA B300",
+      "backend": "nccl",
+      "specs": [
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 256,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 512,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1024,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 2048,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 3072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 4096,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 6144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 8192,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 12288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 16384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 24576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 32768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 49152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 65536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 98304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 131072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 196608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 262144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 393216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 524288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 786432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1048576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1572864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 2097152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 3145728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 4194304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 6291456,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 8388608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 12582912,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 16777216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 25165824,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 33554432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 50331648,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 67108864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 100663296,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 134217728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 201326592,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "operation": "all_to_all",
+          "bytes_per_peer": 268435456,
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "fixed_collective",
+      "gpu_name": "NVIDIA B300",
+      "backend": "nccl",
+      "specs": [
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 256,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 512,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1024,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 2048,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 3072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 4096,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 6144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 8192,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 12288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 16384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 24576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 32768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 49152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 65536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 98304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 131072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 196608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 262144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 393216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 524288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 786432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1048576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1572864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 2097152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 3145728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 4194304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 6291456,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 8388608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 12582912,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 16777216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 25165824,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 33554432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 50331648,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 67108864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 100663296,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 134217728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 201326592,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 4,
+          "operation": "all_to_all",
+          "bytes_per_peer": 268435456,
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "fixed_collective",
+      "gpu_name": "NVIDIA B300",
+      "backend": "nccl",
+      "specs": [
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 256,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 512,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1024,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 2048,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 3072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 4096,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 6144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 8192,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 12288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 16384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 24576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 32768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 49152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 65536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 98304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 131072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 196608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 262144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 393216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 524288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 786432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1048576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 1572864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 2097152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 3145728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 4194304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 6291456,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 8388608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 12582912,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 16777216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 25165824,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 33554432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 50331648,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 67108864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 100663296,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 134217728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 201326592,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_to_all",
+          "bytes_per_peer": 268435456,
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "fixed_collective",
+      "gpu_name": "NVIDIA B300",
+      "backend": "nccl",
+      "specs": [
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 1,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 256,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 512,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 1024,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 1536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 2048,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 3072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 4096,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 6144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 8192,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 12288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 16384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 17472,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 24576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 32768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 34944,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 49152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 65536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 69888,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 98304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 131072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 139776,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 196608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 262144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 279552,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 393216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 524288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 559104,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 786432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 1048576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 1118208,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 1572864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 2097152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 3145728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 4194304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 6291456,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 8388608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 12582912,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 16777216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 25165824,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 33554432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 50331648,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 67108864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 100663296,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 134217728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 201326592,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "all_gather",
+          "bytes_per_peer": 268435456,
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "fixed_collective",
+      "gpu_name": "NVIDIA B300",
+      "backend": "nccl",
+      "specs": [
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 256,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 512,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1024,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 2048,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 3072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 4096,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 6144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 8192,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 12288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 16384,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 24576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 32768,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 49152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 65536,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 98304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 131072,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 196608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 262144,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 393216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 524288,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 786432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1048576,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1572864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 2097152,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 3145728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 4194304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 6291456,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 8388608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 12582912,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 16777216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 25165824,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 33554432,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 50331648,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 67108864,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 100663296,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 134217728,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 201326592,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 268435456,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 402653184,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 536870912,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 805306368,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1073741824,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1216610304,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 1610612736,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 2147483648,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 2433220608,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 3221225472,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 4294967296,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 4866441216,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 6442450944,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 8516272128,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 8589934592,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 12884901888,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 17179869184,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 25769803776,
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "operation": "broadcast",
+          "bytes_per_peer": 34359738368,
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "row_all_gather",
+      "gpu_name": "NVIDIA B300",
+      "backend": "mnnvl_lamport",
+      "specs": [
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            1,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            4,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            2,
+            2
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            16,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            8,
+            8
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            64,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            32,
+            32
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            256,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            128,
+            128
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            1024,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            512,
+            512
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            4096,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            2048,
+            2048
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            8192,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            4096,
+            4096
+          ],
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "moe_ep_reduce_scatter",
+      "gpu_name": "NVIDIA B300",
+      "backend": "mnnvl_lamport",
+      "specs": [
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            1,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            4,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            2,
+            2
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            16,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            8,
+            8
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            64,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            32,
+            32
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            256,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            128,
+            128
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            1024,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            512,
+            512
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            4096,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            2048,
+            2048
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            8192,
+            0
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            4096,
+            4096
+          ],
+          "fabric": "nvlink"
+        }
+      ]
+    }
+  ]
+}
