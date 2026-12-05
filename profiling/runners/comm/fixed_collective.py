@@ -28,25 +28,25 @@ def _block(torch, count, source, destination):
     return torch.randint(0, 256, (count,), device="cuda", dtype=torch.uint8, generator=generator)
 
 
-def _measure(torch, dist, rank, world, spec, flush):
+def _measure(torch, dist, rank, world, spec, flush, first_rank=0):
     count = int(spec["bytes_per_peer"])
     operation = spec["operation"]
     if operation == "all_to_all":
-        inputs = torch.cat([_block(torch, count, rank, peer) for peer in range(world)])
+        inputs = torch.cat([_block(torch, count, first_rank + rank, peer) for peer in range(world)])
         output = torch.empty_like(inputs)
         run = lambda: dist.all_to_all_single(output, inputs)
     elif operation == "all_gather":
-        inputs = _block(torch, count, rank, 0)
+        inputs = _block(torch, count, first_rank + rank, 0)
         output = torch.empty(count * world, dtype=torch.uint8, device="cuda")
         run = lambda: dist.all_gather_into_tensor(output, inputs)
     else:
-        output = _block(torch, count, rank, 0)
+        output = _block(torch, count, first_rank + rank, 0)
         run = lambda: dist.broadcast(output, src=0)
 
     run()
     for peer, received in enumerate(output.split(count)):
         destination = rank if operation == "all_to_all" else 0
-        if not torch.equal(received, _block(torch, count, peer, destination)):
+        if not torch.equal(received, _block(torch, count, first_rank + peer, destination)):
             raise ValueError(f"rank {rank} received a wrong block from {peer}: {spec}")
 
     ms = cold_collective_ms(torch, dist, run, flush)

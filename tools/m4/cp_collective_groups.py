@@ -48,5 +48,5 @@ def _per_rank(*, rank, world_size, specs, warmup, rep):
     for spec in specs:
         width = int(spec["num_gpus"])
         assert spec["operation"] == "all_to_all"
-        results.append(_measure(torch, groups[width], rank % width, width, spec, flush))
+        results.append(_measure(torch, groups[width], rank % width, width, spec, flush, rank // width * width))
     return results if rank == 0 else None
