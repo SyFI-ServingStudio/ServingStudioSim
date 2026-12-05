@@ -15,7 +15,7 @@ from .ptxbody import generate,fl,use_chunk
 def pieces(c,which):
     s=generate(c).strip()[1:-1].strip()
     st=c.stages;n=c.bn;pg=n//16;nt=(2*((c.width+2*pg-1)//(2*pg)) if c.singleton else 2*((c.width+pg-1)//pg))
-    off=(2-c.singleton)*32768+c.stages*c.bn*256
+    off=(2-c.singleton)*32768+c.stages*(c.bn*256+2048)
     # split before warp dispatch, whose spelling changes for setmaxnreg branch-local variants
     split=s.index('setp.lt.u32 pred,warp,8;'); head=s[:s.index('    // Stage row inputs')];base=head+f'add.u32 sp,sm,{off}; ld.shared.u32 tbase,[sp]; mov.u32 t,$8;\n'
     if c.pages<=128 or use_chunk(c):
@@ -32,10 +32,16 @@ def pieces(c,which):
         return out(splitwait(body,'W_LOAD') if which=='load_wait' else body)
     if which in ('qk','qk_wait','pv','pv_wait'):
         body=get('mov.u32 t,xit;', 'MMA_NEXT:') if which.startswith('qk') else get('sub.u32 t,xit,2;', 'MMA_Q:')
-        if which.endswith('_wait'):body=splitwait(body,'W_QK' if which.startswith('qk') else ('W_P' if c.fast&1024 else 'W_C'))
-        return out('setp.ne.u32 pred,lane,0; @pred bra ROLE_DONE; '+body)
+        if which=='pv_wait':
+            finish=body.index('bar.sync br,416;')+len('bar.sync br,416;')
+            return out(body[:finish])
+        if which=='pv':
+            body=body.replace('bar.sync br,416;', '')
+        if which=='qk_wait':
+            body=splitwait(body,'W_QK')
+        return out('elect.sync _|leader,0xffffffff; '+body)
     if which in ('sm','sm_wait'):
-        pre=get('SOFT:','mov.f32 old,');pre=pre[pre.index('shr.u32 side'):]; body=get('SOFT_LOOP:','add.u32 t,t,1; setp.lt.u32 pred,t,');
+        pre=get('SOFT:','mov.f32 old,');pre=pre[pre.index('shr.u32 group'):]; body=get('SOFT_LOOP:','add.u32 t,t,1; setp.lt.u32 pred,t,');
         if which=='sm_wait':return out(pre+splitwait(body,'W_SOFT'))
         return out(pre+body)
     if which in ('corr','corr_wait','epi'):
@@ -68,29 +74,28 @@ class TileTraced(FA4):
         warp=cute.arch.make_warp_uniform(cute.arch.warp_idx()); pg=self.cfg.bn//16
         nt=2*((self.cfg.width+2*pg-1)//(2*pg)) if self.cfg.singleton else 2*((self.cfg.width+pg-1)//pg)
         iket.range_push('Prologue: stage Q and page map');step(args,b,self.cfg,0,'init');iket.range_pop()
-        if cutlass.const_expr(self.cfg.pages<=128 or use_chunk(self.cfg)): nt=ntiles(b,32768+self.cfg.stages*128*256)
+        if cutlass.const_expr(self.cfg.pages<=128 or use_chunk(self.cfg)): nt=ntiles(b,32768+self.cfg.stages*(128*256+2048))
         if warp<8:
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_increase(192)
-            for t in range(nt//2):
+            for t in range(nt):
                 iket.range_push('Softmax: wait for QK score',t);step(args,b,self.cfg,t,'sm_wait');iket.range_pop()
                 iket.range_push('Softmax: max, exp and publish P',t);step(args,b,self.cfg,t,'sm');iket.range_pop()
         elif warp<12:
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_decrease(88)
             for t in range(nt):
                 iket.range_push('Correction: wait for rowmax',t);step(args,b,self.cfg,t,'corr_wait');iket.range_pop()
-                iket.range_push('Correction: scales and row masks',t);step(args,b,self.cfg,t,'corr');iket.range_pop()
+                iket.range_push('Correction: align O and mass',t);step(args,b,self.cfg,t,'corr');iket.range_pop()
             iket.range_push('Epilogue: normalize, store BF16');step(args,b,self.cfg,0,'epi');iket.range_pop()
         else:
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_decrease(40)
             if warp==12:
-                if cute.arch.lane_idx()==0:
-                    for t in range(nt+2):
-                        if t>=2:
-                            iket.range_push('MMA: wait for P and O',t-2);step(args,b,self.cfg,t-2,'pv_wait');iket.range_pop()
-                            iket.range_push('MMA: reset rows, add PV and mass',t-2);step(args,b,self.cfg,t-2,'pv');iket.range_pop()
-                        if t<nt:
-                            iket.range_push('MMA: wait for gathered K',t);step(args,b,self.cfg,t,'qk_wait');iket.range_pop()
-                            iket.range_push('MMA: issue QK',t);step(args,b,self.cfg,t,'qk');iket.range_pop()
+                for t in range(nt+2):
+                    if t>=2:
+                        iket.range_push('MMA: wait for P and O',t-2);step(args,b,self.cfg,t-2,'pv_wait');iket.range_pop()
+                        iket.range_push('MMA: accumulate PV and mass',t-2);step(args,b,self.cfg,t-2,'pv');iket.range_pop()
+                    if t<nt:
+                        iket.range_push('MMA: wait for gathered K',t);step(args,b,self.cfg,t,'qk_wait');iket.range_pop()
+                        iket.range_push('MMA: issue QK',t);step(args,b,self.cfg,t,'qk');iket.range_pop()
             elif warp==13:
                 for t in range(nt):
                     iket.range_push('Gather: wait for free KV stage',t);step(args,b,self.cfg,t,'load_wait');iket.range_pop()

@@ -91,8 +91,9 @@ for backend, summary, url in (
     ),
     (
         "fa4_paged_prefill",
-        "Unswapped CuTe DSL SM100 sparse prefill with 4 KiB page TMA, two alternating "
-        "softmax warpgroups and FP8 probabilities in TMEM. No separate V cache or remap.",
+        "Unswapped CuTe DSL SM100 sparse prefill with 4 KiB page TMA; two cooperating "
+        "softmax warpgroups split each score tile and write FP8 probabilities to TMEM. "
+        "No separate V cache or remap.",
         "https://github.com/Dao-AILab/flash-attention/tree/cee706055392ec091d41f43a03000dfd965e1709/flash_attn/cute",
     ),
     (
