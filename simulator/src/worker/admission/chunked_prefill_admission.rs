@@ -127,6 +127,15 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
     back: Option<BackBatching>,
+    /// Prefill runs only on every Nth executed step (vLLM
+    /// `--prefill-schedule-interval`); 1 runs it on every step.
+    prefill_schedule_interval: u64,
+    /// Steps that ran a batch: the engine's `num_executed_steps`, shared by
+    /// every partition as the DP engine core shares its step counter.
+    executed_steps: u64,
+    /// Per partition: requests were still waiting after its last step that
+    /// ran prefill, which lifts the throttle (vLLM `prefill_capacity_bound`).
+    prefill_capacity_bound: Vec<bool>,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -230,7 +239,23 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             session_partitions: None,
             external_decode: None,
             back: None,
+            prefill_schedule_interval: 1,
+            executed_steps: 0,
+            prefill_capacity_bound: Vec::new(),
         }
+    }
+
+    /// Run prefill only on every `interval`th executed step, as vLLM's
+    /// `--prefill-schedule-interval` (`EngineCore._should_throttle_prefills`,
+    /// `Scheduler.schedule(throttle_prefills)`). On a throttled step a partition
+    /// with a running decode schedules no prefill at all, neither a waiting
+    /// request nor the next chunk of a started one; its decodes still run. The
+    /// throttle does not apply to a partition with no running decode, nor while
+    /// its last prefill-bearing step left requests waiting.
+    pub(crate) fn with_prefill_schedule_interval(mut self, interval: u32) -> Self {
+        assert!(interval > 0, "prefill_schedule_interval must be positive");
+        self.prefill_schedule_interval = u64::from(interval);
+        self
     }
 
     /// Batch the back pass of a bounded-replay arch through `stash`.
@@ -1065,7 +1090,16 @@ where
         // Started prompts keep partition-local priority, in start order, until
         // their prompt is complete unless the started order is shortest-remaining,
         // matching one EngineCore scheduler queue per DP partition.
+        let throttled = self.prefill_schedule_interval > 1
+            && self.executed_steps % self.prefill_schedule_interval != 0;
+        self.prefill_capacity_bound.resize(num_partitions, false);
         for (partition, budget) in remaining_budgets.into_iter().enumerate() {
+            if throttled
+                && !self.prefill_capacity_bound[partition]
+                && kv_store.has_live_decode(partition as u16)
+            {
+                continue;
+            }
             let mut step = FreshAdmissionStep {
                 admits: !retracted_before_admission,
                 future_decode_slots: future_decode_slots.as_ref().map(|slots| slots[partition]),
@@ -1079,6 +1113,8 @@ where
                 budget,
                 now,
             );
+            // vLLM records this on every step that was not deferred.
+            self.prefill_capacity_bound[partition] = self.partition_policies[partition].0.len() > 0;
         }
 
         let mut had_prefill = false;
@@ -1123,6 +1159,9 @@ where
         } else {
             has_batch
         };
+        if has_batch {
+            self.executed_steps += 1;
+        }
         if has_batch && query_width > 1 {
             let decode_completion = &self.decode_completion;
             let mut store = context.requests.borrow_mut();
@@ -1265,6 +1304,27 @@ where
             if let Some(external_decode) = &mut self.external_decode {
                 external_decode.hand_back(kv_store, partition, now);
             }
+        }
+        // A data-parallel engine counts its prefill cadence per wave: when no
+        // rank has an unfinished request, `DPEngineCoreProc.run_busy_loop`
+        // ends the wave and resets `step_counter`, so the next burst starts at
+        // step 0. A single engine counts `num_executed_steps` for its lifetime.
+        let num_partitions = kv_store.num_partitions();
+        if num_partitions > 1
+            && self.prefill_schedule_interval > 1
+            && self
+                .partition_policies
+                .iter()
+                .all(|(policy, _)| policy.len() == 0)
+            && self.reads.len() == 0
+            && self.started_prefills.iter().all(Vec::is_empty)
+            && self
+                .back
+                .as_ref()
+                .is_none_or(|back| back.waiting.is_empty())
+            && (0..num_partitions as u16).all(|partition| !kv_store.has_live_decode(partition))
+        {
+            self.executed_steps = 0;
         }
     }
 

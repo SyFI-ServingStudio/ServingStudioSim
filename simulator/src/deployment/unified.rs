@@ -173,6 +173,20 @@ impl Deployment for UnifiedDeployment {
             prefix_cache_max_gpu_memory_gb,
             attn_gpu_memory_gb,
         )?;
+        let prefill_schedule_interval = match &g.worker {
+            IterWorkerSel::ChunkedPrefill {
+                prefill_schedule_interval,
+                ..
+            }
+            | IterWorkerSel::Speculative {
+                prefill_schedule_interval,
+                ..
+            } => *prefill_schedule_interval,
+            _ => 1,
+        };
+        if prefill_schedule_interval == 0 {
+            bail!("unified: worker.prefill_schedule_interval must be at least 1");
+        }
         let mut worker_config = WorkerConfig {
             attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
             log_output_token_times: cfg.io.log_output_token_times,
@@ -195,6 +209,7 @@ impl Deployment for UnifiedDeployment {
                 | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
                 _ => DpPlacement::RoundRobin,
             },
+            prefill_schedule_interval,
             back_batching: match &g.worker {
                 IterWorkerSel::ChunkedPrefill {
                     back_flush,
@@ -1561,6 +1576,7 @@ mod tests {
             max_batch_tokens: 2048,
             batch_policy: BatchPolicy::Mix,
             kv_admission: crate::worker::config::KvAdmissionSpec::default(),
+            prefill_schedule_interval: 1,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             dp_placement: DpPlacement::RoundRobin,
@@ -1750,6 +1766,7 @@ pools:
             acceptance_seed: Some(7),
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
+            prefill_schedule_interval: 1,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             kv_accounting: Default::default(),
