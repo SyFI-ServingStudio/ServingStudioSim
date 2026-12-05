@@ -160,6 +160,49 @@ def check_tile_cancellation(rows, heads, group, make_launch):
     print(f"OK tile cancellation H={heads} rows={rows} group={group}", flush=True)
 
 
+def check_small_score_cancellation(rows, heads, make_launch):
+    """Use the canonical per-row FP32 GEMM order near a zero signed numerator."""
+    args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, 9)
+    q, kv, ids, tables, _, pos, out = args
+    page = torch.arange(128, device=q.device)
+    token = torch.arange(16, device=q.device)
+    physical = tables[:, :128].long().flatten()[:, None] * 16 + token
+    ids[:] = page
+    pos.fill_(2047)
+    q.zero_()
+    launch = make_launch(args, 16)
+    for cross_split in (False, True):
+        positive = (
+            (page[:, None] < 64).expand(128, 16)
+            if cross_split
+            else (token % 2 == 1).expand(128, 16)
+        )
+        values = torch.zeros((128, 16, 256), device=q.device)
+        values[:, :, 64:] = torch.where(positive, 1.0, -1.0)[:, :, None]
+        values[:, :, 0] = torch.where(positive, 2.0**-9, 0.0)
+        for amp in (0.5, 2.0**-5, 2.0**-9):
+            q[:, :, 0].fill_(amp)
+            for distractor in (False, True):
+                raw = values.clone()
+                if distractor:
+                    raw[0].zero_()
+                    raw[0, :, 0] = -48
+                kv.view(torch.uint8)[physical] = (
+                    raw.repeat(len(tables), 1, 1).to(kv.dtype).view(torch.uint8)
+                )
+                out.fill_(float("nan"))
+                launch()
+                expected = torch.stack([reference(args, 16, row) for row in range(rows)])
+                try:
+                    check_output(out, expected)
+                except AssertionError as error:
+                    raise AssertionError(
+                        f"H{heads}, rows={rows}, amplitude={amp}, cross_split={cross_split}, "
+                        f"distractor={distractor}, first component {out[0, 0, 0].item()} "
+                        f"against {expected[0, 0, 0].item()}"
+                    ) from error
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -180,6 +223,7 @@ if __name__ == "__main__":
         for s in [(1, 2065, 1), (9, 32771, 9), (48, 2051, 9), (150, 8195, 1)]:
             check(s[0], s[1], h, s[2], make_launch=make_launch)
     for h in cfg.signed_heads or ():
+        check_small_score_cancellation(9, h, make_launch)
         for rows, group in ((9, 9), (36, 3), (72, 8), (159, 9)):
             check_signed(rows, h, group, make_launch)
             check_split_cancellation(rows, h, group, make_launch)
