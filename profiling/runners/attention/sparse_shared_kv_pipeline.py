@@ -162,6 +162,11 @@ def _mma(
 
 
 @gluon.jit
+def _merge_tile_masks(a, b):
+    return a | b
+
+
+@gluon.jit
 def _soft(
     blocks,
     pos_ptr,
@@ -212,16 +217,27 @@ def _soft(
     # token reduction, so only the epilogue needs to exchange partial sums.
     partial_den = gl.full((B, H), 0.0, gl.float32, layout=gl.constexpr(soft))
     n: gl.constexpr = triton.cdiv(K * P, B)
+    # Mark only tiles containing padded or partially causal pages. Most
+    # full-context rows then skip token-mask loads and score selection
+    # while the producer prepares the next tile.
+    mask_bits = 0
+    if n <= 32:
+        mask_layout: gl.constexpr = BlockedLayout([1], [32], [4], [0])
+        slots = gl.arange(0, triton.next_power_of_2(n) * (B // P), layout=gl.constexpr(mask_layout))
+        logical_page = gl.load(blocks + row * K + slots, slots < K, other=-1)
+        incomplete = (logical_page < 0) | (logical_page * P + P - 1 > pos)
+        mask_bits = gl.reduce(incomplete.to(gl.int32) << (slots // (B // P)), 0, _merge_tile_masks)
     for i in range(n):
-        j = i * B + gl.arange(0, B, layout=gl.constexpr(SliceLayout(1, soft)))
-        b = gl.load(blocks + row * K + j // P, j < K * P, other=-1)
-        valid = (b >= 0) & (b * P + j % P <= pos)
         pl.enter_scope("softmax: wait S")
         mbarrier.wait(score_ready.index(i % 2), (i // 2) & 1)
         pl.exit_scope("softmax: wait S")
         pl.enter_scope("softmax: scores to P")
         scores = gl.convert_layout(ss.index(i % 2).load(rs), soft) * (1.4426950408889634 / 16.0)
-        scores = gl.where(valid[:, None], scores, -float("inf"))
+        if n > 32 or (mask_bits & (1 << i)) != 0:
+            j = i * B + gl.arange(0, B, layout=gl.constexpr(SliceLayout(1, soft)))
+            b = gl.load(blocks + row * K + j // P, j < K * P, other=-1)
+            valid = (b >= 0) & (b * P + j % P <= pos)
+            scores = gl.where(valid[:, None], scores, -float("inf"))
         top = gl.maximum(m, gl.max(scores, 0))
         # Each head chooses its own reference. The warpgroup needs a shared
         # decision only when it rewrites a previous PV accumulator. Start
