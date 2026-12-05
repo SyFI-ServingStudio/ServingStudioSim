@@ -1,0 +1,32 @@
+{
+  "source": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step0/agentx.csv",
+  "source_sha256": "1c9938c36e95f2dc3018b374736e48fb4ebb5b5592d933eae1094cd56ad5d72c",
+  "rows": 395308,
+  "mean_context": 218921.76607607232,
+  "mean_output": 1077.3830936889717,
+  "max_context": 989824,
+  "max_context_plus_output": 996579,
+  "quantiles": [
+    142016.0,
+    549504.0,
+    863488.0
+  ],
+  "files": {
+    "agentx_full_k0": {
+      "rows": 395308,
+      "sha256": "fc6e4b132ded4dcca4f860f02455cb7b282a7fc2263a4f942c99c7434d58fc26"
+    },
+    "agentx_full_k8": {
+      "rows": 395308,
+      "sha256": "ac4491134bb24136d20b2e57a116bae60f8bc88d0cb5ba6513ae13f649b0ef1a"
+    },
+    "agentx_fit_k0": {
+      "rows": 343192,
+      "sha256": "e43d509058d2cc0ae6d2a467d44bbaee76077230f850fbce375a177240347f87"
+    },
+    "agentx_fit_k8": {
+      "rows": 343192,
+      "sha256": "0caf8f209db72a589643da88d05ca55866a7e06f38e3a2f61e440d9dad75ac46"
+    }
+  }
+}
