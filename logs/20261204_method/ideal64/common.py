@@ -16,6 +16,9 @@ RUNTIME = HERE.parent / "step1/runtime_pp"
 sys.path.insert(0, str(RUNTIME))
 from launcher.exec import _build_subprocess_env
 
+sys.path.insert(0, str(ROOT / "tools/m4-pricing"))
+from m4_pricing import routed, pricing_env, profile_db_key
+
 
 def records(path):
     with path.open() as f:
@@ -49,7 +52,7 @@ def pricing_fingerprint(r):
     return ":".join(
         (
             pricer_binary_sha(),
-            sha(HERE / "ep1_anchors.json"),
+            hashlib.sha256(profile_db_key(RUNTIME)).hexdigest(),
             sha(path_for(r) / "verified.json"),
             sha(OLD / f"work/probe{r['k']}/config.json"),
         )
@@ -80,7 +83,7 @@ def environment():
         RAYON_NUM_THREADS="1",
         TOKIO_WORKER_THREADS="1",
     )
-    return env
+    return pricing_env(env, RUNTIME)
 
 
 def source_rows():

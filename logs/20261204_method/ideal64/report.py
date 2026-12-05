@@ -124,11 +124,11 @@ def report():
         "## 方法与计时边界",
         "",
         "1. 实际列采用 GB300 NVL72 单域的 64 卡布局、B300 容量和 B200 计时。缩专家数、最忙 rank 修正的 MegaMoE 代理只出现在实际列，统一标记 ESTIMATED EP64。实际树中的 Max/Parallel 按参与 rank 的平均有效工作归类，剩余计费时间计入等待/空闲。融合在 MegaMoE 或草稿内的通信保留在相应块。",
-        "2. 理想列只读取单张 B200 的 EP1 测量。MegaMoE 使用 384 个本地 routed 专家、top-4 和一个共享专家，引用 8eaab6c6 的 55 个测点与 ep1_moe_large.csv 的大 M 实测。GEMM 不切分，attention、indexer、DSpark 使用合并批。EP64 仅提供请求、逐请求 KV、验证宽度、步序和实际输出分母。理想设备的整模型和 KV 常驻，设备耗时为整批单卡时间 / 64，按 64 卡计费。通信、等待和空闲均为零。",
+        "2. 理想列为单张 B200 的 EP1 完整模型：384 个本地 routed 专家、top-4、一个共享专家，MoE 路由借用 DeepSeek-V4.1-Flash 的实测分布。GEMM 不切分，attention、indexer、DSpark 使用合并批。EP64 仅提供请求、逐请求 KV、验证宽度、步序和实际输出分母。理想设备的整模型和 KV 常驻。",
         "3. 重放覆盖 [1 h, 3 h) 所有迭代，按跨窗步的重叠比例计费。源配置的请求数、输出数、模拟结束时间和全部已记录的迭代号、起始时间及单步耗时均复核一致。新请求的单行和已有请求的 k0/k8 验证行分别保存。工作量分子逐行按可见上下文累计。源运行的实际输出时间戳归约给出分母。",
-        "4. 原始离散网格内采用 cx-ideal 的同后端邻点按 FLOPs 或字节换算。超过最大实测 M 时以匹配形状的最大 M 为锚，增加的时间至少覆盖新增 FLOPs 或字节的持续速率下限，FP8 上限 2,526 TFLOPS、BF16 1,403 TFLOPS、拷贝 6.943 TB/s，来自 gpu/spec.json。本轮 MSA2 测试将逻辑请求映射到最多约 1 GiB 的合成页池，页表可能复用。DSpark 大请求数 FA4 的本轮测量因镜像缺少 vLLM 未取得数据，该项显式外推。ideal_kernels.csv 给出含离格调用的逐槽成本。",
+        "4. 每个内核由模拟器从 profile DB 计价（tools/m4-pricing）：网格上限取重放中最大的一步，网格内为实测行插值，网格外按各内核 KernelSpec 的 off_grid 规则。缺少的网格行由标准 profiling fill 补测，不另行估算。",
         "",
-        "[逐块比值、绝对差、排名](blocks.csv) · [单卡实测锚点](ep1_anchors.json) · [源文件修改时间与 SHA-256](sources.csv) · [未完成项及接手命令](HANDOFF.md)",
+        "[逐块比值、绝对差、排名](blocks.csv) · [源文件修改时间与 SHA-256](sources.csv) · [未完成项及接手命令](HANDOFF.md)",
     ]
     (HERE / "FINAL.md").write_text("\n".join(lines) + "\n")
 

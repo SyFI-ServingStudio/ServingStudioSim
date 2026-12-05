@@ -1,4 +1,4 @@
-"""EP1-only pricing in an isolated process, no EP64 bridge or proxy DB."""
+"""EP1 single-GPU replay of the EP64 steps, priced by the simulator from the pricing DB (tools/m4-pricing)."""
 
 import argparse
 import statistics
@@ -7,79 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import time
 from common import *
-
-
-def anchors():
-    out = []
-    for r in records(HERE / "ep1_moe_large.csv") if (HERE / "ep1_moe_large.csv").exists() else []:
-        out.append(
-            dict(
-                kind="mega_moe",
-                backend="deepgemm_sm100",
-                params={"ep_size": 1, "num_experts": 384},
-                coords=[int(r["num_tokens"])],
-                ms=float(r["time_ms"]),
-                repetitions=int(r["repetitions"]),
-                min_ms=float(r["min_ms"]),
-                max_ms=float(r["max_ms"]),
-            )
-        )
-    for filename in ["attention", "index", "draft", "gemm"]:
-        p = HERE / (filename + "_measurements.csv")
-        if not p.exists():
-            continue
-        grouped = defaultdict(list)
-        for r in records(p):
-            if filename == "gemm":
-                kind, backend, params, coord = (
-                    "single_gemm",
-                    r["backend"],
-                    {"n": int(r["n"]), "k": int(r["k"]), "dtype": r["dtype"]},
-                    [int(r["m"])],
-                )
-            else:
-                n, c, w = (int(r[x]) for x in ("batch_or_rows", "context", "width"))
-                if filename == "index":
-                    kind, backend, params, coord = (
-                        "fused_block_indexer_decode",
-                        "split_context",
-                        {"next_n": w},
-                        [n, c],
-                    )
-                if filename == "attention":
-                    kind, backend, params, coord = (
-                        "sparse_shared_kv_mqa_attention",
-                        "cute_paged_decode",
-                        {"rows_per_request": w},
-                        [n, c],
-                    )
-                if filename == "draft":
-                    kind, backend, params, coord = (
-                        "flashinfer_attn_rect",
-                        "vllm_fa4_split32",
-                        {"num_qo_heads": 56},
-                        [n, w, c],
-                    )
-            grouped[json.dumps([kind, backend, params, coord])].append(float(r["ms"]))
-        for key, v in grouped.items():
-            if len(v) < 3:
-                continue
-            kind, backend, params, coord = json.loads(key)
-            out.append(
-                dict(
-                    kind=kind,
-                    backend=backend,
-                    params=params,
-                    coords=coord,
-                    ms=statistics.median(v),
-                    repetitions=len(v),
-                    min_ms=min(v),
-                    max_ms=max(v),
-                )
-            )
-    dest = HERE / "ep1_anchors.json"
-    dest.write_text(json.dumps(out, indent=2) + "\n")
-    return dest
 
 
 def price(task):
@@ -93,28 +20,36 @@ def price(task):
     if marker.exists() and marker.read_text() == fingerprint:
         return
     config = json.loads((OLD / f"work/probe{r['k']}/config.json").read_text())
-    config.update(log_dir=str(out), cases_file="empty.json")
-    (out / "config.json").write_text(json.dumps(config))
+    (arch,) = config["arch"].values()
+    routed(arch)
     (out / "empty.json").write_text("[]")
     env = environment()
-    env.update(
-        VIBESIM_PROFILE_DB=str(OLD / "work/db"),
-        IDEAL_STREAM=str(src / "inputs.zst"),
-        IDEAL_COPIES=str(copies),
-        IDEAL_ANCHORS=str(HERE / "ep1_anchors.json"),
-    )
-    assert "M4_SCALE_CURVES" not in env and str(SOURCE) not in env["PYTHONPATH"]
+    env.update(IDEAL_STREAM=str(src / "inputs.zst"), IDEAL_COPIES=str(copies))
+    assert str(SOURCE) not in env["PYTHONPATH"]
     while int(Path("/proc/meminfo").read_text().split("MemFree:")[1].split()[0]) < 202 * 1024**2:
         time.sleep(2)
-    with (out / "price.log").open("w") as f:
-        subprocess.run(
-            [WORK / "pricer/target/release/simulator", "timing-predict", out / "config.json"],
-            cwd=WORK,
-            env=env,
-            stdout=f,
-            stderr=subprocess.STDOUT,
-            check=True,
-        )
+
+    def run(log_dir, extra):
+        config.update(log_dir=str(log_dir), cases_file=str(out / "empty.json"))
+        (log_dir / "config.json").write_text(json.dumps(config))
+        with (log_dir / "price.log").open("w") as f:
+            subprocess.run(
+                [WORK / "pricer/target/release/simulator", "timing-predict", log_dir / "config.json"],
+                cwd=RUNTIME,
+                env={**env, **extra},
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+
+    # The grid bound (max_batch_tokens, which also sets MegaMoE's
+    # max_tokens_per_rank) must cover the largest replayed step, so every step
+    # prices on grid; a missing grid row then fails instead of being estimated.
+    scan = out / "scan"
+    scan.mkdir(exist_ok=True)
+    run(scan, {"IDEAL_SCAN_ONLY": "1"})
+    arch["max_batch_tokens"] = max(int(arch["max_batch_tokens"]), json.loads((scan / "scan.json").read_text())["max_rows"])
+    run(out, {})
     result = json.loads((out / "usage.json").read_text())
     assert (
         result["nsteps"] == result["read"] > 0
@@ -153,7 +88,6 @@ if __name__ == "__main__":
     ap.add_argument("--checkpoint", action="store_true", help="只归约已有重放及已执行的扩批")
     ap.add_argument("--test", action="store_true")
     args = ap.parse_args()
-    anchors()
     if args.test:
         price(jobs(source_rows())[0])
     else:

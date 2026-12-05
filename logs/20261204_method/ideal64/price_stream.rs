@@ -26,6 +26,25 @@ fn price_stream(model: &dyn SpeculativeUnifiedModel, k: u32, input: &Path, out: 
     let mut output_scale=0.;
     let mut base_reqs=0.;
     let mut nread=0;
+    // Scan only: the largest step's rows, so the caller sets the grid bound
+    // (max_batch_tokens) to cover every replayed step before pricing.
+    if std::env::var_os("IDEAL_SCAN_ONLY").is_some(){
+        let mut max_rows=0u64;
+        while !rd.fill_buf()?.is_empty(){
+            let mut head=[0u8;12];rd.read_exact(&mut head)?;
+            let n=u32::from_le_bytes(head[8..].try_into()?) as usize;
+            bytes.resize(n*4,0);rd.read_exact(&mut bytes)?;
+            last.resize(n,0);
+            for (a,b) in last.iter_mut().zip(bytes.chunks_exact(4)){*a=a.wrapping_add(u32::from_le_bytes(b.try_into()?));}
+            nread+=1;
+            if (nread-1)%stride!=0{continue}
+            let target=copies.unwrap_or(1)*n;
+            let rows:u64=(0..target).map(|j|u64::from((last[j%n]>>24)&127)).sum();
+            max_rows=max_rows.max(rows);
+        }
+        fs::write(out.join("scan.json"),serde_json::to_vec(&serde_json::json!({"max_rows":max_rows,"read":nread}))?)?;
+        return Ok(0);
+    }
     while !rd.fill_buf()?.is_empty(){
         let mut head=[0u8;12];rd.read_exact(&mut head)?;
         let w=f64::from_le_bytes(head[..8].try_into()?);
