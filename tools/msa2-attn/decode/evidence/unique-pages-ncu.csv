@@ -1,0 +1,9 @@
+order,metric,unit,value
+flat,dram__bytes_read.sum,byte,4295212800
+flat,dram__bytes_write.sum,byte,5376
+flat,gpu__time_duration.sum,ns,574880
+flat,lts__t_bytes.sum,byte,8122824096
+global_random,dram__bytes_read.sum,byte,4299220736
+global_random,dram__bytes_write.sum,byte,9216
+global_random,gpu__time_duration.sum,ns,598624
+global_random,lts__t_bytes.sum,byte,8079623136

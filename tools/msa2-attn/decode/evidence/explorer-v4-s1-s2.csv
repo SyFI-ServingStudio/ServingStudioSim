@@ -1,0 +1,3 @@
+shape,b,h,rows,grid,tile,algo,read_B,write_B,physical_pages,KV_repeat_B,FLOPs,B_intensity,flat_us,mma_us,exp_us,access_floor_us,access_floor_variant,A,B,C,D,E,F,empty,empty_grid,merge_cold
+S1,16,16,144,"(2, 1, 144)",128,lookahead,70311404,884736,16987,5771264,4219600896,59.267,12.138,4.383,4.07,17.475,gather_4_1,13.879,15.151,20.169,23.646,23.879,26.288,1.46,1.438,2.557
+S2,4,128,36,"(4, 1, 36)",128,specialized,18643868,1769472,4255,1409024,8439201792,413.416,5.374,5.767,5.141,7.237,gather_4_1,8.482,9.945,16.129,17.693,19.523,22.45,1.459,1.446,3.683

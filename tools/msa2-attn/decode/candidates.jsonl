@@ -1,0 +1,6 @@
+{"candidate":"native-warp","parent":"triton","decision":"accept tiny rows","evidence":"26658/26676, FP8 mma.sync confirmed in generated PTX; 7.8-8.2 us vs 8.4-8.6 at one H16 row"}
+{"candidate":"split-umma","parent":"native-warp","decision":"accept medium rows/small-head large","evidence":"26649/26676, 26.1 vs 44.5 us at 72 H16 and 21.9 vs 32.9 at 9 H128"}
+{"candidate":"packed-merge","parent":"split-umma","decision":"reject","evidence":"26650/26676, 9 H128=33.9 us with flat-indexed merge vs 21.9; wider one-head reductions 23.8-24.9"}
+{"candidate":"warp-specialized","parent":"split-umma","decision":"accept large wide-head","evidence":"26659/26676, H128 512 rows 207 vs 1217 us; exact oracle all paths 26698"}
+{"candidate":"cluster-drain","parent":"native-warp","decision":"reject","evidence":"26668, 8-CTA DSM single-launch, 8.24 us best at one H16 vs 7.8-8.2 warp split, 20.4+ at nine H16"}
+{"candidate":"flashinfer-cute-192","parent":"FlashInfer 0.6.11.post3 FP8 2CTA MLA","decision":"experimental separate candidate, not priced or registered as split_decode","evidence":"26678/26683: unsplit H128 passes FP32; 24.30 us at 72 rows/32K. 192-output stock split reducer lacks an output-tail predicate; never call it."}
