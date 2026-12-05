@@ -1,0 +1,8 @@
+{
+  "requests": 98827,
+  "roots": 393,
+  "streams": 9843,
+  "cross_rows": 2349,
+  "prompt_gt_256000": 30404,
+  "prompt_gt_1Mi": 0
+}
