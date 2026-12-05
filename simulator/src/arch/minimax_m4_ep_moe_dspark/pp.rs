@@ -1,8 +1,18 @@
-//! Pure PP. Each stage owns its layer slice and its complete experts and KV.
-//! The stage worker handles queueing, overlap and NVLink. The timing predictor
-//! exposes the serial compute path of a single microbatch, grouped by stage.
+//! PP x (DP attention + EP MoE). Each stage owns a contiguous layer slice on
+//! `dp` GPUs: attention, indexer, dense FFN, shared expert and router are
+//! replicated on every stage GPU, and the stage's routed experts are split
+//! EP=`dp` over them (MegaMoE synchronized at the busiest rank, as in the DP
+//! arch). `dp = 1` is pure PP: one GPU per stage holding all its experts.
+//!
+//! The stage worker handles queueing, overlap and NVLink, and treats a stage's
+//! `dp` GPUs as one KV partition: the stage layout is spread (`sharded`) over
+//! them, so the pipeline's KV and host-tier capacity are `dp` GPUs' worth.
+//! Each microbatch is split over the stage's ranks here, whole requests only
+//! (a chunk's KV stays on one rank), largest append first onto the least
+//! loaded rank ([`rank_groups`]). The timing predictor exposes the serial
+//! compute path of a single microbatch, grouped by stage.
 use super::*;
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
 use crate::arch::kv_layout::PipelineKvShares;
 use std::sync::Arc;
@@ -20,34 +30,40 @@ struct Stage {
 }
 
 impl Stage {
+    /// The stage's tree. Every per-rank section is a `dp`-way `Max` over the
+    /// stage's GPUs (`MinimaxM4Model::dp_max`, a single child at `dp = 1`);
+    /// MegaMoE is one EP leaf across them.
     fn compile(self, m: &MinimaxM4Model, b: &mut CostTreeBuilder) -> CostNode {
         let mut ops = Vec::new();
         if self.head {
-            ops.push(m.embed_lookup.compile(b));
+            ops.push(m.dp_max(b, |b| m.embed_lookup.compile(b)));
         }
         // A one-token suffix on a cached prefix uses the decode backend.
         // Its paged-logits metadata is prepared once on each physical GPU.
         if self.dense > 0 {
-            ops.push(m.layer0_attn.compile(b));
-            ops.push(m.dense_mlp.compile(b));
+            ops.push(m.compile_attn(&m.layer0_attn, b));
+            ops.push(m.dp_max(b, |b| m.dense_mlp.compile(b)));
         }
         if self.dense > 1 {
+            let attn = m.compile_attn(&m.dense_attn, b);
+            let mlp = m.dp_max(b, |b| m.dense_mlp.compile(b));
             ops.push(CostNode::Scale {
                 n: self.dense - 1,
-                child: Box::new(CostNode::Sum(vec![
-                    m.dense_attn.compile(b),
-                    m.dense_mlp.compile(b),
-                ])),
+                child: Box::new(CostNode::Sum(vec![attn, mlp])),
             });
         }
         if self.moe > 0 {
             // A stage without layer 0 builds the step's paged-logits schedule in
             // its first layer. Only that leaf keeps layer 0's location, so every
             // MoE layer's work stays under the MoE locations.
-            if self.dense == 0 {
-                ops.extend(m.layer0_attn.compile_decode_metadata(b));
+            if self.dense == 0 && m.layer0_attn.builds_decode_metadata() {
+                ops.push(m.dp_max(b, |b| {
+                    m.layer0_attn
+                        .compile_decode_metadata(b)
+                        .expect("the schedule leaf exists")
+                }));
             }
-            let attn = m.moe_attn.compile(b);
+            let attn = m.compile_attn(&m.moe_attn, b);
             let ffn = match (&m.moe_mega, &m.moe_ag) {
                 (Some(op), _) => op.compile(b),
                 (_, Some(op)) => op.compile(b),
@@ -59,11 +75,18 @@ impl Stage {
             });
         }
         if self.tail {
-            ops.extend([
-                m.final_norm.compile(b),
-                m.lm_head.compile(b),
-                m.batch_sharded_sample.compile(b),
-            ]);
+            let epilogue = |b: &mut CostTreeBuilder| {
+                vec![
+                    m.final_norm.compile(b),
+                    m.lm_head.compile(b),
+                    m.batch_sharded_sample.compile(b),
+                ]
+            };
+            if m.parallel.dp_size == 1 {
+                ops.extend(epilogue(b));
+            } else {
+                ops.push(m.dp_max(b, |b| CostNode::Sum(epilogue(b))));
+            }
         }
         // The analyzer reads the stage and its layer range from this label
         // (`analyzer/rust/src/optimality/pipeline.rs`).
@@ -81,79 +104,135 @@ impl Stage {
         }
     }
 
-    fn eval(self, m: &MinimaxM4Model, g: &GroupStep, ev: &mut Evaluator) {
-        let rows = g.num_tokens;
+    /// Streams the leaves in [`Self::compile`] order: rank-major inside each
+    /// `dp_max` section, MegaMoE once at the busiest EP rank's rows.
+    fn eval(self, m: &MinimaxM4Model, step: &MultiStep, ev: &mut Evaluator) {
         if self.head {
-            push(
-                &m.embed_lookup,
-                ElementwiseKernelInput { num_tokens: rows },
-                false,
-                ev,
-            );
+            for g in &step.groups {
+                push(
+                    &m.embed_lookup,
+                    ElementwiseKernelInput {
+                        num_tokens: g.num_tokens,
+                    },
+                    g.num_tokens == 0,
+                    ev,
+                );
+            }
         }
-        let dense_input = MinimaxM4DenseMlpTpWorkletInput {
-            num_tokens: rows,
-            shard_tokens: rows,
-        };
+        let dense_inputs: Vec<_> = step
+            .groups
+            .iter()
+            .map(|g| MinimaxM4DenseMlpTpWorkletInput {
+                num_tokens: g.num_tokens,
+                shard_tokens: g.num_tokens,
+            })
+            .collect();
         if self.dense > 0 {
-            m.layer0_attn.eval(g, ev);
-            m.dense_mlp.eval(&dense_input, ev);
+            m.eval_attn(&m.layer0_attn, step, ev);
+            for input in &dense_inputs {
+                m.dense_mlp.eval(input, ev);
+            }
         }
         if self.dense > 1 {
-            m.dense_attn.eval(g, ev);
-            m.dense_mlp.eval(&dense_input, ev);
+            m.eval_attn(&m.dense_attn, step, ev);
+            for input in &dense_inputs {
+                m.dense_mlp.eval(input, ev);
+            }
         }
         if self.moe > 0 {
-            if self.dense == 0 {
-                m.layer0_attn.eval_decode_metadata(g, ev);
+            if self.dense == 0 && m.layer0_attn.builds_decode_metadata() {
+                for g in &step.groups {
+                    m.layer0_attn.eval_decode_metadata(g, ev);
+                }
             }
-            m.moe_attn.eval(g, ev);
+            m.eval_attn(&m.moe_attn, step, ev);
             if let Some(op) = &m.moe_mega {
-                op.eval(&MinimaxM4MegaMoeEpWorkletInput { rank_tokens: rows }, ev);
+                op.eval(
+                    &MinimaxM4MegaMoeEpWorkletInput {
+                        rank_tokens: step.ep_rank_tokens,
+                    },
+                    ev,
+                );
             } else if let Some(op) = &m.moe_ag {
                 op.eval(
                     &MinimaxM4AgMoeEpWorkletInput {
-                        per_rank_tokens: vec![rows],
+                        per_rank_tokens: step.ep_per_rank_tokens.clone(),
                     },
                     ev,
                 );
             }
         }
         if self.tail {
-            push(
-                &m.final_norm,
-                ResidualRmsNormKernelInput { m: rows },
-                false,
-                ev,
-            );
-            push(
-                &m.lm_head,
-                SingleGemmKernelInput { m: g.logits_rows },
-                false,
-                ev,
-            );
-            push(
-                &m.batch_sharded_sample,
-                ElementwiseKernelInput {
-                    num_tokens: g.logits_rows,
-                },
-                false,
-                ev,
-            );
+            for g in &step.groups {
+                push(
+                    &m.final_norm,
+                    ResidualRmsNormKernelInput { m: g.num_tokens },
+                    g.num_tokens == 0,
+                    ev,
+                );
+                push(
+                    &m.lm_head,
+                    SingleGemmKernelInput { m: g.logits_rows },
+                    g.logits_rows == 0,
+                    ev,
+                );
+                push(
+                    &m.batch_sharded_sample,
+                    ElementwiseKernelInput {
+                        num_tokens: g.logits_rows,
+                    },
+                    g.logits_rows == 0,
+                    ev,
+                );
+            }
         }
     }
+}
+
+/// One microbatch's requests over a stage's `dp` attention ranks: whole
+/// prefill chunks (a chunk's KV stays on one rank), largest append first onto
+/// the rank with the fewest rows so far (ties to the lower rank), each rank
+/// keeping the microbatch's chunk order. `dp = 1` returns the group itself.
+pub(super) fn rank_groups(group: &ArchGroupInput, dp: usize) -> Vec<ArchGroupInput> {
+    if dp == 1 {
+        return vec![group.clone()];
+    }
+    let chunks = &group.prefill_chunk_pairs;
+    let mut order: Vec<usize> = (0..chunks.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(chunks[i].1));
+    let mut rows = vec![0u32; dp];
+    let mut owner = vec![0usize; chunks.len()];
+    for i in order {
+        let rank = (0..dp).min_by_key(|&r| (rows[r], r)).expect("dp >= 1");
+        rows[rank] += chunks[i].1;
+        owner[i] = rank;
+    }
+    let mut ranks = vec![ArchGroupInput::default(); dp];
+    for (i, &pair) in chunks.iter().enumerate() {
+        let g = &mut ranks[owner[i]];
+        g.prefill_chunk_pairs.push(pair);
+        g.prefill_tokens += pair.1;
+        g.batch_tokens += pair.1;
+    }
+    ranks
 }
 
 pub struct Model {
     target: Arc<MinimaxM4TargetModel>,
     stages: Vec<Stage>,
     layout: KvCacheLayout,
+    hidden: u32,
     tree: CostTree,
     flat: Vec<FlatCostNode>,
 }
 
 impl Model {
-    fn new(target: Arc<MinimaxM4TargetModel>, stages: Vec<Stage>, layout: KvCacheLayout) -> Self {
+    fn new(
+        target: Arc<MinimaxM4TargetModel>,
+        stages: Vec<Stage>,
+        layout: KvCacheLayout,
+        hidden: u32,
+    ) -> Self {
         let mut b = CostTreeBuilder::new();
         let mut nodes: Vec<CostNode> = stages
             .iter()
@@ -172,6 +251,7 @@ impl Model {
             target,
             stages,
             layout,
+            hidden,
             tree,
             flat,
         }
@@ -190,7 +270,14 @@ impl Model {
         if group.batch_tokens > self.target.0.parallel.max_batch_tokens {
             return Err("PP microbatch exceeds the architecture token budget".into());
         }
-        self.target.step(batch)
+        let dp = usize::from(self.target.0.parallel.dp_size);
+        if dp == 1 {
+            return self.target.step(batch);
+        }
+        self.target.step(&UnifiedArchInput {
+            groups: rank_groups(group, dp),
+            ..Default::default()
+        })
     }
 
     fn eval(
@@ -209,7 +296,7 @@ impl Model {
             inputs,
             |ev| {
                 for stage in &self.stages {
-                    stage.eval(&self.target.0, &step.groups[0], ev);
+                    stage.eval(&self.target.0, &step, ev);
                 }
             },
         )
@@ -247,12 +334,27 @@ impl IterwiseUnifiedModel for Model {
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.layout.clone()
     }
-    fn num_attn_shards(&self) -> u16 {
-        1
+    /// Each stage rank sends its own rows to the same rank of the next stage,
+    /// in parallel. The transfer spreads its bytes evenly over the stage's
+    /// links, so the busiest rank's rows on every link pace it.
+    fn pipeline_send_bytes(&self, batch: &UnifiedArchInput) -> Option<u64> {
+        let step = self.step(batch).ok()?;
+        let rows = step.groups.iter().map(|g| g.num_tokens).max()?;
+        Some(u64::from(rows) * step.groups.len() as u64 * activation_bytes_per_token(self.hidden))
     }
+    /// A stage's `dp` GPUs (times the stages, for the whole pipeline). The
+    /// worker keeps one KV partition per stage spread over them, so its
+    /// attention shard count is the same.
     fn gpus_per_replica(&self) -> u16 {
-        self.stages.len() as u16
+        self.stages.len() as u16 * self.target.0.parallel.dp_size
     }
+}
+
+/// After layer j, send its FFN output and its pre-FFN residual for the next
+/// fused add + norm. The first two local indexers need x'_(j-1) and x'_j (M4
+/// report Eq. 6); the latter is already the residual.
+fn activation_bytes_per_token(hidden: u32) -> u64 {
+    3 * 2 * u64::from(hidden)
 }
 
 pub struct Pipeline {
@@ -262,12 +364,21 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// `pp` stages of `target`'s layers; each stage spans the target's
+    /// `dp_size` attention ranks and its EP group.
     pub fn new(target: MinimaxM4Model, cfg: &MinimaxM4ModelCfg, pp: u16) -> Result<Self> {
         let count = u32::from(pp);
         ensure!(
             count > 0 && count <= cfg.num_hidden_layers,
             "PP depth must be between 1 and the number of layers"
         );
+        ensure!(
+            target.parallel.tp_size == 1
+                && !target.parallel.owner_attention
+                && !target.parallel.cp_prefill,
+            "a MiniMax-M4 PP stage runs DP attention (tp_size 1)"
+        );
+        let dp = u32::from(target.parallel.dp_size);
         let target = Arc::new(MinimaxM4TargetModel(target));
         let mut stages = Vec::new();
         let mut sections = Vec::new();
@@ -294,10 +405,22 @@ impl Pipeline {
                 part.bytes_per_entry = part.bytes_per_entry / u64::from(cfg.num_hidden_layers)
                     * u64::from(dense + moe);
             }
-            stages.push(Arc::new(Model::new(target.clone(), vec![stage], layout)));
+            // One KV partition over the stage's dp GPUs: requests spread whole.
+            let layout = layout.sharded(dp);
+            stages.push(Arc::new(Model::new(
+                target.clone(),
+                vec![stage],
+                layout,
+                cfg.hidden_size,
+            )));
             sections.push(stage);
         }
-        let whole = Model::new(target.clone(), sections, target.kv_cache_layout());
+        let whole = Model::new(
+            target.clone(),
+            sections,
+            target.kv_cache_layout(),
+            cfg.hidden_size,
+        );
         Ok(Self {
             whole,
             stages,
@@ -316,9 +439,6 @@ impl Pipeline {
         PipelineKvShares::without_copies(self.stages.iter().map(|s| s.kv_cache_layout()).collect())
     }
     pub fn activation_bytes_per_token(&self) -> u64 {
-        // After layer j, send its FFN output and its pre-FFN residual for the
-        // next fused add + norm. The first two local indexers need x'_(j-1)
-        // and x'_j (M4 report Eq. 6); the latter is already the residual.
-        3 * 2 * u64::from(self.hidden)
+        activation_bytes_per_token(self.hidden)
     }
 }

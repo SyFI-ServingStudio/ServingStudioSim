@@ -84,13 +84,12 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("pipeline head requires max_batch_tokens");
-    assert_eq!(
-        stage_model.gpus_per_replica(),
-        1,
-        "a pipeline stage runs on one GPU"
-    );
+    // A stage spans `gpus` GPUs; its KV is one partition over its attention
+    // shards (the stage's ranks, when the arch spreads requests over them).
+    let gpus = stage_model.gpus_per_replica();
+    let attn_shards = stage_model.num_attn_shards();
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
-    let kv_accounting = resolve_kv_accounting(kv_cache_layout, 1, &config);
+    let kv_accounting = resolve_kv_accounting(kv_cache_layout, attn_shards, &config);
     let chunk_end_quantum = prefill_chunk_end_quantum(&kv_accounting, &config);
     tracing::info!(
         worker = id.0,
@@ -110,7 +109,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         pool,
         gpu_name,
         &cluster,
-        1,
+        gpus,
         stage_model.cost_log_manifest(),
         &kv_accounting,
         1,
@@ -118,7 +117,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     let send_gid =
         cluster
             .borrow_mut()
-            .register_comm_group(essentials.allocation_base, 1, pool_tag, id.0);
+            .register_comm_group(essentials.allocation_base, gpus, pool_tag, id.0);
     let balanced = config.balanced_retention.map(|spec| {
         let balanced =
             BalancedRetention::resolve(kv_cache_layout, kv_shares, kv_accounting.options(), spec)
@@ -129,7 +128,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
         1,
-        1,
+        attn_shards,
         &config,
         essentials.sampler,
         prefix_cache_logger,

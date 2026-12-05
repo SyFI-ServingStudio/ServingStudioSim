@@ -637,7 +637,16 @@ impl CompressedBlockIndexerOp {
                 use_chain = false;
             }
         }
-        DecodeChoice { w, logits, block_max, topk, fused_input, chain, selected, use_chain }
+        DecodeChoice {
+            w,
+            logits,
+            block_max,
+            topk,
+            fused_input,
+            chain,
+            selected,
+            use_chain,
+        }
     }
 
     /// The once-per-step paged-logits schedule (`decode_metadata`) alone, for a
@@ -673,8 +682,16 @@ impl CompressedBlockIndexerOp {
     pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
         self.eval_write(input, ev);
         self.eval_prefill_search(input, ev);
-        let DecodeChoice { w, logits, block_max, topk, fused_input, chain, selected, use_chain } =
-            self.decode_choice(input);
+        let DecodeChoice {
+            w,
+            logits,
+            block_max,
+            topk,
+            fused_input,
+            chain,
+            selected,
+            use_chain,
+        } = self.decode_choice(input);
         self.push_decode_metadata(w, use_chain, ev);
         ev.push(chain[0], || logits.into());
         ev.push(chain[1], || block_max.into());

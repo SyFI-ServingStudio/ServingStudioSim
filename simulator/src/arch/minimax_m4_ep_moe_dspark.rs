@@ -624,6 +624,14 @@ impl AttnSublayer {
         }
     }
 
+    /// Whether this sublayer builds the step's paged-logits schedule leaf.
+    fn builds_decode_metadata(&self) -> bool {
+        match self {
+            Self::Tp(w) => w.builds_decode_metadata(),
+            Self::Cp(_) | Self::Owner(_) => unreachable!("only PP stages split the schedule off"),
+        }
+    }
+
     /// The paged-logits schedule leaf alone, under head-parallel attention
     /// (the PP stage layout); `None` for a sublayer that builds none.
     fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
@@ -1703,6 +1711,130 @@ mod tests {
         let mut decode = chunk;
         decode.groups[0].decode_tokens = 1;
         assert!(pp.whole.check_input(&decode).is_err());
+    }
+
+    /// Every stage's manifest and slot inputs for a fixed set of microbatches,
+    /// under the structure-only bridge: the stage trees and what each leaf is
+    /// priced at, independent of any profile DB.
+    fn pp_stage_dump(pp: &pp::Pipeline) -> String {
+        use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+        let batch = |pairs: Vec<(u32, u32)>| {
+            let rows = pairs.iter().map(|p| p.1).sum();
+            UnifiedArchInput {
+                groups: vec![ArchGroupInput {
+                    batch_tokens: rows,
+                    prefill_tokens: rows,
+                    prefill_chunk_pairs: pairs,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+        let batches = [
+            batch(vec![(65536, 512), (4096, 1)]),
+            batch(vec![(0, 8192)]),
+            batch(vec![(0, 3000), (1000, 2000), (5000, 100), (0, 1), (200_000, 777)]),
+        ];
+        let mut out = Vec::new();
+        for stage in pp.stages().iter().map(|s| &**s).chain([&pp.whole]) {
+            let mut runs = Vec::new();
+            for b in &batches {
+                let mut inputs = Vec::new();
+                stage.eval_iter_with_inputs(b, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+                runs.push(serde_json::to_value(&inputs).unwrap());
+            }
+            out.push(serde_json::json!({
+                "manifest": stage.cost_log_manifest(),
+                "inputs": runs,
+                "kv_per_token": stage.kv_cache_layout().per_token_bytes(),
+            }));
+        }
+        serde_json::to_string_pretty(&out).unwrap()
+    }
+
+    /// [`pp_stage_dump`] of the pure-PP PP8 stages, recorded on d91e2e55
+    /// (before DP stages existed): FNV-1a 64 and byte length.
+    const PP8_DP1_STAGES: &str = "1f5217a298f26335 10689009";
+
+    /// `dp_size` 1 is pure PP: every stage's tree and leaf inputs match the
+    /// pure-PP stages (one GPU, all experts) recorded before DP stages existed.
+    #[test]
+    fn pp_at_dp1_reproduces_pure_pp_stages() {
+        let cfg = load_target();
+        let target = build_with(MinimaxM4Parallel {
+            draft_tokens: 0,
+            moe_path: MoePath::MegaMoe,
+            ..parallel(1, 1)
+        });
+        let pp = pp::Pipeline::new(target, &cfg, 8).unwrap();
+        let dump = pp_stage_dump(&pp);
+        // FNV-1a over the dump: the 10 MB reference itself is not checked in.
+        let fnv = dump.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let got = format!("{fnv:016x} {}", dump.len());
+        if std::env::var_os("M4_PP_WRITE_REFERENCE").is_some() {
+            println!("PP8_DP1_REFERENCE {got}");
+        }
+        assert_eq!(got, PP8_DP1_STAGES, "PP8 dp1 stage trees or leaf inputs drifted");
+    }
+
+    /// PP x DP stages: each stage spans `dp` GPUs (the pipeline eight), its
+    /// MegaMoE is one EP=`dp` leaf over all 384 experts, per-rank sections are
+    /// `dp` wide, a microbatch's requests go whole to the least loaded rank,
+    /// and the stage's KV is one partition spread over its `dp` GPUs.
+    #[test]
+    fn pp_dp_stages_span_dp_gpus_with_ep_dp_megamoe() {
+        use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+        let cfg = load_target();
+        let batch = UnifiedArchInput {
+            groups: vec![ArchGroupInput {
+                batch_tokens: 6000,
+                prefill_tokens: 6000,
+                prefill_chunk_pairs: vec![(0, 1000), (512, 3000), (0, 2000)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (pp_size, dp) in [(8u16, 1u16), (4, 2), (2, 4)] {
+            let target = build_with(MinimaxM4Parallel {
+                draft_tokens: 0,
+                moe_path: MoePath::MegaMoe,
+                ..parallel(1, dp)
+            });
+            let pp = pp::Pipeline::new(target, &cfg, pp_size).unwrap();
+            assert_eq!(pp.whole.gpus_per_replica(), 8);
+            assert_eq!(pp.stages().len(), usize::from(pp_size));
+            // Busiest rank: dp 1 -> 6000; dp 2 -> {3000} vs {2000, 1000}; dp 4 -> 3000.
+            let busiest: u64 = if dp == 1 { 6000 } else { 3000 };
+            for stage in pp.stages() {
+                assert_eq!(stage.gpus_per_replica(), dp);
+                assert_eq!(stage.num_attn_shards(), dp);
+                stage.kv_cache_layout().check_placement(dp).unwrap();
+                let manifest = stage.cost_log_manifest();
+                let mega: Vec<_> = manifest.slots.iter().filter(|s| s.kind == "mega_moe").collect();
+                assert!(!mega.is_empty());
+                for slot in &mega {
+                    assert_eq!(slot.kernel_config["ep_size"], u32::from(dp));
+                    assert_eq!(slot.kernel_config["num_experts"], 384);
+                }
+                let attn = manifest.slots.iter().filter(|s| s.kind == "sparse_shared_kv_mqa_attention").count();
+                assert!(attn > 0 && attn % usize::from(dp) == 0, "attention is per rank");
+                let mut inputs = Vec::new();
+                stage.eval_iter_with_inputs(&batch, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+                assert_eq!(inputs.len(), manifest.slots.len());
+                for (slot, input) in manifest.slots.iter().zip(&inputs) {
+                    if slot.kind == "mega_moe" {
+                        let value = serde_json::to_value(input).unwrap();
+                        assert_eq!(value["num_tokens"], busiest, "EP synchronizes at the busiest rank");
+                    }
+                }
+                assert_eq!(
+                    stage.pipeline_send_bytes(&batch),
+                    Some(busiest * u64::from(dp) * pp.activation_bytes_per_token())
+                );
+            }
+        }
     }
 
     fn spec_input(dp: usize, decodes: u32, kv: u32, prefill: Option<(u32, u32)>) -> SpeculativeArchInput {

@@ -5425,8 +5425,8 @@ pub fn minimax_m4_ep_moe_dspark(
                 draft_tokens,
                 ..
             } => (model, draft_config, *tp_size, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
-            IterArchSel::MinimaxM4Pp { model, max_model_len, max_batch_tokens, .. } =>
-                (model, &None, 1, 1, max_model_len, max_batch_tokens, &0),
+            IterArchSel::MinimaxM4Pp { model, dp_size, max_model_len, max_batch_tokens, .. } =>
+                (model, &None, 1, *dp_size, max_model_len, max_batch_tokens, &0),
             IterArchSel::MinimaxM4CpPrefillEpMoe {
                 model, tp_size, max_model_len, max_batch_tokens, ..
             } => {

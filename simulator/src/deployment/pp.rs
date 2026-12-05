@@ -1,7 +1,8 @@
 //! `pp` deployment — pipeline parallelism. One `stage` pool; each replica is one
-//! pipeline whose workers are its stages, one GPU each. Stage 0 admits requests
-//! and owns the pipeline's KV; later stages pull activations over NVLink and
-//! compute their layers.
+//! pipeline whose workers are its stages, each on the stage model's
+//! `gpus_per_replica` GPUs (one, except MiniMax-M4's DP-attention stages).
+//! Stage 0 admits requests and owns the pipeline's KV; later stages pull
+//! activations over NVLink and compute their layers.
 //!
 //! Wired pairs: `glm52_vllm_nvfp4_pp_dsa_moe`, the hybrid
 //! `glm53_flash_vllm_fp8_pp_kda_dsa_moe` and `deepseek_v41_vllm_pp`, each with
@@ -403,6 +404,8 @@ fn assemble_local_pipeline<M: IterwiseUnifiedModel>(
     placement: PpPlacement,
     bridge: &PerfApiBridge,
 ) -> anyhow::Result<Box<dyn Flow>> {
+    // A stage's KV partition spreads over its attention shards, so each GPU
+    // stores and reads that share of the stage's tier bytes.
     let layout = PipelineLayout {
         depth: stages.len() as u16,
         activation_bytes_per_token,
@@ -410,7 +413,8 @@ fn assemble_local_pipeline<M: IterwiseUnifiedModel>(
             shares.stages.iter().map(TierBytes::of_layout).collect(),
             &shares.unique,
             &config,
-        )?,
+        )?
+        .per_gpu(stages[0].num_attn_shards()),
     };
     let pool = PpStagePoolConfig {
         replicas,

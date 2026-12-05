@@ -2255,13 +2255,19 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
-    /// Contiguous layer stages with full local MSA2 and all experts.
+    /// Contiguous layer stages, each on `dp_size` GPUs: MSA2, dense FFN and
+    /// shared expert replicated per GPU, the stage's routed experts split
+    /// EP=`dp_size` (MegaMoE). `dp_size` 1 holds all experts on one GPU.
     MinimaxM4Pp {
         #[serde(flatten)]
         model: ModelSpec,
         #[serde(default = "default_minimax_m4_parallel")]
         #[param(default = 8, cache_key)]
         pp_size: u16,
+        /// DP attention ranks (and the EP width) inside each stage.
+        #[serde(default = "default_minimax_m4_owner_dp")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
         #[serde(default = "default_minimax_m4_max_model_len")]
         #[param(default = 1048576, cache_key)]
         max_model_len: u32,

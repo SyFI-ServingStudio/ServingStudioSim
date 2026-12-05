@@ -27,15 +27,11 @@ pub(crate) fn build_pipeline_stage_worker<M: IterwiseUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> PipelineStage<M> {
-    assert_eq!(
-        stage_model.gpus_per_replica(),
-        1,
-        "a pipeline stage runs on one GPU"
-    );
+    let gpus = stage_model.gpus_per_replica();
     let communication_group_id = {
         let mut cluster = cluster.borrow_mut();
-        let allocation_base = cluster.allocate(pool.0, id.0, 1, gpu_name, pool_tag);
-        cluster.register_comm_group(allocation_base, 1, pool_tag, id.0)
+        let allocation_base = cluster.allocate(pool.0, id.0, gpus, gpu_name, pool_tag);
+        cluster.register_comm_group(allocation_base, gpus, pool_tag, id.0)
     };
     // Followers cost the same whole-stage iteration as the head.
     let cost = CostBuffers::new(
