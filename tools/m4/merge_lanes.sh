@@ -58,7 +58,7 @@ for lane in "${lanes[@]}"; do
     for note in "${notes[@]}"; do
         if git cat-file -e "$tip:$note" 2>/dev/null; then
             mkdir -p "$note_dir"
-            git show "$tip:$note" > "$note_dir/$note"
+            git show "$tip:$note" | python3 tools/m4/archive_lane_note.py "$note_dir/$note"
             git add -- "$note_dir/$note"
             if git cat-file -e "HEAD:$note" 2>/dev/null; then
                 git restore --source=HEAD --staged --worktree -- "$note"
