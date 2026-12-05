@@ -112,7 +112,7 @@ impl MinimaxM4DenseMlpTpWorklet {
             inter_per_rank: inter,
             fused_ag_min_rows: cfg.fused_ag_min_rows,
             fused_rs_min_rows: cfg.fused_rs_min_rows,
-            fused_ag: has_tp.then(|| FusedAgGemmKernelConfig {
+            fused_ag: (has_tp && cfg.fused_ag_min_rows != u32::MAX).then(|| FusedAgGemmKernelConfig {
                 backends: cfg.fused_ag_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
                 num_gpus: cfg.tp_size,
@@ -121,7 +121,7 @@ impl MinimaxM4DenseMlpTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
             }),
-            fused_rs: has_tp.then(|| CuteGemmRsKernelConfig {
+            fused_rs: (has_tp && cfg.fused_rs_min_rows != u32::MAX).then(|| CuteGemmRsKernelConfig {
                 backends: cfg.fused_rs_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
                 num_gpus: cfg.tp_size,
@@ -337,6 +337,7 @@ mod tests {
         assert_eq!(r.gate_up.n, 2 * 2304);
         assert_eq!(r.down.k, 2304);
         assert!(r.ag.is_some() && r.rs.is_some());
+        assert!(r.fused_ag.is_none() && r.fused_rs.is_none());
         let r1 = MinimaxM4DenseMlpTpWorklet::resolve_config(&cfg(1));
         assert_eq!(r1.gate_up.n, 2 * 18432);
         assert!(r1.ag.is_none() && r1.rs.is_none());
