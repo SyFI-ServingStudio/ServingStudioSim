@@ -2126,6 +2126,12 @@ pub enum IterArchSel {
         #[serde(default = "default_ergo_draft_tokens")]
         #[param(default = 8, cache_key)]
         draft_tokens: u32,
+        /// How routed experts reach the EP group: `ag_rs` (MXFP8 all-gather,
+        /// TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8 shared expert) or
+        /// `mega_moe` (DeepGEMM MegaMoE; its JIT rejects intermediate 5120 today).
+        #[serde(default = "default_minimax_m4_moe_path")]
+        #[param(string, default = "ag_rs", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
+        moe_path: String,
         /// No M4 routing corpus exists: synthetic uniform by default.
         #[serde(default)]
         #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
@@ -2166,6 +2172,12 @@ pub enum IterArchSel {
         #[serde(default = "default_ergo_draft_tokens")]
         #[param(default = 8, cache_key)]
         draft_tokens: u32,
+        /// How routed experts reach the EP group: `ag_rs` (MXFP8 all-gather,
+        /// TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8 shared expert) or
+        /// `mega_moe` (DeepGEMM MegaMoE; its JIT rejects intermediate 5120 today).
+        #[serde(default = "default_minimax_m4_moe_path")]
+        #[param(string, default = "ag_rs", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
+        moe_path: String,
         /// No M4 routing corpus exists: synthetic uniform by default.
         #[serde(default)]
         #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
@@ -3051,6 +3063,12 @@ const fn default_kimi_k31_draft_tokens() -> u32 {
 
 fn default_minimax_m4_parallel() -> u16 {
     8
+}
+
+const MINIMAX_M4_MOE_PATHS: [&str; 2] = ["ag_rs", "mega_moe"];
+
+fn default_minimax_m4_moe_path() -> String {
+    "ag_rs".to_string()
 }
 
 fn default_minimax_m4_fused_ag_min_rows() -> u32 {

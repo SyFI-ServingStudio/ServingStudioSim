@@ -17,7 +17,11 @@
 //! prologue        embed_lookup (BF16, vocab-parallel), [tp>1] embed_rs
 //! layer_0         MSA2 attention (+ the step's paged-logits schedule) + dense FFN
 //! dense_layers    MSA2 attention + SwiGLU FP8 dense FFN            (x3)
-//! moe_layers      MSA2 attention + mega_gate + mega_moe (EP)        (x64)
+//! moe_layers      MSA2 attention + routed/shared MoE over EP        (x64):
+//!                 `moe_path = ag_rs` (default) gate + MXFP8 all-gather + TRT-LLM
+//!                 MXFP4 MoE + reduce-scatter + FP8 shared expert; `mega_moe`
+//!                 gate + DeepGEMM MegaMoE (cannot instantiate intermediate 5120
+//!                 today: its readiness mask holds 64 L1 N blocks)
 //! aux_gather      [tp>1] row_all_gather of the 5 DSpark target layers
 //! epilogue        final_norm, [tp>1] final_ag, lm_head, batch-sharded sampling
 //! draft           DSpark: fc, 5 SWA-32768 BF16 layers, lm_head, 8 Markov steps
@@ -52,6 +56,9 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
+};
+use crate::worklet::minimax_m4_ag_moe_ep::{
+    MinimaxM4AgMoeEpWorklet, MinimaxM4AgMoeEpWorkletConfig, MinimaxM4AgMoeEpWorkletInput,
 };
 use crate::worklet::minimax_m4_attn_tp::{
     index_key_bytes, MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig,
@@ -254,6 +261,9 @@ pub struct MinimaxM4Backends {
     pub sp_collective: Vec<&'static str>,
     pub mega_gate: Vec<&'static str>,
     pub mega_moe: Vec<&'static str>,
+    /// `ag_rs` path: EP all-gather / reduce-scatter and the fused experts.
+    pub ep_collective: Vec<&'static str>,
+    pub fused_moe: Vec<&'static str>,
     /// MSA2 attention, decode/verify launch: Gluon split decode or Triton,
     /// the faster per point.
     pub sparse_attn_decode: Vec<&'static str>,
@@ -284,6 +294,8 @@ impl Default for MinimaxM4Backends {
             sp_collective: vec!["mnnvl_lamport"],
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe: vec!["deepgemm_sm100"],
+            ep_collective: vec!["mnnvl_lamport"],
+            fused_moe: vec!["flashinfer_trtllm_sm100_mxfp4"],
             sparse_attn_decode: vec!["split_decode", "triton"],
             sparse_attn_prefill: vec!["triton", "trtllm_selected_pages", "sm100_paged_umma"],
             qk_glue: vec!["triton_shared_kv"],
@@ -312,7 +324,29 @@ pub struct MinimaxM4Parallel {
     /// GEMM / GEMM + reduce-scatter instead of the FP8 GEMM paths.
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
+    pub moe_path: MoePath,
     pub backends: MinimaxM4Backends,
+}
+
+/// How the routed experts reach the EP group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoePath {
+    /// Gate, MXFP8 all-gather, TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8
+    /// shared expert (`MinimaxM4AgMoeEpWorklet`).
+    AgRs,
+    /// Gate + DeepGEMM MegaMoE with the shared expert fused
+    /// (`MinimaxM4MegaMoeEpWorklet`).
+    MegaMoe,
+}
+
+impl MoePath {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "ag_rs" => Ok(Self::AgRs),
+            "mega_moe" => Ok(Self::MegaMoe),
+            other => anyhow::bail!("moe_path must be ag_rs or mega_moe, got {other:?}"),
+        }
+    }
 }
 
 impl MinimaxM4Parallel {
@@ -483,7 +517,9 @@ pub struct MinimaxM4Model {
     dense_attn: MinimaxM4AttnTpWorklet,
     dense_mlp: MinimaxM4DenseMlpTpWorklet,
     moe_attn: MinimaxM4AttnTpWorklet,
-    moe_ffn: MinimaxM4MegaMoeEpWorklet,
+    /// Exactly one of the two MoE paths is built (`MinimaxM4Parallel::moe_path`).
+    moe_mega: Option<MinimaxM4MegaMoeEpWorklet>,
+    moe_ag: Option<MinimaxM4AgMoeEpWorklet>,
     aux_gather: Option<Op<RowAllGatherKernel>>,
     final_norm: Op<ResidualRmsNormKernel>,
     final_ag: Option<Op<RowAllGatherKernel>>,
@@ -513,6 +549,8 @@ struct MultiStep {
     groups: Vec<GroupStep>,
     /// Tokens on the busiest EP rank: `cdiv(max_g padded rows, tp)`.
     ep_rank_tokens: u32,
+    /// Tokens on each EP rank (group-major, `tp` ranks per group).
+    ep_per_rank_tokens: Vec<u32>,
 }
 
 pub fn build(
@@ -657,7 +695,9 @@ pub fn build(
         MinimaxM4AttnTpWorklet::resolve_config(&attn_cfg),
         bridge,
     )?;
-    let moe_ffn = MinimaxM4MegaMoeEpWorklet::build(
+    let moe_mega = (parallel.moe_path == MoePath::MegaMoe)
+        .then(|| {
+            MinimaxM4MegaMoeEpWorklet::build(
         format!("{name}.moe_layers.moe"),
         MinimaxM4MegaMoeEpWorklet::resolve_config(&MinimaxM4MegaMoeEpWorkletConfig {
             gpu_name: g.to_string(),
@@ -679,7 +719,34 @@ pub fn build(
             mega_moe_backends: b.mega_moe.clone(),
         }),
         bridge,
-    )?;
+    )
+        })
+        .transpose()?;
+    let moe_ag = (parallel.moe_path == MoePath::AgRs)
+        .then(|| {
+            MinimaxM4AgMoeEpWorklet::build(
+                format!("{name}.moe_layers.moe"),
+                MinimaxM4AgMoeEpWorklet::resolve_config(&MinimaxM4AgMoeEpWorkletConfig {
+                    gpu_name: g.to_string(),
+                    ep_size: ep,
+                    hidden_size: h,
+                    moe_intermediate_size: model.moe_intermediate_size,
+                    num_experts: model.n_routed_experts,
+                    num_shared_experts: model.n_shared_experts,
+                    top_k: model.num_experts_per_tok,
+                    gate_scoring_func: gate_scoring_proxy(&model.scoring_func),
+                    max_tokens_per_rank: max_total / tp,
+                    expert_demand: demand.clone(),
+                    gate_backends: b.mega_gate.clone(),
+                    collective_backends: b.ep_collective.clone(),
+                    moe_backends: b.fused_moe.clone(),
+                    gemm_backends: b.fp8_gemm.clone(),
+                    act_backends: b.act.clone(),
+                }),
+                bridge,
+            )
+        })
+        .transpose()?;
 
     let aux_gather = if has_tp {
         Some(atomic(
@@ -778,7 +845,8 @@ pub fn build(
         dense_attn,
         dense_mlp,
         moe_attn,
-        moe_ffn,
+        moe_mega,
+        moe_ag,
         aux_gather,
         final_norm,
         final_ag,
@@ -845,12 +913,20 @@ impl MinimaxM4Model {
             }),
         };
         let moe_layers = CostNode::Labeled {
-            label: format!("moe_layers [x{} MSA2 + MegaMoE]", self.num_moe_layers),
+            label: format!(
+                "moe_layers [x{} MSA2 + {}]",
+                self.num_moe_layers,
+                if self.moe_mega.is_some() { "MegaMoE" } else { "AG + MXFP4 MoE + RS" }
+            ),
             child: Box::new(CostNode::Scale {
                 n: self.num_moe_layers,
                 child: Box::new(CostNode::Sum(vec![
                     self.dp_max(&mut b, |b| self.moe_attn.compile(b)),
-                    self.moe_ffn.compile(&mut b),
+                    match (&self.moe_mega, &self.moe_ag) {
+                        (Some(m), _) => m.compile(&mut b),
+                        (None, Some(a)) => a.compile(&mut b),
+                        (None, None) => unreachable!("one MoE path is built"),
+                    },
                 ])),
             }),
         };
@@ -971,9 +1047,14 @@ impl MinimaxM4Model {
             return Err("an iteration must carry at least one token".into());
         }
         let ep_pad = graph_padded(&self.parallel.cudagraph_capture_sizes, max_raw);
+        let ep_per_rank_tokens = groups
+            .iter()
+            .flat_map(|g| std::iter::repeat(g.shard_tokens).take(tp as usize))
+            .collect();
         Ok(MultiStep {
             groups,
             ep_rank_tokens: ep_pad.div_ceil(tp),
+            ep_per_rank_tokens,
         })
     }
 
@@ -1018,12 +1099,22 @@ impl MinimaxM4Model {
         for a in &attn_inputs {
             self.moe_attn.eval(a, ev);
         }
-        self.moe_ffn.eval(
-            &MinimaxM4MegaMoeEpWorkletInput {
-                rank_tokens: step.ep_rank_tokens,
-            },
-            ev,
-        );
+        if let Some(m) = &self.moe_mega {
+            m.eval(
+                &MinimaxM4MegaMoeEpWorkletInput {
+                    rank_tokens: step.ep_rank_tokens,
+                },
+                ev,
+            );
+        }
+        if let Some(a) = &self.moe_ag {
+            a.eval(
+                &MinimaxM4AgMoeEpWorkletInput {
+                    per_rank_tokens: step.ep_per_rank_tokens.clone(),
+                },
+                ev,
+            );
+        }
         if let Some(aux) = &self.aux_gather {
             for g in &step.groups {
                 push(aux, sp_coll(g.shard_tokens), g.num_tokens == 0, ev);
@@ -1174,17 +1265,26 @@ mod tests {
             draft_tokens: 8,
             fused_ag_min_rows: u32::MAX,
             fused_rs_min_rows: u32::MAX,
+            moe_path: MoePath::AgRs,
             backends: MinimaxM4Backends::default(),
         }
     }
 
     fn build_model(tp: u16, dp: u16) -> MinimaxM4Model {
+        build_model_with(tp, dp, MoePath::AgRs)
+    }
+
+    fn build_model_with(tp: u16, dp: u16, moe_path: MoePath) -> MinimaxM4Model {
         let m = load_target();
         let d = load_draft();
         let routing = RoutingDistribution::uniform(m.n_routed_experts);
         let demand = ExpertDemand::popularity(&routing, m.num_moe_layers());
         let bridge = PerfApiBridge::structure_only();
-        build(format!("m4_tp{tp}_dp{dp}"), &m, &d, parallel(tp, dp), &demand, &bridge).unwrap()
+        let p = MinimaxM4Parallel {
+            moe_path,
+            ..parallel(tp, dp)
+        };
+        build(format!("m4_tp{tp}_dp{dp}"), &m, &d, p, &demand, &bridge).unwrap()
     }
 
     #[test]
@@ -1260,8 +1360,13 @@ mod tests {
 
     #[test]
     fn tp8_and_dp8_build_and_evaluate_every_slot() {
-        for (tp, dp) in [(8u16, 1u16), (1, 8)] {
-            let model = build_model(tp, dp);
+        for (tp, dp, path) in [
+            (8u16, 1u16, MoePath::AgRs),
+            (1, 8, MoePath::AgRs),
+            (8, 1, MoePath::MegaMoe),
+            (1, 8, MoePath::MegaMoe),
+        ] {
+            let model = build_model_with(tp, dp, path);
             assert_eq!(model.gpus_per_replica(), 8);
             assert_eq!(model.num_attn_dp_groups(), dp);
             assert_eq!(model.num_attn_shards(), tp);
@@ -1286,8 +1391,12 @@ mod tests {
         let kinds = |m: &CostManifest| -> Vec<String> { m.slots.iter().map(|s| s.kind.clone()).collect() };
         let (k8, k1) = (kinds(&tp8), kinds(&dp8));
         assert!(k8.iter().any(|k| k == "row_all_gather"), "{k8:?}");
-        assert!(!k1.iter().any(|k| k == "row_all_gather" || k == "moe_ep_reduce_scatter"));
-        assert!(k1.iter().any(|k| k == "mega_moe"));
+        // DP attention has no sequence-parallel gather; its only collectives
+        // are the EP exchange's.
+        assert!(!k1.iter().any(|k| k == "row_all_gather"));
+        assert!(k1.iter().any(|k| k == "nvfp4_fused_moe"));
+        let mega = build_model_with(1, 8, MoePath::MegaMoe).cost_tree().manifest();
+        assert!(kinds(&mega).iter().any(|k| k == "mega_moe"));
     }
 
     #[test]
