@@ -445,6 +445,16 @@ impl MinimaxM4AttnTpWorklet {
         sparse_indexer_input(self.r.raw_cfg.decode_q_len, &input.decode_kv_lens, &input.prefill_chunks)
     }
 
+    /// The indexer's once-per-step paged-logits schedule alone (see
+    /// [`CompressedBlockIndexerOp::compile_decode_metadata`]).
+    pub fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
+        self.indexer.compile_decode_metadata(b)
+    }
+
+    pub fn eval_decode_metadata(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {
+        self.indexer.eval_decode_metadata(&self.indexer_input(input), ev);
+    }
+
     fn eval_attention(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {
         eval_sparse_attention(
             &self.attn_decode,

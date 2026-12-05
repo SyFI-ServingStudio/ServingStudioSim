@@ -10,6 +10,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 struct Stage {
     index: u16,
+    num_stages: u16,
+    /// First decoder layer of the stage, in checkpoint numbering.
+    start: u32,
     dense: u32,
     moe: u32,
     head: bool,
@@ -37,18 +40,21 @@ impl Stage {
                 ])),
             });
         }
-        for (attention, n) in self.moe_groups(m) {
-            if n == 0 {
-                continue;
+        if self.moe > 0 {
+            // A stage without layer 0 builds the step's paged-logits schedule in
+            // its first layer. Only that leaf keeps layer 0's location, so every
+            // MoE layer's work stays under the MoE locations.
+            if self.dense == 0 {
+                ops.extend(m.layer0_attn.compile_decode_metadata(b));
             }
-            let attn = attention.compile(b);
+            let attn = m.moe_attn.compile(b);
             let ffn = match (&m.moe_mega, &m.moe_ag) {
                 (Some(op), _) => op.compile(b),
                 (_, Some(op)) => op.compile(b),
                 _ => unreachable!("one MoE implementation per stage"),
             };
             ops.push(CostNode::Scale {
-                n,
+                n: self.moe,
                 child: Box::new(CostNode::Sum(vec![attn, ffn])),
             });
         }
@@ -59,15 +65,20 @@ impl Stage {
                 m.batch_sharded_sample.compile(b),
             ]);
         }
+        // The analyzer reads the stage and its layer range from this label
+        // (`analyzer/rust/src/optimality/pipeline.rs`).
         CostNode::Labeled {
-            label: format!("stage_{}", self.index),
+            label: format!(
+                "minimax_m4 pipeline stage {} of {} (MinimaxM4PpStage) [layers {}..{}: {} dense + {} MoE]",
+                self.index,
+                self.num_stages,
+                self.start,
+                self.start + self.dense + self.moe,
+                self.dense,
+                self.moe,
+            ),
             child: Box::new(CostNode::Sum(ops)),
         }
-    }
-
-    fn moe_groups(self, m: &MinimaxM4Model) -> [(&AttnSublayer, u32); 2] {
-        let first = u32::from(self.dense == 0);
-        [(&m.layer0_attn, first), (&m.moe_attn, self.moe - first)]
     }
 
     fn eval(self, m: &MinimaxM4Model, g: &GroupStep, ev: &mut Evaluator) {
@@ -92,11 +103,11 @@ impl Stage {
             m.dense_attn.eval(g, ev);
             m.dense_mlp.eval(&dense_input, ev);
         }
-        for (attention, n) in self.moe_groups(m) {
-            if n == 0 {
-                continue;
+        if self.moe > 0 {
+            if self.dense == 0 {
+                m.layer0_attn.eval_decode_metadata(g, ev);
             }
-            attention.eval(g, ev);
+            m.moe_attn.eval(g, ev);
             if let Some(op) = &m.moe_mega {
                 op.eval(&MinimaxM4MegaMoeEpWorkletInput { rank_tokens: rows }, ev);
             } else if let Some(op) = &m.moe_ag {
@@ -144,11 +155,18 @@ pub struct Model {
 impl Model {
     fn new(target: Arc<MinimaxM4TargetModel>, stages: Vec<Stage>, layout: KvCacheLayout) -> Self {
         let mut b = CostTreeBuilder::new();
-        let nodes = stages
+        let mut nodes: Vec<CostNode> = stages
             .iter()
             .map(|s| s.compile(&target.0, &mut b))
             .collect();
-        let tree = b.finish(CostNode::Sum(nodes));
+        // A stage worker's root is its labeled stage, which names it a pipeline
+        // stage; the whole-pipeline model (timing-predict) sums its stages.
+        let root = if nodes.len() == 1 {
+            nodes.pop().unwrap()
+        } else {
+            CostNode::Sum(nodes)
+        };
+        let tree = b.finish(root);
         let flat = tree.flatten();
         Self {
             target,
@@ -222,6 +240,10 @@ impl IterwiseUnifiedModel for Model {
     fn cost_log_manifest(&self) -> CostManifest {
         self.tree.manifest()
     }
+    /// MSA2's necessary work is non-linear in the KV total (see the target).
+    fn logs_decode_kv_lens(&self) -> bool {
+        true
+    }
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.layout.clone()
     }
@@ -257,14 +279,16 @@ impl Pipeline {
                 (start + layers).min(cfg.num_dense_layers()) - start.min(cfg.num_dense_layers());
             let moe = layers - dense;
             let head = index == 0;
-            start += layers;
             let stage = Stage {
                 index,
+                num_stages: pp,
+                start,
                 dense,
                 moe,
                 head,
                 tail: index + 1 == pp,
             };
+            start += layers;
             let mut layout = target.kv_cache_layout();
             for part in &mut layout.parts {
                 part.bytes_per_entry = part.bytes_per_entry / u64::from(cfg.num_hidden_layers)

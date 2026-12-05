@@ -624,18 +624,35 @@ impl AttnSublayer {
         }
     }
 
+    /// The paged-logits schedule leaf alone, under head-parallel attention
+    /// (the PP stage layout); `None` for a sublayer that builds none.
+    fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
+        match self {
+            Self::Tp(w) => w.compile_decode_metadata(b),
+            Self::Cp(_) | Self::Owner(_) => unreachable!("only PP stages split the schedule off"),
+        }
+    }
+
+    fn eval_decode_metadata(&self, g: &GroupStep, ev: &mut Evaluator) {
+        match self {
+            Self::Tp(w) => w.eval_decode_metadata(&Self::tp_input(g), ev),
+            Self::Cp(_) | Self::Owner(_) => unreachable!("only PP stages split the schedule off"),
+        }
+    }
+
+    fn tp_input(g: &GroupStep) -> MinimaxM4AttnTpWorkletInput {
+        MinimaxM4AttnTpWorkletInput {
+            num_tokens: g.num_tokens,
+            shard_tokens: g.shard_tokens,
+            decode_kv_lens: g.decode_kv_lens.clone(),
+            prefill_chunks: g.prefill_chunks.clone(),
+        }
+    }
+
     fn eval(&self, g: &GroupStep, ev: &mut Evaluator) {
         match self {
             Self::Cp(_) => unreachable!("CP evaluates across all ranks"),
-            Self::Tp(w) => w.eval(
-                &MinimaxM4AttnTpWorkletInput {
-                    num_tokens: g.num_tokens,
-                    shard_tokens: g.shard_tokens,
-                    decode_kv_lens: g.decode_kv_lens.clone(),
-                    prefill_chunks: g.prefill_chunks.clone(),
-                },
-                ev,
-            ),
+            Self::Tp(w) => w.eval(&Self::tp_input(g), ev),
             Self::Owner(w) => w.eval(
                 &MinimaxM4AttnOwnerTpWorkletInput {
                     owners: g.owners.clone(),

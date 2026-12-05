@@ -580,9 +580,10 @@ impl CompressedBlockIndexerOp {
         }
     }
 
-    pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
-        self.eval_write(input, ev);
-        self.eval_prefill_search(input, ev);
+    /// The step's decode work and the chosen path: the unfused chain's three
+    /// leaves, the fused/stream leaves, and whether the chain (with its
+    /// paged-logits schedule) runs.
+    fn decode_choice(&self, input: &CompressedBlockIndexerOpInput) -> DecodeChoice {
         let decode = decode_work(input, &self.resolved);
         let w = decode.unwrap_or(DecodeWork::EMPTY);
         let live = decode.is_some();
@@ -636,6 +637,27 @@ impl CompressedBlockIndexerOp {
                 use_chain = false;
             }
         }
+        DecodeChoice { w, logits, block_max, topk, fused_input, chain, selected, use_chain }
+    }
+
+    /// The once-per-step paged-logits schedule (`decode_metadata`) alone, for a
+    /// layer that builds the step's schedule while its other indexer leaves are
+    /// priced under another layer's locations (a later PP stage's first layer).
+    /// `None` when this indexer does not build the schedule.
+    pub fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
+        self.decode_metadata
+            .as_ref()
+            .map(|k| leaf(b, &self.name, "decode_metadata", &**k))
+    }
+
+    /// Fills [`Self::compile_decode_metadata`]'s leaf exactly as [`Self::eval`]
+    /// prices it: only when the step's decode rows take the unfused chain.
+    pub fn eval_decode_metadata(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        let c = self.decode_choice(input);
+        self.push_decode_metadata(c.w, c.use_chain, ev);
+    }
+
+    fn push_decode_metadata(&self, w: DecodeWork, use_chain: bool, ev: &mut Evaluator) {
         if let Some(k) = &self.decode_metadata {
             push_if(
                 ev,
@@ -646,6 +668,14 @@ impl CompressedBlockIndexerOp {
                 use_chain,
             );
         }
+    }
+
+    pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        self.eval_write(input, ev);
+        self.eval_prefill_search(input, ev);
+        let DecodeChoice { w, logits, block_max, topk, fused_input, chain, selected, use_chain } =
+            self.decode_choice(input);
+        self.push_decode_metadata(w, use_chain, ev);
         ev.push(chain[0], || logits.into());
         ev.push(chain[1], || block_max.into());
         ev.push(chain[2], || topk.into());
@@ -702,6 +732,18 @@ fn stored_keys(input: &CompressedBlockIndexerOpInput, ratio: u32) -> u32 {
         .filter(|&&kv| (kv + 1) % ratio == 0)
         .count() as u32;
     prefill + decode
+}
+
+/// One step's decode path (see `CompressedBlockIndexerOp::decode_choice`).
+struct DecodeChoice {
+    w: DecodeWork,
+    logits: DsaPagedMqaLogitsDecodeKernelInput,
+    block_max: CandidateBlockMaxKernelInput,
+    topk: DeepSelectTopkKernelInput,
+    fused_input: FusedBlockIndexerDecodeKernelInput,
+    chain: [LeafMetrics; 3],
+    selected: [LeafMetrics; 2],
+    use_chain: bool,
 }
 
 /// One step's decode coordinates.

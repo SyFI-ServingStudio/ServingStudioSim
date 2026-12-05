@@ -167,6 +167,12 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
     fn broadcasts_prefill_prefix(&self) -> bool {
         self.0.parallel.cp_prefill
     }
+    /// MSA2's forced current page and completed index groups make the
+    /// necessary work non-linear in the KV total, so `model.work` needs each
+    /// decode request's length.
+    fn logs_decode_kv_lens(&self) -> bool {
+        true
+    }
     fn cost_log_manifest(&self) -> CostManifest {
         self.0.cost_log_manifest()
     }
