@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "units": [
+    {
+      "kernel_kind": "fixed_collective",
+      "backend": "nccl",
+      "gpu_name": "NVIDIA B200",
+      "specs": [
+        {
+          "num_gpus": 2,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 16777216
+        },
+        {
+          "num_gpus": 2,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 12582912
+        },
+        {
+          "num_gpus": 4,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 8388608
+        },
+        {
+          "num_gpus": 4,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 6291456
+        },
+        {
+          "num_gpus": 2,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 67108864
+        },
+        {
+          "num_gpus": 2,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 50331648
+        },
+        {
+          "num_gpus": 4,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 33554432
+        },
+        {
+          "num_gpus": 4,
+          "fabric": "nvlink",
+          "operation": "all_to_all",
+          "bytes_per_peer": 25165824
+        }
+      ]
+    }
+  ]
+}

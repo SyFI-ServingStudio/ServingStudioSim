@@ -3256,6 +3256,9 @@ pub fn build_iter_model(
             name,
             bridge,
         )?),
+        sel @ IterArchSel::MinimaxM4Pp { .. } => {
+            Box::new(minimax_m4_pp(sel, gpu, name, bridge)?.whole)
+        }
         sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
             Box::new(ergo_vllm_mxfp4_pp(sel, gpu, name, bridge)?)
         }
@@ -5422,6 +5425,8 @@ pub fn minimax_m4_ep_moe_dspark(
                 draft_tokens,
                 ..
             } => (model, draft_config, *tp_size, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
+            IterArchSel::MinimaxM4Pp { model, max_model_len, max_batch_tokens, .. } =>
+                (model, &None, 1, 1, max_model_len, max_batch_tokens, &0),
             IterArchSel::MinimaxM4CpPrefillEpMoe {
                 model, tp_size, max_model_len, max_batch_tokens, ..
             } => {
@@ -5430,7 +5435,11 @@ pub fn minimax_m4_ep_moe_dspark(
             }
             _ => bail!("{sel:?} is not a MiniMax-M4 arch"),
         };
-    let owner_attention = matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. });
+    let attention_layout = match sel {
+        IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => m4::AttentionLayout::ContextParallel,
+        IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => m4::AttentionLayout::RequestOwned,
+        _ => m4::AttentionLayout::HeadParallel,
+    };
     let (fused_ag_min_rows, fused_rs_min_rows) = match sel {
         IterArchSel::MinimaxM4TpAttnEpMoeDspark {
             fused_ag_min_rows,
@@ -5443,6 +5452,7 @@ pub fn minimax_m4_ep_moe_dspark(
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
         | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
+        | IterArchSel::MinimaxM4Pp { routing, routing_seed, expert_popularity_file, moe_path, .. }
         | IterArchSel::MinimaxM4CpPrefillEpMoe { routing, routing_seed, expert_popularity_file, moe_path, .. } =>
             (routing, routing_seed, expert_popularity_file, moe_path),
         _ => unreachable!("matched above"),
@@ -5490,15 +5500,24 @@ pub fn minimax_m4_ep_moe_dspark(
         draft_nccl_all_reduce: matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
             draft_nccl_all_reduce: true, ..
         }),
-        cp_prefill: matches!(sel, IterArchSel::MinimaxM4CpPrefillEpMoe { .. }),
-        owner_attention,
+        attention_layout,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
         "building MiniMax-M4 TP/DP-attention + EP-MegaMoE + DSpark (often a missing profile.db row)",
     )
 }
-
+pub fn minimax_m4_pp(
+    sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge,
+) -> Result<crate::arch::minimax_m4_ep_moe_dspark::pp::Pipeline> {
+    use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg;
+    let IterArchSel::MinimaxM4Pp { pp_size, model, .. } = sel else {
+        bail!("expected MiniMax-M4 PP");
+    };
+    let cfg = MinimaxM4ModelCfg::from_json(Path::new(&model.model_config))?;
+    let target = minimax_m4_ep_moe_dspark(sel, gpu, name, bridge)?;
+    crate::arch::minimax_m4_ep_moe_dspark::pp::Pipeline::new(target, &cfg, *pp_size)
+}
 
 /// Ordinary PD workers generate one target token per decode step.
 pub fn minimax_m4_target(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge)

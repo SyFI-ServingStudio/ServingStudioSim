@@ -48,6 +48,7 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
 use crate::arch::kv_layout::{
     ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
+pub mod pp;
 mod target;
 pub use target::MinimaxM4TargetModel;
 use crate::worklet::minimax_m4_attn_cp_tp::{collective, MinimaxM4AttnCpTpWorklet, CP_RANKS};
@@ -327,6 +328,16 @@ impl Default for MinimaxM4Backends {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttentionLayout {
+    /// A scheduler group shards its attention heads over one or more ranks.
+    HeadParallel,
+    /// Each request and its full-head attention remain on one rank.
+    RequestOwned,
+    /// Eight ranks split a prefill chunk's rows and replicate its KV.
+    ContextParallel,
+}
+
 #[derive(Clone, Debug)]
 pub struct MinimaxM4Parallel {
     pub tp_size: u16,
@@ -341,10 +352,7 @@ pub struct MinimaxM4Parallel {
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
     pub moe_path: MoePath,
-    /// Request-owned attention (each rank its own requests, KV and indexer)
-    /// with W_q / W_o sharded over the `tp_size` projection group.
-    pub owner_attention: bool,
-    pub cp_prefill: bool,
+    pub attention_layout: AttentionLayout,
     pub draft_nccl_all_reduce: bool,
     pub backends: MinimaxM4Backends,
 }
@@ -378,19 +386,19 @@ impl MinimaxM4Parallel {
     /// Attention DP groups the scheduler fills: one per rank under owner
     /// attention, else one per TP group.
     pub fn attn_owner_groups(&self) -> u16 {
-        if self.cp_prefill { 1 } else if self.owner_attention {
-            self.ep_size()
-        } else {
-            self.dp_size
+        match self.attention_layout {
+            AttentionLayout::ContextParallel => 1,
+            AttentionLayout::RequestOwned => self.ep_size(),
+            AttentionLayout::HeadParallel => self.dp_size,
         }
     }
 
     /// Ranks one request's attention state is placed on.
     pub fn attn_shards(&self) -> u16 {
-        if self.cp_prefill { CP_RANKS as u16 } else if self.owner_attention {
-            1
-        } else {
-            self.tp_size
+        match self.attention_layout {
+            AttentionLayout::ContextParallel => CP_RANKS as u16,
+            AttentionLayout::RequestOwned => 1,
+            AttentionLayout::HeadParallel => self.tp_size,
         }
     }
 
@@ -594,24 +602,17 @@ impl AttnSublayer {
     fn build(
         name: String,
         cfg: &MinimaxM4AttnTpWorkletConfig,
-        owner: bool,
-        cp: bool,
+        layout: AttentionLayout,
         bridge: &PerfApiBridge,
-    ) -> std::result::Result<Self, BuildError> {
-        Ok(if cp {
-            Self::Cp(MinimaxM4AttnCpTpWorklet::build(name, cfg, bridge)?)
-        } else if owner {
-            Self::Owner(MinimaxM4AttnOwnerTpWorklet::build(
-                name,
-                MinimaxM4AttnOwnerTpWorklet::resolve_config(cfg),
-                bridge,
-            )?)
-        } else {
-            Self::Tp(MinimaxM4AttnTpWorklet::build(
-                name,
-                MinimaxM4AttnTpWorklet::resolve_config(cfg),
-                bridge,
-            )?)
+    ) -> Result<Self, BuildError> {
+        Ok(match layout {
+            AttentionLayout::ContextParallel => Self::Cp(MinimaxM4AttnCpTpWorklet::build(name, cfg, bridge)?),
+            AttentionLayout::RequestOwned => Self::Owner(MinimaxM4AttnOwnerTpWorklet::build(
+                name, MinimaxM4AttnOwnerTpWorklet::resolve_config(cfg), bridge,
+            )?),
+            AttentionLayout::HeadParallel => Self::Tp(MinimaxM4AttnTpWorklet::build(
+                name, MinimaxM4AttnTpWorklet::resolve_config(cfg), bridge,
+            )?),
         })
     }
 
@@ -623,18 +624,35 @@ impl AttnSublayer {
         }
     }
 
+    /// The paged-logits schedule leaf alone, under head-parallel attention
+    /// (the PP stage layout); `None` for a sublayer that builds none.
+    fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
+        match self {
+            Self::Tp(w) => w.compile_decode_metadata(b),
+            Self::Cp(_) | Self::Owner(_) => unreachable!("only PP stages split the schedule off"),
+        }
+    }
+
+    fn eval_decode_metadata(&self, g: &GroupStep, ev: &mut Evaluator) {
+        match self {
+            Self::Tp(w) => w.eval_decode_metadata(&Self::tp_input(g), ev),
+            Self::Cp(_) | Self::Owner(_) => unreachable!("only PP stages split the schedule off"),
+        }
+    }
+
+    fn tp_input(g: &GroupStep) -> MinimaxM4AttnTpWorkletInput {
+        MinimaxM4AttnTpWorkletInput {
+            num_tokens: g.num_tokens,
+            shard_tokens: g.shard_tokens,
+            decode_kv_lens: g.decode_kv_lens.clone(),
+            prefill_chunks: g.prefill_chunks.clone(),
+        }
+    }
+
     fn eval(&self, g: &GroupStep, ev: &mut Evaluator) {
         match self {
             Self::Cp(_) => unreachable!("CP evaluates across all ranks"),
-            Self::Tp(w) => w.eval(
-                &MinimaxM4AttnTpWorkletInput {
-                    num_tokens: g.num_tokens,
-                    shard_tokens: g.shard_tokens,
-                    decode_kv_lens: g.decode_kv_lens.clone(),
-                    prefill_chunks: g.prefill_chunks.clone(),
-                },
-                ev,
-            ),
+            Self::Tp(w) => w.eval(&Self::tp_input(g), ev),
             Self::Owner(w) => w.eval(
                 &MinimaxM4AttnOwnerTpWorkletInput {
                     owners: g.owners.clone(),
@@ -687,6 +705,10 @@ pub fn build(
         return Err(fit_failed(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1")));
     }
     let ep = tp * dp;
+    let cp_prefill = parallel.attention_layout == AttentionLayout::ContextParallel;
+    if cp_prefill && (ep != CP_RANKS as u32 || parallel.draft_tokens != 0) {
+        return Err(fit_failed("context-parallel prefill needs eight target-only ranks".to_string()));
+    }
     for (what, v) in [
         ("num_attention_heads", model.num_attention_heads),
         ("intermediate_size", model.intermediate_size),
@@ -713,7 +735,7 @@ pub fn build(
     let g = g.as_str();
     let b = parallel.backends.clone();
     let h = model.hidden_size;
-    let group_budget = if parallel.cp_prefill {
+    let group_budget = if cp_prefill {
         parallel.max_step_rows().div_ceil(dp)
     } else {
         parallel.max_step_rows()
@@ -721,7 +743,7 @@ pub fn build(
     let max_total = group_budget.div_ceil(tp) * tp;
     // A full CP chunk exchanges a balanced group total, even when that total
     // falls between the standard ragged-collective sweep points.
-    let cp_totals: Vec<u32> = parallel.cp_prefill.then_some(max_total).into_iter().collect();
+    let cp_totals: Vec<u32> = cp_prefill.then_some(max_total).into_iter().collect();
     let decode_q_len = parallel.draft_tokens + 1;
 
     // Prologue: BF16 vocab-parallel embedding, then its partial sums
@@ -787,18 +809,17 @@ pub fn build(
     };
     // Layer 0 also builds the step's DeepGEMM paged-logits schedule, which
     // every layer's decode logits then reuse (same compressed-key counts).
-    let owner = parallel.owner_attention;
+    let layout = parallel.attention_layout;
     let layer0_attn = AttnSublayer::build(
         format!("{name}.layer_0.attn"),
         &MinimaxM4AttnTpWorkletConfig {
             paged_metadata: true,
             ..attn_cfg.clone()
         },
-        owner,
-        parallel.cp_prefill,
+        layout,
         bridge,
     )?;
-    let dense_attn = AttnSublayer::build(format!("{name}.dense_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
+    let dense_attn = AttnSublayer::build(format!("{name}.dense_layers.attn"), &attn_cfg, layout, bridge)?;
     let mut dense_config = MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
         gpu_name: g.to_string(),
         tp_size: tp,
@@ -824,10 +845,10 @@ pub fn build(
         dense_config,
         bridge,
     )?;
-    let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
+    let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, layout, bridge)?;
     // Request-owned attention gathers projections across TP ranks, but the
     // expert path receives each owner's local rows before that gather.
-    let ep_rank_budget = if owner { parallel.max_step_rows() } else { max_total / tp };
+    let ep_rank_budget = if layout == AttentionLayout::RequestOwned { parallel.max_step_rows() } else { max_total / tp };
     let moe_mega = (parallel.moe_path == MoePath::MegaMoe)
         .then(|| {
             MinimaxM4MegaMoeEpWorklet::build(
@@ -974,7 +995,7 @@ pub fn build(
     if draft.is_none() {
         kv_layout.parts.retain(|part| part.model != ModelRole::Draft);
     }
-    let prefix_broadcast = parallel.cp_prefill.then(|| atomic(&name, "prefix_broadcast",
+    let prefix_broadcast = cp_prefill.then(|| atomic(&name, "prefix_broadcast",
         collective(g, CP_RANKS, FixedCollectiveOp::Broadcast), FixedCollectiveKernel::build, bridge)).transpose()?;
     let mut out = MinimaxM4Model {
         prefix_broadcast,
@@ -1183,7 +1204,7 @@ impl MinimaxM4Model {
                 self.parallel.draft_tokens, input.draft_tokens
             ));
         }
-        let owner = self.parallel.owner_attention;
+        let owner = self.parallel.attention_layout == AttentionLayout::RequestOwned;
         let expected = usize::from(self.parallel.attn_owner_groups());
         if input.groups.len() != expected {
             return Err(format!(
@@ -1508,8 +1529,7 @@ mod tests {
             fused_ag_min_rows: u32::MAX,
             fused_rs_min_rows: u32::MAX,
             moe_path: MoePath::AgRs,
-            owner_attention: false,
-            cp_prefill: false,
+            attention_layout: AttentionLayout::HeadParallel,
             draft_nccl_all_reduce: false,
             backends: MinimaxM4Backends::default(),
         }
@@ -1534,7 +1554,7 @@ mod tests {
 
     fn build_owner(g: u16) -> MinimaxM4Model {
         build_with(MinimaxM4Parallel {
-            owner_attention: true,
+            attention_layout: AttentionLayout::RequestOwned,
             ..parallel(g, 8 / g)
         })
     }
@@ -1544,7 +1564,7 @@ mod tests {
         use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
         for width in [1, 2, 4, 8] {
             let model = MinimaxM4TargetModel(build_with(MinimaxM4Parallel {
-                draft_tokens: 0, cp_prefill: true,
+                draft_tokens: 0, attention_layout: AttentionLayout::ContextParallel,
                 ..parallel(width, 8 / width)
             }));
             assert_eq!(model.num_attn_dp_groups(), 1);
@@ -1649,6 +1669,42 @@ mod tests {
         let dp = kv_cache_layout(&m, &d, 1);
         dp.check_placement(1).unwrap();
         assert_eq!(dp.parts[0].per_gpu_bytes_per_entry(), 68.0 * 256.0);
+    }
+
+    #[test]
+    fn pp8_owns_all_layers_once_and_rejects_decode() {
+        use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+        let cfg = load_target();
+        let target = build_with(MinimaxM4Parallel {
+            draft_tokens: 0,
+            moe_path: MoePath::MegaMoe,
+            ..parallel(1, 1)
+        });
+        let pp = pp::Pipeline::new(target, &cfg, 8).unwrap();
+        assert_eq!(pp.activation_bytes_per_token(), 43008);
+        assert_eq!(pp.pipeline_kv_shares().unique.per_token_bytes(), 18564);
+        assert_eq!(pp.pipeline_kv_cache_layout().per_token_bytes(), 2457);
+        let chunk = UnifiedArchInput {
+            groups: vec![ArchGroupInput { batch_tokens: 513, prefill_tokens: 513,
+                prefill_chunk_pairs: vec![(65536, 512), (4096, 1)], ..Default::default() }],
+            ..Default::default()
+        };
+        for (index, stage) in pp.stages().iter().enumerate() {
+            let bpt = if index < 4 { 2457 } else { 2184 };
+            assert_eq!(stage.kv_cache_layout().per_token_bytes(), bpt);
+            assert_eq!(stage.gpus_per_replica(), 1);
+            let mut inputs = Vec::new();
+            stage.eval_iter_with_inputs(&chunk, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+            let manifest = stage.cost_log_manifest();
+            assert_eq!(inputs.len(), manifest.slots.len());
+            let text = serde_json::to_string(&manifest).unwrap();
+            assert_eq!(text.contains("embed_lookup"), index == 0);
+            assert_eq!(text.contains("epilogue.lm_head"), index == 7);
+            assert!(!text.contains("reduce_scatter"));
+        }
+        let mut decode = chunk;
+        decode.groups[0].decode_tokens = 1;
+        assert!(pp.whole.check_input(&decode).is_err());
     }
 
     fn spec_input(dp: usize, decodes: u32, kv: u32, prefill: Option<(u32, u32)>) -> SpeculativeArchInput {

@@ -1,6 +1,9 @@
 # Two NVLink nodes, one for CP prefill and one for request-owned target decode.
 # Each 50 GB target-only KV pool fits the g8 budget from the M4 weight estimate
 # (0.9 × 288 GB − 192.7 GB weights − 16 GB workspace).
+# For projection widths 1, 2, 4, 8 the target weights per P GPU are
+# 223.54, 205.90, 197.09, 192.68 GB. Matching whole-GB P KV budgets
+# under the same reserve are 19, 37, 46, 50 GB respectively.
 deployment: pd
 workload:
   trace_files: [trace/diverse_100.csv]

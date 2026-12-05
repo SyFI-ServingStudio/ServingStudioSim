@@ -260,6 +260,7 @@ impl MinimaxM4AttnTpWorklet {
                 k: cfg.hidden_size.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: (cfg.max_total_tokens > 16384).then(|| cfg.max_total_tokens.next_multiple_of(128)),
             }),
             qk_glue: shared_kv_norm_rope_write_config(
                 &gpu,
@@ -311,6 +312,7 @@ impl MinimaxM4AttnTpWorklet {
                 k: o_k.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: (cfg.max_total_tokens > 16384).then(|| cfg.max_total_tokens.next_multiple_of(128)),
             }),
             post_norm: res_norm(),
             raw_cfg: cfg.clone(),
@@ -443,6 +445,16 @@ impl MinimaxM4AttnTpWorklet {
     /// The indexer's view of the step ([`sparse_indexer_input`]).
     pub fn indexer_input(&self, input: &MinimaxM4AttnTpWorkletInput) -> CompressedBlockIndexerOpInput {
         sparse_indexer_input(self.r.raw_cfg.decode_q_len, &input.decode_kv_lens, &input.prefill_chunks)
+    }
+
+    /// The indexer's once-per-step paged-logits schedule alone (see
+    /// [`CompressedBlockIndexerOp::compile_decode_metadata`]).
+    pub fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
+        self.indexer.compile_decode_metadata(b)
+    }
+
+    pub fn eval_decode_metadata(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {
+        self.indexer.eval_decode_metadata(&self.indexer_input(input), ev);
     }
 
     fn eval_attention(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {

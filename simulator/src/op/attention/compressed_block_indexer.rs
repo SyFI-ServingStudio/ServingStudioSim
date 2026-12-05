@@ -580,9 +580,44 @@ impl CompressedBlockIndexerOp {
         }
     }
 
-    pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
-        self.eval_write(input, ev);
-        self.eval_prefill_search(input, ev);
+    /// The once-per-step paged-logits schedule (`decode_metadata`) alone, for a
+    /// layer that builds the step's schedule while its other indexer leaves are
+    /// priced under another layer's locations (a later PP stage's first layer).
+    /// `None` when this indexer does not build the schedule.
+    pub fn compile_decode_metadata(&self, b: &mut CostTreeBuilder) -> Option<CostNode> {
+        self.decode_metadata
+            .as_ref()
+            .map(|k| leaf(b, &self.name, "decode_metadata", &**k))
+    }
+
+    /// Fills [`Self::compile_decode_metadata`]'s leaf exactly as [`Self::eval`]
+    /// prices it: only when the step's decode rows take the unfused chain.
+    pub fn eval_decode_metadata(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        if self.decode_metadata.is_some() {
+            let (w, _, _, use_chain) = self.decode_choice(input);
+            self.push_decode_metadata(w, use_chain, ev);
+        }
+    }
+
+    fn push_decode_metadata(&self, w: DecodeWork, use_chain: bool, ev: &mut Evaluator) {
+        if let Some(k) = &self.decode_metadata {
+            push_if(
+                ev,
+                &**k,
+                PagedMqaLogitsMetadataKernelInput {
+                    batch_size: w.requests,
+                },
+                use_chain,
+            );
+        }
+    }
+
+    /// The step's decode work, the chain leaves, the fused leaf and whether the
+    /// chain (and with it the paged-logits schedule) runs.
+    fn decode_choice(
+        &self,
+        input: &CompressedBlockIndexerOpInput,
+    ) -> (DecodeWork, [LeafMetrics; 3], LeafMetrics, bool) {
         let decode = decode_work(input, &self.resolved);
         let w = decode.unwrap_or(DecodeWork::EMPTY);
         let live = decode.is_some();
@@ -636,16 +671,30 @@ impl CompressedBlockIndexerOp {
                 use_chain = false;
             }
         }
-        if let Some(k) = &self.decode_metadata {
-            push_if(
-                ev,
-                &**k,
-                PagedMqaLogitsMetadataKernelInput {
-                    batch_size: w.requests,
-                },
-                use_chain,
-            );
-        }
+        (w, chain, fused, use_chain)
+    }
+
+    pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        self.eval_write(input, ev);
+        self.eval_prefill_search(input, ev);
+        let (w, chain, fused, use_chain) = self.decode_choice(input);
+        self.push_decode_metadata(w, use_chain, ev);
+        let logits = DsaPagedMqaLogitsDecodeKernelInput {
+            batch_size: w.requests,
+            context_len: w.keys,
+        };
+        let block_max = CandidateBlockMaxKernelInput {
+            num_queries: w.rows,
+            context_len: w.context,
+        };
+        let topk = DeepSelectTopkKernelInput {
+            num_rows: w.rows,
+            row_len: w.blocks,
+        };
+        let fused_input = FusedBlockIndexerDecodeKernelInput {
+            batch_size: w.requests,
+            context_len: w.final_context,
+        };
         ev.push(chain[0], || logits.into());
         ev.push(chain[1], || block_max.into());
         ev.push(chain[2], || topk.into());

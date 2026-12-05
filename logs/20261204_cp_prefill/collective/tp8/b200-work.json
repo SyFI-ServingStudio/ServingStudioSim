@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "units": [
+    {
+      "kernel_kind": "fused_ag_gemm",
+      "backend": "vllm_symm_mem",
+      "gpu_name": "NVIDIA B200",
+      "specs": [
+        {
+          "num_gpus": 8,
+          "m": 32768,
+          "n": 6528,
+          "k": 7168,
+          "dtype": "bf16",
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "m": 32768,
+          "n": 4608,
+          "k": 7168,
+          "dtype": "bf16",
+          "fabric": "nvlink"
+        }
+      ]
+    },
+    {
+      "kernel_kind": "cute_gemm_rs",
+      "backend": "vllm_cutedsl",
+      "gpu_name": "NVIDIA B200",
+      "specs": [
+        {
+          "num_gpus": 8,
+          "m": 32768,
+          "n": 7168,
+          "k": 2304,
+          "dtype": "bf16",
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 8,
+          "m": 32768,
+          "n": 7168,
+          "k": 3072,
+          "dtype": "bf16",
+          "fabric": "nvlink"
+        }
+      ]
+    }
+  ]
+}

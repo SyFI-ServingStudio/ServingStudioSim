@@ -12,7 +12,12 @@ use crate::common::Fabric;
 use crate::op::attention::compressed_block_indexer::CompressedBlockIndexerOp;
 use crate::op::Op;
 use crate::timing::kernels::engine::{Kernel, KernelSpec};
-use crate::timing::kernels::*;
+use crate::timing::kernels::{
+    FixedCollectiveKernel, FixedCollectiveKernelConfig, FixedCollectiveKernelInput, FixedCollectiveOp,
+    MoeEpCollectiveKernelInput, MoeEpReduceScatterKernel, QkNormRopeFp8KvWriteKernel,
+    QkNormRopeFp8KvWriteKernelInput, ResidualRmsNormKernel, ResidualRmsNormKernelInput,
+    RowAllGatherKernel, SingleGemmKernel, SingleGemmKernelInput, SparseSharedKvMqaAttentionKernel,
+};
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
@@ -30,6 +35,7 @@ pub(crate) fn collective(
         num_gpus: ranks as u32,
         operation,
         fabric: Fabric::Nvlink,
+        extra_bytes_per_peer: Vec::new(),
     }
 }
 
@@ -112,12 +118,24 @@ impl MinimaxM4AttnCpTpWorklet {
                 None,
             )
         };
+        // Sparse-attention and index keys share this packed buffer. Even a
+        // power-of-two row count therefore sits between the usual byte-grid
+        // points. Measure the full chunks directly on each rank.
+        let index_bytes = index_key_bytes(cfg.index_head_dim);
+        let mut kv_gather = collective(&cfg.gpu_name, CP_RANKS, FixedCollectiveOp::AllGather);
+        let rank_budget = cfg.max_total_tokens.div_ceil(cfg.tp_size);
+        kv_gather.extra_bytes_per_peer = (6..u32::BITS)
+            .map(|power| 1u32 << power)
+            .take_while(|&rows| rows <= rank_budget)
+            .map(|rows| u64::from(rows) * u64::from(cfg.head_dim)
+                + u64::from(rows / cfg.index_compress_ratio) * u64::from(index_bytes))
+            .collect();
         Ok(Self {
             width,
             q_slice_bytes: r.heads_per_rank * cfg.head_dim,
             o_slice_bytes: r.heads_per_rank * cfg.v_head_dim,
             kv_bytes: cfg.head_dim,
-            index_bytes: index_key_bytes(cfg.index_head_dim),
+            index_bytes,
             ratio: cfg.index_compress_ratio,
             norm: atomic(slot("in_norm"), r.norm.clone(), bridge)?,
             exchange,
@@ -130,7 +148,7 @@ impl MinimaxM4AttnCpTpWorklet {
             )?,
             kv_gather: atomic(
                 slot("new_kv_all_gather"),
-                collective(&cfg.gpu_name, CP_RANKS, FixedCollectiveOp::AllGather),
+                kv_gather,
                 bridge,
             )?,
             attention: atomic(slot("attn_prefill"), r.attn_prefill, bridge)?,

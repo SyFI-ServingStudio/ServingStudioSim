@@ -10,7 +10,7 @@ DRAFT_ATTENTION = {
     "input_norm", "context_kv", "context_kv_store", "qkv_proj", "qk_norm_rope",
     "attention", "o_proj",
 }
-COLLECTIVES = {"row_all_gather", "moe_ep_reduce_scatter", "all_reduce", "all_reduce_fusion"}
+COLLECTIVES = {"fixed_collective", "row_all_gather", "moe_ep_reduce_scatter", "all_reduce", "all_reduce_fusion"}
 
 
 def category(slot):

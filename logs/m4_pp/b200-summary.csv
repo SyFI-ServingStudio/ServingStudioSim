@@ -1,0 +1,15 @@
+layout,mode,tokens,metric,value
+pp8,lone,65536,ttft_seconds,1.2923922341940925
+pp8,lone,131072,ttft_seconds,2.0385548129854723
+pp8,lone,262144,ttft_seconds,3.595775736789219
+pp8,lone,458752,ttft_seconds,6.089101258891635
+pp8,loaded_2,0,tokens_per_second,95535.24010371255
+pp8,loaded_2,65536,tokens_per_second,90831.45295270965
+pp8,loaded_2,131072,tokens_per_second,88201.81865796402
+pp8,loaded_2,262144,tokens_per_second,83314.09595548423
+pp8,loaded_2,458752,tokens_per_second,77179.52891399285
+pp8,loaded_8,0,tokens_per_second,99495.07168910188
+pp8,loaded_8,65536,tokens_per_second,91269.36777343325
+pp8,loaded_8,131072,tokens_per_second,88616.36475668287
+pp8,loaded_8,262144,tokens_per_second,83680.36024135882
+pp8,loaded_8,458752,tokens_per_second,77470.28452582093

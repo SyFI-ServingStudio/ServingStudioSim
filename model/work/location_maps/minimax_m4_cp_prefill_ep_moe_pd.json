@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "mapping_id": "minimax-m4-cp-prefill-ep-moe-pd-v1",
+  "arch_types": [
+    "minimax_m4_cp_prefill_ep_moe"
+  ],
+  "locations": [
+    {
+      "location": "pd.prologue.embed_lookup",
+      "semantics": [
+        "embedding"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.in_norm",
+      "semantics": [
+        "first.input_norm"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.q_proj",
+      "semantics": [
+        "first.q_proj"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.kv_index_proj",
+      "semantics": [
+        "first.kv_proj",
+        "first.index_qk_proj"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.qk_norm_rope_kv_write",
+      "semantics": [
+        "first.q_norm",
+        "first.k_norm",
+        "first.kv_cache_append"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.q_quant",
+      "semantics": [
+        "first.index_q_norm"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.k_compress",
+      "semantics": [
+        "first.index_pool.prefill",
+        "first.pool_query"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.k_compress_decode",
+      "semantics": [
+        "first.index_pool.decode"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.k_store",
+      "semantics": [
+        "first.index_k_norm",
+        "first.index_cache_append"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.logits",
+      "semantics": [
+        "first.indexer.prefill",
+        "first.indexer.decode"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.block_max",
+      "semantics": []
+    },
+    {
+      "location": "pd.layer_0.attn.indexer.block_topk",
+      "semantics": []
+    },
+    {
+      "location": "pd.layer_0.attn.attn_prefill",
+      "semantics": [
+        "first.attn.prefill",
+        "first.attn.decode"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.o_proj",
+      "semantics": [
+        "first.o_proj"
+      ]
+    },
+    {
+      "location": "pd.layer_0.attn.post_norm",
+      "semantics": [
+        "first.post_norm"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.mlp.gate_up",
+      "semantics": [
+        "first.gate_up",
+        "dense.gate_up"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.mlp.silu_and_mul",
+      "semantics": []
+    },
+    {
+      "location": "pd.dense_layers.mlp.down",
+      "semantics": [
+        "first.down",
+        "dense.down"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.in_norm",
+      "semantics": [
+        "dense.input_norm"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.q_proj",
+      "semantics": [
+        "dense.q_proj"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.kv_index_proj",
+      "semantics": [
+        "dense.kv_proj",
+        "dense.index_qk_proj"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.qk_norm_rope_kv_write",
+      "semantics": [
+        "dense.q_norm",
+        "dense.k_norm",
+        "dense.kv_cache_append"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.q_quant",
+      "semantics": [
+        "dense.index_q_norm"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.k_compress",
+      "semantics": [
+        "dense.index_pool.prefill",
+        "dense.pool_query"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.k_compress_decode",
+      "semantics": [
+        "dense.index_pool.decode"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.k_store",
+      "semantics": [
+        "dense.index_k_norm",
+        "dense.index_cache_append"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.logits",
+      "semantics": [
+        "dense.indexer.prefill",
+        "dense.indexer.decode"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.block_max",
+      "semantics": []
+    },
+    {
+      "location": "pd.dense_layers.attn.indexer.block_topk",
+      "semantics": []
+    },
+    {
+      "location": "pd.dense_layers.attn.attn_prefill",
+      "semantics": [
+        "dense.attn.prefill",
+        "dense.attn.decode"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.o_proj",
+      "semantics": [
+        "dense.o_proj"
+      ]
+    },
+    {
+      "location": "pd.dense_layers.attn.post_norm",
+      "semantics": [
+        "dense.post_norm"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.in_norm",
+      "semantics": [
+        "moe.input_norm"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.q_proj",
+      "semantics": [
+        "moe.q_proj"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.kv_index_proj",
+      "semantics": [
+        "moe.kv_proj",
+        "moe.index_qk_proj"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.qk_norm_rope_kv_write",
+      "semantics": [
+        "moe.q_norm",
+        "moe.k_norm",
+        "moe.kv_cache_append"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.q_quant",
+      "semantics": [
+        "moe.index_q_norm"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.k_compress",
+      "semantics": [
+        "moe.index_pool.prefill",
+        "moe.pool_query"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.k_compress_decode",
+      "semantics": [
+        "moe.index_pool.decode"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.k_store",
+      "semantics": [
+        "moe.index_k_norm",
+        "moe.index_cache_append"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.logits",
+      "semantics": [
+        "moe.indexer.prefill",
+        "moe.indexer.decode"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.block_max",
+      "semantics": []
+    },
+    {
+      "location": "pd.moe_layers.attn.indexer.block_topk",
+      "semantics": []
+    },
+    {
+      "location": "pd.moe_layers.attn.attn_prefill",
+      "semantics": [
+        "moe.attn.prefill",
+        "moe.attn.decode"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.o_proj",
+      "semantics": [
+        "moe.o_proj"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.attn.post_norm",
+      "semantics": [
+        "moe.post_norm"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.moe.gate",
+      "semantics": [
+        "moe.router",
+        "moe.router_bias"
+      ]
+    },
+    {
+      "location": "pd.moe_layers.moe.mega_moe",
+      "semantics": [
+        "moe.expert_gate_up",
+        "moe.expert_down",
+        "moe.shared_gate_up",
+        "moe.shared_down"
+      ]
+    },
+    {
+      "location": "pd.epilogue.final_norm",
+      "semantics": [
+        "final_norm"
+      ]
+    },
+    {
+      "location": "pd.epilogue.lm_head",
+      "semantics": [
+        "lm_head"
+      ]
+    },
+    {
+      "location": "pd.epilogue.batch_sharded_all_to_all",
+      "semantics": []
+    },
+    {
+      "location": "pd.epilogue.batch_sharded_sample",
+      "semantics": []
+    },
+    {
+      "location": "pd.epilogue.batch_sharded_gather",
+      "semantics": []
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "cute_gemm_rs": "38fcfd837525aac32b82b650da449ee0f3696a6f2c51bc253032eeb3272fc3ef",
+      "fused_ag_gemm": "af5131896e538ad50bc10dd6192670d80662af9f80efa3a47bc696fd273b8c24"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/tmp/cp-prefill/collective/tp8-base.jtCS"
+  },
+  "output": {
+    "files": {
+      "cute_gemm_rs": "7cbf68047b8d645a55801d91539cb0310d42ff5833df8f69bf376fb55fa4144a",
+      "fused_ag_gemm": "8e81fefb6fab6ff6c2b49a02f0dcc65115435ebb08c20f6269c8a3d0e0fa89f2"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/tmp/cp-prefill/collective/tp8-base.jtCS.merged",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "cute_gemm_rs": "fede582a4c8024b46c5cb3e3da63bb966642b5142ebdbb6b34f25d7a94bac1ea",
+      "fused_ag_gemm": "2414afcb1bf80f8551431ea034891c57a73a5bb3dea46c457ab391b34be6c359"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/logs/20261204_cp_prefill/collective/tp8/b200-db"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 4,
+    "left_rows": 285,
+    "right_rows": 4,
+    "table_count": 2
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 2,
+      "left_rows": 150,
+      "right_rows": 2,
+      "table": "cute_gemm_rs"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 2,
+      "left_rows": 135,
+      "right_rows": 2,
+      "table": "fused_ag_gemm"
+    }
+  ]
+}

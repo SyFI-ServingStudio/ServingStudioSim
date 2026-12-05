@@ -107,13 +107,58 @@ from .registry import load_model
 
 def _floor_label(model, workload, **kwargs):
     """``model.label(workload)`` with routed-expert rows at zero work: the floors
-    take their work from the routed MoE leaves (see the module docstring)."""
+    take their work from the routed MoE leaves (see the module docstring).
+
+    A deployment whose routed MoE leaf also runs the shared expert (DeepGEMM
+    MegaMoE) takes the shared rows' work from that leaf too: its R5 already
+    holds the shared expert's FLOPs and weight reads, so keeping the rows here
+    would count them twice. :func:`_model_for_spec` marks such models.
+    """
     label = model.label(workload, **kwargs)
+    fused = _FUSED_SHARED_ROWS.get(id(model), frozenset())
     label.segments = [
-        replace_dataclass(segment, flops=0.0, bytes=0.0) if segment.routed else segment
+        replace_dataclass(segment, flops=0.0, bytes=0.0)
+        if segment.routed or segment.name in fused
+        else segment
         for segment in label.segments
     ]
     return label
+
+
+#: Shared-expert row names whose work a model's routed MoE leaf carries, by
+#: ``id(model)`` of a model :func:`_model_for_spec` built (and keeps alive).
+_FUSED_SHARED_ROWS: dict[int, frozenset[str]] = {}
+_FUSED_SHARED_MODELS: list = []
+
+#: Arch types whose ``moe_path: mega_moe`` (their default) runs the shared
+#: expert inside the routed ``mega_moe`` leaf.
+_MEGA_MOE_SHARED_ARCHS = frozenset(
+    {
+        "minimax_m4_tp_attn_ep_moe_dspark",
+        "minimax_m4_dp_attn_ep_moe_dspark",
+        "minimax_m4_owner_attn_ep_moe_dspark",
+        "minimax_m4_pp",
+        "minimax_m4_cp_prefill_ep_moe",
+    }
+)
+
+
+def _with_fused_shared_expert(model):
+    """``model`` (a copy) whose MoE stacks' shared-expert rows take their work
+    from the routed leaf (see :func:`_floor_label`)."""
+    from .ffn.moe import MoE
+
+    names = frozenset(
+        f"{stack.tag}.{group.name}"
+        for stack in model.layers
+        if isinstance(stack.ffn, MoE) and stack.ffn.shared_intermediate > 0
+        for group in stack.ffn.matmul_groups()
+        if group.bucket == "shared_expert"
+    )
+    copy = replace_dataclass(model)
+    _FUSED_SHARED_ROWS[id(copy)] = names
+    _FUSED_SHARED_MODELS.append(copy)
+    return copy
 
 
 @cache
@@ -294,6 +339,11 @@ def _dflash2_model(config_path: str, draft_config_path: str, sliding_window: int
     return dflash2.attach(target, draft, kv_dtype_bytes=kv_bytes)
 
 
+@cache
+def _fused_shared_model(config_path: str):
+    return _with_fused_shared_expert(_model(config_path))
+
+
 def _model_for_spec(spec: dict):
     arch_type = spec.get("arch_type")
     if arch_type in _DRAFT_CONFIGS:
@@ -303,6 +353,8 @@ def _model_for_spec(spec: dict):
             spec.get("draft_sliding_window"),
         )
     model = _model(spec["config"])
+    if arch_type in _MEGA_MOE_SHARED_ARCHS and (spec.get("moe_path") or "mega_moe") == "mega_moe":
+        return _fused_shared_model(spec["config"])
     if arch_type in _FP8_KV_CACHE_ARCHS and spec.get("kv_cache_dtype", "fp8") == "fp8":
         model = _with_fp8_kv_cache(model)
     if arch_type in _FP8_INDEX_CACHE_ARCHS and spec.get("indexer_kv_dtype", "fp8") == "fp8":
@@ -341,8 +393,18 @@ def _model_for_spec(spec: dict):
     return model
 
 
+def _runs_speculatively(spec: dict) -> bool:
+    """Whether a pool's runs draft and verify.
+
+    A speculative arch run at ``draft_tokens: 0`` (MiniMax-M4's target-only
+    decode) executes one row per request through the target alone and logs
+    ordinary per-request geometry, so it is labelled as a plain causal LM.
+    """
+    return spec.get("arch_type") in _SPECULATIVE_ARCHS and spec.get("draft_tokens") != 0
+
+
 def _validate_speculative_totals(spec: dict, totals: dict) -> None:
-    if spec.get("arch_type") not in _SPECULATIVE_ARCHS:
+    if not _runs_speculatively(spec):
         if totals.get("speculative_geometry"):
             raise ValueError("speculative geometry requires a speculative architecture")
         return
@@ -382,6 +444,7 @@ def _pool_specs(log_dir: Path) -> dict[str, dict]:
             "draft_sliding_window": arch.get("draft_sliding_window"),
             "kv_cache_dtype": arch.get("kv_cache_dtype", "fp8"),
             "indexer_kv_dtype": arch.get("indexer_kv_dtype", "fp8"),
+            "moe_path": arch.get("moe_path"),
             "config": arch["model_config"],
             # `gpu` is a group-level field (the arch block carries model/tp/fp8).
             "gpu": group["gpu"],
@@ -453,6 +516,7 @@ def _spec_for_level(level_key: str, pool_specs: dict[str, dict]) -> dict:
                 s.get("draft_sliding_window"),
                 s.get("kv_cache_dtype"),
                 s.get("indexer_kv_dtype"),
+                s.get("moe_path"),
             )
             for s in pool_specs.values()
         }
@@ -1597,7 +1661,7 @@ def _compose_locked(
         _validate_speculative_totals(spec, {})
     nonpositive = np.flatnonzero(shapes.occurrences <= 0)
     first_nonpositive = int(nonpositive[0]) if len(nonpositive) else len(shapes)
-    if spec.get("arch_type") in _SPECULATIVE_ARCHS or shapes.carries_speculative_geometry():
+    if _runs_speculatively(spec) or shapes.carries_speculative_geometry():
         # Up to and including the first bad count, so the error a caller
         # sees is the first bad row's, whichever check it fails.
         for row in range(min(first_nonpositive + 1, len(shapes))):

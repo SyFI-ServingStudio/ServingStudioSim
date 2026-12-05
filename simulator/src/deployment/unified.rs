@@ -943,6 +943,7 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
+            IterArchSel::MinimaxM4Pp { .. } => bail!("use MiniMax-M4 PP in the stage pool of a pp deployment"),
             IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => bail!("use the CP prefill architecture in the PD prefill pool"),
             sel @ (IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
                 | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
@@ -955,10 +956,6 @@ impl Deployment for UnifiedDeployment {
             IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
-                ensure!(
-                    *draft_tokens > 0,
-                    "unified: M4 target-only decoding is available through timing-predict"
-                );
                 ensure_speculative(&g.worker, *draft_tokens)?;
                 let model = Arc::new(arch_build::minimax_m4_ep_moe_dspark(
                     &g.arch, &gpu_name, MODEL_NAME, bridge,

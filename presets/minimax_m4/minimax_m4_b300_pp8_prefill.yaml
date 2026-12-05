@@ -1,0 +1,32 @@
+# One B300 node. Stages own [9,9,9,9,8,8,8,8] layers. Stages 1–3
+# each have nine MoE layers and the tightest budget. Their KV grows at
+# 2457 B/token. KV bytes = 0.9 * 288e9 - 16e9 (workspace) - 207041200128.
+deployment: pp
+workload:
+  trace_files: [trace/diverse_100.csv]
+  input_file_format: text-generation-independent
+  arrival_mode: saturated
+  run_to_end: true
+io:
+  log_dir: logs/minimax_m4_b300_pp8_prefill
+pools:
+  stage:
+    groups:
+      - gpu: NVIDIA B300
+        replicas: 1
+        arch:
+          type: minimax_m4_pp
+          fp8: true
+          model_config: model/config/minimax_m4.json
+          pp_size: 8
+          max_batch_tokens: 8192
+        worker:
+          type: pipeline_chunked_prefill
+          external_decode: true
+          attn_gpu_memory_gb: 36.158799872
+          kv_block_tokens: 16
+          max_batch_tokens: 8192
+          microbatch_split: even
+          min_microbatch_tokens: 512
+          pending_order: shortest-prefill-first
+          srpt: true

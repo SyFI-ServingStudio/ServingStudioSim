@@ -1,0 +1,59 @@
+{
+  "mega_moe": {
+    "backend": "deepgemm_sm100",
+    "gpu": "NVIDIA B200",
+    "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-m4moe",
+    "slurm_job": 26948,
+    "ep_size": 1,
+    "experts": 384,
+    "shared_experts": 1,
+    "hidden": 7168,
+    "intermediate": 5120,
+    "top_k": 4,
+    "grid_rows": 55,
+    "max_rows": 8192,
+    "single_8192_row_recheck_ms": 5.274673,
+    "single_8192_row_recheck_run_key": -5962466605050598244,
+    "reference_check_rows_for_recheck": 256
+  },
+  "trtllm": {
+    "backend": "FlashInfer TRT-LLM MXFP4",
+    "gpu": "NVIDIA B200",
+    "slurm_job": 26948,
+    "image": "vibesim-profiler-vllm:7fa5e1bfdafe6111",
+    "flashinfer_version": "0.7.4",
+    "timer": "CUPTI interval union",
+    "warmup": 3,
+    "repetitions": 20,
+    "min_eviction_bytes": 268435456,
+    "shapes": [
+      512,
+      1024,
+      2048,
+      4096,
+      8192
+    ],
+    "reference_samples": "first, middle and last token of each case"
+  },
+  "p2p_intra": {
+    "backend": "nccl",
+    "gpu": "NVIDIA B200",
+    "fabric": "nvlink",
+    "image": "vibesim-profiler-default:1d164b041d4e8891",
+    "slurm_job": 26949,
+    "payload_bytes": 352321536,
+    "time_ms": 0.5348640084266663,
+    "run_key": 6154705244534118907,
+    "min_eviction_bytes_per_rank": 268435456,
+    "check": "destination tensor equals the filled source tensor"
+  },
+  "tests": {
+    "release": "32985502",
+    "test_cpu_python_passed": 6370,
+    "test_cpu_python_skipped": 40,
+    "test_cpu_rust_passed": 2018,
+    "test_cpu_rust_ignored": 11,
+    "test_presets_passed": 9,
+    "test_presets_skipped": 1
+  }
+}

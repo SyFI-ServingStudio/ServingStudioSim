@@ -24,6 +24,9 @@ pub struct FusedAgGemmKernelConfig {
     #[compute_dtype]
     pub dtype: DType,
     pub fabric: Fabric,
+    /// Additional full-chunk row count beyond the standard 16K sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_chunk_rows: Option<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -39,7 +42,7 @@ impl KernelSpec for FusedAgGemmSpec {
 
     const KIND: KernelKind = "fused_ag_gemm";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // 27 points spanning [256..16384]. Brackets the m=2048 -> m=2112 regime
         // transition where torch.ops.symm_mem.fused_all_gather_matmul switches
         // from multimem all-gather + single GEMM to pipelined copy-engine +
@@ -49,6 +52,7 @@ impl KernelSpec for FusedAgGemmSpec {
             Axis::arithmetic(2304, 4096, 256),
             Axis::arithmetic(4096, 8192, 512),
             Axis::arithmetic(8192, 16384, 2048),
+            Axis::values(config.full_chunk_rows.filter(|&rows| rows > 16384)),
         ])])
     }
 
@@ -109,6 +113,7 @@ mod tests {
             k: Dim::lit(8192),
             dtype: DType::Bf16,
             fabric: Fabric::Nvlink,
+            full_chunk_rows: None,
         }
     }
 

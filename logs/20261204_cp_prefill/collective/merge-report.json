@@ -1,0 +1,64 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "moe_ep_reduce_scatter": "0d1839962d86d74f816e65b0eb2d0bd56ed900a451e1c65a4c7c71350b495dbf",
+      "row_all_gather": "2ff50e30a852e5d9f15a11b06d6696ca40344f5853ab091b1ce92d5398cbc518"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/tmp/cp-prefill/collective/base.vhC6zc"
+  },
+  "output": {
+    "files": {
+      "fixed_collective": "7c541eccaa90a1d403f3b69c2ab9ad2f35246c3c236f044caf02ae8d63c87e0d",
+      "moe_ep_reduce_scatter": "bde6cb191133f7771fdc339674229afbae81498b7376c0a3bc83b550eeef5a70",
+      "row_all_gather": "a7d19af009fe49682abd2b91e46339b834fbf27c927c0cd29d6b0c098bb155f2"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/tmp/cp-prefill/collective/base.vhC6zc.merged",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "fixed_collective": "7c541eccaa90a1d403f3b69c2ab9ad2f35246c3c236f044caf02ae8d63c87e0d",
+      "moe_ep_reduce_scatter": "e6aa40bcedb25979ce34ac26a2637b0eab88e8964777043e3a9b4bd2c70d3e03",
+      "row_all_gather": "1137e65c424eae8979b44ed64ccfdb48645a728ca598b95de838170b84ec041d"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/logs/20261204_cp_prefill/collective/db"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 276,
+    "left_rows": 707,
+    "right_rows": 276,
+    "table_count": 3
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 235,
+      "left_rows": 0,
+      "right_rows": 235,
+      "table": "fixed_collective"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 18,
+      "left_rows": 419,
+      "right_rows": 18,
+      "table": "moe_ep_reduce_scatter"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 23,
+      "left_rows": 288,
+      "right_rows": 23,
+      "table": "row_all_gather"
+    }
+  ]
+}
