@@ -36,3 +36,5 @@
 融合 indexer 的 `cooperative_grid` 和 `split_context` 各有 270 个 B200 键，含各 30 个验证点。原始数据提交为 `0ccee48c`，集成数据提交为 `03c37ebb`。模拟器保留分解路径，在相同 decode 形状下比较三种候选。[逐形状实测与精度报告](../../tools/m4-indexer/FINAL.md) · [语义合并报告](merges/m4-indexer-0ccee48c.json)
 
 最终采用 FA4 final-anchor panel8，源码提交为 `5082c403`。H128 的全部 306 行来自 registrar 的 `a6ebe5b1`。集成端重新测量 315 个 H16 点，12 份源码再次逐文件核对。H16 和 H128 的集成数据提交分别为 `b8ac95df` 和 `b9784b55`。两组均以对应的 warp-exp 历史测量为祖先进行核对。[H16 源码摘要](fa4-h16-panel-source.sha256) · [H16 合并](merges/fa4-h16-5082c403.json) · [H128 合并](merges/m4-attn-a6ebe5b1.json)
+
+本次 decode 快照的 H16 Gluon 为 page-mask 源码 `587a389b`（1,503 行，`ec4b5a15`），H128 CuTe 为 `67e3faab`。H128 的宽度 1–3、4–6、7–9 对应 495、504、504 条。集成时从该版本已通过检查的三个原始测量分片折入，数据提交为 `2a3ea189`。对 registrar 随后发布的 `e7167286`，按 B200、后端、头数、宽度逐键复核时长、run key 和异常标记，全部一致。H16 native prefill 的最终快照采用 `01653ec2` 源码与 `52c2faf6` 的 315 条测量。[Registrar 核对](registrar-audit.csv) · [CuTe 宽度 1–3](merges/cute-67e3faab-123.json) · [4–6](merges/cute-67e3faab-456.json) · [7–9](merges/cute-67e3faab-789.json)
