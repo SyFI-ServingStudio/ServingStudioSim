@@ -116,9 +116,13 @@ fn kernel_entry_json(
         },
     });
     if routing_imbalance_gpu_ms != 0.0 {
-        // Above `real` (the balanced R2): the location's share of the scope's
-        // `imbalance_routing`. Absent for a location that has none.
+        // `real` is the balanced R2, so for a routed leaf it is the call under
+        // its forced-balance reference; `routing_imbalance` is the location's
+        // share of the scope's `imbalance_routing` above it, and
+        // `observed_gpu_s` the time the leaf was priced at. Absent for a
+        // location that has none.
         entry["routing_imbalance"] = json!(ms_to_s(routing_imbalance_gpu_ms));
+        entry["observed_gpu_s"] = json!(ms_to_s(kernel_rungs[0] + routing_imbalance_gpu_ms));
     }
     entry
 }
@@ -128,6 +132,7 @@ fn kernel_entry_json(
 pub(super) fn worst_batching_json(
     kernel_locations: &[KernelLocation],
     kernel_rungs_by_location: &[[f64; FOLD_RUNGS]],
+    routing_imbalance_by_location: &[f64],
 ) -> Vec<Value> {
     let mut location_indices: Vec<usize> = (0..kernel_locations.len()).collect();
     location_indices.sort_by(|&left, &right| {
@@ -147,12 +152,18 @@ pub(super) fn worst_batching_json(
         .map(|&location_index| {
             let location = &kernel_locations[location_index];
             let kernel_rungs = &kernel_rungs_by_location[location_index];
-            json!({
+            let mut entry = json!({
                 "name": location.name,
                 "kind": location.kind,
                 "batching_gpu_s": ms_to_s(kernel_rungs[0] - kernel_rungs[1]),
                 "real_gpu_s": ms_to_s(kernel_rungs[0]),
-            })
+            });
+            let routing_imbalance_gpu_ms = routing_imbalance_by_location[location_index];
+            if routing_imbalance_gpu_ms != 0.0 {
+                entry["observed_gpu_s"] =
+                    json!(ms_to_s(kernel_rungs[0] + routing_imbalance_gpu_ms));
+            }
+            entry
         })
         .collect()
 }
@@ -254,4 +265,23 @@ pub(super) fn aggregate_kernel_ladders(
         )?);
     }
     Ok(aggregates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kernel_entry_json;
+
+    /// A routed leaf's `real` stays the balanced reference and gains the time
+    /// it was priced at; any other leaf's entry carries neither field.
+    #[test]
+    fn routed_kernel_entry_reports_observed_time() {
+        let rungs = [3000.0, 3000.0, 2000.0, 1500.0, 1000.0];
+        let routed = kernel_entry_json("moe.mega_moe", "mega_moe", false, &rungs, 500.0);
+        assert_eq!(routed["real"], 3.0);
+        assert_eq!(routed["routing_imbalance"], 0.5);
+        assert_eq!(routed["observed_gpu_s"], 3.5);
+        let plain = kernel_entry_json("attn", "attn", false, &rungs, 0.0);
+        assert!(plain.get("routing_imbalance").is_none());
+        assert!(plain.get("observed_gpu_s").is_none());
+    }
 }

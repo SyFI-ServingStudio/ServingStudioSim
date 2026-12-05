@@ -473,6 +473,7 @@ pub async fn run_optimality(
         "worst_batching_kernels": kernel::worst_batching_json(
             &kernel_locations,
             &kernel_rungs_by_location,
+            &routing_imbalance_by_location,
         ),
         "definitions": definitions(lock_batch_size),
     });
@@ -532,7 +533,11 @@ fn definitions(lock_batch_size: bool) -> Value {
         "sampling": "R0/R1 exact over all rows; R2..R5 folded over 1-in-sample_stride iterations \
                      and anchored to the exact R1 by their sampled ratio",
         "kernel_level": "per manifest location (name); Max siblings + DP replicas pool; \
-                         single-leaf so no idle/imbalance — only batching/kernel/power/hw gaps",
+                         single-leaf so no idle/imbalance — only batching/kernel/power/hw gaps; \
+                         a kernel's real is its balanced (R2) GPU·s, so for a routed leaf that logs \
+                         slot_routing_imbalance_ms it is the call under its forced-balance reference, \
+                         not the time it was priced at: that is observed_gpu_s = real + routing_imbalance, \
+                         present only on such kernels",
         "kernel_ladders": "the analyzer emits complete worker/pool/cluster ladders: R0/R1 reuse \
                            the attributable R2 kernel baseline plus aggregate idle/imbalance; \
                            R2..R6 carry per-location values; R7 is aggregate-only; unlocked parents \
