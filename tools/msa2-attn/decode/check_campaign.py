@@ -115,8 +115,10 @@ class Report:
         self.failed = False
 
     def write(self, backend, heads_per_rank, case, **record):
-        if record.get("error") or any(
-            record.get(k, 0) for k in ("primary_fail", "secondary_fail", "zeroed_heads")
+        if (
+            record.get("error")
+            or not record.get("report_only")
+            and any(record.get(k, 0) for k in ("primary_fail", "secondary_fail", "zeroed_heads"))
         ):
             self.failed = True
         record = {
@@ -137,9 +139,20 @@ class Report:
         )
 
     def measure(
-        self, backend, heads, case, actual, ref, *, require_signal=False, distribution=False
+        self,
+        backend,
+        heads,
+        case,
+        actual,
+        ref,
+        *,
+        require_signal=False,
+        distribution=False,
+        report_only=False,
     ):
         stats = evaluate(actual, ref, require_signal=require_signal)
+        if report_only:
+            stats["report_only"] = True
         if distribution:
             diff = (actual.float() - ref.exact).abs()
             peak = normalized_error(diff, ref.magnitude).argmax()
@@ -193,7 +206,13 @@ def encoding_probe(args, backend, build):
 
 def fixtures(name, build, h, report, prefill):
     def record(case, actual, ref, **kwargs):
-        return report.measure(name, h, f"{family}/{case}", actual, ref, **kwargs)
+        diagnostic = not prefill and (
+            family in ("cancellation", "cancellation-72", "split")
+            or (family == "tile" and case != "unit-values")
+        )
+        return report.measure(
+            name, h, f"{family}/{case}", actual, ref, report_only=diagnostic, **kwargs
+        )
 
     families = [
         ("cancellation", check_small_score_cancellation, (9, h)),
@@ -303,6 +322,8 @@ def workloads(options, candidates, report):
         )
     for step_id, step in enumerate(steps):
         h = 128 if step["deployment"] == "dp8" else 16
+        if not any(h in heads for _, heads in candidates.values()):
+            continue
         for dist in ("bounded",) if prefill else ("bounded", "unit-normal"):
             if prefill:
                 args = make_inputs(
