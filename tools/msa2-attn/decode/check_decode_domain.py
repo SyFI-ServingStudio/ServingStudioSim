@@ -94,8 +94,16 @@ def run(build, heads, seed, record):
             graph.replay()
             record(f"strided-graph/{rows}/7-pages", args)
 
-    args = make_inputs(9, 8193, heads, 256, 192, 16, 128, 9)
-    q, kv, blocks, tables, _, pos, _ = args
+    for rows in (9, 36, 1152):
+        signed_cancellation(build, heads, rows, record)
+
+
+def signed_cancellation(build, heads, rows, record):
+    # Reuse request zero so every query sees the same exact signed witness.
+    # At H128 these three sizes exercise the small, split and persistent paths.
+    args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, 9)
+    q, kv, blocks, tables, req, pos, out = args
+    req.zero_()
     blocks[:] = torch.arange(128, device=q.device)
     pos.fill_(2047)
     q.zero_()
@@ -107,8 +115,10 @@ def run(build, heads, seed, record):
     values[:, 0] = torch.where(odd, 2.0**-9, 0.0)
     values[:, 64:] = torch.where(odd, 1.0, -1.0)[:, None]
     kv.view(torch.uint8)[physical] = values.to(kv.dtype).view(torch.uint8)
+    out.fill_(float("nan"))
     build(args, 16)()
-    record("alternating-signed-2048", args, True)
+    case = "alternating-signed-2048"
+    record(case if rows == 9 else f"{case}/rows={rows}", args, True)
 
 
 def main():
@@ -135,8 +145,13 @@ def main():
                     report_only=diagnostic,
                     **stats,
                 )
-                if case == "alternating-signed-2048":
-                    entry.update(output=out[0, 0, 0].item(), reference=ref.exact[0, 0, 0].item())
+                if case.startswith("alternating-signed-2048"):
+                    entry.update(
+                        output=out[0, 0, 0].item(),
+                        reference=ref.exact[0, 0, 0].item(),
+                        magnitude=ref.magnitude[0, 0, 0].item(),
+                        all_zero_heads=int((out == 0).all(dim=-1).sum()),
+                    )
                 result.write(json.dumps(entry) + "\n")
                 if not diagnostic and any(
                     stats[key] for key in ("primary_fail", "secondary_fail", "zeroed_heads")
