@@ -1,3 +1,5 @@
+The resumed B200 study and its data are in [RESULTS.md](RESULTS.md). The original handoff below records the state before resumption.
+
 # Random 4 KiB read-only floor — stopped before GPU smoke
 
 **Question remains open.** The published 1.35–1.4× page/flat ratio was a measured comparator, not a hardware lower bound. The earlier attention study (`../FINAL.md`, `../ladder3.log`) gathered the per-query selections including repeated pages across nine query positions; it did not measure a kernel that reads every *unique* 4 KiB page exactly once. The existing flat B200 library reports a 7.58 TB/s fitted sustained read-only slope with a roughly 2.5 µs intercept; it does not prove 7.3 TB/s for random, distinct 4 KiB pages. This study has **no GPU timings yet**.
