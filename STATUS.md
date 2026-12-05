@@ -1,15 +1,7 @@
-# MiniMax-M4 integration
-
-2026-12-04 20:31 PT. Complete. See FINAL.md for all 26 B200 iterations, the five-way attention selections, modelled communication, and exact source cutoffs. The release build and CPU gate passed (6,357 Python, 2,008 Rust). B200 has 29 unmeasured MNNVL keys for owner g4 and 2,520 supplemental attention keys. All 25,817 B300 work keys are unique. Both work sets reproduce byte for byte.
-
-2026-12-04 20:24 PT. The integrator has merged all 540 fused indexer rows, the final-anchor FA4 measurements for H16 and H128 (621 rows), all 315 centered native H16 prefill rows, and the 1,503-row H16 page-mask Gluon release. The remaining default-grid gap is 29 TP4 MNNVL measurements. H128 CuTe is refreshing in the registrar; the first 495 rows passed its image check.
-
-2026-12-04 20:09 PT. On all four layouts, the full five-candidate prefill and five-candidate decode sets are now priced. All 1,287 TileLang rows and all 315 remeasured H16 FA4 rows match their source run keys. All four ag_rs configurations also run. Fused indexer canonical measurement and the 76 remaining H128 FA4 replay rows are running in the shared pool.
-
-2026-12-04 19:57 PT. All four layouts have run through timing-predict and Analyzer. Owner g4 target-only decode is 17.72 ms for 16 requests. With measured TP4 NCCL draft reductions, g4 verification is 36.00 ms for the 16-request case. The 29 MNNVL measurements remain queued. The H16 guarded prefill release is merged. Its new FA4 counterpart is being remeasured on H16 before the final comparison.
-
-2026-12-04 19:30 PT. The complete H16 FA4 grid (315 B200 rows) passed its FP32 checks and is in the integration DB. The normal timing-predict launcher and Analyzer now cover 15 iterations across TP8, DP8 and owner g8, including target-only decode at 16.13, 18.92 and 17.37 ms for 16 requests at 128 Ki tokens. The combined CPU gate passed 6354 Python and 2008 Rust tests. TileLang and owner g4 fills continue through the shared pool.
-
-2026-12-04 19:23 PT. The merged tree prices DSpark verification, mixed batches and prefill on TP8, DP8 and owner g8. Owner g4 still needs single-GPU draft/GEMM data and 29 small-message MNNVL all-reduces. The latter are queued through run8. A measured four-rank NCCL implementation is available as an explicit comparison. The first single-GPU pool pass filled the target-only compression grid. The CPU gate and the remaining fills are running.
-
-The combined profile DB includes 55 patched MegaMoE rows, 93 owner communication rows and 272 owner GEMM rows. Three communication keys were repeat measurements. Both measurements and both run keys are recorded in tools/m4/parallel_comm_repeats.json. All published semantic merges report zero unresolved conflicts.
+# M4 CP prefill
+- 22:10 PT. The normal L7 simulator with an isolated functional-test collective fixture completed the four-request mixed session trace. D handled 64/1024 rows locally; P used five chunks, one prefix broadcast, two one-owner handoffs (380190720 and 608305152 bytes). Fixture runtimes are excluded. The same trace is queued for the measured DB.
+- 22:03 PT. All 436 new B200 single-GPU rows passed exact output checks and merged with zero conflicts (1c862395). Remaining 265 distinct B200 cache misses are all queued on run8. Official B300 PD export and KV report succeeded; full B300 work contains 8925 missing specs in 44 units.
+- 21:58 PT. Verified p2p_inter source: B200 uses the simulator’s inter-node latency table; B300 uses its 44 GB/s model. Materialized both analytical curves on CPU with explicit provenance. PD now uses the receiver’s own curve with no override.
+- 21:55 PT. CPU gate green (6362 Python and 2014 Rust), public preset gate green (9). B200 TP8 8K-chunk full-target TTFT = 1.195/2.532/5.676/11.573 s at 64/128/256/448 Ki tokens. Adding matched two-request saturated cases to fit all target-only B300 KV budgets, alongside the eight-request sensitivity.
+- 21:51 PT. P and PD implementation merged. All four projection widths compile and the TP8 B200 8K baseline runs offline. Run1 validated 96 new FP8 GEMMs, 68 activations and 16 copy shapes. Resuming remaining shards after a transient pool utilization check. Run8 has 276 collective rows queued; Slurm currently estimates 23:32 PT.
+- 21:37 PT. Integrated minimax-m4 at c9fdf545 (the branch advanced between inspection and fast-forward). Preserved the prior checkout database under tmp/cp-prefill. Implementing eight-way CP, exact fixed-count byte collectives, and PD chunking/routing.
