@@ -30,3 +30,5 @@
 集成补测还包括 owner g4 的 136 个 FP8 DeepGEMM、204 个 BF16 F.linear、136 个 SiLU-and-mul、16 个字节搬运以及 384 个草稿 FA4 attention 测点。FP8 runner 使用 `vibesim-profiler-default:1d164b041d4e8891`，BF16 GEMM、激活与搬运使用 `vibesim-profiler-vllm:7fa5e1bfdafe6111`。FP8 oracle 在转换比例因子的布局前保存比例，按元素反量化采样行列，并在完整 K 上做 FP32 点积。BF16 使用原始权重和激活做 FP32 点积。搬运核逐字节检查所有输出。激活和草稿 attention 使用已有 FP32 检查。早期仅计时的 GEMM 和搬运行留在临时库，发布的行全部来自执行检查后的测量。[补测 oracle 与冷缓存设置](integrator-oracles.patch)
 
 集成端针对 FA4 warp-exp replay 源码 `9964e792` 重测了全部 315 个 H16 prefill 形状。容器中的 12 份输入文件与该 Git 快照逐字节一致。合并时先将每个旧测量与集成祖先 `76731d19` 核对，再发布新行，数据提交为 `944ee5a3`。[源码摘要](fa4-h16-source.sha256) · [合并报告](merges/fa4-h16-9964e792.json)
+
+融合与分解 MoE 的 [55 点原始对照](mega-moe-comparison.csv) 随分支保存。集成测得的 1,287 个 TileLang 稀疏注意力行覆盖 H16/H128 prefill 和宽度 1、9 的 decode。所有行均按计时与 run key 核对。[逐类核对](integration-measurements.csv) · [并行 lane 与 MegaMoE 的 420 行核对](source-audit.json)

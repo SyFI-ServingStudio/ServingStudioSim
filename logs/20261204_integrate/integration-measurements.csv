@@ -1,0 +1,9 @@
+source_db,kind,backend,rows,matching_measurements
+db-one,flashinfer_attn_rect,vllm_fa4_split32,384,384
+db-one,silu_and_mul,vllm_cuda,136,136
+db-one,compress_state_prefill,tilelang,55,55
+db-checked,single_gemm,deepgemm,136,136
+db-checked,single_gemm,torch_linear_vllm,204,204
+db-checked,elementwise,triton_vllm,16,16
+db-attention,sparse_shared_kv_mqa_attention,tilelang,1287,1287
+db-fa4-9964e792,sparse_shared_kv_mqa_attention,fa4_paged_prefill,315,315
