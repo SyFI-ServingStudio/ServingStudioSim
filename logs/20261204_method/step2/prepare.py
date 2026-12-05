@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 import numpy as np
 import yaml
+sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'tools/m4-pricing'))
+from m4_pricing import routed
 
 D = Path(__file__).resolve().parent
 REPO = D.parents[2]
@@ -61,7 +63,7 @@ def presets(traces):
                     cfg['io']=dict(log_dir=str(D/'runs'/trace/f'{layout}_{cohort}_k{k}_c{{conc}}'),cost_log_mode='stride',cost_log_stride_iterations=71,
                         log_output_token_times=True,kv_log_stride=1024,log_stage_transitions=False)
                     group=cfg['pools']['main']['groups'][0]
-                    group['arch'].update(draft_tokens=k,moe_path='mega_moe')
+                    routed(group['arch']).update(draft_tokens=k,moe_path='mega_moe')
                     worker=group['worker']
                     worker.update(attn_gpu_memory_gb=gb,dram_tier_gb=150,dram_tier_gb_per_s=50,dram_tier_writes='hbm-evictions-exclusive',
                         ssd_tier_gb=2000,ssd_tier_gb_per_s=10,ssd_tier_writes='dram-evictions',kv_admission_policy='full-footprint')

@@ -5,6 +5,7 @@ D=$PWD/logs/20261204_method/step2
 label=$1
 shift
 cd "$D/runtime"
+export VIBESIM_PROFILE_DB=$(python3 -c "import sys;sys.path.insert(0,'$D/../../../tools/m4-pricing');from m4_pricing import profile_db;print(profile_db('$D/runtime'))")
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=1 SERVINGSTUDIO_NO_GPU=1
 # A single cross-wave lock enforces the job-wide simulation limit even on retries.
 exec 9>"$D/slots.lock"
