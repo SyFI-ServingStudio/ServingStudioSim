@@ -1,0 +1,42 @@
+"""CPU semantic checks for the block-selected, value-suffix MQA profiler."""
+
+import pytest
+import torch
+
+from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
+
+
+def test_reference_maps_logical_pages_and_drops_rotary_values():
+    # Page 0 -> physical 1, page 1 -> physical 0. Uniform logits (zero q)
+    # should average the *three* visible tokens, ignoring the future token in
+    # the partial final page and a -1 slot in the middle of the selection.
+    q = torch.zeros(1, 2, 4).to(torch.float8_e4m3fn)
+    kv = torch.tensor([[7, 7, 3, 2], [7, 7, 64, 64], [7, 7, 1, 4], [7, 7, 2, 6]]).to(
+        torch.float8_e4m3fn
+    )
+    blocks = torch.tensor([[1, -1, 0]], dtype=torch.int32)
+    table = torch.tensor([[1, 0]], dtype=torch.int32)
+    out = torch.empty(1, 2, 2, dtype=torch.bfloat16)
+    args = (q, kv, blocks, table, torch.tensor([0]), torch.tensor([2]), out)
+    torch.testing.assert_close(reference(args, 2, 0), torch.tensor([[2, 4], [2, 4]]).bfloat16())
+    blocks.fill_(-1)
+    assert reference(args, 2, 0).count_nonzero() == 0
+
+
+@pytest.mark.parametrize("group", [0, 1, 9])
+def test_fixture_has_unique_selected_blocks_and_no_future_physical_pages(group):
+    q, kv, blocks, table, request, pos, _ = make_inputs(13, 85, 4, 16, 8, 4, 6, group, device="cpu")
+    assert q.dtype == kv.dtype == torch.float8_e4m3fn
+    for i, row in enumerate(blocks):
+        valid = row[row >= 0]
+        assert valid.unique().numel() == valid.numel()
+        assert valid.min() == 0 and valid.max() == pos[i] // 4
+        assert (table[request[i], valid.long()] < kv.shape[0] // 4).all()
+
+
+def test_fp8_correctness_guard_checks_each_head_not_only_global_error():
+    ref = torch.ones(3, 16, 192, dtype=torch.bfloat16)
+    actual = ref.clone()
+    actual[0, 3].zero_()
+    with pytest.raises(AssertionError):
+        check_output(actual, ref)

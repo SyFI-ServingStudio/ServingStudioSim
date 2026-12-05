@@ -90,6 +90,12 @@ for backend, summary, url in (
         None,
     ),
     (
+        "sm100_paged_umma",
+        "Whole-page TMA and native unscaled FP8 UMMA. At 16 heads, selected tokens form the M "
+        "dimension; at 128, two softmax warpgroups alternate score tiles with P in TMEM.",
+        None,
+    ),
+    (
         "trtllm_selected_pages",
         "Remap each query into a paged virtual sequence, run TRTLLM-Gen with aliased K/V, "
         "and write the compact nonrotary suffix. All three launches count.",

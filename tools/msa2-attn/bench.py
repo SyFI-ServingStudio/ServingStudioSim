@@ -15,7 +15,15 @@ def run(r, c, h, group, backends):
     idx = sorted({0, r // 2, r - 1})
     expected = torch.stack([reference(args, 16, row) for row in idx])
     for backend in backends:
-        if backend == "floor":
+        if backend == "context":
+            from context_compare import make_launch
+
+            launch = make_launch(args, 16)
+        elif backend == "vendor":
+            from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
+
+            launch = make_launch(args, 16)
+        elif backend == "floor":
             launch = make_floor(args, 16)
         elif backend == "tilelang":
             from profiling.runners.attention.sparse_shared_kv_tilelang import compile_kernel
@@ -24,12 +32,52 @@ def run(r, c, h, group, backends):
 
             def launch():
                 return kernel(*args)
+        elif backend.startswith("fast"):
+            from candidates.fixed_scale import make_launch
+
+            opt = backend.split("-")
+            launch = make_launch(
+                args,
+                16,
+                fragment=int(opt[1]),
+                headtile=int(opt[2]) if len(opt) > 2 else h,
+                emu="emu" in opt,
+            )
+        elif backend.startswith("persist"):
+            from candidates.persistent import make_launch
+
+            opt = list(map(int, backend.split("-")[1:]))
+            launch = make_launch(
+                args, 16, mode=opt[0], waves=opt[1], headtile=opt[2] if len(opt) > 2 else None
+            )
+        elif backend.startswith("ping"):
+            from profiling.runners.attention.sparse_shared_kv_ping import make_launch
+
+            opt = backend.split("-")
+            launch = make_launch(
+                args,
+                16,
+                headtile=int(opt[1]) if len(opt) > 1 else h,
+                emu="emu" in opt,
+                natural="nat" in opt,
+                normal="norm" in opt,
+            )
+        elif backend.startswith("ws"):
+            from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
+
+            opt = backend.split("-")
+            kw = (
+                dict(zip(("swiz", "width", "bn", "stages", "lookup", "soft"), map(int, opt[1:])))
+                if len(opt) > 1
+                else {}
+            )
+            launch = make_launch(args, 16, perpage=backend.startswith("wsp"), **kw)
         elif backend.startswith("swap"):
-            from profiling.runners.attention.sparse_shared_kv_swap import make_launch
+            from candidates.swap_sync import make_launch
 
             launch = make_launch(args, 16, spec=backend == "swap")
         elif backend == "gluon":
-            from profiling.runners.attention.sparse_shared_kv_gluon import make_launch
+            from candidates.gluon_sync import make_launch
 
             launch = make_launch(args, 16)
         elif backend == "umma":

@@ -11,18 +11,19 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language._layouts import (
     BlockedLayout,
-    SliceLayout,
     NVMMASharedLayout,
+    SliceLayout,
 )
 from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
     allocate_tensor_memory,
-    get_tmem_reg_layout,
     tcgen05_mma,
+    tma,
 )
-from triton.experimental.gluon.language.nvidia.blackwell import tma
 from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared, mbarrier
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+
+from profiling.runners.attention.sparse_shared_kv_layout import get_tmem_reg_layout
 
 
 @gluon.jit

@@ -60,6 +60,15 @@ def _profile(
             from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 
             launch = make_launch(args, block_size)
+        elif backend == "sm100_paged_umma":
+            if num_q_heads == 16:
+                from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
+
+                launch = make_launch(args, block_size, perpage=True, width=qk_dim)
+            else:
+                from profiling.runners.attention.sparse_shared_kv_ping import make_launch
+
+                launch = make_launch(args, block_size, normal=True)
         elif backend == "trtllm_selected_pages":
             from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
 
@@ -120,6 +129,10 @@ def profile_split_decode(**kwargs):
 
 def profile_trtllm_selected_pages(**kwargs):
     return _profile("trtllm_selected_pages", **kwargs)
+
+
+def profile_sm100_paged_umma(**kwargs):
+    return _profile("sm100_paged_umma", **kwargs)
 
 
 def profile_cute_paged_decode(**kwargs):
