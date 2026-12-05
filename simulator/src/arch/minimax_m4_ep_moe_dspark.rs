@@ -1720,6 +1720,23 @@ mod tests {
     }
 
     #[test]
+    fn mega_moe_grid_covers_the_expert_input_rank() {
+        for ep in [16, 32, 64] {
+            for (tp, owner) in [(8, true), (4, true), (8, false)] {
+                let p = MinimaxM4Parallel {
+                    owner_attention: owner,
+                    moe_path: MoePath::MegaMoe,
+                    ..parallel(tp, ep / tp)
+                };
+                let expected = if owner { 8192 } else { 8192 / u32::from(tp) };
+                let manifest = build_with(p).cost_tree().manifest();
+                let expert = manifest.slots.iter().find(|slot| slot.kind == "mega_moe").unwrap();
+                assert_eq!(expert.kernel_config["max_tokens_per_rank"], expected);
+            }
+        }
+    }
+
+    #[test]
     fn owner_attention_has_one_kv_owner_per_rank_and_evaluates_every_slot() {
         for g in [8u16, 4] {
             let model = build_owner(g);
