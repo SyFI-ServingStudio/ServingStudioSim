@@ -9,6 +9,7 @@ def write(name,rows):
     with tempfile.NamedTemporaryFile(mode='w',dir=D,delete=False) as f:
         w=csv.DictWriter(f,fieldnames=list(dict.fromkeys(k for r in rows for k in r)),lineterminator='\n')
         w.writeheader();w.writerows(rows)
+    os.chmod(f.name,0o664)
     os.replace(f.name,D/name)
 
 def summarize(family="corrected", export=True, common=None):

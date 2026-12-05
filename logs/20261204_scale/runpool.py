@@ -2,7 +2,7 @@
 import csv, fcntl, json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from admission import can_start,processes
+from admission import can_start,processes,snapshot
 from prepare import D,R,make,grid,budget,TPL
 sys.path.insert(0,str(R))
 from launcher.exec import _build_subprocess_env
@@ -19,7 +19,8 @@ def _run_one(task):
     if (run/'success').exists(): return
     # A scheduler can restart while its detached simulator finishes. Adopt the
     # original child and its manifest, or retry in a clean own raw directory.
-    while any(path==preset for _,path,_ in processes()[0]):time.sleep(3)
+    if (run/'stdout.log').exists() and (run/'stdout.log').stat().st_size:
+        while any(path==preset for _,path,_ in processes()[0]):time.sleep(3)
     summary=run/'summary.json'
     if summary.exists() and (run/'stdout.log').exists() and 'INFO run complete' in (run/'stdout.log').read_text(errors='replace')[-1300:]:
         result=json.loads(summary.read_text())

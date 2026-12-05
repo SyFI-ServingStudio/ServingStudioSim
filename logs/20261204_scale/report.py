@@ -13,6 +13,7 @@ def main():
     best=max((r for r in cross if ax(r) and r['ep']>8),key=lambda r:r['out_tok_s_gpu'])
     base=next(r for r in cross if ax(r) and r['ep']==8)
     ratio=best['out_tok_s_gpu']/1589
+    permitted=max((r for r in cross if r['trace']=='agentx' and r['k']==8 and 'best_ge100_output' in r),key=lambda r:r['best_ge100_output'])
     lines=['# MiniMax-M4 在 GB300 NVL72 上的解码前沿','']
     def add(v=''):lines.append(v)
     if not (D/'campaign.closed').exists():add('> 扫描进行中。本快照只含已完成且通过对应检查的坐标，交点会随补点更新。');add()
@@ -21,6 +22,7 @@ def main():
         for row in rows:add('| '+' | '.join(map(str,row))+' |')
         add()
     add(f"完整 AgentX、DSpark k8、每用户 100 tok/s 时，已取得插值交点的布局中以 **EP{best['ep']} {label(best['layout'])}** 的输出吞吐最高，估计为 **{f(best['out_tok_s_gpu'])} 输出 tok/s/GPU**，含缓存输入的总吞吐为 {f(best['logical_tok_s_gpu'],0)} tok/s/GPU，D 端成本为 {f(best['usd_1k_req'],3)} 美元/千请求。对应单节点 EP8 owner g8 的同速插值为 {f(base['out_tok_s_gpu'])}，扩展后为其 {f(best['out_tok_s_gpu']/base['out_tok_s_gpu'],2)} 倍。相对 M4 技术报告图 1 的 1,589 个解码 tok/s/chip，这个 **ESTIMATED** 交点为 {f(ratio,2)} 倍。")
+    add();add(f"若部署要求是**每用户至少 100 tok/s**，当前通过核查的实际负载点中，EP{permitted['ep']} {label(permitted['layout'])} 在 c{permitted['best_ge100_c']} 达到 **{f(permitted['best_ge100_output'])} 输出 tok/s/GPU**，用户速度 {f(permitted['best_ge100_user'])}，逻辑总率 {f(permitted['best_ge100_total'],0)} tok/s/GPU，成本 {f(permitted['best_ge100_usd_1k_req'],3)} 美元/千请求。非支配前沿可能在速度仍大于 100 时到达最高吞吐，增大并发后两个指标会同时下降。因此单列等速插值与满足服务门槛的观测点。")
     add();add('所有宽 EP 结果都是 CPU 事件仿真，采用八卡 B200 核计时和 B300 预设的显存。每个 EP 组均在单一 NVL72 域内。报告图 1 给出 Ascend 950DT 的解码吞吐，脚注将 NVIDIA 对照归于 InferenceX；§3.3.3 的 EP16 是 AFD 的 FFN 分组。论文没有给出足以重建图 1 全部负载、分位数和执行配置的细节。这里将输出率和 1,589 并列，逻辑总率另列。比较的证据限于各自的运行条件。[论文图 1 与 §3.3](../../../wt-minimax-m4/tmp/m4.pdf) · [离线交互图](charts.html) · [全部坐标](points.csv)')
     add();add('## 在每用户 100 tok/s 处比较');add()
     for trace,desc in [('agentx','AgentX'),('v31','TraceLab v3.1')]:
@@ -33,14 +35,25 @@ def main():
             bound=f"{r['c_fast']}–{r['c_slow']}" if r['reach']=='bracket' else ('门槛以上' if r['reach']=='all_frontier_above_100' else '未达到')
             rows.append([r['status']+(' · 外推' if 'EXTRAPOLATED' in (r.get('coverage_fast'),r.get('coverage_slow')) else ''),f"EP{r['ep']} {label(r['layout'])}",bound,f(r.get('out_tok_s_gpu')),f(r.get('logical_tok_s_gpu'),0),f(r.get('req_s_gpu'),3),f(r.get('usd_1k_req'),3),fallback])
         table(['证据','布局','并发区间','输出 tok/s/GPU','总 tok/s/GPU','req/s/GPU','美元/千请求','≥100 观测：输出 / 总 @ 用户速度'],rows)
+    if (D/'load_at100.csv').exists():
+        load={(r['trace'],r['layout'],int(r['ep']),int(r['k'])):r for r in read('load_at100.csv')}
+        fallback=[]
+        for r in cross:
+            if r['trace']!='agentx' or r['k']!=8 or r['reach']=='bracket':continue
+            m=load.get((r['trace'],r['layout'],r['ep'],r['k']))
+            if m:fallback.append(['ESTIMATED',r['ep'],label(r['layout']),f"{m['c_fast']}–{m['c_slow']}",f(m['out_tok_s_gpu']),f(m['logical_tok_s_gpu'],0),f(m['usd_1k_req'],3)])
+        if fallback:
+            add('有些布局在更高并发下跨过 100，但跨过门槛后吞吐也下降。下表另以相邻的实跑并发插值，给出这些布局恰好 100 时可能观察到的运行点。满足门槛的最优值仍见上表。');add()
+            table(['证据','EP','AgentX k8 布局','并发区间','输出 tok/s/GPU','总 tok/s/GPU','美元/千请求'],fallback)
+            add('[两种负载和两种深度的按并发穿越值](load_at100.csv)');add()
     add('单节点 691.5 输出 tok/s/GPU 是 AgentX owner g8 c64、88.9 tok/s/user 处的结果。将它直接用于 100 tok/s/user 的比较会高估单节点基线。上述同速 EP8 交点位于 c24 和 c32 之间。[插值两端与权重](at100.csv) · [非支配前沿](frontiers.csv)');add()
     add('## 每卡显存和活动请求数');add()
     cap=read('capacity.csv');rr=[]
     for z in [r for r in cap if r['seq_len']=='262144']:
         group=[r for r in cap if r['ep']==z['ep'] and r['layout']==z['layout']]
         counts=' / '.join(r['active_with_draft'] for r in group)
-        rr.append([z['status'],f"EP{z['ep']} {label(z['layout'])}",f(z['weights_GB'],2),f(z['draft_GB'],2),f(z['target_KV_GB'],2),z['pools'],counts])
-    table(['证据','布局','目标+草稿权重 GB/卡','草稿 KV GB/卡','目标 KV GB/卡','独立目标池','全组可驻留请求，128/256/512/1024 Ki token'],rr)
+        rr.append([z['status'],f"EP{z['ep']} {label(z['layout'])}",f(z['weights_GB'],2),f(z['draft_GB'],2),f(z['target_KV_GB'],2),f(z['target_tokens_per_pool'],0),z['pools'],counts])
+    table(['证据','布局','目标+草稿权重 GB/卡','草稿 KV GB/卡','目标 KV GB/卡','每池目标 token','独立目标池','全组可驻留请求，128/256/512/1024 Ki token'],rr)
     add('容量表采用各布局的固定预算；若单个扫描点为满足峰值而增配草稿，逐点 CSV 的 target_KV_GB 与 draft_slots_per_group 记录实际预算。复制 KV 的 TP8 每八卡共用一个逻辑请求池，owner 则每卡各有一个池，因而二者权重相同仍可出现不同的排队和吞吐。容量数字采用十进制 GB，序列长度采用 1 Ki = 1,024 token。');add()
     add('## 权重读取、活动 batch 和通信');add()
     add('下表固定每张卡平均供应八个请求。单节点使用 Step 2 的 c64，宽 EP 按卡数等比例增加总并发。每步数据均为完整 AgentX、owner g8、k8 的纯解码步均值，单位为 ms。');add()

@@ -36,5 +36,10 @@ def add_grid(add,table,f):
         types=Counter()
         for r in s:types.update(json.loads(r['extrapolated_kind_steps']))
         add(f'**其他核的外推。** 正式解码样本中有 {sum(int(r["offgrid_steps"]) for r in s):,} 步包含至少一个越界叶子。出现最多的核为 '+ '、'.join(k for k,v in types.most_common(4))+'。逐点保留 EXTRAPOLATED 或 NO_COVERAGE 标签；它们与宽 EP 布局的 ESTIMATED 标签含义不同。最忙卡融合核在每卡 1–8,192 行均有测量锚点。超过最高锚点时使用 T(8,192)×t/8,192，以最高形状的实达 FLOP/s 延伸；全部本地专家已激活时，权重读取字节不再随 t 同比增加。小行数读权重区间直接使用测量。在模拟器原有核中，大尺寸 elementwise 从边缘实测带宽按访问字节换算，低并发处采用边缘耗时。其他核保留 Step 2 各自的边缘或插值器延伸规则。[各点形状范围与核级外推](coverage.csv) · [核计时缓存实现](../../simulator/src/timing/README.md)');add()
+    if (D/'memory_check.csv').exists():
+        mem=raw('memory_check.csv')
+        add('主机侧在写出已完成请求的时间戳后释放其内存副本。逐事件、状态、迭代成本和归约指标的对照均相同。');add()
+        table(['EP','并发','保留副本 RSS GiB','释放后 RSS GiB','三张事件表逐列一致'],[[m['ep'],m['concurrency'],f(m['retained_rss_GiB'],2),f(m['released_rss_GiB'],2),'是'] for m in mem])
+        add('[逐事件表和成本表哈希](memory_check.csv)');add()
     usage=raw('resources.csv')
     if usage:add(f'资源日志每 20 秒采样一次，观测到本任务同时运行最多 {max(int(r["simulators"]) for r in usage)} 个 CPU 仿真，主机 free 最低 {min(int(r["free_GiB"]) for r in usage)} GiB。所有 B200 作业共用八卡 FIFO。[资源记录](resources.csv)');add()

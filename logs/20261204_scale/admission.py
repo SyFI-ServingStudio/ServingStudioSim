@@ -1,5 +1,5 @@
 """Use a rolling, memory-reserved start decision shared by every study process."""
-import os,re,time
+import json,os,re,time
 from pathlib import Path
 from prepare import D
 
@@ -32,8 +32,16 @@ def processes():
         except (OSError,StopIteration):continue
     return jobs,host
 
-def can_start(preset):
-    jobs,host=processes()
+def snapshot():
+    file=D/'admission_snapshot.json'
+    try:
+        if time.time()-file.stat().st_mtime<3:
+            snap=json.loads(file.read_text())
+            return [(pid,Path(p),rss) for pid,p,rss in snap['jobs']],snap['host']
+    except (FileNotFoundError,ValueError):pass
+    return processes()
+
+def permits(preset,jobs,host):
     if len(jobs)>=20 or host>=60:return False
     ready=(D/'compact.valid').exists()
     def releasing(pid):
@@ -42,7 +50,14 @@ def can_start(preset):
     future=sum(max(.75,budget_gib(p,releasing(pid))-rss) for pid,p,rss in jobs)
     this_compact='corrected_mem_release' in preset.parent.parent.name or (ready and 'mem_keep' not in preset.parent.parent.name)
     if free_gib()<211+future+budget_gib(preset,this_compact):return False
+    return True
+
+def can_start(preset):
     stamp=D/'last_launch'
     if stamp.exists() and time.time()-stamp.stat().st_mtime<1.2:return False
+    if not permits(preset,*snapshot()):return False
+    # Revalidate immediately before the serialized spawn, including total host
+    # processes started by other jobs since the last lightweight sample.
+    if not permits(preset,*processes()):return False
     stamp.touch()
     return True
