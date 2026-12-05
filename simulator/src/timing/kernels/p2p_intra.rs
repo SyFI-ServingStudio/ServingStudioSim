@@ -38,6 +38,9 @@ pub struct P2pIntraKernelConfig {
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
     pub fabric: Fabric,
+    /// Include a pipeline's largest transfer when it exceeds the default ladder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_message_bytes: Option<u64>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -56,9 +59,13 @@ impl KernelSpec for P2pIntraSpec {
 
     const KIND: KernelKind = "p2p_intra";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // 1 KB .. 256 MB byte ladder (2^10 .. 2^28).
-        SweepGrid::new(vec![Axis::pow2(10, 28)])
+        let mut sizes = Axis::pow2(10, 28);
+        if let Some(max) = config.max_message_bytes.filter(|&size| size > 1 << 28) {
+            sizes.push(max as f64);
+        }
+        SweepGrid::new(vec![sizes])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -98,6 +105,7 @@ mod tests {
             backends: vec!["nccl"],
             gpu_name: "H100".to_string(),
             fabric: Fabric::Nvlink,
+            max_message_bytes: None,
         }
     }
 

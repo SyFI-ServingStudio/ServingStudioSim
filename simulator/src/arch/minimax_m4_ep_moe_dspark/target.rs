@@ -8,7 +8,7 @@ use crate::arch::contract::{
 pub struct MinimaxM4TargetModel(pub MinimaxM4Model);
 
 impl MinimaxM4TargetModel {
-    fn step(&self, batch: &UnifiedArchInput) -> std::result::Result<MultiStep, String> {
+    pub(super) fn step(&self, batch: &UnifiedArchInput) -> std::result::Result<MultiStep, String> {
         if self.0.parallel.cp_prefill {
             return self.cp_step(batch);
         }

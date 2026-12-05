@@ -943,6 +943,7 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
+            IterArchSel::MinimaxM4Pp { .. } => bail!("use MiniMax-M4 PP in the stage pool of a pp deployment"),
             IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => bail!("use the CP prefill architecture in the PD prefill pool"),
             IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }

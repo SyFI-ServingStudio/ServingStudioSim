@@ -2251,6 +2251,34 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
+    /// Contiguous layer stages with full local MSA2 and all experts.
+    MinimaxM4Pp {
+        #[serde(flatten)]
+        model: ModelSpec,
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        pp_size: u16,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// Maximum number of new tokens in one pipeline microbatch.
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        #[serde(default = "default_minimax_m4_moe_path")]
+        #[param(string, default = "mega_moe", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
+        moe_path: String,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+    },
     /// MiniMax-M4 prefill on eight context-parallel ranks. The projection
     /// group shards Wq, Wo and the dense FFN; width one replicates them.
     MinimaxM4CpPrefillEpMoe {
@@ -2430,6 +2458,7 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4Pp { model, .. }
             | Self::MinimaxM4CpPrefillEpMoe { model, .. }
             | Self::MinimaxM4OwnerAttnEpMoeDspark { model, .. } => model,
         }
@@ -2465,6 +2494,7 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4Pp { max_model_len, .. }
             | Self::MinimaxM4CpPrefillEpMoe { max_model_len, .. }
             | Self::MinimaxM4OwnerAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
