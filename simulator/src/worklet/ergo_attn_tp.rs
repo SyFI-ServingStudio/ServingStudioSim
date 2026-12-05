@@ -288,6 +288,7 @@ impl ErgoAttnTpWorklet {
                 k: cfg.hidden_size.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: None,
             }),
             qk_norm_rope: ElementwiseKernelConfig {
                 backends: cfg.elementwise_backends.clone(),
@@ -358,6 +359,7 @@ impl ErgoAttnTpWorklet {
                 k: o_in.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: None,
             }),
             post_attn_norm: SandwichGatedResidualRmsNormKernelConfig {
                 backends: cfg.sandwich_norm_backends.clone(),
