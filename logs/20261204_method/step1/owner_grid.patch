@@ -1,0 +1,30 @@
+--- a/simulator/src/arch/minimax_m4_ep_moe_dspark.rs
++++ b/simulator/src/arch/minimax_m4_ep_moe_dspark.rs
+@@ -825,6 +825,9 @@
+         bridge,
+     )?;
+     let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
++    // Request-owned attention gathers projections across TP ranks, but the
++    // expert path receives each owner's local rows before that gather.
++    let ep_rank_budget = if owner { parallel.max_step_rows() } else { max_total / tp };
+     let moe_mega = (parallel.moe_path == MoePath::MegaMoe)
+         .then(|| {
+             MinimaxM4MegaMoeEpWorklet::build(
+@@ -842,7 +845,7 @@
+             // sigmoid: priced as the sqrtsoftplus launch (same GEMM, top-k and
+             // slot map; only the per-logit scoring op differs). Proxy.
+             scoring_func: gate_scoring_proxy(&model.scoring_func),
+-            max_tokens_per_rank: max_total / tp,
++            max_tokens_per_rank: ep_rank_budget,
+             expert_demand: demand.clone(),
+             placement: SlotPlacement::Contiguous,
+             gate_backends: b.mega_gate.clone(),
+@@ -865,7 +868,7 @@
+                     num_shared_experts: model.n_shared_experts,
+                     top_k: model.num_experts_per_tok,
+                     gate_scoring_func: gate_scoring_proxy(&model.scoring_func),
+-                    max_tokens_per_rank: max_total / tp,
++                    max_tokens_per_rank: ep_rank_budget,
+                     expert_demand: demand.clone(),
+                     gate_backends: b.mega_gate.clone(),
+                     dispatch_backends: b.ep_dispatch.clone(),
