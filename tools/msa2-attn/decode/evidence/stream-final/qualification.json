@@ -1,4 +1,16 @@
 {
+  "extra_controls": {
+    "rectangular_pool": 26889,
+    "rectangular_source_stamp": "571dd05ef79be49dad0e685c97aba5593210ff1f-dirty",
+    "rectangular_specs": 136,
+    "sensitivity_kv": [
+      "bounded",
+      "unit-normal"
+    ],
+    "sensitivity_pool": 26946,
+    "sensitivity_seed": 1729,
+    "sensitivity_shapes": 34
+  },
   "gpu": "NVIDIA B200",
   "h128_cute": {
     "build": [
@@ -49,12 +61,20 @@
     "full_grid_geometry_count": 207,
     "full_grid_keys_with_tail": 0,
     "image_build": [
-      "TAIL_BUILD 100 159 Geometry(rows=148, pages=8192, splits=1, grid=148) Geometry(rows=11, pages=8192, splits=8, grid=88)",
-      "TAIL_BUILD 100 324 Geometry(rows=296, pages=8192, splits=1, grid=148) Geometry(rows=28, pages=8192, splits=4, grid=112)",
-      "TAIL_BUILD 100 891 Geometry(rows=888, pages=8192, splits=1, grid=148) Geometry(rows=3, pages=8192, splits=8, grid=24)",
-      "TAIL_BUILD 103 159 Geometry(rows=148, pages=8192, splits=1, grid=148) Geometry(rows=11, pages=8192, splits=8, grid=88)",
-      "TAIL_BUILD 103 324 Geometry(rows=296, pages=8192, splits=1, grid=148) Geometry(rows=28, pages=8192, splits=4, grid=112)",
-      "TAIL_BUILD 103 891 Geometry(rows=888, pages=8192, splits=1, grid=148) Geometry(rows=3, pages=8192, splits=8, grid=24)"
+      "Built SM100a H128 single-stream CuTe, splits=1",
+      "Built SM100a H128 single-stream CuTe, splits=2",
+      "Built SM100a H128 single-stream CuTe, splits=4",
+      "Built SM100a H128 single-stream CuTe, splits=8",
+      "Built SM100a H128 complete waves and 8-way final split, rows=159",
+      "Built SM100a H128 complete waves and 4-way final split, rows=324",
+      "Built SM100a H128 complete waves and 8-way final split, rows=891",
+      "Built SM103a H128 single-stream CuTe, splits=1",
+      "Built SM103a H128 single-stream CuTe, splits=2",
+      "Built SM103a H128 single-stream CuTe, splits=4",
+      "Built SM103a H128 single-stream CuTe, splits=8",
+      "Built SM103a H128 complete waves and 8-way final split, rows=159",
+      "Built SM103a H128 complete waves and 4-way final split, rows=324",
+      "Built SM103a H128 complete waves and 8-way final split, rows=891"
     ],
     "image_smoke": {
       "failures": [],
