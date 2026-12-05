@@ -3272,7 +3272,8 @@ pub fn build_iter_model(
         | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
         | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
         | IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => {
             bail!("timing-predict: use arch.speculative_iter for a speculative model")
         }
     })
@@ -3487,7 +3488,8 @@ pub fn build_speculative_iter_model(
             *draft_tokens,
         )),
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. } => Ok((
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => Ok((
             Box::new(minimax_m4_ep_moe_dspark(selector, gpu, name, bridge)?),
             *draft_tokens,
         )),
@@ -3774,7 +3776,8 @@ fn build_arch(
                     | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
                     | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
                     | IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-                    | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
+                    | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => {
                         let (model, draft_tokens) = build_speculative_iter_model(
                             selector,
                             gpu,
@@ -5374,8 +5377,9 @@ pub fn ergo_vllm_mxfp4_pp(
 
 /// MiniMax-M4 (speculative config from its tech report) verifying its DSpark
 /// proposer: `minimax_m4_tp_attn_ep_moe_dspark` (TP attention, EP = TP) or
-/// `minimax_m4_dp_attn_ep_moe_dspark` (DP attention, EP = DP); one model
-/// (`arch::minimax_m4_ep_moe_dspark`) at `tp_size x dp_size`.
+/// `minimax_m4_dp_attn_ep_moe_dspark` (DP attention, EP = DP) or
+/// `minimax_m4_owner_attn_ep_moe_dspark` (request-owned attention, TP
+/// projections); one model (`arch::minimax_m4_ep_moe_dspark`) at `tp_size x dp_size`.
 pub fn minimax_m4_ep_moe_dspark(
     sel: &IterArchSel,
     gpu: &str,
@@ -5404,8 +5408,19 @@ pub fn minimax_m4_ep_moe_dspark(
                 draft_tokens,
                 ..
             } => (model, draft_config, 1u16, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
+            IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
+                model,
+                draft_config,
+                tp_size,
+                dp_size,
+                max_model_len,
+                max_batch_tokens,
+                draft_tokens,
+                ..
+            } => (model, draft_config, *tp_size, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
             _ => bail!("{sel:?} is not a MiniMax-M4 arch"),
         };
+    let owner_attention = matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. });
     let (fused_ag_min_rows, fused_rs_min_rows) = match sel {
         IterArchSel::MinimaxM4TpAttnEpMoeDspark {
             fused_ag_min_rows,
@@ -5423,6 +5438,14 @@ pub fn minimax_m4_ep_moe_dspark(
         ..
     }
     | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        cudagraph_capture_sizes,
+        moe_path,
+        ..
+    }
+    | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
         routing,
         routing_seed,
         expert_popularity_file,
@@ -5466,6 +5489,7 @@ pub fn minimax_m4_ep_moe_dspark(
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
         moe_path: m4::MoePath::parse(moe_path)?,
+        owner_attention,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(

@@ -439,69 +439,20 @@ impl MinimaxM4AttnTpWorklet {
         }
     }
 
-    /// The indexer's view of the step: each prefill chunk as `(rows, context)`;
-    /// each decode request's `decode_q_len` rows with the KV resident before
-    /// each row (`kv_len` is the context the request's last row sees).
+    /// The indexer's view of the step ([`sparse_indexer_input`]).
     pub fn indexer_input(&self, input: &MinimaxM4AttnTpWorkletInput) -> CompressedBlockIndexerOpInput {
-        let q = self.r.raw_cfg.decode_q_len;
-        let mut decode_kv_lens = Vec::with_capacity(input.decode_kv_lens.len() * q as usize);
-        for &kv in &input.decode_kv_lens {
-            let first = kv.saturating_sub(q);
-            decode_kv_lens.extend((0..q).map(|i| first + i));
-        }
-        CompressedBlockIndexerOpInput {
-            prefill_query_context_pairs: input
-                .prefill_chunks
-                .iter()
-                .map(|&(prefix, append)| (append, prefix + append))
-                .collect(),
-            decode_rows: decode_kv_lens.len() as u32,
-            decode_kv_lens,
-        }
+        sparse_indexer_input(self.r.raw_cfg.decode_q_len, &input.decode_kv_lens, &input.prefill_chunks)
     }
 
     fn eval_attention(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {
-        let q_len = self.r.raw_cfg.decode_q_len;
-        let n = input.decode_kv_lens.len() as u64;
-        let decode = if n == 0 {
-            None
-        } else {
-            let sum: u64 = input.decode_kv_lens.iter().map(|&kv| u64::from(kv)).sum();
-            Some(SparseSharedKvMqaAttentionKernelInput {
-                num_rows: u32::try_from(n * u64::from(q_len)).unwrap_or(u32::MAX),
-                context_len: u32::try_from(sum.div_ceil(n)).unwrap_or(u32::MAX),
-            })
-        };
-        match decode {
-            Some(i) => push(&self.attn_decode, i, false, ev),
-            None => push(
-                &self.attn_decode,
-                SparseSharedKvMqaAttentionKernelInput {
-                    num_rows: 0,
-                    context_len: 0,
-                },
-                true,
-                ev,
-            ),
-        }
-        // One launch per prefill chunk, summed into the one leaf; the slot
-        // input records the chunks' total rows at the longest context.
-        let mut acc = LeafMetrics::ZERO;
-        let (mut rows, mut ctx) = (0u32, 0u32);
-        for &(prefix, append) in &input.prefill_chunks {
-            let i = SparseSharedKvMqaAttentionKernelInput {
-                num_rows: append,
-                context_len: prefix + append,
-            };
-            acc.add(self.attn_prefill.kernel.eval(&i));
-            rows += append;
-            ctx = ctx.max(prefix + append);
-        }
-        let summary = SparseSharedKvMqaAttentionKernelInput {
-            num_rows: rows,
-            context_len: ctx,
-        };
-        ev.push(acc, || summary.clone().into());
+        eval_sparse_attention(
+            &self.attn_decode,
+            &self.attn_prefill,
+            self.r.raw_cfg.decode_q_len,
+            &input.decode_kv_lens,
+            &input.prefill_chunks,
+            ev,
+        );
     }
 
     pub fn eval(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {
@@ -565,6 +516,79 @@ impl MinimaxM4AttnTpWorklet {
         }
         push(&self.post_norm, shard, input.shard_tokens == 0, ev);
     }
+}
+
+/// The indexer's view of one rank's step: each prefill chunk as `(rows,
+/// context)`; each decode request's `q_len` rows with the KV resident before
+/// each row (`kv_len` is the context the request's last row sees).
+pub(crate) fn sparse_indexer_input(
+    q_len: u32,
+    decode_kv_lens: &[u32],
+    prefill_chunks: &[(u32, u32)],
+) -> CompressedBlockIndexerOpInput {
+    let q = q_len;
+    let mut kv_lens = Vec::with_capacity(decode_kv_lens.len() * q as usize);
+    for &kv in decode_kv_lens {
+        let first = kv.saturating_sub(q);
+        kv_lens.extend((0..q).map(|i| first + i));
+    }
+    CompressedBlockIndexerOpInput {
+        prefill_query_context_pairs: prefill_chunks
+            .iter()
+            .map(|&(prefix, append)| (append, prefix + append))
+            .collect(),
+        decode_rows: kv_lens.len() as u32,
+        decode_kv_lens: kv_lens,
+    }
+}
+
+/// MSA2 attention of one rank's step: one decode/verify launch over every
+/// decode request at their mean context (the kernel takes one context), and
+/// one launch per prefill chunk summed into the prefill leaf (its slot input
+/// records the chunks' total rows at the longest context).
+pub(crate) fn eval_sparse_attention(
+    attn_decode: &Op<SparseSharedKvMqaAttentionKernel>,
+    attn_prefill: &Op<SparseSharedKvMqaAttentionKernel>,
+    q_len: u32,
+    decode_kv_lens: &[u32],
+    prefill_chunks: &[(u32, u32)],
+    ev: &mut Evaluator,
+) {
+    let n = decode_kv_lens.len() as u64;
+    if n == 0 {
+        push(
+            attn_decode,
+            SparseSharedKvMqaAttentionKernelInput {
+                num_rows: 0,
+                context_len: 0,
+            },
+            true,
+            ev,
+        );
+    } else {
+        let sum: u64 = decode_kv_lens.iter().map(|&kv| u64::from(kv)).sum();
+        let i = SparseSharedKvMqaAttentionKernelInput {
+            num_rows: u32::try_from(n * u64::from(q_len)).unwrap_or(u32::MAX),
+            context_len: u32::try_from(sum.div_ceil(n)).unwrap_or(u32::MAX),
+        };
+        push(attn_decode, i, false, ev);
+    }
+    let mut acc = LeafMetrics::ZERO;
+    let (mut rows, mut ctx) = (0u32, 0u32);
+    for &(prefix, append) in prefill_chunks {
+        let i = SparseSharedKvMqaAttentionKernelInput {
+            num_rows: append,
+            context_len: prefix + append,
+        };
+        acc.add(attn_prefill.kernel.eval(&i));
+        rows += append;
+        ctx = ctx.max(prefix + append);
+    }
+    let summary = SparseSharedKvMqaAttentionKernelInput {
+        num_rows: rows,
+        context_len: ctx,
+    };
+    ev.push(acc, || summary.clone().into());
 }
 
 fn push<K>(op: &Op<K>, input: K::Input, zero: bool, ev: &mut Evaluator)

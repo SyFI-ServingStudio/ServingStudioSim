@@ -2130,9 +2130,9 @@ pub enum IterArchSel {
         draft_tokens: u32,
         /// How routed experts reach the EP group: `ag_rs` (MXFP8 all-gather,
         /// TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8 shared expert) or
-        /// `mega_moe` (DeepGEMM MegaMoE; its JIT rejects intermediate 5120 today).
+        /// `mega_moe` (DeepGEMM MegaMoE with the shared expert fused).
         #[serde(default = "default_minimax_m4_moe_path")]
-        #[param(string, default = "ag_rs", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
+        #[param(string, default = "mega_moe", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
         moe_path: String,
         /// No M4 routing corpus exists: synthetic uniform by default.
         #[serde(default)]
@@ -2176,9 +2176,62 @@ pub enum IterArchSel {
         draft_tokens: u32,
         /// How routed experts reach the EP group: `ag_rs` (MXFP8 all-gather,
         /// TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8 shared expert) or
-        /// `mega_moe` (DeepGEMM MegaMoE; its JIT rejects intermediate 5120 today).
+        /// `mega_moe` (DeepGEMM MegaMoE with the shared expert fused).
         #[serde(default = "default_minimax_m4_moe_path")]
-        #[param(string, default = "ag_rs", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
+        #[param(string, default = "mega_moe", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
+        moe_path: String,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Graph token sizes: rows pad up to the next one. Empty: no padding.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+    },
+    /// MiniMax-M4 (speculative config from its tech report; `arch::minimax_m4_ep_moe_dspark`)
+    /// verifying its DSpark block proposer on one NVLink node with
+    /// request-owned attention (tech report §3.3.1): every rank owns its
+    /// requests (KV, index cache, indexer, all-head MSA2 attention), W_q / W_o
+    /// and the dense FFN are TP over projection groups of `tp_size` ranks,
+    /// MegaMoE EP over the node, MXFP4 experts.
+    MinimaxM4OwnerAttnEpMoeDspark {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_config: Option<String>,
+        /// Projection group width (TP of W_q / W_o and the dense FFN); the node
+        /// is `dp_size` such groups, every rank an attention owner.
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        tp_size: u16,
+        /// Projection groups; EP = tp_size x dp_size.
+        #[serde(default = "default_minimax_m4_owner_dp")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// The per-step token budget (sizes the collectives' and MegaMoE's
+        /// buffers; the worker's `max_batch_tokens` sets the schedule).
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        #[serde(default = "default_ergo_draft_tokens")]
+        #[param(default = 8, cache_key)]
+        draft_tokens: u32,
+        /// How routed experts reach the EP group: `ag_rs` (MXFP8 all-gather,
+        /// TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8 shared expert) or
+        /// `mega_moe` (DeepGEMM MegaMoE with the shared expert fused).
+        #[serde(default = "default_minimax_m4_moe_path")]
+        #[param(string, default = "mega_moe", choices = MINIMAX_M4_MOE_PATHS, cache_key)]
         moe_path: String,
         /// No M4 routing corpus exists: synthetic uniform by default.
         #[serde(default)]
@@ -2343,7 +2396,8 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { model, .. } => model,
+            | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { model, .. } => model,
         }
     }
 
@@ -2376,7 +2430,8 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
+            | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,
@@ -3070,7 +3125,11 @@ fn default_minimax_m4_parallel() -> u16 {
 const MINIMAX_M4_MOE_PATHS: [&str; 2] = ["ag_rs", "mega_moe"];
 
 fn default_minimax_m4_moe_path() -> String {
-    "ag_rs".to_string()
+    "mega_moe".to_string()
+}
+
+fn default_minimax_m4_owner_dp() -> u16 {
+    1
 }
 
 fn default_minimax_m4_fused_ag_min_rows() -> u32 {
