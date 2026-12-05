@@ -93,3 +93,36 @@ def test_absolute_allowance_for_subnormal_weights():
     check_output(torch.full_like(zero, ATOL / 2), ref)
     with pytest.raises(AssertionError, match="'primary_fail': 8"):
         check_output(torch.full_like(zero, 2 * ATOL), ref)
+
+
+@pytest.mark.gpu
+def test_native_kernel_dropping_a_selected_page_fails():
+    from profiling.runners.attention.sparse_shared_kv_triton import make_launch
+
+    a = make_inputs(1, 2048, 16, 256, 192, 16, 128, 1)
+    q, kv, blocks, table, _, pos, out = a
+    q.zero_()
+    kv.fill_(1)
+    table[0, :2] = torch.tensor([0, 1], device=q.device)
+    kv[16:32].fill_(7)
+    blocks.fill_(-1)
+    blocks[0, :2] = torch.tensor([0, 1], device=q.device)
+    pos.fill_(31)
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        expected = reference_rows(a, 16)
+    finally:
+        torch.set_float32_matmul_precision(precision)
+    launch = make_launch(a, 16)
+    launch()
+    check_output(out, expected)
+
+    # Reproduce a kernel that consumes one fewer selected page than requested.
+    # The saved contract still selects both pages with equal probability.
+    blocks[0, 1] = -1
+    launch()
+    assert torch.equal(out, torch.ones_like(out))
+    assert evaluate(out, expected)["primary_fail"] == 16 * 192
+    with pytest.raises(AssertionError):
+        check_output(out, expected)
