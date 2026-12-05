@@ -4,15 +4,15 @@
 //! EP=`dp` over them (MegaMoE synchronized at the busiest rank, as in the DP
 //! arch). `dp = 1` is pure PP: one GPU per stage holding all its experts.
 //!
-//! The stage worker handles queueing, overlap and NVLink, and treats a stage's
-//! `dp` GPUs as one KV partition: the stage layout is spread (`sharded`) over
-//! them, so the pipeline's KV and host-tier capacity are `dp` GPUs' worth.
-//! Each microbatch is split over the stage's ranks here, whole requests only
-//! (a chunk's KV stays on one rank), largest append first onto the least
-//! loaded rank ([`rank_groups`]). The timing predictor exposes the serial
-//! compute path of a single microbatch, grouped by stage.
+//! The stage worker handles queueing, overlap and NVLink. A stage's `dp` GPUs
+//! are `dp` attention-DP ranks (`num_attn_dp_groups`), as in the DP arch: the
+//! head keeps one KV partition, queue and token budget per rank, places each
+//! request on one rank, and hands the stage one group per rank in every
+//! microbatch. Each rank holds the stage layout for its own requests. The
+//! timing predictor exposes the serial compute path of a single microbatch,
+//! grouped by stage.
 use super::*;
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
 use crate::arch::kv_layout::PipelineKvShares;
 use std::sync::Arc;
@@ -189,34 +189,6 @@ impl Stage {
     }
 }
 
-/// One microbatch's requests over a stage's `dp` attention ranks: whole
-/// prefill chunks (a chunk's KV stays on one rank), largest append first onto
-/// the rank with the fewest rows so far (ties to the lower rank), each rank
-/// keeping the microbatch's chunk order. `dp = 1` returns the group itself.
-pub(super) fn rank_groups(group: &ArchGroupInput, dp: usize) -> Vec<ArchGroupInput> {
-    if dp == 1 {
-        return vec![group.clone()];
-    }
-    let chunks = &group.prefill_chunk_pairs;
-    let mut order: Vec<usize> = (0..chunks.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(chunks[i].1));
-    let mut rows = vec![0u32; dp];
-    let mut owner = vec![0usize; chunks.len()];
-    for i in order {
-        let rank = (0..dp).min_by_key(|&r| (rows[r], r)).expect("dp >= 1");
-        rows[rank] += chunks[i].1;
-        owner[i] = rank;
-    }
-    let mut ranks = vec![ArchGroupInput::default(); dp];
-    for (i, &pair) in chunks.iter().enumerate() {
-        let g = &mut ranks[owner[i]];
-        g.prefill_chunk_pairs.push(pair);
-        g.prefill_tokens += pair.1;
-        g.batch_tokens += pair.1;
-    }
-    ranks
-}
-
 pub struct Model {
     target: Arc<MinimaxM4TargetModel>,
     stages: Vec<Stage>,
@@ -257,27 +229,27 @@ impl Model {
         }
     }
 
+    /// One prefill group per attention-DP rank, each within the token budget.
     fn step(&self, batch: &UnifiedArchInput) -> std::result::Result<MultiStep, String> {
-        let [group] = batch.groups.as_slice() else {
-            return Err("PP expects one prefill group".into());
-        };
-        if group.decode_tokens != 0
-            || !group.decode_kv_lens.is_empty()
-            || group.batch_tokens != group.prefill_tokens
-        {
-            return Err("MiniMax-M4 PP accepts prefill rows only".into());
-        }
-        if group.batch_tokens > self.target.0.parallel.max_batch_tokens {
-            return Err("PP microbatch exceeds the architecture token budget".into());
-        }
         let dp = usize::from(self.target.0.parallel.dp_size);
-        if dp == 1 {
-            return self.target.step(batch);
+        if batch.groups.len() != dp {
+            return Err(format!(
+                "a MiniMax-M4 PP stage expects one group per attention rank ({dp}), got {}",
+                batch.groups.len()
+            ));
         }
-        self.target.step(&UnifiedArchInput {
-            groups: rank_groups(group, dp),
-            ..Default::default()
-        })
+        for group in &batch.groups {
+            if group.decode_tokens != 0
+                || !group.decode_kv_lens.is_empty()
+                || group.batch_tokens != group.prefill_tokens
+            {
+                return Err("MiniMax-M4 PP accepts prefill rows only".into());
+            }
+            if group.batch_tokens > self.target.0.parallel.max_batch_tokens {
+                return Err("PP rank microbatch exceeds the architecture token budget".into());
+            }
+        }
+        self.target.step(batch)
     }
 
     fn eval(
@@ -342,11 +314,14 @@ impl IterwiseUnifiedModel for Model {
         let rows = step.groups.iter().map(|g| g.num_tokens).max()?;
         Some(u64::from(rows) * step.groups.len() as u64 * activation_bytes_per_token(self.hidden))
     }
-    /// A stage's `dp` GPUs (times the stages, for the whole pipeline). The
-    /// worker keeps one KV partition per stage spread over them, so its
-    /// attention shard count is the same.
+    /// A stage's `dp` GPUs (times the stages, for the whole pipeline).
     fn gpus_per_replica(&self) -> u16 {
         self.stages.len() as u16 * self.target.0.parallel.dp_size
+    }
+    /// One attention-DP rank per stage GPU: the head keeps a KV partition,
+    /// queue and budget for each.
+    fn num_attn_dp_groups(&self) -> u16 {
+        self.target.0.parallel.dp_size
     }
 }
 
@@ -378,7 +353,6 @@ impl Pipeline {
                 && !target.parallel.cp_prefill,
             "a MiniMax-M4 PP stage runs DP attention (tp_size 1)"
         );
-        let dp = u32::from(target.parallel.dp_size);
         let target = Arc::new(MinimaxM4TargetModel(target));
         let mut stages = Vec::new();
         let mut sections = Vec::new();
@@ -405,8 +379,7 @@ impl Pipeline {
                 part.bytes_per_entry = part.bytes_per_entry / u64::from(cfg.num_hidden_layers)
                     * u64::from(dense + moe);
             }
-            // One KV partition over the stage's dp GPUs: requests spread whole.
-            let layout = layout.sharded(dp);
+            // Each rank holds the stage's layers for its own requests.
             stages.push(Arc::new(Model::new(
                 target.clone(),
                 vec![stage],

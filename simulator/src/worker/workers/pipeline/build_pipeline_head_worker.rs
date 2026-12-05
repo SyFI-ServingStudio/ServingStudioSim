@@ -7,7 +7,9 @@ use crate::arch::contract::IterwiseUnifiedModel;
 use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::common::{PoolId, SharedRequests, WorkerId};
 use crate::log::PrefixCacheLogger;
-use crate::worker::admission::{ChunkEndAlignment, PendingOrder, PipelinedChunkedPrefillAdmission};
+use crate::worker::admission::{
+    ChunkEndAlignment, LoadBalance, PendingOrder, PipelinedChunkedPrefillAdmission,
+};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{BalancedRetention, RetainedScale};
@@ -84,9 +86,10 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("pipeline head requires max_batch_tokens");
-    // A stage spans `gpus` GPUs; its KV is one partition over its attention
-    // shards (the stage's ranks, when the arch spreads requests over them).
+    // A stage spans `gpus` GPUs in `partitions` attention-DP ranks, one KV
+    // partition (queue, budget) each, spread over the rank's attention shards.
     let gpus = stage_model.gpus_per_replica();
+    let partitions = usize::from(stage_model.num_attn_dp_groups().max(1));
     let attn_shards = stage_model.num_attn_shards();
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
     let kv_accounting = resolve_kv_accounting(kv_cache_layout, attn_shards, &config);
@@ -112,7 +115,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         gpus,
         stage_model.cost_log_manifest(),
         &kv_accounting,
-        1,
+        partitions,
     );
     let send_gid =
         cluster
@@ -127,7 +130,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     });
     let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
-        1,
+        partitions,
         attn_shards,
         &config,
         essentials.sampler,
@@ -143,9 +146,11 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         id,
     );
     let admission = PipelinedChunkedPrefillAdmission::new(
-        PendingOrder::new(config.pending_order),
-        (),
+        (0..partitions)
+            .map(|_| (PendingOrder::new(config.pending_order), ()))
+            .collect(),
         max_batch_tokens,
+        LoadBalance::for_dp(partitions, config.dp_placement),
     );
     let mut admission = match chunk_end_quantum {
         Some(quantum) => admission.with_chunk_end_alignment(ChunkEndAlignment::on_blocks(quantum)),
@@ -168,6 +173,9 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     }
     if config.external_decode {
         admission = admission.with_external_decode();
+    }
+    if partitions > 1 && (!config.prefix_tiers.is_empty() || config.external_decode) {
+        admission = admission.with_sticky_sessions();
     }
     if let Some(spec) = config.back_batching {
         let probe = back_probe.expect("back batching on a pipeline needs the pipeline's probe");

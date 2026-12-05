@@ -1779,23 +1779,37 @@ mod tests {
         assert_eq!(got, PP8_DP1_STAGES, "PP8 dp1 stage trees or leaf inputs drifted");
     }
 
-    /// PP x DP stages: each stage spans `dp` GPUs (the pipeline eight), its
-    /// MegaMoE is one EP=`dp` leaf over all 384 experts, per-rank sections are
-    /// `dp` wide, a microbatch's requests go whole to the least loaded rank,
-    /// and the stage's KV is one partition spread over its `dp` GPUs.
+    /// PP x DP stages: each stage spans `dp` GPUs (the pipeline eight) as `dp`
+    /// attention-DP ranks, its MegaMoE is one EP=`dp` leaf over all 384
+    /// experts, per-rank sections are `dp` wide, and the stage takes one group
+    /// per rank (the head's partitions), each rank holding the stage layout.
     #[test]
     fn pp_dp_stages_span_dp_gpus_with_ep_dp_megamoe() {
         use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
         let cfg = load_target();
-        let batch = UnifiedArchInput {
-            groups: vec![ArchGroupInput {
-                batch_tokens: 6000,
-                prefill_tokens: 6000,
-                prefill_chunk_pairs: vec![(0, 1000), (512, 3000), (0, 2000)],
+        let group = |pairs: &[(u32, u32)]| {
+            let rows = pairs.iter().map(|p| p.1).sum();
+            ArchGroupInput {
+                batch_tokens: rows,
+                prefill_tokens: rows,
+                prefill_chunk_pairs: pairs.to_vec(),
                 ..Default::default()
-            }],
+            }
+        };
+        let batch = |groups: Vec<ArchGroupInput>| UnifiedArchInput {
+            groups,
             ..Default::default()
         };
+        let pure = pp::Pipeline::new(
+            build_with(MinimaxM4Parallel {
+                draft_tokens: 0,
+                moe_path: MoePath::MegaMoe,
+                ..parallel(1, 1)
+            }),
+            &cfg,
+            8,
+        )
+        .unwrap();
         for (pp_size, dp) in [(8u16, 1u16), (4, 2), (2, 4)] {
             let target = build_with(MinimaxM4Parallel {
                 draft_tokens: 0,
@@ -1805,12 +1819,30 @@ mod tests {
             let pp = pp::Pipeline::new(target, &cfg, pp_size).unwrap();
             assert_eq!(pp.whole.gpus_per_replica(), 8);
             assert_eq!(pp.stages().len(), usize::from(pp_size));
-            // Busiest rank: dp 1 -> 6000; dp 2 -> {3000} vs {2000, 1000}; dp 4 -> 3000.
-            let busiest: u64 = if dp == 1 { 6000 } else { 3000 };
+            // The head's per-rank groups; the busiest rank carries 3000 rows
+            // at dp 2 and 4, all 6000 at dp 1.
+            let (input, busiest): (_, u64) = match dp {
+                1 => (batch(vec![group(&[(0, 1000), (512, 3000), (0, 2000)])]), 6000),
+                2 => (batch(vec![group(&[(512, 3000)]), group(&[(0, 1000), (0, 2000)])]), 3000),
+                _ => (
+                    batch(vec![
+                        group(&[(512, 3000)]),
+                        group(&[(0, 2000)]),
+                        group(&[(0, 1000)]),
+                        group(&[]),
+                    ]),
+                    3000,
+                ),
+            };
             for stage in pp.stages() {
                 assert_eq!(stage.gpus_per_replica(), dp);
-                assert_eq!(stage.num_attn_shards(), dp);
-                stage.kv_cache_layout().check_placement(dp).unwrap();
+                assert_eq!(stage.num_attn_dp_groups(), dp);
+                assert_eq!(stage.num_attn_shards(), 1);
+                stage.kv_cache_layout().check_placement(1).unwrap();
+                if dp > 1 {
+                    // One group for the whole stage is not a per-rank input.
+                    assert!(stage.check_input(&batch(vec![group(&[(0, 100)])])).is_err());
+                }
                 let manifest = stage.cost_log_manifest();
                 let mega: Vec<_> = manifest.slots.iter().filter(|s| s.kind == "mega_moe").collect();
                 assert!(!mega.is_empty());
@@ -1821,18 +1853,24 @@ mod tests {
                 let attn = manifest.slots.iter().filter(|s| s.kind == "sparse_shared_kv_mqa_attention").count();
                 assert!(attn > 0 && attn % usize::from(dp) == 0, "attention is per rank");
                 let mut inputs = Vec::new();
-                stage.eval_iter_with_inputs(&batch, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+                stage.eval_iter_with_inputs(&input, &mut Vec::new(), &mut Vec::new(), &mut inputs);
                 assert_eq!(inputs.len(), manifest.slots.len());
-                for (slot, input) in manifest.slots.iter().zip(&inputs) {
+                for (slot, slot_input) in manifest.slots.iter().zip(&inputs) {
                     if slot.kind == "mega_moe" {
-                        let value = serde_json::to_value(input).unwrap();
+                        let value = serde_json::to_value(slot_input).unwrap();
                         assert_eq!(value["num_tokens"], busiest, "EP synchronizes at the busiest rank");
                     }
                 }
                 assert_eq!(
-                    stage.pipeline_send_bytes(&batch),
+                    stage.pipeline_send_bytes(&input),
                     Some(busiest * u64::from(dp) * pp.activation_bytes_per_token())
                 );
+            }
+            // Each rank's KV per token is the pure-PP stage's at the same layers.
+            if pp_size == 8 {
+                for (a, b) in pp.stages().iter().zip(pure.stages()) {
+                    assert_eq!(a.kv_cache_layout().per_token_bytes(), b.kv_cache_layout().per_token_bytes());
+                }
             }
         }
     }

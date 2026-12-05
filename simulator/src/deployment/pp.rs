@@ -404,8 +404,9 @@ fn assemble_local_pipeline<M: IterwiseUnifiedModel>(
     placement: PpPlacement,
     bridge: &PerfApiBridge,
 ) -> anyhow::Result<Box<dyn Flow>> {
-    // A stage's KV partition spreads over its attention shards, so each GPU
-    // stores and reads that share of the stage's tier bytes.
+    // A stage keeps one KV partition per attention-DP rank; a partition
+    // spreads over its rank's attention shards, so each GPU stores and reads
+    // that share of the stage's tier bytes.
     let layout = PipelineLayout {
         depth: stages.len() as u16,
         activation_bytes_per_token,
@@ -490,6 +491,7 @@ fn worker_config(
         back_cap,
         extra_in_flight_microbatches,
         back_dispatch,
+        dp_placement,
         ..
     } = worker
     else {
@@ -526,6 +528,7 @@ fn worker_config(
         prefill_chunk_alignment: *prefill_chunk_alignment,
         external_decode: *external_decode,
         max_model_len,
+        dp_placement: *dp_placement,
         ..WorkerConfig::default()
     };
     worker.kv_accounting().apply("pp", &mut config)?;

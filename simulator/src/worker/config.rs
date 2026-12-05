@@ -1426,6 +1426,13 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "inline", choices = BACK_DISPATCH_CHOICES)]
         back_dispatch: BackDispatchKind,
+        /// How new requests spread across a stage's attention DP ranks when
+        /// the arch has more than one (`num_attn_dp_groups`); each rank keeps
+        /// its own queue, KV partition and microbatch budget. See
+        /// [`IterWorkerSel::ChunkedPrefill`]'s field of the same name.
+        #[serde(default)]
+        #[param(string, default = "round-robin", choices = DP_PLACEMENT_CHOICES)]
+        dp_placement: DpPlacement,
         /// Balanced retention (not vLLM): a retained context is stored once
         /// over the stages, `1 / pp_size` of the model's per-token cache on
         /// each, instead of every stage keeping each KV source its layers read

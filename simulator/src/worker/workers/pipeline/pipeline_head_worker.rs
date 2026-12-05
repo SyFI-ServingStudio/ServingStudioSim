@@ -114,13 +114,8 @@ where
         send_gid: u16,
     ) -> Self {
         assert!(layout.depth > 0, "a pipeline needs at least one stage");
-        assert_eq!(
-            kv_store.num_partitions(),
-            1,
-            "a pipeline head owns one attention partition"
-        );
         let mut batch_plan = IterBatchPlan::default();
-        batch_plan.reset_decode_participation(1, false);
+        batch_plan.reset_decode_participation(kv_store.num_partitions(), false);
         Self {
             context,
             kv_store,
@@ -187,7 +182,9 @@ where
     fn status(&self) -> WorkerStatus {
         WorkerStatus {
             queued_requests: self.admission.queued_requests(),
-            active_requests: self.kv_store.status_active(0),
+            active_requests: (0..self.kv_store.num_partitions() as u16)
+                .map(|partition| self.kv_store.status_active(partition))
+                .sum(),
         }
     }
 

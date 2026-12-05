@@ -18,8 +18,8 @@ pub(crate) struct ExternalDecode {
     /// Each running request's real output length.
     output_tokens: HashMap<RequestId, u32>,
     /// Contexts released in the microbatch being completed, waiting to be
-    /// handed back with their output lengths.
-    handing_back: Vec<(HandBack, u32)>,
+    /// handed back to their partition with their output lengths.
+    handing_back: Vec<(PartitionId, HandBack, u32)>,
 }
 
 impl ExternalDecode {
@@ -44,19 +44,26 @@ impl ExternalDecode {
             .remove(&request)
             .expect("an external decode completes a request it accepted");
         if let Some(hand_back) = kv_store.release_handing_back(request, partition, at) {
-            self.handing_back.push((hand_back, output_tokens));
+            self.handing_back.push((partition, hand_back, output_tokens));
         }
     }
 
-    /// Hand back every context released since the last call, in release order.
+    /// Hand back every context `partition` released since the last call, in
+    /// release order.
     pub(crate) fn hand_back<K: PrefixKv>(
         &mut self,
         kv_store: &mut K,
         partition: PartitionId,
         at: Time,
     ) {
-        for (hand_back, output_tokens) in self.handing_back.drain(..) {
-            kv_store.hand_back_context(partition, hand_back, output_tokens, at);
+        let mut kept = Vec::new();
+        for (released_on, hand_back, output_tokens) in self.handing_back.drain(..) {
+            if released_on == partition {
+                kv_store.hand_back_context(partition, hand_back, output_tokens, at);
+            } else {
+                kept.push((released_on, hand_back, output_tokens));
+            }
         }
+        self.handing_back = kept;
     }
 }
