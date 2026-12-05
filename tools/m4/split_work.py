@@ -29,7 +29,7 @@ for path in args.inputs:
             raise ValueError(f"{path}: unexpected GPU {gpu}")
         specs = unit["specs"]
         if args.only_missing:
-            from profiling.db.batch import coerce_args
+            from profiling.db.batch import args_to_spec, coerce_args
             from profiling.db.registry import find_kernel_profiler_spec
             from profiling.db.table import MissingEntry, Table
 
@@ -37,7 +37,7 @@ for path in args.inputs:
             table = Table(registered, args.only_missing)
             typed = [coerce_args(registered.args_schema, spec) for spec in specs]
             results = table.query(typed, backend=backend, gpu_name=gpu)
-            specs = [spec for spec, result in zip(specs, results, strict=True)
+            specs = [args_to_spec(arg) for arg, result in zip(typed, results, strict=True)
                      if isinstance(result, MissingEntry)]
         for spec in specs:
             group = kind

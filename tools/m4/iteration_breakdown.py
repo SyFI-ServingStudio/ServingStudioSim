@@ -6,6 +6,10 @@ from pathlib import Path
 import sys
 
 COLUMNS = ("MoE", "attention", "indexer", "comm", "other")
+DRAFT_ATTENTION = {
+    "input_norm", "context_kv", "context_kv_store", "qkv_proj", "qk_norm_rope",
+    "attention", "o_proj",
+}
 COLLECTIVES = {"row_all_gather", "moe_ep_reduce_scatter", "all_reduce", "all_reduce_fusion"}
 
 
@@ -17,7 +21,9 @@ def category(slot):
         return "MoE"
     if kind in COLLECTIVES or name.endswith((".batch_sharded_all_to_all", ".batch_sharded_gather")):
         return "comm"
-    if ".attn." in name:
+    if ".attn." in name or (
+        ".draft.layers." in name and name.rsplit(".", 1)[-1] in DRAFT_ATTENTION
+    ):
         return "attention"
     return "other"
 
