@@ -18,8 +18,6 @@ second serving engine. Both are checked against B300 captures of `trace/diverse_
     key, vllm-rs spec-decode counters, and `sglang_text` speculative lowering.
   - `alignment-campaign`: opt-in `speculative_acceptance_per_request`.
   - Speculative worker: `max_num_seqs` (vLLM `--max-num-seqs`).
-  - B300 (SM103) profiling: CUDA 13 CUPTI, the sm_103a MNNVL fix, the SM103 all-reduce
-    fusion budget, and the B300 GPU alias.
   - Pack `presets/alignment/ergo_mxfp4_b300_tp8_ep8`.
 - **SGLang on B300.**
   - Arch `ergo_sglang_mxfp4_tp_attn_ep_moe_dspark`, as the SGLang nsys capture shows it:
@@ -172,10 +170,6 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
 - **`sandwich_gated_residual_rms_norm/vllm_triton`** moves from `vllm_env` to
   `vllm_ergo_env`, because `vllm.models.ergo` exists only in the Ergo image. Its rows are
   unchanged.
-- **B300 profiling fixes** apply to every model profiled on B300: CUDA 13 CUPTI on SM103,
-  sm_103a MNNVL, the SM103 all-reduce fusion budget, and the `gpu/spec.json` alias.
-  Existing B300 rows are unchanged.
-- **`all_reduce_fusion` timing** reads the SM103 budget on B300 only.
 - **Campaign tooling.** `reference_engine` (a pack variant or profile config), SGLang
   `--speculative-draft-model-path` rendering, and SGLang acceptance from per-round
   records all apply only when set, or only for an SGLang result without counters.
@@ -183,6 +177,8 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
 - **profile_db** only adds rows.
 
 ## Dependencies
+
+- #153 (merged): B300 (SM103) profiling fixes these captures and fills needed (CUDA 13 CUPTI, sm_103a MNNVL exchange, SM103 all-reduce fusion budget, B300 alias).
 
 - **req-frontend** submodule at `ebe41ac` (the dependency tag; parent `2cd7990c`). It is not
   on `uw-syfi/request-factory`: checked 2026-12-04, no remote branch contains it and none

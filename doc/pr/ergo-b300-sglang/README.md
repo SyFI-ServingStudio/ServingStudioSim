@@ -67,8 +67,8 @@ Rows added on B300 are listed in `PR.md` (Dependencies).
 - **MegaMoE routing.** The SGLang MegaMoE rows are measured on the routes of the vLLM B300
   capture of the same trace; SGLang's recorder does not support Ergo. Uniform-route rows
   exist too; the public preset uses them.
-- **B300 fixes.** CUPTI from CUDA 13 on SM103, the sm_103a MNNVL fix, the SM103
-  all-reduce fusion budget, and the `gpu/spec.json` alias.
+- **B300 fixes.** Landed separately in #153 (CUDA 13 CUPTI on SM103, sm_103a MNNVL, SM103
+  all-reduce fusion budget, `gpu/spec.json` alias).
 
 ## 4. Check 1 (kernel)
 
@@ -157,7 +157,7 @@ checks back this:
   multi-turn load, which lowers the prefix hit rate and raises TTFT. On AgentX c64 B300 a
   ratio of 0.2 took fresh/ideal prefill from 1.38 to 1.18 and mean TTFT from 7.2 to 4.6 s.
   The simulator predicts the result for a pool large enough; use 0.2.
-  `reference_engines/README.md` and the public preset say so.
+  `reference_engines/README.md` says so.
 - **No SGLang public preset.** A public workload row needs a routing capture keyed by
   checkpoint + engine + proposer; the Ergo SGLang build cannot export expert routes, so
   there is no SGLang capture. The SGLang pack prices MegaMoE with the vLLM B300 diverse_100
