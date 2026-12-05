@@ -54,7 +54,10 @@ pub struct MinimaxM4AgMoeEpWorkletConfig {
     pub max_tokens_per_rank: u32,
     pub expert_demand: ExpertDemand,
     pub gate_backends: Vec<&'static str>,
-    pub collective_backends: Vec<&'static str>,
+    /// MXFP8 dispatch all-gather (`vllm_pynccl`: the Lamport exchange gathers
+    /// NVFP4 only) and the BF16 combine reduce-scatter.
+    pub dispatch_backends: Vec<&'static str>,
+    pub combine_backends: Vec<&'static str>,
     pub moe_backends: Vec<&'static str>,
     pub gemm_backends: Vec<&'static str>,
     pub act_backends: Vec<&'static str>,
@@ -124,7 +127,7 @@ impl MinimaxM4AgMoeEpWorklet {
                 max_tokens_per_rank: cfg.max_tokens_per_rank,
             },
             dispatch: MoeEpQuantizedAllGatherKernelConfig {
-                backends: cfg.collective_backends.clone(),
+                backends: cfg.dispatch_backends.clone(),
                 gpu_name: g.clone(),
                 num_gpus: cfg.ep_size,
                 hidden_size: cfg.hidden_size.into(),
@@ -159,7 +162,7 @@ impl MinimaxM4AgMoeEpWorklet {
                 gated_activation: None,
             },
             combine: MoeEpReduceScatterKernelConfig {
-                backends: cfg.collective_backends.clone(),
+                backends: cfg.combine_backends.clone(),
                 gpu_name: g.clone(),
                 num_gpus: cfg.ep_size,
                 hidden_size: cfg.hidden_size.into(),

@@ -262,7 +262,8 @@ pub struct MinimaxM4Backends {
     pub mega_gate: Vec<&'static str>,
     pub mega_moe: Vec<&'static str>,
     /// `ag_rs` path: EP all-gather / reduce-scatter and the fused experts.
-    pub ep_collective: Vec<&'static str>,
+    pub ep_dispatch: Vec<&'static str>,
+    pub ep_combine: Vec<&'static str>,
     pub fused_moe: Vec<&'static str>,
     /// MSA2 attention, decode/verify launch: Gluon split decode or Triton,
     /// the faster per point.
@@ -294,7 +295,9 @@ impl Default for MinimaxM4Backends {
             sp_collective: vec!["mnnvl_lamport"],
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe: vec!["deepgemm_sm100"],
-            ep_collective: vec!["mnnvl_lamport"],
+            // The MNNVL Lamport quantized gather takes NVFP4 only (B200 fill).
+            ep_dispatch: vec!["vllm_pynccl"],
+            ep_combine: vec!["mnnvl_lamport"],
             fused_moe: vec!["flashinfer_trtllm_sm100_mxfp4"],
             sparse_attn_decode: vec!["split_decode", "triton"],
             sparse_attn_prefill: vec!["triton", "trtllm_selected_pages", "sm100_paged_umma"],
@@ -738,7 +741,8 @@ pub fn build(
                     max_tokens_per_rank: max_total / tp,
                     expert_demand: demand.clone(),
                     gate_backends: b.mega_gate.clone(),
-                    collective_backends: b.ep_collective.clone(),
+                    dispatch_backends: b.ep_dispatch.clone(),
+                    combine_backends: b.ep_combine.clone(),
                     moe_backends: b.fused_moe.clone(),
                     gemm_backends: b.fp8_gemm.clone(),
                     act_backends: b.act.clone(),
