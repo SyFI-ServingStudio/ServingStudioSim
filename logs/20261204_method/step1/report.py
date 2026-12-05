@@ -173,7 +173,7 @@ def main():
     line.extend(section())
     add('## 适用范围与复现')
     add('PP4×2 的每台四卡副本必须容纳全部目标权重；即使均匀分配也超过 B300 每卡 288 GB。按 PP 架构的实际四段布局，权重为 305.2/391.1/391.1/393.9 GB，尚未计工作区和 KV，因此不画该布局的曲线。')
-    add('后续需补 B300 计时、剩余不均衡 owner 形状的精确通信测点及超出 16K 行的 EP1 MegaMoE 锚点，以及有真实路由分布的 M4 语料。当前专家路由使用均匀分布。独立 P 模拟也不含真实 decode 占用及 P:D 网络竞争。对于目标为端到端每用户速度的部署，需与 Step 2 及真实 PD 回放共同验证。')
+    add('后续需补 B300 计时、剩余不均衡 owner 形状的精确通信测点，以及有真实路由分布的 M4 语料。当前专家路由借用 DeepSeek-V4.1-Flash 的路由分布；全部内核由模拟器按定价 DB 及其缓存计价，网格外由内核的 off_grid 模式外推。独立 P 模拟也不含真实 decode 占用及 P:D 网络竞争。对于目标为端到端每用户速度的部署，需与 Step 2 及真实 PD 回放共同验证。')
     add('[复现步骤及冻结版本](REPRODUCE.md) · [全部运行清单](run_manifest.csv) · [操作点选择和聚合](summarize.py) · [逐 rank 与缓存账本](ledger.py)')
     (D/'FINAL.md').write_text('\n\n'.join(line)+'\n')
 if __name__=='__main__':main()

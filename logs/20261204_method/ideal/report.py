@@ -336,26 +336,15 @@ def main():
             )
         )
 
-    pricing = read(D.parent / "step1/ideal_pricing.csv")
-    anchors = {
-        int(r["measured_anchor"]) for r in pricing if r["kind"] == "mega_moe" and "anchored" in r["rule"]
-    }
-    (anchor,) = anchors
-    db_path = D.parent / "step1/runtime_pp/profiling/profile_db/mega_moe.db"
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
-        (ms,) = db.execute(
-            "select time_ms from mega_moe where gpu_name='NVIDIA B200' and num_tokens=? and ep_size=1 and num_experts=384 and hidden_size=7168 and intermediate_size=5120 and is_outlier=0",
-            (anchor,),
-        ).fetchone()
     sec.append(
-        f"v6 的理想设备将同一工作在一张 B200 上的内核时间除以 N，按 N 张卡计费，本研究 N=8。整模型和前缀常驻 HBM，集合通信、EP dispatch/combine、流水传输、等待、气泡和空闲的理想成本均为零。Prefill 直接采用 Step 1 的 65,536 行预算和闭环两点。网格外推从同配置最大实测行数出发，按计算增量或 HBM 字节定价。EP1 MegaMoE 的大批锚点为 M={anchor:,}、{ms:.6f} ms。Decode 的最大合并步仅为 864 行，采用提交 8eaab6c6 冻结的 55 个 EP1 测点。[Step 1 理想表](../step1/ideal_points.csv) · [外推形状、锚点与公式](../step1/ideal_pricing.csv)"
+        f"v6 的理想设备将同一工作在一张 B200 上的内核时间除以 N，按 N 张卡计费，本研究 N=8。整模型和前缀常驻 HBM，集合通信、EP dispatch/combine、流水传输、等待、气泡和空闲的理想成本均为零。Prefill 直接采用 Step 1 的 65,536 行预算和闭环两点。全部内核时间由模拟器按定价 DB（各运行时自身的实测 DB 合并 borrowed-routing 补测）经其缓存给出，网格外由各内核的 off_grid 模式外推，不使用锚点、速率或比值换算。MoE 需求采用借用的 DeepSeek-V4.1-Flash 路由。[Step 1 理想表](../step1/ideal_points.csv)"
     )
     audit = read(D / "decode_runs.csv")
     sec.append(
         f"Decode 使用 TP1/EP1 的 simulator timing-predict，全部 384 个专家本地，稠密 GEMM 不切分。每 71 个原始步骤抽取一条，把所有 rank 的请求合并，保留逐请求 KV 长度和验证宽度。按 71 倍样本总时间除以同窗实际输出数。{len(audit)} 个运行端点的纯 decode batch 直方图与 Step 2 完全相符。抽样还原的活动时间相对全量观测最大偏差 {f(max(abs(float(r['busy_sample_error_pct'])) for r in audit), 3)}%，交替抽取一半样本后，理想总成本相对全样本最大偏差 {f(max(float(r['split_half_delta_pct']) for r in audit), 3)}%。实际逐块时间由全窗口无扰动重放取得。真实等待与空闲等于已计费时间减去各 rank 平均有效内核时间。[运行核对](decode_runs.csv) · [Step 2 分批数据](../step2/step_by_batch.csv)"
     )
     sec.append(
-        "Decode 在每个后端实际调用处选最近的有效实测网格点（各轴按 log(1+x) 距离，超出行数上界取边缘测点）。设 R=max(F/P, B/8 TB/s)，离格时间取实测时间乘 R目标/R锚。字节数和 FLOPs 取模拟器相同内核的工作量模型，低于最小网格的逐行算子按行数缩放。标记在 slot 内合并，所以标记时间是含估算调用的 slot 总量。Prefill 标出超实测网格的调用，包括扩展 DB 里外推生成的点。常规网格内插值遵循 Step 1。比值在理想为零时留空，另记两者皆零或仅理想为零。正差排名按实际 − 理想降序，abs_gap 为绝对值。[Decode 内核及覆盖](decode_kernels.csv) · [55 个 EP1 实测点](ep1_moe_measured.csv) · [输入版本](sources.csv) · [复现步骤](REPRODUCE.md)"
+        "Decode 同样由 timing-predict 在定价 DB 上计价：网格内插值，网格外按内核的 off_grid 模式外推，coverage 标记记录外推调用，标记在 slot 内合并，所以标记时间是含外推调用的 slot 总量。比值在理想为零时留空，另记两者皆零或仅理想为零。正差排名按实际 − 理想降序，abs_gap 为绝对值。[Decode 内核及覆盖](decode_kernels.csv) · [输入版本](sources.csv) · [复现步骤](REPRODUCE.md)"
     )
     (D / "FINAL.md").write_text("\n\n".join(sec) + "\n")
 

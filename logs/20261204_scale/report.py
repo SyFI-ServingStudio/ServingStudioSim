@@ -16,6 +16,8 @@ def main():
     permitted=max((r for r in cross if r['trace']=='agentx' and r['k']==8 and 'best_ge100_output' in r),key=lambda r:r['best_ge100_output'])
     lines=['# MiniMax-M4 在 GB300 NVL72 上的解码前沿','']
     def add(v=''):lines.append(v)
+    add('> **计价口径（2026-12-05 复跑）。** 全部运行改用借用的 DeepSeek-V4.1-Flash 路由，并由模拟器按定价 DB（本树实测 DB 合并 borrowed-routing 补测）及其缓存计价。EP16/32/64 的 MegaMoE 按真实宽度组直方图折叠到 8 卡实测装置（rig 键）查表，网格外由内核 off_grid 模式外推；原进程内曲线适配器已删除。下文涉及代理曲线、配对照和反事实的表格（kernel_curves、overlap、counterfactual、method.md）是此前的 GPU 证据与旧口径分析，不再进入计价。')
+    add()
     if (D/'HANDOFF.md').exists():
         add('> 本次扫描已在交接检查点暂停。下文的前沿和交点仅覆盖已归约的负载。剩余坐标见 [交接记录](HANDOFF.md) 和 [逐项核对](validation.json)。')
         add()
@@ -111,7 +113,7 @@ def main():
     add_grid(add,table,f)
     add(f"本次归约 {audit['reduced']} 个正式解码坐标，其中 {audit['admissible']} 个通过源供给和草稿槽检查。累计采样 {audit['samples']:,} 个纯 decode 步，分项与关键路径总时间最大差 {audit['max_cost_sum_error_ms']:.6f} ms。含至少一个外推叶子的步数为 {audit['extrapolated_samples']:,}，含未覆盖叶子的步数为 {audit['uncovered_samples']:,}。逐 token 输出与累计计数器的最大相对差为 {100*audit['max_output_counter_relative_discrepancy']:.4f}%。[覆盖与计数核对](audit.json) · [可复现构建与运行](reproduce.md)")
     add();add('- 尚未测量 GB300/B300 核、真实 NVL72 上 EP16/32/64 融合核、peer 信令和 NVSwitch 拥塞。这些结果不能给出部署实测速度或 Ascend 与 NVIDIA 硬件优劣的因果结论。')
-    add('- 使用合成均匀路由和固定条件接受率。真实路由热点、请求间接受长度相关性、最长序列的外推核及真实框架调度都可能移动前沿。')
+    add('- 专家路由借用 DeepSeek-V4.1-Flash 的路由分布，接受率为固定条件值。M4 自身的路由热点、请求间接受长度相关性、最长序列的外推核及真实框架调度都可能移动前沿。')
     add('- 成本使用固定单价和实际分配卡数。decode-only 假定前缀已在目标端；没有测量 PD 的 KV 移交、跨池排队或端到端 TTFT。AFD、MFlashKV、HiSparse 均在本研究范围外。')
     (D/'FINAL.md').write_text('\n'.join(lines)+'\n')
 if __name__=='__main__':main()

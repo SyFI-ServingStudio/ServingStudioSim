@@ -1,185 +1,185 @@
 stage,trace,cohort,k,point,target,layout,knee_reference,status,speed,run_lo,run_hi,weight_hi,source
-decode,agentx,fit,0,85,85,tp8,,unattainable,76.13246917203355,,,,
-decode,agentx,fit,0,85,85,dp8,,unattainable,60.329017575327846,,,,
-decode,agentx,fit,0,85,85,owner_g8,,unattainable,70.0523306762142,,,,
-decode,agentx,fit,0,85,85,owner_g4,,unattainable,67.6817177272132,,,,
-decode,agentx,fit,0,140,140,tp8,,unattainable,76.13246917203355,,,,
-decode,agentx,fit,0,140,140,dp8,,unattainable,60.329017575327846,,,,
-decode,agentx,fit,0,140,140,owner_g8,,unattainable,70.0523306762142,,,,
-decode,agentx,fit,0,140,140,owner_g4,,unattainable,67.6817177272132,,,,
-decode,agentx,fit,0,knee,33.78378334839559,tp8,agentx/owner_g8_fit_k0_c80,threshold_only,62.1515527337707,agentx/tp8_fit_k0_c16,agentx/tp8_fit_k0_c16,0.0,
-decode,agentx,fit,0,knee,33.78378334839559,dp8,agentx/owner_g8_fit_k0_c80,threshold_only,53.243710969501514,agentx/dp8_fit_k0_c16,agentx/dp8_fit_k0_c16,0.0,
-decode,agentx,fit,0,knee,33.78378334839559,owner_g8,agentx/owner_g8_fit_k0_c80,matched,33.78378334839559,agentx/owner_g8_fit_k0_c80,agentx/owner_g8_fit_k0_c80,0.0,
-decode,agentx,fit,0,knee,33.78378334839559,owner_g4,agentx/owner_g8_fit_k0_c80,matched,33.78378334839559,agentx/owner_g4_fit_k0_c80,agentx/owner_g4_fit_k0_c64,0.10978605827710207,
-decode,agentx,fit,0,55,55,tp8,,threshold_only,62.1515527337707,agentx/tp8_fit_k0_c16,agentx/tp8_fit_k0_c16,0.0,
-decode,agentx,fit,0,55,55,dp8,,matched,55,agentx/dp8_fit_k0_c12,agentx/dp8_fit_k0_c8,0.2731967552113062,
-decode,agentx,fit,0,55,55,owner_g8,,matched,55,agentx/owner_g8_fit_k0_c24,agentx/owner_g8_fit_k0_c16,0.5010860708236834,
-decode,agentx,fit,0,55,55,owner_g4,,matched,55,agentx/owner_g4_fit_k0_c24,agentx/owner_g4_fit_k0_c16,0.6493782103125533,
-decode,agentx,fit,0,65,65,tp8,,matched,65,agentx/tp8_fit_k0_c12,agentx/tp8_fit_k0_c8,0.2739297297368469,
-decode,agentx,fit,0,65,65,dp8,,unattainable,60.329017575327846,,,,
-decode,agentx,fit,0,65,65,owner_g8,,matched,65,agentx/owner_g8_fit_k0_c12,agentx/owner_g8_fit_k0_c8,0.7231565730324117,
-decode,agentx,fit,0,65,65,owner_g4,,matched,65,agentx/owner_g4_fit_k0_c12,agentx/owner_g4_fit_k0_c8,0.8932926195857849,
-decode,agentx,fit,8,85,85,tp8,,threshold_only,117.14760175964507,agentx/tp8_fit_k8_c128,agentx/tp8_fit_k8_c128,0.0,
-decode,agentx,fit,8,85,85,dp8,,threshold_only,98.02241835048594,agentx/dp8_fit_k8_c128,agentx/dp8_fit_k8_c128,0.0,
-decode,agentx,fit,8,85,85,owner_g8,,matched,85,agentx/owner_g8_fit_k8_c80,agentx/owner_g8_fit_k8_c64,0.23199373894487657,
-decode,agentx,fit,8,85,85,owner_g4,,matched,85,agentx/owner_g4_fit_k8_c96,agentx/owner_g4_fit_k8_c80,0.600951864627794,
-decode,agentx,fit,8,140,140,tp8,,matched,140,agentx/tp8_fit_k8_c12,agentx/tp8_fit_k8_c8,0.7330132091124506,
-decode,agentx,fit,8,140,140,dp8,,unattainable,131.77026711673497,,,,
-decode,agentx,fit,8,140,140,owner_g8,,matched,140,agentx/owner_g8_fit_k8_c12,agentx/owner_g8_fit_k8_c8,0.9642085478789975,
-decode,agentx,fit,8,140,140,owner_g4,,matched,140,agentx/owner_g4_fit_k8_c4,agentx/owner_g4_fit_k8_c2,0.4445055292153933,
-decode,agentx,fit,8,knee,83.95308127510404,tp8,agentx/owner_g8_fit_k8_c80,threshold_only,117.14760175964507,agentx/tp8_fit_k8_c128,agentx/tp8_fit_k8_c128,0.0,
-decode,agentx,fit,8,knee,83.95308127510404,dp8,agentx/owner_g8_fit_k8_c80,threshold_only,98.02241835048594,agentx/dp8_fit_k8_c128,agentx/dp8_fit_k8_c128,0.0,
-decode,agentx,fit,8,knee,83.95308127510404,owner_g8,agentx/owner_g8_fit_k8_c80,matched,83.95308127510404,agentx/owner_g8_fit_k8_c80,agentx/owner_g8_fit_k8_c80,0.0,
-decode,agentx,fit,8,knee,83.95308127510404,owner_g4,agentx/owner_g8_fit_k8_c80,matched,83.95308127510404,agentx/owner_g4_fit_k8_c96,agentx/owner_g4_fit_k8_c80,0.0006821406819876474,
-decode,agentx,fit,8,120,120,tp8,,matched,120,agentx/tp8_fit_k8_c16,agentx/tp8_fit_k8_c12,0.33722399668072733,
-decode,agentx,fit,8,120,120,dp8,,matched,120,agentx/dp8_fit_k8_c12,agentx/dp8_fit_k8_c8,0.46405698831309555,
-decode,agentx,fit,8,120,120,owner_g8,,matched,120,agentx/owner_g8_fit_k8_c12,agentx/owner_g8_fit_k8_c8,0.24565782966846786,
-decode,agentx,fit,8,120,120,owner_g4,,matched,120,agentx/owner_g4_fit_k8_c12,agentx/owner_g4_fit_k8_c8,0.2218618130805911,
-decode,v31,fit,0,85,85,tp8,,unattainable,76.48183667975164,,,,
-decode,v31,fit,0,85,85,dp8,,unattainable,60.33697411952956,,,,
-decode,v31,fit,0,85,85,owner_g8,,unattainable,70.17563115175999,,,,
-decode,v31,fit,0,85,85,owner_g4,,unattainable,67.79767974813808,,,,
-decode,v31,fit,0,140,140,tp8,,unattainable,76.48183667975164,,,,
-decode,v31,fit,0,140,140,dp8,,unattainable,60.33697411952956,,,,
-decode,v31,fit,0,140,140,owner_g8,,unattainable,70.17563115175999,,,,
-decode,v31,fit,0,140,140,owner_g4,,unattainable,67.79767974813808,,,,
-decode,v31,fit,0,knee,32.13711824039274,tp8,v31/owner_g8_fit_k0_c96,threshold_only,62.12364155485419,v31/tp8_fit_k0_c16,v31/tp8_fit_k0_c16,0.0,
-decode,v31,fit,0,knee,32.13711824039274,dp8,v31/owner_g8_fit_k0_c96,threshold_only,53.36113101724643,v31/dp8_fit_k0_c16,v31/dp8_fit_k0_c16,0.0,
-decode,v31,fit,0,knee,32.13711824039274,owner_g8,v31/owner_g8_fit_k0_c96,matched,32.13711824039274,v31/owner_g8_fit_k0_c96,v31/owner_g8_fit_k0_c96,0.0,
-decode,v31,fit,0,knee,32.13711824039274,owner_g4,v31/owner_g8_fit_k0_c96,matched,32.13711824039274,v31/owner_g4_fit_k0_c96,v31/owner_g4_fit_k0_c80,0.25737050655829724,
-decode,v31,fit,0,55,55,tp8,,threshold_only,62.12364155485419,v31/tp8_fit_k0_c16,v31/tp8_fit_k0_c16,0.0,
-decode,v31,fit,0,55,55,dp8,,matched,55,v31/dp8_fit_k0_c16,v31/dp8_fit_k0_c8,0.25659803071902365,
-decode,v31,fit,0,55,55,owner_g8,,matched,55,v31/owner_g8_fit_k0_c24,v31/owner_g8_fit_k0_c16,0.4796671010583692,
-decode,v31,fit,0,55,55,owner_g4,,matched,55,v31/owner_g4_fit_k0_c24,v31/owner_g4_fit_k0_c16,0.6321859385561354,
-decode,v31,fit,0,65,65,tp8,,matched,65,v31/tp8_fit_k0_c12,v31/tp8_fit_k0_c8,0.26165264240573766,
-decode,v31,fit,0,65,65,dp8,,unattainable,60.33697411952956,,,,
-decode,v31,fit,0,65,65,owner_g8,,matched,65,v31/owner_g8_fit_k0_c12,v31/owner_g8_fit_k0_c8,0.7046658098460495,
-decode,v31,fit,0,65,65,owner_g4,,matched,65,v31/owner_g4_fit_k0_c12,v31/owner_g4_fit_k0_c8,0.8780266614025514,
-decode,v31,fit,8,85,85,tp8,,threshold_only,112.92628467358377,v31/tp8_fit_k8_c128,v31/tp8_fit_k8_c128,0.0,
-decode,v31,fit,8,85,85,dp8,,threshold_only,95.80535444132761,v31/dp8_fit_k8_c48,v31/dp8_fit_k8_c48,0.0,
-decode,v31,fit,8,85,85,owner_g8,,matched,85,v31/owner_g8_fit_k8_c80,v31/owner_g8_fit_k8_c64,0.9025310335926059,
-decode,v31,fit,8,85,85,owner_g4,,matched,85,v31/owner_g4_fit_k8_c80,v31/owner_g4_fit_k8_c64,0.6457252583519077,
-decode,v31,fit,8,140,140,tp8,,matched,140,v31/tp8_fit_k8_c12,v31/tp8_fit_k8_c8,0.9683862666944401,
-decode,v31,fit,8,140,140,dp8,,unattainable,128.41695536955532,,,,
-decode,v31,fit,8,140,140,owner_g8,,matched,140,v31/owner_g8_fit_k8_c2,v31/owner_g8_fit_k8_c1,0.7304731240333352,
-decode,v31,fit,8,140,140,owner_g4,,unattainable,137.08802217305046,,,,
-decode,v31,fit,8,knee,80.47834364624822,tp8,v31/owner_g4_fit_k8_c96,threshold_only,112.92628467358377,v31/tp8_fit_k8_c128,v31/tp8_fit_k8_c128,0.0,
-decode,v31,fit,8,knee,80.47834364624822,dp8,v31/owner_g4_fit_k8_c96,threshold_only,95.80535444132761,v31/dp8_fit_k8_c48,v31/dp8_fit_k8_c48,0.0,
-decode,v31,fit,8,knee,80.47834364624822,owner_g8,v31/owner_g4_fit_k8_c96,matched,80.47834364624822,v31/owner_g8_fit_k8_c96,v31/owner_g8_fit_k8_c80,0.8897695089827489,
-decode,v31,fit,8,knee,80.47834364624822,owner_g4,v31/owner_g4_fit_k8_c96,matched,80.47834364624822,v31/owner_g4_fit_k8_c96,v31/owner_g4_fit_k8_c96,0.0,
-decode,v31,fit,8,120,120,tp8,,matched,120,v31/tp8_fit_k8_c12,v31/tp8_fit_k8_c8,0.0767583821424744,
-decode,v31,fit,8,120,120,dp8,,matched,120,v31/dp8_fit_k8_c12,v31/dp8_fit_k8_c8,0.7163517376232685,
-decode,v31,fit,8,120,120,owner_g8,,matched,120,v31/owner_g8_fit_k8_c12,v31/owner_g8_fit_k8_c8,0.41720747807617004,
-decode,v31,fit,8,120,120,owner_g4,,matched,120,v31/owner_g4_fit_k8_c12,v31/owner_g4_fit_k8_c8,0.4387371536476124,
-decode,agentx,full,0,85,85,tp8,,unattainable,75.32944996317494,,,,
+decode,agentx,fit,0,85,85,tp8,,unattainable,80.1493015553876,,,,
+decode,agentx,fit,0,85,85,dp8,,unattainable,62.596951829987894,,,,
+decode,agentx,fit,0,85,85,owner_g8,,unattainable,73.12614157603623,,,,
+decode,agentx,fit,0,85,85,owner_g4,,unattainable,70.54673626414659,,,,
+decode,agentx,fit,0,140,140,tp8,,unattainable,80.1493015553876,,,,
+decode,agentx,fit,0,140,140,dp8,,unattainable,62.596951829987894,,,,
+decode,agentx,fit,0,140,140,owner_g8,,unattainable,73.12614157603623,,,,
+decode,agentx,fit,0,140,140,owner_g4,,unattainable,70.54673626414659,,,,
+decode,agentx,fit,0,knee,41.01653231743314,tp8,agentx/owner_g8_fit_k0_c80,threshold_only,62.689875724012595,agentx/tp8_fit_k0_c128,agentx/tp8_fit_k0_c128,0.0,
+decode,agentx,fit,0,knee,41.01653231743314,dp8,agentx/owner_g8_fit_k0_c80,threshold_only,47.22550347250058,agentx/dp8_fit_k0_c48,agentx/dp8_fit_k0_c48,0.0,
+decode,agentx,fit,0,knee,41.01653231743314,owner_g8,agentx/owner_g8_fit_k0_c80,matched,41.01653231743314,agentx/owner_g8_fit_k0_c80,agentx/owner_g8_fit_k0_c80,0.0,
+decode,agentx,fit,0,knee,41.01653231743314,owner_g4,agentx/owner_g8_fit_k0_c80,matched,41.01653231743314,agentx/owner_g4_fit_k0_c80,agentx/owner_g4_fit_k0_c64,0.09319351317695246,
+decode,agentx,fit,0,55,55,tp8,,threshold_only,62.689875724012595,agentx/tp8_fit_k0_c128,agentx/tp8_fit_k0_c128,0.0,
+decode,agentx,fit,0,55,55,dp8,,matched,55,agentx/dp8_fit_k0_c12,agentx/dp8_fit_k0_c8,0.07155059935013375,
+decode,agentx,fit,0,55,55,owner_g8,,matched,55,agentx/owner_g8_fit_k0_c32,agentx/owner_g8_fit_k0_c24,0.6579145370688273,
+decode,agentx,fit,0,55,55,owner_g4,,matched,55,agentx/owner_g4_fit_k0_c32,agentx/owner_g4_fit_k0_c24,0.9990097056598112,
+decode,agentx,fit,0,65,65,tp8,,matched,65,agentx/tp8_fit_k0_c12,agentx/tp8_fit_k0_c8,0.08232433294400252,
+decode,agentx,fit,0,65,65,dp8,,unattainable,62.596951829987894,,,,
+decode,agentx,fit,0,65,65,owner_g8,,matched,65,agentx/owner_g8_fit_k0_c12,agentx/owner_g8_fit_k0_c8,0.4562470621648548,
+decode,agentx,fit,0,65,65,owner_g4,,matched,65,agentx/owner_g4_fit_k0_c12,agentx/owner_g4_fit_k0_c8,0.5941974437390557,
+decode,agentx,fit,8,85,85,tp8,,threshold_only,142.52063834016604,agentx/tp8_fit_k8_c128,agentx/tp8_fit_k8_c128,0.0,
+decode,agentx,fit,8,85,85,dp8,,threshold_only,112.00399232980473,agentx/dp8_fit_k8_c64,agentx/dp8_fit_k8_c64,0.0,
+decode,agentx,fit,8,85,85,owner_g8,,matched,85,agentx/owner_g8_fit_k8_c96,agentx/owner_g8_fit_k8_c80,0.6132500089267401,
+decode,agentx,fit,8,85,85,owner_g4,,matched,85,agentx/owner_g4_fit_k8_c128,agentx/owner_g4_fit_k8_c96,0.4211348732091947,
+decode,agentx,fit,8,140,140,tp8,,threshold_only,142.52063834016604,agentx/tp8_fit_k8_c128,agentx/tp8_fit_k8_c128,0.0,
+decode,agentx,fit,8,140,140,dp8,,matched,140,agentx/dp8_fit_k8_c12,agentx/dp8_fit_k8_c8,0.3121412469873818,
+decode,agentx,fit,8,140,140,owner_g8,,matched,140,agentx/owner_g8_fit_k8_c12,agentx/owner_g8_fit_k8_c8,0.0805470038129108,
+decode,agentx,fit,8,140,140,owner_g4,,matched,140,agentx/owner_g4_fit_k8_c16,agentx/owner_g4_fit_k8_c12,0.9883065004316465,
+decode,agentx,fit,8,knee,88.89442760927776,tp8,agentx/owner_g4_fit_k8_c80,threshold_only,142.52063834016604,agentx/tp8_fit_k8_c128,agentx/tp8_fit_k8_c128,0.0,
+decode,agentx,fit,8,knee,88.89442760927776,dp8,agentx/owner_g4_fit_k8_c80,threshold_only,112.00399232980473,agentx/dp8_fit_k8_c64,agentx/dp8_fit_k8_c64,0.0,
+decode,agentx,fit,8,knee,88.89442760927776,owner_g8,agentx/owner_g4_fit_k8_c80,matched,88.89442760927776,agentx/owner_g8_fit_k8_c80,agentx/owner_g8_fit_k8_c64,0.27601583859885914,
+decode,agentx,fit,8,knee,88.89442760927776,owner_g4,agentx/owner_g4_fit_k8_c80,matched,88.89442760927776,agentx/owner_g4_fit_k8_c80,agentx/owner_g4_fit_k8_c80,0.0,
+decode,agentx,fit,8,120,120,tp8,,threshold_only,142.52063834016604,agentx/tp8_fit_k8_c128,agentx/tp8_fit_k8_c128,0.0,
+decode,agentx,fit,8,120,120,dp8,,matched,120,agentx/dp8_fit_k8_c64,agentx/dp8_fit_k8_c24,0.9053630737736406,
+decode,agentx,fit,8,120,120,owner_g8,,matched,120,agentx/owner_g8_fit_k8_c32,agentx/owner_g8_fit_k8_c24,0.6089450271468151,
+decode,agentx,fit,8,120,120,owner_g4,,matched,120,agentx/owner_g4_fit_k8_c32,agentx/owner_g4_fit_k8_c24,0.41813633271552136,
+decode,v31,fit,0,85,85,tp8,,unattainable,80.1615192966174,,,,
+decode,v31,fit,0,85,85,dp8,,unattainable,62.695925514626886,,,,
+decode,v31,fit,0,85,85,owner_g8,,unattainable,73.66144170809662,,,,
+decode,v31,fit,0,85,85,owner_g4,,unattainable,71.04490640876175,,,,
+decode,v31,fit,0,140,140,tp8,,unattainable,80.1615192966174,,,,
+decode,v31,fit,0,140,140,dp8,,unattainable,62.695925514626886,,,,
+decode,v31,fit,0,140,140,owner_g8,,unattainable,73.66144170809662,,,,
+decode,v31,fit,0,140,140,owner_g4,,unattainable,71.04490640876175,,,,
+decode,v31,fit,0,knee,39.21568627450981,tp8,v31/owner_g8_fit_k0_c96,threshold_only,63.49311305575078,v31/tp8_fit_k0_c128,v31/tp8_fit_k0_c128,0.0,
+decode,v31,fit,0,knee,39.21568627450981,dp8,v31/owner_g8_fit_k0_c96,threshold_only,49.01960875977925,v31/dp8_fit_k0_c80,v31/dp8_fit_k0_c80,0.0,
+decode,v31,fit,0,knee,39.21568627450981,owner_g8,v31/owner_g8_fit_k0_c96,matched,39.21568627450981,v31/owner_g8_fit_k0_c96,v31/owner_g8_fit_k0_c96,0.0,
+decode,v31,fit,0,knee,39.21568627450981,owner_g4,v31/owner_g8_fit_k0_c96,matched,39.21568627450981,v31/owner_g4_fit_k0_c96,v31/owner_g4_fit_k0_c80,0.24091349962841638,
+decode,v31,fit,0,55,55,tp8,,threshold_only,63.49311305575078,v31/tp8_fit_k0_c128,v31/tp8_fit_k0_c128,0.0,
+decode,v31,fit,0,55,55,dp8,,matched,55,v31/dp8_fit_k0_c16,v31/dp8_fit_k0_c8,0.05859653736097552,
+decode,v31,fit,0,55,55,owner_g8,,matched,55,v31/owner_g8_fit_k0_c32,v31/owner_g8_fit_k0_c24,0.61211428878331,
+decode,v31,fit,0,55,55,owner_g4,,matched,55,v31/owner_g4_fit_k0_c32,v31/owner_g4_fit_k0_c24,0.947824961114831,
+decode,v31,fit,0,65,65,tp8,,matched,65,v31/tp8_fit_k0_c12,v31/tp8_fit_k0_c8,0.07864468555214049,
+decode,v31,fit,0,65,65,dp8,,unattainable,62.695925514626886,,,,
+decode,v31,fit,0,65,65,owner_g8,,matched,65,v31/owner_g8_fit_k0_c12,v31/owner_g8_fit_k0_c8,0.4418288092380364,
+decode,v31,fit,0,65,65,owner_g4,,matched,65,v31/owner_g4_fit_k0_c12,v31/owner_g4_fit_k0_c8,0.5774774908875041,
+decode,v31,fit,8,85,85,tp8,,threshold_only,137.21905339194393,v31/tp8_fit_k8_c128,v31/tp8_fit_k8_c128,0.0,
+decode,v31,fit,8,85,85,dp8,,threshold_only,112.08630351198606,v31/dp8_fit_k8_c128,v31/dp8_fit_k8_c128,0.0,
+decode,v31,fit,8,85,85,owner_g8,,matched,85,v31/owner_g8_fit_k8_c80,v31/owner_g8_fit_k8_c64,0.11862608335568435,
+decode,v31,fit,8,85,85,owner_g4,,matched,85,v31/owner_g4_fit_k8_c96,v31/owner_g4_fit_k8_c80,0.7120459571932883,
+decode,v31,fit,8,140,140,tp8,,matched,140,v31/tp8_fit_k8_c16,v31/tp8_fit_k8_c12,0.36900686780207825,
+decode,v31,fit,8,140,140,dp8,,matched,140,v31/dp8_fit_k8_c12,v31/dp8_fit_k8_c8,0.5756997124085278,
+decode,v31,fit,8,140,140,owner_g8,,matched,140,v31/owner_g8_fit_k8_c12,v31/owner_g8_fit_k8_c8,0.2538854682196497,
+decode,v31,fit,8,140,140,owner_g4,,matched,140,v31/owner_g4_fit_k8_c12,v31/owner_g4_fit_k8_c8,0.22817121663440523,
+decode,v31,fit,8,knee,82.54717148233033,tp8,v31/owner_g4_fit_k8_c96,threshold_only,137.21905339194393,v31/tp8_fit_k8_c128,v31/tp8_fit_k8_c128,0.0,
+decode,v31,fit,8,knee,82.54717148233033,dp8,v31/owner_g4_fit_k8_c96,threshold_only,112.08630351198606,v31/dp8_fit_k8_c128,v31/dp8_fit_k8_c128,0.0,
+decode,v31,fit,8,knee,82.54717148233033,owner_g8,v31/owner_g4_fit_k8_c96,matched,82.54717148233033,v31/owner_g8_fit_k8_c96,v31/owner_g8_fit_k8_c80,0.7013559299003324,
+decode,v31,fit,8,knee,82.54717148233033,owner_g4,v31/owner_g4_fit_k8_c96,matched,82.54717148233033,v31/owner_g4_fit_k8_c96,v31/owner_g4_fit_k8_c96,0.0,
+decode,v31,fit,8,120,120,tp8,,threshold_only,137.21905339194393,v31/tp8_fit_k8_c128,v31/tp8_fit_k8_c128,0.0,
+decode,v31,fit,8,120,120,dp8,,matched,120,v31/dp8_fit_k8_c24,v31/dp8_fit_k8_c16,0.3105092116963908,
+decode,v31,fit,8,120,120,owner_g8,,matched,120,v31/owner_g8_fit_k8_c24,v31/owner_g8_fit_k8_c16,0.08559766866460604,
+decode,v31,fit,8,120,120,owner_g4,,matched,120,v31/owner_g4_fit_k8_c32,v31/owner_g4_fit_k8_c24,0.9442817137655695,
+decode,agentx,full,0,85,85,tp8,,unattainable,78.8954623236201,,,,
 decode,agentx,full,0,85,85,dp8,,unattainable,0,,,,
-decode,agentx,full,0,85,85,owner_g8,,unattainable,69.20415316260517,,,,
-decode,agentx,full,0,85,85,owner_g4,,unattainable,66.8896329604137,,,,
-decode,agentx,full,0,140,140,tp8,,unattainable,75.32944996317494,,,,
+decode,agentx,full,0,85,85,owner_g8,,unattainable,72.5438541994278,,,,
+decode,agentx,full,0,85,85,owner_g4,,unattainable,70.04773522392173,,,,
+decode,agentx,full,0,140,140,tp8,,unattainable,78.8954623236201,,,,
 decode,agentx,full,0,140,140,dp8,,unattainable,0,,,,
-decode,agentx,full,0,140,140,owner_g8,,unattainable,69.20415316260517,,,,
-decode,agentx,full,0,140,140,owner_g4,,unattainable,66.8896329604137,,,,
-decode,agentx,full,0,knee,38.55167958798834,tp8,agentx/owner_g8_full_k0_c48,threshold_only,62.3931182492683,agentx/tp8_full_k0_c16,agentx/tp8_full_k0_c16,0.0,
-decode,agentx,full,0,knee,38.55167958798834,dp8,agentx/owner_g8_full_k0_c48,unattainable,0,,,,
-decode,agentx,full,0,knee,38.55167958798834,owner_g8,agentx/owner_g8_full_k0_c48,matched,38.55167958798834,agentx/owner_g8_full_k0_c48,agentx/owner_g8_full_k0_c48,0.0,
-decode,agentx,full,0,knee,38.55167958798834,owner_g4,agentx/owner_g8_full_k0_c48,matched,38.55167958798834,agentx/owner_g4_full_k0_c48,agentx/owner_g4_full_k0_c32,0.03525066941333374,
-decode,agentx,full,0,55,55,tp8,,threshold_only,62.3931182492683,agentx/tp8_full_k0_c16,agentx/tp8_full_k0_c16,0.0,
+decode,agentx,full,0,140,140,owner_g8,,unattainable,72.5438541994278,,,,
+decode,agentx,full,0,140,140,owner_g4,,unattainable,70.04773522392173,,,,
+decode,agentx,full,0,knee,42.33610533638513,tp8,agentx/owner_g8_full_k0_c64,threshold_only,64.0,agentx/tp8_full_k0_c128,agentx/tp8_full_k0_c128,0.0,
+decode,agentx,full,0,knee,42.33610533638513,dp8,agentx/owner_g8_full_k0_c64,unattainable,0,,,,
+decode,agentx,full,0,knee,42.33610533638513,owner_g8,agentx/owner_g8_full_k0_c64,matched,42.33610533638513,agentx/owner_g8_full_k0_c64,agentx/owner_g8_full_k0_c64,0.0,
+decode,agentx,full,0,knee,42.33610533638513,owner_g4,agentx/owner_g8_full_k0_c64,matched,42.33610533638513,agentx/owner_g4_full_k0_c64,agentx/owner_g4_full_k0_c48,0.07590218003868618,
+decode,agentx,full,0,55,55,tp8,,threshold_only,64.0,agentx/tp8_full_k0_c128,agentx/tp8_full_k0_c128,0.0,
 decode,agentx,full,0,55,55,dp8,,unattainable,0,,,,
-decode,agentx,full,0,55,55,owner_g8,,matched,55,agentx/owner_g8_full_k0_c24,agentx/owner_g8_full_k0_c16,0.6208591514872559,
-decode,agentx,full,0,55,55,owner_g4,,matched,55,agentx/owner_g4_full_k0_c24,agentx/owner_g4_full_k0_c16,0.7704036873612873,
-decode,agentx,full,0,65,65,tp8,,matched,65,agentx/tp8_full_k0_c12,agentx/tp8_full_k0_c8,0.28606215099800225,
+decode,agentx,full,0,55,55,owner_g8,,matched,55,agentx/owner_g8_full_k0_c32,agentx/owner_g8_full_k0_c24,0.9254794787057958,
+decode,agentx,full,0,55,55,owner_g4,,matched,55,agentx/owner_g4_full_k0_c24,agentx/owner_g4_full_k0_c16,0.21416019875865733,
+decode,agentx,full,0,65,65,tp8,,matched,65,agentx/tp8_full_k0_c12,agentx/tp8_full_k0_c8,0.08576297787835935,
 decode,agentx,full,0,65,65,dp8,,unattainable,0,,,,
-decode,agentx,full,0,65,65,owner_g8,,matched,65,agentx/owner_g8_full_k0_c12,agentx/owner_g8_full_k0_c8,0.8689463190791035,
-decode,agentx,full,0,65,65,owner_g4,,matched,65,agentx/owner_g4_full_k0_c8,agentx/owner_g4_full_k0_c4,0.28708848185861946,
-decode,agentx,full,8,85,85,tp8,,threshold_only,126.73713836680001,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
+decode,agentx,full,0,65,65,owner_g8,,matched,65,agentx/owner_g8_full_k0_c12,agentx/owner_g8_full_k0_c8,0.5797938468760769,
+decode,agentx,full,0,65,65,owner_g4,,matched,65,agentx/owner_g4_full_k0_c12,agentx/owner_g4_full_k0_c8,0.7294074281346336,
+decode,agentx,full,8,85,85,tp8,,threshold_only,153.90957392742087,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
 decode,agentx,full,8,85,85,dp8,,unattainable,0,,,,
-decode,agentx,full,8,85,85,owner_g8,,matched,85,agentx/owner_g8_full_k8_c128,agentx/owner_g8_full_k8_c96,0.4418583928021286,
-decode,agentx,full,8,85,85,owner_g4,,threshold_only,88.44507701544426,agentx/owner_g4_full_k8_c256,agentx/owner_g4_full_k8_c256,0.0,
-decode,agentx,full,8,140,140,tp8,,matched,140,agentx/tp8_full_k8_c12,agentx/tp8_full_k8_c8,0.5908529974186941,
+decode,agentx,full,8,85,85,owner_g8,,threshold_only,87.1415198706493,agentx/owner_g8_full_k8_c128,agentx/owner_g8_full_k8_c128,0.0,
+decode,agentx,full,8,85,85,owner_g4,,threshold_only,91.47632435424009,agentx/owner_g4_full_k8_c256,agentx/owner_g4_full_k8_c256,0.0,
+decode,agentx,full,8,140,140,tp8,,threshold_only,153.90957392742087,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
 decode,agentx,full,8,140,140,dp8,,unattainable,0,,,,
-decode,agentx,full,8,140,140,owner_g8,,matched,140,agentx/owner_g8_full_k8_c8,agentx/owner_g8_full_k8_c4,0.02952975122745759,
-decode,agentx,full,8,140,140,owner_g4,,matched,140,agentx/owner_g4_full_k8_c4,agentx/owner_g4_full_k8_c2,0.6096741008259455,
-decode,agentx,full,8,knee,88.91049757186369,tp8,agentx/owner_g8_full_k8_c64,threshold_only,126.73713836680001,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
-decode,agentx,full,8,knee,88.91049757186369,dp8,agentx/owner_g8_full_k8_c64,unattainable,0,,,,
-decode,agentx,full,8,knee,88.91049757186369,owner_g8,agentx/owner_g8_full_k8_c64,matched,88.91049757186369,agentx/owner_g8_full_k8_c64,agentx/owner_g8_full_k8_c64,0.0,
-decode,agentx,full,8,knee,88.91049757186369,owner_g4,agentx/owner_g8_full_k8_c64,matched,88.91049757186369,agentx/owner_g4_full_k8_c80,agentx/owner_g4_full_k8_c64,0.18999640681659893,
-decode,agentx,full,8,120,120,tp8,,threshold_only,126.73713836680001,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
+decode,agentx,full,8,140,140,owner_g8,,matched,140,agentx/owner_g8_full_k8_c12,agentx/owner_g8_full_k8_c8,0.11695109855231882,
+decode,agentx,full,8,140,140,owner_g4,,matched,140,agentx/owner_g4_full_k8_c12,agentx/owner_g4_full_k8_c8,0.04633576811350131,
+decode,agentx,full,8,knee,93.14649598242133,tp8,agentx/owner_g8_full_k8_c64,threshold_only,153.90957392742087,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
+decode,agentx,full,8,knee,93.14649598242133,dp8,agentx/owner_g8_full_k8_c64,unattainable,0,,,,
+decode,agentx,full,8,knee,93.14649598242133,owner_g8,agentx/owner_g8_full_k8_c64,matched,93.14649598242133,agentx/owner_g8_full_k8_c64,agentx/owner_g8_full_k8_c64,0.0,
+decode,agentx,full,8,knee,93.14649598242133,owner_g4,agentx/owner_g8_full_k8_c64,matched,93.14649598242133,agentx/owner_g4_full_k8_c80,agentx/owner_g4_full_k8_c64,0.5249651083191853,
+decode,agentx,full,8,120,120,tp8,,threshold_only,153.90957392742087,agentx/tp8_full_k8_c128,agentx/tp8_full_k8_c128,0.0,
 decode,agentx,full,8,120,120,dp8,,unattainable,0,,,,
-decode,agentx,full,8,120,120,owner_g8,,matched,120,agentx/owner_g8_full_k8_c12,agentx/owner_g8_full_k8_c8,0.27284863709002,
-decode,agentx,full,8,120,120,owner_g4,,matched,120,agentx/owner_g4_full_k8_c12,agentx/owner_g4_full_k8_c8,0.25596182285353736,
-decode,v31,full,0,85,85,tp8,,unattainable,76.45259983431731,,,,
+decode,agentx,full,8,120,120,owner_g8,,matched,120,agentx/owner_g8_full_k8_c32,agentx/owner_g8_full_k8_c24,0.6922616013407893,
+decode,agentx,full,8,120,120,owner_g4,,matched,120,agentx/owner_g4_full_k8_c32,agentx/owner_g4_full_k8_c24,0.4973731225906737,
+decode,v31,full,0,85,85,tp8,,unattainable,80.15584499770519,,,,
 decode,v31,full,0,85,85,dp8,,unattainable,0,,,,
-decode,v31,full,0,85,85,owner_g8,,unattainable,70.0515023271313,,,,
-decode,v31,full,0,85,85,owner_g4,,unattainable,67.6810187575466,,,,
-decode,v31,full,0,140,140,tp8,,unattainable,76.45259983431731,,,,
+decode,v31,full,0,85,85,owner_g8,,unattainable,73.12614157603623,,,,
+decode,v31,full,0,85,85,owner_g4,,unattainable,70.54673626414659,,,,
+decode,v31,full,0,140,140,tp8,,unattainable,80.15584499770519,,,,
 decode,v31,full,0,140,140,dp8,,unattainable,0,,,,
-decode,v31,full,0,140,140,owner_g8,,unattainable,70.0515023271313,,,,
-decode,v31,full,0,140,140,owner_g4,,unattainable,67.6810187575466,,,,
-decode,v31,full,0,knee,32.97346383568462,tp8,v31/owner_g8_full_k0_c80,threshold_only,62.20638017380455,v31/tp8_full_k0_c16,v31/tp8_full_k0_c16,0.0,
-decode,v31,full,0,knee,32.97346383568462,dp8,v31/owner_g8_full_k0_c80,unattainable,0,,,,
-decode,v31,full,0,knee,32.97346383568462,owner_g8,v31/owner_g8_full_k0_c80,matched,32.97346383568462,v31/owner_g8_full_k0_c80,v31/owner_g8_full_k0_c80,0.0,
-decode,v31,full,0,knee,32.97346383568462,owner_g4,v31/owner_g8_full_k0_c80,matched,32.97346383568462,v31/owner_g4_full_k0_c80,v31/owner_g4_full_k0_c64,0.026804325991306187,
-decode,v31,full,0,55,55,tp8,,threshold_only,62.20638017380455,v31/tp8_full_k0_c16,v31/tp8_full_k0_c16,0.0,
+decode,v31,full,0,140,140,owner_g8,,unattainable,73.12614157603623,,,,
+decode,v31,full,0,140,140,owner_g4,,unattainable,70.54673626414659,,,,
+decode,v31,full,0,knee,40.21275280425751,tp8,v31/owner_g8_full_k0_c80,threshold_only,63.84429380542741,v31/tp8_full_k0_c128,v31/tp8_full_k0_c128,0.0,
+decode,v31,full,0,knee,40.21275280425751,dp8,v31/owner_g8_full_k0_c80,unattainable,0,,,,
+decode,v31,full,0,knee,40.21275280425751,owner_g8,v31/owner_g8_full_k0_c80,matched,40.21275280425751,v31/owner_g8_full_k0_c80,v31/owner_g8_full_k0_c80,0.0,
+decode,v31,full,0,knee,40.21275280425751,owner_g4,v31/owner_g8_full_k0_c80,matched,40.21275280425751,v31/owner_g4_full_k0_c80,v31/owner_g4_full_k0_c64,0.03930420182098878,
+decode,v31,full,0,55,55,tp8,,threshold_only,63.84429380542741,v31/tp8_full_k0_c128,v31/tp8_full_k0_c128,0.0,
 decode,v31,full,0,55,55,dp8,,unattainable,0,,,,
-decode,v31,full,0,55,55,owner_g8,,matched,55,v31/owner_g8_full_k0_c24,v31/owner_g8_full_k0_c16,0.5678445118943881,
-decode,v31,full,0,55,55,owner_g4,,matched,55,v31/owner_g4_full_k0_c24,v31/owner_g4_full_k0_c16,0.7193022847590478,
-decode,v31,full,0,65,65,tp8,,matched,65,v31/tp8_full_k0_c12,v31/tp8_full_k0_c8,0.2900724940655241,
+decode,v31,full,0,55,55,owner_g8,,matched,55,v31/owner_g8_full_k0_c32,v31/owner_g8_full_k0_c24,0.8149247892557818,
+decode,v31,full,0,55,55,owner_g4,,matched,55,v31/owner_g4_full_k0_c24,v31/owner_g4_full_k0_c16,0.13317180606468018,
+decode,v31,full,0,65,65,tp8,,matched,65,v31/tp8_full_k0_c12,v31/tp8_full_k0_c8,0.08591442738877715,
 decode,v31,full,0,65,65,dp8,,unattainable,0,,,,
-decode,v31,full,0,65,65,owner_g8,,matched,65,v31/owner_g8_full_k0_c12,v31/owner_g8_full_k0_c8,0.8640013882136162,
-decode,v31,full,0,65,65,owner_g4,,matched,65,v31/owner_g4_full_k0_c8,v31/owner_g4_full_k0_c4,0.2726999931335419,
-decode,v31,full,8,85,85,tp8,,threshold_only,118.1529363975375,v31/tp8_full_k8_c128,v31/tp8_full_k8_c128,0.0,
+decode,v31,full,0,65,65,owner_g8,,matched,65,v31/owner_g8_full_k0_c12,v31/owner_g8_full_k0_c8,0.5682197092425489,
+decode,v31,full,0,65,65,owner_g4,,matched,65,v31/owner_g4_full_k0_c12,v31/owner_g4_full_k0_c8,0.7174795962336027,
+decode,v31,full,8,85,85,tp8,,threshold_only,143.06661563849678,v31/tp8_full_k8_c128,v31/tp8_full_k8_c128,0.0,
 decode,v31,full,8,85,85,dp8,,unattainable,0,,,,
-decode,v31,full,8,85,85,owner_g8,,matched,85,v31/owner_g8_full_k8_c80,v31/owner_g8_full_k8_c64,0.906503257347187,
-decode,v31,full,8,85,85,owner_g4,,matched,85,v31/owner_g4_full_k8_c80,v31/owner_g4_full_k8_c64,0.8405087098051038,
-decode,v31,full,8,140,140,tp8,,matched,140,v31/tp8_full_k8_c12,v31/tp8_full_k8_c8,0.9325383130936962,
+decode,v31,full,8,85,85,owner_g8,,matched,85,v31/owner_g8_full_k8_c80,v31/owner_g8_full_k8_c64,0.1670403494843046,
+decode,v31,full,8,85,85,owner_g4,,matched,85,v31/owner_g4_full_k8_c96,v31/owner_g4_full_k8_c80,0.3224635067520433,
+decode,v31,full,8,140,140,tp8,,threshold_only,143.06661563849678,v31/tp8_full_k8_c128,v31/tp8_full_k8_c128,0.0,
 decode,v31,full,8,140,140,dp8,,unattainable,0,,,,
-decode,v31,full,8,140,140,owner_g8,,unattainable,139.53214808577366,,,,
-decode,v31,full,8,140,140,owner_g4,,unattainable,136.51973468788592,,,,
-decode,v31,full,8,knee,82.28331296867583,tp8,v31/owner_g4_full_k8_c96,threshold_only,118.1529363975375,v31/tp8_full_k8_c128,v31/tp8_full_k8_c128,0.0,
-decode,v31,full,8,knee,82.28331296867583,dp8,v31/owner_g4_full_k8_c96,unattainable,0,,,,
-decode,v31,full,8,knee,82.28331296867583,owner_g8,v31/owner_g4_full_k8_c96,matched,82.28331296867583,v31/owner_g8_full_k8_c80,v31/owner_g8_full_k8_c64,0.27495350650397365,
-decode,v31,full,8,knee,82.28331296867583,owner_g4,v31/owner_g4_full_k8_c96,matched,82.28331296867583,v31/owner_g4_full_k8_c96,v31/owner_g4_full_k8_c96,0.0,
-decode,v31,full,8,120,120,tp8,,matched,120,v31/tp8_full_k8_c16,v31/tp8_full_k8_c12,0.49938372124889985,
+decode,v31,full,8,140,140,owner_g8,,matched,140,v31/owner_g8_full_k8_c12,v31/owner_g8_full_k8_c8,0.2737442901465897,
+decode,v31,full,8,140,140,owner_g4,,matched,140,v31/owner_g4_full_k8_c12,v31/owner_g4_full_k8_c8,0.2574108295241342,
+decode,v31,full,8,knee,85.8919877389371,tp8,v31/owner_g4_full_k8_c80,threshold_only,143.06661563849678,v31/tp8_full_k8_c128,v31/tp8_full_k8_c128,0.0,
+decode,v31,full,8,knee,85.8919877389371,dp8,v31/owner_g4_full_k8_c80,unattainable,0,,,,
+decode,v31,full,8,knee,85.8919877389371,owner_g8,v31/owner_g4_full_k8_c80,matched,85.8919877389371,v31/owner_g8_full_k8_c80,v31/owner_g8_full_k8_c64,0.3219152785011689,
+decode,v31,full,8,knee,85.8919877389371,owner_g4,v31/owner_g4_full_k8_c80,matched,85.8919877389371,v31/owner_g4_full_k8_c80,v31/owner_g4_full_k8_c80,0.0,
+decode,v31,full,8,120,120,tp8,,threshold_only,143.06661563849678,v31/tp8_full_k8_c128,v31/tp8_full_k8_c128,0.0,
 decode,v31,full,8,120,120,dp8,,unattainable,0,,,,
-decode,v31,full,8,120,120,owner_g8,,matched,120,v31/owner_g8_full_k8_c12,v31/owner_g8_full_k8_c8,0.42324914770014255,
-decode,v31,full,8,120,120,owner_g4,,matched,120,v31/owner_g4_full_k8_c12,v31/owner_g4_full_k8_c8,0.4412702680098958,
-prefill,agentx,full,,TTFT 1 s,,cp1,,matched,,production/agentx_cp1_c209,production/agentx_cp1_c210,0.5320155,decomposition_and_tiers.csv
-prefill,agentx,full,,saturation,,cp1,,matched,,production/agentx_cp1_c1536,production/agentx_cp1_c1536,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,cp2,,matched,,production/agentx_cp2_c240,production/agentx_cp2_c241,0.7291608,decomposition_and_tiers.csv
+decode,v31,full,8,120,120,owner_g8,,matched,120,v31/owner_g8_full_k8_c24,v31/owner_g8_full_k8_c16,0.12832698234323667,
+decode,v31,full,8,120,120,owner_g4,,matched,120,v31/owner_g4_full_k8_c24,v31/owner_g4_full_k8_c16,0.00012015063377816056,
+prefill,agentx,full,,TTFT 1 s,,cp1,,matched,,production/agentx_cp1_c192,production/agentx_cp1_c208,0.8360112,decomposition_and_tiers.csv
+prefill,agentx,full,,saturation,,cp1,,matched,,production/agentx_cp1_c1024,production/agentx_cp1_c1024,0.0,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,cp2,,matched,,production/agentx_cp2_c224,production/agentx_cp2_c236,0.78275937,decomposition_and_tiers.csv
 prefill,agentx,full,,saturation,,cp2,,matched,,production/agentx_cp2_c768,production/agentx_cp2_c768,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,cp4,,matched,,production/agentx_cp4_c229,production/agentx_cp4_c230,0.6670384,decomposition_and_tiers.csv
-prefill,agentx,full,,saturation,,cp4,,matched,,production/agentx_cp4_c512,production/agentx_cp4_c512,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,cp8,,matched,,production/agentx_cp8_c194,production/agentx_cp8_c195,0.49647462,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,cp4,,matched,,production/agentx_cp4_c192,production/agentx_cp4_c224,0.9316522,decomposition_and_tiers.csv
+prefill,agentx,full,,saturation,,cp4,,matched,,production/agentx_cp4_c384,production/agentx_cp4_c384,0.0,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,cp8,,matched,,production/agentx_cp8_c160,production/agentx_cp8_c192,0.8049054,decomposition_and_tiers.csv
 prefill,agentx,full,,saturation,,cp8,,matched,,production/agentx_cp8_c320,production/agentx_cp8_c320,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,dp8,,matched,,production/agentx_dp8_c67,production/agentx_dp8_c68,0.55828273,decomposition_and_tiers.csv
-prefill,agentx,full,,saturation,,dp8,,matched,,production/agentx_dp8_c1152,production/agentx_dp8_c1152,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,owner_g4,,matched,,production/agentx_owner_g4_c101,production/agentx_owner_g4_c102,0.30198377,decomposition_and_tiers.csv
-prefill,agentx,full,,saturation,,owner_g4,,matched,,production/agentx_owner_g4_c896,production/agentx_owner_g4_c896,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,owner_g8,,matched,,production/agentx_owner_g8_c71,production/agentx_owner_g8_c72,0.5374374,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,dp8,,matched,,production/agentx_dp8_c32,production/agentx_dp8_c64,0.6823647,decomposition_and_tiers.csv
+prefill,agentx,full,,saturation,,dp8,,matched,,production/agentx_dp8_c1536,production/agentx_dp8_c1536,0.0,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,owner_g4,,matched,,production/agentx_owner_g4_c64,production/agentx_owner_g4_c80,0.65578437,decomposition_and_tiers.csv
+prefill,agentx,full,,saturation,,owner_g4,,matched,,production/agentx_owner_g4_c512,production/agentx_owner_g4_c512,0.0,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,owner_g8,,matched,,production/agentx_owner_g8_c48,production/agentx_owner_g8_c64,0.0020348527,decomposition_and_tiers.csv
 prefill,agentx,full,,saturation,,owner_g8,,matched,,production/agentx_owner_g8_c512,production/agentx_owner_g8_c512,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,pp8,,matched,,production/agentx_pp8_c360,production/agentx_pp8_c361,0.14816214,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,pp8,,matched,,production/agentx_pp8_c320,production/agentx_pp8_c352,0.634575,decomposition_and_tiers.csv
 prefill,agentx,full,,saturation,,pp8,,matched,,production/agentx_pp8_c512,production/agentx_pp8_c512,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,tp8,,matched,,production/agentx_tp8_c140,production/agentx_tp8_c141,0.9834004,decomposition_and_tiers.csv
-prefill,agentx,full,,saturation,,tp8,,matched,,production/agentx_tp8_c288,production/agentx_tp8_c288,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,cp1,,matched,,production/v31_cp1_c383,production/v31_cp1_c384,0.56224465,decomposition_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,tp8,,matched,,production/agentx_tp8_c140,production/agentx_tp8_c141,0.37099293,decomposition_and_tiers.csv
+prefill,agentx,full,,saturation,,tp8,,matched,,production/agentx_tp8_c224,production/agentx_tp8_c224,0.0,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,cp1,,matched,,production/v31_cp1_c320,production/v31_cp1_c383,0.8469349,decomposition_and_tiers.csv
 prefill,v31,full,,observed peak,,cp1,,matched,,production/v31_cp1_c2048,production/v31_cp1_c2048,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,cp2,,matched,,production/v31_cp2_c400,production/v31_cp2_c401,0.27047864,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,cp2,,matched,,production/v31_cp2_c384,production/v31_cp2_c393,0.6765125,decomposition_and_tiers.csv
 prefill,v31,full,,saturation,,cp2,,matched,,production/v31_cp2_c3072,production/v31_cp2_c3072,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,cp4,,matched,,production/v31_cp4_c383,production/v31_cp4_c384,0.27324668,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,cp4,,matched,,production/v31_cp4_c320,production/v31_cp4_c380,0.86266196,decomposition_and_tiers.csv
 prefill,v31,full,,saturation,,cp4,,matched,,production/v31_cp4_c2048,production/v31_cp4_c2048,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,cp8,,matched,,production/v31_cp8_c350,production/v31_cp8_c351,0.8920626,decomposition_and_tiers.csv
-prefill,v31,full,,saturation,,cp8,,matched,,production/v31_cp8_c896,production/v31_cp8_c896,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,dp8,,matched,,production/v31_dp8_c599,production/v31_dp8_c600,0.31545338,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,cp8,,matched,,production/v31_cp8_c342,production/v31_cp8_c347,0.45653814,decomposition_and_tiers.csv
+prefill,v31,full,,saturation,,cp8,,matched,,production/v31_cp8_c768,production/v31_cp8_c768,0.0,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,dp8,,matched,,production/v31_dp8_c512,production/v31_dp8_c564,0.2371701,decomposition_and_tiers.csv
 prefill,v31,full,,saturation,,dp8,,matched,,production/v31_dp8_c7168,production/v31_dp8_c7168,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,owner_g4,,matched,,production/v31_owner_g4_c584,production/v31_owner_g4_c585,0.68461806,decomposition_and_tiers.csv
-prefill,v31,full,,saturation,,owner_g4,,matched,,production/v31_owner_g4_c2560,production/v31_owner_g4_c2560,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,owner_g8,,matched,,production/v31_owner_g8_c474,production/v31_owner_g8_c475,0.626665,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,owner_g4,,matched,,production/v31_owner_g4_c512,production/v31_owner_g4_c550,0.3283245,decomposition_and_tiers.csv
+prefill,v31,full,,saturation,,owner_g4,,matched,,production/v31_owner_g4_c2048,production/v31_owner_g4_c2048,0.0,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,owner_g8,,matched,,production/v31_owner_g8_c441,production/v31_owner_g8_c448,0.18874142,decomposition_and_tiers.csv
 prefill,v31,full,,saturation,,owner_g8,,matched,,production/v31_owner_g8_c1536,production/v31_owner_g8_c1536,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,pp8,,matched,,production/v31_pp8_c766,production/v31_pp8_c767,0.38801384,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,pp8,,matched,,production/v31_pp8_c704,production/v31_pp8_c764,0.43270627,decomposition_and_tiers.csv
 prefill,v31,full,,saturation,,pp8,,matched,,production/v31_pp8_c1536,production/v31_pp8_c1536,0.0,decomposition_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,tp8,,matched,,production/v31_tp8_c338,production/v31_tp8_c339,0.15660144,decomposition_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,tp8,,matched,,production/v31_tp8_c320,production/v31_tp8_c334,0.813621,decomposition_and_tiers.csv
 prefill,v31,full,,saturation,,tp8,,matched,,production/v31_tp8_c640,production/v31_tp8_c640,0.0,decomposition_and_tiers.csv
-prefill,agentx,full,,TTFT 1 s,,pp8_4k,,matched,,pp4k/agentx_pp8_c274,pp4k/agentx_pp8_c280,0.80972534,pp4k_cost_and_tiers.csv
+prefill,agentx,full,,TTFT 1 s,,pp8_4k,,matched,,pp4k/agentx_pp8_c256,pp4k/agentx_pp8_c262,0.9703367,pp4k_cost_and_tiers.csv
 prefill,agentx,full,,saturation,,pp8_4k,,matched,,pp4k/agentx_pp8_c384,pp4k/agentx_pp8_c384,0.0,pp4k_cost_and_tiers.csv
-prefill,v31,full,,TTFT 1 s,,pp8_4k,,matched,,pp4k/v31_pp8_c599,pp4k/v31_pp8_c614,0.17035198,pp4k_cost_and_tiers.csv
+prefill,v31,full,,TTFT 1 s,,pp8_4k,,matched,,pp4k/v31_pp8_c536,pp4k/v31_pp8_c588,0.42899227,pp4k_cost_and_tiers.csv
 prefill,v31,full,,saturation,,pp8_4k,,matched,,pp4k/v31_pp8_c1280,pp4k/v31_pp8_c1280,0.0,pp4k_cost_and_tiers.csv

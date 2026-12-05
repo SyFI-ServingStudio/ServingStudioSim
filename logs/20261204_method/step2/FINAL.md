@@ -1,5 +1,7 @@
 # MiniMax-M4 单独 decode 的吞吐、速度与成本
 
+> **计价口径（2026-12-05 复跑）。** 400 个主点和 14 个预留点已改用借用的 DeepSeek-V4.1-Flash 路由，并由模拟器按定价 DB（运行时实测 DB 合并 borrowed-routing 补测）及其缓存计价重跑；[points.csv](points.csv)、[knees.csv](knees.csv)、[envelopes.csv](envelopes.csv)、[逐批分解](step_by_batch.csv) 和[离线图](charts.html)均为新口径。下文正文数字仍是旧口径（均匀路由）的文字记录。新口径的成本拐点：完整 AgentX 为 owner g8 c64，每用户 93.1 tok/s，每千请求 1.654 美元（旧 88.9 tok/s、1.731）；完整 TraceLab v3.1 为 owner g4 c80，每用户 85.9 tok/s，0.808 美元（旧 owner g4 c96，82.3 tok/s、0.828）；按并发预留草稿后为 owner g8 c64，89.8 tok/s，0.838 美元（旧 owner g8 c72，83.2 tok/s、0.825）。
+
 **完整 AgentX 上，owner g8 在 c64 达到成本拐点**：每用户 88.9 tok/s，每卡 0.642 req/s、691.5 个输出 tok/s，每千请求 1.731 美元。若将每用户速度门槛提高到 160 tok/s，在已测点中 TP8 c4 的请求成本最低，为 12.202 美元/千请求。TraceLab v3.1 的输出较短，在按并发预留草稿 KV 后，拐点为 owner g8 c72，每用户 83.2 tok/s，每千请求 0.825 美元。
 
 本报告采用**八卡单节点 CPU 模拟，内核时间取自 B200，显存预算取自 B300**。c 表示独立请求并发上限。请求入场时整个前缀已在目标 KV 中，保留一个输入 token 产生首 token。成本只含 D 端八张 GPU 按时计费。图中可切换输入、吞吐定义、成本单位和深度，点击图例隐藏系列，悬停查看各点。[离线交互图](charts.html) · [全部 400 点](points.csv) · [14 个草稿池对照点](reserve_points.csv)
