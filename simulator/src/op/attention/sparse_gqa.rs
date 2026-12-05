@@ -459,6 +459,7 @@ mod tests {
             },
             coverage: crate::timing::CoverageFlags::EMPTY,
             backend_index: 0,
+            routing_imbalance_ms: 0.0,
         });
         assert!((metrics.m.time_ms - (100.0 + 3.0 * 9000.0) / 4.0).abs() < 1e-3);
         assert_eq!(metrics.backend_index, 0);
