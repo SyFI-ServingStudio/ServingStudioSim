@@ -313,7 +313,7 @@ impl Default for MinimaxM4Backends {
             ep_combine: vec!["mnnvl_lamport"],
             fused_moe: vec!["flashinfer_trtllm_sm100_mxfp4"],
             sparse_attn_decode: vec!["cute_paged_decode", "gluon_paged_tcgen05", "split_decode", "tilelang", "triton"],
-            sparse_attn_prefill: vec!["fa4_paged_prefill", "sm100_paged_umma", "tilelang", "triton", "trtllm_selected_pages"],
+            sparse_attn_prefill: vec!["fa4_paged_prefill", "sm100_paged_umma", "tilelang", "triton"],
             qk_glue: vec!["triton_shared_kv"],
             indexer_kv: vec!["tilelang"],
             indexer_logits: vec!["deepgemm_sm100"],
