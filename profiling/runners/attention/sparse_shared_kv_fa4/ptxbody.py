@@ -1,4 +1,4 @@
-"""Route A cross-row persistent variant. See crossrow.py in routes/a_crossrow."""
+"""Route D softmax variant of the crossrow kernel (routes/d_softmax/gen.py: corr_early + idiv + emu=20)."""
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path

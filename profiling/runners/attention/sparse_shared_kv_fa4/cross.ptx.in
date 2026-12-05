@@ -88,7 +88,7 @@ setp.lt.u32 pred,warp,8; @pred bra SOFT; setp.lt.u32 pred,warp,12; @pred bra COR
     PROD_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;
     and.b32 c_b,c_k,1; shr.u32 phase,c_k,1; and.b32 phase,phase,1; mad.lo.u32 br,c_b,8,sm; add.u32 br,br,175424; W_PQR: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_PQR; mad.lo.u32 sp,c_b,4,sm; ld.shared.u32 c_n,[sp+175360]; mul.lo.u32 c_moff,c_b,1536;
     mov.u32 t,0;
-    PROD_LOOP: rem.u32 ks,c_g,4; setp.lt.u32 pred,c_g,4; @pred bra PROD_NEW; div.u32 phase,c_g,4; sub.u32 phase,phase,1; and.b32 phase,phase,1; mad.lo.u32 br,ks,8,sm; add.u32 br,br,177312; W_LOAD: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_LOAD;
+    PROD_LOOP: and.b32 ks,c_g,3; setp.lt.u32 pred,c_g,4; @pred bra PROD_NEW; shr.u32 phase,c_g,2; sub.u32 phase,phase,1; and.b32 phase,phase,1; mad.lo.u32 br,ks,8,sm; add.u32 br,br,177312; W_LOAD: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_LOAD;
     PROD_NEW: and.b32 side,t,1; mov.u32 idx,t; mul.lo.u32 idx,idx,8;  shr.u32 chunk,lane,3; and.b32 pp,lane,7; add.u32 idx,idx,pp;
     mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,172160; add.u32 sp,sp,c_moff; ld.shared.u32 phys,[sp]; shl.b32 phys,phys,1; mov.u32 zz,0; shl.b32 xx,chunk,6;
     mad.lo.u32 sp,ks,34816,sm; add.u32 sp,sp,32768; mad.lo.u32 sp,pp,4096,sp;
@@ -106,7 +106,7 @@ setp.lt.u32 pred,warp,8; @pred bra SOFT; setp.lt.u32 pred,warp,12; @pred bra COR
     sub.u32 xx,c_kp,1; and.b32 phase,xx,1; add.u32 br,sm,175448; W_OFA: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_OFA;
     PV_GOA: mov.u32 t,c_gp; and.b32 side,t,1;
         add.u32 br,side,8; W_PA: bar.sync br,416; tcgen05.fence::after_thread_sync;
-        rem.u32 ks,t,4; mad.lo.u32 bp,ks,34816,sm; add.u32 bp,bp,32768; shr.u32 bp,bp,4; add.u32 bp,bp,32;
+        and.b32 ks,t,3; mad.lo.u32 bp,ks,34816,sm; add.u32 bp,bp,32768; shr.u32 bp,bp,4; add.u32 bp,bp,32;
         mad.lo.u32 pcol,side,128,tbase; add.u32 pcol,pcol,64; mad.lo.u32 ocol,side,0,tbase; add.u32 ocol,ocol,256;
         mad.lo.u32 sfa,side,128,tbase; add.u32 sfb,tbase,464; mad.lo.u32 sp,side,16,sm; ld.shared.v4.u32 {mask0,mask1,mask2,mask3},[sp+179712];
     and.b32 xx,mask0,mask1; and.b32 yy,mask2,mask3; and.b32 xx,xx,yy; setp.eq.u32 pred,xx,0xffffffff; @pred bra RESET_DONEA;
@@ -122,7 +122,7 @@ mad.lo.u32 br,ks,8,sm; add.u32 br,br,177312; @leader tcgen05.commit.cta_group::1
     add.u32 br,sm,175440; @leader tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br]; mov.u32 c_tp,0; add.u32 c_kp,c_kp,1;
     PV_DONEA:
     MMA_QK: mov.u32 t,c_gq;
-    rem.u32 ks,t,4; div.u32 phase,t,4; and.b32 phase,phase,1; mad.lo.u32 br,ks,8,sm; add.u32 br,br,177280;
+    and.b32 ks,t,3; shr.u32 phase,t,2; and.b32 phase,phase,1; mad.lo.u32 br,ks,8,sm; add.u32 br,br,177280;
         W_QK: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_QK; tcgen05.fence::after_thread_sync;
         and.b32 side,t,1; add.u32 ap,c_qoff,sm;
         mad.lo.u32 bp,ks,34816,sm; add.u32 bp,bp,32768; shr.u32 ap,ap,4; shr.u32 bp,bp,4;
@@ -144,7 +144,7 @@ mad.lo.u32 br,side,8,sm; add.u32 br,br,177344; @leader tcgen05.commit.cta_group:
     sub.u32 xx,c_kp,1; and.b32 phase,xx,1; add.u32 br,sm,175448; W_OFB: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_OFB;
     PV_GOB: mov.u32 t,c_gp; and.b32 side,t,1;
         add.u32 br,side,8; W_PB: bar.sync br,416; tcgen05.fence::after_thread_sync;
-        rem.u32 ks,t,4; mad.lo.u32 bp,ks,34816,sm; add.u32 bp,bp,32768; shr.u32 bp,bp,4; add.u32 bp,bp,32;
+        and.b32 ks,t,3; mad.lo.u32 bp,ks,34816,sm; add.u32 bp,bp,32768; shr.u32 bp,bp,4; add.u32 bp,bp,32;
         mad.lo.u32 pcol,side,128,tbase; add.u32 pcol,pcol,64; mad.lo.u32 ocol,side,0,tbase; add.u32 ocol,ocol,256;
         mad.lo.u32 sfa,side,128,tbase; add.u32 sfb,tbase,464; mad.lo.u32 sp,side,16,sm; ld.shared.v4.u32 {mask0,mask1,mask2,mask3},[sp+179712];
     and.b32 xx,mask0,mask1; and.b32 yy,mask2,mask3; and.b32 xx,xx,yy; setp.eq.u32 pred,xx,0xffffffff; @pred bra RESET_DONEB;
@@ -333,18 +333,19 @@ max.f32 aLo,x0,0f4b000000; max.f32 aHi,x1,0f4b000000; prmt.b32 enc,aLo,aHi,0x541
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x2,x3}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x2,x3},packed2; ex2.approx.ftz.f32 x2,x2; ex2.approx.ftz.f32 x3,x3;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x3,x2;
-mov.b32 pk0,{pair0,pair1};
-mov.b64 packed1,{x4,x5}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x4,x5},packed2;
-max.f32 aLo,x4,0f4b000000; max.f32 aHi,x5,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+mov.b64 packed1,{x2,x3}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x2,x3},packed2;
+max.f32 aLo,x2,0f4b000000; max.f32 aHi,x3,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
-cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x6,x7}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x6,x7},packed2; ex2.approx.ftz.f32 x6,x6; ex2.approx.ftz.f32 x7,x7;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x7,x6;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
+mov.b32 pk0,{pair0,pair1};
+mov.b64 packed1,{x4,x5}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x4,x5},packed2; ex2.approx.ftz.f32 x4,x4; ex2.approx.ftz.f32 x5,x5;
+cvt.rn.satfinite.e4m3x2.f32 pair0,x5,x4;
+mov.b64 packed1,{x6,x7}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x6,x7},packed2;
+max.f32 aLo,x6,0f4b000000; max.f32 aHi,x7,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+add.u32 enc2,enc,0x02000200;
+fma.rn.f16x2 enc,enc,hcoef1,enc2;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
 mov.b32 pk1,{pair0,pair1};
 mov.b64 packed1,{x8,x9}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x8,x9},packed2;
 max.f32 aLo,x8,0f4b000000; max.f32 aHi,x9,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
@@ -352,7 +353,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x10,x11}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x10,x11},packed2; ex2.approx.ftz.f32 x10,x10; ex2.approx.ftz.f32 x11,x11;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x11,x10;
 mov.b32 pk2,{pair0,pair1};
 mov.b64 packed1,{x12,x13}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x12,x13},packed2;
@@ -361,7 +361,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x14,x15}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x14,x15},packed2; ex2.approx.ftz.f32 x14,x14; ex2.approx.ftz.f32 x15,x15;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x15,x14;
 mov.b32 pk3,{pair0,pair1};
 mov.b64 packed1,{x16,x17}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x16,x17},packed2;
@@ -369,18 +368,19 @@ max.f32 aLo,x16,0f4b000000; max.f32 aHi,x17,0f4b000000; prmt.b32 enc,aLo,aHi,0x5
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x18,x19}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x18,x19},packed2; ex2.approx.ftz.f32 x18,x18; ex2.approx.ftz.f32 x19,x19;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x19,x18;
-mov.b32 pk4,{pair0,pair1};
-mov.b64 packed1,{x20,x21}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x20,x21},packed2;
-max.f32 aLo,x20,0f4b000000; max.f32 aHi,x21,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+mov.b64 packed1,{x18,x19}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x18,x19},packed2;
+max.f32 aLo,x18,0f4b000000; max.f32 aHi,x19,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
-cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x22,x23}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x22,x23},packed2; ex2.approx.ftz.f32 x22,x22; ex2.approx.ftz.f32 x23,x23;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x23,x22;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
+mov.b32 pk4,{pair0,pair1};
+mov.b64 packed1,{x20,x21}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x20,x21},packed2; ex2.approx.ftz.f32 x20,x20; ex2.approx.ftz.f32 x21,x21;
+cvt.rn.satfinite.e4m3x2.f32 pair0,x21,x20;
+mov.b64 packed1,{x22,x23}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x22,x23},packed2;
+max.f32 aLo,x22,0f4b000000; max.f32 aHi,x23,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+add.u32 enc2,enc,0x02000200;
+fma.rn.f16x2 enc,enc,hcoef1,enc2;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
 mov.b32 pk5,{pair0,pair1};
 mov.b64 packed1,{x24,x25}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x24,x25},packed2;
 max.f32 aLo,x24,0f4b000000; max.f32 aHi,x25,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
@@ -388,7 +388,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x26,x27}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x26,x27},packed2; ex2.approx.ftz.f32 x26,x26; ex2.approx.ftz.f32 x27,x27;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x27,x26;
 mov.b32 pk6,{pair0,pair1};
 mov.b64 packed1,{x28,x29}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x28,x29},packed2;
@@ -397,7 +396,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x30,x31}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x30,x31},packed2; ex2.approx.ftz.f32 x30,x30; ex2.approx.ftz.f32 x31,x31;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x31,x30;
 mov.b32 pk7,{pair0,pair1};
 mov.b64 packed1,{x32,x33}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x32,x33},packed2;
@@ -405,18 +403,19 @@ max.f32 aLo,x32,0f4b000000; max.f32 aHi,x33,0f4b000000; prmt.b32 enc,aLo,aHi,0x5
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x34,x35}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x34,x35},packed2; ex2.approx.ftz.f32 x34,x34; ex2.approx.ftz.f32 x35,x35;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x35,x34;
-mov.b32 pk8,{pair0,pair1};
-mov.b64 packed1,{x36,x37}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x36,x37},packed2;
-max.f32 aLo,x36,0f4b000000; max.f32 aHi,x37,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+mov.b64 packed1,{x34,x35}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x34,x35},packed2;
+max.f32 aLo,x34,0f4b000000; max.f32 aHi,x35,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
-cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x38,x39}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x38,x39},packed2; ex2.approx.ftz.f32 x38,x38; ex2.approx.ftz.f32 x39,x39;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x39,x38;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
+mov.b32 pk8,{pair0,pair1};
+mov.b64 packed1,{x36,x37}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x36,x37},packed2; ex2.approx.ftz.f32 x36,x36; ex2.approx.ftz.f32 x37,x37;
+cvt.rn.satfinite.e4m3x2.f32 pair0,x37,x36;
+mov.b64 packed1,{x38,x39}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x38,x39},packed2;
+max.f32 aLo,x38,0f4b000000; max.f32 aHi,x39,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+add.u32 enc2,enc,0x02000200;
+fma.rn.f16x2 enc,enc,hcoef1,enc2;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
 mov.b32 pk9,{pair0,pair1};
 mov.b64 packed1,{x40,x41}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x40,x41},packed2;
 max.f32 aLo,x40,0f4b000000; max.f32 aHi,x41,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
@@ -424,7 +423,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x42,x43}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x42,x43},packed2; ex2.approx.ftz.f32 x42,x42; ex2.approx.ftz.f32 x43,x43;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x43,x42;
 mov.b32 pk10,{pair0,pair1};
 mov.b64 packed1,{x44,x45}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x44,x45},packed2;
@@ -433,7 +431,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x46,x47}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x46,x47},packed2; ex2.approx.ftz.f32 x46,x46; ex2.approx.ftz.f32 x47,x47;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x47,x46;
 mov.b32 pk11,{pair0,pair1};
 mov.b64 packed1,{x48,x49}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x48,x49},packed2;
@@ -441,18 +438,19 @@ max.f32 aLo,x48,0f4b000000; max.f32 aHi,x49,0f4b000000; prmt.b32 enc,aLo,aHi,0x5
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x50,x51}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x50,x51},packed2; ex2.approx.ftz.f32 x50,x50; ex2.approx.ftz.f32 x51,x51;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x51,x50;
-mov.b32 pk12,{pair0,pair1};
-mov.b64 packed1,{x52,x53}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x52,x53},packed2;
-max.f32 aLo,x52,0f4b000000; max.f32 aHi,x53,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+mov.b64 packed1,{x50,x51}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x50,x51},packed2;
+max.f32 aLo,x50,0f4b000000; max.f32 aHi,x51,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
 add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
-cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
-mov.b64 packed1,{x54,x55}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x54,x55},packed2; ex2.approx.ftz.f32 x54,x54; ex2.approx.ftz.f32 x55,x55;
-
-cvt.rn.satfinite.e4m3x2.f32 pair1,x55,x54;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
+mov.b32 pk12,{pair0,pair1};
+mov.b64 packed1,{x52,x53}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x52,x53},packed2; ex2.approx.ftz.f32 x52,x52; ex2.approx.ftz.f32 x53,x53;
+cvt.rn.satfinite.e4m3x2.f32 pair0,x53,x52;
+mov.b64 packed1,{x54,x55}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x54,x55},packed2;
+max.f32 aLo,x54,0f4b000000; max.f32 aHi,x55,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
+add.u32 enc2,enc,0x02000200;
+fma.rn.f16x2 enc,enc,hcoef1,enc2;
+cvt.rn.satfinite.e4m3x2.f16x2 pair1,enc;
 mov.b32 pk13,{pair0,pair1};
 mov.b64 packed1,{x56,x57}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x56,x57},packed2;
 max.f32 aLo,x56,0f4b000000; max.f32 aHi,x57,0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;
@@ -460,7 +458,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x58,x59}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x58,x59},packed2; ex2.approx.ftz.f32 x58,x58; ex2.approx.ftz.f32 x59,x59;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x59,x58;
 mov.b32 pk14,{pair0,pair1};
 mov.b64 packed1,{x60,x61}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {x60,x61},packed2;
@@ -469,7 +466,6 @@ add.u32 enc2,enc,0x02000200;
 fma.rn.f16x2 enc,enc,hcoef1,enc2;
 cvt.rn.satfinite.e4m3x2.f16x2 pair0,enc;
 mov.b64 packed1,{x62,x63}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {x62,x63},packed2; ex2.approx.ftz.f32 x62,x62; ex2.approx.ftz.f32 x63,x63;
-
 cvt.rn.satfinite.e4m3x2.f32 pair1,x63,x62;
 mov.b32 pk15,{pair0,pair1};
     mad.lo.u32 pcol,group,16,scol; add.u32 pcol,pcol,64; tcgen05.st.sync.aligned.32x32b.x16.b32 [pcol],{pk0,pk1,pk2,pk3,pk4,pk5,pk6,pk7,pk8,pk9,pk10,pk11,pk12,pk13,pk14,pk15}; tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;
@@ -479,7 +475,11 @@ mov.b32 pk15,{pair0,pair1};
     CORR_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;
     and.b32 c_b,c_k,1; shr.u32 phase,c_k,1; and.b32 phase,phase,1; mad.lo.u32 br,c_b,8,sm; add.u32 br,br,175424; W_CR: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_CR; mad.lo.u32 sp,c_b,4,sm; ld.shared.u32 c_n,[sp+175360]; mul.lo.u32 c_moff,c_b,1536;
     mov.u32 t,0; mov.f32 old,0fcb800000;
-    CORR_LOOP: and.b32 side,c_g,1; shr.u32 ev,c_g,1; and.b32 phase,ev,1; mad.lo.u32 br,side,8,sm; add.u32 br,br,177376; W_STAT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_STAT;
+    CORR_LOOP: and.b32 side,c_g,1; shr.u32 ev,c_g,1; and.b32 phase,ev,1; mad.lo.u32 br,side,8,sm; add.u32 br,br,177344; W_SQK: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SQK;
+    and.b32 ks,c_g,3; mad.lo.u32 idx,ks,34816,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;
+    and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx; mov.u32 yy,0x38;
+    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;
+    mad.lo.u32 br,side,8,sm; add.u32 br,br,177376; W_STAT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_STAT;
     mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; ld.shared.f32 tile_base,[sp+178432];
     sub.f32 tmpf,tile_base,old; setp.gt.f32 changed,tmpf,0f42800000; add.f32 m,tile_base,0f42800000; selp.f32 m,m,old,changed;
     mov.f32 old,m;
@@ -497,9 +497,6 @@ add.u32 tmp,sfa,2097152; tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{sf};
 add.u32 tmp,sfa,4194304; tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{sf};
 add.u32 tmp,sfa,6291456; tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{sf};
     tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;
-    and.b32 ks,c_g,3; mad.lo.u32 idx,ks,34816,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;
-    and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx; mov.u32 yy,0x38;
-    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;
     // An anchor change moves at least 129 binary units. Its FP32 FTZ correction equals zero.
     vote.sync.ballot.b32 mask0,!changed,0xffffffff; mad.lo.u32 sp,side,16,sm; and.b32 xx,warp,3; mad.lo.u32 sp,xx,4,sp;
     setp.eq.u32 pred,lane,0; @pred st.shared.u32 [sp+179712],mask0;
