@@ -5,7 +5,7 @@ Use this backend for **128-head MSA2 prefill on B200**. It takes the original FP
 Copy the directory as a package, including `full.ptx.in` and `short.ptx.in`. Production requires PyTorch, `cuda.bindings`, CuTe DSL and the CUDA driver. The production kernel builds with CuTe DSL 4.5.1 and 4.9.0. The optional tracer requires 4.9.0 with the IKET tools.
 
 ```python
-from msa2_fa4 import make_launch
+from msa2_fa4_early_q import make_launch
 launch = make_launch((q, kv, selected_blocks, block_table, request_id, position, out), 16)
 launch()  # one kernel; `out` is also returned
 ```
@@ -22,7 +22,12 @@ Warps 0–3 and 4–7 alternate 128-token score tiles and store packed FP8 P int
 
 ## Build, validation and tracing
 
-- From the package's parent, run `python -m msa2_fa4.compile_sm` to compile the production kernel offline for `sm_100a` and `sm_103a`.
+- From the package's parent, run `python -m msa2_fa4_early_q.compile_sm` to compile the production kernel offline for `sm_100a` and `sm_103a`.
 - The explorer's `frozen_check.py` runs the FP32 oracle on empty, padded, shuffled, partial and multi-request rows. Larger Q/K values exercise max corrections that ordinary bounded random inputs rarely take. Its single-token and empty-row checks require exact equality.
 - `make_launch(args,16,trace=True)` inserts CuTe IKET ranges around each tile's gather, QK, softmax, correction, PV and epilogue. Do not use the traced kernel for timings. In the explorer directory `./gpu.sh ./final_trace.sh` generates NCU and Perfetto files for 2,048 rows at 256Ki context.
 - The performance harness `cold_grid.py` explicitly constructs a CUPTI profiler with a read-displacement buffer of at least 256 MiB, outside the measured interval. It compares against TRT-LLM-gen on the same allocations and includes that backend's page remap and compact-output kernel.
+
+## 本次交接
+
+长上下文路径先发出 Q 的异步拷贝，再读取稀疏页元数据并分配 TMEM。原有 CTA 同步点等候三项工作完成。数值指令、输入布局和 API 沿用 elected 版本。B200 上的全部 25 个比较点及逐行 FP32 检查见 grid.csv。运行时只需 Python 源文件、两个 PTX 模板和原始许可证。
+

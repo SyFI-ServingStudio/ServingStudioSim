@@ -5,6 +5,14 @@
     .reg .b16 pair<2>; .reg .pred pred,ok,p2,changed,anychange;
     mov.u64 qptr,$0; mov.u64 desc,$1; mov.u64 bptr,$2; mov.u64 tableptr,$3; mov.u64 reqptr,$4; mov.u64 posptr,$5; mov.u64 optr,$6; mov.u32 sm,$7;
     mov.u32 tid,%tid.x; mov.u32 bi,%ctaid.x;  shr.u32 warp,tid,5; and.b32 lane,tid,31; and.b32 head,tid,127;
+    // Coalesced Q read; each 16B copies to [chunk][head][64] sw64. Zero-pad H16.
+    mov.u32 idx,tid;
+    QLOAD: shr.u32 side,idx,11; mov.u32 row,bi; min.u32 row,row,@LASTROW@; shr.u32 tok,idx,4; and.b32 tok,tok,127; and.b32 byte,idx,3; and.b32 chunk,idx,15; shr.u32 chunk,chunk,2;
+    shr.u32 tmp,tok,1; and.b32 tmp,tmp,3; xor.b32 byte,byte,tmp; shl.b32 byte,byte,4; mad.lo.u32 off,chunk,8192,byte; mad.lo.u32 off,tok,64,off; mad.lo.u32 sp,side,32768,off; add.u32 sp,sp,sm;
+    mad.lo.u32 pp,row,@H@,tok; shl.b32 pp,pp,4; and.b32 tmp,idx,15; add.u32 pp,pp,tmp; mul.wide.u32 gp,pp,16; add.u64 gp,gp,qptr;
+    setp.lt.u32 pred,tok,@H@; selp.u32 tmp,16,0,pred; cp.async.cg.shared.global [sp],[gp],16,tmp;
+    add.u32 idx,idx,512; setp.lt.u32 pred,idx,2048; @pred bra QLOAD;
+    cp.async.commit_group; 
     // The Q, sparse metadata and mbarriers are staged once per pair of query rows.
     shr.u32 side,tid,7; setp.ge.u32 pred,side,2; @pred bra META_END;
     mov.u32 row,bi; min.u32 row,row,@LASTROW@; mul.wide.u32 gp,row,4; add.u64 gp,gp,reqptr; ld.global.u32 req,[gp]; mul.wide.u32 gp,row,4; add.u64 gp,gp,posptr; ld.global.s32 pos,[gp];
@@ -17,14 +25,7 @@
     BAR_END:
     setp.eq.u32 pred,warp,12; @!pred bra ALLOC_END; add.u32 tmp,sm,163840; tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmp],512;
     ALLOC_END:
-    // Coalesced Q read; each 16B copies to [chunk][head][64] sw64. Zero-pad H16.
-    mov.u32 idx,tid;
-    QLOAD: shr.u32 side,idx,11; mov.u32 row,bi; min.u32 row,row,@LASTROW@; shr.u32 tok,idx,4; and.b32 tok,tok,127; and.b32 byte,idx,3; and.b32 chunk,idx,15; shr.u32 chunk,chunk,2;
-    shr.u32 tmp,tok,1; and.b32 tmp,tmp,3; xor.b32 byte,byte,tmp; shl.b32 byte,byte,4; mad.lo.u32 off,chunk,8192,byte; mad.lo.u32 off,tok,64,off; mad.lo.u32 sp,side,32768,off; add.u32 sp,sp,sm;
-    mad.lo.u32 pp,row,@H@,tok; shl.b32 pp,pp,4; and.b32 tmp,idx,15; add.u32 pp,pp,tmp; mul.wide.u32 gp,pp,16; add.u64 gp,gp,qptr;
-    setp.lt.u32 pred,tok,@H@; selp.u32 tmp,16,0,pred; cp.async.cg.shared.global [sp],[gp],16,tmp;
-    add.u32 idx,idx,512; setp.lt.u32 pred,idx,2048; @pred bra QLOAD;
-    cp.async.commit_group; cp.async.wait_group 0; fence.proxy.async.shared::cta; bar.sync 0; add.u32 sp,sm,163840; ld.shared.u32 tbase,[sp];
+cp.async.wait_group 0; fence.proxy.async.shared::cta; bar.sync 0; add.u32 sp,sm,163840; ld.shared.u32 tbase,[sp];
 setp.lt.u32 pred,warp,8; @pred bra SOFT; setp.lt.u32 pred,warp,12; @pred bra CORRECT;
         setmaxnreg.dec.sync.aligned.u32 40;
         setp.eq.u32 pred,warp,12; @pred bra MMA; setp.eq.u32 pred,warp,13; @pred bra PRODUCE; bra END;

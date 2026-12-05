@@ -14,7 +14,7 @@ def pieces(c,which):
     s=generate(c);st=c.stages;n=c.bn;pg=n//16;nt=(2*((c.width+2*pg-1)//(2*pg)) if c.singleton else 2*((c.width+pg-1)//pg))
     off=(2-c.singleton)*32768+c.stages*c.bn*256
     # split before warp dispatch, whose spelling changes for setmaxnreg branch-local variants
-    split=s.index('setp.lt.u32 pred,warp,8;'); head=s[:s.index('    // The Q')];base=head+f'add.u32 sp,sm,{off}; ld.shared.u32 tbase,[sp]; mov.u32 t,$8;\n'
+    split=s.index('setp.lt.u32 pred,warp,8;'); head=s[:s.index('    // Coalesced Q') if c.pages>128 else s.index('    // The Q')];base=head+f'add.u32 sp,sm,{off}; ld.shared.u32 tbase,[sp]; mov.u32 t,$8;\n'
     if c.pages<=128:
         base+=f'ld.shared.v4.u32 {{xx,yy,zz,ev}},[sm+{off+6000}]; max.u32 xx,xx,yy; max.u32 zz,zz,ev; max.u32 xx,xx,zz; max.u32 xx,xx,1; add.u32 xx,xx,15; shr.u32 nhalf,xx,4; shl.b32 ntile,nhalf,1; add.u32 nexit,ntile,2;\n'
     # Only addition is duplicate uniform wait to isolate the wait from the adjacent active work.

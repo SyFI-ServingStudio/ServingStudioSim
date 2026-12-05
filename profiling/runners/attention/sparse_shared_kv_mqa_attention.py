@@ -108,7 +108,10 @@ def _profile(
         idx = sorted({0, num_rows // 2, num_rows - 1})
         expected = torch.stack([reference(args, block_size, i) for i in idx])
         check_output(out[idx], expected)
-        time_ms = Timer.cupti(launch, warmup=3)
+        flush_bytes = max(256 << 20, 2 * torch.cuda.get_device_properties(q.device).L2_cache_size)
+        time_ms = Timer.cupti(
+            launch, warmup=3, clear_l2_bytes=flush_bytes if rows_per_request == 0 else None
+        )
         energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
         valid = (
             ((pos[:, None] - blocks * block_size + 1).clamp(0, block_size) * (blocks >= 0))

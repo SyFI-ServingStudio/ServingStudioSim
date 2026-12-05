@@ -1,0 +1,9 @@
+H128 MSA2 prefill / B200 / candidate msa2_fa4_early_q
+Parent: registered elected issuer at wt-m4-attn 57aa08db.
+SHA256(SHA256SUMS) = 5ac76541057b2358c018c2e9b228c3187cdd205e79bca17010254b412458982a
+Verification: from this directory run sha256sum -c SHA256SUMS.
+R2048 on a 131072-token prefix: paired CUPTI medians 293.37 -> 287.996 us. Three samples per implementation, each launch preceded by >=256 MiB displacement.
+All 12 prefix cells, 12 legacy final-context cells and R1024/32Ki final context pass the independent FP32 oracle for every head of every row. See grid.csv. Empty and singleton stress checks passed exactly. Other rows use the registered per-head 6% relative L2 criterion.
+CuTe compiled for sm_100a and sm_103a. Hardware measurements are B200 only.
+Raw: study/grid-early.log, study/measure-early.log, study/iket-early/.
+Ladder: ledger.csv. No simulator changes.
