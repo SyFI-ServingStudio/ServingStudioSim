@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MiniMax-M4 · 独立 prefill</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#182b35;background:#fbfbf8;font:16px/1.6 system-ui,sans-serif}main{max-width:80rem;margin:auto;padding:38px clamp(14px,3vw,44px) 60px}h1{font-size:clamp(28px,4vw,47px);line-height:1.17;margin:0 0 10px;letter-spacing:-.04em}h2{margin:0;font-size:1.28rem}p{color:#475b65;margin:.5em 0 1em}section{padding:24px 0;border-top:1px solid #b5c4c7}header{margin-bottom:22px}.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.seg{display:inline-flex;flex-wrap:wrap;gap:3px}.seg button,select{font:inherit;font-size:.87rem;color:#24414b;background:#fff;border:1px solid #bdcacc;border-radius:4px;padding:5px 10px;cursor:pointer}.seg button[aria-pressed=true]{background:#244b54;color:#fff}.plot{height:400px;position:relative}@media(max-width:620px){.plot{height:360px}main{padding-top:22px}}select{margin-left:8px}canvas{max-width:100%}
+</style><main><header><h1>MiniMax-M4 独立 prefill</h1><p>单节点八卡，B200 内核计时与 B300 显存预算。横轴采用窗口内完成请求计算的实际吞吐。统计窗口为模拟第 1–3 小时。</p><div class="seg" id="trace"></div></header>
+<section><div class="bar"><h2>首 token 延迟与每卡请求率</h2><div class="seg" id="stat"></div></div><p>圆点按闭环并发递增相连。菱形标出平均 TTFT 一秒交点，三角形标出饱和或观测峰值。悬停查看并发、首 token 延迟和两个半窗的吞吐差异。</p><div class="plot"><canvas id="lat"></canvas></div></section>
+<section><div class="bar"><h2>每百万实际 prefill token 的 GPU·秒</h2><div class="seg" id="op"></div></div><p>成本按迭代与统计窗口交叠的时长计入。切换操作点同时更新下方的缓存与长尾图。</p><div class="plot"><canvas id="cost"></canvas></div></section>
+<section><div class="bar"><h2>前缀命中与分层流量</h2><div class="seg" id="tier"></div></div><p>命中以完整 prompt 为分母。HBM 的等效复用速率由命中 token 换算；主机读写按实际搬运的 KV 字节计。</p><div class="plot"><canvas id="kv"></canvas></div></section>
+<section><h2>至少 32 Ki 新输入的请求</h2><p>四个指标的分母分别为完成请求数、TTFT 总和、执行的 prefill token 数和内核 GPU·秒。混合迭代按行分摊算力，悬停给出算力占比上下界。</p><div class="plot"><canvas id="tail"></canvas></div></section>
+<section><div class="bar"><h2>每 rank 的行预算如何影响吞吐与 TTFT</h2><div class="seg" id="variant"></div></div><p>各条线按并发递增连接。Owner 的 1K、2K 表示每个请求拥有者的预算上限；PP8 的 4K 表示每个流水微批的上限。</p><div class="plot"><canvas id="budget"></canvas></div></section>
+<section><div class="bar"><h2>代表形状的内核耗时</h2><label>布局<select id="layout"></select></label></div><p>单个工作迭代的关键路径按内核组归类。形状依次给出请求数、新输入行数与缓存前缀长度。悬停查看可计算的部分参考下界。</p><div class="plot"><canvas id="shape"></canvas></div></section>
+</main><script>/*CHARTJS*/</script><script>
+const d=/*DATA*/;
+const pal=['#16737c','#ba5937','#675993','#548139','#b07b27','#397cbc','#a83d71','#638896','#755344','#63696b'];
+const names={tp8:'TP8',dp8:'DP8',owner_g4:'Owner g4',owner_g8:'Owner g8',cp8:'CP-TP g8',cp4:'CP-TP g4',cp2:'CP-TP g2',cp1:'CP-TP g1',pp8:'PP8'};
+const order=['tp8','dp8','owner_g8','owner_g4','cp8','cp4','cp2','cp1','pp8'];const cols=Object.fromEntries(order.map((l,i)=>[l,pal[i]]));
+let st={trace:'agentx',stat:'ttft_mean_s',op:'TTFT 1 s',tier:'hit',layout:'tp8',variant:'ttft_mean_s'};
+let charts={}; const fmt=(x,k=2)=>Number(x).toLocaleString('zh-CN',{maximumFractionDigits:k});
+function seg(id,items){let div=document.getElementById(id);for(let [key,label] of items){let b=document.createElement('button');b.type='button';b.textContent=label;b.dataset.v=key;b.onclick=()=>{st[id]=key;draw()};div.append(b)}}
+seg('trace',[['agentx','AgentX 完整版'],['v31','TraceLab v3.1']]);seg('stat',[['ttft_mean_s','均值'],['ttft_p90_s','p90']]);seg('op',[['TTFT 1 s','平均 TTFT 一秒'],['saturation','饱和 / 观测峰值']]);seg('tier',[['hit','命中占比'],['traffic','GB/s/GPU']]);
+seg('variant',[['ttft_mean_s','均值'],['ttft_p90_s','p90']]);
+let layout=document.querySelector('#layout');for(let l of order.filter(x=>d.shape.some(r=>r.layout===x))){let o=new Option(names[l],l);layout.add(o)}layout.onchange=()=>{st.layout=layout.value;draw()};
+function chart(id,cfg){if(charts[id])charts[id].destroy();charts[id]=new Chart(document.getElementById(id),cfg)}
+function series(rows,fields,stacked,id,yTitle,detail){const data={labels:rows.map(x=>x.label),datasets:fields.map(([key,label],i)=>({label,data:rows.map(x=>x[key]??0),borderColor:pal[i%pal.length],backgroundColor:pal[i%pal.length],borderWidth:0}))};chart(id,{type:'bar',data,options:{responsive:true,maintainAspectRatio:false,animation:false,scales:{x:{stacked},y:{stacked,beginAtZero:true,title:{display:true,text:yTitle}}},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{afterLabel:e=>detail(rows[e.dataIndex],fields[e.datasetIndex][0])}}}}})}
+function draw(){
+ document.querySelectorAll('.seg').forEach(el=>el.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',st[el.id]===b.dataset.v)));
+ const groups=order.filter(l=>d.curve.some(r=>r.trace===st.trace&&r.layout===l)),pick=r=>r.trace===st.trace&&(st.op==='TTFT 1 s'?r.point===st.op:r.point!== 'TTFT 1 s');
+ const sets=groups.map(l=>{let pts=d.curve.filter(r=>r.trace===st.trace&&r.layout===l&&r[st.stat]>0).sort((a,b)=>a.c-b.c).map(r=>({...r,x:r.req_s_gpu,y:r[st.stat]}));
+ return {label:names[l],data:pts,showLine:true,borderColor:cols[l],backgroundColor:cols[l],pointRadius:3,borderWidth:1.8}});
+ for(let [tag,style] of [['TTFT 1 s','rectRot'],['saturation','triangle']]){
+ let pts=d.point.filter(r=>r.trace===st.trace&&(tag==='TTFT 1 s'?r.point===tag:r.point!=='TTFT 1 s')).map(r=>({...r,x:r.req_s_gpu,y:r[st.stat]}));sets.push({label:tag==='saturation'?'饱和 / 观测峰值':'平均 TTFT 一秒',data:pts,showLine:false,pointRadius:8,pointStyle:style,backgroundColor:pts.map(p=>cols[p.layout]),borderColor:'#243c46',borderWidth:1.5,order:-1})}
+ if(st.stat==='ttft_mean_s'){
+  const mx=Math.max(...d.curve.filter(r=>r.trace===st.trace).map(r=>r.req_s_gpu));
+  sets.push({label:'1 秒参考线',data:[{x:0,y:1},{x:mx,y:1}],pointRadius:0,pointHitRadius:0,borderDash:[5,5],borderColor:'#76858c',borderWidth:1,showLine:true,order:2});
+ }
+ chart('lat',{type:'scatter',data:{datasets:sets},options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:'nearest',intersect:true},scales:{x:{type:'linear',beginAtZero:true,title:{display:true,text:'req/s/GPU'}},y:{type:'logarithmic',title:{display:true,text:'TTFT（秒，对数）'}}},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{label:e=>{let p=e.raw;if(!p.layout)return '平均 TTFT 1 s';return [names[p.layout]+' · '+(p.point||'并发 '+p.c),'请求率 '+fmt(p.x,4)+' req/s/GPU','TTFT 平均 '+fmt(p.ttft_mean_s,3)+' s，p90 '+fmt(p.ttft_p90_s,3)+' s','每卡总 tok/s '+fmt(p.physical_total_tok_s_gpu,0),'半窗吞吐差 '+fmt(p.half_drift_pct,1)+'%',p.c_lo?'端点 '+p.c_lo+' / '+p.c_hi:'窗口完成 '+fmt(p.n,0)]}}}}}});
+ const det=d.detail.filter(pick).sort((a,b)=>order.indexOf(a.layout)-order.indexOf(b.layout)).map(r=>({...r,label:names[r.layout]}));
+ const kernels=['MoE','GEMM','index logits','index select','MSA2 attention','collectives','KV / norm / other'];
+ const bounds=r=>'操作点 C = '+r.c_lo+(r.c_lo===r.c_hi?'':'–'+r.c_hi);
+ series(det,[...kernels.map(x=>[x,x]),['rank_wait','rank 等待'],['stage_bubble','流水线气泡'],['pipe_transfer_only','仅流水线传输'],['idle','整机空闲']],true,'cost','GPU·s / 1M prefill token',r=>[bounds(r),'合计 '+fmt(r.total)]);
+ series(det,st.tier==='hit'?[['hbm_pct','HBM'],['dram_pct','DRAM'],['ssd_pct','SSD'],['miss_pct','需计算']]:[['hbm_hit_equiv_GBps_gpu','HBM 等效复用'],['hbm_dma_read_GBps_gpu','HBM DMA 读'],['hbm_dma_write_GBps_gpu','HBM DMA 写'],['dram_read_GBps_gpu','DRAM 读'],['dram_write_GBps_gpu','DRAM 写'],['ssd_read_GBps_gpu','SSD 读'],['ssd_write_GBps_gpu','SSD 写']],st.tier==='hit','kv',st.tier==='hit'?'占完整 prompt (%)':'GB/s/GPU',r=>[bounds(r),'PCIe H2D '+fmt(r.pcie_h2d_pct)+'%']);
+ series(det,[['tail_pct_req','请求'],['tail_pct_sum_ttft','TTFT 总和'],['tail_pct_processed','执行 token'],['tail_compute_pct','内核算力']],false,'tail','占比 (%)',r=>[bounds(r),'算力界 '+fmt(r.tail_compute_lower_pct)+'% – '+fmt(r.tail_compute_upper_pct)+'%']);
+ const budgets=[]; const limits={owner1k:'1K',owner2k:'2K',pp4k:'4K',production:'8K'};
+ for(let l of ['owner_g4','owner_g8','pp8'])for(let v of (l==='pp8'?['pp4k','production']:['owner1k','owner2k','production'])){
+  let pts=(v==='production'?d.curve:d.alt).filter(r=>r.layout===l&&r.trace===st.trace&&r.campaign===v&&r[st.variant]>0).sort((a,b)=>a.c-b.c).map(r=>({...r,x:r.req_s_gpu,y:r[st.variant]}));if(!pts.length)continue;
+  budgets.push({label:names[l]+' '+limits[v],data:pts,pointRadius:3,showLine:true,borderColor:cols[l],backgroundColor:cols[l],borderWidth:2,borderDash:v==='production'?[]:v==='owner1k'?[2,3]:[8,4]})
+ }
+ chart('budget',{type:'scatter',data:{datasets:budgets},options:{responsive:true,maintainAspectRatio:false,animation:false,scales:{x:{type:'linear',beginAtZero:true,title:{display:true,text:'req/s/GPU'}},y:{type:'logarithmic',title:{display:true,text:'TTFT（秒，对数）'}}},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{label:e=>[e.dataset.label+' · 并发 '+e.raw.c,'每卡 '+fmt(e.raw.x,3)+' req/s，TTFT '+fmt(e.raw.y,3)+' s','平均 / p90 '+fmt(e.raw.ttft_mean_s)+' / '+fmt(e.raw.ttft_p90_s)+' s']}}}}});
+ let shapes=new Map();for(let r of d.shape.filter(x=>x.layout===st.layout)){let k=r.n+' × '+r.chunk+' @ '+(r.prefix/1024)+' Ki';if(!shapes.has(k))shapes.set(k,{label:k,floors:{}});let s=shapes.get(k);s[r.group]=r.ms;s.floors[r.group]=r.floor}
+ series([...shapes.values()],kernels.map(k=>[k,k]),true,'shape','关键路径 (ms)',(r,k)=>[names[st.layout],r.floors[k]?'本组已覆盖的参考下界 '+fmt(r.floors[k],3)+' ms':'本组无独立下界']);
+}draw();</script></html>

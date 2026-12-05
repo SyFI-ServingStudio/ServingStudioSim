@@ -1,0 +1,3 @@
+trace,layout,concurrency,capacity_GB,kv_bytes_per_token,capacity_tokens,impossible_at_end,oldest_impossible_s,max_unfinished_prompt
+agentx,dp8,4,9.0,18564.0,484809,3,7895.691,485248
+v31,dp8,4,9.0,18564.0,484809,1,6900.1388,485193
