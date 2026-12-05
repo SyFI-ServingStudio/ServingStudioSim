@@ -25,9 +25,10 @@ from profiling.runners.attention.sparse_shared_kv_oracle import (
 
 
 def quantized_p(score, value, heads):
-    # The two native schedules use a common denominator built before the FP8
-    # conversion. Put each tile's numerator and denominator on the same scale.
+    # Express each tile in units of the row maximum, independent of the order
+    # in which the kernel accumulates it. The H128 MMA also sums rounded P.
     row_max = score.amax(-1, keepdim=True)
+    row_max = torch.where(row_max.isfinite(), row_max, 0)
     anchor = torch.full_like(row_max, -1e30)
     numerator = torch.zeros_like(value[:, :1, :]).expand(-1, heads, -1).clone()
     denominator = torch.zeros_like(anchor)
@@ -40,19 +41,23 @@ def quantized_p(score, value, heads):
         previous_peak = torch.maximum(previous_peak, peak)
         if heads == 16:
             anchor = torch.maximum(anchor, peak)
-            shift = 5
+            exponent = (tile - anchor) * math.log2(math.e) + 5
+            lift = ((anchor - row_max) * math.log2(math.e) - 5).exp2()
         else:
-            anchor = torch.where(peak > anchor + 5.5, peak, anchor)
-            shift = 0
-        exponent = (tile - anchor) * math.log2(math.e) + shift
-        if heads == 128:
+            # Each 128-token tile carries a binary scale into both PV and P·1.
+            tile_exp = (peak * math.log2(math.e)).floor()
+            tile_exp = torch.where(peak.isfinite(), tile_exp, 0)
+            exponent = tile * math.log2(math.e) - tile_exp + 5
             lut = torch.arange(tile.shape[-1], device=tile.device) % 4 < 2
             exponent = torch.where(lut, (exponent * 32).round() / 32, exponent)
+            lift = (tile_exp - row_max * math.log2(math.e) - 5).exp2()
+            lift = torch.where(peak.isfinite(), lift, 0)
         weight = exponent.exp2()
-        lift = ((anchor - row_max) * math.log2(math.e) - shift).exp2()
-        numerator += (quantize_weight(weight, "e4m3") @ value[:, i * 128 : (i + 1) * 128]) * lift
-        denominator += weight.sum(-1, keepdim=True) * lift
-    return numerator / denominator, growth
+        rounded = quantize_weight(weight, "e4m3")
+        numerator += (rounded @ value[:, i * 128 : (i + 1) * 128]) * lift
+        mass = rounded if heads == 128 else weight
+        denominator += mass.sum(-1, keepdim=True) * lift
+    return numerator / denominator.clamp_min(1e-30), growth
 
 
 def batch_reference(args, sl):
@@ -69,7 +74,7 @@ def batch_reference(args, sl):
     scores *= 1 / 16
     scores.masked_fill_(~valid.flatten(1)[:, None, :], -torch.inf)
     value = k[:, :, 64:].float()
-    p = scores.softmax(-1)
+    p = scores.softmax(-1).nan_to_num(0.0)
     exact = p @ value
     magnitude = p @ value.abs()
     fp8, growth = quantized_p(scores, value, heads)
