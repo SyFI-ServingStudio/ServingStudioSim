@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
 # Integrate snapshots of the live lanes. Resolve any novel code conflicts and
 # commit the pending merge, then rerun. Previously merged lane tips are skipped.
+# Optional: --through LANE REV freezes a registrar at a measured release.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 if [[ -f ../.env ]]; then source ../.env; fi
 [[ "$(git branch --show-current)" == minimax-m4 ]]
+lanes=(m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload)
+declare -A tips
+for lane in "${lanes[@]}"; do tips[$lane]=$(git rev-parse "$lane"); done
+while (( $# )); do
+    if [[ $# -lt 3 || $1 != --through || ! " ${lanes[*]} " =~ " $2 " ]]; then
+        echo "Usage: tools/m4/merge_lanes.sh [--through LANE REV ...]" >&2
+        exit 2
+    fi
+    rev=$(git rev-parse --verify "$3^{commit}")
+    git merge-base --is-ancestor "$rev" "${tips[$2]}" || { echo "$rev is outside $2" >&2; exit 2; }
+    tips[$2]=$rev
+    shift 3
+done
 # Serialize only integrators in this worktree. Lane checkouts remain independent.
 exec 9>"$(git rev-parse --git-path m4-integration.lock)"
 flock -n 9 || { echo "Another integration is running in this worktree" >&2; exit 1; }
@@ -24,8 +38,8 @@ save_db() {
 }
 # Preserve any local measurement before Git touches the directory.
 save_db "preserve local profile rows before lane integration"
-for lane in m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload; do
-    tip=$(git rev-parse "$lane")
+for lane in "${lanes[@]}"; do
+    tip=${tips[$lane]}
     git merge-base --is-ancestor "$tip" HEAD && continue
     uv run python -m tools.m4.merge_profiles --lane "$tip" --report "$reports/$lane-${tip:0:8}.json"
     save_db "fold measured rows from $lane ${tip:0:8}"
