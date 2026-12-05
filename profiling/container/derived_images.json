@@ -1,0 +1,12 @@
+{
+  "deepinfer_wide_moe_env": {
+    "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-m4moe",
+    "base_env": "deepinfer_env",
+    "base_inputs": "2c7a71d2b5a109a7",
+    "files": {
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh": "0387bd9bea62644b6580fd88d9e29f62d13e6ae4d319046ef1b8590224d1b8c5",
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh": "9d577f200e482fb2deed3e9d8a8b6ec0f71d15df2782d4b8f0a5321102ccc970",
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh": "1bf76529e321bd546216ba700ac5e8ca2f321b40486d134ef8465e223b117573"
+    }
+  }
+}

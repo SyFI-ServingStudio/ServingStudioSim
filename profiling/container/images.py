@@ -208,6 +208,18 @@ IMAGES = {
 }
 
 
+# These prebuilt images inherit the manifest of their base image. In-image
+# workers verify the installed files that distinguish the derivative.
+DERIVED_IMAGES = json.loads(Path(__file__).with_name("derived_images.json").read_text())
+
+
+def manifest_identity(env_name: str, tag: str) -> tuple[str, str]:
+    variant = DERIVED_IMAGES.get(env_name)
+    if variant and tag == variant["image"]:
+        return variant["base_env"], variant["base_inputs"]
+    return env_name, tag.rpartition(":")[2]
+
+
 def _overrides() -> dict[str, str]:
     raw = os.environ.get(IMAGES_ENV, "").strip()
     if not raw:
@@ -226,6 +238,7 @@ def _overrides() -> dict[str, str]:
 def python_for_env(env_name: str) -> str | None:
     """The interpreter a worker for ``env_name`` runs on in its image, or None."""
 
+    env_name = DERIVED_IMAGES.get(env_name, {}).get("base_env", env_name)
     for image in IMAGES.values():
         if env_name in image.envs:
             return image.python
@@ -238,6 +251,8 @@ def image_for_env(env_name: str, root: Path = REPO_ROOT) -> str | None:
     override = _overrides().get(env_name)
     if override:
         return override
+    if env_name in DERIVED_IMAGES:
+        return DERIVED_IMAGES[env_name]["image"]
     for image in IMAGES.values():
         if env_name in image.envs:
             return image.tag(root)

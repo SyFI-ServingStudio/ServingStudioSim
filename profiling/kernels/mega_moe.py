@@ -181,6 +181,10 @@ register(
         metric_family=MetricFamily.COMPUTE,
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="deepinfer_env",
+        # 2*I columns / 128 per tile exceed the original one-word readiness mask.
+        batch_env=lambda specs: "deepinfer_wide_moe_env"
+        if any(2 * int(spec["intermediate_size"]) > 64 * 128 for spec in specs)
+        else None,
         gpu_count_fn=lambda spec: int(spec["ep_size"]),
         # One rank-group spawn, NCCL init and symmetric-memory rendezvous serve
         # the whole chunk.

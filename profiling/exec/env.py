@@ -304,8 +304,10 @@ def profile_runtime() -> str:
 
 def resolve_profile_env(name: str | None) -> ProfileEnv | ContainerProfileEnv:
     env_name = name or "default_env"
+    from profiling.container.images import DERIVED_IMAGES
+
     try:
-        env = ENV_REGISTRY[env_name]
+        env = ENV_REGISTRY[DERIVED_IMAGES.get(env_name, {}).get("base_env", env_name)]
     except KeyError as exc:
         known_envs = sorted(ENV_REGISTRY)
         raise ValueError(f"unknown profiling env {env_name!r}; known envs: {known_envs}") from exc
@@ -331,13 +333,22 @@ def in_image_env(env_name: str) -> ProfileEnv:
             f"{PROFILE_RUNTIME_ENV}=in-image, but {path} is not a profiler image "
             f"manifest ({exc}); this process does not run in a profiler image"
         ) from None
-    if env_name not in manifest["envs"]:
+    from profiling.container.images import DERIVED_IMAGES, manifest_identity
+
+    expected = container_image(env_name)
+    manifest_env, inputs = manifest_identity(env_name, expected)
+    if manifest_env != env_name:
+        import hashlib
+
+        for installed, digest in DERIVED_IMAGES[env_name]["files"].items():
+            if hashlib.sha256(Path(installed).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"{expected} requires a different version of {installed}")
+    if manifest_env not in manifest["envs"]:
         raise ValueError(
             f"profiling env {env_name!r} needs image {container_image(env_name)}; "
             f"the image this process runs in serves only {manifest['envs']}"
         )
-    expected = container_image(env_name)
-    if expected.rpartition(":")[2] != manifest["inputs"]:
+    if inputs != manifest["inputs"]:
         raise ValueError(
             f"profiling env {env_name!r} needs image {expected}, but this process "
             f"runs in an image built from inputs {manifest['inputs']}"

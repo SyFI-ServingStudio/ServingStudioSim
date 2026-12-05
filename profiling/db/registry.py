@@ -215,6 +215,13 @@ class KernelProfilerSpec:
     # until the kind is documented; see profiling/db/doc.py.
     doc: BackendDoc | None = None
 
+    # A specialized environment may serve a batch containing shapes that the
+    # base image cannot compile. It must also support the other shapes in it.
+    batch_env: Callable[[list[dict]], str | None] | None = None
+
+    def env_for_specs(self, specs: list[dict]) -> str | None:
+        return (self.batch_env and self.batch_env(specs)) or self.subprocess_env
+
     @property
     def runner_module(self) -> str:
         return self.subprocess_module or self.runner_ref.module_name

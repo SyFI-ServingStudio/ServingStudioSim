@@ -408,6 +408,7 @@ class _Layer:
 
         from profiling.profilers.cupti_kernel_profiler import (
             CuptiKernelProfiler,
+            default_l2_flush_bytes,
             match_kernel_records,
         )
         from profiling.profilers.energy import energy_enabled
@@ -432,7 +433,8 @@ class _Layer:
             torch.cuda.synchronize()
         dist.barrier()
 
-        profiler = CuptiKernelProfiler(device=torch.device("cuda", torch.cuda.current_device()))
+        device = torch.device("cuda", torch.cuda.current_device())
+        profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=max(256 << 20, default_l2_flush_bytes(device)))
         per_launch_ms = []
         for _ in range(_ITERS):
             self._write_inputs(inputs, num_tokens, block_m)

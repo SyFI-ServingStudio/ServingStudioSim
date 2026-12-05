@@ -156,7 +156,7 @@ class LocalGpuChunk(GpuChunk):
             return []
         backend = resolve_chunk_backend(kernel_kind, chunk_specs)
         profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
-        profiler_env = resolve_profile_env(profiler_spec.subprocess_env)
+        profiler_env = resolve_profile_env(profiler_spec.env_for_specs(chunk_specs))
         profiler_env.validate()
 
         policy = autotune_policy()
