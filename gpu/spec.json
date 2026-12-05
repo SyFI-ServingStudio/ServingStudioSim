@@ -252,6 +252,7 @@
       "architecture": "Blackwell",
       "compute_capability": "10.3",
       "year": 2025,
+      "sm_count": 148,
       "mem_size_gb": 288,
       "mem_type": "HBM3e",
       "mem_bandwidth_gbps": 8000,

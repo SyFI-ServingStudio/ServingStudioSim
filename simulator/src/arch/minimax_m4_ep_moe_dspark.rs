@@ -15,7 +15,8 @@
 //!
 //! ```text
 //! prologue        embed_lookup (BF16, vocab-parallel), [tp>1] embed_rs
-//! dense_layers    MSA2 attention + SwiGLU FP8 dense FFN            (x4)
+//! layer_0         MSA2 attention (+ the step's paged-logits schedule) + dense FFN
+//! dense_layers    MSA2 attention + SwiGLU FP8 dense FFN            (x3)
 //! moe_layers      MSA2 attention + mega_gate + mega_moe (EP)        (x64)
 //! aux_gather      [tp>1] row_all_gather of the 5 DSpark target layers
 //! epilogue        final_norm, [tp>1] final_ag, lm_head, batch-sharded sampling
@@ -68,6 +69,10 @@ const ARCH_KIND: &str = "minimax_m4_ep_moe_dspark";
 /// KV page in tokens: one MSA2 selection block (report §3.1, "KV block size").
 pub const KV_BLOCK_TOKENS: u32 = 16;
 
+/// Compressed index keys per index-cache page (256 tokens): a page size the
+/// DeepGEMM SM100 paged logits kernel takes (32/64/128 keys).
+pub const INDEX_PAGE_KEYS: u32 = 64;
+
 fn fit_failed(reason: impl Into<String>) -> BuildError {
     BuildError::FitFailed {
         kind: ARCH_KIND,
@@ -101,6 +106,7 @@ pub struct MinimaxM4ModelCfg {
     pub sparse_topk_blocks: u32,
     pub index_n_heads: u32,
     pub index_head_dim: u32,
+    pub index_rope_head_dim: u32,
     pub index_compress_ratio: u32,
     pub n_routed_experts: u32,
     pub num_experts_per_tok: u32,
@@ -130,6 +136,7 @@ impl MinimaxM4ModelCfg {
             sparse_topk_blocks: u_field(&root, "sparse_topk_blocks")?,
             index_n_heads: u_field(&root, "index_n_heads")?,
             index_head_dim: u_field(&root, "index_head_dim")?,
+            index_rope_head_dim: u_field(&root, "index_rope_head_dim")?,
             index_compress_ratio: u_field(&root, "index_compress_ratio")?,
             n_routed_experts: u_field(&root, "n_routed_experts")?,
             num_experts_per_tok: u_field(&root, "num_experts_per_tok")?,
@@ -250,8 +257,18 @@ pub struct MinimaxM4Backends {
     /// MSA2 attention, decode/verify launch: Gluon split decode or Triton,
     /// the faster per point.
     pub sparse_attn_decode: Vec<&'static str>,
-    /// MSA2 attention, prefill chunk launch (TRT-LLM-gen MLA over remapped pages).
+    /// MSA2 attention, prefill chunk launch: Triton, TRT-LLM-gen over remapped
+    /// selected pages, or the native SM100 UMMA kernel, the faster per point.
     pub sparse_attn_prefill: Vec<&'static str>,
+    /// MSA2 QK glue (`qk_norm_rope_fp8_kv_write`, shared-vector variant).
+    pub qk_glue: Vec<&'static str>,
+    /// `CompressedBlockIndexerOp` backends (see its config).
+    pub indexer_kv: Vec<&'static str>,
+    pub indexer_logits: Vec<&'static str>,
+    pub indexer_decode_logits: Vec<&'static str>,
+    pub indexer_block_max: Vec<&'static str>,
+    pub indexer_topk: Vec<&'static str>,
+    pub indexer_elementwise: Vec<&'static str>,
     pub fused_ag_gemm: Vec<&'static str>,
     pub cute_gemm_rs: Vec<&'static str>,
 }
@@ -268,7 +285,14 @@ impl Default for MinimaxM4Backends {
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe: vec!["deepgemm_sm100"],
             sparse_attn_decode: vec!["split_decode", "triton"],
-            sparse_attn_prefill: vec!["trtllm_selected_pages"],
+            sparse_attn_prefill: vec!["triton", "trtllm_selected_pages", "sm100_paged_umma"],
+            qk_glue: vec!["triton_shared_kv"],
+            indexer_kv: vec!["tilelang"],
+            indexer_logits: vec!["deepgemm_sm100"],
+            indexer_decode_logits: vec!["deepgemm_fp4"],
+            indexer_block_max: vec!["tilelang"],
+            indexer_topk: vec!["deep_select"],
+            indexer_elementwise: vec!["triton"],
             fused_ag_gemm: vec!["vllm_symm_mem"],
             cute_gemm_rs: vec!["vllm_cutedsl"],
         }
@@ -455,6 +479,7 @@ pub struct MinimaxM4Model {
     num_aux_layers: u32,
     embed_lookup: Op<ElementwiseKernel>,
     embed_rs: Option<Op<MoeEpReduceScatterKernel>>,
+    layer0_attn: MinimaxM4AttnTpWorklet,
     dense_attn: MinimaxM4AttnTpWorklet,
     dense_mlp: MinimaxM4DenseMlpTpWorklet,
     moe_attn: MinimaxM4AttnTpWorklet,
@@ -568,7 +593,11 @@ pub fn build(
         v_head_dim: model.v_head_dim,
         index_heads: model.index_n_heads,
         index_head_dim: model.index_head_dim,
+        index_rope_dim: model.index_rope_head_dim,
         index_compress_ratio: model.index_compress_ratio,
+        index_page_keys: INDEX_PAGE_KEYS,
+        paged_metadata: false,
+        max_model_len: parallel.max_model_len,
         select_block: model.sparse_block_size,
         select_top_k: model.sparse_topk_blocks,
         decode_q_len,
@@ -579,11 +608,27 @@ pub fn build(
         fused_ag_backends: b.fused_ag_gemm.clone(),
         fused_rs_backends: b.cute_gemm_rs.clone(),
         norm_backends: b.norm.clone(),
-        elementwise_backends: b.elementwise.clone(),
         sp_collective_backends: b.sp_collective.clone(),
+        glue_backends: b.qk_glue.clone(),
+        indexer_kv_backends: b.indexer_kv.clone(),
+        indexer_logits_backends: b.indexer_logits.clone(),
+        indexer_decode_logits_backends: b.indexer_decode_logits.clone(),
+        indexer_block_max_backends: b.indexer_block_max.clone(),
+        indexer_topk_backends: b.indexer_topk.clone(),
+        indexer_elementwise_backends: b.indexer_elementwise.clone(),
         attn_decode_backends: b.sparse_attn_decode.clone(),
         attn_prefill_backends: b.sparse_attn_prefill.clone(),
     };
+    // Layer 0 also builds the step's DeepGEMM paged-logits schedule, which
+    // every layer's decode logits then reuse (same compressed-key counts).
+    let layer0_attn = MinimaxM4AttnTpWorklet::build(
+        format!("{name}.layer_0.attn"),
+        MinimaxM4AttnTpWorklet::resolve_config(&MinimaxM4AttnTpWorkletConfig {
+            paged_metadata: true,
+            ..attn_cfg.clone()
+        }),
+        bridge,
+    )?;
     let dense_attn = MinimaxM4AttnTpWorklet::build(
         format!("{name}.dense_layers.attn"),
         MinimaxM4AttnTpWorklet::resolve_config(&attn_cfg),
@@ -729,6 +774,7 @@ pub fn build(
         num_aux_layers: draft_cfg.num_aux_layers,
         embed_lookup,
         embed_rs,
+        layer0_attn,
         dense_attn,
         dense_mlp,
         moe_attn,
@@ -781,10 +827,17 @@ impl MinimaxM4Model {
                 child: Box::new(CostNode::Sum(ch)),
             }
         });
+        let layer_0 = CostNode::Labeled {
+            label: "layer_0 [MSA2 + paged-logits schedule + SwiGLU FP8]".to_string(),
+            child: Box::new(CostNode::Sum(vec![
+                self.dp_max(&mut b, |b| self.layer0_attn.compile(b)),
+                self.dp_max(&mut b, |b| self.dense_mlp.compile(b)),
+            ])),
+        };
         let dense_layers = CostNode::Labeled {
-            label: format!("dense_layers [x{} MSA2 + SwiGLU FP8]", self.num_dense_layers),
+            label: format!("dense_layers [x{} MSA2 + SwiGLU FP8]", self.num_dense_layers - 1),
             child: Box::new(CostNode::Scale {
-                n: self.num_dense_layers,
+                n: self.num_dense_layers - 1,
                 child: Box::new(CostNode::Sum(vec![
                     self.dp_max(&mut b, |b| self.dense_attn.compile(b)),
                     self.dp_max(&mut b, |b| self.dense_mlp.compile(b)),
@@ -801,7 +854,7 @@ impl MinimaxM4Model {
                 ])),
             }),
         };
-        let mut top = vec![prologue, dense_layers, moe_layers];
+        let mut top = vec![prologue, layer_0, dense_layers, moe_layers];
         if let Some(aux) = &self.aux_gather {
             top.push(self.dp_max(&mut b, |b| CostNode::Labeled {
                 label: format!("aux_gather [x{} DSpark target layers]", self.num_aux_layers),
@@ -946,17 +999,21 @@ impl MinimaxM4Model {
                 prefill_chunks: g.prefill_chunks.clone(),
             })
             .collect();
-        for a in &attn_inputs {
-            self.dense_attn.eval(a, ev);
-        }
-        for g in &step.groups {
-            self.dense_mlp.eval(
-                &MinimaxM4DenseMlpTpWorkletInput {
-                    num_tokens: g.num_tokens,
-                    shard_tokens: g.shard_tokens,
-                },
-                ev,
-            );
+        let mlp_inputs: Vec<MinimaxM4DenseMlpTpWorkletInput> = step
+            .groups
+            .iter()
+            .map(|g| MinimaxM4DenseMlpTpWorkletInput {
+                num_tokens: g.num_tokens,
+                shard_tokens: g.shard_tokens,
+            })
+            .collect();
+        for attn in [&self.layer0_attn, &self.dense_attn] {
+            for a in &attn_inputs {
+                attn.eval(a, ev);
+            }
+            for m in &mlp_inputs {
+                self.dense_mlp.eval(m, ev);
+            }
         }
         for a in &attn_inputs {
             self.moe_attn.eval(a, ev);

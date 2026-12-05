@@ -1,0 +1,172 @@
+===== Stall hotspots for native =====
+Total distinct (file, line) entries: 61
+
+Rank      Total File                            Line  Breakdown (stall: count)
+------------------------------------------------------------------------------------------------------------------------------------------------------
+   0       6281 sparse_shared_kv_ping.py         122  barrier: 6081, wait: 85, short_scoreboard: 55, no_instructions: 26, selected: 19, branch_resolving: 13, long_scoreboard: 1, not_selected: 1
+   1       4979 sparse_shared_kv_ping.py          85  long_scoreboard: 4801, no_instructions: 137, barrier: 26, not_selected: 6, branch_resolving: 4, selected: 3, wait: 2
+   2       2398 sparse_shared_kv_ping.py          55  short_scoreboard: 649, no_instructions: 488, selected: 463, barrier: 370, wait: 325, not_selected: 70, math_pipe_throttle: 16, dispatch_stall: 10, long_scoreboard: 4, mio_throttle: 3
+   3       2136 sparse_shared_kv_ping.py          54  long_scoreboard: 2058, wait: 25, no_instructions: 18, selected: 15, barrier: 14, not_selected: 3, math_pipe_throttle: 1, dispatch_stall: 1, branch_resolving: 1
+   4       1060 sparse_shared_kv_ping.py          39  wait: 511, no_instructions: 303, selected: 130, short_scoreboard: 43, not_selected: 34, barrier: 30, mio_throttle: 4, dispatch_stall: 3, math_pipe_throttle: 2
+   5       1033 sparse_shared_kv_ping.py         106  long_scoreboard: 973, short_scoreboard: 43, no_instructions: 6, selected: 5, wait: 5, not_selected: 1
+   6        812 sparse_shared_kv_ping.py          56  no_instructions: 388, wait: 205, selected: 165, not_selected: 30, long_scoreboard: 14, math_pipe_throttle: 7, dispatch_stall: 3
+   7        702 standard.py                      263  no_instructions: 389, selected: 160, short_scoreboard: 80, wait: 37, not_selected: 19, long_scoreboard: 10, dispatch_stall: 5, math_pipe_throttle: 2
+   8        643 sparse_shared_kv_pipeline.py      30  long_scoreboard: 583, wait: 18, no_instructions: 15, selected: 12, not_selected: 9, math_pipe_throttle: 4, dispatch_stall: 2
+   9        608 standard.py                      170  no_instructions: 249, short_scoreboard: 119, selected: 115, wait: 110, math_pipe_throttle: 8, not_selected: 6, long_scoreboard: 1
+  10        577 sparse_shared_kv_ping.py          69  no_instructions: 142, selected: 121, short_scoreboard: 116, wait: 100, barrier: 73, not_selected: 12, math_pipe_throttle: 10, dispatch_stall: 2, mio_throttle: 1
+  11        437 sparse_shared_kv_ping.py          65  no_instructions: 213, selected: 123, short_scoreboard: 51, wait: 31, math_pipe_throttle: 10, not_selected: 6, dispatch_stall: 3
+  12        403 sparse_shared_kv_ping.py          53  wait: 119, no_instructions: 105, selected: 92, long_scoreboard: 57, not_selected: 20, math_pipe_throttle: 6, short_scoreboard: 4
+  13        366 sparse_shared_kv_ping.py          63  no_instructions: 152, selected: 143, short_scoreboard: 28, wait: 20, not_selected: 9, long_scoreboard: 8, dispatch_stall: 5, math_pipe_throttle: 1
+  14        358 sparse_shared_kv_ping.py          97  long_scoreboard: 213, short_scoreboard: 46, selected: 42, wait: 37, no_instructions: 18, barrier: 2
+  15        357 sparse_shared_kv_pipeline.py      23  long_scoreboard: 353, wait: 2, not_selected: 1, selected: 1
+  16        223 ?                                  0  wait: 58, no_instructions: 55, long_scoreboard: 44, branch_resolving: 37, short_scoreboard: 19, selected: 8, not_selected: 1, misc: 1
+  17        217 sparse_shared_kv_ping.py          66  wait: 95, no_instructions: 51, selected: 36, barrier: 26, not_selected: 7, mio_throttle: 1, dispatch_stall: 1
+  18        188 sparse_shared_kv_ping.py          45  no_instructions: 107, short_scoreboard: 45, wait: 11, selected: 10, not_selected: 6, barrier: 6, math_pipe_throttle: 1, dispatch_stall: 1, branch_resolving: 1
+  19        185 sparse_shared_kv_ping.py         101  long_scoreboard: 92, lg_throttle: 33, selected: 21, wait: 20, no_instructions: 9, barrier: 7, short_scoreboard: 3
+  20        170 standard.py                      191  wait: 87, selected: 39, no_instructions: 34, not_selected: 6, long_scoreboard: 3, math_pipe_throttle: 1
+  21        164 sparse_shared_kv_ping.py         115  long_scoreboard: 116, no_instructions: 33, short_scoreboard: 10, selected: 4, wait: 1
+  22        163 sparse_shared_kv_pipeline.py      32  wait: 69, selected: 57, not_selected: 24, no_instructions: 11, dispatch_stall: 2
+  23        160 standard.py                      293  no_instructions: 77, wait: 51, selected: 25, not_selected: 4, dispatch_stall: 2, short_scoreboard: 1
+  24        151 standard.py                      250  short_scoreboard: 63, wait: 36, barrier: 30, selected: 11, not_selected: 6, no_instructions: 5
+  25        147 sparse_shared_kv_ping.py         126  long_scoreboard: 117, barrier: 12, selected: 7, wait: 5, no_instructions: 4, mio_throttle: 1, dispatch_stall: 1
+  26        118 sparse_shared_kv_ping.py          93  no_instructions: 109, barrier: 7, branch_resolving: 2
+  27        110 sparse_shared_kv_ping.py          98  barrier: 67, wait: 24, selected: 10, long_scoreboard: 8, no_instructions: 1
+  28         86 sparse_shared_kv_ping.py         116  mio_throttle: 31, selected: 22, no_instructions: 20, wait: 6, short_scoreboard: 4, not_selected: 3
+  29         64 sparse_shared_kv_ping.py          60  wait: 24, long_scoreboard: 21, selected: 10, no_instructions: 6, not_selected: 2, branch_resolving: 1
+
+
+===== Per-stall-type top lines =====
+
+--- long_scoreboard ---
+      4801  sparse_shared_kv_ping.py:85
+      2058  sparse_shared_kv_ping.py:54
+       973  sparse_shared_kv_ping.py:106
+       583  sparse_shared_kv_pipeline.py:30
+       353  sparse_shared_kv_pipeline.py:23
+       213  sparse_shared_kv_ping.py:97
+       117  sparse_shared_kv_ping.py:126
+       116  sparse_shared_kv_ping.py:115
+        92  sparse_shared_kv_ping.py:101
+        57  sparse_shared_kv_ping.py:53
+
+--- short_scoreboard ---
+       649  sparse_shared_kv_ping.py:55
+       119  standard.py:170
+       116  sparse_shared_kv_ping.py:69
+        80  standard.py:263
+        63  standard.py:250
+        55  sparse_shared_kv_ping.py:122
+        51  sparse_shared_kv_ping.py:65
+        46  sparse_shared_kv_ping.py:97
+        45  sparse_shared_kv_ping.py:45
+        43  sparse_shared_kv_ping.py:106
+
+--- wait ---
+       511  sparse_shared_kv_ping.py:39
+       325  sparse_shared_kv_ping.py:55
+       205  sparse_shared_kv_ping.py:56
+       119  sparse_shared_kv_ping.py:53
+       110  standard.py:170
+       100  sparse_shared_kv_ping.py:69
+        95  sparse_shared_kv_ping.py:66
+        87  standard.py:191
+        85  sparse_shared_kv_ping.py:122
+        69  sparse_shared_kv_pipeline.py:32
+
+--- math_pipe_throttle ---
+        16  sparse_shared_kv_ping.py:55
+        10  sparse_shared_kv_ping.py:65
+        10  sparse_shared_kv_ping.py:69
+         8  standard.py:170
+         7  sparse_shared_kv_ping.py:56
+         6  sparse_shared_kv_ping.py:53
+         4  sparse_shared_kv_pipeline.py:30
+         2  standard.py:263
+         2  sparse_shared_kv_ping.py:39
+         1  sparse_shared_kv_ping.py:54
+
+--- mio_throttle ---
+        31  sparse_shared_kv_ping.py:116
+         7  sparse_shared_kv_ping.py:109
+         4  sparse_shared_kv_ping.py:39
+         3  sparse_shared_kv_ping.py:55
+         1  sparse_shared_kv_ping.py:126
+         1  sparse_shared_kv_ping.py:141
+         1  sparse_shared_kv_ping.py:69
+         1  sparse_shared_kv_ping.py:66
+
+--- lg_throttle ---
+        33  sparse_shared_kv_ping.py:101
+
+--- not_selected ---
+        70  sparse_shared_kv_ping.py:55
+        34  sparse_shared_kv_ping.py:39
+        30  sparse_shared_kv_ping.py:56
+        24  sparse_shared_kv_pipeline.py:32
+        20  sparse_shared_kv_ping.py:53
+        19  standard.py:263
+        12  sparse_shared_kv_ping.py:69
+         9  sparse_shared_kv_ping.py:63
+         9  sparse_shared_kv_pipeline.py:30
+         7  sparse_shared_kv_ping.py:66
+
+--- dispatch_stall ---
+        10  sparse_shared_kv_ping.py:55
+         5  sparse_shared_kv_ping.py:63
+         5  standard.py:263
+         3  sparse_shared_kv_ping.py:56
+         3  sparse_shared_kv_ping.py:65
+         3  sparse_shared_kv_ping.py:39
+         2  sparse_shared_kv_pipeline.py:30
+         2  sparse_shared_kv_ping.py:69
+         2  standard.py:293
+         2  sparse_shared_kv_ping.py:109
+
+--- no_instructions ---
+       488  sparse_shared_kv_ping.py:55
+       389  standard.py:263
+       388  sparse_shared_kv_ping.py:56
+       303  sparse_shared_kv_ping.py:39
+       249  standard.py:170
+       213  sparse_shared_kv_ping.py:65
+       152  sparse_shared_kv_ping.py:63
+       142  sparse_shared_kv_ping.py:69
+       137  sparse_shared_kv_ping.py:85
+       109  sparse_shared_kv_ping.py:93
+
+--- selected ---
+       463  sparse_shared_kv_ping.py:55
+       165  sparse_shared_kv_ping.py:56
+       160  standard.py:263
+       143  sparse_shared_kv_ping.py:63
+       130  sparse_shared_kv_ping.py:39
+       123  sparse_shared_kv_ping.py:65
+       121  sparse_shared_kv_ping.py:69
+       115  standard.py:170
+        92  sparse_shared_kv_ping.py:53
+        57  sparse_shared_kv_pipeline.py:32
+
+--- branch_resolving ---
+        37  ?:0
+        13  sparse_shared_kv_ping.py:122
+         4  sparse_shared_kv_ping.py:85
+         2  sparse_shared_kv_ping.py:93
+         1  sparse_shared_kv_ping.py:54
+         1  sparse_shared_kv_ping.py:60
+         1  sparse_shared_kv_ping.py:152
+         1  sparse_shared_kv_ping.py:45
+
+--- barrier ---
+      6081  sparse_shared_kv_ping.py:122
+       370  sparse_shared_kv_ping.py:55
+        73  sparse_shared_kv_ping.py:69
+        67  sparse_shared_kv_ping.py:98
+        30  sparse_shared_kv_ping.py:39
+        30  standard.py:250
+        26  sparse_shared_kv_ping.py:85
+        26  sparse_shared_kv_ping.py:66
+        23  sparse_shared_kv_ping.py:50
+        14  sparse_shared_kv_ping.py:54
+
+--- misc ---
+         1  ?:0

@@ -14,13 +14,14 @@
 //!                    (q of this rank, the shared KV vector, W_IQ, W_IK)  (single_gemm, deepgemm)
 //! fused_ag           [tp>1] the same projection as one BF16 fused
 //!                    all-gather + GEMM when T_pad >= fused_ag_min_rows (fused_ag_gemm)
-//! qk_norm_rope_kv_write  per-head QK RMSNorm, partial RoPE, FP8 q,  PLACEHOLDER
-//!                    FP8 KV write (page 16)                         (indexer lane's glue kind)
-//! indexer_select     index q/k norm+rope+FP4, 4:1 key compression,  PLACEHOLDER
-//!                    logits, block max, top-128 blocks              (indexer lane's op)
+//! qk_norm_rope_kv_write  per-head QK RMSNorm, partial RoPE (64 of 256), FP8 q,
+//!                    FP8 write of the shared vector (page 16)   (qk_norm_rope_fp8_kv_write,
+//!                                                                 triton_shared_kv)
+//! indexer            index q/k norm+rope+FP4, 4:1 key compression, logits, block
+//!                    max, top-128 blocks                         (CompressedBlockIndexerOp)
 //! attn_decode        MQA over the 128 selected blocks, decode/verify rows (split_decode | triton, per-point min)
 //!                    (`decode_q_len` rows per request)           (sparse_shared_kv_mqa_attention)
-//! attn_prefill       the same kind per prefill chunk (trtllm_selected_pages)
+//! attn_prefill       the same kind per prefill chunk (triton | trtllm_selected_pages | sm100_paged_umma, per-point min)
 //! o_proj             FP8 GEMM  T x 7168 x heads/tp*192             (single_gemm, deepgemm)
 //! rs                 [tp>1] reduce-scatter T -> T_shard, BF16      (moe_ep_reduce_scatter)
 //! fused_rs           [tp>1] o_proj as one BF16 GEMM + reduce-scatter when
@@ -38,11 +39,10 @@
 //! GEMM, then reduce-scatter) and the fused BF16 path (`fused_ag_gemm` /
 //! `cute_gemm_rs`, which only run BF16), switched at a row threshold.
 //!
-//! Placeholders: until the indexer lane lands its kinds, the two indexer-side
-//! leaves are `elementwise` byte floors with the bytes each op must move
-//! (named `*_placeholder`). They price memory traffic only, so they
-//! understate the compute-bound prefill logits. Swapping in the real ops
-//! changes only these two slots.
+//! The QK glue is a standalone launch; the report fuses it into the QK GEMM
+//! epilogue (§3.3.1), so this leaf is an upper bound (fusion not modeled).
+//! The indexer's proxies (DSA head reduction, ratio-2 compressor, ...) are
+//! listed in `op/attention/compressed_block_indexer.rs`.
 //!
 //! The decode attention launch covers every decode request of the group: one
 //! call at the group's total rows and mean context (the kernel's input is one
@@ -58,13 +58,18 @@
 use std::sync::Arc;
 
 use crate::common::Fabric;
+use crate::op::attention::compressed_block_indexer::{
+    shared_kv_norm_rope_write_config, CompressedBlockIndexerOp, CompressedBlockIndexerOpConfig,
+    CompressedBlockIndexerOpInput,
+};
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
     CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, FusedAgGemmKernel,
-    FusedAgGemmKernelConfig, FusedAgGemmKernelInput, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpReduceScatterKernel,
+    FusedAgGemmKernelConfig, FusedAgGemmKernelInput, MoeEpReduceScatterKernel,
     MoeEpReduceScatterKernelConfig, ResidualRmsNormKernel, ResidualRmsNormKernelConfig,
+    QkNormRopeFp8KvWriteKernel, QkNormRopeFp8KvWriteKernelConfig, QkNormRopeFp8KvWriteKernelInput,
     ResidualRmsNormKernelInput, RowAllGatherKernel, RowAllGatherKernelConfig, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput, SparseSharedKvMqaAttentionKernel,
     SparseSharedKvMqaAttentionKernelConfig, SparseSharedKvMqaAttentionKernelInput,
@@ -88,8 +93,14 @@ pub struct MinimaxM4AttnTpWorkletConfig {
     pub v_head_dim: u32,
     pub index_heads: u32,
     pub index_head_dim: u32,
+    pub index_rope_dim: u32,
     /// Index keys pooled into one compressed key.
     pub index_compress_ratio: u32,
+    /// Compressed keys per index-cache page (DeepGEMM paged logits: 32/64/128).
+    pub index_page_keys: u32,
+    /// This layer builds the step's paged-logits schedule (one layer per step).
+    pub paged_metadata: bool,
+    pub max_model_len: u32,
     /// Tokens per selection block.
     pub select_block: u32,
     /// Blocks every query row attends to.
@@ -107,8 +118,17 @@ pub struct MinimaxM4AttnTpWorkletConfig {
     pub fused_ag_backends: Vec<&'static str>,
     pub fused_rs_backends: Vec<&'static str>,
     pub norm_backends: Vec<&'static str>,
-    pub elementwise_backends: Vec<&'static str>,
     pub sp_collective_backends: Vec<&'static str>,
+    /// QK glue (`qk_norm_rope_fp8_kv_write`).
+    pub glue_backends: Vec<&'static str>,
+    /// Indexer backends: kv (norm/rope/quant, compressor), logits (prefill +
+    /// paged metadata), decode logits, block max, top-k, decode compressor.
+    pub indexer_kv_backends: Vec<&'static str>,
+    pub indexer_logits_backends: Vec<&'static str>,
+    pub indexer_decode_logits_backends: Vec<&'static str>,
+    pub indexer_block_max_backends: Vec<&'static str>,
+    pub indexer_topk_backends: Vec<&'static str>,
+    pub indexer_elementwise_backends: Vec<&'static str>,
     /// Backend of the decode/verify launch (`rows_per_request` = decode_q_len).
     pub attn_decode_backends: Vec<&'static str>,
     /// Backend of the per-chunk prefill launch (`rows_per_request` = 0).
@@ -125,8 +145,8 @@ pub struct MinimaxM4AttnTpWorkletResolved {
     pub ag: Option<RowAllGatherKernelConfig>,
     pub qkv_index_proj: SingleGemmKernelConfig,
     pub fused_ag: Option<FusedAgGemmKernelConfig>,
-    pub qk_glue_placeholder: ElementwiseKernelConfig,
-    pub indexer_placeholder: ElementwiseKernelConfig,
+    pub qk_glue: QkNormRopeFp8KvWriteKernelConfig,
+    pub indexer: CompressedBlockIndexerOpConfig,
     pub attn_decode: SparseSharedKvMqaAttentionKernelConfig,
     pub attn_prefill: SparseSharedKvMqaAttentionKernelConfig,
     pub o_proj: SingleGemmKernelConfig,
@@ -154,8 +174,8 @@ pub struct MinimaxM4AttnTpWorklet {
     ag: Option<Op<RowAllGatherKernel>>,
     qkv_index_proj: Op<SingleGemmKernel>,
     fused_ag: Option<Op<FusedAgGemmKernel>>,
-    qk_glue_placeholder: Op<ElementwiseKernel>,
-    indexer_placeholder: Op<ElementwiseKernel>,
+    qk_glue: Op<QkNormRopeFp8KvWriteKernel>,
+    indexer: CompressedBlockIndexerOp,
     attn_decode: Op<SparseSharedKvMqaAttentionKernel>,
     attn_prefill: Op<SparseSharedKvMqaAttentionKernel>,
     o_proj: Op<SingleGemmKernel>,
@@ -192,12 +212,6 @@ impl MinimaxM4AttnTpWorklet {
             n: n.into(),
             k: k.into(),
             dtype: DType::Fp8E4m3,
-        };
-        let ew = |input: u32, output: u32| ElementwiseKernelConfig {
-            backends: cfg.elementwise_backends.clone(),
-            gpu_name: gpu.clone(),
-            input_bytes_per_token: input.into(),
-            output_bytes_per_token: output.into(),
         };
         let res_norm = || ResidualRmsNormKernelConfig {
             backends: cfg.norm_backends.clone(),
@@ -246,10 +260,35 @@ impl MinimaxM4AttnTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
             }),
-            // BF16 q + k in; FP8 q + one FP8 KV vector out (cache write).
-            qk_glue_placeholder: ew(2 * (heads + 1) * hd, heads * hd + hd),
-            // One compressed index key read per key (FP4 + scales), FP16 score out.
-            indexer_placeholder: ew(index_key_bytes(cfg.index_head_dim), 2),
+            qk_glue: shared_kv_norm_rope_write_config(
+                &gpu,
+                cfg.glue_backends.clone(),
+                heads,
+                hd,
+                cfg.rope_dim,
+                cfg.select_block,
+            ),
+            // Replicated on every TP rank: all 16 index heads, every row.
+            indexer: CompressedBlockIndexerOpConfig {
+                gpu_name: gpu.clone(),
+                num_heads: cfg.index_heads,
+                head_dim: cfg.index_head_dim,
+                rope_dim: cfg.index_rope_dim,
+                compress_ratio: cfg.index_compress_ratio,
+                select_block_size: cfg.select_block,
+                select_topk_blocks: cfg.select_top_k,
+                index_page_keys: cfg.index_page_keys,
+                decode_next_n: cfg.decode_q_len,
+                paged_metadata: cfg.paged_metadata,
+                max_model_len: cfg.max_model_len,
+                max_tokens_per_rank: cfg.max_total_tokens,
+                kv_backends: cfg.indexer_kv_backends.clone(),
+                logits_backends: cfg.indexer_logits_backends.clone(),
+                decode_logits_backends: cfg.indexer_decode_logits_backends.clone(),
+                block_max_backends: cfg.indexer_block_max_backends.clone(),
+                topk_backends: cfg.indexer_topk_backends.clone(),
+                elementwise_backends: cfg.indexer_elementwise_backends.clone(),
+            },
             attn_decode: attn(cfg.decode_q_len, &cfg.attn_decode_backends),
             attn_prefill: attn(0, &cfg.attn_prefill_backends),
             o_proj: fp8_gemm(cfg.hidden_size, o_k),
@@ -317,12 +356,6 @@ impl MinimaxM4AttnTpWorklet {
                 Arc::new(SingleGemmKernel::build(mk(slot), cfg.clone(), bridge)?),
             ))
         };
-        let ew = |slot: &str, cfg: &ElementwiseKernelConfig| -> Result<_, BuildError> {
-            Ok(Op::new(
-                mk(slot),
-                Arc::new(ElementwiseKernel::build(mk(slot), cfg.clone(), bridge)?),
-            ))
-        };
         let attn = |slot: &str, cfg: &SparseSharedKvMqaAttentionKernelConfig| -> Result<_, BuildError> {
             Ok(Op::new(
                 mk(slot),
@@ -340,8 +373,19 @@ impl MinimaxM4AttnTpWorklet {
             ag,
             qkv_index_proj: gemm("qkv_index_proj", &r.qkv_index_proj)?,
             fused_ag,
-            qk_glue_placeholder: ew("qk_norm_rope_kv_write_placeholder", &r.qk_glue_placeholder)?,
-            indexer_placeholder: ew("indexer_select_placeholder", &r.indexer_placeholder)?,
+            qk_glue: Op::new(
+                mk("qk_norm_rope_kv_write"),
+                Arc::new(QkNormRopeFp8KvWriteKernel::build(
+                    mk("qk_norm_rope_kv_write"),
+                    r.qk_glue.clone(),
+                    bridge,
+                )?),
+            ),
+            indexer: CompressedBlockIndexerOp::build(
+                mk("indexer"),
+                CompressedBlockIndexerOp::resolve(&r.indexer),
+                bridge,
+            )?,
             attn_decode: attn("attn_decode", &r.attn_decode)?,
             attn_prefill: attn("attn_prefill", &r.attn_prefill)?,
             o_proj: gemm("o_proj", &r.o_proj)?,
@@ -363,8 +407,8 @@ impl MinimaxM4AttnTpWorklet {
             ch.push(op.compile(b));
         }
         ch.extend([
-            self.qk_glue_placeholder.compile(b),
-            self.indexer_placeholder.compile(b),
+            self.qk_glue.compile(b),
+            self.indexer.compile(b),
             self.attn_decode.compile(b),
             self.attn_prefill.compile(b),
             self.o_proj.compile(b),
@@ -395,20 +439,25 @@ impl MinimaxM4AttnTpWorklet {
         }
     }
 
-    /// Compressed index keys the step's logits read (each request's keys once).
-    pub fn index_keys_read(&self, input: &MinimaxM4AttnTpWorkletInput) -> u64 {
-        let ratio = self.r.raw_cfg.index_compress_ratio;
-        let decode: u64 = input
-            .decode_kv_lens
-            .iter()
-            .map(|&kv| u64::from(kv.div_ceil(ratio)))
-            .sum();
-        let prefill: u64 = input
-            .prefill_chunks
-            .iter()
-            .map(|&(p, a)| u64::from((p + a).div_ceil(ratio)))
-            .sum();
-        decode + prefill
+    /// The indexer's view of the step: each prefill chunk as `(rows, context)`;
+    /// each decode request's `decode_q_len` rows with the KV resident before
+    /// each row (`kv_len` is the context the request's last row sees).
+    pub fn indexer_input(&self, input: &MinimaxM4AttnTpWorkletInput) -> CompressedBlockIndexerOpInput {
+        let q = self.r.raw_cfg.decode_q_len;
+        let mut decode_kv_lens = Vec::with_capacity(input.decode_kv_lens.len() * q as usize);
+        for &kv in &input.decode_kv_lens {
+            let first = kv.saturating_sub(q);
+            decode_kv_lens.extend((0..q).map(|i| first + i));
+        }
+        CompressedBlockIndexerOpInput {
+            prefill_query_context_pairs: input
+                .prefill_chunks
+                .iter()
+                .map(|&(prefix, append)| (append, prefix + append))
+                .collect(),
+            decode_rows: decode_kv_lens.len() as u32,
+            decode_kv_lens,
+        }
     }
 
     fn eval_attention(&self, input: &MinimaxM4AttnTpWorkletInput, ev: &mut Evaluator) {
@@ -477,18 +526,12 @@ impl MinimaxM4AttnTpWorklet {
             push(op, FusedAgGemmKernelInput { m: t_pad }, !use_ag, ev);
         }
         push(
-            &self.qk_glue_placeholder,
-            ElementwiseKernelInput { num_tokens: t },
+            &self.qk_glue,
+            QkNormRopeFp8KvWriteKernelInput { num_tokens: t },
             zero,
             ev,
         );
-        let keys = u32::try_from(self.index_keys_read(input)).unwrap_or(u32::MAX);
-        push(
-            &self.indexer_placeholder,
-            ElementwiseKernelInput { num_tokens: keys },
-            keys == 0,
-            ev,
-        );
+        self.indexer.eval(&self.indexer_input(input), ev);
         self.eval_attention(input, ev);
         push(&self.o_proj, SingleGemmKernelInput { m: t }, zero || use_rs, ev);
         if let Some(op) = &self.rs {
@@ -529,7 +572,11 @@ mod tests {
             v_head_dim: 192,
             index_heads: 16,
             index_head_dim: 128,
+            index_rope_dim: 64,
             index_compress_ratio: 4,
+            index_page_keys: 64,
+            paged_metadata: false,
+            max_model_len: 262_144,
             select_block: 16,
             select_top_k: 128,
             decode_q_len: 9,
@@ -540,8 +587,14 @@ mod tests {
             fused_ag_backends: vec!["vllm_symm_mem"],
             fused_rs_backends: vec!["vllm_cutedsl"],
             norm_backends: vec!["vllm_cuda"],
-            elementwise_backends: vec!["triton_vllm"],
             sp_collective_backends: vec!["mnnvl_lamport"],
+            glue_backends: vec!["triton_shared_kv"],
+            indexer_kv_backends: vec!["tilelang"],
+            indexer_logits_backends: vec!["deepgemm_sm100"],
+            indexer_decode_logits_backends: vec!["deepgemm_fp4"],
+            indexer_block_max_backends: vec!["tilelang"],
+            indexer_topk_backends: vec!["deep_select"],
+            indexer_elementwise_backends: vec!["triton"],
             attn_decode_backends: vec!["split_decode"],
             attn_prefill_backends: vec!["trtllm_selected_pages"],
         }
