@@ -2,8 +2,8 @@
 //! (`MinimaxM4MegaMoeEpWorklet`).
 //!
 //! ```text
-//! per rank  gate      DeepGEMM bf16 mega gate: router GEMM (H -> 384), sigmoid
-//!                     scores + correction bias, top-4, slot map   (mega_gate)
+//! per rank  gate      DeepGEMM bf16 mega gate: router GEMM (H -> 384), scoring
+//!                     (sqrtsoftplus proxy for sigmoid) + bias, top-4  (mega_gate)
 //! group     mega_moe  DeepGEMM fp8_fp4_mega_moe: NVLink EP dispatch, MXFP4
 //!                     SwiGLU routed experts, fused shared expert, combine
 //!                                                                  (mega_moe)

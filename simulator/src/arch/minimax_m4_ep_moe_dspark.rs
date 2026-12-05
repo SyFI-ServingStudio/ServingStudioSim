@@ -386,6 +386,15 @@ pub fn kv_cache_layout(model: &MinimaxM4ModelCfg, draft: &ErgoDsparkCfg, tp_size
 // ---------------------------------------------------------------------------
 // Helpers
 
+/// The scoring function the mega gate kernel runs for the model's own: the
+/// kernel supports only `sqrtsoftplus`, which stands for `sigmoid` (proxy).
+fn gate_scoring_proxy(model_scoring: &str) -> String {
+    match model_scoring {
+        "sigmoid" | "sqrtsoftplus" => "sqrtsoftplus".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn atomic<K, C, F>(
     prefix: &str,
     suffix: &str,
@@ -613,7 +622,11 @@ pub fn build(
             num_experts: model.n_routed_experts,
             num_shared_experts: model.n_shared_experts,
             top_k: model.num_experts_per_tok,
-            scoring_func: model.scoring_func.clone(),
+            // DeepGEMM's bf16 mega gate asserts `scoring_func == "sqrtsoftplus"`
+            // (csrc/apis/mega_gate.hpp:99, B200 warm run 26746). M4 scores with
+            // sigmoid: priced as the sqrtsoftplus launch (same GEMM, top-k and
+            // slot map; only the per-logit scoring op differs). Proxy.
+            scoring_func: gate_scoring_proxy(&model.scoring_func),
             max_tokens_per_rank: max_total / tp,
             expert_demand: demand.clone(),
             placement: SlotPlacement::Contiguous,
