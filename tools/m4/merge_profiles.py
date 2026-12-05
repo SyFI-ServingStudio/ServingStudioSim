@@ -83,6 +83,8 @@ def fold(args, temp):
     else:
         for path in args.fill.glob("*.db"):
             snapshot(path, right / path.name)
+            if args.refresh_from:
+                extract(args.refresh_from, DB / path.name, base / path.name)
         if not list(right.iterdir()):
             raise ValueError(f"No kind databases in {args.fill}")
     if not list(right.iterdir()):
@@ -102,7 +104,7 @@ def fold(args, temp):
             result.check_returncode()
             raise ValueError("Merge did not publish output")
         shutil.copy2(args.report, args.report.with_suffix(".three-way.json"))
-        if args.lane:
+        if args.lane or args.refresh_from:
             base_refresh(report, base, left, right)
         else:
             repeats = json.loads(Path(__file__).with_name("parallel_comm_repeats.json").read_text())
@@ -135,6 +137,7 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--lane")
     source.add_argument("--fill", type=Path)
+    parser.add_argument("--refresh-from", help="Exact Git ancestor of rows remeasured in this fill")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
