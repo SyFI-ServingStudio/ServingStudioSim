@@ -59,15 +59,59 @@ def external_native(path):
     return mod.make_launch
 
 
-def run(b, c, h, g, repeats, backends, native_path=None):
+def full_reference(args, page):
+    """FP32 QK, masked softmax and PV for every row with a bounded materialization."""
+    q, kv, blocks, table, req, pos, out = args
+    result = torch.empty_like(out)
+    offsets = torch.arange(page, device=q.device)
+    for start in range(0, len(q), 8):
+        sl = slice(start, start + 8)
+        ids = blocks[sl].long()
+        valid = (ids >= 0)[:, :, None] & (ids[:, :, None] * page + offsets <= pos[sl, None, None])
+        physical = table[req[sl, None].long(), ids.clamp_min(0)].long()
+        tokens = physical[:, :, None] * page + offsets
+        k = kv.view(torch.uint8)[tokens].view(kv.dtype).flatten(1, 2).float()
+        scores = torch.bmm(q[sl].float(), k.transpose(1, 2)) / math.sqrt(k.shape[-1])
+        weights = (
+            scores.masked_fill(~valid.flatten(1)[:, None], -torch.inf).softmax(-1).nan_to_num()
+        )
+        result[sl] = torch.bmm(weights, k[:, :, -out.shape[-1] :])
+    return result
+
+
+def two_cta(args, page):
+    """Original FlashInfer H128 dispatch including device page mapping and reduction."""
+    import triton
+
+    from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+
+    rows, heads, _ = args[0].shape
+    if heads != 128:
+        raise ValueError("The two-CTA comparison is for H128")
+    sms = torch.cuda.get_device_properties(args[0].device).multi_processor_count
+    splits = min(
+        4,
+        triton.next_power_of_2(triton.cdiv(args[2].shape[1] * page, 128)),
+        triton.next_power_of_2(triton.cdiv(sms, 4 * rows)),
+    )
+    return make_launch(args, page, splits=splits)
+
+
+def run(b, c, h, g, repeats, backends, native_path=None, check_all=False):
     r = b * g
     args = physical_inputs(r, c, h, g)
-    ix = sorted({0, r // 2, r - 1})
-    expected = torch.stack([reference(args, 16, i) for i in ix])
+    if check_all:
+        ix = slice(None)
+        expected = full_reference(args, 16)
+    else:
+        ix = sorted({0, r // 2, r - 1})
+        expected = torch.stack([reference(args, 16, i) for i in ix])
     calls = []
     for name in backends:
         if name == "cute":
             from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+        elif name == "cute_2cta":
+            make_launch = two_cta
         elif name == "cute_swap":
             from profiling.runners.attention.sparse_shared_kv_cute_batched import make_launch
         elif name == "split":
@@ -97,6 +141,7 @@ def run(b, c, h, g, repeats, backends, native_path=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--native-path", type=Path)
+    p.add_argument("--check-all", action="store_true")
     p.add_argument("--heads", type=int, required=True)
     p.add_argument("--group", type=int, required=True)
     p.add_argument("--context", type=int, nargs="+", required=True)
@@ -104,7 +149,8 @@ if __name__ == "__main__":
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--backends", nargs="+", default=["split", "cute"])
     a = p.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
     force_displacement()
     for context in a.context:
         for b in a.requests:
-            run(b, context, a.heads, a.group, a.repeats, a.backends, a.native_path)
+            run(b, context, a.heads, a.group, a.repeats, a.backends, a.native_path, a.check_all)
