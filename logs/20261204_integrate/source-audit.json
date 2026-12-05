@@ -1,0 +1,37 @@
+[
+  {
+    "source": "../wt-m4-parallel/logs/20261204_parallel/fill/db/moe_ep_reduce_scatter.db",
+    "sha256": "193c4b61217a37bd9509fba3034fdf28646d0285d7277bde902f930a9466be20",
+    "kind": "moe_ep_reduce_scatter",
+    "checked": 37,
+    "matched_run_and_time": 37
+  },
+  {
+    "source": "../wt-m4-parallel/logs/20261204_parallel/fill/db/row_all_gather.db",
+    "sha256": "58ba64ac8326204a9eb51be6998a192e15fb060a4c763b829cd84c8a36351ca9",
+    "kind": "row_all_gather",
+    "checked": 56,
+    "matched_run_and_time": 56
+  },
+  {
+    "source": "../wt-m4-parallel/logs/20261204_parallel/fill/db_gemm_a/single_gemm.db",
+    "sha256": "3f8a05d7151166511495a9d8f2cf9f70526e88ae9e02699056bfd3f89440cdff",
+    "kind": "single_gemm",
+    "checked": 136,
+    "matched_run_and_time": 136
+  },
+  {
+    "source": "../wt-m4-parallel/logs/20261204_parallel/fill/db_gemm_b/single_gemm.db",
+    "sha256": "75dda86894da484fc819fbb92b66181f7e8080cc5ebf55a6d16f84c10415ebec",
+    "kind": "single_gemm",
+    "checked": 136,
+    "matched_run_and_time": 136
+  },
+  {
+    "source": "../m4-explore/x-megamoe/results/b200/db/mega_moe.db",
+    "sha256": "632c70419de71b64daedadf6f568f546420f057692928714fc16a2701d6d8fe3",
+    "kind": "mega_moe",
+    "checked": 55,
+    "matched_run_and_time": 55
+  }
+]

@@ -1,0 +1,1 @@
+deepinfer_wide_moe_env ProfileEnv(name='deepinfer_wide_moe_env', python_executable=PosixPath('/opt/deepinfer-venv/bin/python'), additional_python_paths=(), additional_library_paths=(), isolated_site_packages=True)

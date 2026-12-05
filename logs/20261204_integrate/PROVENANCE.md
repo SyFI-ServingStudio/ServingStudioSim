@@ -1,0 +1,28 @@
+# MiniMax-M4 剖析数据来源
+
+被合入的测量均来自 B200。B300 目录只含待执行的形状。SQLite 主键由 GPU、后端和完整参数的规范化哈希构成。每次先用 `launcher kernel-profile merge-db` 合并到临时目录，检查报告后再单独提交数据库。
+
+| 来源 | 数据和版本 |
+|---|---|
+| 架构 | `m4-arch@b9acce59`，初始数据合并 `1b573cac`，包括 MXFP8 dispatch 的 PyNCCL 测量。 |
+| 请求所有者布局 | `m4-parallel@f8947dff`。八卡池 26919，通信 93 个键，GEMM 272 个键。通信使用 `vibesim-profiler-vllm:7fa5e1bfdafe6111`，CUDA 13.0，驱动 620.70.06。FP8 DeepGEMM 使用主机 uv 环境。数据提交 `cf54c74f`、`5fd2db89`、`d8b26ac2`。 |
+| 融合 MoE | 八卡池 26919.1。隐藏维 7168，中间维 5120，384 个 routed 专家，top-4，EP8。55 个直方图，冷缓存，每次取八卡最大值，20 次取中位数。数据提交 `d14d486c`。 |
+| MoE 镜像 | `localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-m4moe`，镜像 ID `9e0881b13be548864327b3c264191b4857160c93dcc266c1f29323ecb929e21a`。DeepGEMM `1fc9c66975ee322d628b3288534ca0e9ce12a64d`，补丁 `57a3a297528792108907f543471491a3041a640f`。运行时采用通用的上投影宽度条件选镜像。 |
+| 稀疏注意力 | 两个 registrar 提供各自的工作清单、精度检查和 B200 行。H16 native prefill 存在同一分支上的重测，以祖先版本为基准逐键核对，采用后继提交的 315 行。FA4 H128 的 early-Q 版本见 `357b89fc` 的分支历史。 |
+| 集成补测 | 共用单卡池，SLURM 26889，最小 L2 置换 256 MiB。FA4 H16 和 TileLang 注意力使用 `vibesim-profiler-vllm:7985875755474f91`，逐形状检查开头、中间和最后一个 query 的所有 head 与 FP32 参考。草稿 FA4 使用 `vibesim-profiler-vllm:7fa5e1bfdafe6111`，使用原 runner 对采样行的 FP32 检查。状态压缩使用 DeepInfer 的同维度、同压缩率与同状态环大小测试。 |
+
+### 三个重复通信键
+
+架构和并行 lane 对同一组 B200、TP8、H7168、BF16、NVLink 的 `row_all_gather:mnnvl_lamport` 独立计时。选择较晚的并行 lane 测量。其余 90 个通信键都是新增。表中时间单位为 ms。
+
+| 每卡 token 向量 | 先前 | 再测 |
+|---|---:|---:|
+| [8192, 0, 0, 0, 0, 0, 0, 0] | 1.194299 | 1.168080 |
+| [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024] | 0.240073 | 0.215253 |
+| 总数 8192，rank 0 有 4096，其余均分 | 0.647632 | 0.619881 |
+
+两侧的时间、带宽、时间戳和 run key 保存在 [逐键审核记录](../../tools/m4/parallel_comm_repeats.json)。合并工具只认可这些已审核的测量对，新出现的独立分歧会停止合并。八卡池和 GEMM 的原始记录见 [并行 lane 来源](../../../wt-m4-parallel/logs/20261204_parallel/fill/PROVENANCE.md)。融合与分解路径的 55 点逐项对照、FP32 精度、4096 回归和交叉编译见 [MegaMoE 实验报告](../../../m4-explore/x-megamoe/FINAL.md)。
+
+在镜像 ID 已核对的本地容器内，三份已安装头文件的 SHA256 均与补丁提交对应的 Git 文件一致。初版清单误用了补丁前的头文件哈希，已更正。用实际宽度 5120 调用环境选择器后，容器内验证成功并返回 DeepInfer 的解释器。见 [镜像检查](wide-image-smoke.log) 和 [三个文件摘要](../../profiling/container/derived_images.json)。
+
+镜像可从仓库内的 [Dockerfile](../../profiling/container/deepinfer_wide_moe/Dockerfile) 和 [DeepGEMM 补丁](../../profiling/container/deepinfer_wide_moe/wide-readiness.patch) 重建。两份文件均为原实验的逐字节副本。八卡实验的冷缓存、正确性和速度比均来自原始镜像。
