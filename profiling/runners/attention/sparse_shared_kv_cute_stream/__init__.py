@@ -68,26 +68,52 @@ class TailAttention(PagedAttention):
 def _descriptor(kv):
     # One 4 KiB box yields [2 token groups, 4 D64 strips, 8 tokens, 64 bytes].
     # SW64 supports K-major QK and MN-major PV from the same address.
+    return _tiled_descriptor(
+        kv,
+        (64, 8, 4, kv.shape[0] // 8),
+        (256, 64, 2048),
+        (64, 8, 4, 2),
+        cuda.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B,
+        2,
+    )
+
+
+def _output_descriptor(out):
+    # Each TMA store writes 64 BF16 channels for all 128 heads of one row.
+    return _tiled_descriptor(
+        out,
+        (384, out.numel() // 192),
+        (384,),
+        (128, 128),
+        cuda.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_128B,
+        0,
+    )
+
+
+def _tiled_descriptor(tensor, shape, strides, box, swizzle, promotion):
     storage = ctypes.create_string_buffer(192)
     address = (ctypes.addressof(storage) + 63) & ~63
     ptr, u64, u32 = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32
+    rank = len(shape)
     status = ctypes.CDLL("libcuda.so.1").cuTensorMapEncodeTiled(
         ptr(address),
         0,
-        4,
-        ptr(kv.data_ptr()),
-        (u64 * 4)(64, 8, 4, kv.shape[0] // 8),
-        (u64 * 3)(256, 64, 2048),
-        (u32 * 4)(64, 8, 4, 2),
-        (u32 * 4)(1, 1, 1, 1),
+        rank,
+        ptr(tensor.data_ptr()),
+        (u64 * rank)(*shape),
+        (u64 * (rank - 1))(*strides),
+        (u32 * rank)(*box),
+        (u32 * rank)(*[1] * rank),
         0,
-        int(cuda.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B),
-        2,
+        int(swizzle),
+        promotion,
         0,
     )
     if status:
         raise RuntimeError(f"cuTensorMapEncodeTiled returned {status}")
-    return torch.tensor(list(ctypes.string_at(address, 128)), device=kv.device, dtype=torch.uint8)
+    return torch.tensor(
+        list(ctypes.string_at(address, 128)), device=tensor.device, dtype=torch.uint8
+    )
 
 
 @triton.jit
@@ -193,6 +219,7 @@ def make_launch(args, page):
         )
         stats = torch.empty((len(result), splits, 128, 2), dtype=torch.float32, device=out.device)
     desc = _descriptor(kv)
+    output_map = _output_descriptor(out) if config.prefetch else out
     if tail:
         start = config.rows
         tensors = (
@@ -203,7 +230,7 @@ def make_launch(args, page):
             req,
             pos,
             out,
-            out,
+            output_map,
             q[start:],
             desc,
             blocks[start:],
@@ -214,7 +241,16 @@ def make_launch(args, page):
             stats,
         )
     else:
-        tensors = q, desc, blocks, table, req, pos, partial, stats
+        tensors = (
+            q,
+            desc,
+            blocks,
+            table,
+            req,
+            pos,
+            partial,
+            (output_map if config.prefetch else stats),
+        )
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
         for t in tensors

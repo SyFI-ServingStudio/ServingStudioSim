@@ -18,6 +18,7 @@ PERSISTENT_SLOTS = 5
 CONTROL = (2 + PERSISTENT_SLOTS) * KV_BYTES
 PERSISTENT_BYTES = CONTROL + 3072
 TMEM_POINTER = CONTROL + 352
+OUTPUT_BANK_FREE = CONTROL + 320
 PARTIAL_PAGE_BITS = CONTROL + 288
 PAGE_MAPS = CONTROL + 384
 ROW_MAXIMA = PAGE_MAPS + 1024
@@ -127,10 +128,8 @@ def _pv():
         """
 
 
-def _output_tiles(normalize, partial=False, direct=False):
+def _output_tiles(normalize, partial=False):
     registers = _regs("x", 32)
-    if direct:
-        yield ".reg .b64 norm2, values2; mov.b64 norm2,{nrm,nrm};"
     for channel in range(0, 192, 32):
         yield f"""
             add.u32 tmp,ocol,{channel};
@@ -156,23 +155,11 @@ def _output_tiles(normalize, partial=False, direct=False):
                     st.shared.v4.f32 [yy],{values};
                 """
             continue
-        width = 16 if direct else 8
-        for offset in range(0, 32, width):
-            for i in range(offset, offset + width, 2):
-                if direct:
-                    yield f"""
-                        mov.b64 values2,{{x{i},x{i + 1}}};
-                        mul.rn.f32x2 values2,values2,norm2;
-                        mov.b64 {{x{i},x{i + 1}}},values2;
-                    """
-                else:
-                    yield f"mul.f32 x{i},x{i},nrm; mul.f32 x{i + 1},x{i + 1},nrm;"
+        for offset in range(0, 32, 8):
+            for i in range(offset, offset + 8, 2):
+                yield f"mul.f32 x{i},x{i},nrm; mul.f32 x{i + 1},x{i + 1},nrm;"
                 yield f"cvt.rn.bf16x2.f32 pk{(i - offset) // 2},x{i + 1},x{i};"
-            packed = _regs("pk", width // 2)
-            if direct:
-                # Each lane writes a full 32-byte sector of its head.
-                yield f"st.global.v8.b32 [gp+{2 * (channel + offset)}],{packed};"
-                continue
+            packed = _regs("pk", 4)
             yield f"""
                 mad.lo.u32 xx,head,24,{(channel + offset) // 8};
                 shr.u32 yy,xx,3;
@@ -411,6 +398,8 @@ def _row_schedule(c):
             setp.lt.u32 p2,tid,2; selp.u32 tmp,1,8,p2;
             mbarrier.init.shared::cta.b64 [br+{CONTROL + 240}],tmp;
         CREDIT_END:
+            setp.lt.u32 pred,tid,2; mad.lo.u32 br,tid,8,sm;
+            @pred mbarrier.init.shared::cta.b64 [br+{OUTPUT_BANK_FREE}],1;
             setp.lt.u32 p2,tid,{PERSISTENT_SLOTS}; mad.lo.u32 br,tid,8,sm;
             @p2 mbarrier.init.shared::cta.b64 [br+{KV_READY}],1;
             @p2 mbarrier.init.shared::cta.b64 [br+{KV_FREE}],1;
@@ -435,6 +424,13 @@ def _row_schedule(c):
         NEXT_META:
             {_metadata(c, "bi", "tw", "mbase")}
             add.u32 tw,tw,32; setp.lt.u32 pred,tw,128; @pred bra NEXT_META;
+            setp.lt.u32 pred,iter,2; @pred bra EPI_BANK_CLEAR;
+            and.b32 xx,iter,1; mad.lo.u32 br,xx,8,sm;
+            shr.u32 phase,iter,1; sub.u32 phase,phase,1; and.b32 phase,phase,1;
+        WAIT_EPI_BANK:
+            mbarrier.test_wait.parity.shared::cta.b64 ok,[br+{OUTPUT_BANK_FREE}],phase;
+            @!ok bra WAIT_EPI_BANK;
+        EPI_BANK_CLEAR:
             sub.u32 idx,tid,448;
             {_query("bi", 32, "NEXT_Q", "qbase")}
             fence.proxy.async.shared::cta; bar.warp.sync 0xffffffff;
@@ -576,6 +572,58 @@ def _storage(c, tiles):
     return plan
 
 
+def _persistent_output(c):
+    # The query is dead after its final QK. Its 32 KiB bank can stage two
+    # 16 KiB SW128 output tiles while the prep warp fills the other bank.
+    yield """
+        .reg .f32 upper<32>;
+        .reg .b32 bnorm;
+        cvt.rn.bf16x2.f32 bnorm,nrm,nrm;
+        add.u32 bp,qbase,sm; mad.lo.u32 ap,head,128,bp; and.b32 off,head,7;
+        setp.eq.u32 p2,tid,256; shl.b32 zz,bi,7;
+    """
+    for tile in range(3):
+        if tile == 2:
+            yield "@p2 cp.async.bulk.wait_group.read 1; bar.sync 3,128;"
+        for half, regs in enumerate(("x", "upper")):
+            yield f"add.u32 tmp,ocol,{64 * tile + 32 * half};"
+            yield f"tcgen05.ld.sync.aligned.32x32b.x32.b32 {_regs(regs, 32)},[tmp];"
+        yield "tcgen05.wait::ld.sync.aligned;"
+        if tile == 2:
+            # Once every correction warp has read its last accumulator words,
+            # tile zero of the following row can overwrite O during the drain.
+            yield f"""
+                add.u32 xx,bi,{c.grid}; setp.ge.u32 pred,xx,{c.rows}; @pred bra LAST_OUTPUT;
+            W_NEXT_MAX:
+                mbarrier.test_wait.parity.shared::cta.b64 ok,[sm+{CONTROL + 96}],0;
+                @!ok bra W_NEXT_MAX;
+                mad.lo.u32 sp,head,4,sm; ld.shared.f32 old,[sp+{ROW_MAXIMA}];
+                tcgen05.fence::before_thread_sync; bar.warp.sync 0xffffffff;
+                setp.eq.u32 pred,lane,0;
+                @pred mbarrier.arrive.shared::cta.b64 _,[sm+{CONTROL + 80}];
+            LAST_OUTPUT:
+            """
+        for half, regs in enumerate(("x", "upper")):
+            for channel in range(0, 32, 8):
+                for pair in range(4):
+                    first = channel + 2 * pair
+                    yield f"cvt.rn.bf16x2.f32 pk{pair},{regs}{first + 1},{regs}{first};"
+                    yield f"mul.rn.bf16x2 pk{pair},pk{pair},bnorm;"
+                yield f"xor.b32 xx,off,{4 * half + channel // 8}; mad.lo.u32 sp,xx,16,ap;"
+                yield f"st.shared.v4.b32 [sp+{(tile % 2) * 16384}],{{pk0,pk1,pk2,pk3}};"
+        yield f"""
+            fence.proxy.async.shared::cta; bar.sync 3,128;
+            add.u32 sp,bp,{(tile % 2) * 16384}; mov.u32 xx,{tile * 128};
+            @p2 cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [stats,{{xx,zz}}],[sp];
+            @p2 cp.async.bulk.commit_group;
+        """
+    yield f"""
+        @p2 cp.async.bulk.wait_group.read 0;
+        and.b32 xx,iter,1; mad.lo.u32 br,xx,8,sm;
+        @p2 mbarrier.arrive.shared::cta.b64 _,[br+{OUTPUT_BANK_FREE}];
+    """
+
+
 def _epilogue(c):
     if c.splits >= 4:
         # Each lane owns one head. Adjacent lanes write adjacent FP32 quartets.
@@ -598,7 +646,9 @@ def _epilogue(c):
         return "\n".join(lines)
     row_bytes = 768 if c.splits > 1 else 384
     drain_vectors = 6144 if c.splits > 1 else 3072
-    normalize = "\n".join(_output_tiles(True, partial=c.splits > 1, direct=c.prefetch))
+    normalize = "\n".join(
+        _persistent_output(c) if c.prefetch else _output_tiles(True, partial=c.splits > 1)
+    )
     output = f"""
     max.f32 den,den,0f0da24260;
     rcp.approx.ftz.f32 nrm,den;
@@ -663,6 +713,11 @@ def generate(c, keep_ctas=0, reuse_tmem=False):
         "PV": "\n".join(_pv()),
         "RESCALE": "\n".join(_output_tiles(False)),
         "OUTPUT": _epilogue(c),
+        "SOFT_REGS": 184 if c.prefetch else 192,
+        "CORR_REGS": 104 if c.prefetch else 88,
+        "FIRST_CORRECTION": (
+            "setp.eq.u32 pred,iter,0; selp.u32 t,0,1,pred;" if c.prefetch else "mov.u32 t,0;"
+        ),
         "LOAD_META": _metadata(c, "bi", "tid", None),
         "LOAD_Q": _query("bi", 512, "QLOAD", None),
         "Q_BASE": "qbase" if c.prefetch else "0",

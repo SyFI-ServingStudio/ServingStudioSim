@@ -22,11 +22,13 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     TailAttention,
     _descriptor,
     _mainloop,
+    _output_descriptor,
     generate,
     geometry,
     merge_partials,
     tail_geometry,
 )
+from profiling.runners.attention.sparse_shared_kv_cute_stream.ptx import OUTPUT_BANK_FREE
 from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 NAMES = {
@@ -104,7 +106,9 @@ def segments(c):
     )
     span(
         "    mad.lo.u32 sp,head,4,sm;",
-        "bar.sync 3,128;",
+        f"mbarrier.arrive.shared::cta.b64 _,[br+{OUTPUT_BANK_FREE}];"
+        if c.prefetch
+        else "bar.sync 3,128;",
         "Normalize and store BF16",
         after="W_EPI:",
     )
@@ -196,9 +200,11 @@ if __name__ == "__main__":
         device=q.device,
     )
     stats = torch.empty((c.rows, c.splits, 128, 2), dtype=torch.float32, device=q.device)
-    tensors = q[start:], desc, ids[start:], table, req[start:], pos[start:], part, stats
+    output_map = _output_descriptor(part) if c.prefetch else stats
+    tensors = q[start:], desc, ids[start:], table, req[start:], pos[start:], part, output_map
     if tail:
-        tensors = (q, desc, ids, table, req, pos, out, out, *tensors)
+        prefix_map = _output_descriptor(out) if tail[0].prefetch else out
+        tensors = (q, desc, ids, table, req, pos, out, prefix_map, *tensors)
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
         for t in tensors

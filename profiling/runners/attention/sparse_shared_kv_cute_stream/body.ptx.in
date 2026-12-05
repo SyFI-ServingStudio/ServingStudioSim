@@ -226,7 +226,7 @@ W_QK:
 @PV_START@
 // Each softmax warpgroup handles alternate tiles. Each lane owns one query head.
 SOFT:
-    setmaxnreg.inc.sync.aligned.u32 192;
+    setmaxnreg.inc.sync.aligned.u32 @SOFT_REGS@;
 SOFT_ROW:
 @ROW_BANKS@
     shr.u32 side,warp,2;
@@ -336,13 +336,13 @@ FIRST_MAX:
 @SOFT_NEXT@
 // Wait for the preceding PV before scaling the accumulator on a max change.
 CORRECT:
-    setmaxnreg.dec.sync.aligned.u32 88;
+    setmaxnreg.dec.sync.aligned.u32 @CORR_REGS@;
 CORR_ROW:
 @ROW_BANKS@
     and.b32 xx,warp,3;
     shl.b32 haddr,xx,21;
     add.u32 haddr,haddr,tbase;
-    mov.u32 t,0;
+    @FIRST_CORRECTION@
 CORR_LOOP:
     and.b32 side,t,1;
     shr.u32 ev,t,1;

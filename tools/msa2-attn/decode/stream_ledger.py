@@ -16,6 +16,7 @@ from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     PagedAttention,
     _descriptor,
+    _output_descriptor,
     generate,
     geometry,
     make_launch,
@@ -38,6 +39,12 @@ def body(c, stage):
     if not c.prefetch or stage in ("main", "full"):
         return _split_body(c, stage)
     source = generate(c)
+    # The partial stages never store O in the query bank. The correction
+    # group therefore handles the next row's first tile in its usual loop.
+    end_wait = source.index("EPI_BANK_CLEAR:") + len("EPI_BANK_CLEAR:")
+    begin_wait = source.index("setp.lt.u32 pred,iter,2; @pred bra EPI_BANK_CLEAR;")
+    source = source[:begin_wait] + source[end_wait:]
+    source = source.replace("setp.eq.u32 pred,iter,0; selp.u32 t,0,1,pred;", "mov.u32 t,0;")
     a = source.index("setp.lt.u32 pred,warp,8;")
     end = source[source.index("\nEND:") :]
     prep = source[source.index("    setp.eq.u32 pred,warp,13;") : source.index("PRODUCE:")]
@@ -78,7 +85,7 @@ def body(c, stage):
         source = source[:i] + repl + "\n" + source[j:]
 
     sync = "tcgen05.fence::after_thread_sync;"
-    cut(sync, "bar.sync 3,128;", sync, after="W_EPI:")
+    cut(sync, "add.u32 iter,iter,1;", sync + " bar.sync 3,128;", after="W_EPI:")
     if stage == "pv":
         return source
     slot = "mov.u32 ks,seqslot;"
@@ -228,9 +235,10 @@ def run(rows, stages, repeats, ncu, rank_step=None):
     )
     stats = torch.empty((rows, splits, 128, 2), dtype=torch.float32, device=q.device)
     desc = _descriptor(kv)
+    output_map = _output_descriptor(part) if c.prefetch else stats
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        for t in (q, desc, ids, table, req, pos, part, stats)
+        for t in (q, desc, ids, table, req, pos, part, output_map)
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     calls = {}
