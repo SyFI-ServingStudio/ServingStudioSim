@@ -234,11 +234,12 @@
       "dollar_per_hour": 6.73,
       "sustained": {
         "tflops": {
-          "bf16": 1403,
-          "fp8_e4m3": 2526,
-          "nvfp4_e2m1": 5395
+          "bf16": 1440,
+          "fp8_e4m3": 2778,
+          "mxfp8_e4m3": 2495,
+          "nvfp4_e2m1": 5186
         },
-        "copy_gbps": 6943
+        "copy_gbps": 6986
       }
     },
     {
