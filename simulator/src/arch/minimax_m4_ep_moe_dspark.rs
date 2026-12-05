@@ -1283,6 +1283,18 @@ impl MinimaxM4Model {
     }
 
     fn eval_step(&self, step: MultiStep, ev: &mut Evaluator) {
+        // Single-process study audit (all steps, including mixed first-token steps).
+        // Every active resident request fits the per-group token budget in this sweep.
+        static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if *AUDIT.get_or_init(|| std::env::var_os("M4_SCALE_AUDIT").is_some()) {
+            use std::sync::atomic::Ordering;
+            let n = step.groups.iter().map(|g| g.requests).max().unwrap_or(0);
+            if n > PEAK.fetch_max(n, Ordering::Relaxed) {
+                eprintln!("projection_group_peak={n}");
+            }
+        }
+
         if let Some(op) = &self.prefix_broadcast {
             let mut total = LeafMetrics::ZERO;
             let mut bytes = 0;
