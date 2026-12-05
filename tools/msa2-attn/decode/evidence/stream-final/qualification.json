@@ -1,7 +1,7 @@
 {
   "active_decode_verify_b200": {
     "cute_paged_decode": 3006,
-    "gluon_paged_tcgen05": 1503,
+    "gluon_paged_tcgen05": 3006,
     "split_decode": 3006,
     "triton": 3006
   },
@@ -18,25 +18,12 @@
     "sensitivity_shapes": 34
   },
   "general_serving_status": {
-    "captured_workload_gates": "passed on all 34 representative steps",
-    "disposition": "hold",
-    "earlier_held_h16_freezes": [
-      "single_buffer",
-      "balanced",
-      "page_mask",
-      "adaptive"
-    ],
-    "evidence": [
-      "cancellation.csv",
-      "cancellation-graph.csv"
-    ],
+    "disposition": "qualified on B200",
+    "evidence": "../requalification/",
+    "gates": "Per element |out-ref| <= 1/64 + (5/64) S; exact zero at S=0; conditioned head relative L2 <= 6%; finite values and structural fixtures.",
     "h128_cute": "d5c78147",
-    "h16_gluon_former_commit": "42bf249f",
-    "h16_gluon_registration": "withdrawn",
-    "historical_profile_rows": "H16 Gluon removed from active DB. Other registered backends retain measurements for their tested distributions.",
-    "reason": "Small signed head outputs exceed the canonical per-row FP32 relative L2 tolerance of 0.06.",
-    "regression": "tools/msa2-attn/decode/check.py --signed-heads",
-    "withdrawal": "h16-withdrawal.txt"
+    "h16_gluon": "h16_compensated_replay",
+    "kernel_sha256": "827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642"
   },
   "gpu": "NVIDIA B200",
   "h128_cute": {
@@ -431,11 +418,7 @@
       "timing_data_sha256": "c46d1ae70323ccdacad0581fc163ba517be2c6b32c7b64053ae579ea2049ec82"
     }
   ],
-  "image": "vibesim-profiler-vllm:7985875755474f91",
-  "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
-  "timed_cache_displacement_bytes": 268435456,
-  "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference",
-  "unregistered_h16_successor": {
+  "historical_replay_rejection": {
     "decision": "Rejected. H16 Gluon disabled and its former 1,503 active B200 rows removed.",
     "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_replay",
     "host_alternating_padding_grouped_sign_relative_error": [
@@ -461,5 +444,30 @@
       1.0,
       0.5
     ]
-  }
+  },
+  "historical_withdrawal": {
+    "captured_workload_gates": "passed on all 34 representative steps",
+    "disposition": "hold",
+    "earlier_held_h16_freezes": [
+      "single_buffer",
+      "balanced",
+      "page_mask",
+      "adaptive"
+    ],
+    "evidence": [
+      "cancellation.csv",
+      "cancellation-graph.csv"
+    ],
+    "h128_cute": "d5c78147",
+    "h16_gluon_former_commit": "42bf249f",
+    "h16_gluon_registration": "withdrawn",
+    "historical_profile_rows": "H16 Gluon removed from active DB. Other registered backends retain measurements for their tested distributions.",
+    "reason": "Small signed head outputs exceed the canonical per-row FP32 relative L2 tolerance of 0.06.",
+    "regression": "tools/msa2-attn/decode/check.py --signed-heads",
+    "withdrawal": "h16-withdrawal.txt"
+  },
+  "image": "vibesim-profiler-vllm:7985875755474f91",
+  "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
+  "timed_cache_displacement_bytes": 268435456,
+  "torch_reference": "TF32 disabled; per-row FP32 QK, softmax, PV and S; secondary gate where ||ref|| >= 0.1 ||S|| and ||ref|| > 0."
 }

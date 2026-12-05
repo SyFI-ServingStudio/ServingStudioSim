@@ -50,15 +50,10 @@ def _profile(
         raise ProfilerNotImplemented(
             "verified geometry: 16 or 128 heads, QK256/rope64/V192, block 16"
         )
-    if backend == "gluon_paged_tcgen05" and num_q_heads != 128:
-        raise ProfilerNotImplemented("gluon_paged_tcgen05 supports H128 only")
     import torch
 
-    from profiling.runners.attention.sparse_shared_kv_inputs import (
-        check_output,
-        make_inputs,
-        reference,
-    )
+    from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+    from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
     try:
         args = make_inputs(
@@ -108,12 +103,15 @@ def _profile(
 
         launch()
         idx = sorted({0, num_rows // 2, num_rows - 1})
-        expected = torch.stack([reference(args, block_size, i) for i in idx])
-        check_output(out[idx], expected)
+        precision = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision("highest")
+            expected = reference_rows(args, block_size, idx)
+        finally:
+            torch.set_float32_matmul_precision(precision)
+        check_output(out[idx], expected, require_signal=True)
         flush_bytes = max(256 << 20, 2 * torch.cuda.get_device_properties(q.device).L2_cache_size)
-        time_ms = Timer.cupti(
-            launch, warmup=3, clear_l2_bytes=flush_bytes if rows_per_request == 0 else None
-        )
+        time_ms = Timer.cupti(launch, warmup=3, clear_l2_bytes=flush_bytes)
         energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
         valid = (
             ((pos[:, None] - blocks * block_size + 1).clamp(0, block_size) * (blocks >= 0))

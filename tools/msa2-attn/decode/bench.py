@@ -8,7 +8,8 @@ import torch
 
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_shared_kv_decode import make_launch, make_umma
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
+from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 from profiling.runners.attention.sparse_shared_kv_triton import make_launch as triton_launch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -20,6 +21,7 @@ p.add_argument("--cfg", nargs="*", default=["floor", "triton", "64:0:0:0"])
 p.add_argument("--stress", action="store_true")
 p.add_argument("--profile", action="store_true")
 opts = p.parse_args()
+torch.backends.cuda.matmul.allow_tf32 = False
 for shape in opts.shape:
     r, c, h, g = map(int, shape.split(":"))
     args = make_inputs(r, c, h, 256, 192, 16, 128, g)
@@ -32,7 +34,7 @@ for shape in opts.shape:
         b[1:-1:2, ::2] = -1
         pos[1:-1:2] //= 2
     idx = list(range(r)) if opts.stress else sorted({0, r // 2, r - 1})
-    expected = torch.stack([reference(args, 16, i) for i in idx])
+    expected = reference_rows(args, 16, idx)
     for cfg in opts.cfg:
         if cfg == "triton":
             launch = triton_launch(args, 16)
@@ -65,7 +67,7 @@ for shape in opts.shape:
         if cfg != "floor":
             check_output(o[idx], expected)
             if opts.stress:
-                assert torch.equal(o[-1], expected[-1])
+                assert torch.equal(o[-1], expected.exact[-1])
         if opts.profile:
             torch.cuda.cudart().cudaProfilerStart()
             launch()

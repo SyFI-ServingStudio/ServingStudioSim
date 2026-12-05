@@ -158,6 +158,16 @@
       "specs": 504,
       "work_sha256": "29964b983034fbfcccf91c9befbd30457b2a40ba0963c91a0728198854e4eab8"
     },
+    "replay": {
+      "backend": "gluon_paged_tcgen05",
+      "git_hash": "815f86e2e122aa93bc0be28ab95ee5e1eee7749f",
+      "measurement_sha256": "997993b1e0fe67e4d36615ff5f84d2104112b6075b36bdbce5aa21058841e84c",
+      "report_sha256": "04c89344464ee2438fa3fbc16f03e28ea2a8c6ab3f9d4473a848d9f1cbae0ee4",
+      "slurm_allocation": 26948,
+      "snapshot": "snapshot",
+      "specs": 1503,
+      "work_sha256": "d29b49869edf8612c0936059f95e63237d61b2c3313ead66f2725d7150866449"
+    },
     "split_decode-g6": {
       "backend": "split_decode",
       "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
