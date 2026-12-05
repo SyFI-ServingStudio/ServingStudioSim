@@ -9,9 +9,18 @@
 //! - `minimax_m4_dp_attn_ep_moe_dspark`: DP8 attention + dense FFN (each
 //!   rank its own requests, all 128 heads), MegaMoE EP8 on each rank's batch.
 //!
-//! Both are this one model at `tp_size x dp_size = 8` (the selectors fix the
+//! - `minimax_m4_owner_attn_ep_moe_dspark`: request-owned attention with
+//!   TP-sharded projections (M4 tech report §3.3.1): every rank owns its
+//!   requests (KV, index cache, indexer, 128-head attention on that rank only)
+//!   while W_q / W_o are sharded over a projection group of `tp_size` ranks
+//!   (`MinimaxM4AttnOwnerTpWorklet`); everything else is the TP arch at
+//!   `tp_size` over `dp_size = 8 / tp_size` groups.
+//!
+//! All are this one model at `tp_size x dp_size = 8` (the selectors fix the
 //! split); the DP arch is the TP graph at `tp_size = 1` fanned out over 8
-//! attention DP groups, exactly as Ergo's TP x DP arch does.
+//! attention DP groups, exactly as Ergo's TP x DP arch does. In the owner
+//! arch the scheduler sees `tp_size x dp_size` attention owners (one per
+//! rank, one KV pool each); a projection group gathers its owners' rows.
 //!
 //! ```text
 //! prologue        embed_lookup (BF16, vocab-parallel), [tp>1] embed_rs
@@ -52,6 +61,9 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
+};
+use crate::worklet::minimax_m4_attn_owner_tp::{
+    MinimaxM4AttnOwnerTpWorklet, MinimaxM4AttnOwnerTpWorkletInput, OwnerAttnInput,
 };
 use crate::worklet::minimax_m4_attn_tp::{
     index_key_bytes, MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig,
@@ -312,12 +324,34 @@ pub struct MinimaxM4Parallel {
     /// GEMM / GEMM + reduce-scatter instead of the FP8 GEMM paths.
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
+    /// Request-owned attention (each rank its own requests, KV and indexer)
+    /// with W_q / W_o sharded over the `tp_size` projection group.
+    pub owner_attention: bool,
     pub backends: MinimaxM4Backends,
 }
 
 impl MinimaxM4Parallel {
     pub fn ep_size(&self) -> u16 {
         self.tp_size * self.dp_size
+    }
+
+    /// Attention DP groups the scheduler fills: one per rank under owner
+    /// attention, else one per TP group.
+    pub fn attn_owner_groups(&self) -> u16 {
+        if self.owner_attention {
+            self.ep_size()
+        } else {
+            self.dp_size
+        }
+    }
+
+    /// Ranks one request's attention state is placed on.
+    pub fn attn_shards(&self) -> u16 {
+        if self.owner_attention {
+            1
+        } else {
+            self.tp_size
+        }
     }
 
     pub fn max_step_rows(&self) -> u32 {
@@ -358,7 +392,9 @@ impl MinimaxM4Parallel {
 // KV cache layout
 
 /// Every part the model holds, per one copy, placed on the `tp` attention
-/// shards of a DP group:
+/// shards of a DP group (`tp` = 1 under owner attention: the owner holds it
+/// all; the DSpark draft pool, which runs TP over the projection group, is
+/// then counted whole on the owner, the group mean):
 /// - `msa2_kv`: one 256-d FP8 E4M3 vector per token per layer (K = it, V =
 ///   its nope slice; no block scale), replicated on every TP rank (one KV head);
 /// - `msa2_index`: one compressed index key per 4 tokens per layer, 128 FP4
@@ -479,10 +515,10 @@ pub struct MinimaxM4Model {
     num_aux_layers: u32,
     embed_lookup: Op<ElementwiseKernel>,
     embed_rs: Option<Op<MoeEpReduceScatterKernel>>,
-    layer0_attn: MinimaxM4AttnTpWorklet,
-    dense_attn: MinimaxM4AttnTpWorklet,
+    layer0_attn: AttnSublayer,
+    dense_attn: AttnSublayer,
     dense_mlp: MinimaxM4DenseMlpTpWorklet,
-    moe_attn: MinimaxM4AttnTpWorklet,
+    moe_attn: AttnSublayer,
     moe_ffn: MinimaxM4MegaMoeEpWorklet,
     aux_gather: Option<Op<RowAllGatherKernel>>,
     final_norm: Op<ResidualRmsNormKernel>,
@@ -497,10 +533,73 @@ pub struct MinimaxM4Model {
     kv_cache_layout: KvCacheLayout,
 }
 
+/// The attention sublayer of a layer: TP heads (TP / DP arch) or owner
+/// attention with TP projections (owner arch).
+enum AttnSublayer {
+    Tp(MinimaxM4AttnTpWorklet),
+    Owner(MinimaxM4AttnOwnerTpWorklet),
+}
+
+impl AttnSublayer {
+    fn build(
+        name: String,
+        cfg: &MinimaxM4AttnTpWorkletConfig,
+        owner: bool,
+        bridge: &PerfApiBridge,
+    ) -> std::result::Result<Self, BuildError> {
+        Ok(if owner {
+            Self::Owner(MinimaxM4AttnOwnerTpWorklet::build(
+                name,
+                MinimaxM4AttnOwnerTpWorklet::resolve_config(cfg),
+                bridge,
+            )?)
+        } else {
+            Self::Tp(MinimaxM4AttnTpWorklet::build(
+                name,
+                MinimaxM4AttnTpWorklet::resolve_config(cfg),
+                bridge,
+            )?)
+        })
+    }
+
+    fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+        match self {
+            Self::Tp(w) => w.compile(b),
+            Self::Owner(w) => w.compile(b),
+        }
+    }
+
+    fn eval(&self, g: &GroupStep, ev: &mut Evaluator) {
+        match self {
+            Self::Tp(w) => w.eval(
+                &MinimaxM4AttnTpWorkletInput {
+                    num_tokens: g.num_tokens,
+                    shard_tokens: g.shard_tokens,
+                    decode_kv_lens: g.decode_kv_lens.clone(),
+                    prefill_chunks: g.prefill_chunks.clone(),
+                },
+                ev,
+            ),
+            Self::Owner(w) => w.eval(
+                &MinimaxM4AttnOwnerTpWorkletInput {
+                    owners: g.owners.clone(),
+                },
+                ev,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct GroupStep {
     num_tokens: u32,
+    /// The busiest rank's residual rows (`cdiv(num_tokens, tp)`, or the
+    /// largest owner's rows under owner attention).
     shard_tokens: u32,
+    /// Residual rows per rank of the group (the collectives' split).
+    per_rank_rows: Vec<u32>,
+    /// Under owner attention: each member's own step (empty otherwise).
+    owners: Vec<OwnerAttnInput>,
     decode_kv_lens: Vec<u32>,
     prefill_chunks: Vec<(u32, u32)>,
     logits_rows: u32,
@@ -621,19 +720,17 @@ pub fn build(
     };
     // Layer 0 also builds the step's DeepGEMM paged-logits schedule, which
     // every layer's decode logits then reuse (same compressed-key counts).
-    let layer0_attn = MinimaxM4AttnTpWorklet::build(
+    let owner = parallel.owner_attention;
+    let layer0_attn = AttnSublayer::build(
         format!("{name}.layer_0.attn"),
-        MinimaxM4AttnTpWorklet::resolve_config(&MinimaxM4AttnTpWorkletConfig {
+        &MinimaxM4AttnTpWorkletConfig {
             paged_metadata: true,
             ..attn_cfg.clone()
-        }),
+        },
+        owner,
         bridge,
     )?;
-    let dense_attn = MinimaxM4AttnTpWorklet::build(
-        format!("{name}.dense_layers.attn"),
-        MinimaxM4AttnTpWorklet::resolve_config(&attn_cfg),
-        bridge,
-    )?;
+    let dense_attn = AttnSublayer::build(format!("{name}.dense_layers.attn"), &attn_cfg, owner, bridge)?;
     let dense_mlp = MinimaxM4DenseMlpTpWorklet::build(
         format!("{name}.dense_layers.mlp"),
         MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
@@ -652,11 +749,7 @@ pub fn build(
         }),
         bridge,
     )?;
-    let moe_attn = MinimaxM4AttnTpWorklet::build(
-        format!("{name}.moe_layers.attn"),
-        MinimaxM4AttnTpWorklet::resolve_config(&attn_cfg),
-        bridge,
-    )?;
+    let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, bridge)?;
     let moe_ffn = MinimaxM4MegaMoeEpWorklet::build(
         format!("{name}.moe_layers.moe"),
         MinimaxM4MegaMoeEpWorklet::resolve_config(&MinimaxM4MegaMoeEpWorkletConfig {
@@ -764,7 +857,7 @@ pub fn build(
     };
 
     let draft = DraftStage::build(&name, draft_cfg, &parallel.draft_parallel(), bridge)?;
-    let kv_layout = kv_cache_layout(model, draft_cfg, parallel.tp_size);
+    let kv_layout = kv_cache_layout(model, draft_cfg, parallel.attn_shards());
 
     let mut out = MinimaxM4Model {
         name,
@@ -795,6 +888,44 @@ pub fn build(
     out.n_slots = tree.n_slots();
     out.cost_flat = tree.flatten();
     Ok(out)
+}
+
+/// One projection group's step from its owners' own steps: the group gathers
+/// every owner's rows (collectives split by owner), runs the group-wide
+/// leaves (GEMMs, LM head, draft) on their union, and keeps each owner's
+/// attention inputs for the owner core.
+fn merge_owner_steps(owners: &[GroupStep]) -> GroupStep {
+    let requests: u32 = owners.iter().map(|o| o.requests).sum();
+    let ctx_weighted: u64 = owners
+        .iter()
+        .map(|o| u64::from(o.draft.mean_context) * u64::from(o.requests))
+        .sum();
+    GroupStep {
+        num_tokens: owners.iter().map(|o| o.num_tokens).sum(),
+        shard_tokens: owners.iter().map(|o| o.num_tokens).max().unwrap_or(0),
+        per_rank_rows: owners.iter().map(|o| o.num_tokens).collect(),
+        owners: owners
+            .iter()
+            .map(|o| OwnerAttnInput {
+                rows: o.num_tokens,
+                decode_kv_lens: o.decode_kv_lens.clone(),
+                prefill_chunks: o.prefill_chunks.clone(),
+            })
+            .collect(),
+        decode_kv_lens: owners.iter().flat_map(|o| o.decode_kv_lens.iter().copied()).collect(),
+        prefill_chunks: owners.iter().flat_map(|o| o.prefill_chunks.iter().copied()).collect(),
+        logits_rows: owners.iter().map(|o| o.logits_rows).sum(),
+        requests,
+        draft: DraftStep {
+            requests,
+            context_rows: owners.iter().map(|o| o.draft.context_rows).sum(),
+            mean_context: if requests == 0 {
+                0
+            } else {
+                (ctx_weighted / u64::from(requests)) as u32
+            },
+        },
+    }
 }
 
 impl MinimaxM4Model {
@@ -905,11 +1036,18 @@ impl MinimaxM4Model {
                 self.parallel.draft_tokens, input.draft_tokens
             ));
         }
-        if input.groups.len() != dp {
-            return Err(format!("expected {dp} DP group(s), got {}", input.groups.len()));
+        let owner = self.parallel.owner_attention;
+        let expected = usize::from(self.parallel.attn_owner_groups());
+        if input.groups.len() != expected {
+            return Err(format!(
+                "expected {expected} attention DP group(s), got {}",
+                input.groups.len()
+            ));
         }
+        // Under owner attention each input group is one rank's own step.
+        let row_div = if owner { 1 } else { tp };
         let decode_q_len = 1 + self.parallel.draft_tokens;
-        let mut groups = Vec::with_capacity(dp);
+        let mut groups = Vec::with_capacity(expected);
         let mut max_raw = 0u32;
         for group in &input.groups {
             let mut ctx_sum = 0u64;
@@ -953,9 +1091,12 @@ impl MinimaxM4Model {
             } else {
                 (ctx_sum / u64::from(requests)) as u32
             };
+            let shard_tokens = num_tokens.div_ceil(row_div);
             groups.push(GroupStep {
                 num_tokens,
-                shard_tokens: num_tokens.div_ceil(tp),
+                shard_tokens,
+                per_rank_rows: vec![shard_tokens; row_div as usize],
+                owners: Vec::new(),
                 decode_kv_lens,
                 prefill_chunks,
                 logits_rows: decode_rows + group.prefill_chunk_pairs.len() as u32,
@@ -970,6 +1111,17 @@ impl MinimaxM4Model {
         if max_raw == 0 {
             return Err("an iteration must carry at least one token".into());
         }
+        if owner {
+            // Each projection group gathers its `tp` owners; the busiest EP
+            // rank holds the largest owner's padded rows.
+            let ep_rank_tokens = groups.iter().map(|g| g.num_tokens).max().unwrap_or(0);
+            let groups = groups.chunks(tp as usize).map(merge_owner_steps).collect();
+            debug_assert_eq!(dp, expected / tp as usize);
+            return Ok(MultiStep {
+                groups,
+                ep_rank_tokens,
+            });
+        }
         let ep_pad = graph_padded(&self.parallel.cudagraph_capture_sizes, max_raw);
         Ok(MultiStep {
             groups,
@@ -979,26 +1131,16 @@ impl MinimaxM4Model {
 
     fn eval_step(&self, step: MultiStep, ev: &mut Evaluator) {
         let tp = u32::from(self.parallel.tp_size);
-        let sp_coll = |shard: u32| MoeEpCollectiveKernelInput {
-            per_rank_tokens: vec![shard; tp as usize],
+        let sp_coll = |g: &GroupStep| MoeEpCollectiveKernelInput {
+            per_rank_tokens: g.per_rank_rows.clone(),
         };
         for g in &step.groups {
             let zero = g.num_tokens == 0;
             push(&self.embed_lookup, ElementwiseKernelInput { num_tokens: g.num_tokens }, zero, ev);
             if let Some(rs) = &self.embed_rs {
-                push(rs, sp_coll(g.shard_tokens), zero, ev);
+                push(rs, sp_coll(g), zero, ev);
             }
         }
-        let attn_inputs: Vec<MinimaxM4AttnTpWorkletInput> = step
-            .groups
-            .iter()
-            .map(|g| MinimaxM4AttnTpWorkletInput {
-                num_tokens: g.num_tokens,
-                shard_tokens: g.shard_tokens,
-                decode_kv_lens: g.decode_kv_lens.clone(),
-                prefill_chunks: g.prefill_chunks.clone(),
-            })
-            .collect();
         let mlp_inputs: Vec<MinimaxM4DenseMlpTpWorkletInput> = step
             .groups
             .iter()
@@ -1008,15 +1150,15 @@ impl MinimaxM4Model {
             })
             .collect();
         for attn in [&self.layer0_attn, &self.dense_attn] {
-            for a in &attn_inputs {
-                attn.eval(a, ev);
+            for g in &step.groups {
+                attn.eval(g, ev);
             }
             for m in &mlp_inputs {
                 self.dense_mlp.eval(m, ev);
             }
         }
-        for a in &attn_inputs {
-            self.moe_attn.eval(a, ev);
+        for g in &step.groups {
+            self.moe_attn.eval(g, ev);
         }
         self.moe_ffn.eval(
             &MinimaxM4MegaMoeEpWorkletInput {
@@ -1026,7 +1168,7 @@ impl MinimaxM4Model {
         );
         if let Some(aux) = &self.aux_gather {
             for g in &step.groups {
-                push(aux, sp_coll(g.shard_tokens), g.num_tokens == 0, ev);
+                push(aux, sp_coll(g), g.num_tokens == 0, ev);
             }
         }
         for g in &step.groups {
@@ -1037,7 +1179,7 @@ impl MinimaxM4Model {
                 ev,
             );
             if let Some(ag) = &self.final_ag {
-                push(ag, sp_coll(g.shard_tokens), g.num_tokens == 0, ev);
+                push(ag, sp_coll(g), g.num_tokens == 0, ev);
             }
             let l = g.logits_rows;
             let zero_l = l == 0;
@@ -1133,11 +1275,11 @@ impl SpeculativeUnifiedModel for MinimaxM4Model {
     }
 
     fn num_attn_dp_groups(&self) -> u16 {
-        self.parallel.dp_size
+        self.parallel.attn_owner_groups()
     }
 
     fn num_attn_shards(&self) -> u16 {
-        self.parallel.tp_size
+        self.parallel.attn_shards()
     }
 
     fn drafting_slots_per_request(&self) -> u32 {
@@ -1174,17 +1316,29 @@ mod tests {
             draft_tokens: 8,
             fused_ag_min_rows: u32::MAX,
             fused_rs_min_rows: u32::MAX,
+            owner_attention: false,
             backends: MinimaxM4Backends::default(),
         }
     }
 
-    fn build_model(tp: u16, dp: u16) -> MinimaxM4Model {
+    fn build_with(p: MinimaxM4Parallel) -> MinimaxM4Model {
         let m = load_target();
         let d = load_draft();
         let routing = RoutingDistribution::uniform(m.n_routed_experts);
         let demand = ExpertDemand::popularity(&routing, m.num_moe_layers());
         let bridge = PerfApiBridge::structure_only();
-        build(format!("m4_tp{tp}_dp{dp}"), &m, &d, parallel(tp, dp), &demand, &bridge).unwrap()
+        build(format!("m4_tp{}_dp{}", p.tp_size, p.dp_size), &m, &d, p, &demand, &bridge).unwrap()
+    }
+
+    fn build_model(tp: u16, dp: u16) -> MinimaxM4Model {
+        build_with(parallel(tp, dp))
+    }
+
+    fn build_owner(g: u16) -> MinimaxM4Model {
+        build_with(MinimaxM4Parallel {
+            owner_attention: true,
+            ..parallel(g, 8 / g)
+        })
     }
 
     #[test]
@@ -1210,6 +1364,10 @@ mod tests {
         assert!(tp8 > 180.0 && tp8 < 230.0, "TP8 weights {tp8:.1} GB/GPU");
         assert!(dp8 > tp8 && dp8 < 260.0, "DP8 weights {dp8:.1} GB/GPU");
         assert!(tp8 > 180.0, "routed experts alone exceed a B200's HBM");
+        // Owner attention keeps the TP weights of its projection group.
+        let g4 = (m.per_gpu_weight_bytes(4, 8) + d.per_gpu_weight_bytes(4)) as f64 / gb;
+        println!("weights GB/GPU: tp8 {tp8:.2} owner-g4 {g4:.2} dp8 {dp8:.2}");
+        assert!(g4 > tp8 && g4 < dp8, "projection group 4: {g4:.1} GB/GPU");
     }
 
     #[test]
@@ -1288,6 +1446,44 @@ mod tests {
         assert!(k8.iter().any(|k| k == "row_all_gather"), "{k8:?}");
         assert!(!k1.iter().any(|k| k == "row_all_gather" || k == "moe_ep_reduce_scatter"));
         assert!(k1.iter().any(|k| k == "mega_moe"));
+    }
+
+    #[test]
+    fn owner_attention_has_one_kv_owner_per_rank_and_evaluates_every_slot() {
+        for g in [8u16, 4] {
+            let model = build_owner(g);
+            assert_eq!(model.gpus_per_replica(), 8);
+            assert_eq!(model.num_attn_dp_groups(), 8);
+            assert_eq!(model.num_attn_shards(), 1);
+            let kv = model.kv_cache_layout();
+            kv.check_placement(1).unwrap();
+            assert_eq!(kv.parts[0].per_gpu_bytes_per_entry(), 68.0 * 256.0);
+            let mut slots = Vec::new();
+            let mut scratch = Vec::new();
+            let mut inputs = Vec::new();
+            let mut uneven = spec_input(8, 16, 32_768, None);
+            uneven.groups[3] = spec_input(1, 4, 8192, Some((4096, 4096))).groups.remove(0);
+            uneven.groups[5] = spec_input(1, 0, 8192, Some((0, 512))).groups.remove(0);
+            for input in [spec_input(8, 16, 32_768, None), uneven] {
+                model.check_input(&input).unwrap();
+                model.eval_speculative_iter_with_inputs(&input, &mut slots, &mut scratch, &mut inputs);
+                assert_eq!(inputs.len(), model.n_slots);
+            }
+            // the scheduler's groups are the owners, not the projection groups
+            assert!(model.check_input(&spec_input(8 / g as usize, 4, 8192, None)).is_err());
+        }
+    }
+
+    #[test]
+    fn owner_attention_shards_projections_and_exchanges_q_and_o() {
+        let manifest = build_owner(8).cost_tree().manifest();
+        let slots: Vec<&str> = manifest.slots.iter().map(|s| s.name.as_str()).collect();
+        for leaf in ["moe_layers.attn.q_to_owner", "moe_layers.attn.o_to_heads", "moe_layers.attn.owner_proj"] {
+            assert!(slots.iter().any(|s| s.ends_with(leaf)), "{leaf} missing");
+        }
+        // the owner core is maxed over the 8 owners of the one projection group
+        let attn_decode = slots.iter().filter(|s| s.ends_with("moe_layers.attn.attn_decode")).count();
+        assert_eq!(attn_decode, 8);
     }
 
     #[test]

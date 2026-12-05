@@ -2180,6 +2180,53 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
+    /// MiniMax-M4 (speculative config from its tech report; `arch::minimax_m4_ep_moe_dspark`)
+    /// verifying its DSpark block proposer on one NVLink node with
+    /// request-owned attention (tech report §3.3.1): every rank owns its
+    /// requests (KV, index cache, indexer, all-head MSA2 attention), W_q / W_o
+    /// and the dense FFN are TP over projection groups of `tp_size` ranks,
+    /// MegaMoE EP over the node, MXFP4 experts.
+    MinimaxM4OwnerAttnEpMoeDspark {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_config: Option<String>,
+        /// Projection group width (TP of W_q / W_o and the dense FFN); the node
+        /// is `dp_size` such groups, every rank an attention owner.
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        tp_size: u16,
+        /// Projection groups; EP = tp_size x dp_size.
+        #[serde(default = "default_minimax_m4_owner_dp")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// The per-step token budget (sizes the collectives' and MegaMoE's
+        /// buffers; the worker's `max_batch_tokens` sets the schedule).
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        #[serde(default = "default_ergo_draft_tokens")]
+        #[param(default = 8, cache_key)]
+        draft_tokens: u32,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Graph token sizes: rows pad up to the next one. Empty: no padding.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+    },
     /// Kimi-K3.1-Pro NVFP4 (`KimiK31ForConditionalGeneration`) under the
     /// vLLM Kimi-K3 fork verifying the DSpark proposer's drafts
     /// (`arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark`): TP attention and
@@ -2329,7 +2376,8 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { model, .. } => model,
+            | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { model, .. } => model,
         }
     }
 
@@ -2362,7 +2410,8 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
-            | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
+            | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,
@@ -3051,6 +3100,10 @@ const fn default_kimi_k31_draft_tokens() -> u32 {
 
 fn default_minimax_m4_parallel() -> u16 {
     8
+}
+
+fn default_minimax_m4_owner_dp() -> u16 {
+    1
 }
 
 fn default_minimax_m4_fused_ag_min_rows() -> u32 {
