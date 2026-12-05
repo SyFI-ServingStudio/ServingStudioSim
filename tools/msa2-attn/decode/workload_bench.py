@@ -13,9 +13,8 @@ from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output
 
 
-def workload_inputs(lengths, heads, seed):
+def workload_metadata(lengths, seed):
     rng = np.random.default_rng(seed)
-    generator = torch.Generator(device="cuda").manual_seed(seed)
     counts = (np.asarray(lengths) + 15) // 16
     pages = int(counts.sum())
     t = np.zeros((len(lengths), counts.max()), dtype=np.int32)
@@ -37,6 +36,12 @@ def workload_inputs(lengths, heads, seed):
             ids[i] = rng.permutation(
                 np.r_[0, last - 1, last, rng.choice(last - 2, 125, replace=False) + 1]
             )
+    return pages, ids, t, req, pos
+
+
+def workload_inputs(lengths, heads, seed):
+    pages, ids, t, req, pos = workload_metadata(lengths, seed)
+    generator = torch.Generator(device="cuda").manual_seed(seed)
     kv = (
         torch.randint(
             0, 256, (pages * 16, 256), device="cuda", dtype=torch.uint8, generator=generator

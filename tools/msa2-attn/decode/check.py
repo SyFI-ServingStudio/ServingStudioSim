@@ -94,6 +94,41 @@ def check_signed(rows, heads, group, make_launch):
         )
 
 
+def check_split_cancellation(rows, heads, group, make_launch):
+    """Small differences between positive and negative partials must survive merging."""
+    from batched import full_reference
+
+    args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
+    q, kv, blocks, tables, _, positions, out = args
+    page = torch.arange(128, device=q.device)
+    offset = torch.arange(16, device=q.device)
+    blocks[:] = page
+    positions.fill_(2047)
+    q.zero_()
+    q[:, :, 0].fill_(1)
+    tokens = tables[:, :128, None].long() * 16 + offset
+    odd = offset % 2 == 1
+    # Both halves have the same partition function. Reverse which token has
+    # the larger magnitude, so their weighted means differ by less than a BF16 ULP.
+    positive = torch.where(odd, 1.125, 1.0)
+    negative = torch.where(odd, -1.0, -1.125)
+    values = torch.zeros((128, 16, 256), device=q.device)
+    values[:, :, 64:] = torch.where((page < 64)[:, None], positive, negative)[:, :, None]
+    launch = make_launch(args, 16)
+    for delta in (2.0, 1.0, 0.5, 0.25, 0.125, 0.0625):
+        values[:, :, 0] = torch.where(odd, delta, 0.0)
+        kv.view(torch.uint8)[tokens] = values.to(kv.dtype).view(torch.uint8)
+        expected = full_reference(args, 16)
+        out.fill_(float("nan"))
+        launch()
+        check_output(out, expected)
+        print(
+            f"OK split cancellation H={heads} rows={rows} group={group} delta={delta:g} "
+            f"expected={expected[0, 0, 0].item():g} got={out[0, 0, 0].item():g}",
+            flush=True,
+        )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -116,3 +151,4 @@ if __name__ == "__main__":
     for h in cfg.signed_heads or ():
         for rows, group in ((9, 9), (36, 3), (72, 8), (159, 9)):
             check_signed(rows, h, group, make_launch)
+            check_split_cancellation(rows, h, group, make_launch)
