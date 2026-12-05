@@ -1,0 +1,140 @@
+variant,rows,grid,warp,range,events,median_us,sum_us
+continuous,1152,148,8,Correction wait for row maximum,128,0.96,122.944
+continuous,1152,148,9,Correction wait for row maximum,128,0.992,123.36
+continuous,1152,148,10,Correction wait for row maximum,128,0.992,123.744
+continuous,1152,148,11,Correction wait for row maximum,128,0.992,123.36
+continuous,1152,148,8,Epilogue wait for final PV,8,1.024,8.16
+continuous,1152,148,9,Epilogue wait for final PV,8,0.992,8.032
+continuous,1152,148,10,Epilogue wait for final PV,8,1.024,8.096
+continuous,1152,148,11,Epilogue wait for final PV,8,1.024,8.192
+continuous,1152,148,0,"Exponent, sum and publish P",64,0.8,55.2
+continuous,1152,148,1,"Exponent, sum and publish P",64,0.768,53.888
+continuous,1152,148,2,"Exponent, sum and publish P",64,0.736,51.84
+continuous,1152,148,3,"Exponent, sum and publish P",64,0.736,50.048
+continuous,1152,148,4,"Exponent, sum and publish P",64,0.768,49.696
+continuous,1152,148,5,"Exponent, sum and publish P",64,0.768,49.344
+continuous,1152,148,6,"Exponent, sum and publish P",64,0.736,47.456
+continuous,1152,148,7,"Exponent, sum and publish P",64,0.736,47.552
+continuous,1152,148,13,Issue 4 KiB page loads,128,0.256,34.208
+continuous,1152,148,12,Issue PV from the KV ring,128,0.256,33.632
+continuous,1152,148,12,Issue QK,128,0.384,53.056
+continuous,1152,148,12,MMA wait for paged TMA,128,0.128,20.864
+continuous,1152,148,12,MMA wait for probabilities,128,0.16,36.128
+continuous,1152,148,8,Normalize and store BF16,8,3.36,27.424
+continuous,1152,148,9,Normalize and store BF16,8,3.52,28.192
+continuous,1152,148,10,Normalize and store BF16,8,3.472,28.0
+continuous,1152,148,11,Normalize and store BF16,8,3.424,27.936
+continuous,1152,148,0,Read scores and reduce max,64,0.192,20.192
+continuous,1152,148,1,Read scores and reduce max,64,0.192,19.392
+continuous,1152,148,2,Read scores and reduce max,64,0.192,20.416
+continuous,1152,148,3,Read scores and reduce max,64,0.192,19.52
+continuous,1152,148,4,Read scores and reduce max,64,0.192,16.32
+continuous,1152,148,5,Read scores and reduce max,64,0.192,16.352
+continuous,1152,148,6,Read scores and reduce max,64,0.192,15.872
+continuous,1152,148,7,Read scores and reduce max,64,0.192,15.904
+continuous,1152,148,0,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,1,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,2,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,3,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,4,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,5,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,6,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,7,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,8,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,9,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,10,Reserve TMEM,1,0.064,0.064
+continuous,1152,148,11,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,12,Reserve TMEM,1,0.192,0.192
+continuous,1152,148,13,Reserve TMEM,1,0.064,0.064
+continuous,1152,148,14,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,15,Reserve TMEM,1,0.032,0.032
+continuous,1152,148,0,Softmax wait for QK,64,1.12,80.096
+continuous,1152,148,1,Softmax wait for QK,64,1.152,81.824
+continuous,1152,148,2,Softmax wait for QK,64,1.184,83.84
+continuous,1152,148,3,Softmax wait for QK,64,1.184,85.056
+continuous,1152,148,4,Softmax wait for QK,64,1.152,94.72
+continuous,1152,148,5,Softmax wait for QK,64,1.184,96.288
+continuous,1152,148,6,Softmax wait for QK,64,1.232,97.856
+continuous,1152,148,7,Softmax wait for QK,64,1.248,97.568
+continuous,1152,148,0,Softmax wait for prior max,56,0.032,2.496
+continuous,1152,148,1,Softmax wait for prior max,56,0.032,2.464
+continuous,1152,148,2,Softmax wait for prior max,56,0.032,2.592
+continuous,1152,148,3,Softmax wait for prior max,56,0.032,2.432
+continuous,1152,148,4,Softmax wait for prior max,64,0.032,2.72
+continuous,1152,148,5,Softmax wait for prior max,64,0.032,2.528
+continuous,1152,148,6,Softmax wait for prior max,64,0.032,2.912
+continuous,1152,148,7,Softmax wait for prior max,64,0.032,2.88
+continuous,1152,148,14,Stage next query and map,7,6.592,43.456
+continuous,1152,148,15,Stage next query and map,7,6.624,43.2
+continuous,1152,148,13,Wait for free KV slot,124,0.736,117.888
+continuous,1152,148,14,Wait for free query bank,6,16.24,97.6
+continuous,1152,148,15,Wait for free query bank,6,16.288,97.824
+continuous,1152,148,13,Wait for page map,8,0.064,0.448
+single,1152,148,8,Correction wait for row maximum,128,0.976,136.0
+single,1152,148,9,Correction wait for row maximum,128,1.008,136.64
+single,1152,148,10,Correction wait for row maximum,128,1.024,136.896
+single,1152,148,11,Correction wait for row maximum,128,1.024,137.12
+single,1152,148,8,Epilogue wait for final PV,8,1.024,8.32
+single,1152,148,9,Epilogue wait for final PV,8,1.056,8.352
+single,1152,148,10,Epilogue wait for final PV,8,1.008,8.096
+single,1152,148,11,Epilogue wait for final PV,8,1.04,8.32
+single,1152,148,0,"Exponent, sum and publish P",64,0.832,52.704
+single,1152,148,1,"Exponent, sum and publish P",64,0.832,52.416
+single,1152,148,2,"Exponent, sum and publish P",64,0.8,50.784
+single,1152,148,3,"Exponent, sum and publish P",64,0.8,50.624
+single,1152,148,4,"Exponent, sum and publish P",64,0.8,50.848
+single,1152,148,5,"Exponent, sum and publish P",64,0.768,48.928
+single,1152,148,6,"Exponent, sum and publish P",64,0.736,47.456
+single,1152,148,7,"Exponent, sum and publish P",64,0.736,47.744
+single,1152,148,13,Issue 4 KiB page loads,128,0.256,34.176
+single,1152,148,12,Issue PV from the KV ring,128,0.128,17.312
+single,1152,148,12,Issue QK,128,0.192,24.224
+single,1152,148,12,MMA wait for paged TMA,128,0.128,25.92
+single,1152,148,12,MMA wait for probabilities,128,0.368,49.12
+single,1152,148,8,Normalize and store BF16,8,0.432,3.648
+single,1152,148,9,Normalize and store BF16,8,0.432,3.616
+single,1152,148,10,Normalize and store BF16,8,0.432,3.648
+single,1152,148,11,Normalize and store BF16,8,0.432,3.712
+single,1152,148,0,Read scores and reduce max,64,0.192,14.272
+single,1152,148,1,Read scores and reduce max,64,0.192,13.568
+single,1152,148,2,Read scores and reduce max,64,0.192,13.632
+single,1152,148,3,Read scores and reduce max,64,0.192,13.344
+single,1152,148,4,Read scores and reduce max,64,0.224,15.424
+single,1152,148,5,Read scores and reduce max,64,0.224,15.552
+single,1152,148,6,Read scores and reduce max,64,0.224,15.52
+single,1152,148,7,Read scores and reduce max,64,0.224,15.52
+single,1152,148,0,Reserve TMEM,1,0.064,0.064
+single,1152,148,1,Reserve TMEM,1,0.032,0.032
+single,1152,148,2,Reserve TMEM,1,0.064,0.064
+single,1152,148,3,Reserve TMEM,1,0.064,0.064
+single,1152,148,4,Reserve TMEM,1,0.032,0.032
+single,1152,148,5,Reserve TMEM,1,0.032,0.032
+single,1152,148,6,Reserve TMEM,1,0.032,0.032
+single,1152,148,7,Reserve TMEM,1,0.064,0.064
+single,1152,148,8,Reserve TMEM,1,0.064,0.064
+single,1152,148,9,Reserve TMEM,1,0.064,0.064
+single,1152,148,10,Reserve TMEM,1,0.064,0.064
+single,1152,148,11,Reserve TMEM,1,0.064,0.064
+single,1152,148,12,Reserve TMEM,1,0.16,0.16
+single,1152,148,13,Reserve TMEM,1,0.064,0.064
+single,1152,148,14,Reserve TMEM,1,0.032,0.032
+single,1152,148,15,Reserve TMEM,1,0.064,0.064
+single,1152,148,0,Softmax wait for QK,64,1.024,71.36
+single,1152,148,1,Softmax wait for QK,64,1.024,71.776
+single,1152,148,2,Softmax wait for QK,64,1.072,74.304
+single,1152,148,3,Softmax wait for QK,64,1.088,74.464
+single,1152,148,4,Softmax wait for QK,64,1.04,77.728
+single,1152,148,5,Softmax wait for QK,64,1.088,79.712
+single,1152,148,6,Softmax wait for QK,64,1.12,82.112
+single,1152,148,7,Softmax wait for QK,64,1.12,82.112
+single,1152,148,0,Softmax wait for prior max,56,0.096,5.44
+single,1152,148,1,Softmax wait for prior max,56,0.096,5.152
+single,1152,148,2,Softmax wait for prior max,56,0.096,5.312
+single,1152,148,3,Softmax wait for prior max,56,0.096,5.312
+single,1152,148,4,Softmax wait for prior max,64,0.096,6.208
+single,1152,148,5,Softmax wait for prior max,64,0.096,6.08
+single,1152,148,6,Softmax wait for prior max,64,0.096,5.952
+single,1152,148,7,Softmax wait for prior max,64,0.096,5.952
+single,1152,148,14,Stage next query and map,7,4.064,27.872
+single,1152,148,15,Stage next query and map,7,3.84,27.264
+single,1152,148,13,Wait for free KV slot,96,0.704,77.952
