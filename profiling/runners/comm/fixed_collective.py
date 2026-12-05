@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from profiling.runners.comm._batch import all_error, run_comm_batch
 from profiling.runners.comm._launcher import TorchMpLauncher
 
@@ -62,21 +64,30 @@ def cold_collective_ms(torch, dist, run, flush):
     start = torch.cuda.Event(enable_timing=True, external=True)
     end = torch.cuda.Event(enable_timing=True, external=True)
     graph = torch.cuda.CUDAGraph()
-    fence = torch.zeros(1, device="cuda", dtype=torch.int32)
+    fence = torch.ones(1, device="cuda", dtype=torch.int32)
+    dist.all_reduce(fence)  # Initialize the NCCL stream before capture.
+    world = dist.get_world_size()
+    if fence.item() != world:
+        raise ValueError("CUDA rank fence did not see the whole group")
+    joined = torch.zeros_like(fence)
     dist.barrier()
     with torch.cuda.graph(graph):
         flush.add_(1)
         # Align the ranks after eviction so its cross-rank skew is outside timing.
+        fence.fill_(1)
         dist.all_reduce(fence)
         start.record()
         run()
         end.record()
+        joined.add_(fence)
 
     samples = []
     for _ in range(13):
         graph.replay()
         torch.cuda.current_stream().synchronize()
         samples.append(start.elapsed_time(end))
+    if joined.item() != world * len(samples) or not all(math.isfinite(s) and s > 0 for s in samples):
+        raise ValueError(f"invalid captured rank fence or local CUDA event interval: {samples}")
     times = torch.tensor(samples[2:], device="cuda", dtype=torch.float64)
     dist.all_reduce(times, op=dist.ReduceOp.MAX)
     return times.median().item()
