@@ -18,6 +18,8 @@ def component(slot):
     if ".attn." in name:
         if name.endswith((".q_to_rows", ".o_to_heads", ".new_kv_all_gather")):
             return name.split(".")[-1]
+        if name.endswith((".fused_ag", ".fused_rs")):
+            return "fused_projection_and_comm"
         if name.endswith((".ag", ".rs")):
             return "hidden_ag_rs"
         if ".indexer." in name:
@@ -26,7 +28,7 @@ def component(slot):
             return "attention"
         if slot["kind"] == "single_gemm":
             return "q_kv_o_gemms"
-        return "attention_glue_norm_fused"
+        return "attention_glue_norm"
     if ".moe." in name:
         return "moe"
     if ".mlp." in name:
