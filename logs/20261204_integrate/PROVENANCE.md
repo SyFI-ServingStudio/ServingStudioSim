@@ -32,3 +32,5 @@
 集成端针对 FA4 warp-exp replay 源码 `9964e792` 重测了全部 315 个 H16 prefill 形状。容器中的 12 份输入文件与该 Git 快照逐字节一致。合并时先将每个旧测量与集成祖先 `76731d19` 核对，再发布新行，数据提交为 `944ee5a3`。[源码摘要](fa4-h16-source.sha256) · [合并报告](merges/fa4-h16-9964e792.json)
 
 融合与分解 MoE 的 [55 点原始对照](mega-moe-comparison.csv) 随分支保存。集成测得的 1,287 个 TileLang 稀疏注意力行覆盖 H16/H128 prefill 和宽度 1、9 的 decode。所有行均按计时与 run key 核对。[逐类核对](integration-measurements.csv) · [并行 lane 与 MegaMoE 的 420 行核对](source-audit.json)
+
+融合 indexer 的 `cooperative_grid` 和 `split_context` 各有 270 个 B200 键，含各 30 个验证点。原始数据提交为 `0ccee48c`，集成数据提交为 `03c37ebb`。模拟器保留分解路径，在相同 decode 形状下比较三种候选。[逐形状实测与精度报告](../../tools/m4-indexer/FINAL.md) · [语义合并报告](merges/m4-indexer-0ccee48c.json)
