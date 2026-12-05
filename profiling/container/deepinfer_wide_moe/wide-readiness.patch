@@ -1,0 +1,135 @@
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh
+index 1a16c77..4e050c7 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh
+@@ -114,6 +114,9 @@ sm100_bf16_mega_moe_impl(void* y,
+     const auto workspace = buffer.workspace;
+ 
+     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
++    constexpr auto kMaskWords = L2KBlockDependency::kNumWords;
++    DG_STATIC_ASSERT(kNumRingBlocks <= layout::MegaMoESignals::kNumMaxRingBlocks / kMaskWords,
++                     "Ring readiness masks exceed the reserved workspace");
+ 
+     // Data types
+     using a_dtype_t = cutlass::bfloat16_t;
+@@ -608,7 +611,9 @@ sm100_bf16_mega_moe_impl(void* y,
+                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
+                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                     *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+-                    *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
++                    #pragma unroll
++                    for (uint32_t w = 0; w < kMaskWords; ++w)
++                        *workspace.get_l2_full_mask_ptr(((expert_pool_block_offset + j) % kNumRingBlocks) * kMaskWords + w) = 0;
+                     *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                 }
+                 __syncwarp();
+@@ -652,7 +657,7 @@ sm100_bf16_mega_moe_impl(void* y,
+                 while (ptx::ld_acq(ptr) != num_expected_blocks);
+             }
+ 
+-            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), pool_block_idx / kNumRingBlocks);
++            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx * kMaskWords), pool_block_idx / kNumRingBlocks);
+ 
+             // Issue TMA
+             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+@@ -1018,7 +1023,7 @@ sm100_bf16_mega_moe_impl(void* y,
+                         ptx::red_add_rel(
+                             workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
+                     } else {
+-                        L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
++                        L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx * kMaskWords), n_block_idx);
+ 
+                         // Increment L1 empty count for this physical slot (one per N block)
+                         ptx::red_add(
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index b4cd36d..a255b8b 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -134,6 +134,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     const auto workspace = buffer.workspace;
+ 
+     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
++    constexpr auto kMaskWords = L2KBlockDependency::kNumWords;
++    DG_STATIC_ASSERT(kNumRingBlocks <= layout::MegaMoESignals::kNumMaxRingBlocks / kMaskWords,
++                     "Ring readiness masks exceed the reserved workspace");
+ 
+     // SF and its buffer configs
+     constexpr uint32_t kGranK = 32;
+@@ -672,7 +675,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
+                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                     *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+-                    *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
++                    #pragma unroll
++                    for (uint32_t w = 0; w < kMaskWords; ++w)
++                        *workspace.get_l2_full_mask_ptr(((expert_pool_block_offset + j) % kNumRingBlocks) * kMaskWords + w) = 0;
+                     *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                 }
+                 __syncwarp();
+@@ -720,7 +725,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 while (ptx::ld_acq(ptr) != num_expected_blocks);
+             }
+ 
+-            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), pool_block_idx / kNumRingBlocks);
++            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx * kMaskWords), pool_block_idx / kNumRingBlocks);
+             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                 if (task_info.block_phase == sched::BlockPhase::Linear2)
+                     l2_k_block_dependency.wait(k_block_idx);
+@@ -1243,7 +1248,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         ptx::red_add_rel(
+                             workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
+                     } else {
+-                        L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
++                        L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx * kMaskWords), n_block_idx);
+ 
+                         // Increment L1 empty count for this physical slot (one per N block)
+                         ptx::red_add(
+diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh b/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+index 3e85515..2ad3032 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+@@ -143,8 +143,10 @@ template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
+ struct L2KBlockDependency {
+     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+     static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / (BLOCK_N / 2);
+-    static constexpr uint64_t kFullMask = kNumL1BlockNs == 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
+-    DG_STATIC_ASSERT(kNumL1BlockNs <= 64, "Too many L1 N blocks for the L2 readiness mask");
++    static constexpr uint32_t kNumWords = math::constexpr_ceil_div(kNumL1BlockNs, 64u);
++    static constexpr uint64_t kFullMask = kNumL1BlockNs >= 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
++    DG_STATIC_ASSERT(kNumL1BlockNsPerL2KBlock > 0 && kNumL1BlockNsPerL2KBlock < 64 &&
++                     64 % kNumL1BlockNsPerL2KBlock == 0, "An L2 K block must fit in one mask word");
+     DG_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
+ 
+     const uint64_t* mask_ptr;
+@@ -154,14 +156,28 @@ struct L2KBlockDependency {
+         mask_ptr(mask_ptr), expected_mask(generation_idx & 1 ? 0ull : kFullMask) {}
+ 
+     CUTLASS_DEVICE static void arrive(const uint64_t* mask_ptr, const uint32_t& n_block_idx) {
+-        ptx::red_xor_rel(mask_ptr, 1ull << n_block_idx);
++        if constexpr (kNumWords == 1)
++            ptx::red_xor_rel(mask_ptr, 1ull << n_block_idx);
++        else
++            ptx::red_xor_rel(mask_ptr + n_block_idx / 64, 1ull << (n_block_idx % 64));
+     }
+ 
+     // Re-read the mask only when the K block is not fed yet
+     CUTLASS_DEVICE void wait(const uint32_t& k_block_idx) {
+-        const auto k_block_mask = ((1ull << kNumL1BlockNsPerL2KBlock) - 1) << (k_block_idx * kNumL1BlockNsPerL2KBlock);
++        const auto first_bit = k_block_idx * kNumL1BlockNsPerL2KBlock;
++        const uint64_t* word_ptr = mask_ptr;
++        uint32_t offset = first_bit;
++        if constexpr (kNumWords > 1) {
++            word_ptr += first_bit / 64;
++            offset = first_bit % 64;
++            // K blocks are consumed in increasing order. Discard the previous
++            // word's snapshot before testing the first group in the next word.
++            if (offset == 0)
++                pending_mask = ~0ull;
++        }
++        const auto k_block_mask = ((1ull << kNumL1BlockNsPerL2KBlock) - 1) << offset;
+         while (pending_mask & k_block_mask)
+-            pending_mask = ptx::ld_acq_gpu(mask_ptr) ^ expected_mask;
++            pending_mask = ptx::ld_acq_gpu(word_ptr) ^ expected_mask;
+     }
+ };
+ 
