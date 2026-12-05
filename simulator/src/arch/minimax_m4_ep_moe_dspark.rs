@@ -1474,6 +1474,30 @@ mod tests {
         }
     }
 
+    /// Slots are numbered in compile order and filled in eval order: every
+    /// slot's logged input must be its own kernel's input type.
+    #[test]
+    fn every_slot_is_filled_with_its_own_kernels_input() {
+        use crate::timing::SlotInput;
+        for model in [build_owner(8), build_owner(4), build_model(8, 1), build_model(1, 8)] {
+            let manifest = model.cost_tree().manifest();
+            let dp = usize::from(model.num_attn_dp_groups());
+            let mut input = spec_input(dp, 16, 32_768, None);
+            input.groups[0] = spec_input(1, 4, 8192, Some((4096, 4096))).groups.remove(0);
+            let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+            model.eval_speculative_iter_with_inputs(&input, &mut slots, &mut scratch, &mut inputs);
+            for (slot, inp) in manifest.slots.iter().zip(&inputs) {
+                let ok = match slot.kind.as_str() {
+                    "single_gemm" => matches!(inp, SlotInput::Gemm(_)),
+                    "residual_rms_norm" => matches!(inp, SlotInput::ResidualRmsNorm(_)),
+                    "row_all_gather" | "moe_ep_reduce_scatter" => matches!(inp, SlotInput::MoeEpCollective(_)),
+                    _ => true,
+                };
+                assert!(ok, "{} ({}) filled with another kernel's input", slot.name, slot.kind);
+            }
+        }
+    }
+
     #[test]
     fn owner_attention_shards_projections_and_exchanges_q_and_o() {
         let manifest = build_owner(8).cost_tree().manifest();

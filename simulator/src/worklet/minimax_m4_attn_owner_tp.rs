@@ -340,26 +340,30 @@ impl MinimaxM4AttnOwnerTpWorklet {
     }
 
     pub fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
-        let owners = (0..self.r.raw_cfg.tp_size)
-            .map(|_| self.compile_owner(b))
-            .collect();
-        let ch = vec![
+        // Slots are numbered in compile order and filled in eval order: keep
+        // the two identical (pre-core leaves, the owners in rank order, the rest).
+        let mut ch = vec![
             self.in_norm.compile(b),
             self.ag.compile(b),
             self.q_proj.compile(b),
             self.q_to_owner.compile(b),
-            CostNode::Labeled {
-                label: "owner attention (max over the group's owners)".to_string(),
-                child: Box::new(CostNode::Max {
-                    overlap: 1.0,
-                    children: owners,
-                }),
-            },
+        ];
+        let owners = (0..self.r.raw_cfg.tp_size)
+            .map(|_| self.compile_owner(b))
+            .collect();
+        ch.push(CostNode::Labeled {
+            label: "owner attention (max over the group's owners)".to_string(),
+            child: Box::new(CostNode::Max {
+                overlap: 1.0,
+                children: owners,
+            }),
+        });
+        ch.extend([
             self.o_to_heads.compile(b),
             self.o_proj.compile(b),
             self.rs.compile(b),
             self.post_norm.compile(b),
-        ];
+        ]);
         let c = &self.r.raw_cfg;
         CostNode::Labeled {
             label: format!(
@@ -502,6 +506,77 @@ mod tests {
             (4096, 3072)
         );
         assert_eq!(r4.ag.num_gpus, 4);
+    }
+
+    /// Builds the worklet against the real profile DB (B200 rows) and prints
+    /// each leaf for decode steps of N requests x 9 verify rows split evenly
+    /// over the 8 owners. Catches a leaf whose config has no rows (build fails).
+    /// `cargo test -p simulator --lib minimax_m4_attn_owner_tp -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the profile DB through the PyO3 bridge"]
+    fn per_leaf_times_from_the_profile_db() {
+        let bridge = crate::timing::PerfApiBridge::new().expect("bridge");
+        for g in [8u32, 4] {
+            let mut c = cfg(g);
+            c.gpu_name = "NVIDIA B200".into();
+            c.max_total_tokens = 4096;
+            let w = MinimaxM4AttnOwnerTpWorklet::build(
+                "attn".into(),
+                MinimaxM4AttnOwnerTpWorklet::resolve_config(&c),
+                &bridge,
+            )
+            .expect("every leaf has rows");
+            let mut b = CostTreeBuilder::new();
+            let root = w.compile(&mut b);
+            let tree = b.finish(root);
+            for (n, ctx) in [
+                (24u32, 131_072u32),
+                (64, 131_072),
+                (128, 131_072),
+                (200, 131_072),
+                (128, 262_144),
+            ] {
+                // n requests over 8 owners; this group holds g of them.
+                let per_owner = n / 8;
+                let input = MinimaxM4AttnOwnerTpWorkletInput {
+                    owners: (0..g)
+                        .map(|_| OwnerAttnInput {
+                            rows: per_owner * 9,
+                            decode_kv_lens: vec![ctx; per_owner as usize],
+                            prefill_chunks: vec![],
+                        })
+                        .collect(),
+                };
+                let mut buf = vec![LeafMetrics::ZERO; tree.n_slots()];
+                let mut ev = Evaluator::new(&mut buf);
+                w.eval(&input, &mut ev);
+                assert_eq!(ev.filled(), tree.n_slots());
+                drop(ev);
+                let mut scratch = Vec::new();
+                let total = crate::timing::CostTree::aggregate(&tree.flatten(), &buf, &mut scratch);
+                println!(
+                    "OWNER g{g} dec{n}x9@{}K total {:.1} us",
+                    ctx / 1024,
+                    1e3 * total.m.time_ms
+                );
+                for (slot, m) in tree.slots.iter().zip(&buf).take(4) {
+                    println!(
+                        "OWNER g{g} dec{n}x9@{}K {} {:.1}",
+                        ctx / 1024,
+                        slot.name,
+                        1e3 * m.m.time_ms
+                    );
+                }
+                for (slot, m) in tree.slots.iter().zip(&buf).rev().take(4) {
+                    println!(
+                        "OWNER g{g} dec{n}x9@{}K {} {:.1}",
+                        ctx / 1024,
+                        slot.name,
+                        1e3 * m.m.time_ms
+                    );
+                }
+            }
+        }
     }
 
     #[test]
