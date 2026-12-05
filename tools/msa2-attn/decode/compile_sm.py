@@ -13,8 +13,50 @@ from profiling.runners.attention.sparse_shared_kv_decode_ws import _ws
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--arch", nargs="+", type=int, default=[100, 103])
+p.add_argument("--backend", choices=("split_decode", "cute_paged_decode"), default="split_decode")
 args = p.parse_args()
+
+
+def compile_stream(arch):
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver as cuda
+    from cutlass.cute.runtime import make_ptr
+    from triton.compiler import ASTSource
+
+    from profiling.runners.attention.sparse_shared_kv_cute_stream import (
+        Geometry,
+        PagedAttention,
+        _merge,
+    )
+
+    pointer = make_ptr(cutlass.Uint8, 4096, cute.AddressSpace.gmem, assumed_align=4)
+    for splits in (1, 2, 4, 8):
+        rows = 1152 if splits == 1 else 16
+        geometry = Geometry(rows, 8192, splits, 148 if splits == 1 else rows * splits)
+        cute.compile(
+            PagedAttention(geometry),
+            (pointer,) * 8,
+            cuda.CUstream(0),
+            options=f"--gpu-arch=sm_{arch}a",
+        )
+        if splits > 1:
+            signature = dict(
+                zip(
+                    _merge.arg_names,
+                    ["*fp32", "*fp32", "*bf16", "constexpr", "constexpr"],
+                    strict=True,
+                )
+            )
+            source = ASTSource(_merge, signature, {"SPLITS": splits, "HEADS": 4})
+            triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": 4})
+        print(f"Built SM{arch}a H128 single-stream CuTe, splits={splits}")
+
+
 for arch in args.arch:
+    if args.backend == "cute_paged_decode":
+        compile_stream(arch)
+        continue
     for k, h, bh, bn, s, bulk, swiz in [
         (_warp, 16, 16, 64, 32, False, 64),
         (_decode, 16, 16, 128, 1, True, 64),
