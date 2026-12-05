@@ -1,0 +1,53 @@
+deployment: unified
+workload:
+  trace_files:
+  - /raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step2/traces/agentx_fit_k8.csv
+  input_file_format: text-generation-independent
+  input_file_tags:
+  - speculative
+  arrival_mode: saturated
+  max_concurrency: ${conc}
+  run_to_end: false
+  duration_ms: 10800000
+io:
+  log_dir: /raid/kanzhu/ServingStudio/wt-m4-routing/logs/20261205_0_m4_borrowed_routing/export_runs/28_runtime_agentx_owner_g8_fit_k8
+  cost_log_mode: stride
+  cost_log_stride_iterations: 71
+  log_output_token_times: true
+  kv_log_stride: 1024
+  log_stage_transitions: false
+pools:
+  main:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 1
+      arch:
+        type: minimax_m4_owner_attn_ep_moe_dspark
+        model_config: model/config/minimax_m4.json
+        fp8: true
+        tp_size: 8
+        dp_size: 1
+        max_model_len: 1048576
+        max_batch_tokens: 8192
+        draft_tokens: 8
+        routing: popularity
+        moe_path: mega_moe
+        expert_popularity_file: /raid/kanzhu/ServingStudio/wt-m4-routing/tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+      worker:
+        type: speculative
+        max_batch_tokens: 8192
+        batch_policy: mix
+        draft_tokens: 8
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 44
+        dp_placement: vllm-least-loaded
+        dram_tier_gb: 150
+        dram_tier_gb_per_s: 50
+        dram_tier_writes: hbm-evictions-exclusive
+        ssd_tier_gb: 2000
+        ssd_tier_gb_per_s: 10
+        ssd_tier_writes: dram-evictions
+        kv_admission_policy: full-footprint
+sweep:
+  conc:
+  - 1
