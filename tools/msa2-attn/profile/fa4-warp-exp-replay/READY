@@ -1,0 +1,60 @@
+H128 MSA2 prefill on B200. Candidate msa2_fa4_warp_exp_replay.
+SHA256(SHA256SUMS) = e5f5b77f60daabea227cca1c5f5b3a51ee6bf73bcc729323865571cac230be50
+Verify from this directory with sha256sum -c SHA256SUMS.
+Registered comparator checkout and full.ptx.in digest:
+357b89fce996fcaf6b9d50c89a04dbd249e72b06
+55685857cb4ecfdda3f0dde892e27a630059f56430f7052ea27cf1895f61f68a  /raid/kanzhu/ServingStudio/wt-m4-attn/profiling/runners/attention/sparse_shared_kv_fa4/full.ptx.in
+a4a962cef4fbad8c25b0d37c64539460eba917937dc2291d61881d580f03f464  /raid/kanzhu/ServingStudio/wt-m4-attn/profiling/runners/attention/sparse_shared_kv_fa4/short.ptx.in
+Primary workload: 10 DP8/H128 prefill shapes each for small and large; thrash is also reported. Context is prefix + append. workload.csv contains every per-head oracle maximum and the cold medians.
+Time-weighted reduction within the ten buckets of each regime: small 6.43%, large 7.10%, thrash 6.65%.
+2048 rows on a 131072-token prefix: 283.705 -> 268.674 us.
+Median of interleaved CUPTI samples, with >=256 MiB displacement before every timed launch.
+All 12 prefix shapes passed the per-head FP32 oracle on every row. The oracle rounds the FP32 attention result to BF16 and checks per-head relative L2 <= 0.06. grid.csv includes the 13 auxiliary shapes.
+Additional stress checks: 19 cases, maximum per-head relative L2 4.872%, all tested singletons and empty rows bit-exact.
+CuTe DSL 4.5.1 and 4.9.0 built sm_100a and sm_103a. Hardware timings are B200 only.
+
+rows,prefix,registered_us,candidate_us,reduction_pct
+512,65536,83.988,79.988,4.762
+512,131072,84.452,80.392,4.808
+512,262144,85.42,81.237,4.896
+512,458752,86.127,81.93,4.873
+2048,65536,282.561,267.669,5.271
+2048,131072,283.705,268.674,5.298
+2048,262144,287.311,271.984,5.335
+2048,458752,291.942,275.841,5.515
+8192,65536,1155.292,1077.98,6.692
+8192,131072,1151.949,1087.008,5.638
+8192,262144,1215.059,1141.053,6.091
+8192,458752,1267.415,1184.699,6.526
+
+regime,rows,final_context,pct_time,registered_us,candidate_us,reduction_pct
+small,8192,90112,24.3,1140.533,1071.118,6.086
+small,8192,172032,21.6,1147.152,1083.804,5.522
+small,8192,48000,17.3,1135.44,1067.92,5.947
+small,8192,24576,11.1,1116.975,1067.371,4.441
+small,8192,319488,5.7,1232.408,1132.103,8.139
+small,8192,8192,5.1,1166.9,962.644,17.504
+small,2752,184864,2.6,384.857,362.295,5.862
+small,2695,95232,2.1,379.381,358.757,5.436
+small,1536,195552,1.7,223.658,212.116,5.161
+small,2752,50398,1.4,379.406,360.226,5.055
+large,7373,92110,16.8,1018.302,942.087,7.485
+large,7364,47448,15.7,1004.877,948.861,5.574
+large,7553,23955,11.9,1036.568,976.033,5.84
+large,7229,167540,9.4,1024.457,948.673,7.397
+large,7571,14854,6.8,1041.16,983.662,5.522
+large,7526,7544,5.9,1080.844,876.408,18.915
+large,2796,95892,5.3,383.189,362.712,5.344
+large,2743,172826,5.0,382.88,361.661,5.542
+large,2880,48481,3.6,400.213,378.772,5.358
+large,1505,174400,3.4,223.093,211.068,5.39
+thrash,8165,90013,29.6,1136.58,1058.713,6.851
+thrash,8165,49044,27.9,1130.259,1063.001,5.951
+thrash,8165,24549,16.7,1110.636,1066.661,3.959
+thrash,8174,163480,9.6,1155.575,1078.345,6.683
+thrash,8165,16312,8.5,1118.58,1068.484,4.479
+thrash,8165,8165,5.9,1173.866,961.859,18.061
+thrash,3028,92864,0.4,423.084,397.687,6.003
+thrash,8183,286090,0.4,1208.146,1131.083,6.379
+thrash,2944,2944,0.3,489.253,302.283,38.215
+thrash,3060,49024,0.2,420.557,397.38,5.511
