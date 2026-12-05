@@ -946,7 +946,7 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
                 ensure!(
                     *draft_tokens > 0,
-                    "unified: the M4 speculative worker requires draft tokens; use timing-predict                      for a target-only iteration"
+                    "unified: M4 target-only decoding is available through timing-predict"
                 );
                 ensure_speculative(&g.worker, *draft_tokens)?;
                 let model = Arc::new(arch_build::minimax_m4_ep_moe_dspark(
