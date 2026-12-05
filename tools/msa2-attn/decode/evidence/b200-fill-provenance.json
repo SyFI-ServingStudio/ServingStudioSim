@@ -1,0 +1,156 @@
+{
+  "kind": "sparse_shared_kv_mqa_attention",
+  "gpu": "NVIDIA B200",
+  "base_commit": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058",
+  "runtime_image": "vibesim-profiler-vllm:7985875755474f91",
+  "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
+  "changed_source": "profiling/profilers/cupti_kernel_profiler.py",
+  "timer_sha256": "cd611da878b9fb93047964572d72251fe1d3ada04d15175f1a427274b74d8a41",
+  "flush_bytes": "max(268435456, 2 * L2_cache_size)",
+  "source_check": "590 source and configuration files in profiling, launcher, public_api, gpu and reference_engines matched the base Git tree except for the timer. The retained source snapshot is tmp/decode/resume/release. These fills predate its .source-stamp.json. SQLite reports the profiler Git hash as unknown.",
+  "fills": [
+    {
+      "work": "cute_paged_decode-h16-g9",
+      "slurm_allocation": 26883,
+      "specs": 171,
+      "work_sha256": "2d3e2f01a814b7929e3daee7f58c0ee3b8ce5f1e615196b3a955cff75c6b6a95",
+      "report_sha256": "5978f91ee85f1086e73952e5a22d6d310dba03c8b6d58a7cbbdb908e68efe5a2",
+      "profile_first_at": 1796431938,
+      "profile_last_at": 1796431938,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "8d96be2846f48d64ffda0d76eb07e97192b2b1d048b3ba5b8beb2943039a671f"
+    },
+    {
+      "work": "gluon_paged_tcgen05-h16-g9",
+      "slurm_allocation": 26883,
+      "specs": 171,
+      "work_sha256": "d96e80dfd82f6f3d848476c207007ec944d5edfbb14321831d0cbdf9fc37af1e",
+      "report_sha256": "91e9f60e2aef46d17f8fc3741c5ef163cebbef52dbc5af613a2029fbab2ee347",
+      "profile_first_at": 1796431981,
+      "profile_last_at": 1796431981,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "18fa20e66803878047ee32b401711daff2ad3c7427ea48faaeb078b2b13aaa9e"
+    },
+    {
+      "work": "gluon_paged_tcgen05-h128-g1",
+      "slurm_allocation": 26883,
+      "specs": 162,
+      "work_sha256": "70a696cb42625569b5e25bd4c65ad86d2e44753341b3002ecc3c06b757f29ea6",
+      "report_sha256": "f7d1d2318034d5c7df095a1c0a51cc60a857f5893987b7c24c667eb6c106f333",
+      "profile_first_at": 1796432010,
+      "profile_last_at": 1796432010,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "21c407b1437960bce6ec986c8a5bfbb8d4235be07b3231e8e115a962fd29ec73"
+    },
+    {
+      "work": "gluon_paged_tcgen05-h128-g9",
+      "slurm_allocation": 26883,
+      "specs": 171,
+      "work_sha256": "223ae22b7a403cd8ed2d3d45a76e6189f1b5c0123f2555733fa09fe239c8969c",
+      "report_sha256": "2189a7d51e33c7ad218119e3f9085f8b70386e57a0038cd69c89d4115602fd5a",
+      "profile_first_at": 1796432042,
+      "profile_last_at": 1796432042,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "2d190d507687ccfdb8bc4565891a6ce0d49b2a0b84acd6e2caa737288a771983"
+    },
+    {
+      "work": "split_decode-g2",
+      "slurm_allocation": 26894,
+      "specs": 324,
+      "work_sha256": "c6abe754b53c49731fafeeb1ec715828a9e88193f345e856a275b40d0008cce6",
+      "report_sha256": "aa176f7d3f46b35acf2a903eca8bd6541c7eda1077fd39c39d5d5090c15219a1",
+      "profile_first_at": 1796432162,
+      "profile_last_at": 1796432162,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "a96a593d4199f4b20532d7a50b37331ba35cc15096d55e4f613a977642220d2e"
+    },
+    {
+      "work": "triton-g2",
+      "slurm_allocation": 26895,
+      "specs": 324,
+      "work_sha256": "d3378bcbd65429ce070aa0f9c1a6b20710e7de92dfa9b15054bcc1648eb0758b",
+      "report_sha256": "20eb95c377578c25edc617aa9cfa3cc723187a3ee4792f5fe7ca378632370be0",
+      "profile_first_at": 1796432169,
+      "profile_last_at": 1796432169,
+      "sqlite_run_keys": [
+        -7568512255071894661
+      ],
+      "measured_keys_sha256": "afd791dd5de51b127c9b4197091bbe07cb0b1d00d8beb7b9610fa567b5f2a39a"
+    },
+    {
+      "work": "split_decode-g3",
+      "slurm_allocation": 26903,
+      "specs": 342,
+      "work_sha256": "18dc9aca9f96ddaa32cc9e8780d9faaacbfc64b5e9b8a3c2244a877ac46f254d",
+      "report_sha256": "cfc7614cb6e9e0b7128cef8535e6c6e79094df79305ed643c76205be96fcc56a",
+      "profile_first_at": 1796432380,
+      "profile_last_at": 1796432380,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "3c877bca204f8efa3e7c1a848b69124453c76271d7fc728a9c6ab6412cbf99d2"
+    },
+    {
+      "work": "triton-g3",
+      "slurm_allocation": 26905,
+      "specs": 342,
+      "work_sha256": "08b0bca432d6cf284589665a23eaa4d24942711c2a7e5ab1612e961d953cb1f1",
+      "report_sha256": "44d8e8f9b2c1c318662098fe225d22c4e8e35e70e98a3ef24990833b5b01e022",
+      "profile_first_at": 1796432388,
+      "profile_last_at": 1796432388,
+      "sqlite_run_keys": [
+        -7568512255071894661
+      ],
+      "measured_keys_sha256": "478ac103a356cbdd0e897409614c6e92f644f9e2fd08cf7fbbf2c8c067cb91f4"
+    },
+    {
+      "work": "split_decode-g4",
+      "slurm_allocation": 26911,
+      "specs": 324,
+      "work_sha256": "593ec55b813e48ab35beb0cededf7e0fbc770cc1e91bdbb9fc42229f79eef5ac",
+      "report_sha256": "4e624127f05dcbd78fd22cf1f91c068b90b45be73cba9e835277dfd351d4456c",
+      "profile_first_at": 1796432463,
+      "profile_last_at": 1796432463,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "b375a4adce257fa44afce613979c7cbfe65b88292e962dae43521395686bf28d"
+    },
+    {
+      "work": "triton-g4",
+      "slurm_allocation": 26912,
+      "specs": 324,
+      "work_sha256": "281b54400770d4f998076c37080c87f2e0470be8e8743a5d2934123a3838c9a9",
+      "report_sha256": "c90515656071fc137a428db0765cc92fdd11dd821480367e0f20b129818bb5b6",
+      "profile_first_at": 1796432470,
+      "profile_last_at": 1796432470,
+      "sqlite_run_keys": [
+        -7568512255071894661
+      ],
+      "measured_keys_sha256": "51302f7c4992a0cb2f20ad1f28129f9b20b63becf702aca8eee81c6cac76d545"
+    },
+    {
+      "work": "split_decode-g5",
+      "slurm_allocation": 26857,
+      "specs": 342,
+      "work_sha256": "34aeeec81f6fbcfb8e8ea6afa4ab0bf12206ea0fc92f1fe369164b8eea37c459",
+      "report_sha256": "b6e43099ea4d809196340ede3268ed6c2cced84dcb976b6c2621d38e5f1e011a",
+      "profile_first_at": 1796432790,
+      "profile_last_at": 1796432790,
+      "sqlite_run_keys": [
+        1932125534001103679
+      ],
+      "measured_keys_sha256": "f3ede0ff994d8fe893a727fb45a399a69be2f34feee4c468f9291ccb71d6f62b"
+    }
+  ]
+}
