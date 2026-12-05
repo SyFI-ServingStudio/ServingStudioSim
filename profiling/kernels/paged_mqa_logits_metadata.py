@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from profiling.db.args import DType, KernelArgs
+from profiling.db.args import KernelArgs
 from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
@@ -60,9 +60,10 @@ register(
         kernel_kind=KIND,
         backend="deepgemm_sm100",
         # attention.hpp get_paged_mqa_logits_metadata: SM100 takes the varlen
-        # (indices) form only; the check launch is the FP4 scorer.
+        # (indices) form only. The metadata launch takes integer sizes and
+        # indices; only the separate scoring check consumes FP4 tensors.
         supports=BackendSupport(
-            compute=frozenset({DType.MXFP4_E2M1}),
+            compute=None,
             sm_targets=frozenset({"sm_100f"}),
         ),
         runner_ref=RunnerRef(
