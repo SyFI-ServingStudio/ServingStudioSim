@@ -516,8 +516,31 @@ impl MinimaxM4AttnTpWorklet {
         push(&self.in_norm, shard.clone(), input.shard_tokens == 0, ev);
         let c = &self.r.raw_cfg;
         let t_pad = input.shard_tokens * c.tp_size;
-        let use_ag = self.fused_ag.is_some() && !zero && t_pad >= c.fused_ag_min_rows;
-        let use_rs = self.fused_rs.is_some() && !zero && t_pad >= c.fused_rs_min_rows;
+        // The fused BF16 path is a candidate from `fused_*_min_rows` rows; the
+        // faster of the two paths at this step's shape is charged (per-shape
+        // best kernel, as for multi-backend leaves).
+        let unfused_ag = if zero {
+            0.0
+        } else {
+            self.ag.as_ref().map_or(0.0, |op| op.kernel.eval(&coll).m.time_ms)
+                + self.qkv_index_proj.kernel.eval(&SingleGemmKernelInput { m: t }).m.time_ms
+        };
+        let unfused_rs = if zero {
+            0.0
+        } else {
+            self.rs.as_ref().map_or(0.0, |op| op.kernel.eval(&coll).m.time_ms)
+                + self.o_proj.kernel.eval(&SingleGemmKernelInput { m: t }).m.time_ms
+        };
+        let use_ag = !zero
+            && t_pad >= c.fused_ag_min_rows
+            && self.fused_ag.as_ref().is_some_and(|op| {
+                op.kernel.eval(&FusedAgGemmKernelInput { m: t_pad }).m.time_ms < unfused_ag
+            });
+        let use_rs = !zero
+            && t_pad >= c.fused_rs_min_rows
+            && self.fused_rs.as_ref().is_some_and(|op| {
+                op.kernel.eval(&CuteGemmRsKernelInput { m: t_pad }).m.time_ms < unfused_rs
+            });
         if let Some(op) = &self.ag {
             push(op, coll.clone(), zero || use_ag, ev);
         }

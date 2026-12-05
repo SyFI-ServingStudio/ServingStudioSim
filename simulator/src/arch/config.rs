@@ -2105,15 +2105,17 @@ pub enum IterArchSel {
         #[serde(default = "default_minimax_m4_parallel")]
         #[param(default = 8, cache_key)]
         tp_size: u16,
-        /// Padded rows from which the TP projections run the fused BF16
-        /// all-gather + GEMM (`fused_ag_gemm`) instead of all-gather + FP8 GEMM.
+        /// Padded rows from which the fused BF16 all-gather + GEMM
+        /// (`fused_ag_gemm`) competes with all-gather + FP8 GEMM; the faster
+        /// at each step's shape is charged. Default 0: always compared.
         #[serde(default = "default_minimax_m4_fused_ag_min_rows")]
-        #[param(default = 4294967295, cache_key)]
+        #[param(default = 0, cache_key)]
         fused_ag_min_rows: u32,
-        /// Padded rows from which the TP projections run the fused BF16 GEMM +
-        /// reduce-scatter (`cute_gemm_rs`) instead of FP8 GEMM + reduce-scatter.
+        /// Padded rows from which the fused BF16 GEMM + reduce-scatter
+        /// (`cute_gemm_rs`) competes with FP8 GEMM + reduce-scatter; the faster
+        /// at each step's shape is charged. Default 0: always compared.
         #[serde(default = "default_minimax_m4_fused_rs_min_rows")]
-        #[param(default = 4294967295, cache_key)]
+        #[param(default = 0, cache_key)]
         fused_rs_min_rows: u32,
         #[serde(default = "default_minimax_m4_max_model_len")]
         #[param(default = 1048576, cache_key)]
@@ -3072,11 +3074,11 @@ fn default_minimax_m4_moe_path() -> String {
 }
 
 fn default_minimax_m4_fused_ag_min_rows() -> u32 {
-    u32::MAX
+    0
 }
 
 fn default_minimax_m4_fused_rs_min_rows() -> u32 {
-    u32::MAX
+    0
 }
 
 fn default_minimax_m4_max_model_len() -> u32 {
