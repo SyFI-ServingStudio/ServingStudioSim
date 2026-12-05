@@ -57,7 +57,7 @@ def _select_reference(scores):
     return torch.cat((ids[:1], ids[1:-1][ranked], ids[-1:])).sort().values
 
 
-def check(data, requests=None):
+def check(data, requests=None, *, row_indices=None):
     import torch
 
     q, qs, cache, table, ends, out = data
@@ -69,7 +69,8 @@ def check(data, requests=None):
         lengths = ends[b].tolist()
         pages = cache[table[b, : (max(lengths) // 4 + 63) // 64].long()]
         keys = dequant(pages[:, :4096].reshape(-1, 64), pages[:, 4096:].reshape(-1, 4))
-        for r, end in enumerate(lengths):
+        for r in range(rows) if row_indices is None else row_indices:
+            end = lengths[r]
             n = (end + 15) // 16
             count = end // 4
             score = torch.full((4 * n,), -torch.inf, device=q.device)
@@ -113,16 +114,21 @@ def _profile(
         128,
     ):
         raise ValueError("unsupported indexer geometry")
-    if DType.from_value(dtype) != DType.MXFP4_E2M1 or not 1 <= next_n <= 9:
+    if DType.from_value(dtype) != DType.MXFP4_E2M1 or (mode != "prefill" and not 1 <= next_n <= 9):
         raise ValueError("requires MXFP4 operands and one through nine rows per request")
     if batch_size < 1 or not 1 <= context_len <= 1 << 20:
         raise ValueError("expected a positive batch and at most 1M original context tokens")
     data = operands(batch_size, context_len, next_n)
     q, qs, cache, table, ends, out = data
-    run = PreparedIndexer(q, qs, cache, table, ends, out, context_len, mode=mode)
+    if mode in ("persistent", "prefill"):
+        from .block_indexer_stream import PreparedStreamIndexer
 
+        run = PreparedStreamIndexer(q, qs, cache, table, ends, out, context_len)
+    else:
+        run = PreparedIndexer(q, qs, cache, table, ends, out, context_len, mode=mode)
     run()
-    check(data)
+    sample = sorted({0, 1, 7, 8, next_n // 3, next_n // 2, next_n - 1}) if next_n > 9 else None
+    check(data, row_indices=sample)
     time_ms = Timer.cupti(run, clear_l2_bytes=256 << 20, warmup=2)
     if context_len <= block_size * top_k:
         bytes_read = batch_size * next_n * 4
@@ -146,3 +152,13 @@ def profile_split_context(**kwargs):
 
 def profile_cooperative_grid(**kwargs):
     return _profile("cooperative", **kwargs)
+
+
+def profile_persistent_tiles(**kwargs):
+    return _profile("persistent", **kwargs)
+
+
+def profile_persistent_prefill(num_queries, context_len, **kwargs):
+    if not 1 <= num_queries <= context_len:
+        raise ValueError("prefill queries must be a causal tail of the context")
+    return _profile("prefill", batch_size=1, next_n=num_queries, context_len=context_len, **kwargs)

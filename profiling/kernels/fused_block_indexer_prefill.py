@@ -1,0 +1,72 @@
+"""Fused block selection for a causal prefill chunk sharing one paged index cache."""
+
+from dataclasses import dataclass
+
+from profiling.db.args import DType, KernelArgs
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.outlier import BatchOutlierPolicy
+from profiling.db.registry import (
+    BackendSupport,
+    KernelProfilerSpec,
+    MetricFamily,
+    RunnerRef,
+    register,
+)
+
+KIND = "fused_block_indexer_prefill"
+
+
+@dataclass(frozen=True)
+class FusedBlockIndexerPrefillArgs(KernelArgs):
+    num_queries: int = arg(unit="tokens", doc="Causal query rows at the end of this request.")
+    context_len: int = arg(
+        unit="tokens", doc="Final query position, inclusive length in original tokens."
+    )
+    num_heads: int = arg(doc="Index query heads per row.")
+    head_dim: int = arg(doc="Dimensions per index query and compressed key.")
+    compress_ratio: int = arg(unit="tokens", doc="Tokens pooled into one completed index key.")
+    block_size: int = arg(unit="tokens", doc="Original tokens per selected block.")
+    page_size: int = arg(doc="Compressed keys per physical page.")
+    top_k: int = arg(doc="Maximum blocks kept per query row, including the first and local block.")
+    dtype: DType = arg(doc="Index query and key storage format, including its group scales.")
+
+
+DOC = KernelDoc(
+    title="Fused prefill block selection",
+    summary="Select sparse attention blocks from paged MXFP4 keys for a causal query group.",
+    description=(
+        "Each request shares a paged key tile across its rows. A block scores the largest dot "
+        "product over index heads and completed compressed keys. Rank FP16 scores with "
+        "smaller block ID winning ties. The first block and the query's own block are mandatory."
+    ),
+    category="Attention",
+    subcategory="Sparse attention",
+    formula=("FLOPs = 2 × heads × head_dim × sum of valid compressed keys over query rows",),
+    default_metric="time_ms",
+    method=CUPTI_METHOD
+    + " Displaces 256 MiB of L2 before the entire selection. Checks IDs against PyTorch.",
+    reference="profiling.runners.attention.fused_block_indexer_decode",
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="persistent_tiles",
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP4_E2M1}), sm_targets=frozenset({"sm_100a", "sm_103a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.fused_block_indexer_decode",
+            function_name="profile_persistent_prefill",
+        ),
+        table_name=KIND,
+        args_schema=FusedBlockIndexerPrefillArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="deepinfer_env",
+        doc=BackendDoc(
+            summary="One paged scoring grid and one deterministic top-k merge for a causal tail."
+        ),
+    )
+)
