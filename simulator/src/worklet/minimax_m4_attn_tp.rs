@@ -19,9 +19,9 @@
 //!                                                                 triton_shared_kv)
 //! indexer            index q/k norm+rope+FP4, 4:1 key compression, logits, block
 //!                    max, top-128 blocks                         (CompressedBlockIndexerOp)
-//! attn_decode        MQA over the 128 selected blocks, decode/verify rows (split_decode | triton, per-point min)
+//! attn_decode        MQA over the 128 selected blocks, decode/verify rows (fastest registered decode backend per shape)
 //!                    (`decode_q_len` rows per request)           (sparse_shared_kv_mqa_attention)
-//! attn_prefill       the same kind per prefill chunk (triton | trtllm_selected_pages | sm100_paged_umma, per-point min)
+//! attn_prefill       the same kind per prefill chunk (fastest registered prefill backend per shape)
 //! o_proj             FP8 GEMM  T x 7168 x heads/tp*192             (single_gemm, deepgemm)
 //! rs                 [tp>1] reduce-scatter T -> T_shard, BF16      (moe_ep_reduce_scatter)
 //! fused_rs           [tp>1] o_proj as one BF16 GEMM + reduce-scatter when
@@ -580,7 +580,7 @@ pub(crate) fn eval_sparse_attention(
             num_rows: append,
             context_len: prefix + append,
         };
-        acc.add(attn_prefill.kernel.eval(&i));
+        acc.add_fanin(attn_prefill.kernel.eval(&i));
         rows += append;
         ctx = ctx.max(prefix + append);
     }
