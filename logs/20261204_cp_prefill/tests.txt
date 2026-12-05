@@ -1,0 +1,11 @@
+just test-cpu 8
+6362 passed, 39 skipped, 26 warnings in 359.55s (0:05:59)
+test result: ok. 2014 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 6.50s
+
+just test-presets 4
+9 passed, 1 skipped, 260 warnings in 33.78s
+
+cargo test -p analyzer --bin analyze
+test result: ok. 345 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+
+B200 timing-predict, mixed PD launcher replay and B300 missing-work export all exited 0.

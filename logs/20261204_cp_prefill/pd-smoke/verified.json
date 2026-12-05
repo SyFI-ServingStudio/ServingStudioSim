@@ -1,0 +1,16 @@
+{
+  "completed": 4,
+  "prefill_iterations": 5,
+  "local_D_appends": [
+    64,
+    1024
+  ],
+  "transfer_bytes": [
+    380190720,
+    608305152
+  ],
+  "owner_rank": 1,
+  "nonzero_broadcasts": [
+    380190720
+  ]
+}
