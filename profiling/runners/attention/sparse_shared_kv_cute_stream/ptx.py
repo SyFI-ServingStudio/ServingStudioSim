@@ -330,7 +330,13 @@ def _template():
     return Path(__file__).with_name("body.ptx.in").read_text()
 
 
-def generate(c):
+def _scope_labels(source):
+    # The prefix and tail inline PTX share a kernel symbol table.
+    labels = re.findall(r"^([A-Z][A-Z_0-9]+):", source, re.MULTILINE)
+    return re.sub(r"\b(?:" + "|".join(labels) + r")\b", lambda m: "TAIL_" + m[0], source)
+
+
+def generate(c, keep_ctas=0, reuse_tmem=False):
     tiles = 16 // c.splits
     parts = {
         "MASK": "\n".join(
@@ -363,6 +369,22 @@ def generate(c):
         "STORE_STATS": "",
         "NEXT_ROW": "",
     }
+    parts["ALLOCATE"] = (
+        ""
+        if reuse_tmem
+        else """
+    setp.eq.u32 pred,warp,12;
+    @!pred bra ALLOC_END;
+    add.u32 tmp,sm,163840;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmp],512;
+ALLOC_END:
+"""
+    )
+    parts["KEEP_TMEM"] = ""
+    if keep_ctas:
+        parts["KEEP_TMEM"] = (
+            f"mov.u32 tmp,%ctaid.x; setp.lt.u32 pred,tmp,{keep_ctas}; @pred bra EXIT;"
+        )
     if c.prefetch:
         parts["SELECT_ROW"] = f"""
             div.u32 tmp,bi,{c.grid}; and.b32 tmp,tmp,1;
@@ -394,4 +416,5 @@ def generate(c):
             setp.lt.u32 pred,bi,@ROWS@;
             @pred bra ROW_LOOP;
         """.replace("@ROWS@", str(c.rows))
-    return re.sub(r"@([A-Z_]+)@", lambda m: str(parts[m[1]]), _template())
+    source = re.sub(r"@([A-Z_]+)@", lambda m: str(parts[m[1]]), _template())
+    return _scope_labels(source) if reuse_tmem else source

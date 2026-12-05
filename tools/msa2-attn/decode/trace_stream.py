@@ -19,10 +19,13 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     PagedAttention,
+    TailAttention,
     _descriptor,
+    _mainloop,
     generate,
     geometry,
     merge_partials,
+    tail_geometry,
 )
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, reference
 
@@ -191,6 +194,20 @@ class Traced(PagedAttention):
         step(ptrs, sm, c, first, 0, "free")
 
 
+class TracedTail(TailAttention):
+    @cute.kernel
+    def kernel(self, ptrs: tuple):
+        smem = cute.arch.get_dyn_smem(cutlass.Uint8, alignment=1024)
+        iket.range_push("Process complete waves", self.config.rows)
+        _mainloop(ptrs[:8], smem, self.config, self.tail.grid)
+        iket.range_pop()
+        cute.arch.barrier()
+        if cute.arch.block_idx()[0] < self.tail.grid:
+            iket.range_push("Process final context split", self.tail.splits)
+            _mainloop(ptrs[8:], smem, self.tail, 0, True)
+            iket.range_pop()
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rows", type=int, default=1152)
@@ -210,27 +227,31 @@ if __name__ == "__main__":
         rank_step = workload_step("dp8", a.rows // 9, a.target_k)
         args = workload_inputs(rank_step["lengths"], 128, 3945)
     q, kv, ids, table, req, pos, out = args
-    c = geometry(
-        a.rows, table.shape[1], torch.cuda.get_device_properties(q.device).multi_processor_count
-    )
+    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    tail = tail_geometry(a.rows, table.shape[1], sms)
+    c = tail[1] if tail else geometry(a.rows, table.shape[1], sms)
     expected = torch.stack([reference(args, 16, i) for i in range(a.rows)])
+    start = tail[0].rows if tail else 0
     desc = _descriptor(kv)
     part = torch.empty(
-        (a.rows, c.splits, 128, 192),
+        (c.rows, c.splits, 128, 192),
         dtype=torch.float32 if c.splits > 1 else out.dtype,
         device=q.device,
     )
-    stats = torch.empty((a.rows, c.splits, 128, 2), dtype=torch.float32, device=q.device)
+    stats = torch.empty((c.rows, c.splits, 128, 2), dtype=torch.float32, device=q.device)
+    tensors = q[start:], desc, ids[start:], table, req[start:], pos[start:], part, stats
+    if tail:
+        tensors = (q, desc, ids, table, req, pos, out, out, *tensors)
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        for t in (q, desc, ids, table, req, pos, part, stats)
+        for t in tensors
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    kernel = cute.compile(Traced(c), ptrs, stream)
+    kernel = cute.compile(TracedTail(*tail) if tail else Traced(c), ptrs, stream)
     torch.ones((256 << 20) // 4, device=q.device).sum()
     kernel(ptrs, stream)
     if c.splits > 1:
-        merge_partials(part, stats, out, c.splits)
+        merge_partials(part, stats, out[start:], c.splits)
     else:
         out.copy_(part[:, 0])
     check_output(out, expected)

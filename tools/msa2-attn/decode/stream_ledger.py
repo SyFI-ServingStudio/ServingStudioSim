@@ -20,6 +20,7 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     geometry,
     make_launch,
     merge_partials,
+    tail_geometry,
 )
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output
 
@@ -144,10 +145,14 @@ def run(rows, stages, repeats, ncu, rank_step=None):
         label = ("WORKLOAD_LEDGER", rank_step["regime"], rows, rank_step["target_mean"] // 1024)
     q, kv, ids, table, req, pos, out = args
     expected = full_reference(args, 16)
+    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    if tail_geometry(rows, table.shape[1], sms):
+        from tail_ledger import measure
+
+        return measure(args, expected, stages, repeats, ncu)
     full = make_launch(args, 16)
     full()
     check_output(out, expected)
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
     c = geometry(rows, table.shape[1], sms)
     splits = c.splits
     part = torch.empty(
