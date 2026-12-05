@@ -36,6 +36,8 @@ def _profile(
         raise ProfilerNotImplemented(
             "verified geometry: 16 or 128 heads, QK256/rope64/V192, block 16"
         )
+    if backend == "gluon_paged_tcgen05" and num_q_heads != 128:
+        raise ProfilerNotImplemented("gluon_paged_tcgen05 supports H128 only")
     import torch
 
     from profiling.runners.attention.sparse_shared_kv_inputs import (
