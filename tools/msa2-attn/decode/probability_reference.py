@@ -56,10 +56,15 @@ def _weights(scores, plan):
             anchor = torch.where(change, torch.maximum(peak, anchor), anchor)
         exponent = tile - anchor + plan.shift
         if plan.approximate_exp:
-            # FA4's first pair in each quartet uses a 32-entry exponent LUT.
+            # FA4 adds a binary32 rounding bias to the negated anchor
+            # before fusing in the score. Reproduce both roundings for its
+            # 32-entry exponent LUT. The other two lanes use hardware exp2.
+            bias = ((2**23 + (127 + plan.shift) * 32) - 32 * anchor.double()).float()
+            index = (bias.double() + 32 * tile.double()).float().clamp_min(2**23)
+            lut_exponent = (index - 2**23 - 127 * 32) / 32
             exponent = torch.where(
                 torch.arange(plan.tile, device=scores.device) % 4 < 2,
-                (exponent * 32).round() / 32,
+                lut_exponent,
                 exponent,
             )
         weight = exponent.exp2()
@@ -127,7 +132,11 @@ def probability_model(name, build, args):
         plan = Schedule(splits=splits, threshold=2 * LOG2E, shift=5.0, encoding="cute-pair")
     elif name == "flashmla_port":
         mode, span = module.selection(rows, heads, width)
-        plan = Schedule(splits=math.ceil(slots / (span * 128)), threshold=4.0 if mode == 3 else 0.0)
+        plan = Schedule(
+            splits=math.ceil(slots / (span * 128)),
+            threshold=4.0 if mode in (1, 3) else 0.0,
+            head_group=16 if mode == 1 and heads == 16 else 1,
+        )
     elif name == "sm100_paged_umma":
         plan = Schedule(threshold=4.0)
     elif name == "fa4_paged_prefill":

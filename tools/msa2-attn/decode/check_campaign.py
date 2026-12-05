@@ -32,7 +32,6 @@ from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
 from profiling.runners.attention.sparse_shared_kv_oracle import (
     evaluate,
     normalized_error,
-    quantize_weight,
     reference_rows,
 )
 
@@ -93,7 +92,12 @@ def builders(options):
             importlib.import_module(f"{ATTENTION}.sparse_shared_kv_{module}").make_launch,
             heads,
         )
-    for line in (options.flashmla / "SHA256SUMS").read_text().splitlines():
+    manifest = options.flashmla / "SHA256SUMS"
+    if hashlib.sha256(manifest.read_bytes()).hexdigest() != (
+        "2ff8641f8d7446d28df1e01d463c14d83ba22a845b9483f8f734173018e351ef"
+    ):
+        raise ValueError("FlashMLA freeze does not match the audited manifest")
+    for line in manifest.read_text().splitlines():
         sha, filename = line.split()
         if hashlib.sha256((options.flashmla / filename).read_bytes()).hexdigest() != sha:
             raise ValueError(f"FlashMLA manifest mismatch: {filename}")
@@ -169,7 +173,7 @@ class Report:
         return stats
 
 
-def encoding_probe(args, backend):
+def encoding_probe(args, backend, build):
     """Repeat a nonuniform score pattern in every page. Every tile/split sees
     the same maximum, including both alternating softmax warpgroups. Nonzero
     value channels keep the compensated replay path on its FP8 fast path.
@@ -184,19 +188,7 @@ def encoding_probe(args, backend):
     kv[:, 64:].copy_((lanes + 1)[:, None])
     blocks[:] = torch.arange(blocks.shape[1], device=q.device)
     pos.fill_(blocks.shape[1] * 16 - 1)
-    encoding, scale = "e4m3", 1.0
-    if backend.startswith("h16_compensated"):
-        encoding, scale = "gluon-pair", 0.5
-    elif backend == "cute_paged_decode":
-        encoding, scale = "cute-pair", 32.0
-    elif backend == "fa4_paged_prefill":
-        scale = 32.0
-
-    def model(score, value, valid, row):
-        weight = score.exp() * scale
-        return (quantize_weight(weight, encoding) @ value) / weight.sum(-1, keepdim=True)
-
-    return reference_rows(args, 16, p_model=model)
+    return reference_rows(args, 16, p_model=probability_model(backend, build, args))
 
 
 def fixtures(name, build, h, report, prefill):
@@ -223,7 +215,7 @@ def fixtures(name, build, h, report, prefill):
             report.write(name, h, family, error=repr(exc))
     args = make_inputs(9, 8193, h, 256, 192, 16, 128, 0 if prefill else 9)
     family = "p-encoding"
-    ref = encoding_probe(args, name)
+    ref = encoding_probe(args, name, build)
     args[-1].fill_(float("nan"))
     build(args, 16)()
     record("periodic", args[-1], ref, require_signal=True)
