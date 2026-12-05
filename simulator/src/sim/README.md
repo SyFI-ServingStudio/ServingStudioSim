@@ -50,6 +50,21 @@ For the layer overview see `doc/detailed_design/L7.md`.
   session already owns a slot, and re-gating it would deadlock, since the only
   thing that frees a slot is the session completion that successor leads to.
 
+  **Cross-session edges (`dependency` tag).** Agentic traces (AgentX: an agent
+  spawning subagents and joining on them) add edges between sessions, declared
+  per row by req-frontend's `RequestDependency`: `spawned_by` (a session head
+  released `spawn_wait_ms` after that request completes), and `depends_on`
+  (`;`-separated requests that must all complete before this round is
+  released, on top of its own release). `frontend/dependency.rs` resolves the
+  ids to rows once at load and rejects unknown ids, a spawn of a later row or
+  of the same session, `depends_on` on a top-level head, and cycles. A spawned
+  session joins its spawner's *session tree*, and the tree is the capacity
+  unit: the root keeps its slot until every session of the tree has finished,
+  so a lane stays busy while its subagents drain. Spawned heads bypass the cap
+  like successors do. A round still blocked by `depends_on` when it becomes due
+  is parked and released at the completion that clears it. Without the tag no
+  dependency state exists and the replay is the plain chained one.
+
   The frontend owns the in-flight ledger (`emitted − completed` fed back via
   `record_completion`); the tick loop is a pure consumer of
   `submitted`/`in_flight`/`num_completed`.

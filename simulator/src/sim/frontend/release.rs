@@ -20,6 +20,7 @@ use anyhow::{bail, Result};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use super::dependency::ReleaseDependencies;
 use super::{InputFileSchema, ReleaseMetadata, TraceTag};
 use crate::common::{RequestId, Time};
 
@@ -163,6 +164,11 @@ enum ActiveUnits {
         /// Rows declaring no session at all; each is its own unit while in
         /// flight, exactly as an independent request would be.
         standalone_in_flight: u64,
+        /// With the `dependency` tag, the unit is a session *tree*:
+        /// `open_sessions` holds tree roots, and this counts each open tree's
+        /// sessions that are spawned (or running) and not yet finished. The
+        /// root's slot frees when it reaches zero. Empty without the tag.
+        tree_live: HashMap<u32, u32>,
     },
 }
 
@@ -173,6 +179,7 @@ impl ActiveUnits {
             Self::Sessions {
                 open_sessions,
                 standalone_in_flight,
+                ..
             } => open_sessions.len() as u64 + standalone_in_flight,
         }
     }
@@ -181,18 +188,29 @@ impl ActiveUnits {
     ///
     /// A later round is deliberately not counted again: its session was already
     /// admitted when its head was released and has held the slot ever since.
-    fn on_release(&mut self, release: &ReleaseMetadata, has_predecessor: bool) {
+    fn on_release(
+        &mut self,
+        release: &ReleaseMetadata,
+        has_predecessor: bool,
+        trees: Option<&ReleaseDependencies>,
+    ) {
         let Self::Sessions {
             open_sessions,
             standalone_in_flight,
+            tree_live,
         } = self
         else {
             return;
         };
         match release.session {
             Some(session) => {
+                // A spawned session's head counts as having a predecessor (its
+                // spawner): it was counted into its tree when spawned.
                 if !has_predecessor {
                     open_sessions.insert(session.session_id);
+                    if trees.is_some() {
+                        tree_live.insert(session.session_id, 1);
+                    }
                 }
             }
             None => *standalone_in_flight += 1,
@@ -201,22 +219,114 @@ impl ActiveUnits {
 
     /// Record that `release` completed. A session frees its slot only when its
     /// *last* round finishes.
-    fn on_completion(&mut self, release: &ReleaseMetadata, has_successor: bool) {
+    fn on_completion(
+        &mut self,
+        release: &ReleaseMetadata,
+        has_successor: bool,
+        trees: Option<&ReleaseDependencies>,
+    ) {
         let Self::Sessions {
             open_sessions,
             standalone_in_flight,
+            tree_live,
         } = self
         else {
             return;
         };
         match release.session {
             Some(session) => {
-                if !has_successor {
+                if has_successor {
+                    return;
+                }
+                let Some(trees) = trees else {
                     open_sessions.remove(&session.session_id);
+                    return;
+                };
+                let root = trees.root_of(session.session_id);
+                let live = tree_live
+                    .get_mut(&root)
+                    .expect("a finishing session's tree is open");
+                *live -= 1;
+                if *live == 0 {
+                    tree_live.remove(&root);
+                    open_sessions.remove(&root);
                 }
             }
             None => *standalone_in_flight = standalone_in_flight.saturating_sub(1),
         }
+    }
+
+    /// `count` child sessions of the tree rooted at `root` were just spawned.
+    fn on_spawn(&mut self, root: u32, count: u32) {
+        if let Self::Sessions { tree_live, .. } = self {
+            *tree_live
+                .get_mut(&root)
+                .expect("a spawning session's tree is open") += count;
+        }
+    }
+}
+
+/// Runtime state of the `dependency` tag's edges.
+#[derive(Debug)]
+struct DependencyGate {
+    edges: ReleaseDependencies,
+    /// Rows with `depends_on` rows not yet completed, and how many.
+    unmet: HashMap<u32, u32>,
+    /// Rows otherwise due that wait only for their `depends_on` rows.
+    parked: HashSet<u32>,
+}
+
+impl DependencyGate {
+    fn new(edges: ReleaseDependencies) -> Self {
+        Self {
+            unmet: edges.depends_on_count.clone(),
+            parked: HashSet::new(),
+            edges,
+        }
+    }
+
+    /// Hold `index` back if some row it depends on has not completed.
+    fn park_if_blocked(&mut self, index: u32) -> bool {
+        if self.unmet.contains_key(&index) {
+            self.parked.insert(index);
+            return true;
+        }
+        false
+    }
+
+    /// `finished` completed at `now`: schedule the sessions it spawns and
+    /// release every parked row it was the last outstanding dependency of.
+    /// Returns how many sessions it spawned.
+    fn on_completion(
+        &mut self,
+        finished: u32,
+        now: Time,
+        ready: &mut BinaryHeap<Reverse<(Time, u32)>>,
+    ) -> u32 {
+        let mut spawned = 0;
+        if let Some(children) = self.edges.spawns.get(&finished) {
+            for &child in children {
+                let (_, wait) = self.edges.spawn[&child];
+                ready.push(Reverse((now + wait, child)));
+                spawned += 1;
+            }
+        }
+        if let Some(dependents) = self.edges.dependents.get(&finished) {
+            for &dependent in dependents {
+                let unmet = self
+                    .unmet
+                    .get_mut(&dependent)
+                    .expect("a dependent has an unmet count until released");
+                *unmet -= 1;
+                if *unmet == 0 {
+                    self.unmet.remove(&dependent);
+                    if self.parked.remove(&dependent) {
+                        ready.push(Reverse((now, dependent)));
+                    }
+                }
+            }
+        }
+        spawned
     }
 }
 
@@ -246,8 +356,11 @@ enum SessionDependencyState {
         /// Successors unlocked by a completion, keyed by the instant their
         /// predecessor's tool wait elapses. A heap rather than a queue because
         /// waits differ per round: a long wait at the front must not hold back a
-        /// short one unlocked later.
+        /// short one unlocked later. Spawned session heads and rows released by
+        /// their last dependency enter here too.
         ready: BinaryHeap<Reverse<(Time, u32)>>,
+        /// Cross-session edges of the `dependency` tag; `None` without it.
+        gate: Option<DependencyGate>,
     },
 }
 
@@ -257,6 +370,7 @@ impl ReplayScheduler {
         capacity: CapacityLimit,
         dependency: SessionDependency,
         releases: &[ReleaseMetadata],
+        edges: Option<ReleaseDependencies>,
     ) -> Self {
         let (dependency, active) = match dependency {
             SessionDependency::Independent => (
@@ -264,17 +378,26 @@ impl ReplayScheduler {
                 ActiveUnits::Requests,
             ),
             SessionDependency::Chained => {
-                let (successor, has_predecessor) = build_chains(releases);
+                let (successor, mut has_predecessor) = build_chains(releases);
+                if let Some(edges) = &edges {
+                    // A spawned head enters through `ready` when its spawner
+                    // completes, never through the head cursor.
+                    for &child in edges.spawn.keys() {
+                        has_predecessor[child as usize] = true;
+                    }
+                }
                 (
                     SessionDependencyState::Chained {
                         successor,
                         has_predecessor,
                         cursor: 0,
                         ready: BinaryHeap::new(),
+                        gate: edges.map(DependencyGate::new),
                     },
                     ActiveUnits::Sessions {
                         open_sessions: HashSet::new(),
                         standalone_in_flight: 0,
+                        tree_live: HashMap::new(),
                     },
                 )
             }
@@ -321,6 +444,7 @@ impl ReplayScheduler {
                 has_predecessor,
                 cursor,
                 ready,
+                gate,
                 ..
             } => {
                 // Live conversations first: a successor whose tool wait has
@@ -334,11 +458,21 @@ impl ReplayScheduler {
                 // it again would deadlock a full run, since the only thing that
                 // frees a slot is the completion of a session this very branch
                 // has to release.
-                if let Some(&Reverse((due, index))) = ready.peek() {
-                    if due <= now {
-                        ready.pop();
-                        return self.admit(releases, index as usize, now);
+                //
+                // A due row still waiting for a `depends_on` row is parked; the
+                // completion that clears its last dependency re-queues it.
+                while let Some(&Reverse((due, index))) = ready.peek() {
+                    if due > now {
+                        break;
                     }
+                    ready.pop();
+                    if gate
+                        .as_mut()
+                        .is_some_and(|gate| gate.park_if_blocked(index))
+                    {
+                        continue;
+                    }
+                    return self.admit(releases, index as usize, now);
                 }
                 // Otherwise the next session head due by its own arrival. Rows
                 // already spoken for by a chain are stepped over; they enter
@@ -378,13 +512,19 @@ impl ReplayScheduler {
         index: usize,
         release_time: Time,
     ) -> Option<(usize, Time)> {
-        let has_predecessor = match &self.dependency {
+        let (has_predecessor, trees) = match &self.dependency {
             SessionDependencyState::Chained {
-                has_predecessor, ..
-            } => has_predecessor[index],
-            SessionDependencyState::Independent { .. } => false,
+                has_predecessor,
+                gate,
+                ..
+            } => (
+                has_predecessor[index],
+                gate.as_ref().map(|gate| &gate.edges),
+            ),
+            SessionDependencyState::Independent { .. } => (false, None),
         };
-        self.active.on_release(&releases[index], has_predecessor);
+        self.active
+            .on_release(&releases[index], has_predecessor, trees);
         Some((index, release_time))
     }
 
@@ -397,15 +537,34 @@ impl ReplayScheduler {
         now: Time,
     ) {
         let SessionDependencyState::Chained {
-            successor, ready, ..
+            successor,
+            ready,
+            gate,
+            ..
         } = &mut self.dependency
         else {
             return;
         };
         let finished = request.0 as usize;
         let next = successor.get(finished).copied().flatten();
-        self.active
-            .on_completion(&releases[finished], next.is_some());
+        if let Some(gate) = gate.as_mut() {
+            // Spawns are counted into the tree before the finishing session is
+            // counted out, so a session that spawns on its last round never
+            // drains its tree to zero in between.
+            let spawned = gate.on_completion(finished as u32, now, ready);
+            if spawned > 0 {
+                let session = releases[finished]
+                    .session
+                    .expect("the dependency tag needs session rows")
+                    .session_id;
+                self.active.on_spawn(gate.edges.root_of(session), spawned);
+            }
+        }
+        self.active.on_completion(
+            &releases[finished],
+            next.is_some(),
+            gate.as_ref().map(|gate| &gate.edges),
+        );
         let Some(next) = next else {
             return;
         };
