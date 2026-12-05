@@ -1,0 +1,43 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "mega_moe": "8792775e89c2cf4328734cdea4df2407ff842da343238d445431c85798c0d6db"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-pp/tmp/pp/base-moe"
+  },
+  "output": {
+    "files": {
+      "mega_moe": "798edf7b66d478537b992af453293ffac55553f1ba2c05f2ee1849b7be11755e"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-pp/tmp/pp/merged-moe",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "mega_moe": "beef443e0c1303b590af527564b4b8e016c7c48bbe0d264f60fbb53830515a71"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-pp/tmp/pp/mega-db"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 55,
+    "left_rows": 11391,
+    "right_rows": 55,
+    "table_count": 1
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 55,
+      "left_rows": 11391,
+      "right_rows": 55,
+      "table": "mega_moe"
+    }
+  ]
+}
