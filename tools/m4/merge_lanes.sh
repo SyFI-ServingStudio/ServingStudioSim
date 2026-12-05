@@ -27,7 +27,7 @@ save_db "preserve local profile rows before lane integration"
 for lane in m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload; do
     tip=$(git rev-parse "$lane")
     git merge-base --is-ancestor "$tip" HEAD && continue
-    uv run python tools/m4/merge_profiles.py --lane "$tip" --report "$reports/$lane-${tip:0:8}.json"
+    uv run python -m tools.m4.merge_profiles --lane "$tip" --report "$reports/$lane-${tip:0:8}.json"
     save_db "fold measured rows from $lane ${tip:0:8}"
     git merge --no-commit --no-ff "$tip" || git rev-parse --verify -q MERGE_HEAD >/dev/null
     # HEAD now contains the verified semantic union, including any row refresh.
@@ -59,10 +59,10 @@ parallel_fill=../wt-m4-parallel/logs/20261204_parallel/fill
 mega_fill=../m4-explore/x-megamoe/results/b200/db
 for source in "$parallel_fill/db" "$parallel_fill/db_gemm_a" "$parallel_fill/db_gemm_b" "$mega_fill"; do
     label=$(basename "$(dirname "$source")")-$(basename "$source")
-    uv run python tools/m4/merge_profiles.py --fill "$source" --report "$reports/$label.json"
+    uv run python -m tools.m4.merge_profiles --fill "$source" --report "$reports/$label.json"
     save_db "fold $source"
 done
-PYTHONPATH=. uv run python tools/m4/attention_backends.py
+uv run python -m tools.m4.attention_backends
 arch=simulator/src/arch/minimax_m4_ep_moe_dspark.rs
 if ! git diff --quiet -- "$arch"; then
     git commit -m "arch: select all registered phase-compatible attention backends" -- "$arch"
