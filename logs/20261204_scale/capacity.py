@@ -1,0 +1,29 @@
+"""Read each layout from simulator kv-cache. Per-rank model weights come from Rust."""
+import csv,json,subprocess,tempfile
+from pathlib import Path
+import yaml
+from prepare import D,R,TPL,budget,weights,WINDOW_BYTES,make
+rows=[]
+for ep in [16,32,64]:
+    for l,tp in TPL.items():
+        _,preset=make('agentx',l,ep,8,1,'capacity_probe',100)
+        cfg=yaml.safe_load(preset.read_text())
+        gb,slots=budget(l,ep)
+        wt,wd=weights(tp,ep)
+        for seq in [131072,262144,524288,1048576]:
+            cfg['pools']['main']['groups'][0]['arch']['max_model_len']=seq
+            with tempfile.NamedTemporaryFile(suffix='.yaml',mode='w') as f:
+                f.write(yaml.safe_dump(cfg));f.flush()
+                ps=json.loads(subprocess.check_output([R/'target/release/simulator','kv-cache',f.name,'--json'],cwd=R))['pools']
+            p=ps[0]; pools=len(ps)
+            assert pools*p['attention_shards']==ep
+            actual=p['accounting']['budget_bytes']/1e9/p['attention_shards']
+            assert abs(actual-gb)<1e-6
+            n=sum(int(i['result']['max_concurrency_at_max_model_len']) for i in ps)
+            rows.append(dict(layout=l,ep=ep,tp=tp,seq_len=seq,status='ESTIMATED',pools=pools,
+                target_weight_GB=wt/1e9,draft_weight_GB=wd/1e9,weights_GB=(wt+wd)/1e9,
+                target_KV_GB=actual,draft_GB=slots*WINDOW_BYTES/tp/1e9,draft_slots_per_projection_group=slots,
+                target_tokens_per_pool=p['result']['capacity_tokens'],target_bytes_per_request_per_gpu=p['result']['per_gpu_bytes_at_max_model_len'],
+                target_active=n,active_with_draft=min(n,slots*(ep//tp)),dram_GB_gpu=150,ssd_GB_gpu=2000,host_active_extra=0))
+with (D/'capacity.csv').open('w') as f:
+    w=csv.DictWriter(f,fieldnames=rows[0]);w.writeheader();w.writerows(rows)
