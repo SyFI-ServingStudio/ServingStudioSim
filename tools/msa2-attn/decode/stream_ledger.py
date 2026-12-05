@@ -38,11 +38,11 @@ def body(c, stage):
         prep = prep[prep.index("setp.eq.u32 pred,lane,0;") :]
         i = prep.index("setp.lt.u32 pred,iter,2;")
         j = prep.index("PREP_FREE:", i)
-        return source[:a] + "setp.lt.u32 pred,tid,448; @pred bra END;\n" + prep[:i] + prep[j:] + end
+        return source[:a] + "setp.ne.u32 pred,warp,14; @pred bra END;\n" + prep[:i] + prep[j:] + end
     if stage == "ring":
         prod = source[source.index("PRODUCE:") : source.index("MMA:")]
         consumer = f"""
-        setp.ge.u32 pred,tid,448; @pred bra PREP;
+        setp.eq.u32 pred,warp,14; @pred bra PREP;
         setp.eq.u32 pred,warp,13; @pred bra PRODUCE;
         setp.ne.u32 pred,tid,384; @pred bra END;
         R_ROW:
@@ -77,15 +77,34 @@ def body(c, stage):
     cut(sync, "CORR_SKIP:", sync, after="W_PREV:")
     if stage == "softmax":
         return source
-    signal = """
-        bar.warp.sync 0xffffffff;setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
-        @pred mbarrier.arrive.shared::cta.b64 _,[br+169184];
+    # Preserve the same credits as the full kernel. Each score bank has four
+    # readers. Its P and row maximum stay live until the previous PV retires.
+    soft = source.index("W_SOFT:")
+    previous = source.index("    mad.lo.u32 ev,t,2,side;", soft)
+    max_wait = source[previous : source.index("FIRST_MAX:", previous) + len("FIRST_MAX:")]
+    previous = source.rindex("setp.eq.u32 pred,t,0;", soft, source.index("W_P_BANK:", soft))
+    stop = source.index(sync, source.index("P_FREE:", previous)) + len(sync)
+    p_wait = source[previous:stop]
+    previous = source.index(
+        "mad.lo.u32 br,side,8,sm;", source.index("st.shared.f32 [sp+2048],m;", soft)
+    )
+    stop = source.index("@pred mbarrier.arrive.shared::cta.b64 _,[br];", previous) + len(
+        "@pred mbarrier.arrive.shared::cta.b64 _,[br];"
+    )
+    max_ready = source[previous:stop]
+    signal = f"""
+        bar.warp.sync 0xffffffff; setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+169360];
+        {max_wait}
+        {p_wait}
+        {max_ready}
+        mad.lo.u32 br,side,8,sm;
         @pred mbarrier.arrive.shared::cta.b64 _,[br+169168];
     """
     cut(sync, "add.u32 t,t,1;", sync + signal, after="W_SOFT:")
     cut("setp.lt.u32 pred,t,1;", "CORR_SKIP:", after="W_STAT:")
     if stage == "scaffold":
-        cut(sync, "mad.lo.u32 br,side,8,sm;", sync + " and.b32 side,t,1;", after="W_QK:")
+        cut("mov.u32 ap,qbase;", "mad.lo.u32 br,side,8,sm;", after="SCORE_CLEAR:")
     return source
 
 

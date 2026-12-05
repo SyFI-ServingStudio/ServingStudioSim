@@ -45,7 +45,7 @@ NAMES = {
     "W_SCORE": "Wait for score bank",
     "W_SCORE_BANK": "Wait for score bank",
     "W_O_FREE": "Wait for output bank",
-    "W_P_BANK": "Wait for probability bank",
+    "W_P_BANK": "Wait for preceding PV before state reuse",
 }
 
 
@@ -75,7 +75,7 @@ def segments(c):
         after="PROD_NEW:",
     )
     commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];"
-    span("    mov.u32 ap,qbase;", commit, "Issue QK", after="W_QK:")
+    span("mov.u32 ap,", commit, "Issue QK", after="W_QK:")
     span("    rem.u32 ks,t,4;", commit, "Issue PV from the KV ring", after="W_P:")
     span(
         "    add.u32 tmp,scol,0;",

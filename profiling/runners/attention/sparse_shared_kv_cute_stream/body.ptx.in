@@ -108,17 +108,14 @@ PROD_NEW:
     setp.lt.u32 pred,t,@NT@;
     @pred bra PROD_LOOP;
 @PRODUCER_NEXT@
-// Issue QK two tiles ahead. PV consumes the same SW64 pages with the V suffix offset.
+// Split CTAs interleave QK and PV. Persistent CTAs give each operation its own issue warp.
 MMA:
     elect.sync _|pred,0xffffffff;
     @!pred bra END;
 MMA_ROW:
 @ROW_BANKS@
-    mov.u32 xit,0;
-MMA_LOOP:
-    setp.lt.u32 pred,xit,2;
-    @pred bra MMA_Q;
-    sub.u32 t,xit,2;
+@ISSUE_START@
+MMA_PV:
     and.b32 side,t,1;
     shr.u32 phase,t,1;
     and.b32 phase,phase,1;
@@ -132,8 +129,7 @@ W_P:
     mad.lo.u32 bp,ks,32768,sm;
     add.u32 bp,bp,33280;
     bfe.u32 bp,bp,4,14;
-    mad.lo.u32 pcol,side,128,tbase;
-    add.u32 pcol,pcol,64;
+@PV_OPERAND@
     mad.lo.u32 ocol,side,0,tbase;
     add.u32 ocol,ocol,256;
     mov.u32 idesc,137429008;
@@ -142,10 +138,9 @@ W_P:
     mad.lo.u32 br,ks,8,sm;
     add.u32 br,br,169120;
     tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
+@PV_NEXT@
 MMA_Q:
-    setp.ge.u32 pred,xit,@NT@;
-    @pred bra MMA_NEXT;
-    mov.u32 t,xit;
+@QK_TILE@
     rem.u32 ks,t,4;
     div.u32 phase,t,4;
     and.b32 phase,phase,1;
@@ -156,6 +151,7 @@ W_QK:
     @!ok bra W_QK;
     tcgen05.fence::after_thread_sync;
     and.b32 side,t,1;
+@WAIT_SCORE@
     mov.u32 ap,@Q_BASE@;
     add.u32 ap,ap,sm;
     mad.lo.u32 bp,ks,32768,sm;
@@ -223,11 +219,8 @@ W_QK:
     mad.lo.u32 br,side,8,sm;
     add.u32 br,br,169152;
     tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
-MMA_NEXT:
-    add.u32 xit,xit,1;
-    setp.lt.u32 pred,xit,@NEXIT@;
-    @pred bra MMA_LOOP;
-@MMA_NEXT_ROW@
+@QK_NEXT@
+@PV_START@
 // Each softmax warpgroup handles alternate tiles. Each lane owns one query head.
 SOFT:
     setmaxnreg.inc.sync.aligned.u32 192;
@@ -271,6 +264,7 @@ W_SOFT:
     ld.shared.u32 vld6,[sp+24];
     ld.shared.u32 vld7,[sp+28];
     tcgen05.wait::ld.sync.aligned;
+@SCORE_READ@
     mov.u32 tmp,vld0;
     min.u32 tmp,tmp,vld1;
     min.u32 tmp,tmp,vld2;
@@ -316,6 +310,7 @@ FIRST_MAX:
     mad.lo.u32 sp,idx,4,sm;
     add.u32 sp,sp,166016;
 @STAT_OFFSET@
+@STAT_CREDIT@
     st.shared.f32 [sp],alpha;
     st.shared.f32 [sp+2048],m;
     bar.warp.sync 0xffffffff;
@@ -341,7 +336,7 @@ FIRST_MAX:
 @PACK@
     fma.rn.f32 den,den,z,sum0;
     st.shared.f32 [sp+1024],den;
-    add.u32 pcol,scol,64;
+@STORE_P@
     tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, pk8, pk9, pk10, pk11, pk12, pk13, pk14, pk15, pk16, pk17, pk18, pk19, pk20, pk21, pk22, pk23, pk24, pk25, pk26, pk27, pk28, pk29, pk30, pk31};
     tcgen05.wait::st.sync.aligned;
     tcgen05.fence::before_thread_sync;

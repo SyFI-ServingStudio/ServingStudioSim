@@ -2,7 +2,8 @@
 
 Each lane in a softmax warpgroup owns one head and all 128 scores of a tile.
 The two warpgroups alternate tiles. QK and PV use the same four page slots.
-The MMA warp releases a slot only after PV, which reads the non-RoPE suffix.
+PV reads the non-RoPE suffix and releases the slot. Persistent CTAs have
+independent QK and PV issue warps.
 """
 
 import re
@@ -99,7 +100,7 @@ def _pack_probabilities():
 
 
 def _pv():
-    # One E4M3 plane occupies columns 64..95 of each 128-column score bank.
+    # PV consumes one 32-column E4M3 operand from TMEM.
     for k in range(4):
         accumulate = "pred" if k == 0 else "1"
         yield f"""
@@ -253,7 +254,7 @@ def _advance(c, label):
 
 
 def _row_schedule(c):
-    # Two prep warps publish each query and page map. Eight softmax warps
+    # One prep warp publishes each query and page map. Eight softmax warps
     # return the bank after loading its final score mask. By that point QK
     # has finished with the query. KV slots have independent PV credits.
     schedule = dict.fromkeys(
@@ -263,6 +264,11 @@ def _row_schedule(c):
             "FIRST_RING",
             "STAT_OFFSET",
             "PREFETCH_INIT",
+            "WAIT_SCORE",
+            "SCORE_READ",
+            "STAT_CREDIT",
+            "PV_NEXT",
+            "PV_START",
             "PREFETCH_NEXT",
             "RELEASE_BANK",
         ),
@@ -270,7 +276,24 @@ def _row_schedule(c):
     )
     schedule.update(
         PRODUCER_NEXT=_advance(c, "PRODUCE"),
-        MMA_NEXT_ROW=_advance(c, "MMA_ROW"),
+        ISSUE_START="""
+            mov.u32 xit,0;
+        MMA_LOOP:
+            setp.lt.u32 pred,xit,2; @pred bra MMA_Q;
+            sub.u32 t,xit,2;
+        """,
+        QK_TILE=f"""
+            setp.ge.u32 pred,xit,{16 // c.splits}; @pred bra MMA_NEXT;
+            mov.u32 t,xit;
+        """,
+        QK_NEXT=f"""
+        MMA_NEXT:
+            add.u32 xit,xit,1;
+            setp.lt.u32 pred,xit,{16 // c.splits + 2}; @pred bra MMA_LOOP;
+            bra END;
+        """,
+        PV_OPERAND="mad.lo.u32 pcol,side,128,tbase; add.u32 pcol,pcol,64;",
+        STORE_P="add.u32 pcol,scol,64;",
         SOFT_NEXT=_advance(c, "SOFT_ROW"),
         CORR_NEXT=_advance(c, "CORR_ROW"),
     )
@@ -283,17 +306,71 @@ def _row_schedule(c):
         mul.lo.u32 sbank,xx,40960;
     """
     schedule.update(
+        # Each 128-column score bank can be overwritten as soon as its
+        # four softmax warps have loaded the scores. Keep the two probability
+        # operands in TMEM columns 448..511 until their respective PVs retire.
+        ISSUE_START="mov.u32 t,0; bra MMA_Q;",
+        QK_TILE="",
+        PV_NEXT=f"""
+            add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra MMA_PV;
+            {_advance(c, "PV_ROW")}
+        """,
+        QK_NEXT=f"""
+            add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra MMA_Q;
+            {_advance(c, "MMA_ROW")}
+        """,
+        PV_START="""
+        PV_WARP:
+            elect.sync _|pred,0xffffffff; @!pred bra END;
+        PV_ROW:
+            mov.u32 t,0; bra MMA_PV;
+        """,
+        WAIT_SCORE="""
+            setp.lt.u32 pred,t,2; setp.eq.and.u32 pred,iter,0,pred; @pred bra SCORE_CLEAR;
+            add.u32 xx,t,14; shr.u32 phase,xx,1; and.b32 phase,phase,1;
+            mad.lo.u32 br,side,8,sm; add.u32 br,br,169360;
+        W_SCORE:
+            mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SCORE;
+        SCORE_CLEAR:
+            tcgen05.fence::after_thread_sync;
+        """,
+        SCORE_READ="""
+            tcgen05.fence::before_thread_sync; bar.warp.sync 0xffffffff;
+            setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
+            @pred mbarrier.arrive.shared::cta.b64 _,[br+169360];
+        """,
+        PV_OPERAND="mad.lo.u32 pcol,side,32,tbase; add.u32 pcol,pcol,448;",
+        # The previous PV must consume both this P bank and its rescale
+        # factor. At a row boundary wait for tile 15, whose softmax also read
+        # the previous row's final even maximum before starting a new row.
+        STAT_CREDIT="""
+            setp.eq.u32 pred,t,0; setp.eq.and.u32 pred,iter,0,pred; @pred bra P_FREE;
+            mad.lo.u32 xx,t,2,side; setp.eq.u32 pred,xx,0; add.u32 xx,xx,14;
+            @pred mov.u32 xx,15;
+            and.b32 yy,xx,3; shr.u32 phase,xx,2; and.b32 phase,phase,1;
+            mad.lo.u32 br,yy,8,sm; add.u32 br,br,169120;
+        W_P_BANK:
+            mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_P_BANK;
+        P_FREE:
+            tcgen05.fence::after_thread_sync;
+        """,
+        STORE_P="""
+            mad.lo.u32 pcol,side,32,haddr; add.u32 pcol,pcol,448;
+        """,
         ROW_BANKS=banks,
         FIRST_RING="setp.eq.and.u32 pred,iter,0,pred;",
         STAT_OFFSET="add.u32 sp,sp,sbank;",
         PREFETCH_INIT="""
             setp.lt.u32 pred,tid,4; @!pred bra CREDIT_END;
             mad.lo.u32 br,tid,8,sm;
-            setp.lt.u32 p2,tid,2; selp.u32 tmp,2,8,p2;
+            setp.lt.u32 p2,tid,2; selp.u32 tmp,1,8,p2;
             mbarrier.init.shared::cta.b64 [br+169328],tmp;
         CREDIT_END:
+            setp.lt.u32 p2,tid,2; mad.lo.u32 br,tid,8,sm;
+            @p2 mbarrier.init.shared::cta.b64 [br+169360],4;
         """,
         PREFETCH_NEXT=f"""
+            setp.eq.u32 pred,warp,15; @pred bra PV_WARP;
             setp.eq.u32 pred,lane,0; add.u32 br,sm,169328;
             @pred mbarrier.arrive.shared::cta.b64 _,[br];
             {_advance(c, "PREP_ROW")}
@@ -308,9 +385,9 @@ def _row_schedule(c):
             sub.u32 tw,tid,448;
         NEXT_META:
             {_metadata(c, "bi", "tw", "mbase")}
-            add.u32 tw,tw,64; setp.lt.u32 pred,tw,128; @pred bra NEXT_META;
+            add.u32 tw,tw,32; setp.lt.u32 pred,tw,128; @pred bra NEXT_META;
             sub.u32 idx,tid,448;
-            {_query("bi", 64, "NEXT_Q", "qbase")}
+            {_query("bi", 32, "NEXT_Q", "qbase")}
             fence.proxy.async.shared::cta; bar.warp.sync 0xffffffff;
             and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169328;
             setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];
@@ -401,7 +478,7 @@ def _template():
 
 def _scope_labels(source):
     # The prefix and tail inline PTX share a kernel symbol table.
-    labels = re.findall(r"^([A-Z][A-Z_0-9]+):", source, re.MULTILINE)
+    labels = re.findall(r"^[ \t]*([A-Z][A-Z_0-9]+):", source, re.MULTILINE)
     return re.sub(r"\b(?:" + "|".join(labels) + r")\b", lambda m: "TAIL_" + m[0], source)
 
 
@@ -429,7 +506,6 @@ def generate(c, keep_ctas=0, reuse_tmem=False):
         "ROWS": c.rows,
         "NT": tiles,
         "NHALF": tiles // 2,
-        "NEXIT": tiles + 2,
         "LASTBAR": 169120 + 8 * ((tiles - 1) % 4),
         "LASTPHASE": ((tiles - 1) // 4) % 2,
         "STORE_STATS": "",
