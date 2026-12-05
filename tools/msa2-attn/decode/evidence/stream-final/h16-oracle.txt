@@ -1,0 +1,91 @@
+OK H=16 rows=1 group=1 context=1009 normal
+OK H=16 rows=1 group=1 context=1009 ragged
+OK H=16 rows=1 group=1 context=1009 outlier
+OK H=16 rows=1 group=1 context=1009 empty
+OK H=16 rows=9 group=9 context=32771 normal
+OK H=16 rows=9 group=9 context=32771 ragged
+OK H=16 rows=9 group=9 context=32771 outlier
+OK H=16 rows=9 group=9 context=32771 empty
+OK signed H=16 rows=9 group=9 signed: worst 0.00118
+OK signed H=16 rows=9 group=9 new selections: worst 0.00118
+OK signed H=16 rows=9 group=9 empty: worst 0.00000
+OK H=16 rows=36 group=3 context=8193 normal
+OK H=16 rows=36 group=3 context=8193 ragged
+OK H=16 rows=36 group=3 context=8193 outlier
+OK H=16 rows=36 group=3 context=8193 empty
+OK signed H=16 rows=36 group=3 signed: worst 0.00201
+OK signed H=16 rows=36 group=3 new selections: worst 0.00220
+OK signed H=16 rows=36 group=3 empty: worst 0.00000
+OK H=16 rows=72 group=8 context=8193 normal
+OK H=16 rows=72 group=8 context=8193 ragged
+OK H=16 rows=72 group=8 context=8193 outlier
+OK H=16 rows=72 group=8 context=8193 empty
+OK signed H=16 rows=72 group=8 signed: worst 0.00200
+OK signed H=16 rows=72 group=8 new selections: worst 0.00200
+OK signed H=16 rows=72 group=8 empty: worst 0.00000
+OK H=16 rows=150 group=1 context=8195 normal
+OK H=16 rows=150 group=1 context=8195 ragged
+OK H=16 rows=150 group=1 context=8195 outlier
+OK H=16 rows=150 group=1 context=8195 empty
+OK signed H=16 rows=150 group=1 signed: worst 0.00226
+OK signed H=16 rows=150 group=1 new selections: worst 0.00255
+OK signed H=16 rows=150 group=1 empty: worst 0.00000
+OK H=16 rows=243 group=9 context=8193 normal
+OK H=16 rows=243 group=9 context=8193 ragged
+OK H=16 rows=243 group=9 context=8193 outlier
+OK H=16 rows=243 group=9 context=8193 empty
+OK signed H=16 rows=243 group=9 signed: worst 0.00368
+OK signed H=16 rows=243 group=9 new selections: worst 0.00368
+OK signed H=16 rows=243 group=9 empty: worst 0.00000
+OK split cancellation H=16 rows=9 group=9 delta=2 expected=0.00390625 got=0.00389099
+OK split cancellation H=16 rows=9 group=9 delta=1 expected=0.00195312 got=0.00201416
+OK split cancellation H=16 rows=9 group=9 delta=0.5 expected=0.000976562 got=0.000961304
+OK split cancellation H=16 rows=9 group=9 delta=0.25 expected=0.000488281 got=0.000484467
+OK split cancellation H=16 rows=9 group=9 delta=0.125 expected=0.000244141 got=0.000243187
+OK split cancellation H=16 rows=9 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+H16 paired 9 1.0 0.0322265625
+H16 paired 9 0.5 0.015380859375
+H16 paired 9 0.25 0.00775146484375
+H16 paired 9 0.125 0.0038909912109375
+H16 paired 9 0.0625 0.001953125
+H16 random unit-normal 9 1.0
+H16 random unit-normal 9 16.0
+OK split cancellation H=16 rows=36 group=9 delta=2 expected=0.00390625 got=0.00389099
+OK split cancellation H=16 rows=36 group=9 delta=1 expected=0.00195312 got=0.00201416
+OK split cancellation H=16 rows=36 group=9 delta=0.5 expected=0.000976562 got=0.000961304
+OK split cancellation H=16 rows=36 group=9 delta=0.25 expected=0.000488281 got=0.000484467
+OK split cancellation H=16 rows=36 group=9 delta=0.125 expected=0.000244141 got=0.000243187
+OK split cancellation H=16 rows=36 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+H16 paired 36 1.0 0.0322265625
+H16 paired 36 0.5 0.015380859375
+H16 paired 36 0.25 0.00775146484375
+H16 paired 36 0.125 0.0038909912109375
+H16 paired 36 0.0625 0.001953125
+H16 random unit-normal 36 1.0
+H16 random unit-normal 36 16.0
+OK split cancellation H=16 rows=72 group=9 delta=2 expected=0.00390625 got=0.00389099
+OK split cancellation H=16 rows=72 group=9 delta=1 expected=0.00195312 got=0.00201416
+OK split cancellation H=16 rows=72 group=9 delta=0.5 expected=0.000976562 got=0.000961304
+OK split cancellation H=16 rows=72 group=9 delta=0.25 expected=0.000488281 got=0.000484467
+OK split cancellation H=16 rows=72 group=9 delta=0.125 expected=0.000244141 got=0.000243187
+OK split cancellation H=16 rows=72 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+H16 paired 72 1.0 0.0322265625
+H16 paired 72 0.5 0.015380859375
+H16 paired 72 0.25 0.00775146484375
+H16 paired 72 0.125 0.0038909912109375
+H16 paired 72 0.0625 0.001953125
+H16 random unit-normal 72 1.0
+H16 random unit-normal 72 16.0
+OK split cancellation H=16 rows=243 group=9 delta=2 expected=0.00390625 got=0.00389099
+OK split cancellation H=16 rows=243 group=9 delta=1 expected=0.00195312 got=0.00201416
+OK split cancellation H=16 rows=243 group=9 delta=0.5 expected=0.000976562 got=0.000961304
+OK split cancellation H=16 rows=243 group=9 delta=0.25 expected=0.000488281 got=0.000484467
+OK split cancellation H=16 rows=243 group=9 delta=0.125 expected=0.000244141 got=0.000243187
+OK split cancellation H=16 rows=243 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+H16 paired 243 1.0 0.0322265625
+H16 paired 243 0.5 0.015380859375
+H16 paired 243 0.25 0.00775146484375
+H16 paired 243 0.125 0.0038909912109375
+H16 paired 243 0.0625 0.001953125
+H16 random unit-normal 243 1.0
+H16 random unit-normal 243 16.0
