@@ -1,0 +1,4 @@
+104000 checked 18 FP16 vs dequantized FP32 1.0 MXFP4+FP16 vs original FP32 0.7482638888888888
+163000 checked 18 FP16 vs dequantized FP32 1.0 MXFP4+FP16 vs original FP32 0.73828125
+302000 checked 18 FP16 vs dequantized FP32 1.0 MXFP4+FP16 vs original FP32 0.7378472222222222
+Wide-scale FP16 +infinity counts per row among non-mandatory blocks: [4343, 4841, 5334, 4368, 4900, 5398, 3660, 2656, 3650, 4523, 2918, 4890, 4451, 5478, 3688, 3642, 2916, 4602, 4419, 3055, 4210, 4031, 3220, 3515, 5122, 5667, 4505]
