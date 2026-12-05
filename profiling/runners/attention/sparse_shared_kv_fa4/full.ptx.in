@@ -8,7 +8,6 @@
     mov.u64 qptr,$0; mov.u64 desc,$1; mov.u64 bptr,$2; mov.u64 tableptr,$3; mov.u64 reqptr,$4; mov.u64 posptr,$5; mov.u64 optr,$6; mov.u32 sm,$7;
     mov.u32 tid,%tid.x; mov.u32 bi,%ctaid.x;  shr.u32 warp,tid,5; and.b32 lane,tid,31; and.b32 head,tid,127;
     // Stage row inputs, metadata and the MMA operands.
-    mad.lo.u32 tmp,tid,16,sm; add.u32 tmp,tmp,172032; mov.u32 xx,0x38383838; st.shared.v4.u32 [tmp],{xx,xx,xx,xx}; fence.proxy.async.shared::cta;
     // Coalesced Q read; each 16B copies to [chunk][head][64] sw64. Zero-pad H16.
     sub.u32 idx,tid,128; setp.ge.u32 pred,idx,256; @pred bra Q_SKIP;
     QLOAD: shr.u32 side,idx,11; mov.u32 row,bi; min.u32 row,row,@LASTROW@; shr.u32 tok,idx,4; and.b32 tok,tok,127; and.b32 byte,idx,3; and.b32 chunk,idx,15; shr.u32 chunk,chunk,2;
@@ -47,19 +46,13 @@ setp.lt.u32 pred,warp,8; @pred bra SOFT; setp.lt.u32 pred,warp,12; @pred bra COR
     MMA_LOOP: setp.lt.u32 pred,xit,2; @pred bra MMA_Q; sub.u32 t,xit,2;
     and.b32 side,t,1; shr.u32 phase,t,1; and.b32 phase,phase,1;
         mad.lo.u32 br,side,8,sm; add.u32 br,br,169168; W_P: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_P; tcgen05.fence::after_thread_sync;
-        rem.u32 ks,t,4; mad.lo.u32 bp,ks,32768,sm; add.u32 bp,bp,33280; shr.u32 bp,bp,4;
+        rem.u32 ks,t,4; mad.lo.u32 bp,ks,32768,sm; add.u32 bp,bp,32768; shr.u32 bp,bp,4;
         mad.lo.u32 pcol,side,128,tbase; add.u32 pcol,pcol,64; mad.lo.u32 ocol,side,0,tbase; add.u32 ocol,ocol,256;
-        mad.lo.u32 sfa,side,4,tbase; add.u32 sfa,sfa,448; add.u32 sfb,tbase,464; mov.u32 idesc,145817600; setp.ge.u32 pred,t,1;
+        mad.lo.u32 sfa,side,128,tbase; add.u32 sfb,sfa,8; mov.u32 idesc,146866176; setp.ge.u32 pred,t,1;
         add.u32 tmp,bp,0; cvt.u64.u32 dsB,tmp; or.b64 dsB,dsB,9223442955356864512; add.u32 tmp,pcol,0; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],pred;
 add.u32 tmp,bp,512; cvt.u64.u32 dsB,tmp; or.b64 dsB,dsB,9223442955356864512; add.u32 tmp,pcol,8; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],1;
 add.u32 tmp,bp,1024; cvt.u64.u32 dsB,tmp; or.b64 dsB,dsB,9223442955356864512; add.u32 tmp,pcol,16; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],1;
 add.u32 tmp,bp,1536; cvt.u64.u32 dsB,tmp; or.b64 dsB,dsB,9223442955356864512; add.u32 tmp,pcol,24; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],1;
-    // The companion P * ones MMA sums exactly the E4M3 weights used by PV.
-    add.u32 ocol,tbase,480; add.u32 tmp,sm,172032; shr.u32 tmp,tmp,4; cvt.u64.u32 dsB,tmp; or.b64 dsB,dsB,9223442955356864512; mov.u32 idesc,143196160; setp.ge.u32 pred,t,1;
-    add.u32 tmp,pcol,0; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],pred;
-    add.u32 tmp,pcol,8; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],1;
-    add.u32 tmp,pcol,16; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],1;
-    add.u32 tmp,pcol,24; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [ocol],[tmp],dsB,idesc,[sfa],[sfb],1;
 mad.lo.u32 br,ks,8,sm; add.u32 br,br,169120; tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
     MMA_Q: setp.ge.u32 pred,xit,@NT@; @pred bra MMA_NEXT; mov.u32 t,xit;
     rem.u32 ks,t,4; div.u32 phase,t,4; and.b32 phase,phase,1; mad.lo.u32 br,ks,8,sm; add.u32 br,br,169088;
@@ -703,21 +696,23 @@ cvt.rn.satfinite.e4m3x2.f32 pair0,x125,x124; cvt.rn.satfinite.e4m3x2.f32 pair1,x
     CORRECT: mov.f32 old,0fcb800000; setmaxnreg.dec.sync.aligned.u32 88; and.b32 xx,warp,3; shl.b32 haddr,xx,21; add.u32 haddr,haddr,tbase; mov.u32 t,0;
     CORR_LOOP: and.b32 side,t,1; shr.u32 ev,t,1; and.b32 phase,ev,1; mad.lo.u32 br,side,8,sm; add.u32 br,br,169184; W_STAT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_STAT;
     mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; ld.shared.f32 tile_base,[sp+170240];
-    sub.f32 tmpf,tile_base,old; setp.gt.f32 changed,tmpf,0f42800000; selp.f32 m,tile_base,old,changed;
+    sub.f32 tmpf,tile_base,old; setp.gt.f32 changed,tmpf,0f42800000; add.f32 m,tile_base,0f42800000; selp.f32 m,m,old,changed;
     sub.f32 alpha,old,m; ex2.approx.ftz.f32 alpha,alpha; mov.f32 old,m;
     sub.f32 gain,tile_base,m; max.f32 gain,gain,0fc2fc0000; cvt.rni.s32.f32 delta_sf,gain;
     add.s32 sf,delta_sf,127; mul.lo.u32 sf,sf,0x01010101;
     mad.lo.u32 idx,side,128,head; mad.lo.u32 idx,idx,4,sm; st.shared.u32 [idx+166016],sf; bar.sync 6,128;
     mad.lo.u32 idx,side,128,lane; mad.lo.u32 idx,idx,4,sm; ld.shared.u32 pk32,[idx+166016]; ld.shared.u32 pk33,[idx+166144]; ld.shared.u32 pk34,[idx+166272]; ld.shared.u32 pk35,[idx+166400];
-    mad.lo.u32 sfa,side,4,haddr; add.u32 sfa,sfa,448; tcgen05.st.sync.aligned.32x32b.x4.b32 [sfa],{pk32,pk33,pk34,pk35};
-    setp.ne.u32 pred,t,0; @pred bra B_READY;
-    add.u32 sfb,haddr,464; mov.b32 sf,0x7f7f7f7f; tcgen05.st.sync.aligned.32x32b.x8.b32 [sfb],{sf,sf,sf,sf,sf,sf,sf,sf}; B_READY:
+    mad.lo.u32 sfa,side,128,haddr; tcgen05.st.sync.aligned.32x32b.x4.b32 [sfa],{pk32,pk33,pk34,pk35};
+    add.u32 sfb,sfa,8; mov.b32 sf,0x7f7f7f7f; tcgen05.st.sync.aligned.32x32b.x8.b32 [sfb],{sf,sf,sf,sf,sf,sf,sf,sf};
     tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;
+    and.b32 ks,t,3; mad.lo.u32 idx,ks,32768,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;
+    and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx; mov.u32 yy,0x38;
+    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+32768],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;
     setp.lt.u32 pred,t,1; @pred bra CORR_SKIP;
     .reg .b64 alpha_pair; mov.b64 alpha_pair,{alpha,alpha}; vote.sync.any.pred anychange,changed,0xffffffff; @!anychange bra CORR_SKIP;
     sub.u32 tmp,t,1; rem.u32 yy,tmp,4; mad.lo.u32 br,yy,8,sm; add.u32 br,br,169120; div.u32 tmp,tmp,4; and.b32 tmp,tmp,1; W_PREV: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],tmp; @!ok bra W_PREV; tcgen05.fence::after_thread_sync;
-    add.u32 tmp,haddr,480; tcgen05.ld.sync.aligned.32x32b.x1.b32 {fa},[tmp]; tcgen05.wait::ld.sync.aligned; mul.f32 fa,fa,alpha; tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{fa};
-    mad.lo.u32 ocol,side,0,haddr; add.u32 ocol,ocol,256;
+    add.u32 tmp,haddr,256; tcgen05.ld.sync.aligned.32x32b.x1.b32 {fa},[tmp]; tcgen05.wait::ld.sync.aligned; mul.f32 fa,fa,alpha; tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{fa};
+    mad.lo.u32 ocol,side,0,haddr; add.u32 ocol,ocol,320;
 add.u32 tmp,ocol,0; tcgen05.ld.sync.aligned.32x32b.x64.b32 {x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62, x63},[tmp]; tcgen05.wait::ld.sync.aligned;
 mov.b64 packed0,{x0,x1}; mul.rn.f32x2 packed0,packed0,alpha_pair; mov.b64 {x0,x1},packed0;
 mov.b64 packed0,{x2,x3}; mul.rn.f32x2 packed0,packed0,alpha_pair; mov.b64 {x2,x3},packed0;
@@ -825,8 +820,8 @@ tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;
     add.u32 t,t,1; setp.lt.u32 pred,t,@NT@; @pred bra CORR_LOOP;
     mov.u32 side,0;
     EPI_LOOP: add.u32 br,sm,@LASTBAR@; mov.u32 phase,@LASTPHASE@; W_EPI: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_EPI; tcgen05.fence::after_thread_sync;
-    add.u32 tmp,haddr,480; tcgen05.ld.sync.aligned.32x32b.x1.b32 {den},[tmp]; tcgen05.wait::ld.sync.aligned; max.f32 den,den,0f0da24260; rcp.approx.ftz.f32 nrm,den;
-    mad.lo.u32 ocol,side,0,haddr; add.u32 ocol,ocol,256; mov.u32 row,bi; mad.lo.u32 idx,row,@H@,head; mul.wide.u32 gp,idx,384; add.u64 gp,gp,optr; setp.lt.u32 pred,row,@ROWS@; setp.lt.and.u32 pred,head,@H@,pred;
+    add.u32 tmp,haddr,256; tcgen05.ld.sync.aligned.32x32b.x1.b32 {den},[tmp]; tcgen05.wait::ld.sync.aligned; max.f32 den,den,0f0da24260; rcp.approx.ftz.f32 nrm,den;
+    mad.lo.u32 ocol,side,0,haddr; add.u32 ocol,ocol,320; mov.u32 row,bi; mad.lo.u32 idx,row,@H@,head; mul.wide.u32 gp,idx,384; add.u64 gp,gp,optr; setp.lt.u32 pred,row,@ROWS@; setp.lt.and.u32 pred,head,@H@,pred;
     add.u32 tmp,ocol,0; tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31},[tmp]; tcgen05.wait::ld.sync.aligned;
 mul.f32 x0,x0,nrm; mul.f32 x1,x1,nrm; cvt.rn.bf16x2.f32 pk0,x1,x0; mul.f32 x2,x2,nrm; mul.f32 x3,x3,nrm; cvt.rn.bf16x2.f32 pk1,x3,x2; mul.f32 x4,x4,nrm; mul.f32 x5,x5,nrm; cvt.rn.bf16x2.f32 pk2,x5,x4; mul.f32 x6,x6,nrm; mul.f32 x7,x7,nrm; cvt.rn.bf16x2.f32 pk3,x7,x6; mad.lo.u32 xx,head,24,0; shr.u32 yy,xx,3; and.b32 yy,yy,7; xor.b32 yy,xx,yy; mad.lo.u32 yy,yy,16,sm; @pred st.shared.v4.b32 [yy],{pk0, pk1, pk2, pk3};
 mul.f32 x8,x8,nrm; mul.f32 x9,x9,nrm; cvt.rn.bf16x2.f32 pk4,x9,x8; mul.f32 x10,x10,nrm; mul.f32 x11,x11,nrm; cvt.rn.bf16x2.f32 pk5,x11,x10; mul.f32 x12,x12,nrm; mul.f32 x13,x13,nrm; cvt.rn.bf16x2.f32 pk6,x13,x12; mul.f32 x14,x14,nrm; mul.f32 x15,x15,nrm; cvt.rn.bf16x2.f32 pk7,x15,x14; mad.lo.u32 xx,head,24,1; shr.u32 yy,xx,3; and.b32 yy,yy,7; xor.b32 yy,xx,yy; mad.lo.u32 yy,yy,16,sm; @pred st.shared.v4.b32 [yy],{pk4, pk5, pk6, pk7};

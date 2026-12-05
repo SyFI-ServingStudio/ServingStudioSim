@@ -30,6 +30,7 @@ def quantized_p(score, value, heads):
     row_max = score.amax(-1, keepdim=True)
     row_max = torch.where(row_max.isfinite(), row_max, 0)
     anchor = torch.full_like(row_max, -1e30)
+    block_anchor = torch.full_like(row_max, -(2.0**24))
     numerator = torch.zeros_like(value[:, :1, :]).expand(-1, heads, -1).clone()
     denominator = torch.zeros_like(anchor)
     growth = 0
@@ -50,7 +51,10 @@ def quantized_p(score, value, heads):
             exponent = tile * math.log2(math.e) - tile_exp + 5
             lut = torch.arange(tile.shape[-1], device=tile.device) % 4 < 2
             exponent = torch.where(lut, (exponent * 32).round() / 32, exponent)
-            lift = (tile_exp - row_max * math.log2(math.e) - 5).exp2()
+            advance = peak.isfinite() & (tile_exp > block_anchor + 64)
+            block_anchor = torch.where(advance, tile_exp + 64, block_anchor)
+            scaled_exp = block_anchor + (tile_exp - block_anchor).clamp_min(-126)
+            lift = (scaled_exp - row_max * math.log2(math.e) - 5).exp2()
             lift = torch.where(peak.isfinite(), lift, 0)
         weight = exponent.exp2()
         rounded = quantize_weight(weight, "e4m3")
@@ -288,6 +292,11 @@ def main():
         ),
         default=(*CASES, "staggered"),
     )
+    p.add_argument(
+        "--match-tp8",
+        action="store_true",
+        help="Run the six TP8 trace medians at this head count for a matched geometry comparison",
+    )
     p.add_argument("--limit", type=int)
     p.add_argument("--repeats", type=int, default=7)
     opts = p.parse_args()
@@ -305,7 +314,8 @@ def main():
     failures = []
     with opts.out.open("w", newline="") as f:
         writer = None
-        for rows, end in TARGETS[heads][: opts.limit]:
+        targets = TARGETS[16][2:] if opts.match_tp8 else TARGETS[heads]
+        for rows, end in targets[: opts.limit]:
             args, install = make_cases(rows, end, heads)
             launch = build(args, 16)
             results = {}

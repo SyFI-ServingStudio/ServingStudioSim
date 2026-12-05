@@ -8,7 +8,7 @@ def fl(x):return '0f'+struct.pack('>f',x).hex()
 @dataclass(frozen=True)
 class Cfg:
     rows:int;heads:int;pages:int;width:int
-    bn:int=128;stages:int=4;singleton:int=1;fast:int=5791;emu:int=16;smem:int=180224
+    bn:int=128;stages:int=4;singleton:int=1;fast:int=5791;emu:int=16;smem:int=172032
 
 @lru_cache(2)
 def _template(short):return (Path(__file__).parent/('short.ptx.in' if short else 'full.ptx.in')).read_text()
