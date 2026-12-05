@@ -72,7 +72,7 @@ def workloads(heads, build):
                 draw_activations(args, distribution, seed=32971 + i)
                 args[-1].fill_(float("nan"))
                 fn()
-                stats = qualify(args, "default", distribution)
+                stats = qualify(args, distribution)
                 failed = any(stats[k] for k in ("primary_fail", "secondary_fail", "zeroed_heads"))
                 yield dict(
                     **target,

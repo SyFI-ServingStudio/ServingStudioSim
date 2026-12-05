@@ -260,20 +260,22 @@ def _soft(
             b = gl.load(blocks + row * K + j // P, j < K * P, other=-1)
             valid = (b >= 0) & (b * P + j % P <= pos)
             scores = gl.where(valid[:, None], scores, -float("inf"))
-        new_max = gl.maximum(m, gl.max(scores, 0))
+        tile_max = gl.max(scores, 0)
+        # Eight binary exponent steps of headroom fit in E4M3 (256 < 448).
+        rescale = tile_max > m + 88.722839111673
+        update_output = gl.max(rescale.to(gl.int32), 0) != 0
+        new_max = gl.where(rescale, tile_max, m)
         log2_scale: gl.constexpr = 1.4426950408889634 / 16.0
         alpha = gl.exp2((m - new_max) * log2_scale)
         m = new_max
-        # Shift unnormalized P by eight binary exponents before its E4M3
-        # cast. The same factor in the denominator cancels at normalization.
-        bias = gl.fma(m, -log2_scale, 8.0)
+        bias = m * -log2_scale
         p = gl.exp2(gl.fma(scores, log2_scale, bias[None, :]))
 
         ps.index(i % 2).store(p.to(gl.float8e4nv))
         fence_async_shared()
         pl.exit_scope("softmax: scores to P")
         pl.enter_scope("softmax: correct O")
-        if i > 0:
+        if i > 0 and update_output:
             # Completing PV both releases the K stage and makes O readable.
             mbarrier.wait(free.index((i - 1) % stages), ((i - 1) // stages) & 1)
             oa.store(
