@@ -43,6 +43,7 @@ def _load(
     lookup: gl.constexpr = 0,
     producer: gl.constexpr = 0,
     producers: gl.constexpr = 1,
+    traced_producer: gl.constexpr = 0,
 ):
     if not perpage and producer != 0:
         return
@@ -60,10 +61,10 @@ def _load(
         s = i % stages
         phase = (i // stages) & 1
         # Proton cannot lower two separately instrumented copies of this warp role.
-        if producer == 0:
+        if producer == traced_producer:
             pl.enter_scope("load: wait ring")
         mbarrier.wait(free.index(s), phase ^ 1)
-        if producer == 0:
+        if producer == traced_producer:
             pl.exit_scope("load: wait ring")
             pl.enter_scope("load: remap and TMA")
         bar = ready.index(s)
@@ -99,7 +100,7 @@ def _load(
             block = gl.load(blocks + row * K + j // P, j < K * P, other=-1)
             page = gl.load(table + req * C + block, block >= 0, other=-1)
             tma.async_gather(desc, page * P + j % P, 0, bar, sm)
-        if producer == 0:
+        if producer == traced_producer:
             pl.exit_scope("load: remap and TMA")
 
 
@@ -202,7 +203,8 @@ def _scale_output(values, alpha):
 @gluon.jit
 def _fma2(a, b, c):
     return gl.inline_asm_elementwise(
-        asm="{ .reg .b64 a,b,c,o; mov.b64 a,{$2,$3}; mov.b64 b,{$4,$5}; mov.b64 c,{$6,$7}; fma.rn.f32x2 o,a,b,c; mov.b64 {$0,$1},o; }",
+        asm="{ .reg .b64 a,b,c,o; mov.b64 a,{$2,$3}; mov.b64 b,{$4,$5}; "
+        "mov.b64 c,{$6,$7}; fma.rn.f32x2 o,a,b,c; mov.b64 {$0,$1},o; }",
         constraints="=f,=f,f,f,f,f,f,f",
         args=[a, b, c],
         dtype=gl.float32,
@@ -350,6 +352,7 @@ def _pipeline(
     LOOKUP: gl.constexpr = 0,
     SOFT: gl.constexpr = 0,
     q_row_offset=0,
+    TRACED_PRODUCER: gl.constexpr = 0,
 ):
     row = gl.program_id(0)
     kl: gl.constexpr = DESC.layout
@@ -382,8 +385,52 @@ def _pipeline(
     gl.warp_specialize(
         [
             (_soft, (BLOCK, POS, OUT, H, K, P, B, p, ss, oa, ob, sr, pr, free, oc, ST, SOFT)),
-            (_load, (DESC, BLOCK, TAB, REQ, POS, C, K, P, B, ST, k, ready, free, PP, LOOKUP, 0, 2)),
-            (_load, (DESC, BLOCK, TAB, REQ, POS, C, K, P, B, ST, k, ready, free, PP, LOOKUP, 1, 2)),
+            (
+                _load,
+                (
+                    DESC,
+                    BLOCK,
+                    TAB,
+                    REQ,
+                    POS,
+                    C,
+                    K,
+                    P,
+                    B,
+                    ST,
+                    k,
+                    ready,
+                    free,
+                    PP,
+                    LOOKUP,
+                    0,
+                    2,
+                    TRACED_PRODUCER,
+                ),
+            ),
+            (
+                _load,
+                (
+                    DESC,
+                    BLOCK,
+                    TAB,
+                    REQ,
+                    POS,
+                    C,
+                    K,
+                    P,
+                    B,
+                    ST,
+                    k,
+                    ready,
+                    free,
+                    PP,
+                    LOOKUP,
+                    1,
+                    2,
+                    TRACED_PRODUCER,
+                ),
+            ),
             (
                 _mma,
                 (
@@ -418,7 +465,17 @@ def _pipeline(
 
 
 def make_launch(
-    args, page, *, perpage=False, stages=3, swiz=64, width=64, bn=128, lookup=0, soft=0
+    args,
+    page,
+    *,
+    perpage=False,
+    stages=3,
+    swiz=64,
+    width=64,
+    bn=128,
+    lookup=0,
+    soft=0,
+    traced_producer=0,
 ):
     q, kv, blocks, table, req, pos, out = args
     rows, h, d = q.shape
@@ -446,6 +503,7 @@ def make_launch(
             perpage,
             lookup,
             soft,
+            TRACED_PRODUCER=traced_producer,
             num_warps=4,
             maxnreg=120,
         )

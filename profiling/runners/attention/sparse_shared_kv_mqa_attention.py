@@ -7,14 +7,23 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 
 
-def make_umma_launch(args, page):
+def make_umma_launch(args, page, *, traced_producer=0):
     """Choose the orientation by geometry, not a fitted timing switch."""
     q = args[0]
     if q.shape[1] == 16:
         from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
 
         # Two warps gather disjoint pages. The softmax warpgroup rescales both PV panels together.
-        return make_launch(args, page, perpage=True, width=q.shape[-1], swiz=128, lookup=2, soft=1)
+        return make_launch(
+            args,
+            page,
+            perpage=True,
+            width=q.shape[-1],
+            swiz=128,
+            lookup=2,
+            soft=1,
+            traced_producer=traced_producer,
+        )
     from profiling.runners.attention.sparse_shared_kv_ping import make_launch
 
     return make_launch(args, page, normal=True)

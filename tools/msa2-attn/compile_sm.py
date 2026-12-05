@@ -55,6 +55,7 @@ q_sig = (
 )
 if not (opts.ping or opts.fast):
     const["q_row_offset"] = 0
+    const["TRACED_PRODUCER"] = 0
 sig = dict(
     zip(
         _pipeline.arg_names,
