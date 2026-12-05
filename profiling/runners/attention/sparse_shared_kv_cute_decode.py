@@ -2,7 +2,7 @@
 
 The selected full pages of each row, followed by its single partial causal
 page if present, form a virtual dense paged sequence. Compaction, attention
-and the optional guarded merge are all in the measured launch boundary.
+and the optional split merge are all in the measured launch boundary.
 """
 
 from functools import lru_cache
@@ -118,18 +118,42 @@ def make_launch(args, page, *, splits=None):
     width = b.shape[1]
     if h not in (16, 128) or d != 256 or page != 16 or o.shape[-1] != 192:
         raise ValueError("expected H16/128, QK256 V192, page16")
-    if h == 128 and width == 128 and splits is None and all(t.is_contiguous() for t in args):
-        from .sparse_shared_kv_cute_stream import make_launch as stream_launch
+    if not 1 <= width <= 128:
+        raise ValueError("expected 1..128 selected pages")
+    if splits is None:
+        if h == 128:
+            from .sparse_shared_kv_cute_stream import make_launch as native
+        elif r >= 32 and width >= 64:
+            from .sparse_shared_kv_cute_batched import make_launch as native
+        else:
+            from .sparse_shared_kv_cute_warp import make_launch as native
+        # Prepare any contiguous staging buffers once. Refresh their inputs on
+        # each launch so captured graphs see changes to the selections and KV.
+        prepared = tuple(
+            t if t.is_contiguous() else torch.empty_like(t, memory_format=torch.contiguous_format)
+            for t in args
+        )
+        if h == 128 and width < 128:
+            selected = torch.full((r, 128), -1, device=b.device, dtype=b.dtype)
+            prepared = (*prepared[:2], selected, *prepared[3:])
+        launch = native(prepared, page)
+        copies = [
+            (dst[:, :width] if i == 2 else dst, src)
+            for i, (src, dst) in enumerate(zip(args[:-1], prepared[:-1]))
+            if src is not dst
+        ]
+        if not copies and prepared[-1] is o:
+            return launch
 
-        return stream_launch(args, page)
-    if h == 16 and r <= 4 and width <= 128:
-        from .sparse_shared_kv_cute_warp import make_launch as warp_launch
+        def staged():
+            for dst, src in copies:
+                dst.copy_(src)
+            launch()
+            if prepared[-1] is not o:
+                o.copy_(prepared[-1])
+            return o
 
-        return warp_launch(args, page)
-    if h == 16 and r >= 32 and 64 <= width <= 128:
-        from .sparse_shared_kv_cute_batched import make_launch as swap_launch
-
-        return swap_launch(args, page)
+        return staged()
     if h == 16:
         # The partially populated 2-CTA tile supports H<128 only without split KV.
         splits = 1

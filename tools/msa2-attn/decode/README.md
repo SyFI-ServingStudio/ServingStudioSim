@@ -2,7 +2,7 @@
 
 `split_decode` is a native SM10x backend of `sparse_shared_kv_mqa_attention`. It changes neither the logical arguments nor the indexer/cache-write boundary. Each row gathers *its own* sorted or unsorted logical block IDs, looks up physical pages and masks each token against its row's causal position. An all-padding row returns zeros. The accumulation and normalization use FP32; the PV probabilities are rounded to E4M3, and final output is BF16. Normalized split outputs use BF16 with FP32 log-normalizers. A second kernel merges the splits and is included in the time.
 
-**H16 Gluon replay and H128 CuTe are qualified on B200.** Under the 4 December contribution-scaled criterion both passed the signed fixtures, graph replays and captured workloads. The replay freeze supersedes the prior adaptive H16 measurements. [Qualification results](../../../FINAL.md)
+The registered H16 Gluon implementation uses the single-pass split/merge freeze (`c79ee4b7`). H16 CuTe uses two-page warp MMA or the online TCGen05 kernel according to shape. Both paths preserve multiplicity and causal masking when a partial page occurs more than once. The current acceptance rule uses realistic inputs and structural checks. Cancellation and saturation stress results are reported separately. [Qualification history](../../../FINAL.md)
 
 ## Numerical qualification
 

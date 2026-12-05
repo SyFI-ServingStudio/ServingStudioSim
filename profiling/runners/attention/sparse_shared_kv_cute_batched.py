@@ -13,13 +13,6 @@ TMA descriptor is adapted with permission from m4-explore/x-fa4's frozen
 row128-p159 kernel.py. Inline PTX is expanded by CuTe at compile time;
 there is no external linker, binary, or dependency on a particular worktree.
 
-Fast mode stores 4 * exp(score / 16) into the FP8 PV operand. It records the
-maximum absolute raw score before quantization. An entire row is recomputed
-in-place with the stable method if any raw score has magnitude >= 64 or no
-fully valid page is present. These guards keep all quantized finite probabilities
-within the well-resolved FP8 range and preserve exact singleton behavior.
-Two passes share a single allocation: a warp relinquishes TMEM only after
-all CTA lanes have made the same fallback decision. No safety check runs on host.
 """
 
 import ctypes
@@ -312,136 +305,18 @@ def elect(c, s, producer=True):
     return s[:i] + p + "}\n" + s[j:]
 
 
-def gen(c):
-    s = generate(c)
-    nt = (c.width + 8 * c.splits - 1) // (8 * c.splits)
-    P = 4096 + c.stages * 32768
-    SCR = P + 4096
-    PHYS = SCR + 8192
-    VALID = PHYS + 512
-    STAT = VALID + 512
-    flag = STAT + 128
-    s = s.replace(".reg .b16 pa,pb;", ".reg .f32 dsums<16>,ma; .reg .b16 pa,pb;")
-    s = s.replace(
-        "MD_END: setp.lt.u32",
-        f"MD_END: setp.eq.u32 p,tid,0;add.u32 sp,sm,{flag};@p st.shared.u32 [sp],0; setp.lt.u32",
-    )
-    # With fewer than one full valid page the independent FP32 oracle can return
-    # one token verbatim. A fixed probability scale cannot guarantee that exactness.
-    s = s.replace(
-        "MD_END: setp.eq.u32",
-        f"setp.eq.u32 p,vt,16;vote.sync.ballot.b32 tmp,p,-1;mad.lo.u32 sp,warp,4,sm;add.u32 sp,sp,{flag + 4};setp.eq.u32 p,lane,0;@p st.shared.u32 [sp],tmp; MD_END: setp.eq.u32",
-    )
-    no_full = f"add.u32 sp,sm,{flag + 4};ld.shared.u32 xx,[sp];ld.shared.u32 yy,[sp+4];or.b32 xx,xx,yy;ld.shared.u32 yy,[sp+8];or.b32 xx,xx,yy;ld.shared.u32 yy,[sp+12];or.b32 xx,xx,yy;setp.eq.u32 p,xx,0;setp.eq.and.u32 p,tid,0,p;add.u32 sp,sm,{flag};@p st.shared.u32 [sp],1;"
-    s = s.replace("SOFT:mov.f32 old,", "SOFT:" + no_full + "SOFT_INIT:mov.f32 old,")
-    s = s.replace(
-        "SOFT_INIT:mov.f32 old,",
-        "SOFT_INIT:"
-        + "".join(f"mov.f32 dsums{i},0f00000000;" for i in range(16))
-        + "mov.f32 ma,0f00000000;mov.f32 old,",
-    )
-    i = s.index("tcgen05.wait::ld.sync.aligned;", s.index("SL:")) + len(
-        "tcgen05.wait::ld.sync.aligned;"
-    )
-    j = s.index("SC_DONE:")
-    k = s.index("add.u32 t,t,1;setp.lt.u32 p,t,", j)
-    body = f"""\nshl.b32 xx,split,3;mad.lo.u32 idx,t,{8 * c.splits},xx;shr.u32 xx,tid,4;add.u32 idx,idx,xx;mad.lo.u32 sp,idx,4,sm;add.u32 sp,sp,{VALID};mov.u32 vt,0;setp.lt.u32 p,idx,128;@p ld.shared.u32 vt,[sp];and.b32 xx,tid,15;setp.lt.u32 p,xx,vt;
-"""
-    for h in range(16):
-        body += f"abs.f32 sh,x{h};max.f32 ma,ma,sh;"
-        body += f"fma.rn.f32 x{h},x{h},{fl(1.4426950408889634 / 16)},{fl(2)};ex2.approx.ftz.f32 x{h},x{h};@!p mov.f32 x{h},0f00000000;add.f32 dsums{h},dsums{h},x{h};\n"
-    for h in range(4):
-        body += f"cvt.rn.satfinite.e4m3x2.f32 pa,x{4 * h + 1},x{4 * h}; cvt.rn.satfinite.e4m3x2.f32 pb,x{4 * h + 3},x{4 * h + 2}; mov.b32 pk{h},{{pa,pb}};\n"
-    body += f"""mad.lo.u32 sp,tid,16,sm;add.u32 sp,sp,{SCR};st.shared.v4.b32 [sp],{vec("pk", 4)}; bar.warp.sync -1;
-ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {vec("pk", 4)},[sp];
-mad.lo.u32 br,side,2048,sm;add.u32 br,br,{P};shr.u32 xx,warp,1;shl.b32 xx,xx,10;shr.u32 yy,lane,2;mad.lo.u32 xx,yy,64,xx;and.b32 yy,warp,1;mad.lo.u32 xx,yy,32,xx;and.b32 yy,lane,3;mad.lo.u32 xx,yy,4,xx;
-"""
-    for h in range(4):
-        body += f"add.u32 zz,xx,{(h % 2) * 512 + (h // 2) * 16};shr.u32 yy,zz,3;and.b32 yy,yy,48;xor.b32 yy,yy,zz;add.u32 sp,br,yy;st.shared.b32 [sp],pk{h};\n"
-    body += s[j:k]
-    s = s[:i] + body + s[k:]
-    i = s.index("@p bra SL;") + len("@p bra SL;")
-    j = s.index(f"mov.u32 side,{(nt - 1) & 1};mov.u32 phase,{((nt - 1) // 2) & 1}", i)
-    # Overflow/underflow cannot survive the guard: |raw QK| < 64 => rounded P between .073 and 219.
-    den = f"\nsetp.ge.f32 p,ma,{fl(64)};add.u32 sp,sm,{flag};@p atom.shared.or.b32 tmp,[sp],1;\n"
-    for h in range(16):
-        for d in (1, 2, 4, 8, 16):
-            den += f"shfl.sync.bfly.b32 sh,dsums{h},{d},31,-1;add.f32 dsums{h},dsums{h},sh;"
-        den += f"\nmad.lo.u32 sp,warp,64,sm;add.u32 sp,sp,{SCR + 4 * h};setp.eq.u32 p,lane,0;@p st.shared.f32 [sp],dsums{h};\n"
-    den += f"""bar.sync 1,128;setp.lt.u32 p,tid,16;@!p bra DEN_END;mad.lo.u32 sp,tid,4,sm;add.u32 sp,sp,{SCR};ld.shared.f32 den,[sp];ld.shared.f32 sh,[sp+64];add.f32 den,den,sh;ld.shared.f32 sh,[sp+128];add.f32 den,den,sh;ld.shared.f32 sh,[sp+192];add.f32 den,den,sh;max.f32 den,den,{fl(1.0e-30)};rcp.approx.ftz.f32 den,den;mad.lo.u32 sp,tid,4,sm;add.u32 sp,sp,{STAT};st.shared.f32 [sp],den;DEN_END:bar.sync 1,128;"""
-    return s[:i] + den + s[j:]
-
-
-def first_pass(cfg):
-    s = elect(cfg, gen(cfg))
-    return s[: s.index("END:bar.sync 0;")] + "END:bar.sync 0; }"
-
-
-def safe_pass(cfg):
-    s = elect(cfg, generate(cfg))
-    i = s.index("INIT_END: setp.eq.u32")
-    j = s.index("ALLOC_END:", i)
-    s = s[:i] + "INIT_END: " + s[j:]
-    return s[: s.index("END:bar.sync 0;")] + "END:bar.sync 0; }"
-
-
-@dsl_user_op
-def release(buf, cfg, *, loc=None, ip=None):
-    tbase = 4096 + cfg.stages * 32768 + 4096 + 8192 + 512 + 512 + 256
-    llvm.inline_asm(
-        None,
-        [buf.toint().ir_value()],
-        f"{{ .reg .b32 a,b; add.u32 a,$0,{tbase}; ld.shared.u32 b,[a]; tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned; tcgen05.dealloc.cta_group::1.sync.aligned.b32 b,64; }}",
-        "r",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
 @dsl_user_op
 def body(args, smem, cfg, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [p.toint().ir_value() for p in args] + [smem.toint().ir_value()],
-        safe_pass(cfg),
+        elect(cfg, generate(cfg)),
         "l,l,l,l,l,l,l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
-    )
-
-
-@dsl_user_op
-def fastbody(args, smem, cfg, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [p.toint().ir_value() for p in args] + [smem.toint().ir_value()],
-        first_pass(cfg),
-        "l,l,l,l,l,l,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def guard(smem, cfg, *, loc=None, ip=None):
-    offset = 4096 + cfg.stages * 32768 + 4096 + 8192 + 512 + 512 + 128
-    return cutlass.Int32(
-        llvm.inline_asm(
-            cutlass.Int32.mlir_type,
-            [smem.toint().ir_value()],
-            f"ld.shared.u32 $0,[$1+{offset}];",
-            "=r,r",
-            has_side_effects=True,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -481,11 +356,7 @@ class Swap:
         out: cute.Pointer,
     ):
         buf = cute.arch.get_dyn_smem(cutlass.Uint8, alignment=1024)
-        fastbody((q, desc, blocks, table, req, pos, out), buf, self.cfg)
-        if guard(buf, self.cfg) != 0:
-            body((q, desc, blocks, table, req, pos, out), buf, self.cfg)
-        if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == 4:
-            release(buf, self.cfg)
+        body((q, desc, blocks, table, req, pos, out), buf, self.cfg)
 
 
 def make_launch(args, page, *, stages=4):

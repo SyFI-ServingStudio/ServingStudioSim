@@ -1261,10 +1261,6 @@ def make_launch(args, page=16):
     """Return a zero-allocation closure with all descriptors and workspace preallocated."""
     q, kv, blk, tab, req, pos, out = args
     rows, h, dim = q.shape
-    if h == 16:
-        from .sparse_shared_kv_gluon_h16 import make_launch as make_h16_launch
-
-        return make_h16_launch(args, page)
     width = blk.shape[1]
     if page != 16 or dim != 256 or out.shape[-1] != 192 or not (0 < width <= 128):
         raise ValueError("expected 1..128 selected 16-token FP8 pages, D=256, DV=192")

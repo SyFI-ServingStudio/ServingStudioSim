@@ -124,6 +124,11 @@ def probability_model(name, build, args):
         plan = Schedule(tile, splits, threshold=4.0, head_group=group)
         if compensated:
             plan = replace(plan, fixed=True, shift=-1.0, encoding="gluon-pair")
+    elif name == "cute_paged_decode" and heads == 16:
+        if rows >= 32 and width >= 64:
+            plan = Schedule(threshold=4.0, shift=3.0)
+        else:
+            plan = Schedule(tile=32, splits=math.ceil(width / 2))
     elif name == "cute_paged_decode":
         from profiling.runners.attention.sparse_shared_kv_cute_stream import geometry, tail_geometry
 
