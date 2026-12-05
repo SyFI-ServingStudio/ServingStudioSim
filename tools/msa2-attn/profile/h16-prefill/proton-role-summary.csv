@@ -1,0 +1,21 @@
+implementation,scope,warp_intervals,median_us,mean_us
+handoff,softmax: wait S,256,0.163,0.305
+handoff,softmax: mask max exp2 sum,256,1.1255,1.1263
+handoff,softmax: correct O,256,0.084,0.0841
+handoff,epilogue: normalize and store,16,0.645,0.6825
+handoff,load: wait ring,64,0.6895,0.5995
+handoff,load: remap and TMA,64,0.715,0.7501
+handoff,mma: wait K,64,0.114,0.2801
+handoff,mma: QK issue,64,0.202,0.2007
+handoff,mma: wait P,64,0.697,0.7162
+handoff,mma: PV issue,64,0.215,0.2119
+current,softmax: wait S,256,0.154,0.2895
+current,softmax: scores to P,256,0.92,0.9046
+current,softmax: correct O,256,0.076,0.0787
+current,epilogue: normalize and store,16,0.5215,0.5212
+current,load: wait ring,64,0.4115,0.366
+current,load: remap and TMA,64,0.7895,0.799
+current,mma: wait K,64,0.1445,0.3223
+current,mma: QK issue,64,0.195,0.196
+current,mma: wait P,64,0.555,0.521
+current,mma: PV issue,64,0.176,0.1771

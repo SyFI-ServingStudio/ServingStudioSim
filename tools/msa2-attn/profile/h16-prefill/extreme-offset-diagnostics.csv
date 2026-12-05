@@ -1,0 +1,13 @@
+environment,torch,triton,implementation,relative_to_default_fp32,relative_to_ordered_fp32,relative_to_centered_fp64
+host,2.10.0+cu128,3.6.0,torch,0.0,0.0,0.145228
+host,2.10.0+cu128,3.6.0,sequential,0.0,0.0,0.145228
+host,2.10.0+cu128,3.6.0,centered,0.144794,0.144794,0.0
+host,2.10.0+cu128,3.6.0,production,0.149363,0.149363,0.127881
+host,2.10.0+cu128,3.6.0,ordered,0.00067,0.00067,0.145228
+host,2.10.0+cu128,3.6.0,qcompact,0.00067,0.00067,0.145228
+image,2.14.0+cu130,3.8.0,torch,0.0,0.152817,0.041921
+image,2.14.0+cu130,3.8.0,sequential,0.152905,0.0,0.145228
+image,2.14.0+cu130,3.8.0,centered,0.041869,0.144794,0.0
+image,2.14.0+cu130,3.8.0,production,0.136127,0.149363,0.127881
+image,2.14.0+cu130,3.8.0,ordered,0.152905,0.00067,0.145228
+image,2.14.0+cu130,3.8.0,qcompact,0.152905,0.00067,0.145228

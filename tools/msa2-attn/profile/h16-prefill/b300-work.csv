@@ -1,0 +1,6 @@
+backend,file,specs,file_sha256
+triton,tmp/latest-b300-triton.json,621,3d6dcbe5c2c8e20f459ded86647c99610c9acfa838464cbcdc356f50e4bf5c08
+trtllm_selected_pages,tmp/b300-prefill-trtllm.json,621,30d567ebd05c87fc019cac1dd0836bac9aec1e110072ac1ab4369f2d24b7abde
+sm100_paged_umma,tmp/b300-prefill-umma.json,621,c296260f53ed4347bc2989b8b6e48cc644292a24c0fc56a0e313208f5e6a4576
+fa4_paged_prefill,tmp/fa4-b300.json,306,d4553d5e9ac428ae650b22de35490dc1351a7582d80a0887ed1d8e574d8936d2
+workload holdouts,tmp/b300-prefill-workload-holdouts.json,210,12842b80ff87613e559bdeb4d76eeb8983c65c25212df45878a99cfa945b32b0
