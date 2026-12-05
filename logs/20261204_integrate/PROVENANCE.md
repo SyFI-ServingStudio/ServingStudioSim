@@ -34,3 +34,5 @@
 融合与分解 MoE 的 [55 点原始对照](mega-moe-comparison.csv) 随分支保存。集成测得的 1,287 个 TileLang 稀疏注意力行覆盖 H16/H128 prefill 和宽度 1、9 的 decode。所有行均按计时与 run key 核对。[逐类核对](integration-measurements.csv) · [并行 lane 与 MegaMoE 的 420 行核对](source-audit.json)
 
 融合 indexer 的 `cooperative_grid` 和 `split_context` 各有 270 个 B200 键，含各 30 个验证点。原始数据提交为 `0ccee48c`，集成数据提交为 `03c37ebb`。模拟器保留分解路径，在相同 decode 形状下比较三种候选。[逐形状实测与精度报告](../../tools/m4-indexer/FINAL.md) · [语义合并报告](merges/m4-indexer-0ccee48c.json)
+
+最终采用 FA4 final-anchor panel8，源码提交为 `5082c403`。H128 的全部 306 行来自 registrar 的 `a6ebe5b1`。集成端重新测量 315 个 H16 点，12 份源码再次逐文件核对。H16 和 H128 的集成数据提交分别为 `b8ac95df` 和 `b9784b55`。两组均以对应的 warp-exp 历史测量为祖先进行核对。[H16 源码摘要](fa4-h16-panel-source.sha256) · [H16 合并](merges/fa4-h16-5082c403.json) · [H128 合并](merges/m4-attn-a6ebe5b1.json)

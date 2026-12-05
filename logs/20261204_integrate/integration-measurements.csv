@@ -6,4 +6,4 @@ db-checked,single_gemm,deepgemm,136,136
 db-checked,single_gemm,torch_linear_vllm,204,204
 db-checked,elementwise,triton_vllm,16,16
 db-attention,sparse_shared_kv_mqa_attention,tilelang,1287,1287
-db-fa4-9964e792,sparse_shared_kv_mqa_attention,fa4_paged_prefill,315,315
+db-fa4-5082c403,sparse_shared_kv_mqa_attention,fa4_paged_prefill,315,315
