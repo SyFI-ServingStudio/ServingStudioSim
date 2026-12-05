@@ -943,8 +943,9 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
-            IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => bail!("use the CP prefill architecture in the PD prefill pool"),
-            sel @ (IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
+            IterArchSel::MinimaxM4Pp { .. } => bail!("use the PP stage pool"),
+            sel @ (IterArchSel::MinimaxM4CpPrefillEpMoe { .. }
+                | IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
                 | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
                 | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }) => {
                 ensure_chunked_prefill_worker("M4 target", &g.worker)?;

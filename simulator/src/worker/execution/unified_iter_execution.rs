@@ -16,11 +16,14 @@ use crate::worker::types::IterBatchPlan;
 pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
     model: Arc<M>,
     cost: CostBuffers,
+    observed_chunks: std::cell::RefCell<Vec<(u32, u32)>>,
+    observations: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
     pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
-        Self { model, cost }
+        Self { model, cost, observed_chunks: Default::default(), observations: std::env::var_os("M4_CHUNK_OBSERVATIONS")
+            .map(|path| std::io::BufWriter::new(std::fs::File::create(path).expect("chunk log"))) }
     }
 
     fn build_input<K: IterWorkerKv + PrefixKv>(
@@ -31,6 +34,7 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         out: &mut UnifiedArchInput,
     ) {
         let num_partitions = kv_store.num_partitions();
+        self.observed_chunks.borrow_mut().clear();
         out.cp_prefix_broadcast_tokens.clear();
         let broadcast = self.model.broadcasts_prefill_prefix();
         out.groups
@@ -43,6 +47,7 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
             kv_store.visit_prefill_admits(partition, |request| {
                 let resolved_prefill = kv_store.resolved_prefill_context(request);
                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
+                if self.observations.is_some() { self.observed_chunks.borrow_mut().push((request.0,chunk_tokens)); }
                 if broadcast
                     && prefix_tokens > 0
                     && prefix_tokens == resolved_prefill.resident_prefix_tokens()
@@ -81,8 +86,14 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         iteration: u64,
         now: Time,
     ) -> Time {
-        self.cost
-            .run_iter(self.model.as_ref(), input, iteration, now)
+        let elapsed = self.cost.run_iter(self.model.as_ref(), input, iteration, now);
+        if let Some(out) = &mut self.observations {
+            use std::io::Write;
+            for &(request, rows) in self.observed_chunks.get_mut().iter() {
+                writeln!(out, "{iteration},{request},{rows}").expect("record chunk");
+            }
+        }
+        elapsed
     }
 }
 

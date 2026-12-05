@@ -572,6 +572,7 @@ mod tests {
             request.definition.session = SessionInput::Session {
                 session_id,
                 session_start_time: Time::ZERO,
+                prefix_source: None,
                 declared_prefix_tokens: 0,
             };
             request
@@ -614,6 +615,7 @@ mod tests {
         SessionInput::Session {
             session_id,
             session_start_time: Time::ZERO,
+            prefix_source: None,
             declared_prefix_tokens,
         }
     }

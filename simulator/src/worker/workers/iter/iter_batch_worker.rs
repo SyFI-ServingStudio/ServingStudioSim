@@ -352,11 +352,13 @@ mod tests {
         {
             let mut requests = store.borrow_mut();
             requests[RequestId(0)].request.definition.session = SessionInput::Session {
+                prefix_source: None,
                 session_id: 10,
                 session_start_time: Time::from_ms_u64(10),
                 declared_prefix_tokens: 0,
             };
             requests[RequestId(1)].request.definition.session = SessionInput::Session {
+                prefix_source: None,
                 session_id: 1,
                 session_start_time: Time::from_ms_u64(1),
                 declared_prefix_tokens: 0,
@@ -410,6 +412,7 @@ mod tests {
             let mut requests = store.borrow_mut();
             for request in [RequestId(0), RequestId(1)] {
                 requests[request].request.definition.session = SessionInput::Session {
+                    prefix_source: None,
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
@@ -470,6 +473,7 @@ mod tests {
             let mut requests = store.borrow_mut();
             for request in [RequestId(0), RequestId(1)] {
                 requests[request].request.definition.session = SessionInput::Session {
+                    prefix_source: None,
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
@@ -1438,6 +1442,7 @@ mod tests {
                 let mut requests = store.borrow_mut();
                 for request in [RequestId(0), RequestId(1)] {
                     requests[request].request.definition.session = SessionInput::Session {
+                        prefix_source: None,
                         session_id: 7,
                         session_start_time: Time::ZERO,
                         declared_prefix_tokens: 100,
@@ -1544,6 +1549,7 @@ mod tests {
         let mut store = store.borrow_mut();
         let request = &mut store[RequestId(id)].request;
         request.definition.session = SessionInput::Session {
+            prefix_source: None,
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: declared,

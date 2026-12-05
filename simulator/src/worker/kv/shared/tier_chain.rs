@@ -1285,6 +1285,31 @@ impl TierChain {
         resident: u64,
         now: Time,
     ) -> TierRead {
+        self.read_from(session_id, hit, resident, now, false)
+    }
+
+    /// [`Self::read`] of another session's context for a cross-stream shared
+    /// prefix: a copy, so the entry stays whole whatever the tier's writes
+    /// (only its recency is refreshed) and no faster tier is written, as the
+    /// copy lands under the reader's own session.
+    pub(crate) fn read_shared(
+        &mut self,
+        session_id: u32,
+        hit: TierHit,
+        resident: u64,
+        now: Time,
+    ) -> TierRead {
+        self.read_from(session_id, hit, resident, now, true)
+    }
+
+    fn read_from(
+        &mut self,
+        session_id: u32,
+        hit: TierHit,
+        resident: u64,
+        now: Time,
+        shared: bool,
+    ) -> TierRead {
         let state_tokens = self.state_tokens;
         let earlier = self.read_states(session_id, hit);
         let units = self.read_units(session_id, hit, resident);
@@ -1319,7 +1344,9 @@ impl TierChain {
         tier.counters.loaded_states += 1 + earlier.len() as u64;
         tier.touch(session_id);
         let entry_tokens = tier.entries[&session_id].tokens();
-        if tier.spec.writes == TierWrites::EvictionsExclusive {
+        if shared {
+            // Cross-stream readers borrow the source entry.
+        } else if tier.spec.writes == TierWrites::EvictionsExclusive {
             let entry = tier
                 .remove(session_id, state_tokens)
                 .expect("a hit has an entry");
@@ -1351,7 +1378,7 @@ impl TierChain {
             Some(ready),
         );
         for faster in 0..hit.tier {
-            if self.tiers[faster].spec.writes == TierWrites::EveryContext {
+            if !shared && self.tiers[faster].spec.writes == TierWrites::EveryContext {
                 // The copy is a prefix of the session's latest context, as is
                 // the faster tier's own entry: the latest states of both stay.
                 let kept = self.earlier_for(

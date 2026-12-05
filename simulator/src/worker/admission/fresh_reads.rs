@@ -116,9 +116,14 @@ impl FreshReads {
         policy_context: &mut P::Context,
         kv_store: &K,
         queues: QueueAccess,
+        now: Time,
+        requests: &crate::common::SharedRequests,
     ) -> Option<(FreshSource, AdmissionCandidate)> {
-        if queues.takes_pending() {
-            if let Some(landed) = self.landed[usize::from(partition)].front() {
+        if let Some(landed) = self.landed[usize::from(partition)].front() {
+            // Reads leave the pending policy while in flight. Once overdue they
+            // must also be visible to SRPT's overdue-only pass, otherwise a
+            // continuously nonempty overdue queue can strand a completed read.
+            if queues.takes_pending() || policy.is_overdue(requests.borrow()[landed.candidate.request_id].request.core.arrival_time, now) {
                 return Some((FreshSource::Landed, landed.candidate));
             }
         }
@@ -166,6 +171,7 @@ impl FreshReads {
         policy.restore_set_aside(policy_context);
         for (source, candidate) in passed_over.into_iter().rev() {
             let queued = match source {
+                FreshSource::Landed if policy.has_bound() => Queued::Overdue { hit: false },
                 FreshSource::Landed => Queued::Pending,
                 FreshSource::Queued(queued) => queued,
             };

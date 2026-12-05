@@ -182,6 +182,7 @@ mod tests {
     fn completed_cp_sessions_retain_one_owner_copy() {
         use crate::worker::iter_worker::IterWorker;
         let session = |session_id, declared_prefix_tokens| SessionInput::Session {
+            prefix_source: None,
             session_id,
             declared_prefix_tokens,
             session_start_time: Time::ZERO,
@@ -259,6 +260,7 @@ mod tests {
             session_id: 7,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: 100,
+            prefix_source: None,
         };
         let mut worker = build_pd_prefill_worker(
             WorkerId(0),
@@ -344,6 +346,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: 100,
+                    prefix_source: None,
                 };
             }
         }

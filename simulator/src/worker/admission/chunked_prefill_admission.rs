@@ -743,7 +743,7 @@ where
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
             let Some((source, candidate)) =
                 self.reads
-                    .peek(partition, policy, policy_context, kv_store, gate.queues)
+                    .peek(partition, policy, policy_context, kv_store, gate.queues, now, &context.requests)
             else {
                 break;
             };

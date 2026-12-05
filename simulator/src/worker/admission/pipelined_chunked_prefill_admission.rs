@@ -469,7 +469,7 @@ where
         while remaining_budget > 0 {
             let Some((source, candidate)) =
                 self.reads
-                    .peek(PARTITION, policy, policy_context, kv_store, gate.queues)
+                    .peek(PARTITION, policy, policy_context, kv_store, gate.queues, now, &context.requests)
             else {
                 break;
             };

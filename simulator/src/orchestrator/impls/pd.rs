@@ -289,6 +289,7 @@ mod tests {
         let session = |prefix| crate::common::SessionInput::Session {
             session_id: 1,
             session_start_time: Time::ZERO,
+            prefix_source: None,
             declared_prefix_tokens: prefix,
         };
         let mut cold = text_request(RequestId(0), 2, 2, Time::ZERO);

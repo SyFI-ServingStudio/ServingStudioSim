@@ -75,56 +75,52 @@ impl Deployment for PpDeployment {
             bridge.with_backend_overrides(STAGE_POOL_TAG, cfg.backends.get(STAGE_POOL_TAG));
 
         match &g.arch {
-            sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
-                let pipeline = arch_build::ergo_vllm_mxfp4_pp(sel, &gpu_name, MODEL_NAME, bridge)?;
-                let layout = PipelineLayout {
-                    depth: pipeline.pp_size(),
-                    activation_bytes_per_token: pipeline.activation_bytes_per_token(),
-                    tier_bytes: tier_bytes(
-                        pipeline
-                            .stage_kv_cache_layouts()
-                            .map(TierBytes::of_layout)
-                            .collect(),
-                        &pipeline.pipeline_kv_shares().unique,
-                        &worker_config,
-                    )?,
-                };
-                let kv_cache_layout = pipeline.pipeline_kv_cache_layout();
-                let kv_shares = pipeline.pipeline_kv_shares();
-                let head_model = Arc::clone(&pipeline.stages()[0]);
-                let head_store = std::rc::Rc::clone(&store);
-                let head_log_dir = log_dir.clone();
-                let head_gpu = gpu_name.clone();
-                let head_config = worker_config.clone();
-                Ok(assemble_pp_flow(
+            sel @ IterArchSel::MinimaxM4Pp {
+                max_batch_tokens, ..
+            } => {
+                ensure!(
+                    worker_config.external_decode,
+                    "MiniMax-M4 PP requires external_decode for prefill-only operation"
+                );
+                ensure!(
+                    worker_config.max_batch_tokens.unwrap_or(0) <= *max_batch_tokens,
+                    "PP worker budget exceeds the MiniMax-M4 arch budget"
+                );
+                let pipeline = arch_build::minimax_m4_pp(sel, &gpu_name, MODEL_NAME, bridge)?;
+                assemble_local_pipeline(
                     pipeline.stages(),
+                    pipeline.activation_bytes_per_token(),
+                    pipeline.pipeline_kv_cache_layout(),
+                    pipeline.pipeline_kv_shares(),
+                    worker_config
+                        .max_batch_tokens
+                        .filter(|_| pipeline.stages().len() > 1)
+                        .map(|rows| u64::from(rows) * pipeline.activation_bytes_per_token()),
                     store,
                     worker_config,
                     log_dir,
-                    gpu_name.clone(),
-                    PpStagePoolConfig {
-                        replicas: g.replicas,
-                        depth: layout.depth,
-                        placement,
-                    },
-                    build_activation_cost(&gpu_name, bridge)?,
-                    move |id, cluster| {
-                        build_pipeline_head_worker(
-                            id,
-                            STAGE_POOL_TAG,
-                            Arc::clone(&head_model),
-                            layout,
-                            &kv_cache_layout,
-                            &kv_shares,
-                            std::rc::Rc::clone(&head_store),
-                            head_config.clone(),
-                            head_log_dir.clone(),
-                            PP_STAGE_POOL,
-                            &head_gpu,
-                            std::rc::Rc::clone(cluster),
-                        )
-                    },
-                ))
+                    gpu_name,
+                    g.replicas,
+                    placement,
+                    bridge,
+                )
+            }
+            sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
+                let pipeline = arch_build::ergo_vllm_mxfp4_pp(sel, &gpu_name, MODEL_NAME, bridge)?;
+                assemble_local_pipeline(
+                    pipeline.stages(),
+                    pipeline.activation_bytes_per_token(),
+                    pipeline.pipeline_kv_cache_layout(),
+                    pipeline.pipeline_kv_shares(),
+                    None,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    g.replicas,
+                    placement,
+                    bridge,
+                )
             }
             IterArchSel::Glm52VllmNvfp4PpDsaMoe {
                 pp_size,
@@ -177,7 +173,7 @@ impl Deployment for PpDeployment {
                         depth: layout.depth,
                         placement,
                     },
-                    build_activation_cost(&gpu_name, bridge)?,
+                    build_activation_cost(&gpu_name, None, bridge)?,
                     move |id, cluster| {
                         build_pipeline_head_worker(
                             id,
@@ -264,7 +260,7 @@ impl Deployment for PpDeployment {
                         depth: layout.depth,
                         placement,
                     },
-                    build_activation_cost(&gpu_name, bridge)?,
+                    build_activation_cost(&gpu_name, None, bridge)?,
                     move |id, cluster| {
                         build_pipeline_head_worker(
                             id,
@@ -367,7 +363,7 @@ impl Deployment for PpDeployment {
                         depth: layout.depth,
                         placement,
                     },
-                    build_activation_cost(&gpu_name, bridge)?,
+                    build_activation_cost(&gpu_name, None, bridge)?,
                     move |id, cluster| {
                         build_pipeline_head_worker_with_back(
                             id,
@@ -390,6 +386,63 @@ impl Deployment for PpDeployment {
             other => bail!("pp: arch {other:?} has no pipeline-parallel stage model"),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_local_pipeline<M: IterwiseUnifiedModel>(
+    stages: &[Arc<M>],
+    activation_bytes_per_token: u64,
+    kv_layout: KvCacheLayout,
+    shares: crate::arch::kv_layout::PipelineKvShares,
+    max_bytes: Option<u64>,
+    store: SharedRequests,
+    config: WorkerConfig,
+    log_dir: Option<PathBuf>,
+    gpu: String,
+    replicas: u16,
+    placement: PpPlacement,
+    bridge: &PerfApiBridge,
+) -> anyhow::Result<Box<dyn Flow>> {
+    let layout = PipelineLayout {
+        depth: stages.len() as u16,
+        activation_bytes_per_token,
+        tier_bytes: tier_bytes(
+            shares.stages.iter().map(TierBytes::of_layout).collect(),
+            &shares.unique,
+            &config,
+        )?,
+    };
+    let pool = PpStagePoolConfig {
+        replicas,
+        depth: layout.depth,
+        placement,
+    };
+    let cost = build_activation_cost(&gpu, max_bytes, bridge)?;
+    Ok(assemble_pp_flow(
+        stages,
+        store.clone(),
+        config.clone(),
+        log_dir.clone(),
+        gpu.clone(),
+        pool,
+        cost,
+        move |id, cluster| {
+            build_pipeline_head_worker(
+                id,
+                STAGE_POOL_TAG,
+                stages[0].clone(),
+                layout,
+                &kv_layout,
+                &shares,
+                store.clone(),
+                config.clone(),
+                log_dir.clone(),
+                PP_STAGE_POOL,
+                &gpu,
+                cluster.clone(),
+            )
+        },
+    ))
 }
 
 /// What each GPU stores in and reads from a host tier, from every stage's
@@ -480,13 +533,18 @@ fn worker_config(
 
 /// Stages of one pipeline share an NVLink domain, so activations move on the
 /// profiled `p2p_intra` curve.
-fn build_activation_cost(gpu_name: &str, bridge: &PerfApiBridge) -> anyhow::Result<CostSource> {
+fn build_activation_cost(
+    gpu_name: &str,
+    max_message_bytes: Option<u64>,
+    bridge: &PerfApiBridge,
+) -> anyhow::Result<CostSource> {
     let kernel = P2pIntraKernel::build(
         "pp_activation_transfer".to_string(),
         P2pIntraKernelConfig {
             backends: vec!["nccl"],
             gpu_name: gpu_name.to_string(),
             fabric: Fabric::Nvlink,
+            max_message_bytes,
         },
         bridge,
     )

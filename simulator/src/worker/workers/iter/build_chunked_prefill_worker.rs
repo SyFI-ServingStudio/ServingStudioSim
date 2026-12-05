@@ -30,7 +30,7 @@ use crate::worker::types::WorkerConfig;
 
 use super::iter_batch_worker::{ChunkedPrefillWorker, IterBatchWorker};
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
+    kv_cache_store_with_retained_scale, prefill_chunk_end_quantum, prepare_iter_build_essentials,
     resolve_kv_accounting, with_host_tiers,
 };
 
@@ -77,13 +77,17 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         &kv_accounting,
         num_partitions,
     );
-    let kv_store = kv_cache_store(
+    let retained_scale = if model.broadcasts_prefill_prefix() {
+        crate::worker::kv::RetainedScale::one_of(model.num_attn_shards())
+    } else { crate::worker::kv::RetainedScale::ONE };
+    let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
         num_partitions,
         model.num_attn_shards(),
         &config,
         essentials.sampler,
         prefix_cache_logger,
+        retained_scale,
     );
     let kv_store = with_host_tiers(
         kv_store,

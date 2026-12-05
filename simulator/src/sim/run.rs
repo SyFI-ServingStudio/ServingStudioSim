@@ -767,6 +767,7 @@ mod tests {
                 session_id: 7,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 100,
+                prefix_source: None,
             };
             request.core.slo = SloContract {
                 ttft_slo: Some(Time::from_ms(300.0)),
