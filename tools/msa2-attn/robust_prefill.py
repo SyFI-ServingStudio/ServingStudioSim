@@ -124,6 +124,20 @@ def qualify(args, case):
         assert growth == changed_rows * q.shape[1] * (15 if case == "rms_growth" else 1)
     if case == "staggered":
         assert growth == len(q) * (q.shape[1] // 16) * 15
+    if case.startswith("gain_"):
+        rows, heads = q.shape[:2]
+        changed = {
+            "gain_zero": 0,
+            "gain_one": 1,
+            "gain_ten_pct": (rows + 9) // 10,
+            "gain_all": rows,
+        }
+        expected = (
+            rows * (heads + 14 * (heads // 16))
+            if case == "gain_staggered"
+            else heads * changed[case]
+        )
+        assert growth == expected
     return totals
 
 
@@ -161,7 +175,32 @@ def make_cases(rows, context, heads):
         elif case != "normal":
             # Controlled workloads keep physical addresses fixed across cases.
             stripe = torch.arange(tab.shape[1], device=q.device) % 16
-            if case == "staggered":
+            if case.startswith("gain_"):
+                # Center each vector on zero. Applying gamma=1.25 to a vector
+                # of unit RMS makes both signs exactly representable in E4M3.
+                channel = torch.arange(256, device=q.device)
+                base = 1.25 * (1 - 2 * (channel % 2))
+                if case == "gain_staggered":
+                    group = torch.arange(16, device=q.device)[:, None]
+                    signs = base * torch.where(channel // 16 == group, -1.0, 1.0)
+                    q.copy_(signs[torch.arange(heads, device=q.device) % 16])
+                    signs[0] = -base
+                    keys = signs[stripe]
+                else:
+                    q.copy_(1.25 * (1 - 2 * ((channel // 2) % 2)))
+                    if case == "gain_one":
+                        q[rows // 2].copy_(base)
+                    elif case == "gain_ten_pct":
+                        q[::10].copy_(base)
+                    elif case == "gain_all":
+                        q.copy_(base)
+                    elif case != "gain_zero":
+                        raise ValueError(case)
+                    keys = torch.where(stripe[:, None] < 8, -base, base)
+                kv.view(torch.uint8).view(-1, 16, 256)[tab[0].long()] = keys.to(kv.dtype).view(
+                    torch.uint8
+                )[:, None, :]
+            elif case == "staggered":
                 # Sixteen orthogonal unit-RMS sign vectors. Every warp sees a
                 # fresh head cross the rescale threshold on each later tile.
                 indices = torch.arange(256, device=q.device)
@@ -236,7 +275,18 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("--module", help="Alternate FA4 package for independent comparison")
     p.add_argument(
-        "--cases", nargs="+", choices=(*CASES, "staggered"), default=(*CASES, "staggered")
+        "--cases",
+        nargs="+",
+        choices=(
+            *CASES,
+            "staggered",
+            "gain_zero",
+            "gain_one",
+            "gain_ten_pct",
+            "gain_all",
+            "gain_staggered",
+        ),
+        default=(*CASES, "staggered"),
     )
     p.add_argument("--limit", type=int)
     p.add_argument("--repeats", type=int, default=7)

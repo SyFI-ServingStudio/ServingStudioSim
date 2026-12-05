@@ -41,6 +41,14 @@ def structural(heads, build):
         ("cancellation", check_small_score_cancellation, (9, heads)),
         ("unit_normal", check_unit_normal, (36, heads)),
     ]
+    # Keep the decode fixtures' page geometry. Prefill uses contribution and
+    # conditioned-L2 errors on O(1) logits and imposes no bitwise value gate.
+    options = {
+        check: dict(late_query=1.0, late_key=1.125, exact_singletons=False),
+        check_signed: dict(near_unit=True, exact_singletons=False),
+        check_tile_cancellation: dict(exact_unit=False),
+        check_unit_normal: dict(scales=(1, 1.125)),
+    }
     for family, fn, fixed in families:
 
         def assess(case, actual, expected, **kwargs):
@@ -56,7 +64,7 @@ def structural(heads, build):
                 )
             )
 
-        fn(*fixed, build, assess=assess)
+        fn(*fixed, build, assess=assess, **options.get(fn, {}))
     return records
 
 
