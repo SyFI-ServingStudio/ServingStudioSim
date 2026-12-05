@@ -266,6 +266,26 @@ reconcile exactly with the safetensors header (176,943,899,520 body,
 `qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json` (286) maps
 `draft_tokens = 1`, which compiles no recurrent MTP pass.
 
+MiniMax-M4 (`MiniMaxM4ForCausalLM`, from the tech report; no checkpoint) is one
+first dense layer, three more dense layers and 64 MegaMoE layers, all on MSA2
+(`attention/msa2.py`: one shared FP8 K/V vector, top-128 pages of 16 tokens with
+the current page forced in, FP4 indexer over 4:1 pooled keys), with its dense
+DSpark proposer (`models/dspark.py`) as staged stacks. MSA2 needs per-request
+geometry, so every M4 arch logs `decode_kv_lens`; a speculative arch run at
+`draft_tokens: 0` is labelled as a plain causal LM. The pooling row is split by
+phase (`index_pool.prefill` / `.decode`) because the simulator prices the
+prefill and decode compressors in separate leaves. Under `moe_path: mega_moe`
+the routed leaf also runs the shared expert, so `floors.py` takes the shared
+rows' work from that leaf's R5 too (`_MEGA_MOE_SHARED_ARCHS`), instead of
+counting it twice. Maps: `minimax_m4_{tp,dp,owner}_attn_ep_moe_dspark.json` (k8,
+draft locations included) and `..._target.json` (k0) per attention layout,
+`minimax_m4_owner_attn_ep_moe_target_pd.json` and
+`minimax_m4_cp_prefill_ep_moe_pd.json` for the PD pair, and `minimax_m4_pp.json`
+for the PP stages. Where the simulator charges the faster of two leaves per step
+(TP's fused AG/RS GEMMs, the fused decode indexer), the rows sit at the
+unfused leaf, so the per-kernel view of a step that ran the fused one shows the
+work beside it; worker and pool totals are unaffected.
+
 ## Modality-agnostic workload
 
 `Workload` is **not** a fixed causal-LM struct. The weight/FFN/param side needs only the

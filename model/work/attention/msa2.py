@@ -69,6 +69,7 @@ class MSA2(PooledTopkGeometry):
         appends = 0
         # FP4 index vector plus one scale byte per 32 elements.
         index_bytes = self.index_dim // 2 + (self.index_dim + 31) // 32
+        tokens = {phase: phase_wl.matmul_tokens for phase, phase_wl in wl.attention_phases()}
         for phase, (scores, pairs, index_reads, kv_reads, completed) in phase_work:
             suffix = f".{phase}" if phase else ""
             rows.extend(
@@ -85,14 +86,15 @@ class MSA2(PooledTopkGeometry):
                         bytes=kv_reads * self.qk_dim,
                         compute_dtype="fp8",
                     ),
+                    # The learned-query dot and weighted-vector sum in eq. 4 each
+                    # cost 2d per input key, scored and accumulated online as each
+                    # of the phase's keys arrives.
+                    AttentionSemantic("index_pool" + suffix, flops=4 * self.index_dim * tokens[phase]),
                 ]
             )
             appends += completed
-        # The learned-query dot and weighted-vector sum in eq. 4 each cost
-        # 2d per input key. Score and accumulate online as each key arrives.
         rows.extend(
             [
-                AttentionSemantic("index_pool", flops=4 * self.index_dim * wl.matmul_tokens),
                 AttentionSemantic(
                     "kv_cache_append", bucket="embedding", bytes=self.qk_dim * wl.matmul_tokens
                 ),
