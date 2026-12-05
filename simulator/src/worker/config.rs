@@ -1476,10 +1476,6 @@ pub enum IterWorkerSel {
     },
     /// PD decode half: admits already-prefilled requests straight into decode.
     PdDecode {
-        /// GPU whose measured inter-node NCCL curve prices the NIC link. By
-        /// default the deployment looks up the receiver GPU's own measurements.
-        #[serde(default)]
-        kv_transfer_profile_gpu: Option<String>,
         /// Route a request directly to this pool when its uncached append fits this many rows.
         /// Enables opportunistic retention of completed sessions on their decode owners.
         #[serde(default)]

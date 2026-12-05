@@ -91,17 +91,7 @@ impl Deployment for PdDeployment {
         // The KV-transfer cost source: the profiled inter-node p2p curve, keyed
         // on the decode GPU (receiver). Built once here (the bridge lives at L7)
         // and handed to the flow's shared `GpuCluster`.
-        let IterWorkerSel::PdDecode {
-            kv_transfer_profile_gpu,
-            ..
-        } = &dg.worker
-        else {
-            unreachable!("validated above")
-        };
-        let cost = build_transfer_cost(
-            kv_transfer_profile_gpu.as_deref().unwrap_or(&dg.gpu),
-            bridge,
-        )?;
+        let cost = build_transfer_cost(&dg.gpu, bridge)?;
 
         // Only the pairs actually exercised are wired (add a new arm when a new
         // pairing is needed). Each arm builds both pools' concrete models (own

@@ -39,5 +39,3 @@ pools:
           type: pd_decode
           attn_gpu_memory_gb: 50
           short_append_max_tokens: 1024
-          # Measured NCCL InfiniBand link proxy until native B300 NIC rows exist.
-          kv_transfer_profile_gpu: NVIDIA H200
