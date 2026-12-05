@@ -9,11 +9,12 @@ use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{PendingOrder, PrefillHandoffAdmission};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::kv::RetainedScale;
 use crate::worker::types::WorkerConfig;
 
 use super::iter_batch_worker::{IterBatchWorker, PdPrefillWorker};
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store, prepare_iter_build_essentials, resolve_kv_accounting,
+    kv_cache_store_with_retained_scale, prepare_iter_build_essentials, resolve_kv_accounting,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -52,13 +53,21 @@ pub(crate) fn build_pd_prefill_worker<M: IterwiseUnifiedModel>(
         pool_tag,
         id.0,
     );
-    let kv_store = kv_cache_store(
+    // A CP request broadcasts its cold owner copy on the first chunk. Peers
+    // release their replicas after the handoff; the source owner retains one.
+    let retained_scale = if model.broadcasts_prefill_prefix() {
+        RetainedScale::one_of(num_attn_shards)
+    } else {
+        RetainedScale::ONE
+    };
+    let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
         1,
         model.num_attn_shards(),
         &config,
         essentials.sampler,
         prefix_cache_logger,
+        retained_scale,
     );
     let admission = PrefillHandoffAdmission::new(
         PendingOrder::new(config.pending_order),
@@ -109,11 +118,13 @@ mod tests {
         }
 
         fn gpus_per_replica(&self) -> u16 {
-            1
+            2
         }
 
         fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
-            FakeModel::for_ms(1.0).kv_cache_layout()
+            use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+            KvCacheLayout::new()
+                .with_part(KvCachePart::per_token("kv", 1, KvPrecision::FP8_E4M3).replicated(2))
         }
     }
 
@@ -165,6 +176,46 @@ mod tests {
             })
             .collect();
         assert_eq!(handed_off, [(0, 110), (1, 10)]);
+    }
+
+    #[test]
+    fn completed_cp_sessions_retain_one_owner_copy() {
+        use crate::worker::iter_worker::IterWorker;
+        let session = |session_id, declared_prefix_tokens| SessionInput::Session {
+            session_id,
+            declared_prefix_tokens,
+            session_start_time: Time::ZERO,
+        };
+        let store = shared_with(&[(0, 4, 1), (1, 4, 1), (2, 4, 1)]);
+        for id in 0..3 {
+            store.borrow_mut()[RequestId(id)].request.definition.session = session(id, 0);
+        }
+        // Each rank has 10 bytes. A live 4-token prompt costs 8 across the pair;
+        // two prior 4-token owners together cost 8, so all three sessions fit.
+        let mut worker = build_pd_prefill_worker(
+            WorkerId(0),
+            "prefill",
+            Arc::new(RecordingModel::default()),
+            store,
+            WorkerConfig {
+                attn_kv_bytes: 10,
+                ..WorkerConfig::default()
+            },
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        let mut events = Vec::new();
+        for id in 0..3 {
+            worker.enqueue(PdPrefillMsg::Request(RequestId(id)));
+            worker.tick(Time::from_ms(f64::from(2 * id)), &mut events);
+            worker.tick(Time::from_ms(f64::from(2 * id + 1)), &mut events);
+        }
+        assert_eq!(events.len(), 3);
+        for id in 0..3 {
+            assert_eq!(worker.retained_prefix_tokens(session(id, 4)), 4);
+        }
     }
 
     #[test]
