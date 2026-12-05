@@ -118,6 +118,10 @@ def make_launch(args, page, *, splits=None):
     width = b.shape[1]
     if h not in (16, 128) or d != 256 or page != 16 or o.shape[-1] != 192:
         raise ValueError("expected H16/128, QK256 V192, page16")
+    if h == 128 and width == 128 and splits is None and all(t.is_contiguous() for t in args):
+        from .sparse_shared_kv_cute_stream import make_launch as stream_launch
+
+        return stream_launch(args, page)
     if h == 16 and r <= 4 and width <= 128:
         from .sparse_shared_kv_cute_warp import make_launch as warp_launch
 

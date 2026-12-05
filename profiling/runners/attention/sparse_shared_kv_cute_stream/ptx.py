@@ -18,6 +18,14 @@ class Geometry:
     splits: int
     grid: int
 
+    @property
+    def prefetch(self):
+        return self.splits == 1 and self.rows > self.grid
+
+    @property
+    def shared_bytes(self):
+        return 206848 if self.prefetch else 172032
+
 
 def _regs(name, count):
     return "{" + ",".join(f"{name}{i}" for i in range(count)) + "}"
@@ -83,29 +91,23 @@ def _pack_probabilities():
                     add.rn.f32x2 packed0,packed0,packed1;
                     mov.b64 {sums},packed0;
                 """
-            # Keep the residual in a second E4M3 plane. A single rounded
-            # probability can give large relative PV error for signed values.
-            pair = (i - lo) // 2
-            yield f"""
-                cvt.rn.satfinite.e4m3x2.f32 pair{pair},x{i + 1},x{i};
-            """
-            # Round P to three mantissa bits in FP32. The added power of
-            # two has one E4M3 ULP as its FP32 ULP. Clamp its exponent for
-            # subnormals. P is bounded by 32*exp(2), below E4M3 saturation.
-            for k in (i, i + 1):
-                yield f"""
-                    mov.b32 xx,x{k};
-                    and.b32 xx,xx,0x7f800000;
-                    max.u32 xx,xx,0x3c800000;
-                    add.u32 xx,xx,0x0a000000;
-                    mov.b32 fa,xx;
-                    add.rn.f32 fb,fa,x{k};
-                    sub.rn.f32 fb,fb,fa;
-                    sub.rn.f32 x{k},x{k},fb;
-                """
-            yield f"cvt.rn.satfinite.e4m3x2.f32 residual{pair},x{i + 1},x{i};"
+            k = (i - lo) // 2
+            yield f"cvt.rn.satfinite.e4m3x2.f32 pair{k},x{i + 1},x{i};"
         yield f"mov.b32 pk{lo // 4},{{pair0,pair1}};"
-        yield f"mov.b32 pk{32 + lo // 4},{{residual0,residual1}};"
+
+    # Materialize all high quartets before consuming either pair. The two
+    # passes keep the actual rounded byte and its residual in agreement.
+    for quartet in range(32):
+        yield f"mov.b32 {{pair0,pair1}},pk{quartet};"
+        for pair in range(2):
+            lo = 4 * quartet + 2 * pair
+            yield f"""
+                cvt.rn.f16x2.e4m3x2 yy,pair{pair};
+                cvt.rn.f16x2.f32 xx,x{lo + 1},x{lo};
+                sub.rn.f16x2 xx,xx,yy;
+                cvt.rn.satfinite.e4m3x2.f16x2 residual{pair},xx;
+            """
+        yield f"mov.b32 pk{quartet + 32},{{residual0,residual1}};"
     yield from _reduce("add.f32", "sum")
 
 
@@ -126,7 +128,7 @@ def _pv():
             """
 
 
-def _output_tiles(normalize, partial=False):
+def _output_tiles(normalize, partial=False, output_offset=""):
     registers = _regs("x", 32)
     for channel in range(0, 192, 32):
         yield f"""
@@ -167,8 +169,160 @@ def _output_tiles(normalize, partial=False):
                 and.b32 yy,yy,7;
                 xor.b32 yy,xx,yy;
                 mad.lo.u32 yy,yy,16,sm;
+                {output_offset}
                 @pred st.shared.v4.b32 [yy],{packed};
             """
+
+
+def _metadata(c, row, cursor, bank):
+    pages_per_split = 128 // c.splits
+    meta_offset = f"add.u32 sp,sp,{bank};" if bank else ""
+    return f"""
+    mov.u32 row,{row};
+    mul.wide.u32 gp,row,4;
+    add.u64 gp,gp,reqptr;
+    ld.global.u32 req,[gp];
+    mul.wide.u32 gp,row,4;
+    add.u64 gp,gp,posptr;
+    ld.global.s32 pos,[gp];
+    mad.lo.u32 off,split,{pages_per_split},{cursor};
+    mad.lo.u32 idx,row,128,off;
+    mul.wide.u32 gp,idx,4;
+    add.u64 gp,gp,bptr;
+    ld.global.s32 lg,[gp];
+    setp.lt.u32 pred,lg,{c.pages};
+    mad.lo.u32 idx,req,{c.pages},lg;
+    mul.wide.u32 gp,idx,4;
+    add.u64 gp,gp,tableptr;
+    mov.u32 phys,0;
+    @pred ld.global.u32 phys,[gp];
+    shl.b32 tmp,lg,4;
+    sub.s32 valid,pos,tmp;
+    add.s32 valid,valid,1;
+    min.s32 valid,valid,16;
+    max.s32 valid,valid,0;
+    @!pred mov.u32 valid,0;
+    mad.lo.u32 sp,{cursor},4,sm;
+    add.u32 sp,sp,163968;
+    {meta_offset}
+    st.shared.u32 [sp],phys;
+    st.shared.u32 [sp+1024],valid;
+"""
+
+
+def _query(row, step, label, bank):
+    q_offset = f"add.u32 sp,sp,{bank};" if bank else ""
+    return f"""
+{label}:
+    shr.u32 side,idx,11;
+    mov.u32 row,{row};
+    shr.u32 tok,idx,4;
+    and.b32 tok,tok,127;
+    and.b32 byte,idx,3;
+    and.b32 chunk,idx,15;
+    shr.u32 chunk,chunk,2;
+    shr.u32 tmp,tok,1;
+    and.b32 tmp,tmp,3;
+    xor.b32 byte,byte,tmp;
+    shl.b32 byte,byte,4;
+    mad.lo.u32 off,chunk,8192,byte;
+    mad.lo.u32 off,tok,64,off;
+    mad.lo.u32 sp,side,32768,off;
+    add.u32 sp,sp,sm;
+    {q_offset}
+    mad.lo.u32 pp,row,128,tok;
+    shl.b32 pp,pp,4;
+    and.b32 tmp,idx,15;
+    add.u32 pp,pp,tmp;
+    mul.wide.u32 gp,pp,16;
+    add.u64 gp,gp,qptr;
+    setp.lt.u32 pred,tok,128;
+    selp.u32 tmp,16,0,pred;
+    cp.async.cg.shared.global [sp],[gp],16,tmp;
+    add.u32 idx,idx,{step};
+    setp.lt.u32 pred,idx,2048;
+    @pred bra {label};
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+"""
+
+
+def _prefetch(c):
+    if not c.prefetch:
+        return ""
+    return f"""
+    add.u32 nrow,bi,{c.grid};
+    setp.ge.u32 pred,nrow,{c.rows}; @pred bra END;
+    sub.u32 nq,172032,qbase; sub.u32 nm,40832,mbase;
+    add.u32 br,sm,169328;
+NEXT_WAIT:
+    mbarrier.test_wait.parity.shared::cta.b64 ok,[br],0; @!ok bra NEXT_WAIT;
+    sub.u32 tw,tid,448;
+NEXT_META:
+    {_metadata(c, "nrow", "tw", "nm")}
+    add.u32 tw,tw,64; setp.lt.u32 pred,tw,128; @pred bra NEXT_META;
+    sub.u32 idx,tid,448;
+    {_query("nrow", 64, "NEXT_Q", "nq")}
+    fence.proxy.async.shared::cta;
+    """
+
+
+def _epilogue(c):
+    if c.splits >= 4:
+        # Each lane owns one head. Adjacent lanes write adjacent FP32 quartets.
+        # The merge reads the resulting [channel quartet, head, channel] layout.
+        lines = [
+            f"""
+            add.u32 ocol,haddr,256;
+            mad.lo.u32 idx,bi,{c.splits},split;
+            mad.lo.u32 idx,idx,6144,head;
+            mul.wide.u32 gp,idx,16; add.u64 gp,gp,optr;
+        """
+        ]
+        for channel in range(0, 192, 32):
+            lines.append(f"add.u32 tmp,ocol,{channel};")
+            lines.append(f"tcgen05.ld.sync.aligned.32x32b.x32.b32 {_regs('x', 32)},[tmp];")
+            lines.append("tcgen05.wait::ld.sync.aligned;")
+            for offset in range(0, 32, 4):
+                values = "{" + ",".join(f"x{i}" for i in range(offset, offset + 4)) + "}"
+                lines.append(f"st.global.v4.f32 [gp+{512 * (channel + offset)}],{values};")
+        return "\n".join(lines)
+    row_bytes = 768 if c.splits > 1 else 384
+    drain_vectors = 6144 if c.splits > 1 else 3072
+    output_offset = "add.u32 yy,yy,32768;" if c.prefetch else ""
+    normalize = "\n".join(_output_tiles(True, partial=c.splits > 1, output_offset=output_offset))
+    return f"""
+    max.f32 den,den,0f0da24260;
+    rcp.approx.ftz.f32 nrm,den;
+    mad.lo.u32 ocol,side,0,haddr;
+    add.u32 ocol,ocol,256;
+    mov.u32 row,bi;
+    mad.lo.u32 idx,row,128,head;
+    mul.wide.u32 gp,idx,{row_bytes};
+    add.u64 gp,gp,optr;
+    setp.lt.u32 pred,row,{c.rows};
+    setp.lt.and.u32 pred,head,128,pred;
+{normalize}
+    bar.sync 3,128;
+    mad.lo.u32 row,row,{c.splits},split;
+    mad.lo.u32 idx,row,128,0;
+    mul.wide.u32 gp,idx,{row_bytes};
+    add.u64 gp,gp,optr;
+    mov.u32 xx,head;
+DRAIN:
+    shr.u32 yy,xx,3;
+    and.b32 yy,yy,7;
+    xor.b32 yy,xx,yy;
+    mad.lo.u32 yy,yy,16,sm;
+    {output_offset}
+    ld.shared.v4.b32 {{pk0,pk1,pk2,pk3}},[yy];
+    mul.wide.u32 dsA,xx,16;
+    add.u64 dsA,dsA,gp;
+    st.global.v4.b32 [dsA],{{pk0,pk1,pk2,pk3}};
+    add.u32 xx,xx,128;
+    setp.lt.u32 pred,xx,{drain_vectors};
+    @pred bra DRAIN;
+    add.u32 side,side,1;"""
 
 
 @lru_cache(maxsize=1)
@@ -188,9 +342,15 @@ def generate(c):
         "PACK": "\n".join(_pack_probabilities()),
         "PV": "\n".join(_pv()),
         "RESCALE": "\n".join(_output_tiles(False)),
-        "NORMALIZE": "\n".join(_output_tiles(True, partial=c.splits > 1)),
-        "ROW_BYTES": 768 if c.splits > 1 else 384,
-        "DRAIN_VECTORS": 6144 if c.splits > 1 else 3072,
+        "OUTPUT": _epilogue(c),
+        "LOAD_META": _metadata(c, "bi", "tid", "mbase" if c.prefetch else None),
+        "LOAD_Q": _query("bi", 512, "QLOAD", "qbase" if c.prefetch else None),
+        "Q_BASE": "qbase" if c.prefetch else "0",
+        "META_OFFSET": "add.u32 sp,sp,mbase;" if c.prefetch else "",
+        "PREFETCH_NEXT": _prefetch(c),
+        "SELECT_ROW": "",
+        "PREFETCH_INIT": "",
+        "START_PREFETCH": "",
         "SPLITS": c.splits,
         "PAGES_PER_SPLIT": tiles * 8,
         "PAGES": c.pages,
@@ -203,6 +363,22 @@ def generate(c):
         "STORE_STATS": "",
         "NEXT_ROW": "",
     }
+    if c.prefetch:
+        parts["SELECT_ROW"] = f"""
+            div.u32 tmp,bi,{c.grid}; and.b32 tmp,tmp,1;
+            setp.eq.u32 pred,tmp,1;
+            selp.u32 qbase,172032,0,pred; selp.u32 mbase,40832,0,pred;
+            mov.u32 tmp,%ctaid.x; setp.ne.u32 pred,bi,tmp; @pred bra META_END;
+        """
+        parts["PREFETCH_INIT"] = """
+            setp.eq.u32 pred,tid,0; add.u32 br,sm,169328;
+            @pred mbarrier.init.shared::cta.b64 [br],1;
+            mov.u32 tmp,%ctaid.x; setp.ne.u32 pred,bi,tmp; @pred bra QREADY;
+        """
+        parts["START_PREFETCH"] = """
+            setp.eq.u32 pred,lane,0; add.u32 br,sm,169328;
+            @pred mbarrier.arrive.shared::cta.b64 _,[br];
+        """
     if c.splits > 1:
         parts["STORE_STATS"] = f"""
             mad.lo.u32 idx,bi,{c.splits},split;

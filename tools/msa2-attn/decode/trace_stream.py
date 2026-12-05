@@ -20,9 +20,9 @@ from cutlass.cutlass_dsl import dsl_user_op
 from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     PagedAttention,
     _descriptor,
-    _merge,
     generate,
     geometry,
+    merge_partials,
 )
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, reference
 
@@ -36,6 +36,11 @@ def piece(c, name):
 
     first = s.index("setp.eq.u32 pred,warp,12;")
     base = s[:first] + "mov.u32 bi,$9; mov.u32 t,$10;\n"
+    if c.prefetch:
+        base += (
+            f"div.u32 tmp,bi,{c.grid}; and.b32 tmp,tmp,1; setp.eq.u32 pred,tmp,1; "
+            "selp.u32 qbase,172032,0,pred; selp.u32 mbase,40832,0,pred;\n"
+        )
     tmem = "add.u32 sp,sm,163840; ld.shared.u32 tbase,[sp];\n"
 
     def fragment(body):
@@ -45,6 +50,10 @@ def piece(c, name):
         return fragment(select("and.b32 head,tid,127;", "ROW_LOOP:"))
     if name == "stage":
         return fragment(select("ROW_LOOP:", "setp.lt.u32 pred,warp,8;"))
+    if name == "prefetch":
+        begin = s.index("    add.u32 nrow,bi,")
+        end = s.index("// Four 32 KiB slots", begin)
+        return fragment(s[begin:end].replace("bra END;", "bra ROLE_DONE;"))
     if name == "join":
         return fragment("bar.sync 0;")
     if name == "free":
@@ -63,6 +72,11 @@ def piece(c, name):
         b = select("PROD_LOOP:", "add.u32 t,t,1;")
         if name == "load_wait":
             b = wait(b.replace("bra PROD_NEW;", "bra ROLE_DONE;"), "W_LOAD")
+        elif c.prefetch:
+            b += (
+                f"setp.eq.u32 pred,t,{16 // c.splits - 1}; setp.eq.and.u32 pred,lane,0,pred; "
+                "add.u32 br,sm,169328; @pred mbarrier.arrive.shared::cta.b64 _,[br];"
+            )
         return fragment(b)
     if name in ("qk", "qk_wait", "pv", "pv_wait"):
         qk = name.startswith("qk")
@@ -167,6 +181,10 @@ class Traced(PagedAttention):
                         iket.range_push("Issue 4 KiB page loads", t)
                         step(ptrs, sm, c, row, t, "load")
                         iket.range_pop()
+                elif cutlass.const_expr(c.prefetch):
+                    iket.range_push("Stage next query and page map", row)
+                    step(ptrs, sm, c, row, 0, "prefetch")
+                    iket.range_pop()
             iket.range_push("Join persistent row")
             step(ptrs, sm, c, row, 0, "join")
             iket.range_pop()
@@ -212,7 +230,7 @@ if __name__ == "__main__":
     torch.ones((256 << 20) // 4, device=q.device).sum()
     kernel(ptrs, stream)
     if c.splits > 1:
-        _merge[(32, a.rows)](part, stats, out, c.splits, 4, num_warps=4)
+        merge_partials(part, stats, out, c.splits)
     else:
         out.copy_(part[:, 0])
     check_output(out, expected)

@@ -16,10 +16,10 @@ from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     PagedAttention,
     _descriptor,
-    _merge,
     generate,
     geometry,
     make_launch,
+    merge_partials,
 )
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output
 
@@ -32,8 +32,23 @@ def body(c, stage):
         return source
     start = source.index("setp.lt.u32 pred,warp,8;")
     end = source.index("\nEND:")
+    # Keep the real next-row Q and page-map traffic in the ring control.
+    prefetch = ""
+    if c.prefetch:
+        begin = source.index("    add.u32 nrow,bi,")
+        prefetch = source[begin : source.index("// Four 32 KiB slots", begin)]
     if stage == "setup":
-        return source[:start] + source[end:]
+        if not prefetch:
+            return source[:start] + source[end:]
+        i = prefetch.index("    add.u32 br,sm,169328;")
+        j = prefetch.index("    sub.u32 tw,tid,448;", i)
+        return (
+            source[:start]
+            + "setp.lt.u32 pred,tid,448; @pred bra END;\n"
+            + prefetch[:i]
+            + prefetch[j:]
+            + source[end:]
+        )
     if stage == "ring":
         # The consumer releases each SW64 slot after reading a word. The XOR
         # written for every row and split is checked against the page table.
@@ -54,6 +69,13 @@ def body(c, stage):
         mul.wide.u32 gp,idx,{128 * 192 * (4 if c.splits > 1 else 2)};
         add.u64 gp,gp,optr; st.global.u32 [gp],sums0; bra END;
         """
+        if prefetch:
+            consumer = (
+                "setp.ge.u32 pred,tid,448; @pred bra NEXT_QUERY;\n"
+                + consumer
+                + "NEXT_QUERY:\n"
+                + prefetch
+            )
         return source[:start] + consumer + prod + source[end:]
 
     def between(s, first, last, replacement="", *, after=""):
@@ -158,7 +180,7 @@ def run(rows, stages, repeats, ncu, rank_step=None):
             assert torch.equal(part.view(torch.int32)[:, :, 0, 0], check)
         if stage == "main":
             if splits > 1:
-                _merge[(32, rows)](part, stats, out, splits, 4, num_warps=4)
+                merge_partials(part, stats, out, splits)
             else:
                 out.copy_(part[:, 0])
             check_output(out, expected)
