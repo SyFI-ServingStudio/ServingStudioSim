@@ -138,7 +138,7 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         prefix_cache_logger,
         balanced.map_or(RetainedScale::ONE, |balanced| balanced.scale()),
     );
-    let kv_store = with_host_tiers(
+    let mut kv_store = with_host_tiers(
         kv_store,
         layout.tier_bytes,
         &config,
@@ -148,7 +148,12 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     );
     // Late binding chooses no rank at arrival: the per-rank queues stay
     // empty and one shared queue in the pending order serves every rank.
+    // A context then belongs to the stage, so its ranks share their host
+    // tiers' space (the stage's GPUs share their hosts' DRAM and SSD).
     let late_binding = partitions > 1 && config.dp_placement == DpPlacement::LateBinding;
+    if late_binding {
+        kv_store.share_tier_space();
+    }
     let balance = match late_binding {
         true => LoadBalance::Single,
         false => LoadBalance::for_dp(partitions, config.dp_placement),

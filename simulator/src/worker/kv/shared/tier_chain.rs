@@ -71,7 +71,9 @@
 //! larger than the whole area); it holds its share until the store gives it
 //! back.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -471,7 +473,10 @@ struct Tier {
     entries: HashMap<u32, TierEntry>,
     lru: BTreeMap<u64, u32>,
     earlier_states: u64,
-    next_stamp: u64,
+    /// LRU clock. Its own per tier; under a stage's shared tier space
+    /// ([`TierChain::share_space`]) one per tier across the stage's ranks,
+    /// so stamps order entries across ranks too.
+    clock: Rc<Cell<u64>>,
     /// When the read channel is next free.
     channel_free: Time,
     counters: TierCounters,
@@ -485,9 +490,10 @@ impl Tier {
     fn touch(&mut self, session_id: u32) {
         if let Some(entry) = self.entries.get_mut(&session_id) {
             self.lru.remove(&entry.stamp);
-            entry.stamp = self.next_stamp;
-            self.lru.insert(self.next_stamp, session_id);
-            self.next_stamp += 1;
+            let stamp = self.clock.get();
+            self.clock.set(stamp + 1);
+            entry.stamp = stamp;
+            self.lru.insert(stamp, session_id);
         }
     }
 
@@ -539,8 +545,8 @@ impl Tier {
     }
 
     fn take_stamp(&mut self) -> u64 {
-        let stamp = self.next_stamp;
-        self.next_stamp += 1;
+        let stamp = self.clock.get();
+        self.clock.set(stamp + 1);
         stamp
     }
 }
@@ -564,6 +570,9 @@ pub(crate) struct TierChain {
     loading: Option<LoadingAreas>,
     /// Entry changes since the last [`Self::take_events`], when recorded.
     events: Option<Vec<TierEvent>>,
+    /// Shared tier space ([`Self::share_space`]): entries the last tier
+    /// evicted, for [`Self::spill`] to place on a sibling rank with room.
+    overflow: Option<Vec<(usize, u32, TierEntry)>>,
 }
 
 impl TierChain {
@@ -603,7 +612,7 @@ impl TierChain {
                     entries: HashMap::new(),
                     lru: BTreeMap::new(),
                     earlier_states: 0,
-                    next_stamp: 0,
+                    clock: Rc::new(Cell::new(0)),
                     channel_free: Time::ZERO,
                     counters: TierCounters::default(),
                 }
@@ -619,7 +628,70 @@ impl TierChain {
             options,
             loading: None,
             events: None,
+            overflow: None,
         }
+    }
+
+    /// The ranks of one stage share their host tiers' space (late binding:
+    /// any rank may read any session's context, so a context belongs to the
+    /// stage, not to a rank). Each tier's LRU clock becomes `clocks[tier]`,
+    /// shared by every rank, and what the last tier evicts waits for
+    /// [`Self::spill`] instead of leaving the chain.
+    pub(crate) fn share_space(&mut self, clocks: &[Rc<Cell<u64>>]) {
+        assert_eq!(clocks.len(), self.tiers.len());
+        for (tier, clock) in self.tiers.iter_mut().zip(clocks) {
+            assert!(tier.entries.is_empty(), "space is shared before any store");
+            tier.clock = Rc::clone(clock);
+        }
+        self.overflow = Some(Vec::new());
+    }
+
+    /// Place what `chains[from]`'s last tier evicted on the sibling rank whose
+    /// same tier has the most room, when that room holds it whole: a stage
+    /// drops a context only when no rank's tier has room for it. The entry
+    /// keeps its LRU stamp (the clock is shared), so it stays as old there as
+    /// it was. Returns the ranks that took entries (their events to log).
+    pub(crate) fn spill(chains: &mut [TierChain], from: usize) -> Vec<usize> {
+        let Some(overflow) = chains[from].overflow.as_mut().map(std::mem::take) else {
+            return Vec::new();
+        };
+        let mut took = Vec::new();
+        for (tier, session_id, entry) in overflow {
+            let target = (0..chains.len())
+                .filter(|&rank| {
+                    rank != from && !chains[rank].tiers[tier].entries.contains_key(&session_id)
+                })
+                .map(|rank| {
+                    let chain = &chains[rank];
+                    let state = &chain.tiers[tier];
+                    let charge =
+                        state.charge(entry.tokens(), 1 + entry.earlier.len(), chain.state_tokens);
+                    (rank, state.capacity.saturating_sub(state.used), charge)
+                })
+                .filter(|&(_, room, charge)| charge <= room)
+                .max_by_key(|&(rank, room, _)| (room, std::cmp::Reverse(rank)));
+            let Some((rank, _, _)) = target else {
+                continue;
+            };
+            let chain = &mut chains[rank];
+            let before = chain.used(tier);
+            let tokens = entry.tokens();
+            let state_tokens = chain.state_tokens;
+            chain.tiers[tier].insert(session_id, entry, state_tokens);
+            chain.log(
+                tier,
+                TierEventKind::Migrated,
+                session_id,
+                (0, tokens),
+                before,
+                0,
+                None,
+            );
+            if !took.contains(&rank) {
+                took.push(rank);
+            }
+        }
+        took
     }
 
     /// Stage reads through loading areas: HBM's, `hbm_area_bytes` per GPU,
@@ -924,6 +996,12 @@ impl TierChain {
                 0,
                 None,
             );
+            if tier + 1 == self.tiers.len() {
+                if let Some(overflow) = &mut self.overflow {
+                    overflow.push((tier, victim, entry));
+                    continue;
+                }
+            }
             left.push((
                 LeavingContext {
                     session_id: victim,
@@ -1656,6 +1734,36 @@ mod tests {
         assert_eq!(chain.counters(0).evicted_entries, 1);
         assert_eq!(chain.counters(0).evicted_tokens, 600);
         assert_eq!(chain.counters(1).evicted_entries, 0);
+    }
+
+    #[test]
+    fn shared_space_moves_a_last_tier_eviction_to_a_rank_with_room() {
+        // SSD holds 10_000 tokens per rank. Rank 0 fills its SSD; the next
+        // store pushes session 1 out, and rank 1's empty SSD takes it with
+        // its stamp, still older than rank 0's entries.
+        let ssd = || chain(&[spec(SSD, 1e-2, 0.1, TierWrites::EveryContext)], 0, 1);
+        let mut ranks = vec![ssd(), ssd()];
+        let clocks = vec![Rc::new(Cell::new(0))];
+        for rank in &mut ranks {
+            rank.share_space(&clocks);
+        }
+        ranks[0].store_round(1, round(6_000, 0));
+        ranks[0].store_round(2, round(6_000, 0));
+        assert_eq!(TierChain::spill(&mut ranks, 0), vec![1]);
+        assert_eq!(hit(&ranks[0], 2, 6_000), Some((0, 6_000)));
+        assert_eq!(hit(&ranks[1], 1, 6_000), Some((0, 6_000)));
+        assert!(ranks[1].tiers[0].entries[&1].stamp < ranks[0].tiers[0].entries[&2].stamp);
+        // Both full: the next eviction has nowhere to go and leaves.
+        ranks[1].store_round(3, round(4_000, 0));
+        ranks[0].store_round(4, round(6_000, 0));
+        assert!(TierChain::spill(&mut ranks, 0).is_empty());
+        assert_eq!(hit(&ranks[0], 2, 6_000), None);
+        // Without shared space nothing waits to spill.
+        let mut alone = vec![ssd(), ssd()];
+        alone[0].store_round(1, round(6_000, 0));
+        alone[0].store_round(2, round(6_000, 0));
+        assert!(TierChain::spill(&mut alone, 0).is_empty());
+        assert_eq!(hit(&alone[1], 1, 6_000), None);
     }
 
     #[test]

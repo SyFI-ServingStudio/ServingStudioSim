@@ -1757,13 +1757,35 @@ impl KvCacheStore {
     /// Journal the entry changes `partition`'s tiers made on behalf of
     /// `request`.
     fn log_tier_events(&mut self, partition: PartitionId, request: RequestId, now: Time) {
-        let Some(chain) = self.tier_chains.get_mut(partition as usize) else {
+        if self.tier_chains.is_empty() {
+            return;
+        }
+        // Shared tier space: what this rank's last tier let go of moves to a
+        // sibling with room before anything is logged.
+        let took = TierChain::spill(&mut self.tier_chains, partition as usize);
+        for rank in
+            std::iter::once(partition).chain(took.into_iter().map(|rank| rank as PartitionId))
+        {
+            let chain = &mut self.tier_chains[rank as usize];
+            for event in chain.take_events() {
+                let tier = chain.tier_name(event.tier);
+                self.journal
+                    .record_tier_event(request, rank, now, tier, event);
+            }
+        }
+    }
+
+    /// Late binding: the stage's ranks share their host tiers' space
+    /// ([`TierChain::share_space`]). Call before anything is stored.
+    pub(crate) fn share_tier_space(&mut self) {
+        let Some(first) = self.tier_chains.first() else {
             return;
         };
-        for event in chain.take_events() {
-            let tier = chain.tier_name(event.tier);
-            self.journal
-                .record_tier_event(request, partition, now, tier, event);
+        let clocks: Vec<_> = (0..first.len())
+            .map(|_| std::rc::Rc::new(std::cell::Cell::new(0)))
+            .collect();
+        for chain in &mut self.tier_chains {
+            chain.share_space(&clocks);
         }
     }
 
