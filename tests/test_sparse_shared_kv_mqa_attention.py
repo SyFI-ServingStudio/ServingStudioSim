@@ -9,7 +9,8 @@ import torch
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
 
 
-def test_reference_maps_logical_pages_and_drops_rotary_values():
+@pytest.mark.parametrize("ordered_dot", [False, True])
+def test_reference_maps_logical_pages_and_drops_rotary_values(ordered_dot):
     # Page 0 -> physical 1, page 1 -> physical 0. Uniform logits (zero q)
     # should average the *three* visible tokens, ignoring the future token in
     # the partial final page and a -1 slot in the middle of the selection.
@@ -21,9 +22,11 @@ def test_reference_maps_logical_pages_and_drops_rotary_values():
     table = torch.tensor([[1, 0]], dtype=torch.int32)
     out = torch.empty(1, 2, 2, dtype=torch.bfloat16)
     args = (q, kv, blocks, table, torch.tensor([0]), torch.tensor([2]), out)
-    torch.testing.assert_close(reference(args, 2, 0), torch.tensor([[2, 4], [2, 4]]).bfloat16())
+    torch.testing.assert_close(
+        reference(args, 2, 0, ordered_dot=ordered_dot), torch.tensor([[2, 4], [2, 4]]).bfloat16()
+    )
     blocks.fill_(-1)
-    assert reference(args, 2, 0).count_nonzero() == 0
+    assert reference(args, 2, 0, ordered_dot=ordered_dot).count_nonzero() == 0
 
 
 @pytest.mark.parametrize("group", [0, 1, 9])

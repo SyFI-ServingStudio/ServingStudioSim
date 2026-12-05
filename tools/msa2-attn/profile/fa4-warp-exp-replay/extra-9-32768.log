@@ -1,0 +1,9 @@
+STRESS replaywarp normal worst 0.022526245564222336 zero 0 singleton_exact True
+STRESS replaywarp tail worst 0.03952811285853386 zero 0 singleton_exact True
+REFERENCE replaywarp large_rope fp32_vs_centered_fp64 0.154507577419281
+REFERENCE replaywarp large_rope candidate_vs_centered_fp64 0.15847787261009216
+STRESS replaywarp large_rope worst 0.02140694111585617 zero 0 singleton_exact True
+REFERENCE replaywarp large_rope_negative fp32_vs_centered_fp64 0.154507577419281
+REFERENCE replaywarp large_rope_negative candidate_vs_centered_fp64 0.15847787261009216
+STRESS replaywarp large_rope_negative worst 0.02140694111585617 zero 0 singleton_exact True
+STRESS replaywarp identical worst 0.0 zero 0 singleton_exact True

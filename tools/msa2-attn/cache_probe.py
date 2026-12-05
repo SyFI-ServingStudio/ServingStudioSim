@@ -49,13 +49,27 @@ if __name__ == "__main__":
     p.add_argument("--gpu", default="NVIDIA B200")
     p.add_argument("--work", type=Path)
     p.add_argument("--include-fa4", action="store_true")
+    p.add_argument(
+        "--workload-targets",
+        type=Path,
+        help="Use per-deployment rows and end_context from the workload CSV for the probes.",
+    )
     p.add_argument("--measured-db", type=Path)
     p.add_argument("--sim", default="target/release/simulator")
     p.add_argument("--csv", type=Path)
     a = p.parse_args()
     coords = [dict(num_rows=r, context_len=r + prefix) for r, prefix in PROBES]
+    coordinates = {16: coords, 128: coords}
+    if a.workload_targets:
+        coordinates = {16: [], 128: []}
+        with a.workload_targets.open() as file:
+            for row in csv.DictReader(file):
+                heads = {"tp8": 16, "dp8": 128}[row["deployment"]]
+                coordinates[heads].append(
+                    dict(num_rows=int(row["rows"]), context_len=int(row["end_context"]))
+                )
     if a.work:
-        specs = [config(h, a.gpu) | q for h in (16, 128) for q in coords]
+        specs = [config(h, a.gpu) | q for h, points in coordinates.items() for q in points]
         units = [dict(kernel_kind=KIND, backend=b, gpu_name=a.gpu, specs=specs) for b in BACKENDS]
         if a.include_fa4:
             units.append(
@@ -75,7 +89,7 @@ if __name__ == "__main__":
         with a.csv.open("w") as out:
             w = csv.writer(out, lineterminator="\n")
             w.writerow(["heads", "rows", "end_context", "true_best_us", "estimated_us", "ratio"])
-            for h in (16, 128):
+            for h, coords in coordinates.items():
                 backends = BACKENDS + (["fa4_paged_prefill"] if a.include_fa4 and h == 128 else [])
                 cfg = config(h, a.gpu) | dict(backends=backends, gpu_name=a.gpu)
                 predicted = cf.eval_kind(a.sim, KIND, cfg, coords)

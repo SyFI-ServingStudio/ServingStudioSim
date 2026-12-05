@@ -1,0 +1,12 @@
+STRESS profiling.runners.attention.sparse_shared_kv_fa4 normal worst 0.02183276042342186 zero 0 singleton_exact True
+STRESS profiling.runners.attention.sparse_shared_kv_fa4 tail worst 0.042511094361543655 zero 0 singleton_exact True
+REFERENCE profiling.runners.attention.sparse_shared_kv_fa4 large_rope fp32_vs_centered_fp64 0.154507577419281
+REFERENCE profiling.runners.attention.sparse_shared_kv_fa4 large_rope candidate_vs_centered_fp64 0.13760311901569366
+STRESS profiling.runners.attention.sparse_shared_kv_fa4 large_rope worst 0.14887124300003052 zero 0 singleton_exact False
+STRESS profiling.runners.attention.sparse_shared_kv_fa4 identical worst 0.0580357164144516 zero 0 singleton_exact False
+STRESS replaywarp normal worst 0.022526245564222336 zero 0 singleton_exact True
+STRESS replaywarp tail worst 0.03952811285853386 zero 0 singleton_exact True
+REFERENCE replaywarp large_rope fp32_vs_centered_fp64 0.154507577419281
+REFERENCE replaywarp large_rope candidate_vs_centered_fp64 0.15847787261009216
+STRESS replaywarp large_rope worst 0.02140694111585617 zero 0 singleton_exact True
+STRESS replaywarp identical worst 0.0 zero 0 singleton_exact True
