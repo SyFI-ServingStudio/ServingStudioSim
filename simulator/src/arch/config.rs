@@ -2105,6 +2105,10 @@ pub enum IterArchSel {
         #[serde(default = "default_minimax_m4_parallel")]
         #[param(default = 8, cache_key)]
         tp_size: u16,
+        /// Number of node-local attention TP groups sharing a routed expert group.
+        #[serde(default = "default_minimax_m4_owner_dp")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
         /// Padded rows from which the fused BF16 all-gather + GEMM
         /// (`fused_ag_gemm`) competes with all-gather + FP8 GEMM; the faster
         /// at each step's shape is charged. Default 0: always compared.

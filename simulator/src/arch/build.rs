@@ -5397,11 +5397,12 @@ pub fn minimax_m4_ep_moe_dspark(
                 model,
                 draft_config,
                 tp_size,
+                dp_size,
                 max_model_len,
                 max_batch_tokens,
                 draft_tokens,
                 ..
-            } => (model, draft_config, *tp_size, 1u16, max_model_len, max_batch_tokens, draft_tokens),
+            } => (model, draft_config, *tp_size, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
             IterArchSel::MinimaxM4DpAttnEpMoeDspark {
                 model,
                 draft_config,
