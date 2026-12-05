@@ -124,7 +124,7 @@ def make_launch(args, page, *, splits=None):
         small_h128 = h == 128 and r <= 18
         if small_h128:
             from .sparse_shared_kv_small.h128_parallel_split.kernel import make_launch as native
-        elif h == 16 and r <= torch.cuda.get_device_properties(q.device).multi_processor_count:
+        elif h == 16 and r <= 18:
             from .sparse_shared_kv_small.h16_small_verify.kernel import make_launch as native
         elif h == 128:
             from .sparse_shared_kv_cute_stream import make_launch as native
@@ -134,9 +134,12 @@ def make_launch(args, page, *, splits=None):
             from .sparse_shared_kv_cute_warp import make_launch as native
         # Prepare any contiguous staging buffers once. Refresh their inputs on
         # each launch so captured graphs see changes to the selections and KV.
+        alignment = (16, 16, 4, 4, 4, 4, 32)
         prepared = tuple(
-            t if t.is_contiguous() else torch.empty_like(t, memory_format=torch.contiguous_format)
-            for t in args
+            tensor
+            if tensor.is_contiguous() and tensor.data_ptr() % align == 0
+            else torch.empty_like(tensor, memory_format=torch.contiguous_format)
+            for tensor, align in zip(args, alignment, strict=True)
         )
         if h == 128 and not small_h128 and width < 128:
             selected = torch.full((r, 128), -1, device=b.device, dtype=b.dtype)
@@ -158,20 +161,10 @@ def make_launch(args, page, *, splits=None):
                 o.copy_(prepared[-1])
             return o
 
-        return staged()
+        return staged
     if h == 16:
         # The partially populated 2-CTA tile supports H<128 only without split KV.
         splits = 1
-    # Two-CTA clusters divide a small global grid along the selected tokens.
-    # One 128-token tile is the smallest real split; four is the measured
-    # saturation point at batch=1, while large batches already fill the grid.
-    if splits is None:
-        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        splits = min(
-            4,
-            triton.next_power_of_2(triton.cdiv(width * 16, 128)),
-            triton.next_power_of_2(triton.cdiv(sms, 4 * r)),
-        )
     k = width
     bk = max(8, triton.next_power_of_2(k))
     obj = _compiled(q.device, splits)

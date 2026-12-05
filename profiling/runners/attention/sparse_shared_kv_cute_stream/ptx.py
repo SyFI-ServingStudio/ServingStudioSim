@@ -24,7 +24,7 @@ class Geometry:
 
     @property
     def shared_bytes(self):
-        return 206848 if self.prefetch else 172032
+        return 212992 if self.prefetch else 172032
 
 
 def _regs(name, count):
@@ -95,41 +95,26 @@ def _pack_probabilities():
             yield f"cvt.rn.satfinite.e4m3x2.f32 pair{k},x{i + 1},x{i};"
         yield f"mov.b32 pk{lo // 4},{{pair0,pair1}};"
 
-    # Materialize all high quartets before consuming either pair. The two
-    # passes keep the actual rounded byte and its residual in agreement.
-    for quartet in range(32):
-        yield f"mov.b32 {{pair0,pair1}},pk{quartet};"
-        for pair in range(2):
-            lo = 4 * quartet + 2 * pair
-            yield f"""
-                cvt.rn.f16x2.e4m3x2 yy,pair{pair};
-                cvt.rn.f16x2.f32 xx,x{lo + 1},x{lo};
-                sub.rn.f16x2 xx,xx,yy;
-                cvt.rn.satfinite.e4m3x2.f16x2 residual{pair},xx;
-            """
-        yield f"mov.b32 pk{quartet + 32},{{residual0,residual1}};"
     yield from _reduce("add.f32", "sum")
 
 
 def _pv():
-    # TMEM columns 64..95 and 96..127 hold high and residual P for one side.
-    # The first PV on the first tile initializes O; all other products accumulate.
+    # One E4M3 plane occupies columns 64..95 of each 128-column score bank.
     for k in range(4):
+        accumulate = "pred" if k == 0 else "1"
         yield f"""
             add.u32 tmp,bp,{512 * k};
             cvt.u64.u32 dsB,tmp;
             or.b64 dsB,dsB,9223442955356864512;
+            add.u32 tmp,pcol,{8 * k};
+            tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[tmp],dsB,idesc,{accumulate};
         """
-        for plane in range(2):
-            accumulate = "pred" if k == 0 and plane == 0 else "1"
-            yield f"""
-                add.u32 tmp,pcol,{8 * k + 32 * plane};
-                tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[tmp],dsB,idesc,{accumulate};
-            """
 
 
-def _output_tiles(normalize, partial=False, output_offset=""):
+def _output_tiles(normalize, partial=False, direct=False):
     registers = _regs("x", 32)
+    if direct:
+        yield ".reg .b64 norm2, values2; mov.b64 norm2,{nrm,nrm};"
     for channel in range(0, 192, 32):
         yield f"""
             add.u32 tmp,ocol,{channel};
@@ -155,21 +140,29 @@ def _output_tiles(normalize, partial=False, output_offset=""):
                     st.shared.v4.f32 [yy],{values};
                 """
             continue
-        for offset in range(0, 32, 8):
-            for i in range(offset, offset + 8, 2):
-                yield f"""
-                    mul.f32 x{i},x{i},nrm;
-                    mul.f32 x{i + 1},x{i + 1},nrm;
-                    cvt.rn.bf16x2.f32 pk{i // 2},x{i + 1},x{i};
-                """
-            packed = "{" + ",".join(f"pk{i}" for i in range(offset // 2, offset // 2 + 4)) + "}"
+        width = 16 if direct else 8
+        for offset in range(0, 32, width):
+            for i in range(offset, offset + width, 2):
+                if direct:
+                    yield f"""
+                        mov.b64 values2,{{x{i},x{i + 1}}};
+                        mul.rn.f32x2 values2,values2,norm2;
+                        mov.b64 {{x{i},x{i + 1}}},values2;
+                    """
+                else:
+                    yield f"mul.f32 x{i},x{i},nrm; mul.f32 x{i + 1},x{i + 1},nrm;"
+                yield f"cvt.rn.bf16x2.f32 pk{(i - offset) // 2},x{i + 1},x{i};"
+            packed = _regs("pk", width // 2)
+            if direct:
+                # Each lane writes a full 32-byte sector of its head.
+                yield f"st.global.v8.b32 [gp+{2 * (channel + offset)}],{packed};"
+                continue
             yield f"""
                 mad.lo.u32 xx,head,24,{(channel + offset) // 8};
                 shr.u32 yy,xx,3;
                 and.b32 yy,yy,7;
                 xor.b32 yy,xx,yy;
                 mad.lo.u32 yy,yy,16,sm;
-                {output_offset}
                 @pred st.shared.v4.b32 [yy],{packed};
             """
 
@@ -247,24 +240,95 @@ def _query(row, step, label, bank):
 """
 
 
-def _prefetch(c):
+def _advance(c, label):
     if not c.prefetch:
-        return ""
+        return "bra END;"
     return f"""
-    add.u32 nrow,bi,{c.grid};
-    setp.ge.u32 pred,nrow,{c.rows}; @pred bra END;
-    sub.u32 nq,172032,qbase; sub.u32 nm,40832,mbase;
-    add.u32 br,sm,169328;
-NEXT_WAIT:
-    mbarrier.test_wait.parity.shared::cta.b64 ok,[br],0; @!ok bra NEXT_WAIT;
-    sub.u32 tw,tid,448;
-NEXT_META:
-    {_metadata(c, "nrow", "tw", "nm")}
-    add.u32 tw,tw,64; setp.lt.u32 pred,tw,128; @pred bra NEXT_META;
-    sub.u32 idx,tid,448;
-    {_query("nrow", 64, "NEXT_Q", "nq")}
-    fence.proxy.async.shared::cta;
+        add.u32 iter,iter,1;
+        add.u32 bi,bi,{c.grid};
+        setp.lt.u32 pred,bi,{c.rows};
+        @pred bra {label};
+        bra END;
     """
+
+
+def _row_schedule(c):
+    # Two prep warps publish each query and page map. Eight softmax warps
+    # return the bank after loading its final score mask. By that point QK
+    # has finished with the query. KV slots have independent PV credits.
+    schedule = dict.fromkeys(
+        (
+            "ROW_BANKS",
+            "MAP_READY",
+            "FIRST_RING",
+            "STAT_OFFSET",
+            "PREFETCH_INIT",
+            "PREFETCH_NEXT",
+            "RELEASE_BANK",
+        ),
+        "",
+    )
+    schedule.update(
+        PRODUCER_NEXT=_advance(c, "PRODUCE"),
+        MMA_NEXT_ROW=_advance(c, "MMA_ROW"),
+        SOFT_NEXT=_advance(c, "SOFT_ROW"),
+        CORR_NEXT=_advance(c, "CORR_ROW"),
+    )
+    if not c.prefetch:
+        return schedule
+    banks = """
+        and.b32 xx,iter,1;
+        mul.lo.u32 qbase,xx,172032;
+        mul.lo.u32 mbase,xx,40832;
+        mul.lo.u32 sbank,xx,40960;
+    """
+    schedule.update(
+        ROW_BANKS=banks,
+        FIRST_RING="setp.eq.and.u32 pred,iter,0,pred;",
+        STAT_OFFSET="add.u32 sp,sp,sbank;",
+        PREFETCH_INIT="""
+            setp.lt.u32 pred,tid,4; @!pred bra CREDIT_END;
+            mad.lo.u32 br,tid,8,sm;
+            setp.lt.u32 p2,tid,2; selp.u32 tmp,2,8,p2;
+            mbarrier.init.shared::cta.b64 [br+169328],tmp;
+        CREDIT_END:
+        """,
+        PREFETCH_NEXT=f"""
+            setp.eq.u32 pred,lane,0; add.u32 br,sm,169328;
+            @pred mbarrier.arrive.shared::cta.b64 _,[br];
+            {_advance(c, "PREP_ROW")}
+        PREP_ROW:
+            {banks}
+            setp.lt.u32 pred,iter,2; @pred bra PREP_FREE;
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169344;
+            shr.u32 phase,iter,1; sub.u32 phase,phase,1; and.b32 phase,phase,1;
+        PREP_WAIT:
+            mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra PREP_WAIT;
+        PREP_FREE:
+            sub.u32 tw,tid,448;
+        NEXT_META:
+            {_metadata(c, "bi", "tw", "mbase")}
+            add.u32 tw,tw,64; setp.lt.u32 pred,tw,128; @pred bra NEXT_META;
+            sub.u32 idx,tid,448;
+            {_query("bi", 64, "NEXT_Q", "qbase")}
+            fence.proxy.async.shared::cta; bar.warp.sync 0xffffffff;
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169328;
+            setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];
+            {_advance(c, "PREP_ROW")}
+        """,
+        MAP_READY="""
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169328;
+            shr.u32 phase,iter,1; and.b32 phase,phase,1;
+        PROD_ROW_WAIT:
+            mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra PROD_ROW_WAIT;
+        """,
+        RELEASE_BANK="""
+            bar.warp.sync 0xffffffff;
+            and.b32 tmp,iter,1; mad.lo.u32 br,tmp,8,sm; add.u32 br,br,169344;
+            setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];
+        """,
+    )
+    return schedule
 
 
 def _epilogue(c):
@@ -289,9 +353,8 @@ def _epilogue(c):
         return "\n".join(lines)
     row_bytes = 768 if c.splits > 1 else 384
     drain_vectors = 6144 if c.splits > 1 else 3072
-    output_offset = "add.u32 yy,yy,32768;" if c.prefetch else ""
-    normalize = "\n".join(_output_tiles(True, partial=c.splits > 1, output_offset=output_offset))
-    return f"""
+    normalize = "\n".join(_output_tiles(True, partial=c.splits > 1, direct=c.prefetch))
+    output = f"""
     max.f32 den,den,0f0da24260;
     rcp.approx.ftz.f32 nrm,den;
     mad.lo.u32 ocol,side,0,haddr;
@@ -304,6 +367,12 @@ def _epilogue(c):
     setp.lt.and.u32 pred,head,128,pred;
 {normalize}
     bar.sync 3,128;
+    """
+    if c.prefetch:
+        return output
+    return (
+        output
+        + f"""
     mad.lo.u32 row,row,{c.splits},split;
     mad.lo.u32 idx,row,128,0;
     mul.wide.u32 gp,idx,{row_bytes};
@@ -314,7 +383,6 @@ DRAIN:
     and.b32 yy,yy,7;
     xor.b32 yy,xx,yy;
     mad.lo.u32 yy,yy,16,sm;
-    {output_offset}
     ld.shared.v4.b32 {{pk0,pk1,pk2,pk3}},[yy];
     mul.wide.u32 dsA,xx,16;
     add.u64 dsA,dsA,gp;
@@ -323,6 +391,7 @@ DRAIN:
     setp.lt.u32 pred,xx,{drain_vectors};
     @pred bra DRAIN;
     add.u32 side,side,1;"""
+    )
 
 
 @lru_cache(maxsize=1)
@@ -349,14 +418,11 @@ def generate(c, keep_ctas=0, reuse_tmem=False):
         "PV": "\n".join(_pv()),
         "RESCALE": "\n".join(_output_tiles(False)),
         "OUTPUT": _epilogue(c),
-        "LOAD_META": _metadata(c, "bi", "tid", "mbase" if c.prefetch else None),
-        "LOAD_Q": _query("bi", 512, "QLOAD", "qbase" if c.prefetch else None),
+        "LOAD_META": _metadata(c, "bi", "tid", None),
+        "LOAD_Q": _query("bi", 512, "QLOAD", None),
         "Q_BASE": "qbase" if c.prefetch else "0",
         "META_OFFSET": "add.u32 sp,sp,mbase;" if c.prefetch else "",
-        "PREFETCH_NEXT": _prefetch(c),
-        "SELECT_ROW": "",
-        "PREFETCH_INIT": "",
-        "START_PREFETCH": "",
+        **_row_schedule(c),
         "SPLITS": c.splits,
         "PAGES_PER_SPLIT": tiles * 8,
         "PAGES": c.pages,
@@ -367,7 +433,6 @@ def generate(c, keep_ctas=0, reuse_tmem=False):
         "LASTBAR": 169120 + 8 * ((tiles - 1) % 4),
         "LASTPHASE": ((tiles - 1) // 4) % 2,
         "STORE_STATS": "",
-        "NEXT_ROW": "",
     }
     parts["ALLOCATE"] = (
         ""
@@ -385,22 +450,6 @@ ALLOC_END:
         parts["KEEP_TMEM"] = (
             f"mov.u32 tmp,%ctaid.x; setp.lt.u32 pred,tmp,{keep_ctas}; @pred bra EXIT;"
         )
-    if c.prefetch:
-        parts["SELECT_ROW"] = f"""
-            div.u32 tmp,bi,{c.grid}; and.b32 tmp,tmp,1;
-            setp.eq.u32 pred,tmp,1;
-            selp.u32 qbase,172032,0,pred; selp.u32 mbase,40832,0,pred;
-            mov.u32 tmp,%ctaid.x; setp.ne.u32 pred,bi,tmp; @pred bra META_END;
-        """
-        parts["PREFETCH_INIT"] = """
-            setp.eq.u32 pred,tid,0; add.u32 br,sm,169328;
-            @pred mbarrier.init.shared::cta.b64 [br],1;
-            mov.u32 tmp,%ctaid.x; setp.ne.u32 pred,bi,tmp; @pred bra QREADY;
-        """
-        parts["START_PREFETCH"] = """
-            setp.eq.u32 pred,lane,0; add.u32 br,sm,169328;
-            @pred mbarrier.arrive.shared::cta.b64 _,[br];
-        """
     if c.splits > 1:
         parts["STORE_STATS"] = f"""
             mad.lo.u32 idx,bi,{c.splits},split;
@@ -409,12 +458,5 @@ ALLOC_END:
             add.u64 gp,gp,stats;
             st.global.v2.f32 [gp],{{den,old}};
         """
-    elif c.rows > c.grid:
-        parts["NEXT_ROW"] = """
-            mov.u32 tmp,%nctaid.x;
-            add.u32 bi,bi,tmp;
-            setp.lt.u32 pred,bi,@ROWS@;
-            @pred bra ROW_LOOP;
-        """.replace("@ROWS@", str(c.rows))
     source = re.sub(r"@([A-Z_]+)@", lambda m: str(parts[m[1]]), _template())
     return _scope_labels(source) if reuse_tmem else source

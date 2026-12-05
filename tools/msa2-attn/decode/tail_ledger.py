@@ -5,7 +5,7 @@ from statistics import median
 import cutlass
 import cutlass.cute as cute
 import torch
-from batched import force_displacement, full_reference
+from batched import force_displacement
 from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
@@ -23,7 +23,7 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     tail_geometry,
 )
 from profiling.runners.attention.sparse_shared_kv_cute_stream.ptx import _scope_labels
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 
 @dsl_user_op
@@ -90,9 +90,10 @@ def measure(args, expected, stages=STAGES, repeats=3, ncu=False):
     )
     stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     prefix_args = q[:start], kv, ids[:start], table, req[:start], pos[:start], out[:start]
+    prefix_expected = reference_rows(prefix_args, 16)
     calls = {"prefix": make_launch(prefix_args, 16)}
     calls["prefix"]()
-    check_output(out[:start], expected[:start])
+    check_output(out[:start], prefix_expected)
     for stage in stages:
         if stage == "full":
             calls[stage] = make_launch(args, 16)
@@ -101,7 +102,7 @@ def measure(args, expected, stages=STAGES, repeats=3, ncu=False):
             calls[stage] = lambda fn=k: fn(ptrs, stream)
         out.fill_(float("nan"))
         calls[stage]()
-        check_output(out[:start], expected[:start])
+        check_output(out[:start], prefix_expected)
         if stage == "ring":
             blocks = ids[start:]
             phys = torch.where(
@@ -153,4 +154,4 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = False
     for requests, mean_k in ((99, 147), (34, 150), (36, 118)):
         args = workload_inputs(workload_step("dp8", requests, mean_k)["lengths"], 128, 3945)
-        measure(args, full_reference(args, 16))
+        measure(args, reference_rows(args, 16))

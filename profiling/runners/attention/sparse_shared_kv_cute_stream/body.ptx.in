@@ -1,11 +1,11 @@
 // Derived from the elected FA4 SW64 kernel. See LICENSE.FA4.
 {
-    .reg .b32 tid,warp,lane,head,side,bi,row,sm,tbase,ap,bp,sp,tmp,xx,yy,zz,u,pp,phys,valid,lg,pos,req,idx,off,chunk,tok,byte,br,ks,t,xit,phase,scol,ocol,pcol,idesc,tw,ev,haddr,orig,sums<8>,pk<64>,vld<8>;
-    .reg .u32 split,qbase,mbase,nq,nm,nrow;
+    .reg .b32 tid,warp,lane,head,side,bi,row,sm,tbase,ap,bp,sp,tmp,xx,yy,zz,u,pp,phys,valid,lg,pos,req,idx,off,chunk,tok,byte,br,ks,t,xit,phase,scol,ocol,pcol,idesc,tw,ev,haddr,orig,sums<8>,pk<32>,vld<8>;
+    .reg .u32 iter,sbank,split,qbase,mbase,nq,nm,nrow;
     .reg .b64 stats;
     .reg .b64 packed<8>, gp,qptr,bptr,tableptr,reqptr,posptr,optr,desc,dsA,dsB;
     .reg .f32 x<128>,m,old,den,alpha,z,tmpf,mx<8>,sum<8>,nrm,bias,fa,fb,fc;
-    .reg .b16 pair<2>,residual<2>;
+    .reg .b16 pair<2>;
     .reg .pred pred,ok,p2,changed,anychange;
     mov.u64 qptr,$0;
     mov.u64 desc,$1;
@@ -25,7 +25,7 @@
     and.b32 head,tid,127;
 @ALLOCATE@
 ROW_LOOP:
-@SELECT_ROW@
+    mov.u32 iter,0;
     // One 128-head query and the page IDs for this CTA's contiguous split.
     setp.ge.u32 pred,tid,@PAGES_PER_SPLIT@;
     @pred bra META_END;
@@ -65,10 +65,13 @@ QREADY:
     bra END;
 // Four 32 KiB slots. Eight lanes each issue one 4 KiB TMA into the current slot.
 PRODUCE:
+@ROW_BANKS@
+@MAP_READY@
     mov.u32 t,0;
 PROD_LOOP:
     rem.u32 ks,t,4;
     setp.lt.u32 pred,t,4;
+@FIRST_RING@
     @pred bra PROD_NEW;
     div.u32 phase,t,4;
     sub.u32 phase,phase,1;
@@ -104,12 +107,13 @@ PROD_NEW:
     add.u32 t,t,1;
     setp.lt.u32 pred,t,@NT@;
     @pred bra PROD_LOOP;
-@START_PREFETCH@
-    bra END;
+@PRODUCER_NEXT@
 // Issue QK two tiles ahead. PV consumes the same SW64 pages with the V suffix offset.
 MMA:
     elect.sync _|pred,0xffffffff;
     @!pred bra END;
+MMA_ROW:
+@ROW_BANKS@
     mov.u32 xit,0;
 MMA_LOOP:
     setp.lt.u32 pred,xit,2;
@@ -223,10 +227,12 @@ MMA_NEXT:
     add.u32 xit,xit,1;
     setp.lt.u32 pred,xit,@NEXIT@;
     @pred bra MMA_LOOP;
-    bra END;
+@MMA_NEXT_ROW@
 // Each softmax warpgroup handles alternate tiles. Each lane owns one query head.
 SOFT:
     setmaxnreg.inc.sync.aligned.u32 192;
+SOFT_ROW:
+@ROW_BANKS@
     shr.u32 side,warp,2;
     and.b32 xx,warp,3;
     shl.b32 haddr,xx,21;
@@ -293,6 +299,7 @@ W_MAX:
     @!ok bra W_MAX;
     mad.lo.u32 idx,yy,128,head;
     mad.lo.u32 sp,idx,4,sm;
+@STAT_OFFSET@
     ld.shared.f32 fa,[sp+168064];
 FIRST_MAX:
     sub.f32 tmpf,mx0,fa;
@@ -308,6 +315,7 @@ FIRST_MAX:
     mad.lo.u32 idx,side,128,head;
     mad.lo.u32 sp,idx,4,sm;
     add.u32 sp,sp,166016;
+@STAT_OFFSET@
     st.shared.f32 [sp],alpha;
     st.shared.f32 [sp+2048],m;
     bar.warp.sync 0xffffffff;
@@ -335,8 +343,6 @@ FIRST_MAX:
     st.shared.f32 [sp+1024],den;
     add.u32 pcol,scol,64;
     tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, pk8, pk9, pk10, pk11, pk12, pk13, pk14, pk15, pk16, pk17, pk18, pk19, pk20, pk21, pk22, pk23, pk24, pk25, pk26, pk27, pk28, pk29, pk30, pk31};
-    add.u32 pcol,pcol,32;
-    tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk32, pk33, pk34, pk35, pk36, pk37, pk38, pk39, pk40, pk41, pk42, pk43, pk44, pk45, pk46, pk47, pk48, pk49, pk50, pk51, pk52, pk53, pk54, pk55, pk56, pk57, pk58, pk59, pk60, pk61, pk62, pk63};
     tcgen05.wait::st.sync.aligned;
     tcgen05.fence::before_thread_sync;
     bar.warp.sync 0xffffffff;
@@ -347,10 +353,13 @@ FIRST_MAX:
     add.u32 t,t,1;
     setp.lt.u32 pred,t,@NHALF@;
     @pred bra SOFT_LOOP;
-    bra END;
+@RELEASE_BANK@
+@SOFT_NEXT@
 // Wait for the preceding PV before scaling the accumulator on a max change.
 CORRECT:
     setmaxnreg.dec.sync.aligned.u32 88;
+CORR_ROW:
+@ROW_BANKS@
     and.b32 xx,warp,3;
     shl.b32 haddr,xx,21;
     add.u32 haddr,haddr,tbase;
@@ -369,6 +378,7 @@ W_STAT:
     mad.lo.u32 idx,side,128,head;
     mad.lo.u32 sp,idx,4,sm;
     add.u32 sp,sp,166016;
+@STAT_OFFSET@
     ld.shared.f32 alpha,[sp];
     setp.lt.f32 changed,alpha,0f3f800000;
     vote.sync.any.pred anychange,changed,0xffffffff;
@@ -406,6 +416,7 @@ W_EPI:
     @!ok bra W_EPI;
     tcgen05.fence::after_thread_sync;
     mad.lo.u32 sp,head,4,sm;
+@STAT_OFFSET@
     ld.shared.f32 den,[sp+167040];
     ld.shared.f32 z,[sp+167552];
     ld.shared.f32 m,[sp+168064];
@@ -416,10 +427,11 @@ W_EPI:
     fma.rn.f32 den,den,fa,z;
 @STORE_STATS@
 @OUTPUT@
+@CORR_NEXT@
 
 END:
     bar.sync 0;
-    @NEXT_ROW@ setp.eq.u32 pred,warp,12;
+    setp.eq.u32 pred,warp,12;
     @!pred bra EXIT;
 @KEEP_TMEM@
     tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;

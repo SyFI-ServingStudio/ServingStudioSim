@@ -6,7 +6,7 @@ from statistics import median
 import cutlass
 import cutlass.cute as cute
 import torch
-from batched import force_displacement, full_reference, physical_inputs
+from batched import force_displacement, physical_inputs
 from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
@@ -22,34 +22,81 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     merge_partials,
     tail_geometry,
 )
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 STAGES = ("setup", "ring", "scaffold", "qk", "softmax", "pv", "main", "full")
 
 
 def body(c, stage):
+    if not c.prefetch or stage in ("main", "full"):
+        return _split_body(c, stage)
+    source = generate(c)
+    a = source.index("setp.lt.u32 pred,warp,8;")
+    end = source[source.index("\nEND:") :]
+    prep = source[source.index("    setp.eq.u32 pred,warp,13;") : source.index("PRODUCE:")]
+    if stage == "setup":
+        prep = prep[prep.index("setp.eq.u32 pred,lane,0;") :]
+        i = prep.index("setp.lt.u32 pred,iter,2;")
+        j = prep.index("PREP_FREE:", i)
+        return source[:a] + "setp.lt.u32 pred,tid,448; @pred bra END;\n" + prep[:i] + prep[j:] + end
+    if stage == "ring":
+        prod = source[source.index("PRODUCE:") : source.index("MMA:")]
+        consumer = f"""
+        setp.ge.u32 pred,tid,448; @pred bra PREP;
+        setp.eq.u32 pred,warp,13; @pred bra PRODUCE;
+        setp.ne.u32 pred,tid,384; @pred bra END;
+        R_ROW:
+        mov.u32 t,0; mov.u32 sums0,0;
+        R_TILE:
+        and.b32 ks,t,3; shr.u32 phase,t,2; and.b32 phase,phase,1;
+        mad.lo.u32 br,ks,8,sm;
+        R_WAIT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br+169088],phase; @!ok bra R_WAIT;
+        mad.lo.u32 sp,ks,32768,sm; ld.shared.u32 tmp,[sp+32768]; xor.b32 sums0,sums0,tmp;
+        mbarrier.arrive.shared::cta.b64 _,[br+169120];
+        add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra R_TILE;
+        mul.wide.u32 gp,bi,49152;add.u64 gp,gp,optr;st.global.u32 [gp],sums0;
+        and.b32 tmp,iter,1;mad.lo.u32 br,tmp,8,sm;
+        mbarrier.arrive.shared::cta.b64 _,[br+169344],8;
+        add.u32 bi,bi,{c.grid}; add.u32 iter,iter,1;
+        setp.lt.u32 pred,bi,{c.rows}; @pred bra R_ROW; bra END;
+        PREP:
+        """
+        return source[:a] + consumer + prep[prep.index("setp.eq.u32 pred,lane,0;") :] + prod + end
+
+    def cut(first, last, repl="", after=""):
+        nonlocal source
+        i = source.index(first, source.index(after))
+        j = source.index(last, i)
+        source = source[:i] + repl + "\n" + source[j:]
+
+    sync = "tcgen05.fence::after_thread_sync;"
+    cut(sync, "bar.sync 3,128;", sync, after="W_EPI:")
+    if stage == "pv":
+        return source
+    cut("rem.u32 ks,t,4;", "mad.lo.u32 br,ks,8,sm;", "rem.u32 ks,t,4;", after="W_P:")
+    cut(sync, "CORR_SKIP:", sync, after="W_PREV:")
+    if stage == "softmax":
+        return source
+    signal = """
+        bar.warp.sync 0xffffffff;setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+169184];
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+169168];
+    """
+    cut(sync, "add.u32 t,t,1;", sync + signal, after="W_SOFT:")
+    cut("setp.lt.u32 pred,t,1;", "CORR_SKIP:", after="W_STAT:")
+    if stage == "scaffold":
+        cut(sync, "mad.lo.u32 br,side,8,sm;", sync + " and.b32 side,t,1;", after="W_QK:")
+    return source
+
+
+def _split_body(c, stage):
     source = generate(c)
     if stage in ("main", "full"):
         return source
     start = source.index("setp.lt.u32 pred,warp,8;")
     end = source.index("\nEND:")
-    # Keep the real next-row Q and page-map traffic in the ring control.
-    prefetch = ""
-    if c.prefetch:
-        begin = source.index("    add.u32 nrow,bi,")
-        prefetch = source[begin : source.index("// Four 32 KiB slots", begin)]
     if stage == "setup":
-        if not prefetch:
-            return source[:start] + source[end:]
-        i = prefetch.index("    add.u32 br,sm,169328;")
-        j = prefetch.index("    sub.u32 tw,tid,448;", i)
-        return (
-            source[:start]
-            + "setp.lt.u32 pred,tid,448; @pred bra END;\n"
-            + prefetch[:i]
-            + prefetch[j:]
-            + source[end:]
-        )
+        return source[:start] + source[end:]
     if stage == "ring":
         # The consumer releases each SW64 slot after reading a word. The XOR
         # written for every row and split is checked against the page table.
@@ -70,13 +117,6 @@ def body(c, stage):
         mul.wide.u32 gp,idx,{128 * 192 * (4 if c.splits > 1 else 2)};
         add.u64 gp,gp,optr; st.global.u32 [gp],sums0; bra END;
         """
-        if prefetch:
-            consumer = (
-                "setp.ge.u32 pred,tid,448; @pred bra NEXT_QUERY;\n"
-                + consumer
-                + "NEXT_QUERY:\n"
-                + prefetch
-            )
         return source[:start] + consumer + prod + source[end:]
 
     def between(s, first, last, replacement="", *, after=""):
@@ -144,7 +184,7 @@ def run(rows, stages, repeats, ncu, rank_step=None):
         args = workload_inputs(rank_step["lengths"], 128, 3945)
         label = ("WORKLOAD_LEDGER", rank_step["regime"], rows, rank_step["target_mean"] // 1024)
     q, kv, ids, table, req, pos, out = args
-    expected = full_reference(args, 16)
+    expected = reference_rows(args, 16)
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     if tail_geometry(rows, table.shape[1], sms):
         from tail_ledger import measure

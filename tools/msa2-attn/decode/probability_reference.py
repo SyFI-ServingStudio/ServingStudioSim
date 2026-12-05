@@ -131,12 +131,6 @@ def probability_model(name, build, args):
             splits = 8 if rows <= 9 else 16
         # Every split covers the same number of virtual padded page slots.
         plan = Schedule(tile=2048 // splits, splits=splits, shift=8.0)
-    elif name == "cute_paged_decode" and heads == 16 and rows <= sms:
-        def ring_reference(score, value, valid, row):
-            encoded = score.clamp(max=55.0).exp().clamp(2**-9, 448).to(torch.float8_e4m3fn).float()
-            return (encoded @ value) / encoded.sum(-1, keepdim=True)
-
-        return ring_reference
     elif name == "cute_paged_decode" and heads == 16:
         if rows >= 32 and width >= 64:
             plan = Schedule(threshold=4.0, shift=3.0)
@@ -147,7 +141,7 @@ def probability_model(name, build, args):
 
         tail = tail_geometry(rows, tables.shape[1], sms)
         splits = 1 if tail else geometry(rows, tables.shape[1], sms).splits
-        plan = Schedule(splits=splits, threshold=2 * LOG2E, shift=5.0, encoding="cute-pair")
+        plan = Schedule(splits=splits, threshold=2 * LOG2E, shift=5.0)
     elif name == "flashmla_port":
         mode, span = module.selection(rows, heads, width)
         plan = Schedule(
