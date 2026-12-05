@@ -6,8 +6,8 @@
      l2_size = getattr(props, "L2_cache_size", 0) or 0
 -    return max(64 * 1024 * 1024, 2 * int(l2_size))
 +    return max(256 << 20, 2 * int(l2_size))
- 
- 
+
+
  def clear_l2_cache(buffer: Any) -> None:
 --- a/profiling/runners/attention/deepinfer_kv_tilelang.py
 +++ b/profiling/runners/attention/deepinfer_kv_tilelang.py
@@ -35,7 +35,7 @@
 +            assert torch.equal(state_cache[0, i % state_size, 0], score[i])
 +            assert torch.equal(state_cache[0, i % state_size, 1], latent[i])
          return lambda: cp.compress_and_update_state_prefill(*args)
- 
+
      n_c = compressed_rows(num_tokens, compress_ratio)
 --- a/profiling/runners/gemm/deepgemm.py
 +++ b/profiling/runners/gemm/deepgemm.py
@@ -48,7 +48,7 @@
 +        a_bf16 = torch.randint(-1, 2, (m, k), device="cuda", dtype=torch.int8).bfloat16()
 +        b_bf16 = torch.randint(-1, 2, (n, k), device="cuda", dtype=torch.int8).bfloat16()
          out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
- 
+
          use_ue8m0 = torch.cuda.get_device_capability()[0] >= 10
 @@ -197,6 +197,14 @@
          # DeepGEMM's first launch can transiently fail ("doesn't have storage");
@@ -62,20 +62,20 @@
 +            expected = (a_bf16[start:start + 256].float() @ rhs).bfloat16()
 +            torch.testing.assert_close(actual[start:start + 256], expected, rtol=0, atol=0)
 +        del rhs, expected, actual
- 
+
          time_ms = Timer.cupti(kernel)
          energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
 --- a/profiling/runners/gemm/torch.py
 +++ b/profiling/runners/gemm/torch.py
 @@ -95,11 +95,19 @@
- 
+
      try:
          torch_dtype = dtype.torch()
 -        activations = torch.randn(m, k, dtype=torch_dtype, device="cuda")
 -        weight = torch.randn(n, k, dtype=torch_dtype, device="cuda")
 +        activations = torch.randint(-1, 2, (m, k), device="cuda", dtype=torch.int8).to(torch_dtype)
 +        weight = torch.randint(-1, 2, (n, k), device="cuda", dtype=torch.int8).to(torch_dtype)
- 
+
          def kernel():
              return functional.linear(activations, weight)
 +
@@ -86,7 +86,7 @@
 +            expected = (activations[start:start + 256].float() @ rhs).bfloat16()
 +            torch.testing.assert_close(actual[start:start + 256], expected, rtol=0, atol=0)
 +        del rhs, expected, actual
- 
+
          # Match alignment's effective-duration boundary for split-K assemblies.
          time_ms = Timer.cupti(kernel, interval_union=True)
 --- a/profiling/runners/elementwise/silu_and_mul_vllm_cuda.py
@@ -100,10 +100,10 @@
 -        )
 +        inputs = torch.randint(-1, 2, (num_tokens, 2 * hidden_dim), dtype=torch.int8, device=device, generator=generator).bfloat16()
          out = torch.empty((num_tokens, hidden_dim), dtype=torch.bfloat16, device=device)
- 
+
          def launch() -> None:
 @@ -41,7 +39,7 @@
- 
+
          launch()
          torch.cuda.synchronize()
 -        torch.testing.assert_close(out, silu_and_mul_reference(torch, inputs), rtol=2e-2, atol=2e-2)
