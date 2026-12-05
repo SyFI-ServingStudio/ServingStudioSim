@@ -31,9 +31,14 @@ __device__ void select_row(ScoreArgs a, int *out, int row, unsigned long long *s
         select_planes<T, 16, Trace>(p, a.ends, out, a.stride, stamps, row);
 }
 
-template <int T, bool Trace>
+template <int T, bool Trace, bool One>
 __global__ __launch_bounds__(T) void merge(ScoreArgs a, int *out, unsigned long long *stamps) {
-    select_row<T, Trace>(a, out, blockIdx.x, stamps);
+    if constexpr (One)
+        select_planes<T, 1, Trace>(reinterpret_cast<const uint4 *>(a.planes), a.ends, out, a.stride,
+                                   stamps, blockIdx.x);
+    else
+        select_planes<T, 2, Trace>(reinterpret_cast<const uint4 *>(a.planes), a.ends, out, a.stride,
+                                   stamps, blockIdx.x);
 }
 
 __global__ void enumerate_blocks(const int *ends, int *out) {
@@ -47,15 +52,23 @@ template <int R> constexpr int AccStages = R == 1 ? 3 : 1;
 constexpr int KeyStages = 4;
 constexpr int SharedBytes = KeyStages * 8192;
 
-template <int R, int Stage, bool Trace, bool Coop>
+template <int R, int Stage, bool Trace, bool Coop, bool One = true>
 __global__ __launch_bounds__(Threads<R>) void score(ScoreArgs a, const __grid_constant__ CUtensorMap k,
                                                     const __grid_constant__ CUtensorMap q, int *out,
                                                     unsigned long long *merge_trace) {
+    // Cooperating CTAs can visit more than one request. Hold one tensor
+    // memory allocation for their entire scoring phase.
+    __shared__ unsigned persistent_tm;
     if constexpr (Coop) {
+        if (threadIdx.x / 32 == 1) {
+            allocate_tensor<tensor_columns<R, KeyStages, AccStages<R>>()>(persistent_tm);
+        }
+        __syncthreads();
         // A cooperative grid cannot oversubscribe the hardware. Reuse each
         // resident CTA for successive requests when the batch exceeds capacity.
         for (int req = blockIdx.y; req < a.batch; req += gridDim.y) {
-            stream_scores<R, Groups<R>, KeyStages, AccStages<R>, Stage, Trace>(a, k, q, req);
+            stream_scores<R, Groups<R>, KeyStages, AccStages<R>, Stage, Trace, true>(a, k, q, req,
+                                                                                     persistent_tm);
             if (req + gridDim.y < a.batch)
                 __syncthreads();
         }
@@ -63,11 +76,18 @@ __global__ __launch_bounds__(Threads<R>) void score(ScoreArgs a, const __grid_co
         stream_scores<R, Groups<R>, KeyStages, AccStages<R>, Stage, Trace>(a, k, q, blockIdx.y);
     }
     if constexpr (Coop) {
+        if (threadIdx.x / 32 == 1) {
+            free_tensor<tensor_columns<R, KeyStages, AccStages<R>>()>(persistent_tm);
+        }
         cooperative_groups::this_grid().sync();
         if constexpr (Stage == 5) {
             int n = a.batch * R;
             for (int row = blockIdx.y * gridDim.x + blockIdx.x; row < n; row += gridDim.x * gridDim.y) {
-                select_row<Threads<R>, Trace>(a, out, row, merge_trace);
+                if constexpr (One)
+                    select_planes<Threads<R>, 1, Trace>(reinterpret_cast<const uint4 *>(a.planes),
+                                                        a.ends, out, a.stride, merge_trace, row);
+                else
+                    select_row<Threads<R>, Trace>(a, out, row, merge_trace);
                 __syncthreads();
             }
         }
@@ -75,11 +95,11 @@ __global__ __launch_bounds__(Threads<R>) void score(ScoreArgs a, const __grid_co
 }
 
 template <int R> int prepare(Plan &p, int sms, int supports_cooperative) {
-    constexpr int Used = AccStages<R> * R * 16 + KeyStages * 4 + ((R * 16 + 127) / 128) * 4;
-    constexpr int Columns = Used <= 64 ? 64 : Used <= 128 ? 128 : Used <= 256 ? 256 : 512;
+    constexpr int Columns = tensor_columns<R, KeyStages, AccStages<R>>();
     int resident = 0;
-    auto rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, score<R, 5, false, true>,
-                                                            Threads<R>, SharedBytes);
+    auto kernel = (p.stride + 31) / 32 <= Threads<R> ? score<R, 5, false, true, true>
+                                                     : score<R, 5, false, true, false>;
+    auto rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, Threads<R>, SharedBytes);
     if (rc != cudaSuccess)
         return rc;
     int grid_cap = sms * min(resident, 512 / Columns);
@@ -114,8 +134,10 @@ int dispatch(Plan p, ScoreArgs a, CUtensorMap *k, CUtensorMap *q, int *out, cuda
     dim3 grid(p.splits, p.active_requests);
     if (p.mode == Cooperative) {
         void *args[] = {&a, k, q, &out, &merge_trace};
-        return cudaLaunchCooperativeKernel((const void *)score<R, Stage, Trace, true>, grid, Threads<R>,
-                                           args, SharedBytes, stream);
+        auto kernel = (p.stride + 31) / 32 <= Threads<R> ? score<R, Stage, Trace, true, true>
+                                                         : score<R, Stage, Trace, true, false>;
+        return cudaLaunchCooperativeKernel((const void *)kernel, grid, Threads<R>, args, SharedBytes,
+                                           stream);
     }
     score<R, Stage, Trace, false>
         <<<grid, Threads<R>, SharedBytes, stream>>>(a, *k, *q, out, merge_trace);
@@ -125,9 +147,12 @@ int dispatch(Plan p, ScoreArgs a, CUtensorMap *k, CUtensorMap *q, int *out, cuda
             return rc;
 #define MERGE(t)                                                                                       \
     case t:                                                                                            \
-        merge<t, Trace><<<p.batch * R, t, 0, stream>>>(a, out, merge_trace);                           \
+        merge<t, Trace, true><<<p.batch * R, t, 0, stream>>>(a, out, merge_trace);                     \
         break;
-        switch (p.merge_threads) { MERGE(128) MERGE(256) MERGE(512) MERGE(1024) }
+        if ((p.stride + 31) / 32 > p.merge_threads)
+            merge<1024, Trace, false><<<p.batch * R, 1024, 0, stream>>>(a, out, merge_trace);
+        else
+            switch (p.merge_threads) { MERGE(128) MERGE(256) MERGE(512) MERGE(1024) }
 #undef MERGE
         rc = cudaGetLastError();
     }

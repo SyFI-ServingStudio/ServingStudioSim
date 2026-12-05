@@ -69,7 +69,7 @@ impl KernelSpec for FusedBlockIndexerDecodeSpec {
                 == (16, 128, 4, 16, 64, 128)
                 && c.dtype == DType::Mxfp4E2m1 && (1..=9).contains(&c.next_n)
                 && (1..=1_048_576).contains(&c.max_context_len),
-            "split_context requires 16x128 MXFP4, 4:1 pooling, 64-key pages, 16-token blocks, top-128, at most nine rows and 65536 blocks"
+            "fused block selection requires 16x128 MXFP4, 4:1 pooling, 64-key pages, 16-token blocks, top-128, at most nine rows and 65536 blocks"
         );
         Ok(())
     }

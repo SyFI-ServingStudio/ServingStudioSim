@@ -125,7 +125,7 @@ pub struct CompressedBlockIndexerOpConfig {
 pub struct CompressedBlockIndexerOpInput {
     /// `(query_len, context_len)` per prefill request, context including the query.
     pub prefill_query_context_pairs: Vec<(u32, u32)>,
-    /// Resident KV before each live decode row.
+    /// Resident KV before each live decode row, in request order.
     pub decode_kv_lens: Vec<u32>,
     /// Decode rows the launches cover: a graph's padded rows, else the live rows.
     pub decode_rows: u32,
@@ -503,7 +503,7 @@ impl CompressedBlockIndexerOp {
         };
         let fused_input = FusedBlockIndexerDecodeKernelInput {
             batch_size: w.requests,
-            context_len: w.context,
+            context_len: w.final_context,
         };
         let mut chain = if live {
             [
@@ -607,6 +607,8 @@ struct DecodeWork {
     requests: u32,
     /// Mean context (tokens, own row included) over the live rows.
     context: u32,
+    /// Mean final row context over live verify requests, for the fused launch.
+    final_context: u32,
     /// Compressed keys of that context: `max(1, floor(context / ratio))`.
     keys: u32,
     /// Candidate blocks: `ceil(keys / keys_per_block)`.
@@ -618,6 +620,7 @@ impl DecodeWork {
         rows: 0,
         requests: 0,
         context: 0,
+        final_context: 0,
         keys: 0,
         blocks: 0,
     };
@@ -639,11 +642,18 @@ fn decode_work(
         .sum::<u64>()
         .div_ceil(live);
     let context = u32::try_from(context).expect("mean decode context fits u32");
+    let groups = input.decode_kv_lens.chunks(r.decode_next_n as usize);
+    let requests = groups.len() as u64;
+    let final_context = groups
+        .map(|rows| u64::from(rows[rows.len() - 1]) + 1)
+        .sum::<u64>()
+        .div_ceil(requests);
     let keys = (context / r.compress_ratio).max(1);
     Some(DecodeWork {
         rows,
         requests: rows.div_ceil(r.decode_next_n),
         context,
+        final_context: u32::try_from(final_context).expect("mean final context fits u32"),
         keys,
         blocks: keys.div_ceil(r.keys_per_block),
     })
@@ -813,6 +823,14 @@ mod tests {
         assert_eq!(w.context, 65_536);
         assert_eq!(w.keys, 16_384);
         assert_eq!(w.blocks, 4096);
+        // The last row crosses the all-blocks-fit boundary, although the
+        // mean query row still sees fewer than 2049 original tokens.
+        let verify = CompressedBlockIndexerOpInput {
+            decode_kv_lens: (2040..2049).collect(),
+            ..Default::default()
+        };
+        let w = decode_work(&verify, &r).unwrap();
+        assert_eq!((w.context, w.final_context), (2045, 2049));
         assert!(decode_work(&CompressedBlockIndexerOpInput::default(), &r).is_none());
     }
 
@@ -894,7 +912,7 @@ mod tests {
                 let fused = k
                     .eval(&FusedBlockIndexerDecodeKernelInput {
                         batch_size: w.requests,
-                        context_len: w.context,
+                        context_len: w.final_context,
                     })
                     .m
                     .time_ms;

@@ -51,14 +51,38 @@ struct ScoreArgs {
     unsigned long long *trace;
     unsigned *planes;
 };
-template <int R, int Groups, int KStages, int DStages, int Stage, bool Trace = false>
-__device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &kmap,
-                                              const CUtensorMap &qmap, int req) {
+template <int R, int KStages, int DStages> constexpr int tensor_columns() {
+    constexpr int used = DStages * (16 * R) + KStages * 4 + ((16 * R + 127) / 128) * 4;
+    return used <= 64 ? 64 : used <= 128 ? 128 : used <= 256 ? 256 : 512;
+}
+
+template <int Columns> __device__ void allocate_tensor(unsigned &address) {
+    asm volatile(
+        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0],%1;" ::"r"(shared_addr(&address)),
+        "n"(Columns));
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+}
+
+template <int Columns> __device__ void free_tensor(unsigned address) {
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0,%1;" ::"r"(address), "n"(Columns));
+}
+
+__device__ void invalidate_barrier(unsigned long long *barrier) {
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(shared_addr(barrier)) : "memory");
+}
+
+template <int R, int Groups, int KStages, int DStages, int Stage, bool Trace = false,
+          bool Persistent = false>
+__device__ __forceinline__ void stream_scores(const ScoreArgs &p, const CUtensorMap &kmap,
+                                              const CUtensorMap &qmap, int req,
+                                              unsigned persistent_tm = 0) {
     constexpr int N = 16 * R;
-    constexpr int Used = DStages * N + KStages * 4 + ((N + 127) / 128) * 4;
-    constexpr int Columns = Used <= 64 ? 64 : Used <= 128 ? 128 : Used <= 256 ? 256 : 512;
+    constexpr int Columns = tensor_columns<R, KStages, DStages>();
     constexpr int SF = DStages * N, SFQ = SF + KStages * 4;
     constexpr int PerGroup = (R + Groups - 1) / Groups;
+    // A full set of three-row groups needs no per-row tail predicate. Removing
+    // these predicates lets the nine-row scorer keep two CTAs resident per SM.
+    constexpr bool FullGroups = R % Groups == 0;
     extern __shared__ __align__(1024) char key_storage[];
     char (*k_tile)[8192] = reinterpret_cast<char (*)[8192]>(key_storage);
     __shared__ __align__(1024) char q_tile[N * 64];
@@ -66,7 +90,7 @@ __device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &km
     __shared__ __align__(16) unsigned q_sf[((N + 127) / 128) * 128];
     __shared__ unsigned long long q_ready, k_ready[KStages], k_free[KStages], d_ready[DStages],
         d_free[DStages];
-    __shared__ unsigned tm;
+    __shared__ unsigned allocated_tm;
     int t = threadIdx.x, warp = t / 32, lane = t % 32;
     int end = p.ends[req * R + R - 1];
     int nt = (end + 511) / 512;
@@ -88,21 +112,19 @@ __device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &km
             init_bar(d_ready + j);
             init_bar(d_free + j, Groups * 4);
         }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         bulk_tile(q_tile, &qmap, req * N, &q_ready);
         expect(&q_ready, N * 64);
     }
-    if (warp == 1) {
-        asm volatile(
-            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0],%1;" ::"r"(shared_addr(&tm)),
-            "n"(Columns));
-        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
-    }
+    if (!Persistent && warp == 1)
+        allocate_tensor<Columns>(allocated_tm);
     if (t < ((N + 127) / 128) * 128)
         q_sf[scale_index(t)] = t < N ? p.qs[req * N + t] : 0;
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncthreads();
     if constexpr (Trace)
         stamps[1] = timer();
+    unsigned tm = Persistent ? persistent_tm : allocated_tm;
     if (warp == 0 || warp == 2) {
         const int *table = p.table + size_t(req) * p.table_stride;
         const int pages = (end / 4 + 63) / 64;
@@ -182,7 +204,8 @@ __device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &km
         int ends[PerGroup];
 #pragma unroll
         for (int j = 0; j < PerGroup; ++j)
-            ends[j] = (group * PerGroup + j) < R ? p.ends[req * R + group * PerGroup + j] : 0;
+            ends[j] =
+                (FullGroups || group * PerGroup + j < R) ? p.ends[req * R + group * PerGroup + j] : 0;
         for (int i = 0; i < last - first; ++i) {
             int ds = i % DStages, key = (first + i) * 128 + key_lane;
             wait_bar(d_ready + ds, (i / DStages) & 1);
@@ -194,13 +217,13 @@ __device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &km
 #pragma unroll
                 for (int j = 0; j < PerGroup; ++j) {
                     int r = group * PerGroup + j;
-                    if (r < R)
+                    if (FullGroups || r < R)
                         tload(tm + ds * N + ((warp % 4) * 32u << 16) + r * 16, acc[j]);
                 }
                 asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 #pragma unroll
                 for (int j = 0; j < PerGroup; ++j)
-                    if (group * PerGroup + j < R)
+                    if (FullGroups || group * PerGroup + j < R)
                         pin(acc[j]);
                 asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 if (!lane)
@@ -210,7 +233,7 @@ __device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &km
 #pragma unroll
                 for (int j = 0; j < PerGroup; ++j) {
                     int r = group * PerGroup + j;
-                    if (r < R) {
+                    if (FullGroups || r < R) {
                         float mx = acc[j][0];
                         if constexpr (Stage >= 3) {
 #pragma unroll
@@ -257,8 +280,21 @@ __device__ __forceinline__ void stream_scores(ScoreArgs p, const CUtensorMap &km
     if constexpr (Trace)
         stamps[3] = timer();
     __syncthreads();
-    if (warp == 1)
-        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0,%1;" ::"r"(tm), "n"(Columns));
+    if (!Persistent && warp == 1)
+        free_tensor<Columns>(tm);
+    if constexpr (Persistent) {
+        if (!t) {
+            invalidate_barrier(&q_ready);
+            for (int j = 0; j < KStages; ++j) {
+                invalidate_barrier(k_ready + j);
+                invalidate_barrier(k_free + j);
+            }
+            for (int j = 0; j < DStages; ++j) {
+                invalidate_barrier(d_ready + j);
+                invalidate_barrier(d_free + j);
+            }
+        }
+    }
     if constexpr (Trace) {
         stamps[4] = timer();
         if (!lane) {
