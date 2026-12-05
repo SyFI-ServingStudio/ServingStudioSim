@@ -1,0 +1,5 @@
+lane,config,runtime,db,exported,missing,by_kind
+ideal_decode,k0_cap8192,runtime_pp,step1_runtime_pp,True,0,
+ideal64,k0_cap8192,runtime_pp,step1_runtime_pp,True,0,
+ideal_decode,k8_cap8192,runtime_pp,step1_runtime_pp,True,0,
+ideal64,k8_cap73364,runtime_pp,step1_runtime_pp,True,11,compress_state_prefill:tilelang=2 fused_norm_rope_cast:tilelang=2 mega_gate:deepgemm_sm100=6 mega_moe:deepgemm_sm100=1

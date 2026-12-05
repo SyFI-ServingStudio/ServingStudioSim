@@ -1,0 +1,19 @@
+{
+ "arch": {
+  "speculative_iter": {
+   "type": "minimax_m4_tp_attn_ep_moe_dspark",
+   "model_config": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/runtime_pp/model/config/minimax_m4.json",
+   "fp8": true,
+   "tp_size": 1,
+   "max_model_len": 1048576,
+   "max_batch_tokens": 8192,
+   "draft_tokens": 0,
+   "routing": "popularity",
+   "moe_path": "mega_moe",
+   "expert_popularity_file": "/raid/kanzhu/ServingStudio/wt-m4-pricing/tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json"
+  }
+ },
+ "gpu": "NVIDIA B200",
+ "log_dir": "/raid/kanzhu/ServingStudio/wt-m4-pricing/logs/20261205_0_m4_pricing/validate/run",
+ "cases_file": "/raid/kanzhu/ServingStudio/wt-m4-pricing/logs/20261205_0_m4_pricing/validate/cases.json"
+}

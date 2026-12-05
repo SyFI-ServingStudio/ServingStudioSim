@@ -1,0 +1,4 @@
+lane,config,runtime,db,exported,missing,by_kind
+step1_ideal,ideal_agentx_virtual_c512,runtime_pp,step1_runtime_pp,True,7,compress_state_prefill:tilelang=1 fused_norm_rope_cast:tilelang=1 mega_gate:deepgemm_sm100=5
+step1_ideal,ideal_v31_virtual_c1152,runtime_pp,step1_runtime_pp,True,7,compress_state_prefill:tilelang=1 fused_norm_rope_cast:tilelang=1 mega_gate:deepgemm_sm100=5
+step1_ideal,packed_native,runtime_pp,step1_runtime_pp,True,7,compress_state_prefill:tilelang=1 fused_norm_rope_cast:tilelang=1 mega_gate:deepgemm_sm100=5

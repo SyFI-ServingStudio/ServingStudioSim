@@ -1,0 +1,8 @@
+lane,unique_missing,in_routing_queue,routing_batches,new_beyond_routing_queue,by_kind
+ideal64,11,0,,11,compress_state_prefill:tilelang=2 fused_norm_rope_cast:tilelang=2 mega_gate:deepgemm_sm100=6 mega_moe:deepgemm_sm100=1
+ideal_decode,0,0,,0,
+scale_decode,165,1,proxy=1,164,mega_moe:deepgemm_sm100=165
+scale_prefill,180,16,ep8_core=15 proxy=1,164,mega_moe:deepgemm_sm100=180
+step1_ideal,7,0,,7,compress_state_prefill:tilelang=1 fused_norm_rope_cast:tilelang=1 mega_gate:deepgemm_sm100=5
+step1_wide,83,63,ep8_core=55 ep8_wide=8,20,compress_state_prefill:tilelang=3 fused_norm_rope_cast:tilelang=3 mega_moe:deepgemm_sm100=63 moe_ep_reduce_scatter:mnnvl_lamport=6 row_all_gather:mnnvl_lamport=8
+ALL (deduplicated),257,64,,193,compress_state_prefill:tilelang=5 fused_norm_rope_cast:tilelang=3 mega_gate:deepgemm_sm100=6 mega_moe:deepgemm_sm100=165 moe_ep_reduce_scatter:mnnvl_lamport=6 row_all_gather:mnnvl_lamport=8

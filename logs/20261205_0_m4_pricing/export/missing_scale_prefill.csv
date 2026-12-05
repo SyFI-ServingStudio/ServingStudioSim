@@ -1,0 +1,13 @@
+lane,config,runtime,db,exported,missing,by_kind
+scale_prefill,owner_g8_ep16_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,owner_g4_ep16_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,dp8_ep16_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,tp8_ep16_full_k0_c64,runtime,step1_runtime,True,15,mega_moe:deepgemm_sm100=15
+scale_prefill,owner_g8_ep32_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,owner_g4_ep32_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,dp8_ep32_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,tp8_ep32_full_k0_c64,runtime,step1_runtime,True,15,mega_moe:deepgemm_sm100=15
+scale_prefill,owner_g8_ep64_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,owner_g4_ep64_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,dp8_ep64_full_k0_c64,runtime,step1_runtime,True,55,mega_moe:deepgemm_sm100=55
+scale_prefill,tp8_ep64_full_k0_c64,runtime,step1_runtime,True,15,mega_moe:deepgemm_sm100=15
