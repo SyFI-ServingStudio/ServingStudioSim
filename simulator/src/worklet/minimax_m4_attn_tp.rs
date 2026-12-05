@@ -18,7 +18,7 @@
 //!                    FP8 KV write (page 16)                         (indexer lane's glue kind)
 //! indexer_select     index q/k norm+rope+FP4, 4:1 key compression,  PLACEHOLDER
 //!                    logits, block max, top-128 blocks              (indexer lane's op)
-//! attn_decode        MQA over the 128 selected blocks, decode/verify rows (split_decode)
+//! attn_decode        MQA over the 128 selected blocks, decode/verify rows (split_decode | triton, per-point min)
 //!                    (`decode_q_len` rows per request)           (sparse_shared_kv_mqa_attention)
 //! attn_prefill       the same kind per prefill chunk (trtllm_selected_pages)
 //! o_proj             FP8 GEMM  T x 7168 x heads/tp*192             (single_gemm, deepgemm)
