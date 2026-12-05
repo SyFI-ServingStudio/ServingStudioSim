@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 import yaml
-from prepare import D,R,S,weights,TPL
+from prepare import D,R,S,weights,TPL,routed
 from runpool import run_one
 
 P=S.parent/'step1'
@@ -14,7 +14,7 @@ def task(trace,l,ep,c,family=family):
     cfg=yaml.safe_load((P/'presets_verified'/f'production_{trace}_{l}_c128.yaml').read_text())
     g=cfg['pools']['main']['groups'][0]
     tp=TPL[l]
-    g['arch']['dp_size']=ep//tp
+    routed(g['arch'])['dp_size']=ep//tp
     g['worker']['attn_gpu_memory_gb']=259.2-16-weights(tp,ep)[0]/1e9
     cfg['workload']['max_concurrency']=c
     run=D/family/trace/f'{l}_ep{ep}_full_k0_c{c}'

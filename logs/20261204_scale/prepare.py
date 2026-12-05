@@ -1,11 +1,14 @@
 """Step-2 inputs with one coordinated EP group per NVL72 allocation."""
 import csv, fcntl, hashlib, json, math, os, tempfile
 from pathlib import Path
+import sys
 import yaml
 
 D=Path(__file__).resolve().parent
 R=D.parents[1]
 S=R.parent/'wt-m4-method/logs/20261204_method/step2'
+sys.path.insert(0,str(R/'tools/m4-pricing'))
+from m4_pricing import routed
 TPL={'owner_g8':8,'owner_g4':4,'dp8':1,'tp8':8}
 WINDOW_BYTES=32768*20480
 BASE=[1,2,4,8,12,16,24,32,48,64,80,96,128,256]
@@ -53,7 +56,7 @@ def make(trace,layout,ep,k,c,family='runs',duration=10800000,slots=None):
     cfg=yaml.safe_load((S/'runs'/trace/f'{layout}_{cohort}_k{k}_c1/raw/run_config.yaml').read_text())
     group=cfg['pools']['main']['groups'][0]
     arch=group['arch']
-    arch['dp_size']=ep//tp
+    routed(arch)['dp_size']=ep//tp
     if layout!='dp8': arch['tp_size']=tp
     gb,slots=budget(layout,ep,slots)
     group['worker']['attn_gpu_memory_gb']=gb

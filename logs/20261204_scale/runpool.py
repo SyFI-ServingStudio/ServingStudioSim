@@ -6,6 +6,8 @@ from admission import can_start,processes,snapshot
 from prepare import D,R,make,grid,budget,TPL
 sys.path.insert(0,str(R))
 from launcher.exec import _build_subprocess_env
+sys.path.insert(0,str(R/'tools/m4-pricing'))
+from m4_pricing import pricing_env
 
 def run_one(task):
     run,_=task
@@ -45,21 +47,19 @@ def _run_one(task):
         (run/'raw').symlink_to(raw,target_is_directory=True)
     env=_build_subprocess_env()
     env.update(SERVINGSTUDIO_NO_GPU='1',OPENBLAS_NUM_THREADS='1',RAYON_NUM_THREADS='1',OMP_NUM_THREADS='1',TOKIO_WORKER_THREADS='1',M4_SCALE_AUDIT='1')
-    if '_ep8_' not in run.name:
-        env['M4_SCALE_CURVES']=str(D/('smoke_curves.csv' if any(a in run.parts for a in ('smoke','fixed_ep8')) else 'kernel_curves.csv'))
-        if any(a.startswith('corrected') for a in run.parts):
-            env['M4_SCALE_CURVES']=str(D/'busiest_curves.csv')
-        env['PYTHONPATH']=str(D/'bridge')+os.pathsep+env['PYTHONPATH']
     if 'corrected_mem_release' in run.parts or ((D/'compact.valid').exists() and 'corrected_mem_keep' not in run.parts):
         env['SERVINGSTUDIO_RELEASE_TERMINAL_TIMES']='1'
     runtime=R
     if any(a.endswith('prefill') for a in run.parts):
         from prepare import S
         runtime=S.parent/'step1/runtime'
-        env['PYTHONPATH']=str(D/'bridge')+os.pathsep+str(runtime)+os.pathsep+env['PYTHONPATH']
+        env['PYTHONPATH']=str(runtime)+os.pathsep+env['PYTHONPATH']
+    # EP16/32/64 MegaMoE is priced from rig rows in the pricing DB; the frozen
+    # step-1 runtime needs the rig key (tools/m4-pricing/patch_runtime.sh).
     binary=runtime/'target/release/simulator'
-    if runtime!=R and os.environ.get('M4_SCALE_PREFILL_BIN'):
+    if runtime!=R:
         binary=Path(os.environ['M4_SCALE_PREFILL_BIN'])
+    pricing_env(env,runtime)
     with (run/'stdout.log').open('a') as log:
         while True:
             with (D/'cpu.lock').open('a') as lock:
