@@ -87,12 +87,23 @@ def _pack_probabilities():
             # probability can give large relative PV error for signed values.
             pair = (i - lo) // 2
             yield f"""
-                cvt.rn.f16x2.f32 xx,x{i + 1},x{i};
-                cvt.rn.satfinite.e4m3x2.f16x2 pair{pair},xx;
-                cvt.rn.f16x2.e4m3x2 yy,pair{pair};
-                sub.rn.f16x2 xx,xx,yy;
-                cvt.rn.satfinite.e4m3x2.f16x2 residual{pair},xx;
+                cvt.rn.satfinite.e4m3x2.f32 pair{pair},x{i + 1},x{i};
             """
+            # Round P to three mantissa bits in FP32. The added power of
+            # two has one E4M3 ULP as its FP32 ULP. Clamp its exponent for
+            # subnormals. P is bounded by 32*exp(2), below E4M3 saturation.
+            for k in (i, i + 1):
+                yield f"""
+                    mov.b32 xx,x{k};
+                    and.b32 xx,xx,0x7f800000;
+                    max.u32 xx,xx,0x3c800000;
+                    add.u32 xx,xx,0x0a000000;
+                    mov.b32 fa,xx;
+                    add.rn.f32 fb,fa,x{k};
+                    sub.rn.f32 fb,fb,fa;
+                    sub.rn.f32 x{k},x{k},fb;
+                """
+            yield f"cvt.rn.satfinite.e4m3x2.f32 residual{pair},x{i + 1},x{i};"
         yield f"mov.b32 pk{lo // 4},{{pair0,pair1}};"
         yield f"mov.b32 pk{32 + lo // 4},{{residual0,residual1}};"
     yield from _reduce("add.f32", "sum")
