@@ -1,0 +1,51 @@
+deployment: unified
+workload:
+  trace_files:
+  - trace/m4_full_trace/agentx_uncapped_m4al45.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags:
+  - dependency
+  - speculative
+  arrival_mode: saturated
+  max_concurrency: ${conc}
+  run_to_end: false
+  duration_ms: 10800000
+  tree_idle_cap_s: 300
+  system_idle_cap_s: 10
+io:
+  log_dir: /raid/kanzhu/ServingStudio/wt-minimax-m4/logs/20261204_full_trace/runs/agentx/dp8_base_c{conc}
+  cost_log_mode: full
+  kv_log_stride: 1
+pools:
+  main:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 1
+      arch:
+        type: minimax_m4_dp_attn_ep_moe_dspark
+        model_config: model/config/minimax_m4.json
+        fp8: true
+        dp_size: 8
+        max_model_len: 1048576
+        max_batch_tokens: 8192
+        draft_tokens: 8
+        routing: uniform
+      worker:
+        type: speculative
+        max_batch_tokens: 8192
+        batch_policy: mix
+        draft_tokens: 8
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 9
+        dp_placement: vllm-least-loaded
+sweep:
+  conc:
+  - 8
+  - 16
+  - 32
+  - 64
+analyze_subjects:
+- slo-general
+- throughput
+- kv-occupancy
+- kernel-time-share

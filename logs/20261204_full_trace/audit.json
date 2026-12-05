@@ -1,0 +1,27 @@
+{
+  "first_commit": "2b90b07e",
+  "final_commit": "31cd74c11850422b10da514c3096a24c086d0af3",
+  "trace_inputs": [
+    "08dca170eb60cc2d74e693fae41bf2aecbbcc3fcf87b423ad87cef07d680e140  trace/m4_full_trace/agentx_uncapped_m4al45.csv",
+    "b6553f0a68765ff042b7a440d6a539a376f07b46a1a93d7ab425a83a414f40cf  ../wt-m4-workload/trace/m4_workload/v31pd_preserving_m4al45.csv"
+  ],
+  "profile_db_git_tree": "825c975cdd17848e22e3d2ced389e3766fa40296",
+  "changed_timing_rows": [
+    [
+      "NVIDIA B200",
+      "gluon_paged_tcgen05",
+      16,
+      1503
+    ]
+  ],
+  "runs": 42,
+  "iterations": 6632855,
+  "max_reconcile_ms": 0.00015858677215874195,
+  "max_throughput_counter_discrepancy_pct": 0.14817302106345798,
+  "subjects_ok": 168,
+  "v31_dp8_max_admitted_context": {
+    "10": 366622,
+    "25": 464971,
+    "50": 310567
+  }
+}

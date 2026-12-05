@@ -1,0 +1,43 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "sparse_shared_kv_mqa_attention": "f692678d5641a8e3f252724cf499e35a28fcb4e2a992bf0240006cc6d643c161"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/tmp/tmpxjirgd05/left"
+  },
+  "output": {
+    "files": {
+      "sparse_shared_kv_mqa_attention": "eed118f18687b50a6e322bd3f182b02c414b9cc535ea1c271191a998434ed943"
+    },
+    "path": "/raid/kanzhu/ServingStudio/tmp/tmpxjirgd05/union",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "sparse_shared_kv_mqa_attention": "704e8bcdd49028b990282242f8bb5cf28356f3963e1bea56b6556d96be77f4ed"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/tmp/tmpxjirgd05/right"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 1503,
+    "left_rows": 14292,
+    "right_rows": 1503,
+    "table_count": 1
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 1503,
+      "left_rows": 14292,
+      "right_rows": 1503,
+      "table": "sparse_shared_kv_mqa_attention"
+    }
+  ]
+}
