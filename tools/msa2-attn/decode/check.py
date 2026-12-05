@@ -182,7 +182,10 @@ def check_small_score_cancellation(rows, heads, make_launch):
         values[:, :, 0] = torch.where(positive, 2.0**-9, 0.0)
         for amp in (0.5, 2.0**-5, 2.0**-9):
             q[:, :, 0].fill_(amp)
-            for distractor in (False, True):
+            for distractor, padding in ((False, False), (True, False), (False, True)):
+                ids[:] = page
+                if padding:
+                    ids[:, 1::2] = -1
                 raw = values.clone()
                 if distractor:
                     raw[0].zero_()
@@ -198,7 +201,7 @@ def check_small_score_cancellation(rows, heads, make_launch):
                 except AssertionError as error:
                     raise AssertionError(
                         f"H{heads}, rows={rows}, amplitude={amp}, cross_split={cross_split}, "
-                        f"distractor={distractor}, first component {out[0, 0, 0].item()} "
+                        f"distractor={distractor}, padded={padding}, first component {out[0, 0, 0].item()} "
                         f"against {expected[0, 0, 0].item()}"
                     ) from error
 
