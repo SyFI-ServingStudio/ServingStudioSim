@@ -337,9 +337,11 @@ mod tests {
                 .unwrap();
             assert_eq!(tps, runner_tp_sizes("flashinfer_trtllm"));
             let mnnvl = PyModule::import(py, "profiling.runners.comm.flashinfer_mnnvl").unwrap();
-            for (table, gpu) in [("SM100_MAX_SIZE_MB", "NVIDIA B200"), ("SM103_MAX_SIZE_MB", "NVIDIA B300")] {
-                let budget: BTreeMap<u32, f64> =
-                    mnnvl.getattr(table).unwrap().extract().unwrap();
+            for (table, gpu) in [
+                ("SM100_MAX_SIZE_MB", "NVIDIA B200"),
+                ("SM103_MAX_SIZE_MB", "NVIDIA B300"),
+            ] {
+                let budget: BTreeMap<u32, f64> = mnnvl.getattr(table).unwrap().extract().unwrap();
                 assert_eq!(
                     budget.keys().copied().collect::<Vec<_>>(),
                     runner_tp_sizes("flashinfer_mnnvl"),
