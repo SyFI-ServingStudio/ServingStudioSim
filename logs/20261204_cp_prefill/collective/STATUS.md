@@ -1,3 +1,5 @@
+2026-12-04 23:58 PT. Four additional 32,768-row TP8 fused BF16 projection endpoints passed byte-exact and independent FP32 checks in pooled step 26949.5. The two AG/GEMM rows took 2.095644 and 1.495389 ms, the GEMM/RS rows 1.100414 and 1.543549 ms. Production DB commit 68e37042.
+
 2026-12-04 23:56 PT. All 276 production rows and 8 disjoint-group validation rows passed on B200. Data commit 14216be1. The 11 independent generic-grid holdouts show broadcast errors below 0.24% and KV gather errors of −6.76% to −17.59%. Concurrent-group Q/O times at 8K and 32K chunks differ by −0.83% to +3.23% from isolated groups. See FINAL.md, cache-validation.csv, and concurrent-groups.txt.
 
 2026-12-04 23:37 PT. Slurm moved the eight-GPU start estimate to 23:47:54. The first run8 call reached its two-hour queue limit. Re-entered the FIFO with the same complete work list. The previous queue logs are in pool-attempt1, and both verification watchers have restarted.

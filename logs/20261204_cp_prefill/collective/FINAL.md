@@ -32,3 +32,16 @@
 2026-12-04 23:51 PT，`run8.sh` 在 Slurm step `26949.3` 启动测量，使用 `vibesim-profiler-vllm:7fa5e1bfdafe6111`。生产与并发验证共约 200 秒。NCCL 开始计时前逐字节比对独立生成的源数据，MNNVL 复用了已有的 Torch 参照实现。每个 CUDA graph 重放先写入至少 256 MiB 的逐卡独立缓冲区，再通过 all-reduce 对齐各 rank。外部 CUDA event 测量此后的一次通信。13 次重放中每次均检查了同步结果，排除前 2 次，然后取其余 11 次中每次最慢 rank 耗时的中位数。报告中的通信耗时包含 NCCL 和 CUDA graph 的同步与调度开销。
 
 从本工作树执行 `/raid/kanzhu/m4pool/run8.sh -t 900 tools/m4/cp_collective_fill.sh` 可重跑 B200 工作。B300 已准备相同的配置和独立的输出路径，工作清单包括 [主要配置](b300-work.json) 和 [大 chunk 隐藏状态配置](b300-large-hidden.json)。B300 尚未实测。原始生产与验证数据分别保存在本目录的 `db/` 和 `validation/db/`。
+
+## TP8 基线的 32,768 行融合投影
+
+另一次八卡测量补齐了 TP8 基线使用的最大 chunk。输入形状为每个 rank 的投影维度。算力下限使用 B200 的 BF16 标称峰值 2.25 PFLOP/s，公式为 2MNK / 峰值。
+
+| 融合操作 | M | N | K | 算力下限 (ms) | B200 实测 (ms) |
+|---|---:|---:|---:|---:|---:|
+| all-gather + GEMM | 32,768 | 6,528 | 7,168 | 1.363 | 2.095644 |
+| all-gather + GEMM | 32,768 | 4,608 | 7,168 | 0.962 | 1.495389 |
+| GEMM + reduce-scatter | 32,768 | 7,168 | 2,304 | 0.481 | 1.100414 |
+| GEMM + reduce-scatter | 32,768 | 7,168 | 3,072 | 0.641 | 1.543549 |
+
+Slurm step `26949.5` 使用相同镜像，通过已有的 `vllm_symm_mem` 和 `vllm_cutedsl` 后端调用融合算子。对随机 BF16 输入，分别对比独立的 FP32 all-gather 后矩阵乘法和 FP32 矩阵乘法后跨卡求和。另用每行一个非零元素的输入和有界整数权重逐元素验证，所有乘积及跨卡求和结果均能用 BF16 精确表示。原始随机 BF16 输入用于正式测量。每次 CUPTI 采集前读取 256 MiB 清缓存，跨流并发区间按并集累计，保留每次最慢卡耗时并报告中位数。四项数据已合并至提交 `68e37042`。工作清单和原始记录见 [B200 工作清单](tp8/b200-work.json)、[B300 工作清单](tp8/b300-work.json) 和 [融合投影合并报告](tp8/merge-report.json)。
