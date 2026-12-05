@@ -992,6 +992,248 @@ def _opt(
         mb.invalidate(od.index(i))
 
 
+@gluon.jit
+def _soft16(
+    BLK,
+    POS,
+    PART,
+    STATS,
+    ps,
+    st,
+    oa,
+    ob,
+    sr,
+    pr,
+    od,
+    H: gl.constexpr,
+    BH: gl.constexpr,
+    M: gl.constexpr,
+    K: gl.constexpr,
+    NT: gl.constexpr,
+    NS: gl.constexpr,
+    SOFT: gl.constexpr,
+):
+    r = gl.program_id(2)
+    hg = gl.program_id(1)
+    sp = gl.program_id(0)
+    pos = gl.load(POS + r)
+    rs: gl.constexpr = get_layout_variant(
+        gl.float32,
+        (M, BH),
+        T((M, BH), 1),
+        num_warps=gl.num_warps(),
+        variant="16x256b" if SOFT == 2 else "32x32b",
+    )
+    ra: gl.constexpr = get_tmem_reg_layout(
+        gl.float32, (64, BH), T((64, BH), 1), num_warps=gl.num_warps()
+    )
+    rb: gl.constexpr = get_tmem_reg_layout(
+        gl.float32, (128, BH), T((128, BH), 1), num_warps=gl.num_warps()
+    )
+    sf: gl.constexpr = (
+        rs if SOFT >= 1 else B([2, 1], [8, 4], [gl.num_warps(), 1], [0, 1])
+    )
+    reg: gl.constexpr = B([1, 8], [4, 8], [gl.num_warps(), 1], [1, 0])
+    h = hg * BH + gl.arange(0, BH, layout=gl.constexpr(S(1, reg)))
+    m = gl.full((BH,), -1e30, gl.float32, layout=gl.constexpr(S(0, sf)))
+    z = gl.full((BH,), 0.0, gl.float32, layout=gl.constexpr(S(0, sf)))
+    for i in range(NT):
+        side = i % 2
+        phase = i // 2 & 1
+        j = (sp * NT + i) * M + gl.arange(0, M, layout=gl.constexpr(S(1, sf)))
+        b = gl.load(BLK + r * K + j // 16, j // 16 < K, other=-1)
+        valid = (b >= 0) & (b * 16 + j % 16 <= pos)
+        pl.enter_scope("soft_wait_QK")
+        mb.wait(sr.index(side), phase)
+        pl.exit_scope("soft_wait_QK")
+        pl.enter_scope("softmax")
+        x = gl.convert_layout(st.index(side).load(rs), sf) * (1.4426950408889634 / 16.0)
+        x = gl.where(valid[:, None], x, -float("inf"))
+        mx = gl.maximum(m, gl.max(x, 0))
+        correct = gl.max((mx > m + 4.0).to(gl.int32), 0) != 0
+        new = gl.where(correct, mx, m)
+        alpha = gl.exp2(m - new)
+        m = new
+        val = gl.exp2(x - m[None, :])
+        z = z * alpha + gl.sum(val, 0)
+        ps.index(side).store(val.to(gl.float8e4nv))
+        fence_async_shared()
+        pl.exit_scope("softmax")
+        if i > 0 and correct:
+            pl.enter_scope("output_rescale")
+            mb.wait(od.index((i - 1) % 2), (i - 1) // 2 & 1)
+            oa.store(
+                oa.load(ra) * gl.convert_layout(alpha, gl.constexpr(S(0, ra)))[None, :]
+            )
+            ob.store(
+                ob.load(rb) * gl.convert_layout(alpha, gl.constexpr(S(0, rb)))[None, :]
+            )
+            pl.exit_scope("output_rescale")
+        mb.arrive(pr.index(side), count=1)
+    pl.enter_scope("soft_wait_final_PV")
+    mb.wait(od.index((NT - 1) % 2), (NT - 1) // 2 & 1)
+    pl.exit_scope("soft_wait_final_PV")
+    pl.enter_scope("output_write")
+    a = oa.load(ra)
+    v = ob.load(rb)
+    if NS == 1:
+        inv = 1.0 / gl.maximum(z, 1e-30)
+        a *= gl.convert_layout(inv, gl.constexpr(S(0, ra)))[None, :]
+        v *= gl.convert_layout(inv, gl.constexpr(S(0, rb)))[None, :]
+    a = gl.convert_layout(gl.permute(a, (1, 0)), reg)
+    v = gl.convert_layout(gl.permute(v, (1, 0)), reg)
+    d64 = gl.arange(0, 64, layout=gl.constexpr(S(0, reg)))
+    d128 = gl.arange(0, 128, layout=gl.constexpr(S(0, reg)))
+    base = ((r * NS + sp) * H + h[:, None]).to(gl.int64) * 192
+    gl.store(PART + base + d64[None, :], a)
+    gl.store(PART + base + 64 + d128[None, :], v)
+    if NS > 1:
+        hs = hg * BH + gl.arange(0, BH, layout=gl.constexpr(S(0, sf)))
+        off = (r * NS + sp) * 2 * H + hs
+        gl.store(STATS + off, m)
+        gl.store(STATS + off + H, z)
+    pl.exit_scope("output_write")
+
+
+@gluon.jit
+def _hd3(
+    Q,
+    DESC,
+    BLK,
+    TAB,
+    REQ,
+    POS,
+    PART,
+    STATS,
+    C,
+    H: gl.constexpr,
+    BH: gl.constexpr,
+    M: gl.constexpr,
+    K: gl.constexpr,
+    NS: gl.constexpr,
+    LOAD: gl.constexpr,
+    SOFT: gl.constexpr,
+    NST: gl.constexpr,
+    PW: gl.constexpr,
+):
+    r = gl.program_id(2)
+    hg = gl.program_id(1)
+    NT: gl.constexpr = triton.cdiv(triton.cdiv(K * 16, M), NS)
+    reg: gl.constexpr = B([1, 16], [4, 8], [gl.num_warps(), 1], [1, 0])
+    h = hg * BH + gl.arange(0, BH, layout=gl.constexpr(S(1, reg)))
+    d = gl.arange(0, 256, layout=gl.constexpr(S(0, reg)))
+    lay: gl.constexpr = L(128, 8)
+    q = gl.allocate_shared_memory(gl.float8e4nv, [BH, 256], lay)
+    q.store(gl.load(Q + (r * H + h[:, None]) * 256 + d[None, :]))
+    fence_async_shared()
+    k = gl.allocate_shared_memory(gl.float8e4nv, [NST, M, 256], lay)
+    p = gl.allocate_shared_memory(gl.float8e4nv, [2, M, BH], L(64, 8, transposed=True))
+    st = talloc(gl.float32, [2, M, BH], T((M, BH), 1))
+    oa = talloc(gl.float32, [64, BH], T((64, BH), 1))
+    ob = talloc(gl.float32, [128, BH], T((128, BH), 1))
+    bl: gl.constexpr = mb.MBarrierLayout()
+    ready = gl.allocate_shared_memory(gl.int64, [NST, 1], bl)
+    free = gl.allocate_shared_memory(gl.int64, [NST, 1], bl)
+    sr = gl.allocate_shared_memory(gl.int64, [2, 1], bl)
+    pr = gl.allocate_shared_memory(gl.int64, [2, 1], bl)
+    od = gl.allocate_shared_memory(gl.int64, [2, 1], bl)
+    for i in gl.static_range(NST):
+        mb.init(ready.index(i), count=1)
+        mb.init(free.index(i), count=1)
+    for i in gl.static_range(2):
+        mb.init(sr.index(i), count=1)
+        mb.init(pr.index(i), count=1)
+        mb.init(od.index(i), count=1)
+    gl.warp_specialize(
+        [
+            (
+                _soft16,
+                (
+                    BLK,
+                    POS,
+                    PART,
+                    STATS,
+                    p,
+                    st,
+                    oa,
+                    ob,
+                    sr,
+                    pr,
+                    od,
+                    H,
+                    BH,
+                    M,
+                    K,
+                    NT,
+                    NS,
+                    SOFT,
+                ),
+            ),
+            (_tma, (DESC, BLK, TAB, REQ, C, k, ready, free, K, M, NT, NST, LOAD)),
+            (_issuer, (q, k, p, st, oa, ob, ready, free, sr, pr, od, NT, NST)),
+        ],
+        [PW, 1],
+        [48, 32],
+    )
+    for i in gl.static_range(NST):
+        mb.invalidate(ready.index(i))
+        mb.invalidate(free.index(i))
+    for i in gl.static_range(2):
+        mb.invalidate(sr.index(i))
+        mb.invalidate(pr.index(i))
+        mb.invalidate(od.index(i))
+
+
+@gluon.jit
+def _m(
+    P,
+    Z,
+    O,
+    H: gl.constexpr,
+    NS: gl.constexpr,
+    HG: gl.constexpr,
+    VEC: gl.constexpr,
+    WG: gl.constexpr,
+):
+    r = gl.program_id(1)
+    g: gl.constexpr = B([1, VEC], [1, 32], [WG, 1], [1, 0])
+    hl: gl.constexpr = S(1, g)
+    dl: gl.constexpr = S(0, g)
+    hi = gl.program_id(0) * HG + gl.arange(0, HG, layout=gl.constexpr(hl))
+    d = gl.arange(0, 256, layout=gl.constexpr(dl))
+    valid = (hi[:, None] < H) & (d[None, :] < 192)
+    pl.enter_scope("merge_weights")
+    mx = gl.full((HG,), -1e30, gl.float32, layout=gl.constexpr(hl))
+    ms = ()
+    zs = ()
+    for j in gl.static_range(NS):
+        off = (r * NS + j) * 2 * H + hi
+        m = gl.load(Z + off, hi < H, other=-1e30)
+        z = gl.load(Z + off + H, hi < H, other=0.0)
+        ms += (m,)
+        zs += (z,)
+        mx = gl.maximum(mx, m)
+    ws = ()
+    den = gl.full((HG,), 0.0, gl.float32, layout=gl.constexpr(hl))
+    for j in gl.static_range(NS):
+        w = gl.exp2(ms[j] - mx)
+        den += w * zs[j]
+        ws += (w,)
+    inv = 1.0 / gl.maximum(den, 1e-30)
+    pl.exit_scope("merge_weights")
+    pl.enter_scope("merge_values")
+    acc = gl.full((HG, 256), 0.0, gl.float32, layout=gl.constexpr(g))
+    for j in gl.static_range(NS):
+        vals = gl.load(
+            P + (((r * NS + j) * H + hi).to(gl.int64) * 192)[:, None] + d[None, :],
+            valid,
+            other=0.0,
+        ).to(gl.float32)
+        acc += vals * ws[j][:, None]
+    gl.store(O + ((r * H + hi) * 192)[:, None] + d[None, :], acc * inv[:, None], valid)
+    pl.exit_scope("merge_values")
+
+
 def shape_config(rows, h, width, sms):
     """Return (algorithm, real head tile, tokens per tile, splits)."""
     if h not in (16, 128):
@@ -1038,7 +1280,7 @@ def make_launch(args, page=16):
     if algo == "h16_steady":
 
         def submit():
-            _hd[grid](
+            _hd3[grid](
                 q,
                 desc,
                 blk,
@@ -1136,7 +1378,12 @@ def make_launch(args, page=16):
 
     def merge():
         if ns > 1:
-            _reduce[(h, rows, 3)](part, stats, out, h, ns, 64, num_warps=4)
+            if rows * h >= 512 and ns <= 16:
+                _m[(triton.cdiv(h, 4), rows)](
+                    part, stats, out, h, ns, 4, 2, 4, num_warps=4
+                )
+            else:
+                _reduce[(h, rows, 3)](part, stats, out, h, ns, 64, num_warps=4)
 
     def launch():
         submit()
