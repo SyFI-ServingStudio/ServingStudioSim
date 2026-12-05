@@ -253,21 +253,28 @@ def _speculate(
     h = hg * BH + gl.arange(0, BH, layout=gl.constexpr(S(1, reg)))
     m = gl.full((BH,), 1.0, gl.float32, layout=gl.constexpr(S(0, sf)))
     den = gl.full((M, BH), 0.0, gl.float32, layout=gl.constexpr(sf))
-    bad = gl.full((M, BH), False, gl.int1, layout=gl.constexpr(sf))
-    full = gl.full((M,), False, gl.int1, layout=gl.constexpr(S(1, sf)))
+    peak = gl.full((M, BH), 0.0, gl.float32, layout=gl.constexpr(sf))
+    pages: gl.constexpr = NT * M // 16
+    pg: gl.constexpr = B([1], [32], [gl.num_warps()], [0])
+    ix = gl.arange(0, triton.next_power_of_2(pages), layout=gl.constexpr(pg))
+    col = sp * pages + ix
+    logical = gl.load(BLK + r * K + col, (ix < pages) & (col < K), other=-1)
+    limits = gl.where(
+        logical >= 0, gl.minimum(16, gl.maximum(0, pos - logical * 16 + 1)), 0
+    )
+    has_full = gl.max(limits, 0) == 16
     for i in range(NT):
         side = i % 2
         phase = i // 2 & 1
-        j = (sp * NT + i) * M + gl.arange(0, M, layout=gl.constexpr(S(1, sf)))
-        b = gl.load(BLK + r * K + j // 16, j // 16 < K, other=-1)
-        valid = (b >= 0) & (b * 16 + j % 16 <= pos)
+        j = gl.arange(0, M, layout=gl.constexpr(pg))
+        n = gl.gather(limits, i * (M // 16) + j // 16, axis=0)
+        valid = gl.convert_layout(j % 16 < n, gl.constexpr(S(1, sf)))
         pl.enter_scope("soft_wait_QK")
         mb.wait(sr.index(side), phase)
         pl.exit_scope("soft_wait_QK")
         pl.enter_scope("softmax")
         x = gl.convert_layout(st.index(side).load(rs), sf) * (1.4426950408889634 / 16.0)
-        bad |= valid[:, None] & (gl.abs(x) >= 9.0)
-        full |= (b >= 0) & (b * 16 + 15 <= pos)
+        peak = gl.maximum(peak, gl.abs(x))
         val = gl.where(valid[:, None], gl.exp2(x - 1.0), 0.0)
         den += val
         hi = val.to(gl.float8e4nv)
@@ -282,9 +289,7 @@ def _speculate(
     mb.wait(od.index((NT - 1) % 2), (NT - 1) // 2 & 1)
     pl.exit_scope("soft_wait_final_PV")
     pl.enter_scope("output_write")
-    replay = (gl.max(gl.max(bad.to(gl.int32), 0), 0) != 0) | (
-        gl.max(full.to(gl.int32), 0) == 0
-    )
+    replay = (gl.max(gl.max(peak, 0), 0) >= 9.0) | (~has_full)
     if replay:
         _accurate(Q, KV, BLK, TAB, REQ, POS, PART, STATS, C, K, NT, M, NS)
     else:
