@@ -1,4 +1,4 @@
-"""Numerical contract for paged MSA2 attention. All fixtures run on the CPU."""
+"""Numerical contract for paged MSA2 attention and native GPU regressions."""
 
 import pytest
 import torch
@@ -126,3 +126,33 @@ def test_native_kernel_dropping_a_selected_page_fails():
     assert evaluate(out, expected)["primary_fail"] == 16 * 192
     with pytest.raises(AssertionError):
         check_output(out, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("split_tail", [False, True])
+def test_persistent_output_bank_reuse(split_tail):
+    from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("The persistent TMEM kernel requires SM100-class hardware")
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = 4 * sms + (3 if split_tail else sms // 2)
+    q, kv, blocks, table, req, pos, _ = make_inputs(rows, 257, 128, 256, 192, 16, 9, 9)
+    guarded = torch.full((rows + 2, 128, 192), -17, dtype=torch.bfloat16, device=q.device)
+    out = guarded[1:-1]
+    args = q, kv, blocks, table, req, pos, out
+    launch = make_launch(args, 16)
+    launch()
+    with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):
+        launch()
+
+    # Neighbouring CTAs finish different row counts. On each replay rotate
+    # the empty rows across CTA waves and change every physical translation.
+    for offset in (0, 1, 3):
+        blocks.fill_(0)
+        blocks[offset::5] = -1
+        table.copy_(table.roll(1, dims=1))
+        out.fill_(float("nan"))
+        graph.replay()
+        check_output(out, reference_rows(args, 16))
+        assert (guarded[0] == -17).all() and (guarded[-1] == -17).all()
