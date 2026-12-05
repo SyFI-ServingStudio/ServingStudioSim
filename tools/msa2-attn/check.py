@@ -3,8 +3,7 @@
 import torch
 
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
-from profiling.runners.attention.sparse_shared_kv_ping import make_launch as make_ping
-from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch as make_pipeline
+from profiling.runners.attention.sparse_shared_kv_mqa_attention import make_umma_launch
 from profiling.runners.attention.sparse_shared_kv_tilelang import compile_kernel
 from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch as make_vendor
@@ -29,11 +28,7 @@ for h in (16, 128):
     kv[phys * 16 : (phys + 1) * 16].fill_(3.0)
     expected = torch.stack([reference(args, 16, row) for row in range(9)])
     tilelang = compile_kernel(h, 256, 192, 16, 128)
-    native = (
-        make_pipeline(args, 16, perpage=True, width=256)
-        if h == 16
-        else make_ping(args, 16, normal=True)
-    )
+    native = make_umma_launch(args, 16)
     for name, launch in [
         ("tilelang", lambda: tilelang(*args)),
         ("triton", make_launch(args, 16)),

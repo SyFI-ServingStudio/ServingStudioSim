@@ -14,6 +14,8 @@ p.add_argument("--arch", type=int, default=100)
 p.add_argument("--heads", type=int, default=16)
 p.add_argument("--swiz", type=int, default=64)
 p.add_argument("--width", type=int, default=64)
+p.add_argument("--lookup", type=int, default=0)
+p.add_argument("--soft", type=int, default=0)
 p.add_argument("--bn", type=int, default=128)
 p.add_argument("--stages", type=int, default=3)
 p.add_argument("--normal", action="store_true")
@@ -32,8 +34,8 @@ if opts.ping:
 layout = NVMMASharedLayout(opts.swiz, 8)
 desc = f"tensordesc<fp8e4nv{[16, opts.width] if opts.per_page else [1, 256]},{layout!r}>"
 const = dict(H=opts.heads, K=128, P=16, B=opts.bn, ST=opts.stages, PP=opts.per_page, SPEC=True)
-const["LOOKUP"] = 0
-const["SOFT"] = 0
+const["LOOKUP"] = opts.lookup
+const["SOFT"] = opts.soft
 if opts.ping:
     const = dict(
         HT=opts.heads,

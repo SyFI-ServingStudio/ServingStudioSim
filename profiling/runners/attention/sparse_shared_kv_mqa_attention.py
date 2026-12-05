@@ -7,6 +7,20 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 
 
+def make_umma_launch(args, page):
+    """Choose the orientation by geometry, not a fitted timing switch."""
+    q = args[0]
+    if q.shape[1] == 16:
+        from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
+
+        # All selected physical page IDs are prefetched by one warp. Keep one
+        # warp's token reduction local to its heads (no inter-warp softmax).
+        return make_launch(args, page, perpage=True, width=q.shape[-1], swiz=128, lookup=2, soft=3)
+    from profiling.runners.attention.sparse_shared_kv_ping import make_launch
+
+    return make_launch(args, page, normal=True)
+
+
 def _profile(
     backend,
     num_rows,
@@ -61,14 +75,7 @@ def _profile(
 
             launch = make_launch(args, block_size)
         elif backend == "sm100_paged_umma":
-            if num_q_heads == 16:
-                from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
-
-                launch = make_launch(args, block_size, perpage=True, width=qk_dim)
-            else:
-                from profiling.runners.attention.sparse_shared_kv_ping import make_launch
-
-                launch = make_launch(args, block_size, normal=True)
+            launch = make_umma_launch(args, block_size)
         elif backend == "trtllm_selected_pages":
             from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
 
