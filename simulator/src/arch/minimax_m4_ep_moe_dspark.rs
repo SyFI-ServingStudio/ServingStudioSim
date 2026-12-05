@@ -1105,11 +1105,12 @@ impl MinimaxM4Model {
         }
         b.finish(CostNode::Labeled {
             label: format!(
-                "{} (MinimaxM4Model) [TP{} x DP{} attention / EP{} MegaMoE; verify width {}]",
+                "{} (MinimaxM4Model) [TP{} x DP{} attention / EP{} {:?}; verify width {}]",
                 self.name,
                 self.parallel.tp_size,
                 self.parallel.dp_size,
                 self.parallel.ep_size(),
+                self.parallel.moe_path,
                 self.parallel.draft_tokens + 1
             ),
             child: Box::new(CostNode::Sum(top)),
