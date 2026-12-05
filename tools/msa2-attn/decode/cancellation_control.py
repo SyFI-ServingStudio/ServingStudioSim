@@ -9,7 +9,7 @@ import torch
 from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs, reference
 
 
-def capture(args, length, compact):
+def capture(args, lengths=None):
     q, kv, blocks, table, req, pos, out = args
 
     def launch():
@@ -21,13 +21,25 @@ def capture(args, length, compact):
         index = req[0].long() * table.shape[1] + block.clamp_min(0)
         physical = table.flatten()[index].long()[:, None] * 16 + offset
         k = kv.view(torch.uint8)[physical.flatten()].view(kv.dtype).float()
-        if compact:
-            # Each key is unique. Valid tokens sort first in their original slot order.
-            order = torch.argsort(slot + (~valid).int() * 2048)[:max(length, 1)]
-            k, valid = k[order], valid[order]
-        scores = ((q[0].float() @ k.T) / 16).masked_fill(~valid, -torch.inf)
-        probability = torch.where(valid.any(), scores.softmax(-1), 0.0)
-        out[0].copy_(probability @ k[:, 64:])
+
+        def reduce(keys, mask):
+            scores = ((q[0].float() @ keys.T) / 16).masked_fill(~mask, -torch.inf)
+            probability = torch.where(mask.any(), scores.softmax(-1), 0.0)
+            return probability @ keys[:, 64:]
+
+        if lengths is None:
+            out[0].copy_(reduce(k, valid))
+            return
+        # Each sort key is unique. Valid tokens keep their original slot order.
+        order = torch.argsort(slot + (~valid).int() * 2048)
+        token_count = valid.sum()
+        for length in lengths:
+            ix = order[: max(length, 1)]
+            result = reduce(k[ix], valid[ix])
+            if len(lengths) == 1:
+                out[0].copy_(result)
+            else:
+                out[0].copy_(torch.where(token_count == length, result, out[0]))
 
     launch()
     torch.cuda.synchronize()
@@ -47,8 +59,9 @@ def run(heads, writer):
     q.zero_()
     physical = table[:, :128].long().flatten()[:, None] * 16 + offsets
     counts = {"full": 2048, "alternate_pages": 1024, "causal": 2032, "empty": 0}
-    padded = capture(args, 2048, False)
-    graphs = {layout: capture(args, size, True) for layout, size in counts.items()}
+    padded = capture(args)
+    graphs = {layout: capture(args, [size]) for layout, size in counts.items()}
+    device_selected = capture(args, tuple(counts.values()))
     for ordering in ("alternating", "grouped"):
         positive = (
             (pages[:, None] < 64).expand(-1, 16)
@@ -69,12 +82,27 @@ def run(heads, writer):
             for amp in (0.5, 2**-5, 2**-9):
                 q[:, :, 0].fill_(amp)
                 expected = reference(args, 16, 0).float()
-                for mode, graph in (("padded", padded), ("compact", graphs[layout])):
+                for mode, graph in (
+                    ("padded", padded),
+                    ("compact", graphs[layout]),
+                    ("device_selected", device_selected),
+                ):
                     graph.replay()
                     got = out[0].float()
                     error = (got - expected).norm(dim=-1) / expected.norm(dim=-1).clamp_min(1e-30)
-                    writer.writerow((heads, ordering, layout, count, amp, mode, got[0, 0].item(),
-                                     expected[0, 0].item(), error.max().item()))
+                    writer.writerow(
+                        (
+                            heads,
+                            ordering,
+                            layout,
+                            count,
+                            amp,
+                            mode,
+                            got[0, 0].item(),
+                            expected[0, 0].item(),
+                            error.max().item(),
+                        )
+                    )
 
 
 if __name__ == "__main__":
@@ -84,7 +112,18 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = False
     with options.out.open("w", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
-        writer.writerow(("heads", "ordering", "layout", "valid_tokens", "q_amplitude", "graph",
-                         "first_output", "first_reference", "max_head_relative_error"))
+        writer.writerow(
+            (
+                "heads",
+                "ordering",
+                "layout",
+                "valid_tokens",
+                "q_amplitude",
+                "graph",
+                "first_output",
+                "first_reference",
+                "max_head_relative_error",
+            )
+        )
         for heads in (16, 128):
             run(heads, writer)
