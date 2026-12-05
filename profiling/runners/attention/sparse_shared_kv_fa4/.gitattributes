@@ -1,2 +1,2 @@
-# The two checksum-pinned PTX templates retain the frozen generator's exact bytes.
+# Checksum-pinned PTX templates retain the frozen generator's exact bytes.
 *.ptx.in whitespace=-blank-at-eol
