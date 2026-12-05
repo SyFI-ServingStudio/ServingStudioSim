@@ -36,7 +36,7 @@ setp.lt.u32 pred,warp,8; @pred bra SOFT; setp.lt.u32 pred,warp,12; @pred bra COR
     mad.lo.u32 br,ks,8,sm; add.u32 br,br,169088; setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.expect_tx.shared::cta.b64 _,[br],32768;
     setp.lt.u32 pred,lane,8; @pred cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes [sp],[desc,{zz,zz,zz,phys}],[br];
     add.u32 t,t,1; setp.lt.u32 pred,t,@NT@; @pred bra PROD_LOOP; bra END;
-    MMA: setp.ne.u32 pred,lane,0; @pred bra END; mov.u32 xit,0;
+    MMA: elect.sync _|pred,0xffffffff; @!pred bra END; mov.u32 xit,0;
     MMA_LOOP: setp.lt.u32 pred,xit,2; @pred bra MMA_Q; sub.u32 t,xit,2;
     and.b32 side,t,1; shr.u32 phase,t,1; and.b32 phase,phase,1;
         mad.lo.u32 br,side,8,sm; add.u32 br,br,169168; W_P: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_P; tcgen05.fence::after_thread_sync;
