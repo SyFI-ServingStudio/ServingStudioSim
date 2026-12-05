@@ -58,6 +58,9 @@ def build(db_dir, logs):
         db_time = min(direct.values())
         work = 2 * 16 * 128 * b * sum((c - r) // 4 for r in range(9))
         loader = phases["loader_controls_us"]
+        use_fused = cache_min[i] < chains[b, c]
+        selected_us = pair["fused_us"] if use_fused else pair["paired_chain_us"]
+        best_paired = min(pair["fused_us"], pair["paired_chain_us"])
         yield dict(
             requests=b,
             context_tokens=c,
@@ -74,7 +77,9 @@ def build(db_dir, logs):
             fused_cache_us=cache_min[i],
             fused_cache_error_pct=100 * (cache_min[i] / db_time - 1),
             chain_cache_us=chains[b, c],
-            sim_winner="fused" if cache_min[i] < chains[b, c] else "chain",
+            sim_winner="fused" if use_fused else "chain",
+            paired_winner="fused" if pair["fused_us"] < pair["paired_chain_us"] else "chain",
+            route_penalty_us=selected_us - best_paired,
             paired_fused_us=pair["fused_us"],
             paired_fused_backend=pair["mode"],
             paired_chain_us=pair["paired_chain_us"],
