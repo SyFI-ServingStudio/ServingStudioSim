@@ -19,6 +19,10 @@ def run(r, c, h, group, backends):
             from context_compare import make_launch
 
             launch = make_launch(args, 16)
+        elif backend == "fa4":
+            from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch
+
+            launch = make_launch(args, 16)
         elif backend == "vendor":
             from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
 

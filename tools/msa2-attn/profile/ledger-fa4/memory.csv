@@ -1,0 +1,3 @@
+H,flat_surface,unique_vectors,linear_repeated,physical_random_repeated,logical_table_mapped,inc_unique_vs_flat,inc_repeat,inc_random,inc_mapping
+16,8.9152,9.547,62.86,62.756,81.011,0.632,53.313,-0.104,18.255
+128,25.7991,27.644,79.939,79.827,97.283,1.845,52.295,-0.112,17.456
