@@ -1,0 +1,12 @@
+[m4pool] job 26951 gpu 0 09:40:00
+ 01:40:00 up 20:03, 17 users,  load average: 22.51, 23.49, 29.24
+index, memory.used [MiB], utilization.gpu [%]
+0, 0 MiB, 0 %
+1, 3932 MiB, 95 %
+borrowed_dips r1 rc=0
+uniform_8192 r1 rc=0
+borrowed_dips r2 rc=0
+uniform_8192 r2 rc=0
+borrowed_dips r3 rc=0
+uniform_8192 r3 rc=0
+ 01:41:40 up 20:05, 16 users,  load average: 15.73, 21.05, 27.78

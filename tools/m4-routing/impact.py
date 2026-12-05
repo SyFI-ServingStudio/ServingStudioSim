@@ -108,7 +108,12 @@ POINTS = [
 ]
 rows = []
 for label, fn, uni, bor in [p for p in POINTS if (p[1] is decode_point) == (MODE == "decode")]:
-    for routing, run in (("uniform", uni), ("borrowed", bor)):
+    variants = [("uniform", uni), ("borrowed", bor)]
+    fix = E / "runs/step1/uniform_fix8192" / uni.name
+    if "pp8" in uni.name and fix.exists():
+        # control: uniform EP1 8192 row replaced by its 3-repeat remeasure (5.345 -> 5.042 ms)
+        variants.insert(1, ("uniform_fix8192", fix))
+    for routing, run in variants:
         if not (run / "summary.json").exists():
             print("missing", run); continue
         row = fn(run, label); row["routing"] = routing; rows.append(row); print(row, flush=True)
