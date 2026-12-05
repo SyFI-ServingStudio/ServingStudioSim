@@ -36,7 +36,7 @@ _ROLLING_WINDOW = 201
 _RUNTIME_CSV_FIELDS = ["sample_index", "start_s", "duration_ms", "kernel_count", "kernel_names"]
 
 
-def run_measure_capture(fn: Callable[[], object], context: MeasureContext) -> float:
+def run_measure_capture(fn: Callable[[], object], context: MeasureContext, *, clear_l2_bytes: int | None = None) -> float:
     """Run one sustained trend+telemetry capture and emit artifacts.
 
     Returns the per-launch median duration (ms) so the intercepted
@@ -50,7 +50,7 @@ def run_measure_capture(fn: Callable[[], object], context: MeasureContext) -> fl
     from profiling.profilers.cupti_kernel_profiler import CuptiKernelProfiler
 
     device = torch.device("cuda:0")
-    profiler = CuptiKernelProfiler(device=device)
+    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes)
 
     output_dir = Path(context.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
