@@ -146,7 +146,11 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
         Ok(())
     }
 
-    fn broadcasts_prefill_prefix(&self) -> bool { false }
+    /// Whether the first prefill chunk replicates the resident prefix to its
+    /// peer ranks. The worker retains one owner copy after the handoff.
+    fn broadcasts_prefill_prefix(&self) -> bool {
+        false
+    }
 
     /// Rows a deferred back pass keeps per request past the replay cut, when
     /// the model's rule differs from its cache's sliding window (DeepInfer's

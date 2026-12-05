@@ -1,0 +1,80 @@
+Verified 276 measured B200 rows, zero missing and zero flagged.
+
+all_to_all, 2 GPUs, 42 points
+           1 B/peer      14.37 us     0.0 GB/s
+   268435456 B/peer     819.20 us   327.7 GB/s
+    16777216 B/peer      75.81 us   221.3 GB/s
+    12582912 B/peer      63.49 us   198.2 GB/s
+
+all_to_all, 4 GPUs, 42 points
+           1 B/peer      18.43 us     0.0 GB/s
+   268435456 B/peer    1531.90 us   525.7 GB/s
+     8388608 B/peer      81.95 us   307.1 GB/s
+     6291456 B/peer      71.68 us   263.3 GB/s
+
+all_to_all, 8 GPUs, 42 points
+           1 B/peer      20.58 us     0.0 GB/s
+   268435456 B/peer    3097.57 us   606.6 GB/s
+     4194304 B/peer      94.18 us   311.8 GB/s
+     3145728 B/peer      77.86 us   282.8 GB/s
+
+all_gather, 8 GPUs, 49 points
+           1 B/peer      24.58 us     0.0 GB/s
+   268435456 B/peer    2948.06 us   637.4 GB/s
+       34944 B/peer      32.77 us     7.5 GB/s
+      279552 B/peer      38.82 us    50.4 GB/s
+     1118208 B/peer      69.63 us   112.4 GB/s
+held-out        17472 B observed 32.77 us interpolated 28.68 us delta -12.49%
+held-out        34944 B observed 32.77 us interpolated 28.98 us delta -11.57%
+held-out        69888 B observed 34.82 us interpolated 30.72 us delta -11.75%
+held-out       139776 B observed 34.62 us interpolated 31.29 us delta -9.62%
+held-out       279552 B observed 38.82 us interpolated 35.44 us delta -8.69%
+held-out       559104 B observed 47.01 us interpolated 43.83 us delta -6.76%
+held-out      1118208 B observed 69.63 us interpolated 57.38 us delta -17.59%
+
+broadcast, 8 GPUs, 60 points
+           1 B/peer      14.34 us     0.0 GB/s
+ 34359738368 B/peer   50117.69 us   685.6 GB/s
+  1216610304 B/peer    2067.46 us   588.5 GB/s
+  2433220608 B/peer    3861.50 us   630.1 GB/s
+  4866441216 B/peer    7407.62 us   657.0 GB/s
+  8516272128 B/peer   12712.96 us   669.9 GB/s
+held-out   1216610304 B observed 2067.46 us interpolated 2062.69 us delta -0.23%
+held-out   2433220608 B observed 3861.50 us interpolated 3856.10 us delta -0.14%
+held-out   4866441216 B observed 7407.62 us interpolated 7396.97 us delta -0.14%
+held-out   8516272128 B observed 12712.96 us interpolated 12710.46 us delta -0.02%
+
+Measured per-rank payload floors (cold samples).
+The empirical comparison uses the fastest observed launch and highest observed wire GB/s at this operation and group width.
+all_gather/8 shortest observed 24.54 us, highest observed 637.4 GB/s
+        279552 B/peer,      1956864 B on wire: line-rate floor      2.17 us, empirical floor     24.54 us, measured     38.82 us
+       1118208 B/peer,      7827456 B on wire: line-rate floor      8.70 us, empirical floor     24.54 us, measured     69.63 us
+all_to_all/2 shortest observed 14.34 us, highest observed 327.7 GB/s
+      16777216 B/peer,     16777216 B on wire: line-rate floor     18.64 us, empirical floor     51.20 us, measured     75.81 us
+      12582912 B/peer,     12582912 B on wire: line-rate floor     13.98 us, empirical floor     38.40 us, measured     63.49 us
+      67108864 B/peer,     67108864 B on wire: line-rate floor     74.57 us, empirical floor    204.80 us, measured    231.42 us
+      50331648 B/peer,     50331648 B on wire: line-rate floor     55.92 us, empirical floor    153.60 us, measured    180.26 us
+all_to_all/4 shortest observed 18.40 us, highest observed 525.7 GB/s
+       8388608 B/peer,     25165824 B on wire: line-rate floor     27.96 us, empirical floor     47.87 us, measured     81.95 us
+       6291456 B/peer,     18874368 B on wire: line-rate floor     20.97 us, empirical floor     35.90 us, measured     71.68 us
+      33554432 B/peer,    100663296 B on wire: line-rate floor    111.85 us, empirical floor    191.49 us, measured    241.63 us
+      25165824 B/peer,     75497472 B on wire: line-rate floor     83.89 us, empirical floor    143.62 us, measured    186.50 us
+all_to_all/8 shortest observed 20.48 us, highest observed 606.6 GB/s
+       4194304 B/peer,     29360128 B on wire: line-rate floor     32.62 us, empirical floor     48.40 us, measured     94.18 us
+       3145728 B/peer,     22020096 B on wire: line-rate floor     24.47 us, empirical floor     36.30 us, measured     77.86 us
+      16777216 B/peer,    117440512 B on wire: line-rate floor    130.49 us, empirical floor    193.60 us, measured    245.89 us
+      12582912 B/peer,     88080384 B on wire: line-rate floor     97.87 us, empirical floor    145.20 us, measured    194.59 us
+broadcast/8 shortest observed 14.34 us, highest observed 685.6 GB/s
+    1216610304 B/peer,   1216610304 B on wire: line-rate floor   1351.79 us, empirical floor   1774.57 us, measured   2067.46 us
+    2433220608 B/peer,   2433220608 B on wire: line-rate floor   2703.58 us, empirical floor   3549.14 us, measured   3861.50 us
+    4866441216 B/peer,   4866441216 B on wire: line-rate floor   5407.16 us, empirical floor   7098.27 us, measured   7407.62 us
+    8516272128 B/peer,   8516272128 B on wire: line-rate floor   9462.52 us, empirical floor  12421.98 us, measured  12712.96 us
+
+MNNVL hidden exchange (equal splits in this campaign).
+row_all_gather           g2, 4096 rows/rank, 58720256 B on wire: line-rate floor 65.24 us, measured 131.07 us (448.0 GB/s)
+row_all_gather           g2, 1024 rows/rank, 14680064 B on wire: line-rate floor 16.31 us, measured 40.99 us (358.1 GB/s)
+row_all_gather           g4, 4096 rows/rank, 176160768 B on wire: line-rate floor 195.73 us, measured 356.35 us (494.3 GB/s)
+row_all_gather           g8, 4096 rows/rank, 411041792 B on wire: line-rate floor 456.71 us, measured 866.27 us (474.5 GB/s)
+moe_ep_reduce_scatter    g2, 4096 rows/rank, 58720256 B on wire: line-rate floor 65.24 us, measured 188.38 us (311.7 GB/s)
+moe_ep_reduce_scatter    g2, 1024 rows/rank, 14680064 B on wire: line-rate floor 16.31 us, measured 53.25 us (275.7 GB/s)
+moe_ep_reduce_scatter    g4, 4096 rows/rank, 176160768 B on wire: line-rate floor 195.73 us, measured 399.26 us (441.2 GB/s)

@@ -5429,7 +5429,11 @@ pub fn minimax_m4_ep_moe_dspark(
             }
             _ => bail!("{sel:?} is not a MiniMax-M4 arch"),
         };
-    let owner_attention = matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. });
+    let attention_layout = match sel {
+        IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => m4::AttentionLayout::ContextParallel,
+        IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => m4::AttentionLayout::RequestOwned,
+        _ => m4::AttentionLayout::HeadParallel,
+    };
     let (fused_ag_min_rows, fused_rs_min_rows) = match sel {
         IterArchSel::MinimaxM4TpAttnEpMoeDspark {
             fused_ag_min_rows,
@@ -5489,8 +5493,7 @@ pub fn minimax_m4_ep_moe_dspark(
         draft_nccl_all_reduce: matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
             draft_nccl_all_reduce: true, ..
         }),
-        cp_prefill: matches!(sel, IterArchSel::MinimaxM4CpPrefillEpMoe { .. }),
-        owner_attention,
+        attention_layout,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(

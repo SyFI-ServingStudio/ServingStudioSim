@@ -260,6 +260,7 @@ impl MinimaxM4AttnTpWorklet {
                 k: cfg.hidden_size.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: (cfg.max_total_tokens > 16384).then(|| cfg.max_total_tokens.next_multiple_of(128)),
             }),
             qk_glue: shared_kv_norm_rope_write_config(
                 &gpu,
@@ -311,6 +312,7 @@ impl MinimaxM4AttnTpWorklet {
                 k: o_k.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: (cfg.max_total_tokens > 16384).then(|| cfg.max_total_tokens.next_multiple_of(128)),
             }),
             post_norm: res_norm(),
             raw_cfg: cfg.clone(),

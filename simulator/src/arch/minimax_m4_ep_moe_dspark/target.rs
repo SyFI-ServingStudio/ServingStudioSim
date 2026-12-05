@@ -9,7 +9,7 @@ pub struct MinimaxM4TargetModel(pub MinimaxM4Model);
 
 impl MinimaxM4TargetModel {
     fn step(&self, batch: &UnifiedArchInput) -> std::result::Result<MultiStep, String> {
-        if self.0.parallel.cp_prefill {
+        if self.0.parallel.attention_layout == AttentionLayout::ContextParallel {
             return self.cp_step(batch);
         }
         let groups = batch
@@ -165,7 +165,7 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
         )
     }
     fn broadcasts_prefill_prefix(&self) -> bool {
-        self.0.parallel.cp_prefill
+        self.0.parallel.attention_layout == AttentionLayout::ContextParallel
     }
     fn cost_log_manifest(&self) -> CostManifest {
         self.0.cost_log_manifest()

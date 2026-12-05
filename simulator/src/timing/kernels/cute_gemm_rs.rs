@@ -22,6 +22,9 @@ pub struct CuteGemmRsKernelConfig {
     #[compute_dtype]
     pub dtype: DType,
     pub fabric: Fabric,
+    /// Additional full-chunk row count beyond the standard 16K sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_chunk_rows: Option<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -37,7 +40,7 @@ impl KernelSpec for CuteGemmRsSpec {
 
     const KIND: KernelKind = "cute_gemm_rs";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // 30 points spanning [128..16384], aligned to the 2-CTA 256-row wave
         // across [1024..4096] and multiples of 128 everywhere (divisible by
         // every supported TP size in {2, 4, 8, 16}).
@@ -46,6 +49,7 @@ impl KernelSpec for CuteGemmRsSpec {
             Axis::arithmetic(1024, 4096, 256),
             Axis::arithmetic(4096, 8192, 512),
             Axis::arithmetic(8192, 16384, 2048),
+            Axis::values(config.full_chunk_rows.filter(|&rows| rows > 16384)),
         ])])
     }
 
@@ -114,6 +118,7 @@ mod tests {
             k: Dim::lit(1024),
             dtype: DType::Bf16,
             fabric: Fabric::Nvlink,
+            full_chunk_rows: None,
         }
     }
 

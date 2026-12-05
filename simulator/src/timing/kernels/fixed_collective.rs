@@ -34,6 +34,9 @@ pub struct FixedCollectiveKernelConfig {
     pub num_gpus: u32,
     pub operation: FixedCollectiveOp,
     pub fabric: Fabric,
+    /// Known application payloads to price at their measured sizes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_bytes_per_peer: Vec<u64>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -63,6 +66,12 @@ impl KernelSpec for FixedCollectiveSpec {
             sizes.extend([size as f64, (size + size / 2) as f64]);
         }
         sizes.push((1u64 << last) as f64);
+        sizes.extend(config.extra_bytes_per_peer.iter().map(|&bytes| {
+            assert!(bytes > 0, "a collective grid payload must be positive");
+            bytes as f64
+        }));
+        sizes.sort_unstable_by(f64::total_cmp);
+        sizes.dedup();
         SweepGrid::new(vec![sizes])
     }
 
@@ -102,6 +111,7 @@ mod tests {
             num_gpus: 8,
             operation: FixedCollectiveOp::Broadcast,
             fabric: Fabric::Nvlink,
+            extra_bytes_per_peer: Vec::new(),
         };
         let grid = FixedCollectiveSpec::sweep_grid(&cfg);
         let args = FixedCollectiveSpec::enumerate(&cfg, &grid, "nccl");

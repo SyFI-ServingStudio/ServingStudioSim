@@ -120,6 +120,7 @@ impl MinimaxM4DenseMlpTpWorklet {
                 k: cfg.hidden_size.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: (cfg.max_total_tokens > 16384).then(|| cfg.max_total_tokens.next_multiple_of(128)),
             }),
             fused_rs: (has_tp && cfg.fused_rs_min_rows != u32::MAX).then(|| CuteGemmRsKernelConfig {
                 backends: cfg.fused_rs_backends.clone(),
@@ -129,6 +130,7 @@ impl MinimaxM4DenseMlpTpWorklet {
                 k: inter.into(),
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink,
+                full_chunk_rows: (cfg.max_total_tokens > 16384).then(|| cfg.max_total_tokens.next_multiple_of(128)),
             }),
             ag: has_tp.then(|| RowAllGatherKernelConfig {
                 backends: cfg.sp_collective_backends.clone(),
