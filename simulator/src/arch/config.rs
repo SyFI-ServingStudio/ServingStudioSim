@@ -2227,6 +2227,10 @@ pub enum IterArchSel {
         #[serde(default = "default_ergo_draft_tokens")]
         #[param(default = 8, cache_key)]
         draft_tokens: u32,
+        /// Use NCCL for every draft TP all-reduce, including small messages.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        draft_nccl_all_reduce: bool,
         /// How routed experts reach the EP group: `ag_rs` (MXFP8 all-gather,
         /// TRT-LLM MXFP4 fused MoE, reduce-scatter, FP8 shared expert) or
         /// `mega_moe` (DeepGEMM MegaMoE with the shared expert fused).

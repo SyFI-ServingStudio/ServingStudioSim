@@ -412,7 +412,7 @@ pub(crate) fn graph_padded(sizes: &[u32], tokens: u32) -> u32 {
 // Draft stage (DSpark: 5 BF16 SWA-32768 layers + 8 sequential Markov steps)
 
 struct DraftTpAllReduce {
-    fused: Op<AllReduceFusionKernel>,
+    fused: Option<Op<AllReduceFusionKernel>>,
     large: Option<Op<AllReduceKernel>>,
     max_fused_tokens: u32,
     bytes_per_token: u64,
@@ -435,9 +435,15 @@ impl DraftTpAllReduce {
             fabric: Fabric::Nvlink,
             fused_token_limit: None,
         };
-        let max_fused_tokens = AllReduceFusionSpec::max_fused_tokens(&fused_cfg);
+        let (fused, max_fused_tokens) = if fused_cfg.backends.is_empty() {
+            (None, 0)
+        } else {
+            let limit = AllReduceFusionSpec::max_fused_tokens(&fused_cfg);
+            let op = atomic(prefix, suffix, fused_cfg, AllReduceFusionKernel::build, bridge)?;
+            (Some(op), limit)
+        };
         let max_rows = parallel.max_step_rows();
-        let large = if max_rows <= max_fused_tokens {
+        let large = if fused.is_some() && max_rows <= max_fused_tokens {
             None
         } else {
             Some(atomic(
@@ -454,13 +460,7 @@ impl DraftTpAllReduce {
             )?)
         };
         Ok(Self {
-            fused: atomic(
-                prefix,
-                suffix,
-                fused_cfg,
-                AllReduceFusionKernel::build,
-                bridge,
-            )?,
+            fused,
             large,
             max_fused_tokens,
             bytes_per_token: u64::from(hidden) * 2,
@@ -468,7 +468,10 @@ impl DraftTpAllReduce {
     }
 
     fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
-        let mut children = vec![self.fused.compile(b)];
+        let mut children = Vec::new();
+        if let Some(fused) = &self.fused {
+            children.push(fused.compile(b));
+        }
         if let Some(large) = &self.large {
             children.push(large.compile(b));
         }
@@ -477,13 +480,10 @@ impl DraftTpAllReduce {
 
     fn eval(&self, rows: u32, ev: &mut Evaluator) {
         let zero = rows == 0;
-        let use_fused = !zero && (rows <= self.max_fused_tokens || self.large.is_none());
-        push(
-            &self.fused,
-            AllReduceFusionKernelInput { num_tokens: rows },
-            !use_fused,
-            ev,
-        );
+        let use_fused = !zero && self.fused.is_some() && rows <= self.max_fused_tokens;
+        if let Some(fused) = &self.fused {
+            push(fused, AllReduceFusionKernelInput { num_tokens: rows }, !use_fused, ev);
+        }
         if let Some(large) = &self.large {
             push(
                 large,

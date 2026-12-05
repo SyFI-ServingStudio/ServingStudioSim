@@ -5489,6 +5489,9 @@ pub fn minimax_m4_ep_moe_dspark(
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
         moe_path: m4::MoePath::parse(moe_path)?,
+        draft_nccl_all_reduce: matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
+            draft_nccl_all_reduce: true, ..
+        }),
         owner_attention,
         backends: Default::default(),
     };

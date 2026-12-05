@@ -276,11 +276,9 @@ pub struct MinimaxM4Backends {
     pub ep_dispatch: Vec<&'static str>,
     pub ep_combine: Vec<&'static str>,
     pub fused_moe: Vec<&'static str>,
-    /// MSA2 attention, decode/verify launch: Gluon split decode or Triton,
-    /// the faster per point.
+    /// Candidate MSA2 decode and verification kernels, selected per shape.
     pub sparse_attn_decode: Vec<&'static str>,
-    /// MSA2 attention, prefill chunk launch: Triton, TRT-LLM-gen over remapped
-    /// selected pages, or the native SM100 UMMA kernel, the faster per point.
+    /// Candidate MSA2 prefill kernels, selected per shape.
     pub sparse_attn_prefill: Vec<&'static str>,
     /// MSA2 QK glue (`qk_norm_rope_fp8_kv_write`, shared-vector variant).
     pub qk_glue: Vec<&'static str>,
@@ -342,6 +340,7 @@ pub struct MinimaxM4Parallel {
     /// Request-owned attention (each rank its own requests, KV and indexer)
     /// with W_q / W_o sharded over the `tp_size` projection group.
     pub owner_attention: bool,
+    pub draft_nccl_all_reduce: bool,
     pub backends: MinimaxM4Backends,
 }
 
@@ -402,6 +401,16 @@ impl MinimaxM4Parallel {
     /// The Ergo parallel record the shared DSpark draft stage reads (TP,
     /// GPU, step rows, draft tokens and the Ergo draft kernels).
     fn draft_parallel(&self) -> ErgoParallel {
+        let mut backends = ErgoBackends {
+            bf16_gemm: self.backends.bf16_gemm.clone(),
+            elementwise: self.backends.elementwise.clone(),
+            rms_norm: self.backends.norm.clone(),
+            act: self.backends.act.clone(),
+            ..ErgoBackends::default()
+        };
+        if self.draft_nccl_all_reduce {
+            backends.draft_ar_fusion.clear();
+        }
         ErgoParallel {
             tp_size: self.tp_size,
             dp_size: self.dp_size,
@@ -413,13 +422,7 @@ impl MinimaxM4Parallel {
             draft_tokens: self.draft_tokens,
             fused_ag_min_rows: u32::MAX,
             fused_rs_min_rows: u32::MAX,
-            backends: ErgoBackends {
-                bf16_gemm: self.backends.bf16_gemm.clone(),
-                elementwise: self.backends.elementwise.clone(),
-                rms_norm: self.backends.norm.clone(),
-                act: self.backends.act.clone(),
-                ..ErgoBackends::default()
-            },
+            backends,
         }
     }
 }
@@ -1423,6 +1426,7 @@ mod tests {
             fused_rs_min_rows: u32::MAX,
             moe_path: MoePath::AgRs,
             owner_attention: false,
+            draft_nccl_all_reduce: false,
             backends: MinimaxM4Backends::default(),
         }
     }
