@@ -76,7 +76,7 @@ def fold(args, temp):
         directory.mkdir()
     if args.lane:
         ancestor = git("merge-base", "HEAD", args.lane).decode().strip()
-        paths = git("diff", "--name-only", "--diff-filter=AM", ancestor, args.lane, "--", DB).decode().splitlines()
+        paths = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", ancestor, args.lane, "--", DB).decode().splitlines()
         for path in map(Path, paths):
             extract(args.lane, path, right / path.name)
             extract(ancestor, path, base / path.name)

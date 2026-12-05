@@ -29,7 +29,7 @@ for lane in m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload; d
     git merge-base --is-ancestor "$tip" HEAD && continue
     uv run python -m tools.m4.merge_profiles --lane "$tip" --report "$reports/$lane-${tip:0:8}.json"
     save_db "fold measured rows from $lane ${tip:0:8}"
-    git merge --no-commit --no-ff "$tip" || git rev-parse --verify -q MERGE_HEAD >/dev/null
+    git -c merge.conflictStyle=merge merge --no-commit --no-ff "$tip" || git rev-parse --verify -q MERGE_HEAD >/dev/null
     # HEAD now contains the verified semantic union, including any row refresh.
     git restore --source=HEAD --staged --worktree -- "$db"
     # This lane keeps its registrar notes at the repository root. Archive the
