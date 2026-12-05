@@ -57,6 +57,7 @@ pub mod kimi_k31_local;
 pub mod inkling_attn_local;
 pub mod inkling_router_local;
 pub mod mimo_v2_attn_local;
+pub mod minimax_m4_ag_moe_ep;
 pub mod minimax_m4_attn_tp;
 pub mod minimax_m4_dense_mlp_tp;
 pub mod minimax_m4_mega_moe_ep;

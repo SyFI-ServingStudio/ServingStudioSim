@@ -5419,6 +5419,7 @@ pub fn minimax_m4_ep_moe_dspark(
         routing_seed,
         expert_popularity_file,
         cudagraph_capture_sizes,
+        moe_path,
         ..
     }
     | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
@@ -5426,6 +5427,7 @@ pub fn minimax_m4_ep_moe_dspark(
         routing_seed,
         expert_popularity_file,
         cudagraph_capture_sizes,
+        moe_path,
         ..
     }) = sel
     else {
@@ -5463,6 +5465,7 @@ pub fn minimax_m4_ep_moe_dspark(
         draft_tokens: *draft_tokens,
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
+        moe_path: m4::MoePath::parse(moe_path)?,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
