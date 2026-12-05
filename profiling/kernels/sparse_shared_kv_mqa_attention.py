@@ -103,8 +103,8 @@ for backend, summary, url in (
     ),
     (
         "trtllm_selected_pages",
-        "Remap each query into a paged virtual sequence, run TRTLLM-Gen with aliased K/V, "
-        "and write the compact nonrotary suffix. All three launches count.",
+        "Comparator only. Remap, TRTLLM-Gen and the V-suffix store are timed together. "
+        "Repeated selections of a partially visible tail page give incorrect outputs.",
         None,
     ),
     (

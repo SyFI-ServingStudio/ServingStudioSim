@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 KIND = "sparse_shared_kv_mqa_attention"
-BACKENDS = ["triton", "trtllm_selected_pages", "sm100_paged_umma"]
+# Eligible prefill implementations. The TRTLLM wrapper mishandles duplicate tail pages.
+BACKENDS = ["triton", "sm100_paged_umma"]
 # Chosen before profiling the refined grid. Physical pairs are (rows, prefix).
 PROBES = [
     (7, 400),
@@ -95,10 +96,12 @@ if __name__ == "__main__":
                 predicted = cf.eval_kind(a.sim, KIND, cfg, coords)
                 for pt, prediction in zip(coords, predicted, strict=True):
                     r, c = pt["num_rows"], pt["context_len"]
+                    placeholders = ", ".join("?" for _ in backends)
                     n, ms = src.execute(
                         f"SELECT count(*), min(time_ms) FROM {KIND} WHERE num_rows=? "
-                        "AND context_len=? AND num_q_heads=? AND rows_per_request=0 AND gpu_name=?",
-                        (r, c, h, a.gpu),
+                        "AND context_len=? AND num_q_heads=? AND rows_per_request=0 AND gpu_name=? "
+                        f"AND backend IN ({placeholders})",
+                        (r, c, h, a.gpu, *backends),
                     ).fetchone()
                     assert n == len(backends), (pt, h, n)
                     w.writerow(
