@@ -34,6 +34,7 @@ def quantized_p(score, value, heads):
     numerator = torch.zeros_like(value[:, :1, :]).expand(-1, heads, -1).clone()
     denominator = torch.zeros_like(anchor)
     growth = 0
+    rebases = torch.zeros((), device=score.device, dtype=torch.int64)
     previous_peak = anchor
     for i, tile in enumerate(score.split(128, dim=-1)):
         peak = tile.amax(-1, keepdim=True)
@@ -52,6 +53,7 @@ def quantized_p(score, value, heads):
             lut = torch.arange(tile.shape[-1], device=tile.device) % 4 < 2
             exponent = torch.where(lut, (exponent * 32).round() / 32, exponent)
             advance = peak.isfinite() & (tile_exp > block_anchor + 64)
+            rebases += (advance & (block_anchor > -(2.0**24))).sum()
             block_anchor = torch.where(advance, tile_exp + 64, block_anchor)
             scaled_exp = block_anchor + (tile_exp - block_anchor).clamp_min(-126)
             lift = (scaled_exp - row_max * math.log2(math.e) - 5).exp2()
@@ -61,7 +63,7 @@ def quantized_p(score, value, heads):
         numerator += (rounded @ value[:, i * 128 : (i + 1) * 128]) * lift
         mass = rounded if heads == 128 else weight
         denominator += mass.sum(-1, keepdim=True) * lift
-    return numerator / denominator.clamp_min(1e-30), growth
+    return numerator / denominator.clamp_min(1e-30), growth, int(rebases)
 
 
 def batch_reference(args, sl):
@@ -81,20 +83,22 @@ def batch_reference(args, sl):
     p = scores.softmax(-1).nan_to_num(0.0)
     exact = p @ value
     magnitude = p @ value.abs()
-    fp8, growth = quantized_p(scores, value, heads)
-    return Reference(exact, magnitude, fp8), growth
+    fp8, growth, rebases = quantized_p(scores, value, heads)
+    return Reference(exact, magnitude, fp8), growth, rebases
 
 
-def qualify(args, case):
+def qualify(args, case, gain=1.25):
     q, *_, out = args
     ref_rows = [0, len(q) // 2, len(q) - 1]
     direct = reference_rows(args, 16, ref_rows)
     totals = {}
     legacy = 0.0
     growth = 0
+    rebases = 0
     for start in range(0, len(q), 32):
         sl = slice(start, start + 32)
-        ref, changes = batch_reference(args, sl)
+        ref, changes, batch_rebases = batch_reference(args, sl)
+        rebases += batch_rebases
         growth += changes
         for j, r in enumerate(ref_rows):
             if start <= r < start + 32:
@@ -117,6 +121,8 @@ def qualify(args, case):
         legacy = max(legacy, err.max().item())
     totals["max_unconditional_l2"] = legacy
     totals["growth_transitions"] = growth
+    if q.shape[1] == 128:
+        totals["noninitial_anchor_changes"] = rebases
     if case in ("rms_growth", "zero_trigger", "one", "ten_pct", "all"):
         changed_rows = {
             "rms_growth": len(q),
@@ -142,6 +148,14 @@ def qualify(args, case):
             else heads * changed[case]
         )
         assert growth == expected
+        if heads == 128:
+            if gain == 1.25:
+                assert rebases == 0
+            elif gain == 1.75:
+                expected_rebases = (
+                    rows * (heads // 16) * 15 if case == "gain_staggered" else heads * changed[case]
+                )
+                assert rebases == expected_rebases
     return totals
 
 
@@ -160,7 +174,7 @@ def draw_activations(args, distribution, seed=29481):
             chunk.copy_(values)
 
 
-def make_cases(rows, context, heads):
+def make_cases(rows, context, heads, gain=1.25):
 
     args = make_inputs(rows, context, heads, 256, 192, 16, 128, 0)
     q, kv, ids, tab, _, pos, _ = args
@@ -180,10 +194,10 @@ def make_cases(rows, context, heads):
             # Controlled workloads keep physical addresses fixed across cases.
             stripe = torch.arange(tab.shape[1], device=q.device) % 16
             if case.startswith("gain_"):
-                # Center each vector on zero. Applying gamma=1.25 to a vector
+                # Center each vector on zero. Applying the test gain to a vector
                 # of unit RMS makes both signs exactly representable in E4M3.
                 channel = torch.arange(256, device=q.device)
-                base = 1.25 * (1 - 2 * (channel % 2))
+                base = gain * (1 - 2 * (channel % 2))
                 if case == "gain_staggered":
                     group = torch.arange(16, device=q.device)[:, None]
                     signs = base * torch.where(channel // 16 == group, -1.0, 1.0)
@@ -191,7 +205,7 @@ def make_cases(rows, context, heads):
                     signs[0] = -base
                     keys = signs[stripe]
                 else:
-                    q.copy_(1.25 * (1 - 2 * ((channel // 2) % 2)))
+                    q.copy_(gain * (1 - 2 * ((channel // 2) % 2)))
                     if case == "gain_one":
                         q[rows // 2].copy_(base)
                     elif case == "gain_ten_pct":
@@ -297,6 +311,7 @@ def main():
         action="store_true",
         help="Run the six TP8 trace medians at this head count for a matched geometry comparison",
     )
+    p.add_argument("--gain", type=float, choices=(1.25, 1.75), default=1.25)
     p.add_argument("--limit", type=int)
     p.add_argument("--repeats", type=int, default=7)
     opts = p.parse_args()
@@ -316,14 +331,14 @@ def main():
         writer = None
         targets = TARGETS[16][2:] if opts.match_tp8 else TARGETS[heads]
         for rows, end in targets[: opts.limit]:
-            args, install = make_cases(rows, end, heads)
+            args, install = make_cases(rows, end, heads, opts.gain)
             launch = build(args, 16)
             results = {}
             windows = {case: [] for case in cases}
             for case in cases:
                 install(case)
                 launch()
-                metrics = qualify(args, case)
+                metrics = qualify(args, case, opts.gain)
                 metrics["checked_heads"] = metrics.pop("heads")
                 results[case] = dict(
                     heads=heads, rows=rows, end_context=end, case=case, score_mode="fp32", **metrics

@@ -78,7 +78,7 @@ class TileTraced(FA4):
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_decrease(88)
             for t in range(nt):
                 iket.range_push('Correction: wait for rowmax',t);step(args,b,self.cfg,t,'corr_wait');iket.range_pop()
-                iket.range_push('Correction: publish scales and align accumulators',t);step(args,b,self.cfg,t,'corr');iket.range_pop()
+                iket.range_push('Correction: align O and mass',t);step(args,b,self.cfg,t,'corr');iket.range_pop()
             iket.range_push('Epilogue: normalize, store BF16');step(args,b,self.cfg,0,'epi');iket.range_pop()
         else:
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_decrease(40)
