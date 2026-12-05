@@ -825,6 +825,9 @@ pub fn build(
         bridge,
     )?;
     let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
+    // Request-owned attention gathers projections across TP ranks, but the
+    // expert path receives each owner's local rows before that gather.
+    let ep_rank_budget = if owner { parallel.max_step_rows() } else { max_total / tp };
     let moe_mega = (parallel.moe_path == MoePath::MegaMoe)
         .then(|| {
             MinimaxM4MegaMoeEpWorklet::build(
@@ -842,7 +845,7 @@ pub fn build(
             // sigmoid: priced as the sqrtsoftplus launch (same GEMM, top-k and
             // slot map; only the per-logit scoring op differs). Proxy.
             scoring_func: gate_scoring_proxy(&model.scoring_func),
-            max_tokens_per_rank: max_total / tp,
+            max_tokens_per_rank: ep_rank_budget,
             expert_demand: demand.clone(),
             placement: SlotPlacement::Contiguous,
             gate_backends: b.mega_gate.clone(),
@@ -865,7 +868,7 @@ pub fn build(
                     num_shared_experts: model.n_shared_experts,
                     top_k: model.num_experts_per_tok,
                     gate_scoring_func: gate_scoring_proxy(&model.scoring_func),
-                    max_tokens_per_rank: max_total / tp,
+                    max_tokens_per_rank: ep_rank_budget,
                     expert_demand: demand.clone(),
                     gate_backends: b.mega_gate.clone(),
                     dispatch_backends: b.ep_dispatch.clone(),
@@ -1287,8 +1290,12 @@ impl MinimaxM4Model {
         // Every active resident request fits the per-group token budget in this sweep.
         static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static EP_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if *AUDIT.get_or_init(|| std::env::var_os("M4_SCALE_AUDIT").is_some()) {
             use std::sync::atomic::Ordering;
+            if step.ep_rank_tokens > EP_PEAK.fetch_max(step.ep_rank_tokens, Ordering::Relaxed) {
+                eprintln!("expert_input_peak={}", step.ep_rank_tokens);
+            }
             let n = step.groups.iter().map(|g| g.requests).max().unwrap_or(0);
             if n > PEAK.fetch_max(n, Ordering::Relaxed) {
                 eprintln!("projection_group_peak={n}");
