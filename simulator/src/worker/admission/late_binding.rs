@@ -6,15 +6,23 @@
 //! that queue in its order once and, for each request:
 //!
 //! - **ready** (its context is in some rank's HBM, or it has none): offers it
-//!   to the rank whose fill would reach it with the least work ahead, among
-//!   the ranks whose fill reaches it this step at all (the work ahead of it
-//!   in that rank's fill order is under the rank's budget,
-//!   [`WorkAhead::before`]) and that fit its footprint;
+//!   to a rank whose fill reaches it this step (the work ahead of it in that
+//!   rank's fill order is under the rank's budget, [`WorkAhead::before`]) and
+//!   that fits its footprint: the rank holding its context if that one
+//!   qualifies, else the one with the least work ahead. A request reached
+//!   but fitting on no reaching rank stops the walk, as a rank's own fill
+//!   stops at a prompt that cannot allocate;
 //! - **needs a read** (a host tier holds more of its context than HBM does
-//!   anywhere): unstaged, starts the read on the least-loaded rank whose
-//!   channel would begin it within the read-wait bound and which fits its
-//!   footprint, moving the session's context there first; staged reads start
-//!   in their own loading pass ([`LateBinding::start_staged_reads`]).
+//!   anywhere): unstaged, starts the read on a rank whose channel would begin
+//!   it within the read-wait bound and which fits its footprint: the home
+//!   rank while its load is under its budget, else the least-loaded one,
+//!   moving the session's context there first; staged reads start in their
+//!   own loading pass ([`LateBinding::start_staged_reads`]).
+//!
+//! Home first keeps contexts where they are while their rank keeps up:
+//! moving one only shuffles soft-tier contents between ranks, and under KV
+//! pressure a move into a fuller rank's cache loses part of it. A request
+//! moves only when its home cannot reach it this step.
 //!
 //! The walk stops at the first request no rank's fill reaches, so reads start
 //! only as admission gets to their requests, as vLLM's waiting loop starts a
@@ -244,11 +252,13 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                     })
                     .min_by_key(|&rank| {
                         let rank_index = usize::from(rank);
-                        (
-                            ranks[rank_index].total() + reading[rank_index],
-                            Some(rank) != home,
-                            rank,
-                        )
+                        let load = ranks[rank_index].total() + reading[rank_index];
+                        // The home rank keeps the read while its fill still
+                        // reaches the request: moving it would only shuffle
+                        // contexts between ranks.
+                        let home_reaches =
+                            Some(rank) == home && load < u64::from(budgets[rank_index]);
+                        (!home_reaches, load, rank)
                     });
                 match target {
                     Some(rank) => {
@@ -301,6 +311,9 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                 resolved.post_prefill_context_tokens(),
                 candidate.remaining_output_tokens,
             );
+            // The rank holding the retained prefix takes the request while its
+            // fill reaches it; otherwise the reaching rank with the least work
+            // ahead does, and the context moves there at admit.
             let holder = kv_store.retained_prefix_partition(candidate.session_input);
             let target = (0..num_ranks)
                 .filter(|&rank| {
@@ -309,15 +322,17 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
                 })
                 .min_by_key(|&rank| {
                     (
-                        ranks[rank].before(order, overdue, compute),
                         Some(rank as PartitionId) != holder,
+                        ranks[rank].before(order, overdue, compute),
                         rank,
                     )
                 });
             let Some(rank) = target else {
-                self.tally.kept_no_fit += 1;
+                // Reached but fits on no reaching rank: as a rank's fill stops
+                // at a prompt that cannot allocate, the walk stops here.
+                self.tally.stops_no_fit += 1;
                 self.kept.push((from, candidate));
-                continue;
+                break;
             };
             if overdue {
                 ranks[rank].offered_overdue += u64::from(compute);
@@ -535,7 +550,6 @@ struct LateTally {
     offered: u64,
     reads: u64,
     migrations: u64,
-    kept_no_fit: u64,
     kept_read_wait: u64,
     stops_no_budget: u64,
     stops_no_fit: u64,
@@ -573,7 +587,6 @@ impl LateTally {
                 offered = self.offered,
                 reads = self.reads,
                 migrations = self.migrations,
-                kept_no_fit = self.kept_no_fit,
                 kept_read_wait = self.kept_read_wait,
                 stops_no_budget = self.stops_no_budget,
                 stops_no_fit = self.stops_no_fit,
@@ -587,7 +600,6 @@ impl LateTally {
         self.offered = 0;
         self.reads = 0;
         self.migrations = 0;
-        self.kept_no_fit = 0;
         self.kept_read_wait = 0;
         self.stops_no_budget = 0;
         self.stops_no_fit = 0;
