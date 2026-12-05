@@ -1,0 +1,67 @@
+--- a/profiling/profilers/cupti_kernel_profiler.py
++++ b/profiling/profilers/cupti_kernel_profiler.py
+@@ -176,7 +176,7 @@
+     # Torch spells it ``L2_cache_size``. Before this was fixed the lowercase
+     # lookup always missed, so rows profiled earlier used the 64 MiB floor.
+     l2_size = getattr(props, "L2_cache_size", 0) or 0
+-    return max(64 * 1024 * 1024, 2 * int(l2_size))
++    return max(256 * 1024 * 1024, 2 * int(l2_size))
+ 
+ 
+ def clear_l2_cache(buffer: Any) -> None:
+--- a/profiling/runners/elementwise/triton.py
++++ b/profiling/runners/elementwise/triton.py
+@@ -182,6 +182,15 @@
+         # before its capture. Autotune caches after one launch; a few warmups are
+         # cheap insurance. (Other runners skip warmup safely because flashinfer /
+         # deepgemm kernels aren't Triton-autotuned.)
++        input_tensor.random_(0, 256)
++        run_once()
++        for start in range(0, output_size_bytes, 1 << 22):
++            end = min(start + (1 << 22), output_size_bytes)
++            expected = torch.zeros(end - start, dtype=torch.float32, device="cuda")
++            for plane in range(fan_in):
++                offset = plane * output_size_bytes
++                expected += input_tensor[offset + start:offset + end].float()
++            assert torch.equal(output_tensor[start:end], expected.to(torch.uint8))
+         time_ms = Timer.cupti(run_once, warmup=5, kernel_name=kernel_name)
+         energy_j = Energy.perf(
+             run_once,
+--- a/profiling/runners/gemm/deepgemm.py
++++ b/profiling/runners/gemm/deepgemm.py
+@@ -185,6 +185,14 @@
+         use_ue8m0 = torch.cuda.get_device_capability()[0] >= 10
+         a_fp8 = per_token_cast_to_fp8(a_bf16, use_ue8m0=use_ue8m0)
+         b_fp8 = per_block_cast_to_fp8(b_bf16, use_ue8m0=use_ue8m0)
++        rows = sorted({0, m // 2, m - 1})
++        cols = sorted({0, n // 2, n - 1})
++        sa = a_fp8[1][rows].repeat_interleave(128, dim=1)[:, :k]
++        sb = b_fp8[1][[j // 128 for j in cols]].repeat_interleave(128, dim=1)[:, :k]
++        # Slice before converting so the oracle uses O(K), even on the largest grid.
++        ar = torch.stack([a_fp8[0][i].float() for i in rows]) * sa
++        br = torch.stack([b_fp8[0][j].float() for j in cols]) * sb
++        expected = (ar[:, None, :] * br[None, :, :]).sum(-1)
+         if use_ue8m0:
+             layout = deep_gemm.transform_sf_into_required_layout
+             a_fp8 = (a_fp8[0], layout(a_fp8[1], m, k, (1, 128, 128), is_sfa=True))
+@@ -198,6 +206,7 @@
+         # prime before timing.
+         _prime(kernel, torch)
+ 
++        torch.testing.assert_close(out[rows][:, cols].float(), expected, rtol=0.006, atol=0.04)
+         time_ms = Timer.cupti(kernel)
+         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
+ 
+--- a/profiling/runners/gemm/torch.py
++++ b/profiling/runners/gemm/torch.py
+@@ -101,6 +101,10 @@
+         def kernel():
+             return functional.linear(activations, weight)
+ 
++        rows = sorted({0, m // 2, m - 1})
++        cols = sorted({0, n // 2, n - 1})
++        expected = (activations[rows].float()[:, None] * weight[cols].float()[None]).sum(-1)
++        torch.testing.assert_close(kernel()[rows][:, cols].float(), expected, rtol=0.006, atol=0.04)
+         # Match alignment's effective-duration boundary for split-K assemblies.
+         time_ms = Timer.cupti(kernel, interval_union=True)
+         energy_j = Energy.perf(

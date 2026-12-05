@@ -26,3 +26,5 @@
 在镜像 ID 已核对的本地容器内，三份已安装头文件的 SHA256 均与补丁提交对应的 Git 文件一致。初版清单误用了补丁前的头文件哈希，已更正。用实际宽度 5120 调用环境选择器后，容器内验证成功并返回 DeepInfer 的解释器。见 [镜像检查](wide-image-smoke.log) 和 [三个文件摘要](../../profiling/container/derived_images.json)。
 
 镜像可从仓库内的 [Dockerfile](../../profiling/container/deepinfer_wide_moe/Dockerfile) 和 [DeepGEMM 补丁](../../profiling/container/deepinfer_wide_moe/wide-readiness.patch) 重建。两份文件均为原实验的逐字节副本。八卡实验的冷缓存、正确性和速度比均来自原始镜像。
+
+集成补测还包括 owner g4 的 136 个 FP8 DeepGEMM、204 个 BF16 F.linear、136 个 SiLU-and-mul、16 个字节搬运以及 384 个草稿 FA4 attention 测点。FP8 runner 使用 `vibesim-profiler-default:1d164b041d4e8891`，BF16 GEMM、激活与搬运使用 `vibesim-profiler-vllm:7fa5e1bfdafe6111`。FP8 oracle 在转换比例因子的布局前保存比例，按元素反量化采样行列，并在完整 K 上做 FP32 点积。BF16 使用原始权重和激活做 FP32 点积。搬运核逐字节检查所有输出。激活和草稿 attention 使用已有 FP32 检查。早期仅计时的 GEMM 和搬运行留在临时库，发布的行全部来自执行检查后的测量。[补测 oracle 与冷缓存设置](integrator-oracles.patch)
