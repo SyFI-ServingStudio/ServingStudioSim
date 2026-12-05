@@ -20,7 +20,7 @@
   "general_serving_status": {
     "disposition": "qualified on B200",
     "evidence": "../requalification/",
-    "gates": "Per element |out-ref| <= 2^-126 + (5/64) S; exact zero at S=0; conditioned head relative L2 <= 6%; finite values and structural fixtures.",
+    "gates": "Per element |out-ref| <= 1/64 + (5/64) S; exact zero at S=0; conditioned head relative L2 <= 6%; finite values and structural fixtures.",
     "h128_cute": "d5c78147",
     "h16_gluon": "h16_compensated_replay",
     "kernel_sha256": "827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642"

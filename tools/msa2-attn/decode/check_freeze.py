@@ -55,12 +55,14 @@ def check_frozen_cancellation(directory, *, complete=False):
     import torch
     from check import (
         check,
+        check_duplicate_tail,
         check_selection,
         check_signed,
         check_small_score_cancellation,
         check_split_cancellation,
         check_tile_cancellation,
     )
+    from check_unit_normal import check_unit_normal
 
     spec = importlib.util.spec_from_file_location("frozen_h16_runner", directory / "kernel.py")
     module = importlib.util.module_from_spec(spec)
@@ -69,8 +71,11 @@ def check_frozen_cancellation(directory, *, complete=False):
     torch.backends.cuda.matmul.allow_tf32 = False
     check_small_score_cancellation(9, 16, module.make_launch)
     if complete:
+        for rows in (9, 36, 72, 243):
+            check_unit_normal(rows, 16, module.make_launch)
         check(9, 32771, 16, 9, module.make_launch)
         check(150, 8195, 16, 1, module.make_launch)
+        check_duplicate_tail(16, module.make_launch)
         check_selection(150, 16, module.make_launch)
         check_signed(36, 16, 3, module.make_launch)
         check_split_cancellation(72, 16, 8, module.make_launch)

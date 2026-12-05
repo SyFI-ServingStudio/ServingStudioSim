@@ -5,6 +5,7 @@ import torch
 
 from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
 from profiling.runners.attention.sparse_shared_kv_oracle import (
+    ATOL,
     HEAD_RTOL,
     RTOL,
     Reference,
@@ -83,3 +84,12 @@ def test_zeroed_random_head_below_secondary_cutoff():
     ref = Reference(expected, s, expected)
     with pytest.raises(AssertionError, match="'zeroed_heads': 2"):
         check_output(torch.zeros_like(s), ref, require_signal=True)
+
+
+def test_absolute_allowance_for_subnormal_weights():
+    magnitude = torch.full((1, 1, 8), 0.001)
+    zero = torch.zeros_like(magnitude)
+    ref = Reference(zero, magnitude, zero)
+    check_output(torch.full_like(zero, ATOL / 2), ref)
+    with pytest.raises(AssertionError, match="'primary_fail': 8"):
+        check_output(torch.full_like(zero, 2 * ATOL), ref)

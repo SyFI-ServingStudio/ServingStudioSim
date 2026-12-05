@@ -3,6 +3,7 @@
 import argparse
 
 import torch
+from check_unit_normal import check_unit_normal
 
 from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
 from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
@@ -166,6 +167,26 @@ def check_tile_cancellation(rows, heads, group, make_launch, *, assess=None):
     print(f"OK tile cancellation H={heads} rows={rows} group={group}", flush=True)
 
 
+def check_duplicate_tail(heads, make_launch, *, assess=None):
+    """Two selected copies of the first visible token of logical page one."""
+    args = make_inputs(1, 2048, heads, 256, 192, 16, 128, 0)
+    q, kv, blocks, tables, _, pos, out = args
+    q.zero_()
+    kv.fill_(8)
+    tables[0] = torch.arange(128, device=q.device)
+    tables[0, 1] = 2
+    tables[0, 2] = 1
+    kv[32:48].fill_(1)
+    blocks.fill_(-1)
+    pos.fill_(16)
+    launch = make_launch(args, 16)
+    for count in (1, 2):
+        blocks[0, :count] = 1
+        out.fill_(float("nan"))
+        launch()
+        compare(assess, f"count={count}", out, reference_rows(args, 16))
+
+
 def check_selection(rows, heads, make_launch, *, assess=None):
     """Fingerprint request, physical page, token and channel across graph replays."""
     args = make_inputs(rows, 2051, heads, 256, 192, 16, 128, 3)
@@ -289,6 +310,9 @@ if __name__ == "__main__":
         for s in [(1, 2065, 1), (9, 32771, 9), (48, 2051, 9), (150, 8195, 1)]:
             check(s[0], s[1], h, s[2], make_launch=make_launch)
     for h in cfg.signed_heads or ():
+        for rows in (9, 36, 72, 243):
+            check_unit_normal(rows, h, make_launch)
+        check_duplicate_tail(h, make_launch)
         check_selection(150, h, make_launch)
         check_small_score_cancellation(9, h, make_launch)
         for rows, group in ((9, 9), (36, 3), (72, 8), (159, 9)):

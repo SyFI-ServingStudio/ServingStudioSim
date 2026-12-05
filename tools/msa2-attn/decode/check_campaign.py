@@ -8,12 +8,14 @@ import importlib.util
 import json
 import math
 import sys
+from functools import partial
 from pathlib import Path
 
 import torch
 from batched import force_displacement
 from check import (
     check,
+    check_duplicate_tail,
     check_selection,
     check_signed,
     check_small_score_cancellation,
@@ -21,6 +23,7 @@ from check import (
     check_tile_cancellation,
 )
 from check_freeze import verify
+from check_unit_normal import check_unit_normal
 from probability_reference import probability_model
 from workload_bench import DEFAULT_INPUTS, workload_inputs
 
@@ -134,6 +137,12 @@ class Report:
     ):
         stats = evaluate(actual, ref, require_signal=require_signal)
         if distribution:
+            diff = (actual.float() - ref.exact).abs()
+            peak = normalized_error(diff, ref.magnitude).argmax()
+            stats.update(
+                peak_ratio_abs=float(diff.flatten()[peak]),
+                peak_ratio_s=float(ref.magnitude.flatten()[peak]),
+            )
             # Deterministic, evenly spaced elements; exact maxima use all elements.
             for name, error in (
                 ("format", (ref.fp8.bfloat16().float() - ref.exact).abs()),
@@ -199,6 +208,7 @@ def fixtures(name, build, h, report, prefill):
         ("single-row", check, (1, 2065, h, 1)),
         ("causal", check, (9, 32771, h, 9)),
         ("multi-request", check, (150, 8195, h, 1)),
+        ("duplicate-tail", check_duplicate_tail, (h,)),
         ("mapping", check_selection, (150, h)),
         ("graph", check_signed, (36, h, 3)),
         ("split", check_split_cancellation, (72, h, 8)),
@@ -218,22 +228,60 @@ def fixtures(name, build, h, report, prefill):
     build(args, 16)()
     record("periodic", args[-1], ref, require_signal=True)
     if prefill:
+        prefill_stress(name, build, h, report)
+
+
+def prefill_stress(name, build, h, report):
+    # Preserve the prefill registrar's FP32 score order on extreme common
+    # offsets, for which different cuBLAS reduction trees disagree.
+    for magnitude in (192.0, 448.0):
+        a = make_inputs(9, 32768, h, 256, 192, 16, 128, 9)
+        q, kv, blocks, _, _, pos, out = a
+        blocks[:2].fill_(-1)
+        blocks[1, -2] = 1
+        pos[1] = 16
+        blocks[2, ::3] = -1
+        blocks[3, 1::3] = -1
+        kv[:, :64].fill_(magnitude)
+        launch = build(a, 16)
         for sign in (1, -1):
-            a = make_inputs(9, 32768, h, 256, 192, 16, 128, 0)
-            a[0][:, :, :64].fill_(sign * 448.0)
-            a[1][:, :64].fill_(448.0)
-            a[2][0].fill_(-1)
-            a[2][2, ::3] = -1
-            a[-1].fill_(float("nan"))
-            build(a, 16)()
-            mode = "centered" if h == 16 else "ordered"
-            report.measure(
-                name,
-                h,
-                f"common-offset/{sign}/{mode}",
-                a[-1],
-                reference_rows(a, 16, score_mode=mode),
-            )
+            q[:, :, :64].fill_(sign * magnitude)
+            out.fill_(float("nan"))
+            launch()
+            mode = ("centered" if h == 16 else "ordered") if magnitude == 448 else "default"
+            ref = reference_rows(a, 16, score_mode=mode)
+            report.measure(name, h, f"common-offset/{int(sign * magnitude)}/{mode}", out, ref)
+        if magnitude == 448:
+            q.fill_(448)
+            kv.fill_(448)
+            out.fill_(float("nan"))
+            launch()
+            report.measure(name, h, "constant-448", out, reference_rows(a, 16))
+
+    for context in (1, 33, 129, 257, 2049, 16385, 133120):
+        a = make_inputs(12, context, h, 256, 192, 16, 128, 3)
+        q, kv, ids, table, req, pos, out = a
+        ids[:2].fill_(-1)
+        ids[1, -1] = 0
+        pos[1] = 0
+        ids[2, ::2] = -1
+        ids[3, :-1] = -1
+        if context >= 2049:
+            q[4, ::2].fill_(8)
+            q[4, 1::2].fill_(-8)
+            for col, value in ((35, 2), (100, 5)):
+                physical = int(table[req[4], ids[4, col]])
+                kv[physical * 16 : (physical + 1) * 16].fill_(value)
+            ids[5].fill_(-1)
+            ids[5, -2:] = torch.tensor([0, 1], device=q.device)
+            pos[5] = 18
+            ids[7].fill_(-1)
+            ids[7, 0] = 1
+            pos[7] = 0
+            q[6:].copy_((q[6:].float() * 16).to(q.dtype))
+        out.fill_(float("nan"))
+        build(a, 16)()
+        report.measure(name, h, f"prefill-registrar/{context}", out, reference_rows(a, 16))
 
 
 def workloads(options, candidates, report):
@@ -249,7 +297,18 @@ def workloads(options, candidates, report):
         force_displacement()
         times = options.paired_timings.open("w", buffering=1)
         writer = csv.writer(times)
-        writer.writerow(["step", "regime", "requests", "weight", "repeat", "backend", "us"])
+        writer.writerow(
+            [
+                "step",
+                "regime",
+                "requests",
+                "time_share_pct",
+                "count_share_pct",
+                "repeat",
+                "backend",
+                "us",
+            ]
+        )
     for step_id, step in enumerate(steps):
         h = 128 if step["deployment"] == "dp8" else 16
         for dist in ("bounded",) if prefill else ("bounded", "unit-normal"):
@@ -309,6 +368,7 @@ def workloads(options, candidates, report):
                                 step["regime"],
                                 step["requests"],
                                 step["weight"],
+                                step["count_pct"],
                                 rep,
                                 name,
                                 us,
@@ -321,7 +381,10 @@ def workloads(options, candidates, report):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("suite", choices=["decode", "decode-workload", "prefill", "prefill-workload"])
+    p.add_argument(
+        "suite",
+        choices=["decode", "decode-normal", "decode-workload", "prefill", "prefill-workload"],
+    )
     p.add_argument("out", type=Path)
     p.add_argument("--frozen", type=Path, default=Path("../m4-explore/x-gluon-dec/frozen"))
     p.add_argument(
@@ -338,7 +401,18 @@ def main():
     if args.backend:
         candidates = {name: candidates[name] for name in args.backend}
     report = Report(args.out, args.suite)
-    if args.suite.endswith("workload"):
+    if args.suite == "decode-normal":
+        for name, (build, heads) in candidates.items():
+            for h in heads:
+                for rows in (9, 36, 72, 243):
+                    check_unit_normal(
+                        rows,
+                        h,
+                        build,
+                        partial(report.measure, name, h, distribution=True),
+                        probability_schedule=partial(probability_model, name, build),
+                    )
+    elif args.suite.endswith("workload"):
         workloads(args, candidates, report)
     else:
         for name, (build, heads) in candidates.items():

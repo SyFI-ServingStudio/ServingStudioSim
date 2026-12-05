@@ -8,7 +8,7 @@ import torch
 # Two BF16 roundings (split output and final store) after a normal E4M3 cast.
 # 1.0625 * (1 + 2**-8)**2 - 1 < 5/64. See the decode README for subnormals.
 RTOL = 5 / 64
-ATOL = 2.0**-126
+ATOL = 2.0**-6  # Independent E4M3 subnormal calibration, see calibrate_tolerance.py.
 HEAD_CONDITION = 0.1
 HEAD_RTOL = 0.06
 
