@@ -114,6 +114,7 @@ def main():
     args = p.parse_args()
     force_displacement()
     torch.backends.cuda.matmul.allow_tf32 = False
+    failures = []
     with args.out.open("w", buffering=1) as f:
         writer = csv.writer(f, lineterminator="\n")
         writer.writerow(
@@ -130,11 +131,19 @@ def main():
             inputs = workload_inputs(lengths, h, args.seed)
             size = byte_counts(inputs)
             expected = full_reference(inputs, 16)
-            calls = [(name, builders[name](inputs, 16)) for name in args.backends]
-            for name, fn in calls:
+            calls = []
+            for name in args.backends:
+                fn = builders[name](inputs, 16)
                 inputs[-1].fill_(float("nan"))
                 fn()
-                check_output(inputs[-1], expected)
+                try:
+                    check_output(inputs[-1], expected)
+                except AssertionError as error:
+                    failure = (name, s["regime"], len(lengths), s["target_mean"], str(error))
+                    failures.append(failure)
+                    print("ORACLE_FAILED", *failure, flush=True)
+                    continue
+                calls.append((name, fn))
             for rep in range(3):
                 for name, fn in calls if rep != 1 else reversed(calls):
                     us = 1000 * Timer.cupti(fn, warmup=3, min_duration_ms=5, min_rep=12, max_rep=64)
@@ -160,6 +169,8 @@ def main():
                     )
             print("WORKLOAD", s["regime"], len(lengths), s["target_mean"], flush=True)
             del inputs, calls, fn, expected
+    if failures:
+        raise AssertionError(f"{len(failures)} backend/shape oracle failures: {failures}")
 
 
 if __name__ == "__main__":
