@@ -275,7 +275,8 @@ and the rest read as kernel gap.
 
 The leaf now also reports the same call at a balanced histogram:
 
-- **Simulator.** `MegaMoeLayersOp` also prices the call under forced-balance
+- **Simulator.** `MegaMoeBalancedReference` (used by `MegaMoeLayersOp` and the
+  MiniMax-M4 MegaMoE worklet) also prices the call under forced-balance
   routing (`MegaMoeKernelConfig::with_balanced_routing`: every token's `top_k`
   distinct slots drawn uniformly over the same physical slots, DeepInfer's
   `force_load_balance`), which has the same total routed rows and equal expected
@@ -287,6 +288,12 @@ The leaf now also reports the same call at a balanced histogram:
   builds no reference and logs exactly what it did before. The value rides in the
   `cost_log` column `slot_routing_imbalance_ms` (slot-aligned, null for a row in
   which every slot is 0).
+- **What it covers.** The reference is uniform over every physical slot, not
+  only balanced over ranks, so `imbalance_routing` is cross-rank imbalance
+  (the busiest rank's rows above the mean) **plus** within-rank expert skew
+  (a rank's hot experts' extra M blocks against an even spread over its own
+  slots). At EP1 there is no cross-rank part: the whole value is within-rank
+  expert skew.
 - **Analyzer.** Every rung from R2 down takes the leaf at its balanced time,
   `slot_time_ms − slot_routing_imbalance_ms`, with the balanced work, so
   batching, kernel, power and hardware gaps are those of the balanced call. The
@@ -296,6 +303,7 @@ The leaf now also reports the same call at a balanced histogram:
   ```text
   imbalance_routing_w = A_w × (Σ_rows fold(observed) − Σ_rows fold(balanced R2)) / 1000
   imbalance           = R1 − R2 = rank-Max imbalance + imbalance_routing
+  imbalance_routing   = cross-rank imbalance + within-rank expert skew (fused EP MoE leaves)
   ```
 
   The waterfall keeps one `imbalance` bucket (its buckets still sum to R0);
@@ -310,7 +318,7 @@ understates the routing share. Even a `routing: uniform` run with EPLB slots
 reports a small share: its replicas sit on whichever experts the uniform history
 favoured. Applying this to another fused EP MoE kind
 (`mega_moe_relu2_postnorm`) or arch means building its MegaMoE leaf through
-`MegaMoeLayersOp` (or the same reference), and profiling the forced-balance
+`MegaMoeLayersOp` or giving it a `MegaMoeBalancedReference`, and profiling the forced-balance
 rows of its configs.
 
 ### R3 — Per-config best

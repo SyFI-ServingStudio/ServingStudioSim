@@ -12,13 +12,15 @@
 //! Both run on each rank's own tokens: under the TP arch the residual shard
 //! (`cdiv(T, tp)`, no outer all-gather / reduce-scatter, as Ergo's MegaMoE
 //! layers), under the DP arch the rank's whole batch. The MegaMoE kernel
-//! synchronizes the EP group, so it is priced at the busiest rank's count.
+//! synchronizes the EP group, so it is priced at the busiest rank's count and
+//! compared with its forced-balance reference ([`MegaMoeBalancedReference`]).
 //! `mega_moe` runs clamped SwiGLU and its fused shared expert in the kernel's
 //! own format; M4's plain SwiGLU and FP8 shared expert are epilogue / weight
 //! format differences inside the same launch (proxy, same work shape).
 
 use std::sync::Arc;
 
+use crate::op::moe::MegaMoeBalancedReference;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
@@ -68,6 +70,7 @@ pub struct MinimaxM4MegaMoeEpWorklet {
     ep_size: u32,
     gate: Op<MegaGateKernel>,
     mega_moe: Op<MegaMoeKernel>,
+    mega_moe_balanced: MegaMoeBalancedReference,
 }
 
 impl MinimaxM4MegaMoeEpWorklet {
@@ -121,6 +124,8 @@ impl MinimaxM4MegaMoeEpWorklet {
             mk("gate"),
             Arc::new(MegaGateKernel::build(mk("gate"), r.gate, bridge)?),
         );
+        let mega_moe_balanced =
+            MegaMoeBalancedReference::build(&mk("mega_moe"), [&r.mega_moe], bridge)?;
         let mega_moe = Op::new(
             mk("mega_moe"),
             Arc::new(MegaMoeKernel::build(mk("mega_moe"), r.mega_moe, bridge)?),
@@ -130,6 +135,7 @@ impl MinimaxM4MegaMoeEpWorklet {
             ep_size: r.ep_size,
             gate,
             mega_moe,
+            mega_moe_balanced,
         })
     }
 
@@ -150,7 +156,13 @@ impl MinimaxM4MegaMoeEpWorklet {
         let m = input.rank_tokens;
         let zero = m == 0;
         push(&self.gate, MegaGateKernelInput { num_tokens: m }, zero, ev);
-        push(&self.mega_moe, MegaMoeKernelInput { num_tokens: m }, zero, ev);
+        let input = MegaMoeKernelInput { num_tokens: m };
+        let mut metrics = LeafMetrics::ZERO;
+        if !zero {
+            metrics = self.mega_moe.kernel.eval(&input);
+            self.mega_moe_balanced.apply(&mut metrics, &input);
+        }
+        ev.push(metrics, || input.clone().into());
     }
 }
 
