@@ -19,6 +19,19 @@ def check(backend):
 
         heads = 128
 
+    # Common positive or negative offsets exceeding the FP16 finite range
+    # cancel from softmax. Keep the value suffix random so a constant output
+    # cannot pass this check.
+    for sign in (1, -1):
+        args = make_inputs(12, 4097, heads, 256, 192, 16, 128, 3)
+        q, kv, ids, table, req, pos, out = args
+        q[:, :, :64].fill_(sign * 192)
+        kv[:, :64].fill_(192)
+        expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
+        build(args, 16)()
+        check_output(out, expected)
+        print(f"{backend} signed common logit offset {sign * 147456} passed", flush=True)
+
     # Include odd tile counts, a partial tile, multiple request tables, and an
     # initially empty tile followed by a valid one. Reduce errors per head.
     for context in (1, 33, 129, 257, 2049, 16385, 133120):
