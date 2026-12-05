@@ -1,0 +1,42 @@
+<!DOCTYPE html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>M4 · NVL72 解码</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f8f8f5;color:#222;font:16px/1.5 system-ui,sans-serif}main{max-width:80rem;margin:auto;padding:2rem}h1{font-weight:650}h2{margin:0;font-size:1.13rem}.bar,header,.controls{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}header{justify-content:space-between}.row{border-top:1px solid #bbb;padding:1.5rem 0;margin-top:1.25rem}.plot{position:relative;height:27rem;margin-top:.7rem}.seg{display:inline-flex;flex-wrap:wrap;gap:2px}button,select{background:white;color:#303631;border:1px solid #b7bcb6;border-radius:.25rem;padding:.35rem .65rem;cursor:pointer}button[aria-pressed=true]{color:white;background:#274d46}p{max-width:80rem}.muted{color:#545d56}
+</style><main><h1>GB300 NVL72 上的 MiniMax-M4 解码</h1><p>单一 NVLink5 域。EP8 为单节点仿真基线，EP16、32、64 均为 ESTIMATED，使用八卡 B200 的缩专家数计时。成本按实际分配的 GPU 数和每卡每小时 4 美元计算。图中只纳入供给充足、草稿槽容得下的点。</p>
+<div class="bar"><b>负载</b><span id="tr" class="seg"></span><b>草稿深度</b><span id="depth" class="seg"></span></div>
+<section class="row"><header><h2>每卡吞吐与每用户速度</h2><span id="metric" class="seg"></span></header><div class="plot"><canvas id="through"></canvas></div></section>
+<section class="row"><header><h2>100 tok/s/user 处的专家负载修正</h2></header><div class="plot"><canvas id="cross"></canvas></div></section>
+<section class="row"><header><h2>解码成本</h2><span class="seg" id="costmet"></span></header><div class="plot"><canvas id="cost"></canvas></div></section>
+<section class="row"><header><h2>每步关键路径与平均实际 batch</h2><div class="controls"><label>布局 <select id="layout"></select></label><span id="width" class="seg"></span></div></header><div class="plot"><canvas id="parts"></canvas></div></section>
+<section class="row"><header><h2>请求到达解码端后的首 token 延迟</h2><span id="stat" class="seg"></span></header><div class="plot"><canvas id="ttft"></canvas></div></section>
+<section class="row"><header><h2>Attention、indexer 与草稿的跨卡等待</h2><span class="seg" id="rstat"></span></header><div class="plot"><canvas id="rankwait"></canvas></div></section>
+<section class="row" id="prefillSection"><header><h2>独立 prefill 的首 token 延迟与请求率</h2><span class="seg" id="pstat"></span></header><div class="plot"><canvas id="pref"></canvas></div></section>
+</main><script>/* LIB */</script><script>
+const points=/* DATA */,prefill=/* PREFILL */,crossings=/* CROSS */;let pst="ttft_mean_s";
+let trace='agentx',depth=8,metric='out_tok_s_gpu',stat='ttft_p90_ms',width=16;
+const el=x=>document.getElementById(x),charts={};
+function seg(id,opts,current,fn){for(const [v,s] of opts){let b=document.createElement('button');b.textContent=s;b.setAttribute('aria-pressed',v===current);b.onclick=()=>{for(let other of el(id).children)other.setAttribute('aria-pressed',other===b);fn(v);render()};el(id).appendChild(b)}}
+seg('tr',[['agentx','AgentX'],['v31','TraceLab v3.1']],trace,v=>trace=v);seg('depth',[[8,'k8 · AL 4.5'],[0,'k0']],depth,v=>depth=v);
+seg('pstat',[['ttft_mean_s','均值'],['ttft_p90_s','p90']],pst,v=>pst=v);
+let costMetric='usd_1k_req';const costUnits={usd_1k_req:'美元 / 千请求',gpu_ms_output:'GPU·ms / 输出 token'};
+seg('costmet',Object.entries(costUnits),costMetric,v=>costMetric=v);
+let rankStat='wait_share_step_pct';
+const rankUnits={wait_share_step_pct:'同步等待占整步 (%)',attention_slowest_rank_ms:'最慢卡耗时 (ms)',attention_mean_rank_ms:'平均卡耗时 (ms)'};
+seg('rstat',Object.entries(rankUnits),rankStat,v=>rankStat=v);
+const units={out_tok_s_gpu:'输出 tok/s/GPU',logical_tok_s_gpu:'总 tok/s/GPU（含缓存输入）',req_s_gpu:'req/s/GPU'};
+seg('metric',Object.entries(units),metric,v=>metric=v);seg('stat',[['ttft_avg_ms','均值'],['ttft_p90_ms','p90']],stat,v=>stat=v);seg('width',[[16,'EP16'],[32,'EP32'],[64,'EP64']],width,v=>width=v);
+const pretty={owner_g8:'owner g8',owner_g4:'owner g4',dp8:'DP attention',tp8:'TP8 attention'};
+for(let s of Object.keys(pretty))el('layout').add(new Option(pretty[s],s));el('layout').onchange=render;
+const colors=['#19665a','#aa492c','#3c58a3','#94458c','#659045','#b97b18','#5a6571'];
+const shape={owner_g8:'circle',owner_g4:'rect',dp8:'triangle',tp8:'crossRot'};
+function dataset(label,rows,x,y,color,extra={}){return {label,data:rows.map(r=>({x:r[x],y:r[y],r})).filter(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)).sort((a,b)=>a.x-b.x),borderColor:color,backgroundColor:color,showLine:true,pointRadius:3,pointHitRadius:6,borderWidth:1.5,...extra}}
+function plot(id,sets,x,y,log=false){if(charts[id])charts[id].destroy();charts[id]=new Chart(el(id),{type:'scatter',data:{datasets:sets},options:{animation:false,maintainAspectRatio:false,interaction:{mode:'nearest',intersect:true},plugins:{legend:{position:'bottom',labels:{boxWidth:16}},tooltip:{callbacks:{afterLabel:ctx=>{const r=ctx.raw.r;if(id==='cross'){if(r.report)return ['M4 技术报告图 1 · Ascend 950DT'];return [r.status+' · '+pretty[r.layout]+' EP'+r.ep+' k'+r.k,'并发区间 '+r.fast+'–'+r.slow+' · 每用户 100 tok/s'];}if(id==='pref')return [r.status+' · '+r.trace+' · '+pretty[r.layout]+' EP'+r.ep,'并发 '+r.c+' · 每卡 '+r.req_s_gpu.toFixed(3)+' req/s'];return [r.status+' · '+(r.coverage_label||'')+' · '+r.trace+' · '+pretty[r.layout]+' EP'+r.ep+' k'+r.k,'并发 '+r.concurrency+' · 每用户 '+Number(r.user_tok_s).toFixed(2)+' tok/s','每卡输出 '+Number(r.out_tok_s_gpu).toFixed(2)+' tok/s'];}}}},scales:{x:{type:'linear',title:{display:true,text:x}},y:{type:log?'logarithmic':'linear',title:{display:true,text:y}}}}})}
+function render(){let rows=points.filter(r=>r.trace===trace&&r.k===depth&&r.draft_fits&&r.supply_ok);function series(x,y,envelope){let ds=[];for(let ep of [8,16,32,64])for(let [i,l] of ['owner_g8','owner_g4','dp8','tp8'].entries()){let a=rows.filter(r=>r.ep===ep&&r.layout===l);if(!a.length)continue;if(envelope){let best=-Infinity;a=a.slice().sort((a,b)=>b.user_tok_s-a.user_tok_s||b.out_tok_s_gpu-a.out_tok_s_gpu).filter(r=>{if(r.out_tok_s_gpu<=best)return false;best=r.out_tok_s_gpu;return true})}ds.push(dataset(pretty[l]+' EP'+ep,a,x,y,colors[i],{pointStyle:shape[l],borderDash:({8:[1,4],16:[],32:[6,3],64:[10,3,2,3]})[ep]}))}return ds}
+plot('through',series('user_tok_s',metric,true),'每用户 tok/s（1000 / TPOT p90）',units[metric]);plot('cost',series('user_tok_s',costMetric,false),'每用户 tok/s',costUnits[costMetric]);
+let comp=[];for(let [i,l] of Object.keys(pretty).entries())for(let stage of ['before','after']){const rs=crossings.filter(r=>r.trace===trace&&r.k===depth&&r.layout===l&&r[stage+'_reach']==='bracket').map(r=>({...r,output:r[stage+'_out_tok_s_gpu'],fast:r[stage+'_c_fast'],slow:r[stage+'_c_slow']}));if(rs.length)comp.push(dataset(pretty[l]+(stage==='before'?' · 原代理':' · 最忙卡修正'),rs,'ep','output',colors[i],{borderDash:stage==='before'?[5,4]:[]}));}
+if(trace==='agentx'&&depth===8)comp.push(dataset('Ascend 950DT · 1,589',[{ep:8,output:1589,report:true},{ep:64,output:1589,report:true}],'ep','output','#444',{borderDash:[2,4]}));plot('cross',comp,'EP 宽度','输出 tok/s/GPU');
+let b=rows.filter(r=>r.ep===width&&r.layout===el('layout').value);
+let fields=[['step','整步'],['moe','MoE（含融合通信）'],['dense_gemm','目标 GEMM'],['attention','注意力'],['indexer','索引'],['draft','草稿'],['comm','显式通信'],['other','其他']];
+plot('parts',fields.map(([key,label],i)=>dataset(label,b,'avg_batch','avg_'+key+'_ms',i===0?'#151917':colors[(i-1)%7])),'纯 decode 步平均活动请求数','毫秒 / 步',true);
+plot('rankwait',series('concurrency',rankStat,false),'系统并发上限',rankUnits[rankStat],rankStat!=='wait_share_step_pct');
+plot('ttft',series('concurrency',stat,false),'系统并发上限','TTFT (ms)',true);el('prefillSection').hidden=!prefill.length;if(prefill.length){let ds=[];for(let ep of [16,32])for(let [i,l] of ['owner_g8','owner_g4','dp8'].entries()){let p=prefill.filter(r=>r.ep===ep&&r.layout===l&&r.trace===trace);if(p.length)ds.push(dataset(pretty[l]+' EP'+ep,p,'req_s_gpu',pst,colors[i],{borderDash:ep===16?[]:[6,3]}))}plot('pref',ds,'req/s/GPU','TTFT (s)',true)}}
+render();
+</script></html>

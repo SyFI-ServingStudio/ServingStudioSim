@@ -185,6 +185,9 @@ pub fn run_sim(
     let mut heartbeat = EveryN::new(ticks(Time::from_ms(HEARTBEAT_INTERVAL_MS)));
     let mut watchdog = EveryN::new(ticks(sample_dt));
 
+    // The CLI study can release terminal telemetry after the logger owns its
+    // complete timestamp array. Other callers may inspect the returned store.
+    let release_terminal_times = std::env::var_os("SERVINGSTUDIO_RELEASE_TERMINAL_TIMES").is_some();
     let cause = loop {
         // 1. Drain arrivals due by now → Flow inserts into the shared store.
         //    The frontend owns the drain loop, so the whole tick is emptied here.
@@ -195,8 +198,11 @@ pub fn run_sim(
         for action in flow.tick(clock) {
             let OrchAction::Complete { req } = action;
             frontend.record_completion(req, clock);
-            let s = store.borrow();
-            logger.record_request_slo(slo_entry(req, clock, &s[req]))?;
+            let entry = slo_entry(req, clock, &store.borrow()[req]);
+            logger.record_request_slo(entry)?;
+            if release_terminal_times {
+                store.borrow_mut()[req].telemetry.output_times = Vec::new();
+            }
         }
 
         // 2b. Periodic `request_state` snapshot — one AGGREGATE row per tick over

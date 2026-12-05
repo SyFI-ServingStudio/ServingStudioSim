@@ -1,0 +1,8 @@
+{
+  "measured_rows": 97,
+  "control_rows": 55,
+  "control_signed_median_pct": -0.12589478022381195,
+  "control_abs_median_pct": 0.17989676951729594,
+  "control_abs_p95_pct": 0.6335285983487602,
+  "control_abs_max_pct": 0.8039683172511358
+}
