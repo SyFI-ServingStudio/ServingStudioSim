@@ -1,0 +1,57 @@
+# MiniMax-M4 (speculative: config from the tech report, no checkpoint; see
+# model/config/minimax_m4.README.md) verifying its DSpark proposer (block 8)
+# on one 8x B300 NVLink node: request-owned attention (each rank its own requests, KV, indexer,
+# 128-head MSA2) with W_q / W_o and the dense FFN TP over projection groups of 8 ranks
+# (tech report §3.3.1), MegaMoE EP8.
+#
+# Acceptance: every request's accept_rate is the conditional per-position
+# probability p = 0.811808, so the expected acceptance length with the bonus
+# token is (1 - p^9) / (1 - p) = 4.50 (report Fig. 27, joint training + RAR:
+# 4.4-4.6). The trace is trace/diverse_100.csv with that column added.
+#
+# attn_gpu_memory_gb is the shared KV pool per GPU, derived (not fitted):
+#   0.9 x 288 GB HBM                              = 259.2
+#   - weights 193.9 GB/GPU (target 192.7 + draft 1.2), the TP8 weights
+#   - 16 GB non-KV device memory (activations, graphs, MegaMoE buffers; the
+#     Ergo B200 capture's measured remainder, presets/alignment/ergo_mxfp4_b200_tp8_ep8)
+#   - the DSpark draft KV in its own pool (TP over the projection group), sized for its window:
+#     64 requests x 32768 x 20,480 B/token / 8 GPUs = 5.4 GB
+#   = 259.2 - 193.9 - 16 - 5.4 = 43.9 GB. KV: 18,564 B/token on the rank that owns the request
+#   (no replication) -> ~2.36M tokens per rank, 18.9M per node.
+deployment: unified
+
+workload:
+  trace_files:
+    - presets/minimax_m4/minimax_m4_diverse_100.csv
+  input_file_format: text-generation-independent
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  max_concurrency: 64
+  run_to_end: true
+
+io:
+  log_dir: logs/minimax_m4_b300_owner_g8_ep8_dspark
+
+pools:
+  main:
+    groups:
+      - gpu: "NVIDIA B300"
+        replicas: 1
+        arch:
+          type: minimax_m4_owner_attn_ep_moe_dspark
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          tp_size: 8
+          dp_size: 1
+          max_model_len: 1048576
+          max_batch_tokens: 8192
+          draft_tokens: 8
+          routing: uniform
+        worker:
+          type: speculative
+          # Chunked prefill at 8192 tokens; a resident decode spends 9 verify rows.
+          max_batch_tokens: 8192
+          batch_policy: mix
+          draft_tokens: 8
+          acceptance_seed: 73
+          attn_gpu_memory_gb: 44

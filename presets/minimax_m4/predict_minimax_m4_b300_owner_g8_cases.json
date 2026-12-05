@@ -1,0 +1,309 @@
+[
+ {
+  "groups": [
+   {
+    "decode_count": 1,
+    "average_decode_length": 8192
+   },
+   {},
+   {},
+   {},
+   {},
+   {},
+   {},
+   {}
+  ]
+ },
+ {
+  "groups": [
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   },
+   {
+    "decode_count": 8,
+    "average_decode_length": 32768
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      0,
+      8192
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      8192
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   },
+   {
+    "prefill_chunk_pairs": [
+     [
+      16384,
+      4096
+     ]
+    ],
+    "decode_count": 4,
+    "average_decode_length": 16384
+   }
+  ]
+ }
+]
