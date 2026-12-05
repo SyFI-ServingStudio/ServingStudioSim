@@ -4,7 +4,7 @@ from pathlib import Path
 from prepare import D
 
 def free_gib():
-    line=next(s for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemFree:'))
+    line=next(s for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemAvailable:'))
     return int(line.split()[1])/1024**2
 
 def budget_gib(preset,compact=False):
@@ -42,7 +42,7 @@ def snapshot():
     return processes()
 
 def permits(preset,jobs,host):
-    if len(jobs)>=20 or host>=60:return False
+    if len(jobs)>=int(os.environ.get('M4_POOL','20')) or host>=int(os.environ.get('M4_HOST_POOL','60')):return False
     ready=(D/'compact.valid').exists()
     def releasing(pid):
         try:return b'SERVINGSTUDIO_RELEASE_TERMINAL_TIMES=1' in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')

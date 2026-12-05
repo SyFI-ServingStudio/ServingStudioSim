@@ -1,10 +1,10 @@
 #!/bin/bash
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
-S=$D/../../../../wt-m4-scale
+S=$(realpath "$D/../../..")  # this tree: the scale rerun's D-side source
 R=$D/work/observer
 mkdir -p "$R"
-rsync -a --exclude=.git --exclude=.venv --exclude=target --exclude=logs --exclude=trace --exclude=tmp "$S/" "$R/"
+rsync -a --exclude=.git --exclude=.venv --exclude=target --exclude=logs --exclude=trace --exclude=tmp --exclude=artifact "$S/" "$R/"
 cp -a --reflink=auto "$S/target/." "$R/target/"
 cd "$R"
 patch -p1 < "$D/../ideal/observer.patch"

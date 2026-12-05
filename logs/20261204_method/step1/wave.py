@@ -1,7 +1,7 @@
 """Run frozen standalone simulator at up to 20 CPU processes, checking free memory before each submission."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import argparse, fcntl, json, os, subprocess, sys, time, yaml
+import argparse, fcntl, json, os, shutil, subprocess, sys, time, yaml
 from concurrent.futures import wait, FIRST_COMPLETED
 D=Path(__file__).resolve().parent
 R=D/"runtime"
@@ -12,6 +12,12 @@ P=D.parents[2]
 sys.path.insert(0,str(P/"tools/m4-pricing"))
 from m4_pricing import routed,pricing_env,profile_db_key
 base=D/"templates"
+# Rerun knobs: pool width (the frozen study used 20) and a disk floor checked
+# before each start (/raid holds the worktree; run dirs live on /scratch).
+POOL=int(os.environ.get("M4_POOL","20"))
+def disk_ok():
+    gib=lambda p:shutil.disk_usage(p).free/2**30
+    return gib(D)>50 and gib(D/"runs_verified")>200
 def runtime_for(layout,budget=0):
     if (D/"calibrated_wide.enabled").exists() and (layout.startswith("owner_") or (layout in ("dp8","tp8") and budget>8192)):
         return D/"runtime_wide"
@@ -114,8 +120,8 @@ def spawn_when_available(command, log, env, runtime):
                 try: args=proc.read_bytes().split(b"\0")
                 except OSError: continue
                 if len(args)>2 and args[1] in (b"run",b"timing-predict") and str(D).encode() in args[2]: active+=1
-            free=int(subprocess.check_output(["free","-g"],text=True).splitlines()[1].split()[3])
-            if active<20 and free>210:
+            free=int(subprocess.check_output(["free","-g"],text=True).splitlines()[1].split()[6])
+            if active<POOL and free>210 and disk_ok():
                 return subprocess.Popen(command,cwd=runtime,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         time.sleep(2)
 def run_one(args):
@@ -164,14 +170,14 @@ def priority(task):
 def rolling(tasks):
     remaining=sorted({str(p): (r,p) for r,p in tasks if not (r/"success").exists()}.values(),key=priority,reverse=True)
     print(subprocess.check_output(["free","-g"],text=True),flush=True)
-    print(f"{len(remaining)} unfinished coordinates, longest first; rolling pool 20",flush=True)
-    with ThreadPoolExecutor(max_workers=20) as ex:
+    print(f"{len(remaining)} unfinished coordinates, longest first; rolling pool {POOL}",flush=True)
+    with ThreadPoolExecutor(max_workers=POOL) as ex:
         active=set()
         for task in remaining:
-            if len(active)==20:
+            if len(active)==POOL:
                 done,active=wait(active,return_when=FIRST_COMPLETED)
                 for f in done:f.result()
-            while int(subprocess.check_output(["free","-g"],text=True).splitlines()[1].split()[3])<=210:time.sleep(2)
+            while int(subprocess.check_output(["free","-g"],text=True).splitlines()[1].split()[6])<=210:time.sleep(2)
             active.add(ex.submit(run_one,task))
         for f in active:f.result()
 if __name__=="__main__":

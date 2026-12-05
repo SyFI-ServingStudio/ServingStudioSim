@@ -54,11 +54,9 @@ def _run_one(task):
         from prepare import S
         runtime=S.parent/'step1/runtime'
         env['PYTHONPATH']=str(runtime)+os.pathsep+env['PYTHONPATH']
-    # EP16/32/64 MegaMoE is priced from rig rows in the pricing DB; the frozen
-    # step-1 runtime needs the rig key (tools/m4-pricing/patch_runtime.sh).
+    # EP16/32/64 MegaMoE is priced from rig rows in the pricing DB; step1/runtime
+    # is the patched copy with the rig key (tools/m4-pricing/patch_runtime.sh).
     binary=runtime/'target/release/simulator'
-    if runtime!=R:
-        binary=Path(os.environ['M4_SCALE_PREFILL_BIN'])
     pricing_env(env,runtime)
     with (run/'stdout.log').open('a') as log:
         while True:
@@ -97,7 +95,7 @@ def rolling(tasks):
         return (min(c,ep*40)*ep*(1 if k else 2),ep,c)
     todo=sorted((t for t in tasks if not (t[0]/'success').exists()),key=priority,reverse=True)
     print('queued',len(todo),flush=True)
-    with ThreadPoolExecutor(max_workers=20) as pool:
+    with ThreadPoolExecutor(max_workers=int(os.environ.get('M4_POOL','20'))) as pool:
         list(pool.map(run_one,todo))
 if __name__=='__main__':
     if sys.argv[1:]==['smoke']:

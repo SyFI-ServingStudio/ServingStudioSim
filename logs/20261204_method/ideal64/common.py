@@ -8,7 +8,9 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-SCALE = ROOT.parent / "wt-m4-scale"
+# The NVL72 scale lane rerun in this tree (borrowed routing, pricing DB, rig-key
+# MegaMoE); its runs are written in place by replay.py --in-place.
+SCALE = ROOT
 SOURCE = SCALE / "logs/20261204_scale"
 OLD = HERE.parent / "ideal"
 WORK = HERE / "work"

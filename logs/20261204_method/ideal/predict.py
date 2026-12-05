@@ -45,7 +45,7 @@ def predict(folder, cases, k, capacity):
         OMP_NUM_THREADS="1",
     )
     pricing_env(env, RUNTIME)
-    while int(Path("/proc/meminfo").read_text().split("MemFree:")[1].split()[0]) < 215 * 1024**2:
+    while int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) < 215 * 1024**2:
         time.sleep(5)
     with (folder / "predict.log").open("w") as log:
         subprocess.run(

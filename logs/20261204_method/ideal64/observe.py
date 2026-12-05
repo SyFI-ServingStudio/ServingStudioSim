@@ -1,4 +1,4 @@
-"""Full-window passive replay of the corrected EP64 engine, using cx-ideal's observer."""
+"""Full-window passive replay of the corrected EP64 engine (this tree's scale rerun), using cx-ideal's observer."""
 
 import contextlib
 import json
@@ -19,7 +19,7 @@ active = {}
 
 
 def free():
-    return int(Path("/proc/meminfo").read_text().split("MemFree:")[1].split()[0]) / 1024**2
+    return int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 1024**2
 
 
 def start(cmd, env, log):
@@ -60,11 +60,11 @@ def run(r):
     env.update(
         M4_USAGE=str(out / "usage.json"),
         M4_INPUTS=str(out / "inputs.zst"),
-        M4_SCALE_CURVES=str(SOURCE / "busiest_curves.csv"),
         SERVINGSTUDIO_RELEASE_TERMINAL_TIMES="1",
-        VIBESIM_PROFILE_DB=str(R / "profiling/profile_db"),
-        PYTHONPATH=str(SOURCE / "bridge") + ":" + str(R) + ":" + env["PYTHONPATH"],
+        PYTHONPATH=str(R) + ":" + env["PYTHONPATH"],
     )
+    # Same pricing DB as the scale source run (this tree's), so the replay matches its events.
+    pricing_env(env, ROOT)
     with (out / "replay.log").open("w") as log:
         child = start([R / "target/release/simulator", "run", out / "replay.yaml"], env, log)
         try:

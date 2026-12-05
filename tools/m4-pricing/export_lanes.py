@@ -19,7 +19,6 @@ M = REPO / "logs/20261204_method"
 MSRC = Path(os.environ.get("M4_STUDY_TREE", "/raid/kanzhu/ServingStudio/wt-m4-method")) / "logs/20261204_method"
 S1, S2 = M / "step1", M / "step2"
 SCALE = REPO / "logs/20261204_scale"
-RIG_S1 = REPO / "logs/20261205_0_m4_pricing/build/step1_runtime_rig/target/release/simulator"
 
 RUN_BIN = """
 import os,sys,subprocess
@@ -84,7 +83,37 @@ def lanes():
     for ep in (16, 32, 64):
         for layout in TPL:
             _, p = scale_prefill.task("agentx", layout, ep, 64, family="pricing_export_prefill")
-            jobs.append(preset_job("scale_prefill", p.stem, S1 / "runtime", yaml.safe_load(p.read_text()), RIG_S1))
+            jobs.append(preset_job("scale_prefill", p.stem, S1 / "runtime", yaml.safe_load(p.read_text())))
+    # step1 main grid: every run_manifest coordinate, one job per distinct
+    # (runtime, arch blocks, batch budget); presets as replay_manifest.py writes them
+    sys.path.insert(0, str(S1))
+    import wave
+    from ideal import preset as ideal_preset
+    for t in ("agentx", "v31"):  # the ideal presets start from these
+        wave.make(t, "pp8", 128, "production", M / "step0" / ("agentx_long.csv" if t == "agentx" else "v31.csv"), 10800000)
+    seen = set()
+    for row in csv.DictReader((S1 / "run_manifest.csv").open()):
+        t, v, layout = row["trace"], row["campaign"], row["layout"]
+        if layout == "virtual":
+            folder, p = ideal_preset(t, int(row["concurrency"]), v, int(float(row["duration_ms"])))
+        else:
+            src = M / "step0" / (("agentx.csv" if v == "main" else "agentx_long.csv") if t == "agentx" else "v31.csv")
+            folder, p = wave.make(t, layout, int(row["concurrency"]), v, src, int(float(row["duration_ms"])))
+        budget = int(v.split("_")[1]) if v.startswith("fixed_") else 0
+        runtime = wave.runtime_for(folder.name.split("_", 1)[1].rsplit("_c", 1)[0], budget)
+        cfg = yaml.safe_load(p.read_text())
+        key = (str(runtime), json.dumps([(g["arch"], g["worker"].get("max_batch_tokens"))
+                                         for pool in cfg["pools"].values() for g in pool["groups"]], sort_keys=True))
+        if key in seen: continue
+        seen.add(key)
+        jobs.append(preset_job("step1_main", f"{v}_{folder.name}", runtime, cfg))
+    # step2: every preset prepare.py writes (the sweep varies only the load)
+    # (the launcher-resolved config of each preset's c1 run, with borrowed routing)
+    for p in sorted((S2 / "presets").glob("*.yaml")):
+        trace, rest = p.stem.split("_", 1)
+        cfg = yaml.safe_load((MSRC / "step2/runs" / trace / f"{rest}_c1/raw/run_config.yaml").read_text())
+        for a in arch_of(cfg): routed(a)
+        jobs.append(preset_job("step2", p.stem, S2 / "runtime", cfg))
     return jobs
 
 

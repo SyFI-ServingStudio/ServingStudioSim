@@ -26,7 +26,7 @@ def price(task):
     env = environment()
     env.update(IDEAL_STREAM=str(src / "inputs.zst"), IDEAL_COPIES=str(copies))
     assert str(SOURCE) not in env["PYTHONPATH"]
-    while int(Path("/proc/meminfo").read_text().split("MemFree:")[1].split()[0]) < 202 * 1024**2:
+    while int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) < 202 * 1024**2:
         time.sleep(2)
 
     def run(log_dir, extra):

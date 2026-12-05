@@ -9,7 +9,7 @@ import time
 import numpy as np
 import pyarrow.parquet as pq
 import yaml
-from predict import WORK, STEP2, HERE, _build_subprocess_env
+from predict import WORK, STEP2, HERE, _build_subprocess_env, pricing_env
 from select_points import read
 
 R = WORK / "observer"
@@ -33,13 +33,14 @@ def run(name):
         M4_USAGE=str(usage),
         PYTHONDONTWRITEBYTECODE="1",
         SERVINGSTUDIO_NO_GPU="1",
-        VIBESIM_PROFILE_DB=str(R / "profiling/profile_db"),
         OPENBLAS_NUM_THREADS="1",
         RAYON_NUM_THREADS="1",
         OMP_NUM_THREADS="1",
         TOKIO_WORKER_THREADS="1",
     )
-    while int(Path("/proc/meminfo").read_text().split("MemFree:")[1].split()[0]) < 225 * 1024**2:
+    # Same pricing DB as the Step 2 source run, so the replay matches its events.
+    pricing_env(env, STEP2 / "runtime")
+    while int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) < 225 * 1024**2:
         time.sleep(3)
     with (out / "run.log").open("w") as log:
         subprocess.run(

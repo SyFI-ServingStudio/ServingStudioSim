@@ -1,7 +1,7 @@
 """Freeze or replay the exact run configs used for the published comparisons."""
 import argparse,csv,gzip,hashlib,json,os
 from pathlib import Path
-from prepare import D,S,trace_file
+from prepare import D,S,trace_file,routed
 import yaml
 from runpool import rolling
 from summarize import write
@@ -49,7 +49,10 @@ def replay(args):
             depth=int(stem.split('_k')[1].split('_')[0])
             count=int(stem.rsplit('_x',1)[1]) if '_x' in stem else 1
             cfg['workload']['trace_files']=[str(trace_file(tr,depth,count,cohort))]
-        run=D/'replay'/family/tr/name
+        # Borrowed DSV4.1-Flash routing; the frozen configs carried uniform demand.
+        for pool in cfg['pools'].values():
+            for group in pool['groups']:routed(group['arch'])
+        run=(D if args.in_place else D/'replay')/family/tr/name
         cfg['io']['log_dir']=str(run)
         preset=D/'replay_presets'/family/tr/(name+'.yaml')
         preset.parent.mkdir(parents=True,exist_ok=True)
@@ -60,4 +63,5 @@ def replay(args):
 if __name__=='__main__':
     ap=argparse.ArgumentParser();ap.add_argument('--freeze',action='store_true');ap.add_argument('--dry-run',action='store_true')
     ap.add_argument('--role',action='append');ap.add_argument('--run',action='append')
+    ap.add_argument('--in-place',action='store_true',help='write each run where the reducers read it (<family>/<trace>/<run>)')
     args=ap.parse_args();freeze() if args.freeze else replay(args)
