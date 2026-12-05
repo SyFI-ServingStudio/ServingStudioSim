@@ -63,7 +63,7 @@ def run():
     path = ROOT / "results/policy.csv"
     path.parent.mkdir(exist_ok=True)
     with path.open("w") as out:
-        writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 

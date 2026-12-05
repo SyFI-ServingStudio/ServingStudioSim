@@ -77,7 +77,7 @@ def emit(path, rows):
         return
     keys = dict.fromkeys(key for row in rows for key in row)
     with path.open("w") as out:
-        writer = csv.DictWriter(out, fieldnames=list(keys), restval=0)
+        writer = csv.DictWriter(out, fieldnames=list(keys), restval=0, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 

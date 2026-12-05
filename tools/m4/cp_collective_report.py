@@ -71,7 +71,7 @@ def main():
                                 empirical_floor_us=max(fastest_us, wire / (1000 * peak_gbps))))
     output = args.directory / "cache-validation.csv"
     with output.open("w") as file:
-        writer = csv.DictWriter(file, fieldnames=results[0])
+        writer = csv.DictWriter(file, fieldnames=results[0], lineterminator="\n")
         writer.writeheader()
         writer.writerows(results)
     print(f"{len(results)} points, {sum(row['holdout'] for row in results)} independent holdouts: {output}")
