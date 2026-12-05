@@ -1,0 +1,17 @@
+{
+  "work": "/raid/kanzhu/ServingStudio/wt-m4-routing/logs/20261205_0_m4_borrowed_routing/work/pd.json",
+  "specs": 159,
+  "gpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "units": 2,
+  "pieces": 2,
+  "failures": []
+}

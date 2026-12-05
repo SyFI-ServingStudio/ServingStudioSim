@@ -1,0 +1,954 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "fixed_collective",
+   "backend": "nccl",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 1,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 256,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 384,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 512,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 768,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 1024,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 1536,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 2048,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 3072,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 4096,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 6144,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 8192,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 12288,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 16384,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 24576,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 32768,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 49152,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 65536,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 98304,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 131072,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 196608,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 262144,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 393216,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 524288,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 786432,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 1048576,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 1572864,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 2097152,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 3145728,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 4194304,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 6291456,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 8388608,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 12582912,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 16777216,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 25165824,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 33554432,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 50331648,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 67108864,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 100663296,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 134217728,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 201326592,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_to_all",
+     "bytes_per_peer": 268435456,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 1,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 256,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 384,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 512,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 768,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 1024,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 1536,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 2048,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 3072,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 4096,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 6144,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 8192,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 12288,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 16384,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 24576,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 32768,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 49152,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 65536,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 98304,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 131072,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 196608,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 262144,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 393216,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 524288,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 786432,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 1048576,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 1572864,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 2097152,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 3145728,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 4194304,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 6291456,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 8388608,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 12582912,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 16777216,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 25165824,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 33554432,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 50331648,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 67108864,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 100663296,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 134217728,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 201326592,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "all_gather",
+     "bytes_per_peer": 268435456,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 256,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 384,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 512,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 768,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1024,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1536,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 2048,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 3072,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 4096,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 6144,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 8192,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 12288,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 16384,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 24576,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 32768,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 49152,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 65536,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 98304,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 131072,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 196608,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 262144,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 393216,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 524288,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 786432,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1048576,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1572864,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 2097152,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 3145728,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 4194304,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 6291456,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 8388608,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 12582912,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 16777216,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 25165824,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 33554432,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 50331648,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 67108864,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 100663296,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 134217728,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 201326592,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 268435456,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 402653184,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 536870912,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 805306368,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1073741824,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 1610612736,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 2147483648,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 3221225472,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 4294967296,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 6442450944,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 8589934592,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 12884901888,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 17179869184,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 25769803776,
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "operation": "broadcast",
+     "bytes_per_peer": 34359738368,
+     "fabric": "nvlink"
+    }
+   ]
+  },
+  {
+   "kernel_kind": "p2p_inter",
+   "backend": "nccl",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "message_size_bytes": 1024,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 2048,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 4096,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 8192,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 16384,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 32768,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 65536,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 131072,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 262144,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 524288,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 1048576,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 2097152,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 4194304,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 8388608,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 16777216,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 33554432,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 67108864,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 134217728,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    },
+    {
+     "message_size_bytes": 268435456,
+     "dtype": "bf16",
+     "fabric": "infiniband"
+    }
+   ]
+  }
+ ]
+}

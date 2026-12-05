@@ -1,0 +1,44 @@
+# Short CPU verification run of the PD pair (CP prefill g8 + owner g8 k0 decode).
+# B200 kernel tables, B300 KV budgets. MoE routing: BORROWED DSV4.1-Flash dspark k5 popularity.
+deployment: pd
+workload:
+  trace_files: [/raid/kanzhu/ServingStudio/wt-m4-work/logs/20261205_1_m4_work_verify/trace4_plain.csv]
+  input_file_format: text-generation-independent
+  arrival_mode: trace_timed
+  run_to_end: true
+io:
+  log_dir: /raid/kanzhu/ServingStudio/wt-m4-routing/logs/20261205_0_m4_borrowed_routing/pd/runs/pd_cp_owner_k0
+pools:
+  prefill:
+    groups:
+      - gpu: NVIDIA B200
+        replicas: 1
+        arch:
+          type: minimax_m4_cp_prefill_ep_moe
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          tp_size: 8
+          max_batch_tokens: 8192
+          routing: popularity
+          expert_popularity_file: /raid/kanzhu/ServingStudio/wt-m4-routing/tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        worker:
+          type: pd_prefill
+          attn_gpu_memory_gb: 50
+          max_batch_tokens: 8192
+  decode:
+    groups:
+      - gpu: NVIDIA B200
+        replicas: 1
+        arch:
+          type: minimax_m4_owner_attn_ep_moe_dspark
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          tp_size: 8
+          dp_size: 1
+          draft_tokens: 0
+          routing: popularity
+          expert_popularity_file: /raid/kanzhu/ServingStudio/wt-m4-routing/tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        worker:
+          type: pd_decode
+          attn_gpu_memory_gb: 50
+          short_append_max_tokens: 1024
