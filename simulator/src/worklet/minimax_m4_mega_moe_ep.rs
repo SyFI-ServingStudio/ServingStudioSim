@@ -23,6 +23,7 @@ use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
+use crate::timing::kernels::mega_moe::profiled_ep_size;
 use crate::timing::kernels::{
     MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaMoeKernel, MegaMoeKernelConfig,
     MegaMoeKernelInput,
@@ -103,6 +104,7 @@ impl MinimaxM4MegaMoeEpWorklet {
                 activation_dtype: DType::Mxfp8E4m3,
                 weight_dtype: DType::Mxfp4E2m1,
                 max_tokens_per_rank: cfg.max_tokens_per_rank,
+                profiled_ep_size: profiled_ep_size(cfg.ep_size),
                 expert_demand: cfg.expert_demand.clone(),
                 placement: cfg.placement.clone(),
             },
