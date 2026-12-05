@@ -27,8 +27,10 @@ def compile_stream(arch):
     from profiling.runners.attention.sparse_shared_kv_cute_stream import (
         Geometry,
         PagedAttention,
+        TailAttention,
         _merge,
         _merge_quartets,
+        tail_geometry,
     )
 
     pointer = make_ptr(cutlass.Uint8, 4096, cute.AddressSpace.gmem, assumed_align=4)
@@ -56,6 +58,16 @@ def compile_stream(arch):
             source = ASTSource(kernel, signature, constants)
             triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": 4})
         print(f"Built SM{arch}a H128 single-stream CuTe, splits={splits}")
+
+    for rows in (159, 324, 891):
+        prefix, tail = tail_geometry(rows, 8192, 148)
+        cute.compile(
+            TailAttention(prefix, tail),
+            (pointer,) * 16,
+            cuda.CUstream(0),
+            options=f"--gpu-arch=sm_{arch}a",
+        )
+        print(f"Built SM{arch}a H128 complete waves and {tail.splits}-way final split, rows={rows}")
 
 
 for arch in args.arch:

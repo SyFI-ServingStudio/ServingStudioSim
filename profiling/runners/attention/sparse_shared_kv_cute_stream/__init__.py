@@ -17,11 +17,11 @@ from .ptx import Geometry, generate
 
 
 @dsl_user_op
-def _mainloop(ptrs, smem, config, *, loc=None, ip=None):
+def _mainloop(ptrs, smem, config, keep_ctas=0, reuse_tmem=False, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [p.toint().ir_value() for p in ptrs] + [smem.toint().ir_value()],
-        generate(config),
+        generate(config, keep_ctas, reuse_tmem),
         "l,l,l,l,l,l,l,l,r",
         has_side_effects=True,
         loc=loc,
@@ -47,6 +47,22 @@ class PagedAttention:
     def kernel(self, ptrs: tuple):
         smem = cute.arch.get_dyn_smem(cutlass.Uint8, alignment=1024)
         _mainloop(ptrs, smem, self.config)
+
+
+class TailAttention(PagedAttention):
+    """Keep each CTA's TMEM reservation from the full waves through the split tail."""
+
+    def __init__(self, prefix, tail):
+        super().__init__(prefix)
+        self.tail = tail
+
+    @cute.kernel
+    def kernel(self, ptrs: tuple):
+        smem = cute.arch.get_dyn_smem(cutlass.Uint8, alignment=1024)
+        _mainloop(ptrs[:8], smem, self.config, self.tail.grid)
+        cute.arch.barrier()
+        if cute.arch.block_idx()[0] < self.tail.grid:
+            _mainloop(ptrs[8:], smem, self.tail, 0, True)
 
 
 def _descriptor(kv):
@@ -132,11 +148,21 @@ def geometry(rows, pages, sms):
     return Geometry(rows, pages, splits, min(rows, sms) if splits == 1 else rows * splits)
 
 
+def tail_geometry(rows, pages, sms):
+    last = rows % sms
+    # Four or eight splits shorten a thin last wave enough to pay for its merge.
+    if rows <= sms or not last or last * 4 > sms:
+        return None
+    splits = 8 if last * 8 <= sms else 4
+    return Geometry(rows - last, pages, 1, sms), Geometry(last, pages, splits, last * splits)
+
+
 @lru_cache(maxsize=128)
-def _compiled(device, config):
+def _compiled(device, config, tail=None):
     with torch.cuda.device(device):
         pointer = make_ptr(cutlass.Uint8, 4096, cute.AddressSpace.gmem, assumed_align=4)
-        return cute.compile(PagedAttention(config), (pointer,) * 8, cuda.CUstream(0))
+        operation = TailAttention(config, tail) if tail else PagedAttention(config)
+        return cute.compile(operation, (pointer,) * (16 if tail else 8), cuda.CUstream(0))
 
 
 def make_launch(args, page):
@@ -151,30 +177,57 @@ def make_launch(args, page):
     if any(t.dtype != torch.int32 for t in (blocks, table, req, pos)):
         raise ValueError("Page and position metadata must use int32")
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    config = geometry(rows, table.shape[1], sms)
-    splits = config.splits
-    partial = out
-    stats = out  # Unreferenced by the unsplit specialization.
+    pages = table.shape[1]
+    tail = tail_geometry(rows, pages, sms)
+    if tail:
+        config, split_config = tail
+    else:
+        config = split_config = geometry(rows, pages, sms)
+    splits = split_config.splits
+    result = out[config.rows :] if tail else out
+    partial = result
+    stats = result  # Unreferenced by the unsplit specialization.
     if splits > 1:
-        partial = torch.empty((rows, splits, 128, 192), dtype=torch.float32, device=out.device)
-        stats = torch.empty((rows, splits, 128, 2), dtype=torch.float32, device=out.device)
+        partial = torch.empty(
+            (len(result), splits, 128, 192), dtype=torch.float32, device=out.device
+        )
+        stats = torch.empty((len(result), splits, 128, 2), dtype=torch.float32, device=out.device)
     desc = _descriptor(kv)
+    if tail:
+        start = config.rows
+        tensors = (
+            q,
+            desc,
+            blocks,
+            table,
+            req,
+            pos,
+            out,
+            out,
+            q[start:],
+            desc,
+            blocks[start:],
+            table,
+            req[start:],
+            pos[start:],
+            partial,
+            stats,
+        )
+    else:
+        tensors = q, desc, blocks, table, req, pos, partial, stats
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        for t in (q, desc, blocks, table, req, pos, partial, stats)
+        for t in tensors
     )
-
-    def stream():
-        return cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-
-    kernel = _compiled(q.device, config)
+    kernel = _compiled(q.device, config, split_config) if tail else _compiled(q.device, config)
 
     def launch():
-        # CuTe raw pointers do not retain the tensors.
-        _ = args, desc
-        kernel(ptrs, stream())
+        # Raw pointers do not own tensor storage. Resolve the stream at replay preparation.
+        _ = args, tensors
+        stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
+        kernel(ptrs, stream)
         if splits > 1:
-            merge_partials(partial, stats, out, splits)
+            merge_partials(partial, stats, result, splits)
         return out
 
     return launch

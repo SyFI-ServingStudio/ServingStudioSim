@@ -1,4 +1,43 @@
 {
+  "active_decode_verify_b200": {
+    "cute_paged_decode": 3006,
+    "gluon_paged_tcgen05": 1503,
+    "split_decode": 3006,
+    "triton": 3006
+  },
+  "extra_controls": {
+    "rectangular_pool": 26889,
+    "rectangular_source_stamp": "571dd05ef79be49dad0e685c97aba5593210ff1f-dirty",
+    "rectangular_specs": 136,
+    "sensitivity_kv": [
+      "bounded",
+      "unit-normal"
+    ],
+    "sensitivity_pool": 26946,
+    "sensitivity_seed": 1729,
+    "sensitivity_shapes": 34
+  },
+  "general_serving_status": {
+    "captured_workload_gates": "passed on all 34 representative steps",
+    "disposition": "hold",
+    "earlier_held_h16_freezes": [
+      "single_buffer",
+      "balanced",
+      "page_mask",
+      "adaptive"
+    ],
+    "evidence": [
+      "cancellation.csv",
+      "cancellation-graph.csv"
+    ],
+    "h128_cute": "d5c78147",
+    "h16_gluon_former_commit": "42bf249f",
+    "h16_gluon_registration": "withdrawn",
+    "historical_profile_rows": "H16 Gluon removed from active DB. Other registered backends retain measurements for their tested distributions.",
+    "reason": "Small signed head outputs exceed the canonical per-row FP32 relative L2 tolerance of 0.06.",
+    "regression": "tools/msa2-attn/decode/check.py --signed-heads",
+    "withdrawal": "h16-withdrawal.txt"
+  },
   "gpu": "NVIDIA B200",
   "h128_cute": {
     "build": [
@@ -37,6 +76,210 @@
     },
     "smoke_allocation": 26889,
     "workload_allocation": 26946
+  },
+  "h128_cute_tail": {
+    "commit": "d5c78147",
+    "files": {
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/LICENSE.FA4": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/__init__.py": "542c78a6f8f5fc63cb73d61381e33c10cd3ec376c0a4cfb8afb40bc1a52b541b",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in": "b3738c3ba5469c426445c1f3a7105bb441f36de3c82bcf8a0edcfb563fdf79df",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py": "e4cffd947b4c69ed3903f020465a14efa944cf5ec74d59cd6e87a45897921a59"
+    },
+    "full_grid_geometry_count": 207,
+    "full_grid_keys_with_tail": 0,
+    "image_build": [
+      "Built SM100a H128 single-stream CuTe, splits=1",
+      "Built SM100a H128 single-stream CuTe, splits=2",
+      "Built SM100a H128 single-stream CuTe, splits=4",
+      "Built SM100a H128 single-stream CuTe, splits=8",
+      "Built SM100a H128 complete waves and 8-way final split, rows=159",
+      "Built SM100a H128 complete waves and 4-way final split, rows=324",
+      "Built SM100a H128 complete waves and 8-way final split, rows=891",
+      "Built SM103a H128 single-stream CuTe, splits=1",
+      "Built SM103a H128 single-stream CuTe, splits=2",
+      "Built SM103a H128 single-stream CuTe, splits=4",
+      "Built SM103a H128 single-stream CuTe, splits=8",
+      "Built SM103a H128 complete waves and 8-way final split, rows=159",
+      "Built SM103a H128 complete waves and 4-way final split, rows=324",
+      "Built SM103a H128 complete waves and 8-way final split, rows=891"
+    ],
+    "image_smoke": {
+      "failures": [],
+      "gpus": [
+        2
+      ],
+      "pieces": 1,
+      "specs": 12,
+      "units": 1,
+      "work": "work-tail-smoke.json"
+    },
+    "pool": 26946,
+    "smoke_specs": [
+      {
+        "block_size": 16,
+        "context_len": 8193,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 159,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 131072,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 159,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 262144,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 159,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 8193,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 306,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 131072,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 306,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 262144,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 306,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 8193,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 324,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 131072,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 324,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 262144,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 324,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 8193,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 891,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 131072,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 891,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      },
+      {
+        "block_size": 16,
+        "context_len": 262144,
+        "kv_dtype": "fp8_e4m3",
+        "num_q_heads": 128,
+        "num_rows": 891,
+        "q_dtype": "fp8_e4m3",
+        "qk_dim": 256,
+        "rope_dim": 64,
+        "rows_per_request": 9,
+        "top_k_blocks": 128,
+        "v_dim": 192
+      }
+    ],
+    "tested_row_counts": [
+      149,
+      159,
+      176,
+      306,
+      324,
+      891
+    ]
   },
   "h16_gluon": [
     {
@@ -149,10 +392,74 @@
       "oracle_log_sha256": "42cbdd95389cf643eae66a230b3d54c17a8728a67eb3f01142a78d39dd1b142f",
       "smoke_allocation": 26946,
       "timing_data_sha256": "d244327a735dd7f277aa95e0adab52d312cb29d006850a7105a840f7229e7506"
+    },
+    {
+      "build_count_by_sm": {
+        "100": 20,
+        "103": 20
+      },
+      "build_sha256": "22761fce454094aeba71b25f5e7a130a76a8cd31a7d53a9ff5b35f49788b17a3",
+      "commit": "42bf249f",
+      "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_adaptive",
+      "files": {
+        "README.md": "a36e0d0ce5a59e7329c1b7b409dfe134cc8603d73d6724f024b3e124d8d11bfc",
+        "build.txt": "ffdea2cda585a810e7847adfb09518331061f200e48515971e870b126f4a6f3f",
+        "compile_sm.py": "724b5104ffb05c9a1da32bc474c485c2336c371ede171130f3c0a8dcffa9295e",
+        "environment.json": "78f6a6f0f18c44cf242f43c3b0c42f25a2f209ab520cbeebee7e8cb6ff47a66e",
+        "kernel.py": "f8a6930b86c36aec74c84382a7a62cd09c74fb72035e891813d4e87ee44a2637",
+        "table.csv": "4fc3927be3e3693765f6a408f04f9cd5eeb7dcdaf51adc6a9a9dd0af508f7399",
+        "trace_steps.json": "529c175234405ce890daf8a0252c9a92aec65ad17d312d319425b2a33fee504b",
+        "validation.txt": "99ce20fc6c9eeb46b089481950f77c8d66dd02ea95519be113c384d3be0dc310",
+        "weighted.csv": "ad7cc073e510b0e6615fb1ffda3831f777b6436b59d7c4985b2e7681320fbbb4",
+        "workload-environment.json": "7645d8dd135a7167aafaa825051aa3d4b3153a98b127b68e68f2d9a203f5ebb3",
+        "workload.csv": "ac43a58932fc56f49c83242357f6744e7aec4dec4d478727b7f4598d56902012"
+      },
+      "image_smoke": {
+        "failures": [],
+        "gpus": [
+          3
+        ],
+        "pieces": 1,
+        "specs": 12,
+        "units": 1,
+        "work": "work-gluon-smoke.json"
+      },
+      "manifest": "e51b0738c1f885ff5f6b324005a1ca7d44629a590e7aa8e000825f4bb2bfcc99",
+      "measured_rank_steps": 18,
+      "oracle_log_sha256": "42cbdd95389cf643eae66a230b3d54c17a8728a67eb3f01142a78d39dd1b142f",
+      "smoke_allocation": 26946,
+      "timing_data_sha256": "c46d1ae70323ccdacad0581fc163ba517be2c6b32c7b64053ae579ea2049ec82"
     }
   ],
   "image": "vibesim-profiler-vllm:7985875755474f91",
   "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
   "timed_cache_displacement_bytes": 268435456,
-  "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference"
+  "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference",
+  "unregistered_h16_successor": {
+    "decision": "Rejected. H16 Gluon disabled and its former 1,503 active B200 rows removed.",
+    "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_replay",
+    "host_alternating_padding_grouped_sign_relative_error": [
+      0.375,
+      0.25
+    ],
+    "host_dense_suite": "pass",
+    "kernel_sha256": "827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642",
+    "manifest_sha256": "4307f8459e1ad88c1db5291820e2ff2495ac9229a9e929e40970ac817a80430e",
+    "pool": 26889,
+    "smoke": {
+      "failures": [],
+      "gpus": [
+        0
+      ],
+      "pieces": 1,
+      "specs": 12,
+      "units": 1,
+      "work": "work-gluon-smoke.json"
+    },
+    "verified_manifest_entries": 11,
+    "vllm_image_alternating_padding_grouped_sign_relative_error": [
+      1.0,
+      0.5
+    ]
+  }
 }

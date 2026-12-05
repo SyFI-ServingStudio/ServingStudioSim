@@ -23,11 +23,7 @@
     shr.u32 warp,tid,5;
     and.b32 lane,tid,31;
     and.b32 head,tid,127;
-    setp.eq.u32 pred,warp,12;
-    @!pred bra ALLOC_END;
-    add.u32 tmp,sm,163840;
-    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmp],512;
-ALLOC_END:
+@ALLOCATE@
 ROW_LOOP:
 @SELECT_ROW@
     // One 128-head query and the page IDs for this CTA's contiguous split.
@@ -425,6 +421,7 @@ END:
     bar.sync 0;
     @NEXT_ROW@ setp.eq.u32 pred,warp,12;
     @!pred bra EXIT;
+@KEEP_TMEM@
     tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
     tcgen05.dealloc.cta_group::1.sync.aligned.b32 tbase,512;
 EXIT:

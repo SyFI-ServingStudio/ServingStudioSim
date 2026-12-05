@@ -2,9 +2,13 @@
 
 `split_decode` is a native SM10x backend of `sparse_shared_kv_mqa_attention`. It changes neither the logical arguments nor the indexer/cache-write boundary. Each row gathers *its own* sorted or unsorted logical block IDs, looks up physical pages and masks each token against its row's causal position. An all-padding row returns zeros. The accumulation and normalization use FP32; the PV probabilities are rounded to E4M3, and final output is BF16. Normalized split outputs use BF16 with FP32 log-normalizers. A second kernel merges the splits and is included in the time.
 
+**H16 Gluon has been withdrawn. General serving promotion is on hold for H128 CuTe.** Both pass the captured-workload checks and exceed the per-head FP32 tolerance on legal near-cancellation inputs. The fifth H16 freeze also fails with padded selections. The registered rows describe the distributions used by the B200 profiler. [Numerical qualification](../../../FINAL.md#numerical-qualification) · [Reproduced outputs](evidence/stream-final/cancellation.csv)
+
 ## Routing and measurements
 
-For one to nine rows per request, compare the measured B200 rows for `triton`, `split_decode`, `cute_paged_decode` and `gluon_paged_tcgen05`. Physical page IDs and causal masks can differ between any two rows. The separate prefill path uses its own backend list. [The ledger](LEDGER.md) records the ordered kernel ablations. The [unique-page study](page-floor-study/RESULTS.md) measures the cost of random physical placement independently of the row-gather pipeline.
+For one to nine rows per request, compare the measured B200 rows for `triton`, `split_decode`, `cute_paged_decode` and, on H128 only, `gluon_paged_tcgen05`. Physical page IDs and causal masks can differ between any two rows. The separate prefill path uses its own backend list. [The ledger](LEDGER.md) records the ordered kernel ablations. The [unique-page study](page-floor-study/RESULTS.md) measures the cost of random physical placement independently of the row-gather pipeline.
+
+The final B200 campaign covers all 34 observed verify buckets, using full independent request caches, with uniform S1–S4 controls retained for comparison. H128 CuTe uses a single SW64 KV stream and can split the final partial SM wave. The historical H16 Gluon measurements used the byte-verified adaptive explorer freeze. The registrar checks a new release with `python3 tools/msa2-attn/decode/check_freeze.py <frozen-directory>`; add `--registered <vendored-file>` after copying it. Pass `--cancellation` on a pooled B200 to test the frozen module directly. Use `--audit-only` to verify the bytes of a historical freeze marked HOLD. Run `check.py --backend cute_paged_decode --signed-heads 128` to include the padded cancellation tests. [Final report](../../../FINAL.md) · [Workload comparison](evidence/stream-final/workload-final.csv)
 
 The table below records the initial comparison between `split_decode` and Triton. Across its 666 matched B200 grid points at widths one and nine, `split_decode` won 586 and was over 10% slower on 16. The full comparisons use all registered backends and the measurements on the target GPU.
 
@@ -33,7 +37,7 @@ The primary inputs are the small and large AgentX/TraceLab v3.1 verify buckets f
 
 Each request receives nine independent selections, one per causal query row. KV pages are physically disjoint between requests, globally shuffled and allocated in proportion to each request's real length. The cache values, selections and placements are synthetic. The comparison checks all rows and heads against FP32 on the same data before timing. Per-bucket time shares come from the workload simulator's B200 scheduling proxy. Per-launch time and effective bandwidth come from the kernel benchmark.
 
-From an allocated B200 environment, run `workload_bench.py --deployment dp8 --backends cute cute_2cta split triton gluon --out dp8.csv` or `--deployment tp8 --backends cute gluon split triton --out tp8.csv`. Use the same fixture on B300 for physical-cache measurements. The ordinary L1 profiler uses a rectangular context and its existing 1 GiB synthetic cache cap. The separate [B300 workload work file](work/b300-workload.json) contains those representative profiler coordinates.
+From an allocated B200 environment, run `workload_bench.py --deployment dp8 --backends cute cute_2cta split triton gluon --out dp8.csv` or `--deployment tp8 --backends cute split triton --out tp8.csv`. Use the same fixture on B300 for physical-cache measurements. The ordinary L1 profiler uses a rectangular context and its existing 1 GiB synthetic cache cap. The separate [B300 workload work file](work/b300-workload.json) contains those representative profiler coordinates.
 
 ## Where time goes
 

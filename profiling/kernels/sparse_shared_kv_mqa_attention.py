@@ -114,7 +114,7 @@ for backend, summary, url in (
     ),
     (
         "gluon_paged_tcgen05",
-        "Paged Gluon FP8 UMMA attention for decode and speculative verification.",
+        "Paged Gluon FP8 UMMA attention for H128 decode and speculative verification.",
         None,
     ),
     (

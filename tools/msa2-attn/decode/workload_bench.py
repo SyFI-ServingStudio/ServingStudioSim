@@ -52,7 +52,7 @@ def workload_metadata(lengths, seed):
     return pages, ids, t, req, pos
 
 
-def workload_inputs(lengths, heads, seed):
+def workload_inputs(lengths, heads, seed, kv_distribution="bounded"):
     pages, ids, t, req, pos = workload_metadata(lengths, seed)
     generator = torch.Generator(device="cuda").manual_seed(seed)
     kv = (
@@ -65,6 +65,15 @@ def workload_inputs(lengths, heads, seed):
     q = torch.randn(
         (len(pos), heads, 256), device="cuda", dtype=torch.bfloat16, generator=generator
     ).to(kv.dtype)
+    if kv_distribution == "unit-normal":
+        # Preserve the query and page placement from the matched bounded draw.
+        normal = torch.Generator(device=kv.device).manual_seed(seed + 1)
+        for chunk in kv.split(65536):
+            chunk.copy_(
+                torch.randn(chunk.shape, dtype=torch.float32, device=kv.device, generator=normal)
+            )
+    elif kv_distribution != "bounded":
+        raise ValueError(f"Unknown KV distribution {kv_distribution}")
     out = torch.empty((len(pos), heads, 192), dtype=torch.bfloat16, device=q.device)
     return (q, kv, *(torch.as_tensor(x, device=q.device) for x in (ids, t, req, pos)), out)
 
@@ -111,6 +120,7 @@ def main():
     p.add_argument("--deployment", choices=["dp8", "tp8"], required=True)
     p.add_argument("--backends", choices=builders, nargs="+", required=True)
     p.add_argument("--seed", type=int, default=3945)
+    p.add_argument("--kv-distribution", choices=["bounded", "unit-normal"], default="bounded")
     args = p.parse_args()
     force_displacement()
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -120,7 +130,7 @@ def main():
         writer.writerow(
             (
                 "regime deployment requests target_ctx_K actual_mean actual_max pct_time pct_count "
-                "trace run step seed read_B write_B logical_flops backend repeat us"
+                "trace run step seed read_B write_B logical_flops backend repeat us kv_distribution"
             ).split()
         )
         for s in json.loads(args.inputs.read_text()):
@@ -128,7 +138,7 @@ def main():
                 continue
             lengths = s["lengths"]
             h = 128 if args.deployment == "dp8" else 16
-            inputs = workload_inputs(lengths, h, args.seed)
+            inputs = workload_inputs(lengths, h, args.seed, args.kv_distribution)
             size = byte_counts(inputs)
             expected = full_reference(inputs, 16)
             calls = []
@@ -165,6 +175,7 @@ def main():
                             name,
                             rep,
                             round(us, 4),
+                            args.kv_distribution,
                         ]
                     )
             print("WORKLOAD", s["regime"], len(lengths), s["target_mean"], flush=True)
