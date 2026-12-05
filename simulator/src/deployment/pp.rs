@@ -492,6 +492,7 @@ fn worker_config(
         extra_in_flight_microbatches,
         back_dispatch,
         dp_placement,
+        dp_even_rank_split,
         ..
     } = worker
     else {
@@ -529,13 +530,50 @@ fn worker_config(
         external_decode: *external_decode,
         max_model_len,
         dp_placement: *dp_placement,
+        dp_even_rank_split: *dp_even_rank_split,
         ..WorkerConfig::default()
     };
     worker.kv_accounting().apply("pp", &mut config)?;
     worker.apply_chunked_scheduling("pp", &mut config)?;
     prefix_tiers.apply("pp", &mut config)?;
     config.balanced_retention = worker.balanced_retention("pp")?;
+    validate_late_binding(&config)?;
     Ok(config)
+}
+
+/// Late binding's own limits: one shared queue ordered by start order or
+/// shortest-remaining (no rank key, no cost-class split), and an even rank
+/// split that needs it and takes its floor from the even pipeline split.
+fn validate_late_binding(config: &WorkerConfig) -> anyhow::Result<()> {
+    use crate::worker::admission::{HitsFirst, PrefillSplit};
+    use crate::worker::config::DpPlacement;
+    let late = config.dp_placement == DpPlacement::LateBinding;
+    ensure!(
+        !config.dp_even_rank_split || late,
+        "pp: dp_even_rank_split needs dp_placement: late-binding"
+    );
+    ensure!(
+        !config.dp_even_rank_split
+            || matches!(config.microbatch_budget.split, PrefillSplit::Even { .. }),
+        "pp: dp_even_rank_split takes its floor from microbatch_split: even (min_microbatch_tokens)"
+    );
+    if late {
+        ensure!(
+            config.prefill_rank.is_none(),
+            "pp: dp_placement: late-binding does not support a prefill rank (StartedOrder::Ranked)"
+        );
+        ensure!(
+            config
+                .force_schedule
+                .is_none_or(|schedule| schedule.hits_first == HitsFirst::Off),
+            "pp: dp_placement: late-binding does not support force_schedule_hits_first"
+        );
+        ensure!(
+            config.balanced_retention.is_none() && config.back_batching.is_none(),
+            "pp: dp_placement: late-binding does not combine with balanced retention or back batching"
+        );
+    }
+    Ok(())
 }
 
 /// Stages of one pipeline share an NVLink domain, so activations move on the
@@ -637,5 +675,57 @@ mod tests {
         assert_eq!(per_token(&config(false, false)).unwrap(), 712);
         assert_eq!(per_token(&config(true, false)).unwrap(), 446);
         assert!(per_token(&config(true, true)).is_err());
+    }
+
+    #[test]
+    fn late_binding_rejects_the_options_it_does_not_compose_with() {
+        use crate::worker::admission::{ForceSchedule, HitsFirst, MicrobatchBudget, PrefillSplit};
+        use crate::worker::config::DpPlacement;
+        let even = MicrobatchBudget {
+            split: PrefillSplit::Even { min_tokens: 512 },
+            ..MicrobatchBudget::default()
+        };
+        let late = || WorkerConfig {
+            dp_placement: DpPlacement::LateBinding,
+            microbatch_budget: even,
+            ..WorkerConfig::default()
+        };
+        assert!(validate_late_binding(&late()).is_ok());
+        assert!(validate_late_binding(&WorkerConfig {
+            dp_even_rank_split: true,
+            ..late()
+        })
+        .is_ok());
+        // The even rank split needs late binding and the even split.
+        assert!(validate_late_binding(&WorkerConfig {
+            dp_even_rank_split: true,
+            microbatch_budget: even,
+            ..WorkerConfig::default()
+        })
+        .is_err());
+        assert!(validate_late_binding(&WorkerConfig {
+            dp_even_rank_split: true,
+            microbatch_budget: MicrobatchBudget::default(),
+            ..late()
+        })
+        .is_err());
+        // Hits-first forcing reads the per-rank retained prefix late binding
+        // gives up.
+        assert!(validate_late_binding(&WorkerConfig {
+            force_schedule: Some(ForceSchedule {
+                after: crate::common::Time::from_ms(10.0),
+                hits_first: HitsFirst::Always,
+            }),
+            ..late()
+        })
+        .is_err());
+        assert!(validate_late_binding(&WorkerConfig {
+            force_schedule: Some(ForceSchedule {
+                after: crate::common::Time::from_ms(10.0),
+                hits_first: HitsFirst::Off,
+            }),
+            ..late()
+        })
+        .is_ok());
     }
 }

@@ -166,6 +166,14 @@ impl Deployment for UnifiedDeployment {
                 bail!("unified: the pipeline_chunked_prefill worker belongs to the `pp` deployment")
             }
         };
+        if let IterWorkerSel::ChunkedPrefill { dp_placement, .. }
+        | IterWorkerSel::Speculative { dp_placement, .. } = &g.worker
+        {
+            ensure!(
+                *dp_placement != DpPlacement::LateBinding,
+                "unified: dp_placement: late-binding is pipeline-only (pipeline_chunked_prefill)"
+            );
+        }
         let prefix_cache = resolve_prefix_cache_config(
             "unified",
             prefix_cache_mode,
@@ -945,13 +953,28 @@ impl Deployment for UnifiedDeployment {
             }
             IterArchSel::MinimaxM4Pp { .. } => bail!("use the PP stage pool"),
             sel @ (IterArchSel::MinimaxM4CpPrefillEpMoe { .. }
-                | IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
-                | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
-                | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }) => {
+            | IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+                draft_tokens: 0, ..
+            }
+            | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+                draft_tokens: 0, ..
+            }
+            | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
+                draft_tokens: 0, ..
+            }) => {
                 ensure_chunked_prefill_worker("M4 target", &g.worker)?;
                 let model = Arc::new(crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel(
-                    arch_build::minimax_m4_ep_moe_dspark(sel, &gpu_name, MODEL_NAME, bridge)?));
-                Ok(assemble_flow(model, store, worker_config, log_dir, gpu_name, dp_cfg, build_chunked_prefill_worker))
+                    arch_build::minimax_m4_ep_moe_dspark(sel, &gpu_name, MODEL_NAME, bridge)?,
+                ));
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_chunked_prefill_worker,
+                ))
             }
             IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
@@ -1805,7 +1828,9 @@ pools:
             };
             *srpt = enabled;
             let mut config = WorkerConfig::default();
-            selector.apply_chunked_scheduling("unified", &mut config).unwrap();
+            selector
+                .apply_chunked_scheduling("unified", &mut config)
+                .unwrap();
             if enabled {
                 assert_eq!(config.pending_order, PendingOrderKind::ShortestPrefillFirst);
                 assert_eq!(config.started_order, StartedOrder::ShortestRemaining);

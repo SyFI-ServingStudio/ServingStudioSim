@@ -302,7 +302,13 @@ impl AtRiskIndex {
 }
 
 impl<P> Deadline<P> {
-    pub fn has_bound(&self) -> bool { self.after.is_some() }
+    pub fn has_bound(&self) -> bool {
+        self.after.is_some()
+    }
+    /// The force-schedule bound, `None` when off.
+    pub fn bound(&self) -> Option<Time> {
+        self.after
+    }
     /// `inner` with no bound.
     pub fn new(inner: P) -> Self {
         Self {

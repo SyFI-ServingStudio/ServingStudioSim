@@ -25,6 +25,9 @@ impl LoadBalance {
             (1, _) => Self::Single,
             (_, DpPlacement::RoundRobin) => Self::RoundRobin { next: 0 },
             (_, DpPlacement::VllmLeastLoaded) => Self::LeastLoaded { next: 0 },
+            (_, DpPlacement::LateBinding) => {
+                unreachable!("late binding places no request at arrival (late_binding.rs)")
+            }
         }
     }
 }

@@ -383,6 +383,8 @@ pub(crate) enum TierEventKind {
     Cut,
     /// A read of the entry's first `hit_tokens`.
     Read,
+    /// An entry moved in from another partition's chain of the same tier.
+    Migrated,
     /// A staged SSD read of `hit_tokens` moving on from DRAM's loading area
     /// to HBM's, on DRAM's channel; the entry is unchanged.
     Hop,
@@ -1194,6 +1196,68 @@ impl TierChain {
             StateTag::default(),
             Vec::new(),
         );
+    }
+
+    /// Take `session_id`'s entries out of every tier, uncharged, for a move to
+    /// another partition's chain ([`Self::implant_session`] there).
+    pub(crate) fn extract_session(&mut self, session_id: u32) -> Vec<(usize, LeavingContext)> {
+        let state_tokens = self.state_tokens;
+        (0..self.tiers.len())
+            .filter_map(|tier| {
+                let entry = self.tiers[tier].remove(session_id, state_tokens)?;
+                Some((
+                    tier,
+                    LeavingContext {
+                        session_id,
+                        positions: entry.positions,
+                        end: entry.end,
+                        earlier: entry.earlier,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Copies of `session_id`'s entries in every tier, left in place, for a
+    /// cross-stream prefix's source read on another partition.
+    pub(crate) fn copy_session(&self, session_id: u32) -> Vec<(usize, LeavingContext)> {
+        (0..self.tiers.len())
+            .filter_map(|tier| {
+                let entry = self.tiers[tier].entries.get(&session_id)?;
+                Some((
+                    tier,
+                    LeavingContext {
+                        session_id,
+                        positions: entry.positions,
+                        end: entry.end,
+                        earlier: entry.earlier.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Store entries [`Self::extract_session`] took out of another chain in
+    /// the same tiers here, unless this chain already holds as much there;
+    /// what they push out goes where any store's would.
+    pub(crate) fn implant_session(&mut self, moved: Vec<(usize, LeavingContext)>) {
+        for (tier, context) in moved {
+            let held = self.tiers[tier]
+                .entries
+                .get(&context.session_id)
+                .map_or(0, TierEntry::tokens);
+            if held >= context.positions.end() {
+                continue;
+            }
+            self.store_in(
+                tier,
+                TierEventKind::Migrated,
+                context.session_id,
+                context.positions,
+                context.end,
+                context.earlier,
+            );
+        }
     }
 
     /// The fastest tier whose entry a prompt sharing `declared` tokens with

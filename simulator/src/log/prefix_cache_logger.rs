@@ -49,6 +49,9 @@ pub enum PrefixCacheRetentionReason {
     NoCacheCapacity,
     /// A context read back from a host tier, put into HBM at admission.
     TierRead,
+    /// A context moved in from another attention partition's HBM when its
+    /// session's next request was placed here (zero-cost migration).
+    Migrated,
     /// A context a decode run elsewhere handed back, extending the prompt's.
     HandBack,
     /// A finished context written through to a host tier.
@@ -98,6 +101,7 @@ impl PrefixCacheEventKind {
             Self::Retain(PrefixCacheRetentionReason::HandoffComplete) => "handoff-complete",
             Self::Retain(PrefixCacheRetentionReason::NoCacheCapacity) => "no-cache-capacity",
             Self::Retain(PrefixCacheRetentionReason::TierRead) => "tier-read",
+            Self::Retain(PrefixCacheRetentionReason::Migrated) => "migrated",
             Self::Retain(PrefixCacheRetentionReason::HandBack) => "hand-back",
             Self::Retain(PrefixCacheRetentionReason::TierWriteThrough) => "write-through",
             Self::Retain(PrefixCacheRetentionReason::TierVictim) => "victim",

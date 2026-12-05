@@ -10,6 +10,7 @@ use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{
     ChunkEndAlignment, LoadBalance, PendingOrder, PipelinedChunkedPrefillAdmission,
 };
+use crate::worker::config::DpPlacement;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{BalancedRetention, RetainedScale};
@@ -145,13 +146,24 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
         pool_tag,
         id,
     );
+    // Late binding chooses no rank at arrival: the per-rank queues stay
+    // empty and one shared queue in the pending order serves every rank.
+    let late_binding = partitions > 1 && config.dp_placement == DpPlacement::LateBinding;
+    let balance = match late_binding {
+        true => LoadBalance::Single,
+        false => LoadBalance::for_dp(partitions, config.dp_placement),
+    };
     let admission = PipelinedChunkedPrefillAdmission::new(
         (0..partitions)
             .map(|_| (PendingOrder::new(config.pending_order), ()))
             .collect(),
         max_batch_tokens,
-        LoadBalance::for_dp(partitions, config.dp_placement),
+        balance,
     );
+    let admission = match late_binding {
+        true => admission.with_late_binding(PendingOrder::new(config.pending_order), (), id.0),
+        false => admission,
+    };
     let mut admission = match chunk_end_quantum {
         Some(quantum) => admission.with_chunk_end_alignment(ChunkEndAlignment::on_blocks(quantum)),
         None => admission,
@@ -174,7 +186,13 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     if config.external_decode {
         admission = admission.with_external_decode();
     }
-    if partitions > 1 && (!config.prefix_tiers.is_empty() || config.external_decode) {
+    if late_binding && config.dp_even_rank_split {
+        admission = admission.with_even_rank_split();
+    }
+    if partitions > 1
+        && !late_binding
+        && (!config.prefix_tiers.is_empty() || config.external_decode)
+    {
         admission = admission.with_sticky_sessions();
     }
     if let Some(spec) = config.back_batching {

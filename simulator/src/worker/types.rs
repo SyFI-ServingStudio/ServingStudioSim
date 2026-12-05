@@ -681,6 +681,9 @@ pub struct WorkerConfig {
     /// Attention-DP partition placement (from the chunked-prefill selector).
     /// Only multi-partition chunked-prefill workers read it.
     pub dp_placement: crate::worker::config::DpPlacement,
+    /// Pipeline head under late binding only: cut every rank's prefill to the
+    /// least rank work (not vLLM).
+    pub dp_even_rank_split: bool,
 }
 
 impl Default for WorkerConfig {
@@ -730,6 +733,7 @@ impl Default for WorkerConfig {
             speculative_draft_tokens: 0,
             speculative_acceptance_seed: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
+            dp_even_rank_split: false,
         }
     }
 }

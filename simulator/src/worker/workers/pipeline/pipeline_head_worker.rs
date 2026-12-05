@@ -339,7 +339,12 @@ where
     }
 
     /// Start one unit (a whole microbatch, or its front or back) on stage 0.
-    fn launch_unit(&mut self, id: u64, input: UnifiedArchInput, start: Time) -> ComputingMicrobatch {
+    fn launch_unit(
+        &mut self,
+        id: u64,
+        input: UnifiedArchInput,
+        start: Time,
+    ) -> ComputingMicrobatch {
         let tokens: u64 = input
             .groups
             .iter()
@@ -2106,5 +2111,128 @@ mod tests {
         let (ready, hit, wake) = second_round(true);
         assert_eq!((ready, hit), (Time::from_ms(5.0), 8));
         assert_eq!(wake, Some(Time::from_ms(4.0)));
+    }
+
+    // ── Attention-DP rank placement ──────────────────────────────────────────
+
+    /// A four-stage head over two attention-DP ranks, 2048 tokens per rank.
+    fn dp2_head(store: SharedRequests, config: WorkerConfig) -> PipelineHead<FakeModel> {
+        build_pipeline_head_worker(
+            WorkerId(0),
+            "stage",
+            Arc::new(FakeModel::with_dp_groups(1.0, 2)),
+            PipelineLayout { depth: 4, ..LAYOUT },
+            &kv_layout(),
+            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
+            store,
+            WorkerConfig {
+                max_batch_tokens: Some(2048),
+                attn_kv_bytes: 1_000_000,
+                ..config
+            },
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        )
+    }
+
+    fn late(config: WorkerConfig) -> WorkerConfig {
+        WorkerConfig {
+            dp_placement: crate::worker::config::DpPlacement::LateBinding,
+            ..config
+        }
+    }
+
+    /// Each launched microbatch's chunk lengths per rank, in admission order.
+    fn launched_rank_chunks(events: &[PipelineHeadEvent]) -> Vec<Vec<Vec<u32>>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PipelineHeadEvent::MicrobatchLaunched { microbatch, .. } => Some(
+                    microbatch
+                        .input
+                        .groups
+                        .iter()
+                        .map(|group| {
+                            group
+                                .prefill_chunk_pairs
+                                .iter()
+                                .map(|&(_, length)| length)
+                                .collect()
+                        })
+                        .collect(),
+                ),
+                PipelineHeadEvent::RequestComplete { .. } => None,
+            })
+            .collect()
+    }
+
+    fn first_microbatch(prompts: &[u32], config: WorkerConfig) -> (Vec<Vec<u32>>, usize) {
+        let requests: Vec<(u32, u32, u32)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(id, &tokens)| (id as u32, tokens, 1))
+            .collect();
+        let mut worker = dp2_head(shared_with(&requests), config);
+        for id in 0..prompts.len() as u32 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        let mut events = Vec::new();
+        // The microbatch forms at 0 ms and launches when stage 0 finishes it.
+        worker.tick(Time::ZERO, &mut events);
+        let queued = worker.status().queued_requests as usize;
+        worker.tick(Time::from_ms(1.0), &mut events);
+        let chunks = launched_rank_chunks(&events);
+        (chunks[0].clone(), queued)
+    }
+
+    #[test]
+    fn late_binding_offers_each_request_to_the_rank_with_the_least_work_ahead() {
+        // Round robin pins the second 1000-token prompt behind the 3000-token
+        // one; late binding sends it to the rank that reaches it this step.
+        let (chunks, _) = first_microbatch(&[3000, 1000, 1000], WorkerConfig::default());
+        assert_eq!(chunks, vec![vec![2048], vec![1000]]);
+        let (chunks, _) = first_microbatch(&[3000, 1000, 1000], late(WorkerConfig::default()));
+        assert_eq!(chunks, vec![vec![2048], vec![1000, 1000]]);
+    }
+
+    #[test]
+    fn late_binding_keeps_requests_no_rank_reaches_in_the_shared_queue() {
+        // Both ranks fill on the first two prompts; the third stays queued
+        // and unbound, and takes the first rank with room next step.
+        let (chunks, queued) = first_microbatch(&[3000, 3000, 500], late(WorkerConfig::default()));
+        assert_eq!(chunks, vec![vec![2048], vec![2048]]);
+        assert_eq!(queued, 1);
+    }
+
+    #[test]
+    fn late_binding_with_srpt_offers_short_prompts_first_to_both_ranks() {
+        let config = late(srpt_config());
+        let (chunks, _) = first_microbatch(&[5000, 700, 600, 500, 400], config);
+        // Shortest first, each to the rank with less work ahead: 400 and 600
+        // on one rank, 500 and 700 on the other. The 5000-token prompt goes
+        // to the rank with less ahead of it and fills that rank; a request
+        // never spans ranks.
+        assert_eq!(chunks, vec![vec![400, 600, 1048], vec![500, 700]]);
+    }
+
+    #[test]
+    fn even_rank_split_cuts_every_rank_to_the_least_loaded_one() {
+        let config = WorkerConfig {
+            microbatch_budget: MicrobatchBudget {
+                split: PrefillSplit::Even { min_tokens: 256 },
+                ..EVEN
+            },
+            dp_even_rank_split: true,
+            ..late(WorkerConfig::default())
+        };
+        // One 3000-token and one 300-token prompt: the even split would put
+        // 750 on the long rank; the rank split cuts it to the short rank's 300.
+        let (chunks, _) = first_microbatch(&[3000, 300], config.clone());
+        assert_eq!(chunks, vec![vec![300], vec![300]]);
+        // The floor still lets a lone short rank's partner take min_tokens.
+        let (chunks, _) = first_microbatch(&[3000, 100], config);
+        assert_eq!(chunks, vec![vec![256], vec![100]]);
     }
 }

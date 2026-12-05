@@ -10,6 +10,7 @@ mod decode_completion;
 mod external_decode;
 mod fresh_reads;
 mod fresh_request_slot_admission;
+mod late_binding;
 mod local_prefill_decode_admission;
 mod microbatch_budget;
 mod pipelined_chunked_prefill_admission;
@@ -22,8 +23,8 @@ mod started_order;
 mod token_budget;
 
 pub(crate) use chunked_prefill_admission::ChunkEndAlignment;
-pub(crate) use decode_completion::speculative_accepted_length;
 pub use chunked_prefill_admission::ChunkedPrefillAdmission;
+pub(crate) use decode_completion::speculative_accepted_length;
 pub use decode_completion::{
     DecodeCompletion, SingleTokenDecodeCompletion, SpeculativeDecodeCompletion,
 };

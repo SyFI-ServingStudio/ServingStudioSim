@@ -140,6 +140,90 @@ impl FreshGate {
     }
 }
 
+/// The prefill work one partition's fill ([`FillPrefillBudget::fill_prefill`])
+/// schedules ahead of a fresh request, for late binding: a request offered to
+/// the partition is admitted this step exactly when the work ahead of it is
+/// under the partition's budget (each admitted prompt takes the rest of the
+/// budget up to its remaining tokens). Every amount is prefill tokens to
+/// compute. It follows `fill_prefill`'s order and must change with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WorkAhead {
+    /// Landed reads at the front of the landed queue that are overdue: an
+    /// overdue-only pass offers only those.
+    pub(super) overdue_landed: u64,
+    /// The other landed reads.
+    pub(super) landed: u64,
+    /// Started prompts past the force-schedule bound.
+    pub(super) overdue_started: u64,
+    /// The other started prompts' remaining tokens.
+    pub(super) started: Vec<u32>,
+    /// Requests offered so far this step, overdue and pending.
+    pub(super) offered_overdue: u64,
+    pub(super) offered_pending: u64,
+}
+
+impl WorkAhead {
+    /// The work `order`'s fill schedules before a fresh request that is
+    /// `overdue` (or pending with `remaining` prefill tokens) and comes after
+    /// every request offered so far.
+    pub(super) fn before(&self, order: StartedOrder, overdue: bool, remaining: u32) -> u64 {
+        match order {
+            // Started chunks, then the landed reads, then the queue (overdue
+            // first).
+            StartedOrder::StartOrder => {
+                let pending = if overdue { 0 } else { self.offered_pending };
+                self.started
+                    .iter()
+                    .map(|&tokens| u64::from(tokens))
+                    .sum::<u64>()
+                    + self.overdue_started
+                    + self.overdue_landed
+                    + self.landed
+                    + self.offered_overdue
+                    + pending
+            }
+            // The overdue-only pass first (overdue landed, overdue queued),
+            // then overdue started prompts, then each started prompt after
+            // the queued ones no longer than it; landed reads come with the
+            // first pass that takes pending requests.
+            StartedOrder::ShortestRemaining => {
+                if overdue {
+                    return self.overdue_landed + self.offered_overdue;
+                }
+                let shorter_started: u64 = self
+                    .started
+                    .iter()
+                    .filter(|&&tokens| tokens < remaining)
+                    .map(|&tokens| u64::from(tokens))
+                    .sum();
+                self.overdue_landed
+                    + self.offered_overdue
+                    + self.overdue_started
+                    + self.landed
+                    + shorter_started
+                    + self.offered_pending
+            }
+            StartedOrder::Ranked => {
+                unreachable!("late binding does not support a ranked started order")
+            }
+        }
+    }
+
+    /// All the work the partition holds this step.
+    pub(super) fn total(&self) -> u64 {
+        self.overdue_landed
+            + self.landed
+            + self.overdue_started
+            + self
+                .started
+                .iter()
+                .map(|&tokens| u64::from(tokens))
+                .sum::<u64>()
+            + self.offered_overdue
+            + self.offered_pending
+    }
+}
+
 /// How a chunked-prefill lifecycle fills one partition's prefill budget.
 pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
     /// Per-formation admission state the lifecycle threads through its
@@ -494,5 +578,50 @@ pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
         let admitted_now = self.started_prefills_mut(partition);
         still_started.append(admitted_now);
         *admitted_now = still_started;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ahead() -> WorkAhead {
+        WorkAhead {
+            overdue_landed: 1,
+            landed: 10,
+            overdue_started: 100,
+            started: vec![1000, 3000],
+            offered_overdue: 10_000,
+            offered_pending: 100_000,
+        }
+    }
+
+    #[test]
+    fn start_order_puts_all_held_work_before_a_fresh_request() {
+        let ahead = ahead();
+        // Overdue: everything but the pending offers.
+        assert_eq!(ahead.before(StartedOrder::StartOrder, true, 0), 14_111);
+        assert_eq!(ahead.before(StartedOrder::StartOrder, false, 0), 114_111);
+        assert_eq!(ahead.total(), 114_111);
+    }
+
+    #[test]
+    fn shortest_remaining_counts_only_work_its_fill_takes_first() {
+        let ahead = ahead();
+        // An overdue request waits only for overdue landed and offered ones.
+        assert_eq!(
+            ahead.before(StartedOrder::ShortestRemaining, true, 0),
+            10_001
+        );
+        // A pending one also waits for overdue started prompts, landed reads,
+        // started prompts shorter than it, and the pending offers.
+        assert_eq!(
+            ahead.before(StartedOrder::ShortestRemaining, false, 2000),
+            1 + 10_000 + 100 + 10 + 1000 + 100_000
+        );
+        assert_eq!(
+            ahead.before(StartedOrder::ShortestRemaining, false, 500),
+            1 + 10_000 + 100 + 10 + 100_000
+        );
     }
 }

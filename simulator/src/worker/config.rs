@@ -47,9 +47,17 @@ pub enum DpPlacement {
     #[default]
     RoundRobin,
     VllmLeastLoaded,
+    /// Pipeline head only (not vLLM, an idealization): no rank is chosen at
+    /// arrival. Fresh requests wait in one shared queue; each formation
+    /// offers them to the ranks in that queue's order, and a session's
+    /// retained context (HBM and host tiers) moves to the rank that reads or
+    /// admits its request at no cost (`admission/late_binding.rs`).
+    LateBinding,
 }
 
 const DP_PLACEMENT_CHOICES: [&str; 2] = ["round-robin", "vllm-least-loaded"];
+const PIPELINE_DP_PLACEMENT_CHOICES: [&str; 3] =
+    ["round-robin", "vllm-least-loaded", "late-binding"];
 
 /// Back-pass batching on a bounded-replay arch; see
 /// [`crate::worker::shared::back_stash`]. `off` is the ordinary forward.
@@ -1430,9 +1438,20 @@ pub enum IterWorkerSel {
         /// the arch has more than one (`num_attn_dp_groups`); each rank keeps
         /// its own queue, KV partition and microbatch budget. See
         /// [`IterWorkerSel::ChunkedPrefill`]'s field of the same name.
+        /// `late-binding` (pipeline only, not vLLM) binds no request at
+        /// arrival: see [`DpPlacement::LateBinding`].
         #[serde(default)]
-        #[param(string, default = "round-robin", choices = DP_PLACEMENT_CHOICES)]
+        #[param(string, default = "round-robin", choices = PIPELINE_DP_PLACEMENT_CHOICES)]
         dp_placement: DpPlacement,
+        /// Even rank split (not vLLM; needs `dp_placement: late-binding` and
+        /// `microbatch_split: even`): every rank's prefill in a microbatch is
+        /// cut to the least work any rank with work has, floored at
+        /// `min_microbatch_tokens`. A stage runs as long as its busiest rank
+        /// (EP synchronizes there), so the cut defers the busiest ranks'
+        /// excess to the next microbatch.
+        #[serde(default)]
+        #[param(default = false)]
+        dp_even_rank_split: bool,
         /// Balanced retention (not vLLM): a retained context is stored once
         /// over the stages, `1 / pp_size` of the model's per-token cache on
         /// each, instead of every stage keeping each KV source its layers read

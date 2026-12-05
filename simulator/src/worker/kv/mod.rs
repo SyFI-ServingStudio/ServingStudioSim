@@ -461,6 +461,47 @@ pub trait TieredPrefixKv: ChunkedPrefillKv {
     fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool;
 }
 
+/// Tiered prefix refinement whose session contexts may move between attention
+/// partitions at no cost (late binding across attention DP ranks, not vLLM).
+///
+/// A session's retained context — its HBM entry and its host-tier copies —
+/// is a soft-tier fact, not a request's KV: a request's own KV (a read's hold,
+/// an admitted reservation) never moves. Admission asks where a session's
+/// context lives ([`Self::session_home`]), what reading it back on another
+/// partition would take ([`Self::plan_tier_read_on`], pure), and moves it
+/// right before it reads or admits the request there
+/// ([`Self::migrate_session`]).
+pub trait SessionMigrationKv: TieredPrefixKv {
+    /// The partition whose HBM or tiers resume the most of `session_input`'s
+    /// prefix, the lower one on a tie; `None` when no partition holds any.
+    fn session_home(&self, session_input: SessionInput) -> Option<PartitionId>;
+    /// The read [`TieredPrefixKv::plan_tier_read`] would plan on `target`
+    /// once the session's context moved there: the home partition's plan,
+    /// waiting on `target`'s channel. `None`: no read is needed anywhere.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_tier_read_on(
+        &self,
+        target: PartitionId,
+        request: RequestId,
+        fresh_prompt_tokens: u32,
+        remaining_output_tokens: u32,
+        session_input: SessionInput,
+        now: Time,
+    ) -> Option<TierReadPlan<Self::Footprint>>;
+    /// Move the context other partitions hold for `session_input`'s session
+    /// (the retained HBM entry and its host-tier copies) to `to`, at no cost,
+    /// for `request`, which reads or is admitted there next; a cross-stream
+    /// prefix's source is copied, its entries staying in place. What the
+    /// move pushes out of `to` goes where any of `to`'s evictions would.
+    fn migrate_session(
+        &mut self,
+        request: RequestId,
+        session_input: SessionInput,
+        to: PartitionId,
+        now: Time,
+    );
+}
+
 /// Additional KV lifecycle required by a PD prefill worker.
 pub trait HandoffKv: IterWorkerKv {
     fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64);

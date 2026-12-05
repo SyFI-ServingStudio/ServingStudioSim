@@ -76,20 +76,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 
 use crate::common::{RequestId, SessionInput, Time, UnifiedStage};
-use crate::worker::kv::{BalancedRetention, ChunkedPrefillKv, TieredPrefixKv};
+use crate::worker::kv::{BalancedRetention, ChunkedPrefillKv, SessionMigrationKv};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
 use super::chunked_prefill_admission::ChunkEndAlignment;
 use super::external_decode::ExternalDecode;
-use super::fresh_reads::{AtHead, FreshReads, FreshSource};
-use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
-use super::policy::{ForceSchedule, Queued};
-use super::read_wait::ReadWait;
-use super::prefill_rank::{PrefillRank, Rank};
-use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
+use super::fresh_reads::{AtHead, FreshQueue, FreshReads, FreshSource, PolicyQueue};
+use super::late_binding::{most_reusable_prefix_tokens, LateBinding};
+use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
 use super::placement::PartitionLoad;
+use super::policy::{ForceSchedule, Queued};
+use super::prefill_rank::{PrefillRank, Rank};
+use super::read_wait::ReadWait;
+use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder, WorkAhead};
 use super::{
     AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, MicrobatchAdmission,
     PendingOrderPolicy,
@@ -105,6 +106,14 @@ pub struct PipelinedChunkedPrefillAdmission<P: PendingOrderPolicy> {
     balance: LoadBalance,
     /// The partition each session last ran on, when sessions are sticky.
     session_partitions: Option<HashMap<u32, usize>>,
+    /// Late binding (not vLLM, `late_binding.rs`): one shared queue instead
+    /// of a queue per rank, whose requests each formation offers to the
+    /// ranks; the per-rank queues stay empty.
+    late: Option<LateBinding<P>>,
+    /// Under late binding: cut every rank's prefill in a microbatch to the
+    /// least work any rank with work has, floored at the even split's minimum
+    /// (not vLLM).
+    even_rank_split: bool,
     enqueue_sequence: EnqueueSequence,
     max_batch_tokens: u32,
     /// How much prefill each microbatch takes.
@@ -287,6 +296,8 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
                 .collect(),
             balance,
             session_partitions: None,
+            late: None,
+            even_rank_split: false,
             enqueue_sequence: EnqueueSequence::default(),
             max_batch_tokens,
             budget: MicrobatchBudget::default(),
@@ -393,6 +404,54 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
             .into_iter()
             .map(|(policy, context)| (policy.with_force_schedule(schedule), context))
             .collect();
+        self.late = self
+            .late
+            .take()
+            .map(|late| late.with_force_schedule(schedule));
+        self
+    }
+
+    /// Bind no request to a rank when it arrives: one shared queue in
+    /// `policy`'s order, offered to the ranks each formation, a session's
+    /// context moving to the rank that reads or admits its request at no
+    /// cost (`late_binding.rs`). Not vLLM. Call before the queue options.
+    pub(crate) fn with_late_binding(
+        mut self,
+        policy: P,
+        policy_context: P::Context,
+        worker: u16,
+    ) -> Self {
+        let ranks = self.partition_policies.len();
+        assert!(
+            ranks > 1,
+            "late binding needs more than one attention DP rank"
+        );
+        assert!(
+            self.back.is_none() && self.copies.is_none(),
+            "late binding does not combine with back batching or balanced retention"
+        );
+        self.late = Some(LateBinding::new(
+            Deadline::new(policy),
+            policy_context,
+            ranks,
+            worker,
+        ));
+        self
+    }
+
+    /// Under late binding, cut every rank's prefill in a microbatch to the
+    /// least work any rank with work has, floored at the even split's
+    /// minimum. Not vLLM.
+    pub(crate) fn with_even_rank_split(mut self) -> Self {
+        assert!(
+            self.late.is_some(),
+            "the even rank split needs late binding"
+        );
+        assert!(
+            matches!(self.budget.split, PrefillSplit::Even { .. }),
+            "the even rank split takes its floor from the even pipeline split"
+        );
+        self.even_rank_split = true;
         self
     }
 
@@ -420,6 +479,10 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
 
     /// Order started and queued prompts by `rank`. Not vLLM.
     pub(crate) fn with_prefill_rank(mut self, rank: PrefillRank) -> Self {
+        assert!(
+            self.late.is_none(),
+            "late binding does not support a prefill rank"
+        );
         self.partition_policies = std::mem::take(&mut self.partition_policies)
             .into_iter()
             .map(|(policy, context)| (policy.with_rank(rank), context))
@@ -455,23 +518,38 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
                 )
             })
             .sum();
-        let copying: u64 = self.copies.as_ref().filter(|_| partition == 0).map_or(0, |copies| {
-            copies
-                .copying
-                .iter()
-                .map(|(_, candidate)| {
-                    u64::from(
-                        kv_store
-                            .resolved_prefill_context(candidate.request_id)
-                            .remaining_prefill_tokens(),
-                    )
-                })
-                .sum()
-        });
+        let copying: u64 = self
+            .copies
+            .as_ref()
+            .filter(|_| partition == 0)
+            .map_or(0, |copies| {
+                copies
+                    .copying
+                    .iter()
+                    .map(|(_, candidate)| {
+                        u64::from(
+                            kv_store
+                                .resolved_prefill_context(candidate.request_id)
+                                .remaining_prefill_tokens(),
+                        )
+                    })
+                    .sum()
+            });
         started
             + copying
             + self.partition_policies[partition].0.queued_prompt_tokens()
+            + self.late_queued_share()
             + self.in_flight_prefill_tokens[partition]
+    }
+
+    /// Under late binding, each rank's share of the shared queue's prompt
+    /// tokens: the queue serves every rank.
+    fn late_queued_share(&self) -> u64 {
+        self.late.as_ref().map_or(0, |late| {
+            late.queue
+                .queued_prompt_tokens()
+                .div_ceil(self.partition_policies.len() as u64)
+        })
     }
 
     /// Retained KV has hard affinity, then a sticky session's last partition;
@@ -517,51 +595,105 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
     }
 }
 
-impl<P, K> FillPrefillBudget<K> for PipelinedChunkedPrefillAdmission<P>
-where
-    P: PendingOrderPolicy,
-    K: TieredPrefixKv,
-{
-    type Step = ();
-
-    fn is_overdue(&self, partition: u16, arrival: Time, now: Time) -> bool {
-        self.partition_policies[usize::from(partition)]
-            .0
-            .is_overdue(arrival, now)
-    }
-
-    fn splits_by_class(&self, partition: u16) -> bool {
-        self.partition_policies[usize::from(partition)]
-            .0
-            .splits_by_class()
-    }
-
-    fn rank_of(
-        &self,
-        partition: u16,
-        request: RequestId,
-        remaining: u32,
-        now: Time,
-    ) -> Option<Rank> {
-        self.partition_policies[usize::from(partition)]
-            .0
-            .rank_of(request, remaining, now)
-    }
-
-    fn pads(&self, partition: u16) -> bool {
-        self.partition_policies[usize::from(partition)].0.pads()
-    }
-
-    fn started_prefills_mut(&mut self, partition: u16) -> &mut Vec<AdmissionCandidate> {
-        &mut self.started_prefills[usize::from(partition)]
-    }
-
-    fn admit_fresh_prompts(
+impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
+    /// Late binding: start the shared queue's staged reads, offer its
+    /// requests to the ranks within `budgets` (`late_binding.rs`), then, with
+    /// the even rank split, cut every rank's budget to the least work a rank
+    /// with work holds.
+    fn offer_late<K: SessionMigrationKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
+        budgets: &mut [u32],
+        now: Time,
+    ) {
+        let mut ranks = self.work_ahead(kv_store, context, now);
+        let late = self.late.as_mut().expect("late binding");
+        if kv_store.stages_tier_reads() {
+            late.start_staged_reads(kv_store, &mut self.reads, &ranks, now);
+        }
+        late.offer(
+            kv_store,
+            &mut self.reads,
+            &mut ranks,
+            budgets,
+            self.started_order,
+            now,
+        );
+        if !self.even_rank_split {
+            return;
+        }
+        let PrefillSplit::Even { min_tokens } = self.budget.split else {
+            unreachable!("the even rank split needs the even pipeline split");
+        };
+        let level = ranks
+            .iter()
+            .zip(budgets.iter())
+            .map(|(work, &budget)| work.total().min(u64::from(budget)))
+            .filter(|&work| work > 0)
+            .min();
+        if let Some(level) = level {
+            let level = u32::try_from(level).unwrap_or(u32::MAX).max(min_tokens);
+            for budget in budgets.iter_mut() {
+                *budget = (*budget).min(level);
+            }
+        }
+    }
+
+    /// Each rank's work its fill schedules ahead of a fresh request
+    /// (`WorkAhead`): its landed reads and started prompts, split by the
+    /// force-schedule bound.
+    fn work_ahead<K: SessionMigrationKv>(
+        &self,
+        kv_store: &K,
+        context: &WorkerContext,
+        now: Time,
+    ) -> Vec<WorkAhead> {
+        let late = self.late.as_ref().expect("late binding");
+        let requests = context.requests.borrow();
+        let arrival = |request: RequestId| requests[request].request.core.arrival_time;
+        (0..self.partition_policies.len())
+            .map(|partition| {
+                let mut work = WorkAhead::default();
+                let mut front = true;
+                for (candidate, tokens) in self.reads.landed_compute_tokens(partition as u16) {
+                    front &= late.queue.is_overdue(arrival(candidate.request_id), now);
+                    if front {
+                        work.overdue_landed += u64::from(tokens);
+                    } else {
+                        work.landed += u64::from(tokens);
+                    }
+                }
+                for candidate in &self.started_prefills[partition] {
+                    let remaining = kv_store
+                        .resolved_prefill_context(candidate.request_id)
+                        .remaining_prefill_tokens();
+                    if late.queue.is_overdue(arrival(candidate.request_id), now) {
+                        work.overdue_started += u64::from(remaining);
+                    } else {
+                        work.started.push(remaining);
+                    }
+                }
+                work
+            })
+            .collect()
+    }
+}
+
+impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
+    /// Admit fresh prompts of `partition` from `queue` into `budget` as
+    /// `gate` allows (`FillPrefillBudget::admit_fresh_prompts`). `offered`:
+    /// `queue` holds what late binding offered the rank this formation; such
+    /// a request's session context moves here once it is sure to fit, and
+    /// only then does its host-tier read, if any, get planned.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_from<Q: FreshQueue, K: SessionMigrationKv>(
+        &mut self,
+        queue: &mut Q,
+        offered: bool,
+        kv_store: &mut K,
+        context: &WorkerContext,
         partition: u16,
-        _step: &mut (),
         budget: u32,
         now: Time,
         gate: FreshGate,
@@ -569,41 +701,51 @@ where
         let mut finished = 0;
         let mut remaining_budget = budget;
         let mut passed_over = Vec::new();
-        let (policy, policy_context) = &mut self.partition_policies[usize::from(partition)];
-        if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
-            self.reads
-                .start_staged_reads(partition, policy, policy_context, kv_store, now);
-        }
         while remaining_budget > 0 {
-            let Some((source, candidate)) =
-                self.reads
-                    .peek(partition, policy, policy_context, kv_store, gate.queues, now, &context.requests)
-            else {
+            let Some((source, candidate)) = self.reads.peek_in(
+                partition,
+                queue,
+                kv_store,
+                gate.queues,
+                now,
+                &context.requests,
+            ) else {
                 break;
             };
-            match self.reads.at_head(
-                partition,
-                policy,
-                policy_context,
-                kv_store,
-                source,
-                candidate,
-                &mut passed_over,
-                now,
-            ) {
-                AtHead::Admit => {}
-                AtHead::Moved => continue,
-                AtHead::Stop => break,
+            let moves_here = offered && source != FreshSource::Landed;
+            if !moves_here {
+                match self.reads.at_head_in(
+                    partition,
+                    queue,
+                    kv_store,
+                    source,
+                    candidate,
+                    &mut passed_over,
+                    now,
+                ) {
+                    AtHead::Admit => {}
+                    AtHead::Moved => continue,
+                    AtHead::Stop => break,
+                }
             }
-            let resolved_prefill = kv_store.preview_prefill_context(
-                partition,
+            // An offered request is judged where its context is now; it
+            // moves here at no cost.
+            let judged_on = if moves_here {
+                kv_store
+                    .retained_prefix_partition(candidate.session_input)
+                    .unwrap_or(partition)
+            } else {
+                partition
+            };
+            let mut resolved_prefill = kv_store.preview_prefill_context(
+                judged_on,
                 candidate.fresh_prompt_tokens,
                 candidate.session_input,
             );
             // A landed read goes first, whatever the rank.
             let head_rank = match source {
                 FreshSource::Landed => None,
-                FreshSource::Queued(_) => policy.head_rank(),
+                FreshSource::Queued(_) => queue.head_rank(),
             };
             if !gate.admits(
                 source == FreshSource::Queued(Queued::Pending),
@@ -612,7 +754,7 @@ where
             ) {
                 break;
             }
-            let chunk_tokens = self.budget.chunk_tokens(
+            let mut chunk_tokens = self.budget.chunk_tokens(
                 resolved_prefill,
                 remaining_budget,
                 self.chunk_end_alignment,
@@ -636,8 +778,44 @@ where
             if !kv_store.fits(partition, &footprint) {
                 break;
             }
-            self.reads
-                .take(partition, policy, policy_context, source, candidate);
+            if moves_here {
+                kv_store.migrate_session(
+                    candidate.request_id,
+                    candidate.session_input,
+                    partition,
+                    now,
+                );
+                // Something admitted this formation may have pushed its
+                // context out of HBM into a tier: then it reads here first.
+                match self.reads.at_head_in(
+                    partition,
+                    queue,
+                    kv_store,
+                    source,
+                    candidate,
+                    &mut passed_over,
+                    now,
+                ) {
+                    AtHead::Admit => {}
+                    AtHead::Moved => continue,
+                    AtHead::Stop => break,
+                }
+                resolved_prefill = kv_store.preview_prefill_context(
+                    partition,
+                    candidate.fresh_prompt_tokens,
+                    candidate.session_input,
+                );
+                chunk_tokens = self.budget.chunk_tokens(
+                    resolved_prefill,
+                    remaining_budget,
+                    self.chunk_end_alignment,
+                    self.max_batch_tokens,
+                );
+                if chunk_tokens == 0 {
+                    break;
+                }
+            }
+            self.reads.take_in(partition, queue, source, candidate);
             kv_store.reserve_chunked_prefill_context(
                 candidate.request_id,
                 partition,
@@ -675,11 +853,107 @@ where
                 finished += 1;
             }
         }
-        FreshReads::return_passed_over(policy, policy_context, passed_over);
+        FreshReads::return_passed_over_in(queue, passed_over);
         Admitted {
             taken: budget - remaining_budget,
             finished,
         }
+    }
+}
+
+impl<P, K> FillPrefillBudget<K> for PipelinedChunkedPrefillAdmission<P>
+where
+    P: PendingOrderPolicy,
+    K: SessionMigrationKv,
+{
+    type Step = ();
+
+    fn is_overdue(&self, partition: u16, arrival: Time, now: Time) -> bool {
+        match &self.late {
+            Some(late) => late.queue.is_overdue(arrival, now),
+            None => self.partition_policies[usize::from(partition)]
+                .0
+                .is_overdue(arrival, now),
+        }
+    }
+
+    fn splits_by_class(&self, partition: u16) -> bool {
+        match &self.late {
+            Some(late) => late.queue.splits_by_class(),
+            None => self.partition_policies[usize::from(partition)]
+                .0
+                .splits_by_class(),
+        }
+    }
+
+    fn rank_of(
+        &self,
+        partition: u16,
+        request: RequestId,
+        remaining: u32,
+        now: Time,
+    ) -> Option<Rank> {
+        self.partition_policies[usize::from(partition)]
+            .0
+            .rank_of(request, remaining, now)
+    }
+
+    fn pads(&self, partition: u16) -> bool {
+        self.partition_policies[usize::from(partition)].0.pads()
+    }
+
+    fn started_prefills_mut(&mut self, partition: u16) -> &mut Vec<AdmissionCandidate> {
+        &mut self.started_prefills[usize::from(partition)]
+    }
+
+    fn admit_fresh_prompts(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        partition: u16,
+        _step: &mut (),
+        budget: u32,
+        now: Time,
+        gate: FreshGate,
+    ) -> Admitted {
+        if let Some(late) = self.late.as_mut() {
+            // Late binding: the requests this formation offered the rank.
+            let mut offers = late.take_offers(usize::from(partition));
+            let admitted = self.admit_from(
+                &mut offers,
+                true,
+                kv_store,
+                context,
+                partition,
+                budget,
+                now,
+                gate,
+            );
+            self.late
+                .as_mut()
+                .expect("late binding")
+                .put_offers(usize::from(partition), offers);
+            return admitted;
+        }
+        // The rank's own queue, out of the list while the pass borrows `self`.
+        let mut policies = std::mem::take(&mut self.partition_policies);
+        let (policy, policy_context) = &mut policies[usize::from(partition)];
+        if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
+            self.reads
+                .start_staged_reads(partition, policy, policy_context, kv_store, now);
+        }
+        let admitted = self.admit_from(
+            &mut PolicyQueue::new(policy, policy_context),
+            false,
+            kv_store,
+            context,
+            partition,
+            budget,
+            now,
+            gate,
+        );
+        self.partition_policies = policies;
+        admitted
     }
 
     fn schedule_started_chunk(
@@ -705,7 +979,7 @@ where
 impl<P, K> MicrobatchAdmission<K> for PipelinedChunkedPrefillAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: TieredPrefixKv,
+    K: SessionMigrationKv,
 {
     type Ticket = MicrobatchTicket;
 
@@ -737,6 +1011,22 @@ where
                     .session_start_or(arrival_time),
             )
         };
+        if let Some(late) = self.late.as_mut() {
+            // Late binding: no rank yet; the shared queue ranks it by the most
+            // any rank could reuse, its context moving at no cost.
+            let candidate = self.enqueue_sequence.freeze(
+                request,
+                fresh_prompt_tokens,
+                target_output_tokens,
+                session_input,
+                conversation_start_time,
+                most_reusable_prefix_tokens(kv_store, fresh_prompt_tokens, session_input),
+            );
+            debug_assert!(!late.queue.contains(request));
+            late.queue
+                .push_arrived(candidate, arrival_time, &mut late.context);
+            return;
+        }
         // Placement is frozen when the request enters the head.
         let partition = self.choose_partition(kv_store, session_input);
         let candidate = self.enqueue_sequence.freeze(
@@ -778,6 +1068,15 @@ where
                 policy.set_hits_first(at_risk);
             }
         }
+        if let Some(late) = self.late.as_mut() {
+            late.queue.promote(now, |candidate| {
+                most_reusable_prefix_tokens(
+                    kv_store,
+                    candidate.fresh_prompt_tokens,
+                    candidate.session_input,
+                )
+            });
+        }
         self.land_copies(now);
         batch_plan.reset_decode_participation(num_partitions, false);
         // Each rank's running decodes first, as vLLM schedules its running
@@ -811,10 +1110,11 @@ where
         if self.budget.varies() {
             // Each rank follows its own late tier, or any rank's.
             let any_late = self.budget.late.is_some_and(|rule| rule.any_rank)
-                && self
+                && (self
                     .partition_policies
                     .iter()
-                    .any(|(policy, _)| policy.has_late());
+                    .any(|(policy, _)| policy.has_late())
+                    || self.late.as_ref().is_some_and(|late| late.queue.has_late()));
             for (partition, remaining_budget) in remaining_budgets.iter_mut().enumerate() {
                 let round = if self.budget.reads_round() {
                     self.prefill_round_tokens(kv_store, partition)
@@ -831,7 +1131,10 @@ where
                 *remaining_budget = (*remaining_budget).min(rule);
             }
         }
-        for (partition, remaining_budget) in remaining_budgets.into_iter().enumerate() {
+        if self.late.is_some() {
+            self.offer_late(kv_store, context, &mut remaining_budgets, now);
+        }
+        for (partition, &remaining_budget) in remaining_budgets.iter().enumerate() {
             self.fill_prefill(
                 self.started_order,
                 kv_store,
@@ -842,16 +1145,39 @@ where
                 now,
             );
         }
+        if let Some(late) = self.late.as_mut() {
+            let scheduled: Vec<u64> = (0..num_partitions as u16)
+                .map(|partition| {
+                    let mut tokens = 0;
+                    kv_store.visit_prefill_admits(partition, |request| {
+                        tokens +=
+                            u64::from(kv_store.resolved_prefill_context(request).active_chunk().1);
+                    });
+                    tokens
+                })
+                .collect();
+            late.return_unadmitted(&scheduled, &remaining_budgets, now);
+        }
         let has_front = (0..num_partitions as u16)
             .any(|partition| kv_store.has_prefill_admit(partition))
-            || self.scheduled_decodes.iter().any(|decodes| !decodes.is_empty());
+            || self
+                .scheduled_decodes
+                .iter()
+                .any(|decodes| !decodes.is_empty());
         // A front that cannot run this formation (every waiting prompt blocked,
         // e.g. on KV the stash's own requests hold) counts as not pending: the
         // stash flushes rather than wait for a formation that never comes.
         let front_pending = has_front
-            && (self.started_prefills.iter().any(|started| !started.is_empty())
+            && (self
+                .started_prefills
+                .iter()
+                .any(|started| !started.is_empty())
                 || self.reads.len() > self.reads.reading()
-                || self.partition_policies.iter().any(|(policy, _)| policy.len() > 0));
+                || self
+                    .partition_policies
+                    .iter()
+                    .any(|(policy, _)| policy.len() > 0)
+                || self.late.as_ref().is_some_and(|late| late.queued() > 0));
         let Some(back) = self.back.as_mut() else {
             return has_front;
         };
@@ -1022,7 +1348,11 @@ where
                     .target_output_tokens
                     .saturating_sub(record.progress.output_tokens_emitted)
             };
-            kv_store.finish_chunked_prefill(chunk.request, chunk.partition, remaining_output_tokens);
+            kv_store.finish_chunked_prefill(
+                chunk.request,
+                chunk.partition,
+                remaining_output_tokens,
+            );
             if remaining_output_tokens == 0 {
                 match &mut self.external_decode {
                     Some(external_decode) => {
@@ -1076,7 +1406,8 @@ where
             .iter()
             .map(|(policy, _)| policy.len())
             .sum();
-        (queued + self.reads.len()) as u32
+        let shared = self.late.as_ref().map_or(0, LateBinding::queued);
+        (queued + shared + self.reads.len()) as u32
     }
 
     fn land_reads(&mut self, kv_store: &mut K, now: Time) -> Option<Time> {

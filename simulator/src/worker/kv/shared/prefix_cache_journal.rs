@@ -56,6 +56,9 @@ impl PrefixCacheJournal {
             TierEventKind::TooLarge => {
                 PrefixCacheEventKind::Retain(PrefixCacheRetentionReason::NoCacheCapacity)
             }
+            TierEventKind::Migrated => {
+                PrefixCacheEventKind::Retain(PrefixCacheRetentionReason::Migrated)
+            }
             TierEventKind::Cut => PrefixCacheEventKind::Evict(PrefixCacheEvictionReason::TierCut),
             TierEventKind::Read => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierRead),
             TierEventKind::Hop => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierHop),

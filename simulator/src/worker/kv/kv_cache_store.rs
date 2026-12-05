@@ -53,7 +53,7 @@ use crate::worker::kv::shared::tier_reads::{
 };
 use crate::worker::kv::{
     ChunkedPrefillKv, HandBack, HandoffKv, IterWorkerKv, KvStore, PrefixKv, ResolvedPrefillContext,
-    SlotPipelineKv, TierReadPlan, TieredPrefixKv,
+    SessionMigrationKv, SlotPipelineKv, TierReadPlan, TieredPrefixKv,
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
@@ -159,7 +159,6 @@ impl KvStore for KvCacheStore {
         KvCacheStore::sample_submit(self, partition, now);
     }
 }
-
 
 impl KvCacheStore {
     /// The partition holding the most retained tokens of `session_input`'s
@@ -655,6 +654,120 @@ impl TieredPrefixKv for KvCacheStore {
     }
 }
 
+impl SessionMigrationKv for KvCacheStore {
+    fn session_home(&self, session_input: SessionInput) -> Option<PartitionId> {
+        let SessionInput::Session {
+            session_id,
+            declared_prefix_tokens,
+            prefix_source,
+            ..
+        } = session_input
+        else {
+            return None;
+        };
+        let source = prefix_source.map(|source| source.session_id);
+        let mut best: Option<(PartitionId, u64)> = None;
+        for partition in 0..self.prefix_caches.len() as PartitionId {
+            let hbm = u64::from(cache_hit(
+                &self.prefix_caches[partition as usize],
+                session_id,
+                session_input.own_prefix_tokens(),
+                declared_prefix_tokens,
+                source,
+            ));
+            let tier = self
+                .session_tier_lookup(partition, session_input)
+                .map_or(0, |(hit, _, _)| hit.tokens);
+            let held = hbm.max(tier);
+            if held > best.map_or(0, |(_, tokens)| tokens) {
+                best = Some((partition, held));
+            }
+        }
+        best.map(|(partition, _)| partition)
+    }
+
+    fn plan_tier_read_on(
+        &self,
+        target: PartitionId,
+        request: RequestId,
+        fresh_prompt_tokens: u32,
+        remaining_output_tokens: u32,
+        session_input: SessionInput,
+        now: Time,
+    ) -> Option<TierReadPlan<KvFootprint>> {
+        let home = self.session_home(session_input)?;
+        let mut plan = self.plan_tier_read(
+            home,
+            request,
+            fresh_prompt_tokens,
+            remaining_output_tokens,
+            session_input,
+            now,
+        )?;
+        // The session's context moves along with it at no cost, so only the
+        // channel the read waits on changes.
+        plan.queue_wait = self.tier_chains[target as usize].queue_wait(plan.tier, now);
+        Some(plan)
+    }
+
+    fn migrate_session(
+        &mut self,
+        request: RequestId,
+        session_input: SessionInput,
+        to: PartitionId,
+        now: Time,
+    ) {
+        let SessionInput::Session {
+            session_id,
+            prefix_source,
+            ..
+        } = session_input
+        else {
+            return;
+        };
+        // A cross-stream prefix's source stays where it is (other sessions
+        // read it in place too): copy the longest one the other partitions
+        // hold to `to`, when `to` holds less.
+        if let Some(source) = prefix_source.map(|source| source.session_id) {
+            self.copy_source_session(request, source, to, now);
+        }
+        for from in 0..self.prefix_caches.len() as PartitionId {
+            if from == to {
+                continue;
+            }
+            if let Some((positions, end, earlier)) =
+                self.prefix_caches[from as usize].extract(session_id)
+            {
+                let tokens = positions.end();
+                let physical_limit = self.prefix_cache_physical_limit(to);
+                let insert_result = self.prefix_caches[to as usize].restore(
+                    session_id,
+                    positions,
+                    end,
+                    earlier,
+                    physical_limit,
+                );
+                self.record_retention(
+                    request,
+                    to,
+                    session_id,
+                    tokens,
+                    insert_result,
+                    now,
+                    PrefixCacheRetentionReason::Migrated,
+                );
+            }
+            if let Some(chain) = self.tier_chains.get_mut(from as usize) {
+                let moved = chain.extract_session(session_id);
+                if !moved.is_empty() {
+                    self.tier_chains[to as usize].implant_session(moved);
+                    self.log_tier_events(to, request, now);
+                }
+            }
+        }
+    }
+}
+
 impl PrefixKv for KvCacheStore {
     fn retained_prefix_partition(&self, session_input: SessionInput) -> Option<PartitionId> {
         self.retained_prefix(session_input)
@@ -871,6 +984,50 @@ impl SlotPipelineKv for KvCacheStore {
 }
 
 impl KvCacheStore {
+    /// Copy cross-stream source `source`'s context to partition `to` for a
+    /// request bound there late: the longest HBM entry another partition
+    /// holds, when `to` holds less, and every tier copy `to`'s chain lacks.
+    /// The source partitions keep theirs.
+    fn copy_source_session(&mut self, request: RequestId, source: u32, to: PartitionId, now: Time) {
+        let held = self.prefix_caches[to as usize].held_tokens(source);
+        let best = (0..self.prefix_caches.len())
+            .filter(|&from| from != to as usize)
+            .filter_map(|from| self.prefix_caches[from].snapshot(source))
+            .max_by_key(|(positions, _, _)| positions.end());
+        if let Some((positions, end, earlier)) =
+            best.filter(|(positions, _, _)| positions.end() > held)
+        {
+            let tokens = positions.end();
+            let physical_limit = self.prefix_cache_physical_limit(to);
+            let insert_result = self.prefix_caches[to as usize].restore(
+                source,
+                positions,
+                end,
+                earlier,
+                physical_limit,
+            );
+            self.record_retention(
+                request,
+                to,
+                source,
+                tokens,
+                insert_result,
+                now,
+                PrefixCacheRetentionReason::Migrated,
+            );
+        }
+        for from in 0..self.tier_chains.len() {
+            if from == to as usize {
+                continue;
+            }
+            let copied = self.tier_chains[from].copy_session(source);
+            if !copied.is_empty() {
+                self.tier_chains[to as usize].implant_session(copied);
+                self.log_tier_events(to, request, now);
+            }
+        }
+    }
+
     pub(crate) fn without_prefix_cache(
         num_partitions: usize,
         accounting: SharedKvAccounting,
@@ -3211,7 +3368,13 @@ mod tests {
     /// later (and keeps per advance call rather than per token) fails here too.
     fn observe(
         kv_store: &KvCacheStore,
-    ) -> (Vec<u64>, f64, Vec<(RequestId, u64, Option<u64>)>, bool, String) {
+    ) -> (
+        Vec<u64>,
+        f64,
+        Vec<(RequestId, u64, Option<u64>)>,
+        bool,
+        String,
+    ) {
         let partition = &kv_store.partitions[0];
         let members = kv_store
             .decode_members(0)
@@ -3507,14 +3670,12 @@ mod tests {
         );
         complete(&mut kv_store, 1, session(1, 0), 3_000);
         kv_store.prefix_caches[0].shrink_to(0);
-        kv_store.tier_chains[0].take_hbm_eviction(
-            LeavingContext {
-                session_id: 1,
-                positions: kv_store.accounting.resume_positions(3_000, 3_000),
-                end: StateTag::default(),
-                earlier: Vec::new(),
-            },
-        );
+        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
+            session_id: 1,
+            positions: kv_store.accounting.resume_positions(3_000, 3_000),
+            end: StateTag::default(),
+            earlier: Vec::new(),
+        });
         assert_eq!(tier_hit(&kv_store, 1, 3_000), Some((0, 3_000)));
         assert_eq!(
             kv_store.reusable_prefix_tokens(0, 500, cross(2, 2_000, 1)),
