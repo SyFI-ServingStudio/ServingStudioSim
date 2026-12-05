@@ -6,11 +6,15 @@
 //! demand). A folded body is evaluated once per layer it stands for, so its one
 //! leaf carries the mean over those layers: the step then sums every layer's
 //! own busiest-rank time exactly, with no layer priced from another's routing.
+//!
+//! The launch synchronizes the EP group inside one kernel, so routing
+//! imbalance never shows as a `Max` over ranks; the op compares the mean leaf
+//! with its forced-balance reference ([`MegaMoeBalancedReference`]).
 
 use std::sync::Arc;
 
-use crate::timing::kernels::{MegaMoeKernel, MegaMoeKernelInput};
-use crate::timing::kernels::MegaMoeKernelConfig;
+use super::MegaMoeBalancedReference;
+use crate::timing::kernels::{MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe};
 
 pub struct MegaMoeLayersOp {
@@ -18,6 +22,7 @@ pub struct MegaMoeLayersOp {
     /// One kernel per distinct layer config, with the number of layers using it.
     kernels: Vec<(Arc<MegaMoeKernel>, u32)>,
     num_layers: u32,
+    balanced: MegaMoeBalancedReference,
 }
 
 impl MegaMoeLayersOp {
@@ -34,6 +39,8 @@ impl MegaMoeLayersOp {
                 None => distinct.push((config.clone(), 1)),
             }
         }
+        // Layers differ only in their demand, so one reference serves all.
+        let balanced = MegaMoeBalancedReference::build(&name, layer_configs, bridge)?;
         let kernels = distinct
             .into_iter()
             .map(|(config, count)| {
@@ -46,6 +53,7 @@ impl MegaMoeLayersOp {
             name,
             kernels,
             num_layers: layer_configs.len() as u32,
+            balanced,
         })
     }
 
@@ -75,6 +83,7 @@ impl MegaMoeLayersOp {
                 mean.backend_index = leaf.backend_index;
             }
         }
+        self.balanced.apply(&mut mean, input);
         ev.push(mean, || input.clone().into());
     }
 

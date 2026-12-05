@@ -116,12 +116,15 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
         &compute_dtypes,
     );
 
+    let imbalance = fold::routing_imbalance_projection(ctx).await?;
     let batches = collect(
         ctx,
-        "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, CAST(worker_id AS BIGINT) AS worker_id, \
-         CAST(iter_id AS BIGINT) AS iter_id, CAST(section AS VARCHAR) AS section, \
-         CAST(layer AS BIGINT) AS layer, slot_time_ms, slot_flops, slot_bytes \
-         FROM cost_log ORDER BY pool_tag, worker_id, iter_id, section, layer",
+        &format!(
+            "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, CAST(worker_id AS BIGINT) AS worker_id, \
+             CAST(iter_id AS BIGINT) AS iter_id, CAST(section AS VARCHAR) AS section, \
+             CAST(layer AS BIGINT) AS layer, slot_time_ms, slot_flops, slot_bytes{imbalance} \
+             FROM cost_log ORDER BY pool_tag, worker_id, iter_id, section, layer"
+        ),
     )
     .await?;
     let mut entries = Vec::with_capacity(rows);
@@ -141,8 +144,17 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
             let times = value_f32_list(col(batch, "slot_time_ms")?, row)?;
             let flops = value_f32_list(col(batch, "slot_flops")?, row)?;
             let bytes = value_f32_list(col(batch, "slot_bytes")?, row)?;
+            // Empty for a row in which no leaf reports routing imbalance.
+            let imbalance = match batch.column_by_name(fold::ROUTING_IMBALANCE_COLUMN) {
+                Some(column) => value_f32_list(column, row)?,
+                None => Vec::new(),
+            };
             let slots = plan.manifest.slots.len();
-            if times.len() != slots || flops.len() != slots || bytes.len() != slots {
+            if times.len() != slots
+                || flops.len() != slots
+                || bytes.len() != slots
+                || !(imbalance.is_empty() || imbalance.len() == slots)
+            {
                 bail!("cost_log row {key:?} does not match its manifest's {slots} slots");
             }
             let limits = |lock_batch_size: bool| -> Vec<LeafLimits> {
@@ -151,7 +163,10 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
                         fold::leaf_limits(
                             plan,
                             slot,
-                            times[slot],
+                            fold::balanced_time_ms(
+                                times[slot],
+                                imbalance.get(slot).copied().unwrap_or(0.0),
+                            ),
                             flops[slot],
                             bytes[slot],
                             gpu_spec.mem_bandwidth_gbps,
@@ -164,7 +179,7 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
             let column = |value: fn(&LeafLimits) -> f64| -> Vec<Value> {
                 locked.iter().map(|limit| rounded(value(limit))).collect()
             };
-            entries.push(json!({
+            let mut entry = json!({
                 "pool_tag": pool_tag,
                 "worker_id": worker_id,
                 "iter_id": value_f64(col(batch, "iter_id")?, row)? as i64,
@@ -176,7 +191,13 @@ pub async fn run_kernel_limits(ctx: &SessionContext, log_dir: &Path) -> Result<(
                 "network_bytes": column(|limit| limit.network_bytes),
                 "locked": mode_json(&locked, false),
                 "unlocked": mode_json(&limits(false), true),
-            }));
+            });
+            if !imbalance.is_empty() {
+                // `ms` stays the logged time; the limits start from it minus this.
+                entry["routing_imbalance_ms"] =
+                    json!(imbalance.iter().copied().map(rounded).collect::<Vec<_>>());
+            }
+            entries.push(entry);
         }
     }
 

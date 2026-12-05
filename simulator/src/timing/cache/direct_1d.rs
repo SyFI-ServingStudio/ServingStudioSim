@@ -123,6 +123,7 @@ impl Cache for Cache1DDirect {
                         CoverageFlags::EMPTY
                     },
                     backend_index: LeafMetrics::NO_BACKEND,
+                    routing_imbalance_ms: 0.0,
                 }
             }
             // Landed bucket's fit-time sample was dropped as non-finite.

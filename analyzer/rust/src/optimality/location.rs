@@ -626,6 +626,7 @@ mod tests {
             sustained_limit: 8_700.0,
             achievable_limit: 8_500.0,
             hardware_limit: 8_000.0,
+            routing_imbalance: 0.0,
         };
         let mut ladder = KernelLadder::worker(
             "unified",
@@ -716,6 +717,7 @@ mod tests {
             sustained_limit: 6_000.0,
             achievable_limit: 6_000.0,
             hardware_limit: 6_000.0,
+            routing_imbalance: 0.0,
         };
         let mut ladder = KernelLadder::worker(
             "unified",
