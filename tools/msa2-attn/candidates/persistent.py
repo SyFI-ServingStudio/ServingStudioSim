@@ -37,7 +37,7 @@ def _persistent(
         off = tile * stride
         if MODE == 0:
             _pipeline(
-                Q + off * H * 256,
+                Q,
                 DESC,
                 BLOCK + off * K,
                 TAB,
@@ -52,6 +52,7 @@ def _persistent(
                 ST,
                 True,
                 True,
+                q_row_offset=off,
             )
         else:
             _ping(
@@ -83,9 +84,15 @@ def make_launch(args, page, *, mode=0, stages=3, waves=1, bn=128, headtile=None,
     grid = (min(rows, max(1, sms * waves // (h // ht))), h // ht)
     desc = TensorDescriptor.from_tensor(kv, [page, 64], NVMMASharedLayout(64, 8))
 
+    q_arg = (
+        TensorDescriptor.from_tensor(q.view(-1, d), [h, d], NVMMASharedLayout(64, 8))
+        if mode == 0
+        else q
+    )
+
     def launch():
         _persistent[grid](
-            q,
+            q_arg,
             desc,
             blocks,
             table,
