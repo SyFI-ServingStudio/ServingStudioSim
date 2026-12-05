@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
-from wave import D,make,rolling,runtime_for,spawn_when_available,_build_subprocess_env
+from wave import D,make,rolling,runtime_for,spawn_when_available,_build_subprocess_env,routed,pricing_env
 from ledger import weights,matrix
 def caps(l):
     if l=='pp8':return (1024,2048,4096,8192,16384)
@@ -27,11 +27,11 @@ def verify(coord):
     # grid. CP and PP validate node or stage bounds in the architecture itself.
     if native>8192 and not l.startswith(('cp','pp')):choices.append(8192)
     for cap in choices:
-        arch['max_batch_tokens']=cap;logdir=path/f'cap{cap}';logdir.mkdir(exist_ok=True)
+        routed(arch);arch['max_batch_tokens']=cap;logdir=path/f'cap{cap}';logdir.mkdir(exist_ok=True)
         config=path/f'predict{cap}.json'
         config.write_text(json.dumps(dict(arch={'iter' if l.startswith(('pp','cp')) else 'speculative_iter':arch},gpu='NVIDIA B200',log_dir=str(logdir),cases_file=str(path/'cases.json'))))
         env=_build_subprocess_env();env.update(PYTHONPATH=str(r)+':'+env['PYTHONPATH'],SERVINGSTUDIO_NO_GPU='1',OPENBLAS_NUM_THREADS='1',RAYON_NUM_THREADS='1',OMP_NUM_THREADS='1')
-        if r.name=='runtime_wide':env['VIBESIM_PROFILE_DB']=str(D/'wide_reference/analytic_db')
+        pricing_env(env,r)
         log=logdir/'predict.log'
         with log.open('w') as f:ret=spawn_when_available([r/'target/release/simulator','timing-predict',config],f,env,r).wait()
         if ret:

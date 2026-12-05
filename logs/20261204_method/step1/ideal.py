@@ -10,11 +10,11 @@ from ledger import GROUPS,weights,matrix
 from summarize import source_data,select
 from ideal_accuracy import read_points
 from budget_metrics import cached
-from wave import rolling
+from wave import rolling,routed
 def preset(t,c,version='ideal',duration=10800000):
     p=D/'presets_verified'/f'production_{t}_pp8_c128.yaml'
     yaml_cfg=yaml.safe_load(p.read_text());g=yaml_cfg['pools']['stage']['groups'][0]
-    g['arch'].update(pp_size=1,max_batch_tokens=65536);w=g['worker']
+    routed(g['arch']).update(pp_size=1,max_batch_tokens=65536);w=g['worker']
     for k in list(w):
         if k.startswith(('ssd_','dram_','prefix_tier_')):del w[k]
     w.update(attn_gpu_memory_gb=20_000_000,gpu_time_multiplier=.125,microbatch_split='greedy',min_microbatch_tokens=0,max_batch_tokens=65536,load_budget_low_tokens=0,load_budget_backlog_lo_tokens=0,load_budget_backlog_hi_tokens=0)

@@ -12,7 +12,7 @@ def main():
         assert int(r['max_batch_tokens'])==65536 and float(r['full_token_pct'])>99.
         assert all(float(r[k])==0 for k in ('idle','rank_wait','stage_bubble','pipe_transfer_only','collectives','packed_uncovered_pct'))
         assert abs(sum(float(r[k]) for k in GROUPS)-float(r['total']))<.001
-        assert float(r['packed_analytic_pct'])>0 and float(r['packed_service_req_s_gpu'])>0
+        assert float(r['packed_service_req_s_gpu'])>0
     for r in checks:
         if r['ideal_above']!='True':continue
         if r['block']=='total':
@@ -23,6 +23,5 @@ def main():
         assert r['block'] not in ('collectives','idle','rank_wait'),r
     for r in matched:
         assert math.isclose(float(r['ideal_minus_actual']),float(r['cohort_delta'])+float(r['same_request_residual']),abs_tol=1e-5)
-    for r in read('profile_holdout'):assert float(r['measured_ms'])>0
     print('65,536-row ideal checked on both traces;',len(checks),'block comparisons,',len(exceptions),'positive deviations traced to L1 kinds')
 if __name__=='__main__':main()

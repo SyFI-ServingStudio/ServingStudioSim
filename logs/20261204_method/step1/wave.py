@@ -9,6 +9,8 @@ sys.path.insert(0,str(R))
 from launcher.exec import _build_subprocess_env
 from memory import target_budget
 P=D.parents[2]
+sys.path.insert(0,str(P/"tools/m4-pricing"))
+from m4_pricing import routed,pricing_env,profile_db_key
 base=D/"templates"
 def runtime_for(layout,budget=0):
     if (D/"calibrated_wide.enabled").exists() and (layout.startswith("owner_") or (layout in ("dp8","tp8") and budget>8192)):
@@ -95,6 +97,8 @@ def make(trace,layout,c,version,src,duration):
     run=D/"runs_verified"/version/f"{trace}_{layout}_c{c}"
     run.mkdir(parents=True,exist_ok=True)
     cfg["io"].update(log_dir=str(run),cost_log_mode="full",kv_log_stride=256,log_stage_transitions=False,log_output_token_times=True,log_level="warn")
+    for pool in cfg["pools"].values():
+        for group in pool["groups"]:routed(group["arch"])
     preset=D/"presets_verified"/f"{version}_{run.name}.yaml"
     preset.parent.mkdir(parents=True,exist_ok=True)
     preset.write_text(yaml.safe_dump(cfg,sort_keys=False))
@@ -127,8 +131,7 @@ def run_locked(args):
     env=_build_subprocess_env()
     env["PYTHONPATH"]=str(runtime)+os.pathsep+env["PYTHONPATH"]
     env.update(SERVINGSTUDIO_NO_GPU="1",OPENBLAS_NUM_THREADS="1",RAYON_NUM_THREADS="1",OMP_NUM_THREADS="1",TOKIO_WORKER_THREADS="1")
-    if runtime.name=="runtime_wide":env["VIBESIM_PROFILE_DB"]=str(D/"wide_reference/analytic_db")
-    if layout=="virtual":env["VIBESIM_PROFILE_DB"]=str(D/"ideal_reference/analytic_db")
+    pricing_env(env,runtime)
     if not folder.parent.name.startswith(("fixed_","greedy_")):env["M4_CHUNK_OBSERVATIONS"]=str(folder/"chunks.csv")
     with (folder/"stdout.log").open("w") as f:
         ret=spawn_when_available([runtime/"target/release/simulator","run",preset,"--error-json",folder/"error.json"],f,env,runtime)

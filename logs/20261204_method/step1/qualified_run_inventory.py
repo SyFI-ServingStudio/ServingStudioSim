@@ -2,7 +2,9 @@
 import csv,hashlib,json
 from pathlib import Path
 import yaml
-from calibrated_coverage import physical
+def physical(p):
+    l=p.name.split('_',1)[1].rsplit('_c',1)[0];v=p.parent.name
+    return l.startswith('owner_') or (l in ('tp8','dp8') and v.startswith('fixed_') and int(v.split('_')[1])>8192)
 from reduce import D,write
 def main():
     rows=[]

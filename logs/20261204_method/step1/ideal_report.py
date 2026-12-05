@@ -5,13 +5,8 @@ def section():
     if not ideal or not diff:return []
     s=['## 无限 HBM 与理想八卡扩展',
        '按方法 v6，在一台虚拟设备上执行 MiniMax-M4 的 68 层单卡完整目标模型，采用 B200 EP1 实测内核。同一微批每个内核的执行用时除以 8，成本乘 8 张卡。单设备拥有 20 PB 逻辑 HBM，同流与显式跨流的前缀均留在本地，阶段间和 rank 间通信为零。用相同的闭环 trace 和窗口，使用 65,536 行的固定节点上限（8 × 8192）和 SRPT 选择一秒及饱和样本。理想服务成本只累计工作期间的内核 GPU 秒，主动等工具或等新请求的时间从参考成本中剔除。',
-       table(['理想设备，8 卡计费','点','并发','req/s/GPU','八卡 GPU·s/1M','MoE','GEMM','index logits / select','MSA2','KV 等','L1 网格外 / 解析计价 (%)'],[[T[r['trace']],op(r),r['c_lo']+'–'+r['c_hi'],fmt(r['req_s_gpu'],3),fmt(r['total'],1),fmt(r['MoE'],1),fmt(r['GEMM'],1),fmt(r['index logits'],1)+' / '+fmt(r['index select'],1),fmt(r['MSA2 attention'],1),fmt(r['KV / norm / other'],1),fmt(r.get('packed_native_extrap_pct'),2)+' / '+fmt(r.get('packed_analytic_pct'),2)] for r in ideal])]
-    s.append('未实测的大形状使用独立的分析计价库。算量受限时从同形状族最大实测行上增加 ΔFLOPs / 持续吞吐，B200 FP8 采用 2526 TFLOP/s，BF16 采用 1403 TFLOP/s。带宽受限的行同时受锚点有效字节带宽约束。测量库保持只读，独立计价表列出每个形状锚点、字节、FLOP 和外推规则。[逐形状模型](ideal_pricing.csv)')
-    holdout=next((r for r in read('profile_holdout') if r['family']=='ideal EP1' and r['kind']=='mega_moe' and r['rows']=='16384'),None)
-    if holdout:
-        s.append(f"用于检查外推误差的一次独立补测中，8K 锚点对 16,384 行 EP1 MegaMoE 的预测为 {fmt(holdout['previous_estimate_ms'],3)} ms/层，B200 实测 {fmt(holdout['measured_ms'],3)} ms/层，原预测偏低 {fmt(-float(holdout['estimate_minus_measured_pct']),1)}%。最终定价表纳入独立 B200 大批测量；65,536 行的计价类型与前后变化见 [更正记录](IDEAL_CHANGELOG.md)。[新实测对先前预测的检验](profile_holdout.csv)")
-    k=next((r for r in read('ideal_pricing') if r['kind']=='mega_moe' and r['rows']=='65536'),None)
-    if k:s.append(f"当前 65,536 行 EP1 MegaMoE 为 {fmt(k['time_ms'],3)} ms/层，计价依据为 {k['rule']}，支撑测点为 {k['measured_anchor']} 和 {k['second_measured_shape']} 行。EP1 和真实 EP8 的专家驻留数量及 kernel 布局不同；当实测 EP1 每个 token 的成本较高时，保留这一反例。[实测来源](ideal_ep1_anchors.csv)")
+       table(['理想设备，8 卡计费','点','并发','req/s/GPU','八卡 GPU·s/1M','MoE','GEMM','index logits / select','MSA2','KV 等','L1 网格外 (%)'],[[T[r['trace']],op(r),r['c_lo']+'–'+r['c_hi'],fmt(r['req_s_gpu'],3),fmt(r['total'],1),fmt(r['MoE'],1),fmt(r['GEMM'],1),fmt(r['index logits'],1)+' / '+fmt(r['index select'],1),fmt(r['MSA2 attention'],1),fmt(r['KV / norm / other'],1),fmt(r.get('packed_native_extrap_pct'),2)] for r in ideal])]
+    s.append('每个内核由模拟器按同一 profile DB 计价：网格内为实测行插值，网格外按各内核 KernelSpec 的 off_grid 规则（默认为缓存外推），对应时间计入“L1 网格外”。MoE 路由借用 DeepSeek-V4.1-Flash 的实测分布。')
     s.append('闭环轨迹提供 TTFT 和请求率。为区分有限并发形成的小批与内核本身的成本，再取该操作点窗口中实际完成的请求，保留各自的可复用前缀和新行，把新行顺序装入 65,536 行微批。跨微批的请求继续使用已更新的上下文。上述成本表和横向堆叠图使用这个满批参考；对应的闭环实际装批成本保存在 realized_* 列。')
     s.append(table(['负载','点','完美装批的满步 token (%)','满批 / 闭环 MoE','满批 / 闭环总成本','满批服务上限 (req/s/GPU)'],
               [[T[r['trace']],op(r),fmt(r['full_token_pct'],2),fmt(r['MoE'],2)+' / '+fmt(r['realized_MoE'],2),fmt(r['total'],2)+' / '+fmt(r['realized_total'],2),fmt(r.get('packed_service_req_s_gpu'),3)] for r in ideal]))

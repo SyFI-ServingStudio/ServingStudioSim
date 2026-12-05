@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 from reduce import D,LO,HI,write
 from ledger import GROUPS,weights,matrix
 from ideal_compare import PARTS,part
-from wave import runtime_for,spawn_when_available,_build_subprocess_env
+from wave import runtime_for,spawn_when_available,_build_subprocess_env,routed,pricing_env,profile_db_key
 N=65536
 def requests(run):
     a=pq.read_table(run/'raw/request_slo.parquet',columns=['request_id','arrival_time_ms','ttft_ms','completed','declared_prefix_tokens','fresh_prompt_tokens'])
@@ -27,16 +27,18 @@ def mix(prefix,append):
 def measure(run):
     out=D/'ideal_reference/packed'/run.parent.name/run.name;out.mkdir(parents=True,exist_ok=True)
     cache=out/'packed-cost.json'
-    key=hashlib.sha256((D/'ideal_pricing.csv').read_bytes()+(run/'raw/request_slo.parquet').stat().st_mtime_ns.to_bytes(8,'little')).hexdigest()
+    key=hashlib.sha256(profile_db_key(runtime_for('virtual'))+(run/'raw/request_slo.parquet').stat().st_mtime_ns.to_bytes(8,'little')).hexdigest()
     if cache.exists():
         obj=json.loads(cache.read_text())
         if obj['calibration_key']==key:return obj['metrics']
     prefix,append=requests(run);cases=mix(prefix,append)
     batches=out/'cases.json';batches.write_text(json.dumps(cases,separators=(',',':')))
     config=json.loads((D/'ideal_reference/native.json').read_text())
-    config.update(log_dir=str(out),cases_file=str(batches));p=out/'predict.json';p.write_text(json.dumps(config))
+    config.update(log_dir=str(out),cases_file=str(batches))
+    for arch in config['arch'].values():routed(arch).update(max_batch_tokens=N)
+    p=out/'predict.json';p.write_text(json.dumps(config))
     r=runtime_for('virtual');env=_build_subprocess_env()
-    env.update(SERVINGSTUDIO_NO_GPU='1',VIBESIM_PROFILE_DB=str(D/'ideal_reference/analytic_db'),PYTHONPATH=str(r)+':'+env['PYTHONPATH'],RAYON_NUM_THREADS='1',OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
+    pricing_env(env,r);env.update(SERVINGSTUDIO_NO_GPU='1',PYTHONPATH=str(r)+':'+env['PYTHONPATH'],RAYON_NUM_THREADS='1',OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
     with (out/'predict.log').open('w') as log:
         proc=spawn_when_available([r/'target/release/simulator','timing-predict',p],log,env,r);proc.wait()
         assert proc.returncode==0,(run,out/'predict.log')
@@ -81,8 +83,6 @@ def main(matched=False):
             u,v=(packed_coverage[path(r,k)] for k in ('c_lo','c_hi'))
             out.update({k:u[k]*(1-w)+v[k]*w for k in u})
             peak=max((v for v in curves if v['trace']==r['trace']),key=lambda v:float(v['req_s_gpu']))
-            kernel=next(v for v in csv.DictReader((D/'ideal_pricing.csv').open()) if v['kind']=='mega_moe' and v['rows']=='65536')
-            out.update(ep1_65536_layer_ms=kernel['time_ms'],ep1_65536_price_class=kernel['price_class'],ep1_65536_price_rule=kernel['rule'],ep1_lower_anchor=kernel['measured_anchor'],ep1_upper_or_previous_anchor=kernel['second_measured_shape'])
             out.update(window_peak_req_s_gpu=peak['req_s_gpu'],window_peak_c=peak['c'],peak_half_drift_pct=peak['half_drift_pct'],
                        saturation_qualified=r['point']=='saturation',per_user_tok_s='',tpot_p90_ms='')
         output.append(out)

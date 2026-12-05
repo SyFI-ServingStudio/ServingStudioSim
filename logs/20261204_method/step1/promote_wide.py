@@ -26,5 +26,5 @@ def main():
     rel='simulator/src/arch/minimax_m4_ep_moe_dspark.rs'
     a=(D/'runtime'/rel).read_text();b=(D/'runtime_wide'/rel).read_text()
     (D/'owner_projection_grid.patch').write_text(''.join(difflib.unified_diff(a.splitlines(True),b.splitlines(True),'a/'+rel,'b/'+rel)))
-    (D/'calibrated_wide.enabled').write_text('Calibrated owner EP and projection grids. See wide_setup.py and wide_pricing.csv.\n')
+    (D/'calibrated_wide.enabled').write_text('Calibrated owner EP and projection grids. See wide_setup.py; priced through the pricing DB (tools/m4-pricing).\n')
 if __name__=='__main__':main()

@@ -20,8 +20,6 @@ bash build.sh runtime_cp
 "$py" wide_setup.py
 bash build.sh runtime_wide
 for shard in measured_pp16 measured_extra; do "$py" budget_profiles/import_rows.py "$shard" runtime_wide; done
-"$py" wide_pricing.py
-"$py" ideal_pricing.py
 "$py" - <<'PY'
 import json
 from pathlib import Path

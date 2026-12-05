@@ -1,14 +1,15 @@
-"""Qualify full physical EP and projection-group geometry using real measurements plus the labeled tail table."""
+"""Qualify full physical EP and projection-group geometry against the pricing DB (off-grid share from the simulator's own coverage flags)."""
 import json
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pyarrow.parquet as pq
-from wave import D,_build_subprocess_env,spawn_when_available
+from wave import D,_build_subprocess_env,spawn_when_available,routed,pricing_env
 from ledger import matrix,weights
 def check(path):
     r=D/'runtime_wide';cfg=json.loads(path.read_text())
+    for arch in cfg['arch'].values():routed(arch)
     root=path.parent;out=root/'qualification';cfg['log_dir']=str(out);p=root/'qualification.json';p.write_text(json.dumps(cfg))
-    env=_build_subprocess_env();env.update(SERVINGSTUDIO_NO_GPU='1',VIBESIM_PROFILE_DB=str(D/'wide_reference/analytic_db'),PYTHONPATH=str(r)+':'+env['PYTHONPATH'],RAYON_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
+    env=_build_subprocess_env();pricing_env(env,r);env.update(SERVINGSTUDIO_NO_GPU='1',PYTHONPATH=str(r)+':'+env['PYTHONPATH'],RAYON_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
     with (root/'qualification.log').open('w') as f:
         proc=spawn_when_available([r/'target/release/simulator','timing-predict',p],f,env,r);proc.wait()
     if proc.returncode:raise ValueError(root)

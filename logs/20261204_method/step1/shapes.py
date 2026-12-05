@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 import yaml
-from wave import R,D,_build_subprocess_env,runtime_for,spawn_when_available
+from wave import R,D,_build_subprocess_env,runtime_for,spawn_when_available,routed,pricing_env
 from ledger import category
 from reduce import write
 SHAPES=[(65536,512,1),(131072,2048,1),(262144,8192,1),(458752,512,1),(131072,512,8)]
@@ -25,10 +25,11 @@ def collect(layout):
         cases.append(dict(groups=groups,**({'cp_prefix_broadcast_tokens':[prefix]*n} if cp else {})))
     (folder/'cases.json').write_text(json.dumps(cases))
     config=folder/'config.json'
+    routed(arch)
     config.write_text(json.dumps({'arch':{'iter' if pp or cp else 'speculative_iter':arch},'gpu':'NVIDIA B200','log_dir':str(folder),'cases_file':'cases.json'}))
     env=_build_subprocess_env();env.update(SERVINGSTUDIO_NO_GPU='1',RAYON_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
     env['PYTHONPATH']=str(runtime)+':'+env['PYTHONPATH']
-    if runtime.name=='runtime_wide':env['VIBESIM_PROFILE_DB']=str(D/'wide_reference/analytic_db')
+    pricing_env(env,runtime)
     with (folder/'predict.log').open('w') as log:
         proc=spawn_when_available([runtime/'target/release/simulator','timing-predict',config],log,env,runtime);proc.wait()
         if proc.returncode:raise RuntimeError(folder/'predict.log')
