@@ -257,7 +257,8 @@ pub struct MinimaxM4Backends {
     /// MSA2 attention, decode/verify launch: Gluon split decode or Triton,
     /// the faster per point.
     pub sparse_attn_decode: Vec<&'static str>,
-    /// MSA2 attention, prefill chunk launch (TRT-LLM-gen MLA over remapped pages).
+    /// MSA2 attention, prefill chunk launch: Triton, TRT-LLM-gen over remapped
+    /// selected pages, or the native SM100 UMMA kernel, the faster per point.
     pub sparse_attn_prefill: Vec<&'static str>,
     /// MSA2 QK glue (`qk_norm_rope_fp8_kv_write`, shared-vector variant).
     pub qk_glue: Vec<&'static str>,
@@ -284,7 +285,7 @@ impl Default for MinimaxM4Backends {
             mega_gate: vec!["deepgemm_sm100"],
             mega_moe: vec!["deepgemm_sm100"],
             sparse_attn_decode: vec!["split_decode", "triton"],
-            sparse_attn_prefill: vec!["trtllm_selected_pages"],
+            sparse_attn_prefill: vec!["triton", "trtllm_selected_pages", "sm100_paged_umma"],
             qk_glue: vec!["triton_shared_kv"],
             indexer_kv: vec!["tilelang"],
             indexer_logits: vec!["deepgemm_sm100"],

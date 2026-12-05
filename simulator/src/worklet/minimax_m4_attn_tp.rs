@@ -21,7 +21,7 @@
 //!                    max, top-128 blocks                         (CompressedBlockIndexerOp)
 //! attn_decode        MQA over the 128 selected blocks, decode/verify rows (split_decode | triton, per-point min)
 //!                    (`decode_q_len` rows per request)           (sparse_shared_kv_mqa_attention)
-//! attn_prefill       the same kind per prefill chunk (trtllm_selected_pages)
+//! attn_prefill       the same kind per prefill chunk (triton | trtllm_selected_pages | sm100_paged_umma, per-point min)
 //! o_proj             FP8 GEMM  T x 7168 x heads/tp*192             (single_gemm, deepgemm)
 //! rs                 [tp>1] reduce-scatter T -> T_shard, BF16      (moe_ep_reduce_scatter)
 //! fused_rs           [tp>1] o_proj as one BF16 GEMM + reduce-scatter when
