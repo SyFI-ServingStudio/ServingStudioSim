@@ -723,7 +723,9 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
                 kv_store.restore_landed_read(partition, candidate.request_id, now);
             }
             let moves_here = offered && !restored_here && source != FreshSource::Landed;
-            if !moves_here {
+            // Restored, it is admitted with what HBM took of it, as a landed
+            // read at a rank's head is (no second read for what did not fit).
+            if !moves_here && !restored_here {
                 match self.reads.at_head_in(
                     partition,
                     queue,
