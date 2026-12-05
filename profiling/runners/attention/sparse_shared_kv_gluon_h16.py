@@ -523,8 +523,9 @@ def shape_config(rows, h, width, sms):
         raise ValueError("expected positive rows, 16 query heads and 1..128 pages")
     tiles = triton.cdiv(width * 16, 128)
     ns = min(
+        4,
         triton.next_power_of_2(tiles),
-        triton.next_power_of_2(triton.cdiv(sms, max(1, 4 * rows))),
+        triton.next_power_of_2(triton.cdiv(sms, 2 * rows)),
     )
     return "h16_paged", 16, 128, ns
 
@@ -561,7 +562,7 @@ def make_launch(args, page=16):
     _, bh, tile, ns = shape_config(rows, h, width, sms)
     # A single wave can afford a deeper ring. A three-slot ring admits two
     # resident CTAs on Blackwell at high concurrency.
-    stages = 5 if rows * ns <= sms // 2 else 4 if rows * ns <= sms else 3
+    stages = 4 if rows * ns <= sms else 3
     desc = TensorDescriptor.from_tensor(kv, [16, 128], L(128, 8))
     if ns > 1:
         part = torch.empty((rows, ns, h, 192), device=q.device, dtype=torch.float32)
