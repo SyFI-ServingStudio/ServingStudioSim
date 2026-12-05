@@ -21,6 +21,10 @@ def extract(rev, path, target):
         target.write_bytes(git("show", blob))
 
 
+def sql_value(value):
+    return bytes.fromhex(value["bytes_hex"]) if isinstance(value, dict) else value
+
+
 def base_refresh(report, base, left, right):
     """Retain independent measurements. Accept a refresh only against its exact ancestor."""
     for conflict in report["conflicts"]:
@@ -29,13 +33,13 @@ def base_refresh(report, base, left, right):
             raise ValueError(f"Conflicting provenance in {table}")
         filename = f"{table}.db"
         query = " AND ".join(f'"{k}" IS ?' for k in conflict["key"])
-        key = tuple(bytes.fromhex(v["bytes_hex"]) if isinstance(v, dict) else v for v in conflict["key"].values())
+        key = tuple(sql_value(v) for v in conflict["key"].values())
         columns = conflict["differing_columns"]
         with closing(sqlite3.connect(f"file:{base / filename}?mode=ro", uri=True)) as conn:
             fields = ", ".join(f'"{col}"' for col in columns)
             old = conn.execute(f'SELECT {fields} FROM "{table}" WHERE {query}', key).fetchone()
         for side, directory in [("left", left), ("right", right)]:
-            if old == tuple(bytes.fromhex(v["bytes_hex"]) if isinstance(v, dict) else v for v in (conflict[side][col] for col in columns)):
+            if old == tuple(sql_value(conflict[side][col]) for col in columns):
                 with closing(sqlite3.connect(directory / filename)) as conn:
                     conn.execute(f'DELETE FROM "{table}" WHERE {query}', key)
                     conn.commit()
@@ -70,11 +74,23 @@ def fold(args, temp):
     result = subprocess.run(cmd)
     report = json.loads(args.report.read_text())
     if not report["output"]["published"]:
-        if not args.lane or not report["conflicts"]:
+        if not report["conflicts"]:
             result.check_returncode()
             raise ValueError("Merge did not publish output")
         shutil.copy2(args.report, args.report.with_suffix(".three-way.json"))
-        base_refresh(report, base, left, right)
+        if args.lane:
+            base_refresh(report, base, left, right)
+        else:
+            repeats = json.loads(Path(__file__).with_name("parallel_comm_repeats.json").read_text())
+            for conflict in report["conflicts"]:
+                if conflict not in repeats:
+                    raise ValueError(f"Unreviewed fill conflict: {conflict['key']}")
+                # These exact repeats have been reviewed, including both run keys.
+                key = conflict["key"]
+                with closing(sqlite3.connect(left / "row_all_gather.db")) as db:
+                    db.execute("DELETE FROM row_all_gather WHERE args_hash=? AND backend=? AND gpu_name=?",
+                               (sql_value(key["args_hash"]), key["backend"], key["gpu_name"]))
+                    db.commit()
         subprocess.run(cmd, check=True)
     else:
         result.check_returncode()

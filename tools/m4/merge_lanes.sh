@@ -3,6 +3,7 @@
 # commit the pending merge, then rerun. Previously merged lane tips are skipped.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+if [[ -f ../.env ]]; then source ../.env; fi
 [[ "$(git branch --show-current)" == minimax-m4 ]]
 git diff --quiet && git diff --cached --quiet || { echo "Commit tracked edits before integration" >&2; exit 1; }
 [[ ! -e "$(git rev-parse --git-path MERGE_HEAD)" ]]
@@ -42,3 +43,12 @@ for source in "$parallel_fill/db" "$parallel_fill/db_gemm_a" "$parallel_fill/db_
     uv run python tools/m4/merge_profiles.py --fill "$source" --report "$reports/$label.json"
     save_db "fold $source"
 done
+PYTHONPATH=. uv run python tools/m4/attention_backends.py
+arch=simulator/src/arch/minimax_m4_ep_moe_dspark.rs
+if ! git diff --quiet -- "$arch"; then
+    git commit -m "arch: select all registered phase-compatible attention backends" -- "$arch"
+fi
+git submodule update --init -- alignment/load_generator/req-frontend
+uv run cargo build --workspace --release
+uv run cargo build -p analyzer --bin analyze
+just test-cpu

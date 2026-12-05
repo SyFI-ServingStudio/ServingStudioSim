@@ -1,0 +1,215 @@
+[
+  {
+    "differing_columns": [
+      "run_key",
+      "profiler_run_at",
+      "time_ms",
+      "algbw_gbps",
+      "busbw_gbps"
+    ],
+    "key": {
+      "args_hash": {
+        "bytes_hex": "34ae6c2351a1c92b"
+      },
+      "backend": "mnnvl_lamport",
+      "gpu_name": "NVIDIA B200"
+    },
+    "left": {
+      "algbw_gbps": 688.339899777837,
+      "args_hash": {
+        "bytes_hex": "34ae6c2351a1c92b"
+      },
+      "backend": "mnnvl_lamport",
+      "backend_version": null,
+      "busbw_gbps": 688.339899777837,
+      "created_at": 1796431276,
+      "cuda_version": "13.0",
+      "driver_version": "620.70.06",
+      "dtype": "bf16",
+      "energy_j": 0.0,
+      "fabric": "nvlink",
+      "gpu_name": "NVIDIA B200",
+      "hidden_size": 7168,
+      "is_outlier": 0,
+      "num_gpus": 8,
+      "outlier_reason": null,
+      "per_rank_tokens": "[8192,0,0,0,0,0,0,0]",
+      "profiler_git_hash": "d95403b77d6251ce6cd958f180be19a073fe2528",
+      "profiler_run_at": 1796431276,
+      "retry_count": 0,
+      "run_key": -3616483615373328525,
+      "time_ms": 1.1942988983572347,
+      "verified": 0
+    },
+    "right": {
+      "algbw_gbps": 703.7903584750991,
+      "args_hash": {
+        "bytes_hex": "34ae6c2351a1c92b"
+      },
+      "backend": "mnnvl_lamport",
+      "backend_version": null,
+      "busbw_gbps": 703.7903584750991,
+      "created_at": 1796434731,
+      "cuda_version": "13.0",
+      "driver_version": "620.70.06",
+      "dtype": "bf16",
+      "energy_j": 0.0,
+      "fabric": "nvlink",
+      "gpu_name": "NVIDIA B200",
+      "hidden_size": 7168,
+      "is_outlier": 0,
+      "num_gpus": 8,
+      "outlier_reason": null,
+      "per_rank_tokens": "[8192,0,0,0,0,0,0,0]",
+      "profiler_git_hash": "12e89f11666485a9ed52556e41bc8f4c92552ba3",
+      "profiler_run_at": 1796434731,
+      "retry_count": 0,
+      "run_key": 3965307138744243628,
+      "time_ms": 1.1680802018675085,
+      "verified": 0
+    },
+    "table": "row_all_gather"
+  },
+  {
+    "differing_columns": [
+      "run_key",
+      "profiler_run_at",
+      "time_ms",
+      "algbw_gbps",
+      "busbw_gbps"
+    ],
+    "key": {
+      "args_hash": {
+        "bytes_hex": "84db3e88ef7f5a68"
+      },
+      "backend": "mnnvl_lamport",
+      "gpu_name": "NVIDIA B200"
+    },
+    "left": {
+      "algbw_gbps": 428.03832393242203,
+      "args_hash": {
+        "bytes_hex": "84db3e88ef7f5a68"
+      },
+      "backend": "mnnvl_lamport",
+      "backend_version": null,
+      "busbw_gbps": 428.03832393242203,
+      "created_at": 1796431276,
+      "cuda_version": "13.0",
+      "driver_version": "620.70.06",
+      "dtype": "bf16",
+      "energy_j": 0.0,
+      "fabric": "nvlink",
+      "gpu_name": "NVIDIA B200",
+      "hidden_size": 7168,
+      "is_outlier": 0,
+      "num_gpus": 8,
+      "outlier_reason": null,
+      "per_rank_tokens": "[1024,1024,1024,1024,1024,1024,1024,1024]",
+      "profiler_git_hash": "d95403b77d6251ce6cd958f180be19a073fe2528",
+      "profiler_run_at": 1796431276,
+      "retry_count": 0,
+      "run_key": -3616483615373328525,
+      "time_ms": 0.24007300808005136,
+      "verified": 0
+    },
+    "right": {
+      "algbw_gbps": 477.39301565988563,
+      "args_hash": {
+        "bytes_hex": "84db3e88ef7f5a68"
+      },
+      "backend": "mnnvl_lamport",
+      "backend_version": null,
+      "busbw_gbps": 477.39301565988563,
+      "created_at": 1796434731,
+      "cuda_version": "13.0",
+      "driver_version": "620.70.06",
+      "dtype": "bf16",
+      "energy_j": 0.0,
+      "fabric": "nvlink",
+      "gpu_name": "NVIDIA B200",
+      "hidden_size": 7168,
+      "is_outlier": 0,
+      "num_gpus": 8,
+      "outlier_reason": null,
+      "per_rank_tokens": "[1024,1024,1024,1024,1024,1024,1024,1024]",
+      "profiler_git_hash": "12e89f11666485a9ed52556e41bc8f4c92552ba3",
+      "profiler_run_at": 1796434731,
+      "retry_count": 0,
+      "run_key": 3965307138744243628,
+      "time_ms": 0.21525335442529966,
+      "verified": 0
+    },
+    "table": "row_all_gather"
+  },
+  {
+    "differing_columns": [
+      "run_key",
+      "profiler_run_at",
+      "time_ms",
+      "algbw_gbps",
+      "busbw_gbps"
+    ],
+    "key": {
+      "args_hash": {
+        "bytes_hex": "9bd1d0bbd47e2e82"
+      },
+      "backend": "mnnvl_lamport",
+      "gpu_name": "NVIDIA B200"
+    },
+    "left": {
+      "algbw_gbps": 634.6837782371894,
+      "args_hash": {
+        "bytes_hex": "9bd1d0bbd47e2e82"
+      },
+      "backend": "mnnvl_lamport",
+      "backend_version": null,
+      "busbw_gbps": 634.6837782371894,
+      "created_at": 1796431276,
+      "cuda_version": "13.0",
+      "driver_version": "620.70.06",
+      "dtype": "bf16",
+      "energy_j": 0.0,
+      "fabric": "nvlink",
+      "gpu_name": "NVIDIA B200",
+      "hidden_size": 7168,
+      "is_outlier": 0,
+      "num_gpus": 8,
+      "outlier_reason": null,
+      "per_rank_tokens": "[4096,586,585,585,585,585,585,585]",
+      "profiler_git_hash": "d95403b77d6251ce6cd958f180be19a073fe2528",
+      "profiler_run_at": 1796431276,
+      "retry_count": 0,
+      "run_key": -3616483615373328525,
+      "time_ms": 0.6476324212061215,
+      "verified": 0
+    },
+    "right": {
+      "algbw_gbps": 663.0983176549515,
+      "args_hash": {
+        "bytes_hex": "9bd1d0bbd47e2e82"
+      },
+      "backend": "mnnvl_lamport",
+      "backend_version": null,
+      "busbw_gbps": 663.0983176549515,
+      "created_at": 1796434731,
+      "cuda_version": "13.0",
+      "driver_version": "620.70.06",
+      "dtype": "bf16",
+      "energy_j": 0.0,
+      "fabric": "nvlink",
+      "gpu_name": "NVIDIA B200",
+      "hidden_size": 7168,
+      "is_outlier": 0,
+      "num_gpus": 8,
+      "outlier_reason": null,
+      "per_rank_tokens": "[4096,586,585,585,585,585,585,585]",
+      "profiler_git_hash": "12e89f11666485a9ed52556e41bc8f4c92552ba3",
+      "profiler_run_at": 1796434731,
+      "retry_count": 0,
+      "run_key": 3965307138744243628,
+      "time_ms": 0.6198806135621789,
+      "verified": 0
+    },
+    "table": "row_all_gather"
+  }
+]
