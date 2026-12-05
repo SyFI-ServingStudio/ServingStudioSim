@@ -10,21 +10,7 @@ import torch
 from batched import force_displacement, full_reference, two_cta
 
 from profiling.profilers.timer import Timer
-from profiling.runners.attention import (
-    sparse_shared_kv_cute_decode,
-    sparse_shared_kv_decode,
-    sparse_shared_kv_explorer_gluon,
-    sparse_shared_kv_triton,
-)
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output
-
-BUILDERS = {
-    "cute": sparse_shared_kv_cute_decode.make_launch,
-    "cute_2cta": two_cta,
-    "split": sparse_shared_kv_decode.make_launch,
-    "gluon": sparse_shared_kv_explorer_gluon.make_launch,
-    "triton": sparse_shared_kv_triton.make_launch,
-}
 
 
 def workload_inputs(lengths, heads, seed):
@@ -83,6 +69,20 @@ def byte_counts(inputs):
 
 
 def main():
+    from profiling.runners.attention import (
+        sparse_shared_kv_cute_decode,
+        sparse_shared_kv_decode,
+        sparse_shared_kv_explorer_gluon,
+        sparse_shared_kv_triton,
+    )
+
+    builders = {
+        "cute": sparse_shared_kv_cute_decode.make_launch,
+        "cute_2cta": two_cta,
+        "split": sparse_shared_kv_decode.make_launch,
+        "gluon": sparse_shared_kv_explorer_gluon.make_launch,
+        "triton": sparse_shared_kv_triton.make_launch,
+    }
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--inputs",
@@ -91,7 +91,7 @@ def main():
     )
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--deployment", choices=["dp8", "tp8"], required=True)
-    p.add_argument("--backends", choices=BUILDERS, nargs="+", required=True)
+    p.add_argument("--backends", choices=builders, nargs="+", required=True)
     p.add_argument("--seed", type=int, default=3945)
     args = p.parse_args()
     force_displacement()
@@ -112,7 +112,7 @@ def main():
             inputs = workload_inputs(lengths, h, args.seed)
             size = byte_counts(inputs)
             expected = full_reference(inputs, 16)
-            calls = [(name, BUILDERS[name](inputs, 16)) for name in args.backends]
+            calls = [(name, builders[name](inputs, 16)) for name in args.backends]
             for name, fn in calls:
                 inputs[-1].fill_(float("nan"))
                 fn()
