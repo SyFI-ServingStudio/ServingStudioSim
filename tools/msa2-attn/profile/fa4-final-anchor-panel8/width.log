@@ -1,0 +1,13 @@
+WIDTH endpanel8 1024 1 pass
+WIDTH endpanel8 1024 7 pass
+WIDTH endpanel8 1024 16 pass
+WIDTH endpanel8 1024 17 pass
+WIDTH endpanel8 1024 33 pass
+WIDTH endpanel8 1024 63 pass
+WIDTH endpanel8 8192 1 pass
+WIDTH endpanel8 8192 7 pass
+WIDTH endpanel8 8192 16 pass
+WIDTH endpanel8 8192 17 pass
+WIDTH endpanel8 8192 33 pass
+WIDTH endpanel8 8192 63 pass
+WIDTH endpanel8 8192 127 pass
