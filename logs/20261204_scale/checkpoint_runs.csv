@@ -1,0 +1,11 @@
+family,trace,run,cause,sim_ms,reduced_file
+corrected,agentx,dp8_ep64_full_k8_c96,DurationReached,10800000.0,corrected/agentx/dp8_ep64_full_k8_c96/metrics.json
+corrected,v31,dp8_ep64_full_k8_c96,DurationReached,10800000.0,corrected/v31/dp8_ep64_full_k8_c96/metrics.json
+folded_grid_prefill,agentx,owner_g8_ep32_full_k0_c1280,DurationReached,10800000.0,folded_grid_prefill/agentx/owner_g8_ep32_full_k0_c1280/prefill_metrics.json
+corrected,v31,dp8_ep64_full_k0_c1536,DurationReached,10800000.0,corrected/v31/dp8_ep64_full_k0_c1536/metrics.json
+corrected_mem_release,agentx,owner_g8_ep32_full_k8_c1024,DurationReached,10800000.0,corrected_mem_release/agentx/owner_g8_ep32_full_k8_c1024/metrics.json
+corrected,agentx,owner_g8_ep64_full_k0_c64,DurationReached,10800000.0,corrected/agentx/owner_g8_ep64_full_k0_c64/metrics.json
+corrected,agentx,dp8_ep64_full_k0_c48,DurationReached,10800000.0,corrected/agentx/dp8_ep64_full_k0_c48/metrics.json
+corrected,agentx,owner_g4_ep16_full_k0_c768,DurationReached,10800000.0,corrected/agentx/owner_g4_ep16_full_k0_c768/metrics.json
+corrected,agentx,dp8_ep16_full_k8_c256,DurationReached,10800000.0,corrected/agentx/dp8_ep16_full_k8_c256/metrics.json
+corrected,v31,owner_g8_ep32_full_k8_c96,DurationReached,10800000.0,corrected/v31/owner_g8_ep32_full_k8_c96/metrics.json

@@ -24,6 +24,8 @@ def task(trace,l,ep,c,family=family):
     return run,p
 
 def reduce(run):
+    cached=run/'prefill_metrics.json'
+    if cached.exists():return json.loads(cached.read_text())
     import re
     l,ep,c=re.fullmatch(r'(.+)_ep(\d+)_full_k0_c(\d+)',run.name).groups();ep=int(ep)
     a=pq.read_table(run/'raw/request_slo.parquet',columns=['arrival_time_ms','ttft_ms','completed','num_output_tokens','prefill_processed','fresh_prompt_tokens','declared_prefix_tokens'])
@@ -34,11 +36,13 @@ def reduce(run):
     assert n and np.all(a['num_output_tokens'][pick]==1)
     ttft=a['ttft_ms'][pick]/1000
     hourly=[int((pick&(ts>=a0)&(ts<a0+3600000)).sum())/3600/ep for a0 in (lo,lo+3600000)]
-    return dict(trace=run.parent.name,layout=l,ep=ep,c=int(c),status='ESTIMATED',n=n,
+    result=dict(trace=run.parent.name,layout=l,ep=ep,c=int(c),status='ESTIMATED',n=n,
         ttft_mean_s=float(ttft.mean(dtype=float)),ttft_p90_s=float(np.quantile(ttft,.9)),req_s_gpu=n/7200/ep,
         processed_tok_s_gpu=float(a['prefill_processed'][pick].sum()/7200/ep),
         logical_tok_s_gpu=float((a['fresh_prompt_tokens'][pick]+a['declared_prefix_tokens'][pick]+1).sum()/7200/ep),
         hour2_req_s_gpu=hourly[0],hour3_req_s_gpu=hourly[1],oldest_unfinished_s=float(max((hi-a['arrival_time_ms'][~a['completed']])/1000,default=0)))
+    cached.write_text(json.dumps(result)+'\n')
+    return result
 if __name__=='__main__':
     if 'reduce' not in sys.argv:
         tasks=[]

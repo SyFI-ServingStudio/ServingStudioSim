@@ -24,7 +24,18 @@ def crosses(points):
             best=max(pairs,key=lambda p:p['out_tok_s_gpu']);best['crossing_count']=len(pairs);out.append(best)
     return out
 def export():
+    combined={}
     for fam,prefix in [('runs','before_'),('corrected','')]:
         pts,_,_=summarize(fam,True)
-        write(prefix+'load_at100.csv',crosses(pts))
+        result=crosses(pts);write(prefix+'load_at100.csv',result)
+        for r in result:
+            key=tuple(r[k] for k in ['trace','layout','ep','k'])
+            z=combined.setdefault(key,{k:r[k] for k in ['trace','layout','ep','k','status']})
+            tag='before_' if prefix else 'after_'
+            for col in ['c_fast','c_slow','speed_fast','speed_slow','out_tok_s_gpu','logical_tok_s_gpu','usd_1k_req']:
+                z[tag+col]=r[col]
+    for z in combined.values():
+        a,b=z.get('before_out_tok_s_gpu'),z.get('after_out_tok_s_gpu')
+        z['output_change_pct']=100*(b/a-1) if a and b else None
+    write('load_crossing_changes.csv',list(combined.values()))
 if __name__=='__main__':export()

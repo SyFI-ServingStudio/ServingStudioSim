@@ -16,7 +16,10 @@ def main():
     permitted=max((r for r in cross if r['trace']=='agentx' and r['k']==8 and 'best_ge100_output' in r),key=lambda r:r['best_ge100_output'])
     lines=['# MiniMax-M4 在 GB300 NVL72 上的解码前沿','']
     def add(v=''):lines.append(v)
-    if not (D/'campaign.closed').exists():add('> 扫描进行中。本快照只含已完成且通过对应检查的坐标，交点会随补点更新。');add()
+    if (D/'HANDOFF.md').exists():
+        add('> 本次扫描已在交接检查点暂停。下文的前沿和交点仅覆盖已归约的负载。剩余坐标见 [交接记录](HANDOFF.md) 和 [逐项核对](validation.json)。')
+        add()
+    elif not (D/'campaign.closed').exists():add('> 扫描进行中。本快照只含已完成且通过对应检查的坐标，交点会随补点更新。');add()
     def table(head,rows):
         add('| '+' | '.join(head)+' |');add('| '+' | '.join('---' for _ in head)+' |')
         for row in rows:add('| '+' | '.join(map(str,row))+' |')
@@ -61,6 +64,10 @@ def main():
     rows=[b]+sorted([r for r in points if r['layout']=='owner_g8' and r['trace']=='agentx' and r['k']==8 and r['concurrency']==8*r['ep']],key=lambda r:r['ep'])
     table(['证据','EP / c','活动请求/步','整步','MoE','目标 GEMM','attention','indexer','草稿','显式通信','其他','用户 tok/s'],[[r['status'],f"{r['ep']} / {r['concurrency']}",f(r['avg_batch']),*[f(r[k],2) for k in ['avg_step_ms','avg_moe_ms','avg_dense_gemm_ms','avg_attention_ms','avg_indexer_ms','avg_draft_ms','avg_comm_ms','avg_other_ms']],f(r['user_tok_s'])] for r in rows])
     add('EP8 每卡持有 48 个路由专家，EP16、32、64 分别持有 24、12、6 个。原 EP8 直方图在 64 行/卡时，四种几何的 B200 融合核分别为 465.2、258.8、156.8、104.4 µs。权重驻留减少与 MoE 加速一致；这项实验没有单独计时每次 DRAM 读取。随着 batch 增长，attention、indexer、草稿和投影通信仍消耗时间，融合核本身也会从读权重转向更多矩阵乘法。单卡增加请求的上限取决于完整长上下文能否留在各自的目标池。');add()
+    floor=[z for z in read('kernel_roofline.csv') if z['tokens']=='64']
+    add('同为每卡 64 个输入行，下表从最忙接收卡的实配专家数计算最低权重载荷。每个 routed 专家有三块 MXFP4 权重，共 3×7,168×5,120×0.5 字节；每张卡另有一个 FP8 共享专家。按 B200 标称 8 TB/s 依次流过一次得到理想冷读时间。量化尺度、激活和额外访存未计入，GPU 上也没有单独计时 DRAM。');add()
+    table(['证据','EP','活跃 routed 专家','权重载荷 MB','理想冷读 µs','融合核实测 µs','8,192 行锚点实达 PF/s'],[[z['status'],z['ep'],z['active_routed'],f(z['weight_payload_MB']),f(z['ideal_cold_weight_us']),f(z['measured_local_us']),f(z['anchor_effective_PF_s'],2)] for z in floor])
+    add('8,192 行的实达速率使用该卡 routed 和 shared 三个线性变换的有用 FLOP 数。低 batch 的时间来自冷缓存测量，高 batch 的比较以最大实测形状为锚，表中计算与字节时间均未作为额外串行阶段计入仿真。[逐尺寸工作量与权重字节](kernel_roofline.csv)');add()
     pair={(int(a['ep']),int(a['tokens'])):a for a in read('overlap.csv')}
     kr=[]
     for a in read('kernel_curves.csv'):
@@ -92,8 +99,8 @@ def main():
     if (D/'prefill_at1s.csv').exists():
         add('## 独立 prefill 与 PD 配平输入');add()
         pr=read('prefill_at1s.csv')
-        table(['证据','负载','布局','平均 TTFT=1 s 并发区间','req/s/GPU','对应 TTFT p90 (s)'],[['ESTIMATED',z['trace'],f"EP{z['ep']} {label(z['layout'])}",f"{z['c_low']}–{z['c_high']}" if z.get('c_low') else '未包围',f(z.get('req_s_gpu'),3),f(z.get('ttft_p90_s'),2)] for z in pr])
-        add('P 侧沿用 Step 1 的独立 prefill 可执行快照、会话 trace、调度器与 host 层设置。纯目标权重计入预算，不预留 DSpark。每请求在 P 端只生成首 token，按首 token 落入 1–3 h 窗口归约。表内按首次平均 TTFT 从 1 s 以下升至以上的两个负载插值。计算 PD 理论界时，可在相同 trace 上与选定每用户速度的 D 端请求率做调和配平。[各并发均值、p90、分小时速率](prefill.csv) · [插值端点](prefill_at1s.csv)');add()
+        table(['证据','负载','布局','平均 TTFT=1 s 并发区间','req/s/GPU','对应 TTFT p90 (s)','观测 TTFT≤1 s 最佳 req/s/GPU'],[['ESTIMATED',z['trace'],f"EP{z['ep']} {label(z['layout'])}",f"{z['c_low']}–{z['c_high']}" if z.get('c_low') else '未包围',f(z.get('req_s_gpu'),3),f(z.get('ttft_p90_s'),2),f(z.get('best_le1_req_s_gpu'),3)] for z in pr])
+        add('P 侧沿用 Step 1 的独立 prefill 可执行快照、会话 trace、调度器与 host 层设置。纯目标权重计入预算，不预留 DSpark。每请求在 P 端只生成首 token，按首 token 落入 1–3 h 窗口归约。表内按首次平均 TTFT 从 1 s 以下升至以上的两个负载插值。各点另列第 2、第 3 小时的请求率。两小时差异较大时，短窗均值不能单独证明长期可持续。计算 PD 理论界时，可在相同 trace 上与选定每用户速度的 D 端请求率做调和配平。[各并发均值、p90、分小时速率](prefill.csv) · [插值端点](prefill_at1s.csv)');add()
     if (D/'fit_points.csv').exists():
         fit=read('fit_points.csv')
         add(f'Step 2 另定义了一个能放入 EP8 DP 单卡 KV 池的长度子集。附表单独列出该子集的 {len(fit)} 个宽 EP 坐标，用于与单节点按相同长度筛选比较。正文的 100 tok/s/user 结果始终采用完整负载。[长度匹配对照](fit_points.csv) · [对应的 rank 等待](fit_rank_wait.csv)');add()

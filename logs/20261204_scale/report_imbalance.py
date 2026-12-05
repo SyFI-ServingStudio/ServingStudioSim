@@ -26,19 +26,22 @@ def add_imbalance(add,table,f,label):
     add('每卡输入 16 行时，最忙卡内部的专家负载如下。前三个专家按接收行数从大到小排序。完整直方图同时保留零负载专家。');add()
     table(['证据','EP','本地专家数','最忙卡期望接收','代理实配行数','期望活跃专家','实配活跃专家','期望前三专家行数','实配前三专家行数'],rows)
     changes=read('crossing_changes.csv')
+    load_pairs={(v['trace'],v['layout'],v['ep'],v['k']):v for v in read('load_crossing_changes.csv')} if (D/'load_crossing_changes.csv').exists() else {}
     for tr,title in [('agentx','AgentX'),('v31','TraceLab v3.1')]:
         rs=[r for r in changes if r['trace']==tr and r['k']=='8'];rows=[]
         for r in sorted(rs,key=lambda r:(int(r['ep']),r['layout'])):
             def value(pre):
                 x=r[pre+'_out_tok_s_gpu']
                 if x:return f(x)
-                if r[pre+'_reach']=='all_frontier_above_100':return '门槛以上'
+                if r[pre+'_reach']=='all_frontier_above_100':return '≥100 时 '+f(r.get(pre+'_best_ge100_output'))+' @ '+f(r.get(pre+'_best_ge100_user'))
                 if r[pre+'_reach']=='below_100':return '未达到'
                 return '缺点'
-            rows.append([r['status'],r['ep'],label(r['layout']),value('before'),value('after'),f(r['change_output_pct'],2),f(r.get('matched_change_pct'),2)])
+            q=load_pairs.get((tr,r['layout'],r['ep'],r['k']),{})
+            alt=(f(q.get('before_out_tok_s_gpu'))+'→'+f(q.get('after_out_tok_s_gpu'))) if q else '—'
+            rows.append([r['status'],r['ep'],label(r['layout']),value('before'),value('after'),f(r['change_output_pct'],2),f(r.get('matched_change_pct'),2),alt])
         add(f'**{title}，k8，100 tok/s/user 的输出 tok/s/GPU。** 两种计时分别跑完整三小时并各自在前沿上插值。');add()
-        table(['证据','EP','布局','原 EP8 直方图','真实宽度最忙卡直方图','变化 %','限同一组并发点的变化 %'],rows)
-    add('[逐点四种分片宽度的直方图和抽样误差](busiest_shapes.csv) · [全部 k0/k8 交点、插值区间和成本](crossing_changes.csv) · [两种曲线使用相同并发集合的交点](crossing_common_loads.csv)');add()
+        table(['证据','EP','布局','原 EP8 直方图','真实宽度最忙卡直方图','变化 %','限同一组并发点的变化 %','按并发穿越：前→后'],rows)
+    add('[逐点四种分片宽度的直方图和抽样误差](busiest_shapes.csv) · [全部 k0/k8 交点、插值区间和成本](crossing_changes.csv) · [两种曲线使用相同并发集合的交点](crossing_common_loads.csv) · [同口径按并发穿越的修正前后](load_crossing_changes.csv)');add()
     add('## Attention、indexer 和草稿的跨卡等待');add()
     rank=read('rank_wait.csv')
     rows=[]
