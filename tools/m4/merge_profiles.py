@@ -29,13 +29,13 @@ def base_refresh(report, base, left, right):
             raise ValueError(f"Conflicting provenance in {table}")
         filename = f"{table}.db"
         query = " AND ".join(f'"{k}" IS ?' for k in conflict["key"])
-        key = tuple(conflict["key"].values())
+        key = tuple(bytes.fromhex(v["bytes_hex"]) if isinstance(v, dict) else v for v in conflict["key"].values())
         columns = conflict["differing_columns"]
         with closing(sqlite3.connect(f"file:{base / filename}?mode=ro", uri=True)) as conn:
             fields = ", ".join(f'"{col}"' for col in columns)
             old = conn.execute(f'SELECT {fields} FROM "{table}" WHERE {query}', key).fetchone()
         for side, directory in [("left", left), ("right", right)]:
-            if old == tuple(conflict[side][col] for col in columns):
+            if old == tuple(bytes.fromhex(v["bytes_hex"]) if isinstance(v, dict) else v for v in (conflict[side][col] for col in columns)):
                 with closing(sqlite3.connect(directory / filename)) as conn:
                     conn.execute(f'DELETE FROM "{table}" WHERE {query}', key)
                     conn.commit()
