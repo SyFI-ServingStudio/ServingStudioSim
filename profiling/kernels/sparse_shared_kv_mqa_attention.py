@@ -90,6 +90,11 @@ for backend, summary, url in (
         None,
     ),
     (
+        "cute_paged_decode",
+        "CuTe DSL paged shared-vector decode and speculative verification, including its merge.",
+        None,
+    ),
+    (
         "split_decode",
         "Block-split FP8 MQA decode and multi-token verification, including partial reduction.",
         None,
