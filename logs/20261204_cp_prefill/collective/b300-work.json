@@ -1600,6 +1600,16 @@
             4096
           ],
           "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            1024,
+            1024
+          ],
+          "fabric": "nvlink"
         }
       ]
     },
@@ -1755,6 +1765,16 @@
           "per_rank_tokens": [
             4096,
             4096
+          ],
+          "fabric": "nvlink"
+        },
+        {
+          "num_gpus": 2,
+          "hidden_size": 7168,
+          "dtype": "bf16",
+          "per_rank_tokens": [
+            1024,
+            1024
           ],
           "fabric": "nvlink"
         }

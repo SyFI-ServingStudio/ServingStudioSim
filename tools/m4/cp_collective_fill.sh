@@ -29,3 +29,5 @@ PY
 export VIBESIM_PROFILE_IMAGES='{"vllm_env":"vibesim-profiler-vllm:7fa5e1bfdafe6111"}'
 uv run --project "$repo" --no-sync python -m launcher kernel-profile fill \
     --work "$run/b200-work.json" --output-dir "$run/output" --db "$run/db"
+uv run --project "$repo" --no-sync python -m launcher kernel-profile fill \
+    --work "$run/b200-large-hidden.json" --output-dir "$run/output-large" --db "$run/db"
