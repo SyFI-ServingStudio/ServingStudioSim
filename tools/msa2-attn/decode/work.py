@@ -16,14 +16,11 @@ p.add_argument(
     default="split_decode",
     choices=("triton", "split_decode", "cute_paged_decode", "gluon_paged_tcgen05"),
 )
-p.add_argument("--heads", type=int, nargs="+", default=None)
+p.add_argument("--heads", type=int, nargs="+", default=[16, 128])
 p.add_argument("--group", type=int, nargs="+", choices=range(1, 10), default=range(1, 10))
 args = p.parse_args()
-heads = args.heads or ([128] if args.backend == "gluon_paged_tcgen05" else [16, 128])
-if args.backend == "gluon_paged_tcgen05" and any(h != 128 for h in heads):
-    p.error("gluon_paged_tcgen05 supports H128 only")
 specs = []
-for h, g in product(heads, args.group):
+for h, g in product(args.heads, args.group):
     fields = dict(
         num_q_heads=h,
         qk_dim=256,

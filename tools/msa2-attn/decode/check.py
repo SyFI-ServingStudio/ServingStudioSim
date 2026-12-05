@@ -282,7 +282,7 @@ if __name__ == "__main__":
         from profiling.runners.attention.sparse_shared_kv_triton import make_launch
     else:
         from profiling.runners.attention.sparse_shared_kv_decode import make_launch
-    supported_heads = (128,) if cfg.backend == "gluon_paged_tcgen05" else (16, 128)
+    supported_heads = (16, 128)
     if any(h not in supported_heads for h in cfg.signed_heads or ()):
         p.error(f"{cfg.backend} supports head counts {supported_heads}")
     for h in supported_heads:

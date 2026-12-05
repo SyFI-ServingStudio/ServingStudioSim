@@ -36,8 +36,6 @@ def _profile(
         raise ProfilerNotImplemented(
             "verified geometry: 16 or 128 heads, QK256/rope64/V192, block 16"
         )
-    if backend == "gluon_paged_tcgen05" and num_q_heads != 128:
-        raise ProfilerNotImplemented("gluon_paged_tcgen05 supports H128 only")
     import torch
 
     from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
@@ -88,7 +86,8 @@ def _profile(
         finally:
             torch.set_float32_matmul_precision(precision)
         check_output(out[idx], expected, require_signal=True)
-        time_ms = Timer.cupti(launch, warmup=3)
+        flush_bytes = max(256 << 20, 2 * torch.cuda.get_device_properties(q.device).L2_cache_size)
+        time_ms = Timer.cupti(launch, warmup=3, clear_l2_bytes=flush_bytes)
         energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
         valid = (
             ((pos[:, None] - blocks * block_size + 1).clamp(0, block_size) * (blocks >= 0))
