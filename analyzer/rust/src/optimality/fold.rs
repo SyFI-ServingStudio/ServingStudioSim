@@ -8,6 +8,13 @@
 //! basis for R3 and reuses it for R4a, R4b and R5. Locked-batch analysis sets R3=R2 and selects R5's
 //! basis from each current leaf. The sampled sums land in each worker's
 //! accumulators and, per slot, in `(location, worker)` attribution cells.
+//!
+//! A leaf that logs `slot_routing_imbalance_ms` (a fused EP MoE call, whose time
+//! is its busiest rank's) enters every rung at its balanced time, `slot_time_ms`
+//! minus that imbalance, with its logged (balanced) FLOPs and bytes. The rows
+//! that carry any are folded once more at observed times, and the difference is
+//! the routing share of `R1 - R2` ([`WorkerFoldAccumulator::sampled_routing_imbalance_ms`],
+//! [`LocationFold::routing_imbalance_ms`]).
 
 use std::collections::HashMap;
 
@@ -57,6 +64,9 @@ pub(super) struct LocationFold {
     pub(super) rungs_ms: [f64; FOLD_RUNGS],
     /// The routed-expert share of R5 ([`RoutedWork`]); zero for other leaves.
     pub(super) routed_ms: RoutedWork,
+    /// Observed-time contribution minus balanced R2 contribution: this
+    /// location's share of the routing imbalance (zero without one).
+    pub(super) routing_imbalance_ms: f64,
 }
 
 /// Per-worker exact totals + sampled fold accumulators.
@@ -71,6 +81,9 @@ pub(super) struct WorkerFoldAccumulator {
     /// `[R2, R3, R4a, R4b, R5]` (ms).
     pub(super) sampled_busy_ms: f64,
     pub(super) sampled_rungs_ms: [f64; FOLD_RUNGS],
+    /// Sampled fold at observed leaf times minus the sampled R2: the part of
+    /// `R1 - R2` that is routed-expert imbalance inside fused leaves (ms).
+    pub(super) sampled_routing_imbalance_ms: f64,
 }
 
 /// Exact per-worker `Σ total_time_ms` and wall span from ALL rows (cheap SQL).
@@ -111,6 +124,7 @@ pub(super) async fn read_exact_worker_totals(
                 span_ms,
                 sampled_busy_ms: 0.0,
                 sampled_rungs_ms: [0.0; FOLD_RUNGS],
+                sampled_routing_imbalance_ms: 0.0,
             });
         }
     }
@@ -151,6 +165,7 @@ pub(super) async fn read_exact_iteration_total(
         span_ms: busy_ms,
         sampled_busy_ms: 0.0,
         sampled_rungs_ms: [0.0; FOLD_RUNGS],
+        sampled_routing_imbalance_ms: 0.0,
     }))
 }
 
@@ -185,10 +200,11 @@ pub(super) async fn accumulate_fold(
     workers: &mut [WorkerFoldAccumulator],
     sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), LocationFold>,
 ) -> Result<u64> {
+    let imbalance = routing_imbalance_projection(ctx).await?;
     let sql = format!(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, \
                 CAST(section AS VARCHAR) AS section, total_time_ms, \
-                slot_time_ms, slot_flops, slot_bytes \
+                slot_time_ms, slot_flops, slot_bytes{imbalance} \
          FROM cost_log WHERE iter_id % {stride} = 0"
     );
     accumulate_fold_query(
@@ -219,10 +235,11 @@ pub(super) async fn accumulate_iteration_fold(
     sampled_rungs_by_location_worker: &mut HashMap<(u32, usize), LocationFold>,
 ) -> Result<u64> {
     let pool_tag = sql_string_literal(pool_tag);
+    let imbalance = routing_imbalance_projection(ctx).await?;
     let sql = format!(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, \
                 CAST(section AS VARCHAR) AS section, total_time_ms, \
-                slot_time_ms, slot_flops, slot_bytes \
+                slot_time_ms, slot_flops, slot_bytes{imbalance} \
          FROM cost_log WHERE CAST(pool_tag AS VARCHAR) = '{pool_tag}' \
          AND worker_id = {worker_id} AND iter_id = {iter_id}"
     );
@@ -252,7 +269,9 @@ async fn accumulate_fold_query(
     let record_batches = collect(ctx, &sql).await?;
     let mut sampled_rows = 0u64;
     let mut balanced_fold = BalancedFold::<FOLD_RUNGS>::default();
+    let mut observed_fold = BalancedFold::<1>::default();
     let mut leaf_rungs_by_slot: Vec<[f64; FOLD_RUNGS]> = Vec::new();
+    let mut observed_ms_by_slot: Vec<[f64; 1]> = Vec::new();
     // Per routed-expert slot: the local share of its R5, and its resource.
     let mut routed_share_by_slot: Vec<Option<(f64, bool)>> = Vec::new();
     for batch in &record_batches {
@@ -263,6 +282,7 @@ async fn accumulate_fold_query(
         let (offsets, times) = list_f32_column(batch, "slot_time_ms")?;
         let (_, flops) = list_f32_column(batch, "slot_flops")?;
         let (_, bytes) = list_f32_column(batch, "slot_bytes")?;
+        let imbalances = optional_list_f32_column(batch, ROUTING_IMBALANCE_COLUMN)?;
         // Cache the resolved (meta, worker index) across the run of rows sharing
         // one (pool, worker, section) — cost_log is worker/iter ordered.
         let mut cached_plan: Option<((String, u16, String), (&SectionFoldPlan, usize))> = None;
@@ -307,11 +327,17 @@ async fn accumulate_fold_query(
             leaf_rungs_by_slot.resize(num_slots, [0.0; FOLD_RUNGS]);
             routed_share_by_slot.clear();
             routed_share_by_slot.resize(num_slots, None);
+            // Null for a row in which no leaf reports routing imbalance.
+            let row_imbalances = imbalances
+                .filter(|(list, _)| list.is_valid(row))
+                .map(|(list, values)| (list.value_offsets()[row] as usize, values));
             for (slot, value_index) in (start..end).enumerate().take(num_slots) {
+                let imbalance_ms = row_imbalances
+                    .map_or(0.0, |(offset, values)| values.value(offset + slot) as f64);
                 let limits = leaf_limits(
                     fold_plan,
                     slot,
-                    times.value(value_index) as f64,
+                    balanced_time_ms(times.value(value_index) as f64, imbalance_ms),
                     flops.value(value_index) as f64,
                     bytes.value(value_index) as f64,
                     hardware_bandwidth_gbps,
@@ -322,6 +348,7 @@ async fn accumulate_fold_query(
                     routed_share_by_slot[slot] = Some(limits.routed_share());
                 }
             }
+            let has_imbalance = row_imbalances.is_some();
             let row_rungs_ms = balanced_fold.fold(
                 &fold_plan.manifest,
                 0,
@@ -337,6 +364,9 @@ async fn accumulate_fold_query(
                     for rung_index in 0..FOLD_RUNGS {
                         cell.rungs_ms[rung_index] += contribution_ms[rung_index];
                     }
+                    if has_imbalance {
+                        cell.routing_imbalance_ms -= contribution_ms[0];
+                    }
                     if let Some(Some(share)) = routed_share_by_slot.get(slot) {
                         cell.routed_ms
                             .add_assign(routed_work(contribution_ms[FOLD_RUNGS - 1], *share));
@@ -346,9 +376,65 @@ async fn accumulate_fold_query(
             for rung_index in 0..FOLD_RUNGS {
                 workers[worker_index].sampled_rungs_ms[rung_index] += row_rungs_ms[rung_index];
             }
+            if has_imbalance {
+                // The same fold at observed times; per leaf its contribution
+                // minus the balanced one above is that leaf's routing share, and
+                // the shares add up to this row's difference exactly.
+                observed_ms_by_slot.clear();
+                observed_ms_by_slot.extend(
+                    (start..end)
+                        .take(num_slots)
+                        .map(|value_index| [times.value(value_index) as f64]),
+                );
+                observed_ms_by_slot.resize(num_slots, [0.0]);
+                let [observed_row_ms] = observed_fold.fold(
+                    &fold_plan.manifest,
+                    0,
+                    1.0,
+                    &|slot| observed_ms_by_slot.get(slot).copied().unwrap_or([0.0]),
+                    &mut |slot, [contribution_ms]| {
+                        let Some(&location_id) = fold_plan.location_id_by_slot.get(slot) else {
+                            return;
+                        };
+                        sampled_rungs_by_location_worker
+                            .entry((location_id, worker_index))
+                            .or_default()
+                            .routing_imbalance_ms += contribution_ms;
+                    },
+                );
+                workers[worker_index].sampled_routing_imbalance_ms +=
+                    observed_row_ms - row_rungs_ms[0];
+            }
         }
     }
     Ok(sampled_rows)
+}
+
+/// The cost_log column of per-slot routing imbalance (ms).
+pub(crate) const ROUTING_IMBALANCE_COLUMN: &str = "slot_routing_imbalance_ms";
+
+/// `", slot_routing_imbalance_ms"` when the run's cost_log has the column, else
+/// `""`: a log written before any leaf could report routing imbalance has none,
+/// which reads exactly as "no leaf reported one".
+pub(crate) async fn routing_imbalance_projection(ctx: &SessionContext) -> Result<&'static str> {
+    let table = ctx.table("cost_log").await?;
+    Ok(
+        if table
+            .schema()
+            .field_with_name(None, ROUTING_IMBALANCE_COLUMN)
+            .is_ok()
+        {
+            ", slot_routing_imbalance_ms"
+        } else {
+            ""
+        },
+    )
+}
+
+/// A leaf's time at a balanced routed-expert histogram: the logged time minus
+/// the routing imbalance the leaf reported (zero for every other leaf).
+pub(crate) fn balanced_time_ms(observed_time_ms: f64, routing_imbalance_ms: f64) -> f64 {
+    (observed_time_ms - routing_imbalance_ms.max(0.0)).max(0.0)
 }
 
 /// The resource a leaf's limits divide by.
@@ -702,6 +788,27 @@ fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArr
         .ok_or_else(|| anyhow!("`{name}` is not a Utf8 array"))
 }
 
+/// A nullable `List<f32>` column that may be absent from the batch:
+/// `(list, flat_values)`, or `None` when the batch does not carry it.
+fn optional_list_f32_column<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<Option<(&'a ListArray, &'a Float32Array)>> {
+    let Some(column) = batch.column_by_name(name) else {
+        return Ok(None);
+    };
+    let list = column
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .ok_or_else(|| anyhow!("`{name}` is not a List array"))?;
+    let vals = list
+        .values()
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .ok_or_else(|| anyhow!("`{name}` is not List<f32>"))?;
+    Ok(Some((list, vals)))
+}
+
 /// Downcast a cost_log `List<f32>` column to `(list_offsets, flat_values)`.
 fn list_f32_column<'a>(
     batch: &'a RecordBatch,
@@ -717,4 +824,224 @@ fn list_f32_column<'a>(
         .downcast_ref::<Float32Array>()
         .ok_or_else(|| anyhow!("`{name}` is not List<f32>"))?;
     Ok((list.value_offsets(), vals))
+}
+
+#[cfg(test)]
+mod routing_imbalance_tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    use arrow_array::builder::{Float32Builder, ListBuilder};
+    use arrow_array::{
+        Float64Array, ListArray, RecordBatch, StringArray, UInt16Array, UInt64Array,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::prelude::SessionContext;
+    use serde_json::json;
+
+    use super::super::compute_dtype::ComputeDtypeFields;
+    use super::super::prepare::{self, SectionFoldPlan};
+    use super::super::spec::load_gpu_spec;
+    use super::super::{achievable, grid_peaks};
+    use super::{accumulate_fold, LocationFold, WorkerFoldAccumulator};
+    use crate::trace::manifest::{FlatCostNode, LeafDesc, Manifest, ManifestDoc, ManifestSection};
+
+    type Plans = HashMap<(String, u16, String), SectionFoldPlan>;
+
+    /// `Sum(Max(attention on rank 0, attention on rank 1), fused EP MoE)`.
+    fn plans() -> (Plans, f64) {
+        let leaf = |name: &str| LeafDesc {
+            name: name.to_owned(),
+            kind: "rms_norm".to_owned(),
+            kernel_config: json!({"dtype": "bf16"}),
+        };
+        let manifest = Manifest {
+            slots: vec![leaf("attn"), leaf("attn"), leaf("moe")],
+            nodes: vec![
+                FlatCostNode::Sum { children: 1..3 },
+                FlatCostNode::Max {
+                    overlap: 1.0,
+                    children: 3..5,
+                },
+                FlatCostNode::Leaf(2),
+                FlatCostNode::Leaf(0),
+                FlatCostNode::Leaf(1),
+            ],
+            node_labels: vec![None; 5],
+        };
+        let doc = ManifestDoc {
+            sections: vec![ManifestSection {
+                section: "iter".to_owned(),
+                manifest,
+            }],
+        };
+        let root = std::env::current_dir()
+            .unwrap()
+            .ancestors()
+            .find(|path| path.join("gpu/spec.json").is_file())
+            .expect("find gpu/spec.json")
+            .to_path_buf();
+        let spec = load_gpu_spec(&root, "H200").expect("H200 catalog entry").1;
+        let (_, plans) = prepare::build_section_fold_plans(
+            &BTreeMap::from([(("unified".to_owned(), 0), doc)]),
+            &grid_peaks::GridPeakCatalog::for_test(&[]),
+            &achievable::AchievablePeaks::for_test(&[], 0.0),
+            &spec,
+            &ComputeDtypeFields::default(),
+        );
+        (plans, spec.mem_bandwidth_gbps)
+    }
+
+    fn f32_lists(rows: &[Option<Vec<f32>>]) -> ListArray {
+        let mut builder = ListBuilder::new(Float32Builder::new()).with_field(Arc::new(Field::new(
+            "item",
+            DataType::Float32,
+            false,
+        )));
+        for row in rows {
+            match row {
+                Some(values) => {
+                    builder.values().append_slice(values);
+                    builder.append(true);
+                }
+                None => builder.append_null(),
+            }
+        }
+        builder.finish()
+    }
+
+    /// Two iterations with the same leaf times: the MoE leaf (10 ms) reports
+    /// `imbalance` ms of routing imbalance in each, or the column is absent.
+    /// Its 4.8 GB at H200's 4.8 TB/s HBM is a ~1 ms hardware limit.
+    fn cost_log(imbalance: Option<[Option<Vec<f32>>; 2]>) -> RecordBatch {
+        let list = |name: &str, nullable: bool| {
+            Field::new(
+                name,
+                DataType::List(Arc::new(Field::new("item", DataType::Float32, false))),
+                nullable,
+            )
+        };
+        let mut fields = vec![
+            Field::new("pool_tag", DataType::Utf8, false),
+            Field::new("worker_id", DataType::UInt16, false),
+            Field::new("iter_id", DataType::UInt64, false),
+            Field::new("section", DataType::Utf8, false),
+            Field::new("total_time_ms", DataType::Float64, false),
+            list("slot_time_ms", false),
+            list("slot_flops", false),
+            list("slot_bytes", false),
+        ];
+        let times = Some(vec![2.0, 4.0, 10.0]);
+        let mut columns: Vec<Arc<dyn arrow_array::Array>> = vec![
+            Arc::new(StringArray::from(vec!["unified"; 2])),
+            Arc::new(UInt16Array::from(vec![0, 0])),
+            Arc::new(UInt64Array::from(vec![0, 1])),
+            Arc::new(StringArray::from(vec!["iter"; 2])),
+            Arc::new(Float64Array::from(vec![14.0, 14.0])),
+            Arc::new(f32_lists(&[times.clone(), times])),
+            Arc::new(f32_lists(&[Some(vec![0.0; 3]), Some(vec![0.0; 3])])),
+            Arc::new(f32_lists(&[
+                Some(vec![0.0, 0.0, 4.8e9]),
+                Some(vec![0.0, 0.0, 4.8e9]),
+            ])),
+        ];
+        if let Some(rows) = imbalance {
+            fields.push(list(super::ROUTING_IMBALANCE_COLUMN, true));
+            columns.push(Arc::new(f32_lists(&rows)));
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    async fn fold(
+        batch: RecordBatch,
+        lock_batch_size: bool,
+    ) -> (
+        WorkerFoldAccumulator,
+        HashMap<(u32, usize), LocationFold>,
+        Plans,
+    ) {
+        let (plans, bandwidth) = plans();
+        let ctx = SessionContext::new();
+        ctx.register_batch("cost_log", batch).unwrap();
+        let mut workers = vec![WorkerFoldAccumulator {
+            pool_tag: "unified".to_owned(),
+            worker_id: 0,
+            gpu_count: 2.0,
+            busy_ms: 28.0,
+            span_ms: 28.0,
+            sampled_busy_ms: 0.0,
+            sampled_rungs_ms: [0.0; super::FOLD_RUNGS],
+            sampled_routing_imbalance_ms: 0.0,
+        }];
+        let mut cells = HashMap::new();
+        accumulate_fold(
+            &ctx,
+            1,
+            bandwidth,
+            lock_batch_size,
+            &plans,
+            &HashMap::from([(("unified".to_owned(), 0), 0)]),
+            &mut workers,
+            &mut cells,
+        )
+        .await
+        .unwrap();
+        (workers.remove(0), cells, plans)
+    }
+
+    fn bandwidth() -> f64 {
+        plans().1
+    }
+
+    fn moe_location(plans: &Plans) -> u32 {
+        plans[&("unified".to_owned(), 0, "iter".to_owned())].location_id_by_slot[2]
+    }
+
+    #[tokio::test]
+    async fn routing_imbalance_leaves_balanced_and_reconciles_in_both_modes() {
+        for lock_batch_size in [true, false] {
+            // Iteration 0 reports none (null row), iteration 1 reports 3 ms.
+            let rows = [None, Some(vec![0.0, 0.0, 3.0])];
+            let (worker, cells, plans) = fold(cost_log(Some(rows)), lock_batch_size).await;
+            // R2: mean(2, 4) + 10, then mean(2, 4) + 7.
+            assert_eq!(worker.sampled_rungs_ms[0], 13.0 + 10.0);
+            // The observed fold is 26: the routing share is exactly 3.
+            assert_eq!(worker.sampled_routing_imbalance_ms, 3.0);
+            // Every lower rung starts from the balanced time; R5 is the MoE's
+            // ~1 ms of bytes plus the attention mean in both rows.
+            assert!(worker
+                .sampled_rungs_ms
+                .windows(2)
+                .all(|pair| pair[0] >= pair[1]));
+            let moe_hardware_ms = f64::from(4.8e9_f32) / bandwidth() / 1e6;
+            assert!((worker.sampled_rungs_ms[4] - 2.0 * (3.0 + moe_hardware_ms)).abs() < 1e-9);
+            // Per location: the MoE carries all of it, attention none.
+            let moe = moe_location(&plans);
+            let mut total = 0.0;
+            for ((location, _), cell) in &cells {
+                if *location == moe {
+                    assert_eq!(cell.routing_imbalance_ms, 3.0);
+                    assert_eq!(cell.rungs_ms[0], 17.0);
+                } else {
+                    assert_eq!(cell.routing_imbalance_ms, 0.0);
+                }
+                total += cell.rungs_ms[0];
+            }
+            assert_eq!(total, worker.sampled_rungs_ms[0]);
+        }
+    }
+
+    /// A log without the column, or with only null rows, folds exactly as
+    /// before: the routing imbalance is zero and every rung is unchanged.
+    #[tokio::test]
+    async fn runs_without_routing_imbalance_fold_identically() {
+        for lock_batch_size in [true, false] {
+            let (absent, _, _) = fold(cost_log(None), lock_batch_size).await;
+            let (null, _, _) = fold(cost_log(Some([None, None])), lock_batch_size).await;
+            assert_eq!(absent.sampled_rungs_ms, null.sampled_rungs_ms);
+            assert_eq!(absent.sampled_rungs_ms[0], 26.0);
+            assert_eq!(absent.sampled_routing_imbalance_ms, 0.0);
+            assert_eq!(null.sampled_routing_imbalance_ms, 0.0);
+        }
+    }
 }

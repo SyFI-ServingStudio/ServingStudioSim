@@ -33,11 +33,27 @@ pub(super) fn aggregate_kernel_rungs(
     kernel_rungs_by_location
 }
 
+/// Anchor each location's routing-imbalance share (observed minus balanced R2
+/// contribution, [`LocationFold::routing_imbalance_ms`]) like its rungs (GPU·ms).
+pub(super) fn aggregate_kernel_routing_imbalance(
+    sampled_rungs_by_location_worker: &HashMap<(u32, usize), LocationFold>,
+    worker_anchor_factors: &[f64],
+    num_locations: usize,
+) -> Vec<f64> {
+    let mut routing_imbalance_by_location = vec![0.0; num_locations];
+    for ((location_id, worker_index), cell) in sampled_rungs_by_location_worker {
+        routing_imbalance_by_location[*location_id as usize] +=
+            cell.routing_imbalance_ms * worker_anchor_factors[*worker_index];
+    }
+    routing_imbalance_by_location
+}
+
 /// Kernel-level bars: per location the Real (balanced) GPU·s split into batching /
 /// kernel-gap / power-gap / hw-gap / hw-optimal. Top-N by Real + an `other` roll-up.
 pub(super) fn kernel_levels_json(
     kernel_locations: &[KernelLocation],
     kernel_rungs_by_location: &[[f64; FOLD_RUNGS]],
+    routing_imbalance_by_location: &[f64],
 ) -> Vec<Value> {
     let mut location_indices: Vec<usize> = (0..kernel_locations.len())
         .filter(|&location_index| kernel_rungs_by_location[location_index][0] > 0.0)
@@ -47,6 +63,7 @@ pub(super) fn kernel_levels_json(
     });
     let mut kernel_entries = Vec::new();
     let mut other_rungs = [0.0f64; FOLD_RUNGS];
+    let mut other_routing_imbalance = 0.0;
     for (rank, &location_index) in location_indices.iter().enumerate() {
         if rank < TOP_KERNELS {
             let location = &kernel_locations[location_index];
@@ -55,15 +72,23 @@ pub(super) fn kernel_levels_json(
                 &location.kind,
                 location.is_communication,
                 &kernel_rungs_by_location[location_index],
+                routing_imbalance_by_location[location_index],
             ));
         } else {
             for rung_index in 0..FOLD_RUNGS {
                 other_rungs[rung_index] += kernel_rungs_by_location[location_index][rung_index];
             }
+            other_routing_imbalance += routing_imbalance_by_location[location_index];
         }
     }
     if other_rungs[0] > 0.0 {
-        kernel_entries.push(kernel_entry_json("other", "other", false, &other_rungs));
+        kernel_entries.push(kernel_entry_json(
+            "other",
+            "other",
+            false,
+            &other_rungs,
+            other_routing_imbalance,
+        ));
     }
     kernel_entries
 }
@@ -73,10 +98,11 @@ fn kernel_entry_json(
     kind: &str,
     is_communication: bool,
     kernel_rungs: &[f64; FOLD_RUNGS],
+    routing_imbalance_gpu_ms: f64,
 ) -> Value {
     // kernel_rungs = [R2 real, R3 per-config-best, R4a sustained, R4b achievable
     // peak, R5 hardware].
-    json!({
+    let mut entry = json!({
         "name": name,
         "kind": kind,
         "is_comm": is_communication,
@@ -88,7 +114,13 @@ fn kernel_entry_json(
             "hardware_gap": ms_to_s((kernel_rungs[3] - kernel_rungs[4]).max(0.0)),
             "hardware_optimal": ms_to_s(kernel_rungs[4].max(0.0)),
         },
-    })
+    });
+    if routing_imbalance_gpu_ms != 0.0 {
+        // Above `real` (the balanced R2): the location's share of the scope's
+        // `imbalance_routing`. Absent for a location that has none.
+        entry["routing_imbalance"] = json!(ms_to_s(routing_imbalance_gpu_ms));
+    }
+    entry
 }
 
 /// The worst-headroom kernels for the report (by batching GPU·s), a quick "where
