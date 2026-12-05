@@ -48,6 +48,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--gpu", default="NVIDIA B200")
     p.add_argument("--work", type=Path)
+    p.add_argument("--include-fa4", action="store_true")
     p.add_argument("--measured-db", type=Path)
     p.add_argument("--sim", default="target/release/simulator")
     p.add_argument("--csv", type=Path)
@@ -56,6 +57,15 @@ if __name__ == "__main__":
     if a.work:
         specs = [config(h, a.gpu) | q for h in (16, 128) for q in coords]
         units = [dict(kernel_kind=KIND, backend=b, gpu_name=a.gpu, specs=specs) for b in BACKENDS]
+        if a.include_fa4:
+            units.append(
+                dict(
+                    kernel_kind=KIND,
+                    backend="fa4_paged_prefill",
+                    gpu_name=a.gpu,
+                    specs=[s for s in specs if s["num_q_heads"] == 128],
+                )
+            )
         a.work.write_text(json.dumps(dict(schema_version=1, units=units)) + "\n")
     if a.measured_db and a.csv:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cache-fidelity-analyzer"))
@@ -66,7 +76,8 @@ if __name__ == "__main__":
             w = csv.writer(out, lineterminator="\n")
             w.writerow(["heads", "rows", "end_context", "true_best_us", "estimated_us", "ratio"])
             for h in (16, 128):
-                cfg = config(h, a.gpu) | dict(backends=BACKENDS, gpu_name=a.gpu)
+                backends = BACKENDS + (["fa4_paged_prefill"] if a.include_fa4 and h == 128 else [])
+                cfg = config(h, a.gpu) | dict(backends=backends, gpu_name=a.gpu)
                 predicted = cf.eval_kind(a.sim, KIND, cfg, coords)
                 for pt, prediction in zip(coords, predicted, strict=True):
                     r, c = pt["num_rows"], pt["context_len"]
@@ -75,7 +86,7 @@ if __name__ == "__main__":
                         "AND context_len=? AND num_q_heads=? AND rows_per_request=0 AND gpu_name=?",
                         (r, c, h, a.gpu),
                     ).fetchone()
-                    assert n == len(BACKENDS), (pt, h, n)
+                    assert n == len(backends), (pt, h, n)
                     w.writerow(
                         (
                             h,

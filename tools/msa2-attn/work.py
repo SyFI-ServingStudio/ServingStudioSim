@@ -14,7 +14,13 @@ if __name__ == "__main__":
     p.add_argument(
         "--backend",
         default="triton",
-        choices=["triton", "tilelang", "trtllm_selected_pages", "sm100_paged_umma"],
+        choices=[
+            "triton",
+            "tilelang",
+            "trtllm_selected_pages",
+            "sm100_paged_umma",
+            "fa4_paged_prefill",
+        ],
     )
     p.add_argument("--group", type=int, nargs="+", default=[0, 1, 9])
     p.add_argument("--heads", type=int, nargs="+", default=[16, 128])

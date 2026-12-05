@@ -74,6 +74,10 @@ def _profile(
             from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 
             launch = make_launch(args, block_size)
+        elif backend == "fa4_paged_prefill":
+            from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch
+
+            launch = make_launch(args, block_size)
         elif backend == "sm100_paged_umma":
             launch = make_umma_launch(args, block_size)
         elif backend == "trtllm_selected_pages":
@@ -152,3 +156,7 @@ def profile_cute_paged_decode(**kwargs):
 
 def profile_gluon_paged_tcgen05(**kwargs):
     return _profile("gluon_paged_tcgen05", **kwargs)
+
+
+def profile_fa4_paged_prefill(**kwargs):
+    return _profile("fa4_paged_prefill", **kwargs)

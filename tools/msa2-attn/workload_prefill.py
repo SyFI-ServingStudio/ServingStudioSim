@@ -22,6 +22,7 @@ p.add_argument("--heads", type=int, required=True)
 p.add_argument("--rows", type=int, nargs="+", default=[512, 2048, 8192])
 p.add_argument("--contexts", type=int, nargs="+", default=[65536, 131072, 262144, 458752])
 p.add_argument("--group", type=int, default=0)
+p.add_argument("--backends", nargs="+", default=["triton", "vendor", "native"])
 p.add_argument("--no-floor", action="store_true")
 o = p.parse_args()
 print(
@@ -46,11 +47,13 @@ for r, c in itertools.product(o.rows, o.contexts):
     reads = uni * 256 + q.numel() + sum(x.numel() * x.element_size() for x in [b, tab, req, pos])
     writes = out.numel() * 2
     print(f"BYTES,{r},{c},{h},{o.group},{valid},{uni},{reads},{writes}", flush=True)
-    for name, build in [
-        ("triton", triton_launch),
-        ("vendor", vendor),
-        ("native", make_umma_launch),
-    ]:
+    candidates = {"triton": triton_launch, "vendor": vendor, "native": make_umma_launch}
+    if "fa4" in o.backends:
+        from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch as fa4_launch
+
+        candidates["fa4"] = fa4_launch
+    for name in o.backends:
+        build = candidates[name]
         fn = build(args, 16)
         fn()
         check_output(out[idx], expect)
