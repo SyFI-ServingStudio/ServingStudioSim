@@ -40,7 +40,7 @@ different timelines and should not be hidden behind one giant FSM abstraction.
 | `chunked_prefill` | `KvCacheStore` with N partitions, optional host DRAM/SSD tiers per partition | `ChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
 | `speculative` | `KvCacheStore` with N partitions | `ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>` | `SpeculativeIterExecution` | `IterBatchWorker` |
 | `pd_prefill` | `KvCacheStore` with held-KV ledger | `PrefillHandoffAdmission<SessionStartOrder>` | `UnifiedIterExecution` | `IterBatchWorker` |
-| `pd_decode` | `KvCacheStore` less the reserved pull budget, no prefix tier | thin inline landed-request ingress | `UnifiedIterExecution` | `PullDecodeWorker` |
+| `pd_decode` | `KvCacheStore` less the reserved pull budget, optional decode-owner HBM retention | landed-request ingress plus local prefill/decode admission | `UnifiedIterExecution` | `PullDecodeWorker` |
 | `disagg_attn` | `KvCacheStore` | `FreshRequestSlotAdmission<SessionStartOrder>` | `AttentionLayerExecutionAdapter` | `SlotAttentionWorker` + private `AttentionSlotPipeline` |
 | `disagg_ffn` | none | none; L6 sends complete tasks | `FfnSectionExecutionAdapter` | `BufferedFfnWorker` |
 | `pipeline_chunked_prefill`, stage 0 | `KvCacheStore`, one partition, sized by the most constrained stage's `KvCacheLayout`, optional host DRAM/SSD tiers | `PipelinedChunkedPrefillAdmission<PendingOrder>` | `UnifiedIterExecution` | `PipelineHeadWorker` |
@@ -316,8 +316,12 @@ send comm group.
 - one serialized KV pull with a bounded landed/in-transit backlog;
 - one whole-iteration decode FSM.
 
-A request enters the decode partition only after its prompt KV lands. Pull
-completion acks the exact prefill worker that still holds the source capacity.
+A handed-off request enters the partition that received its KV after the pull
+lands. Completion acknowledges the prefill worker holding the source capacity.
+When `short_append_max_tokens` is set, D also retains session prefixes in spare
+HBM. Requests with at most that many uncached input tokens enter local prefill
+admission on D and skip the handoff. P can cap the total new rows it processes
+per step with `max_batch_tokens`; the final chunk completes the handoff.
 
 ### 3. Layer-slot attention: `workers/afd_attention/`
 

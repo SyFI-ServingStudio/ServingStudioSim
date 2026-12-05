@@ -1844,7 +1844,7 @@ mod tests {
         UnifiedArchInput {
             groups: vec![group],
             tokens_per_source_rank: Vec::new(),
-            back_pass: None,
+            ..Default::default()
         }
     }
 
@@ -1991,6 +1991,7 @@ mod tests {
         let mut empty = UnifiedArchInput {
             groups: vec![ArchGroupInput::default()],
             tokens_per_source_rank: Vec::new(),
+            cp_prefix_broadcast_tokens: Vec::new(),
             back_pass: Some(vec![vec![(1000, 128)]]),
         };
         assert!(model.check_input(&empty).is_ok());

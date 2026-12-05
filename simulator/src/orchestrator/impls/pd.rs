@@ -48,6 +48,7 @@ where
 {
     requests: SharedRequests,
     prefill_pool: SimpleDpPoolController<WP>,
+    short_append_max_tokens: Option<u32>,
     decode_pool: SimpleDpPoolController<WD>,
     /// Shared run-level GPU cluster — both the registry (workers `allocate`
     /// their own block into it at construction) and the transfer oracle (PD
@@ -93,6 +94,7 @@ where
         Self {
             requests,
             prefill_pool,
+            short_append_max_tokens: decode_factory.worker_config.short_append_max_tokens,
             decode_pool,
             cluster,
             prefill_events: Vec::new(),
@@ -112,8 +114,30 @@ where
 {
     fn on_arrival(&mut self, req: Request) {
         let rid = req.core.id;
+        let session = req.definition.session;
+        let fresh = req.definition.prompt_tokens;
         self.requests.borrow_mut().insert(req);
-        self.prefill_pool.admit(rid);
+        if let Some(threshold) = self.short_append_max_tokens {
+            let affinity = self.decode_pool.best_prefix(session);
+            let declared = session.declared_prefix_tokens();
+            let resident = match session {
+                crate::common::SessionInput::PinnedPrefix { .. } => declared,
+                _ => affinity.map_or(0, |(_, tokens)| tokens),
+            };
+            let uncached = u64::from(fresh) + u64::from(declared.saturating_sub(resident));
+            if uncached.max(1) <= u64::from(threshold) {
+                let msg = PdDecodeMsg::LocalPrefill(rid);
+                if let Some((worker, _)) = affinity {
+                    self.decode_pool.route_msg_to(worker, msg);
+                } else {
+                    self.decode_pool.admit_msg(msg);
+                }
+                return;
+            }
+            self.prefill_pool.admit_session(rid, session);
+        } else {
+            self.prefill_pool.admit(rid);
+        }
     }
 
     fn tick(&mut self, now: Time) -> Vec<OrchAction> {
@@ -206,7 +230,9 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    fn build_flow() -> (
+    fn build_flow(
+        short_append_max_tokens: Option<u32>,
+    ) -> (
         PdFlow<FakeModel, PdPrefillWorker<FakeModel>, FakeModel, PdDecodeWorker<FakeModel>>,
         SharedRequests,
     ) {
@@ -223,7 +249,10 @@ mod tests {
         let decode_factory = UnifiedWorkerFactory::new(
             Arc::new(FakeModel::for_ms(1.0)),
             Rc::clone(&store),
-            WorkerConfig::default(),
+            WorkerConfig {
+                short_append_max_tokens,
+                ..WorkerConfig::default()
+            },
             None,
             "test-gpu".to_string(),
             "decode",
@@ -252,8 +281,58 @@ mod tests {
     }
 
     #[test]
+    fn short_append_threshold_counts_only_kv_available_at_decode() {
+        // The cold request exceeds the threshold and lands at D via P. D
+        // retains the finished session. The next append is exactly at the
+        // threshold including one uncomputed prefix token.
+        let (mut flow, store) = build_flow(Some(4));
+        let session = |prefix| crate::common::SessionInput::Session {
+            session_id: 1,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: prefix,
+        };
+        let mut cold = text_request(RequestId(0), 2, 2, Time::ZERO);
+        cold.definition.session = session(30);
+        flow.on_arrival(cold);
+        let mut done = Vec::new();
+        for ms in 0..10 {
+            done.extend(flow.tick(Time::from_ms(ms as f64)));
+        }
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            store.borrow()[RequestId(0)]
+                .progress
+                .prefill_tokens_processed,
+            32
+        );
+        assert_eq!(
+            store.borrow()[RequestId(0)]
+                .telemetry
+                .prefix_cache_hit_tokens,
+            Some(0)
+        );
+        let available = flow.decode_pool.best_prefix(session(34)).unwrap().1;
+        assert_eq!(available, 33);
+        let mut short = text_request(RequestId(1), 3, 2, Time::from_ms(10.0));
+        short.definition.session = session(34);
+        flow.on_arrival(short);
+        let mut completions = 0;
+        for ms in 10..20 {
+            completions += flow.tick(Time::from_ms(ms as f64)).len();
+        }
+        assert_eq!(completions, 1);
+        let records = store.borrow();
+        let short = &records[RequestId(1)];
+        // P retains only its 32 prompt tokens. A 33-token hit proves D ran it.
+        assert_eq!(short.telemetry.prefix_cache_hit_tokens, Some(33));
+        assert_eq!(short.progress.prefill_tokens_processed, 4);
+        assert_eq!(short.progress.output_tokens_emitted, 2);
+        assert_eq!(short.telemetry.first_output_time, Some(Time::from_ms(11.0)));
+    }
+
+    #[test]
     fn request_prefills_then_decodes_to_completion() {
-        let (mut flow, store) = build_flow();
+        let (mut flow, store) = build_flow(None);
         flow.on_arrival(text_request(RequestId(0), 16, 3, Time::ZERO));
         let mut completed = Vec::new();
         for step in 0..500u64 {
@@ -274,7 +353,7 @@ mod tests {
 
     #[test]
     fn single_token_request_completes_at_prefill() {
-        let (mut flow, _store) = build_flow();
+        let (mut flow, _store) = build_flow(None);
         flow.on_arrival(text_request(RequestId(0), 16, 1, Time::ZERO));
         let mut completed = Vec::new();
         for step in 0..100u64 {
@@ -288,7 +367,7 @@ mod tests {
 
     #[test]
     fn cluster_aggregates_both_pools() {
-        let (flow, _store) = build_flow();
+        let (flow, _store) = build_flow(None);
         // 1 prefill worker + 1 decode worker, 1 gpu each → 2 gpus, dense 0..2 ids.
         let cluster = flow.cluster().borrow();
         assert_eq!(cluster.num_gpus(), 2);

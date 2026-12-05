@@ -50,6 +50,7 @@ from profiling.kernels import (
     engram_lookup,  # noqa: F401
     expand_swa_index,  # noqa: F401
     fa4_varlen_attention,  # noqa: F401
+    fixed_collective,  # noqa: F401
     flashinfer_attn_decode,  # noqa: F401
     flashinfer_attn_prefill,  # noqa: F401
     flashinfer_attn_rect,  # noqa: F401

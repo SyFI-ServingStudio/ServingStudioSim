@@ -76,7 +76,11 @@ def profile_p2p(
 ) -> CommMetrics:
     """Return a modeled inter-device p2p time (no real communication)."""
     del dtype, fabric, warmup, rep  # cache-key axes only; the model ignores them
-    gpu_name = _current_gpu_name()
+    return modeled_p2p_metrics(message_size_bytes, _current_gpu_name())
+
+
+def modeled_p2p_metrics(message_size_bytes: int, gpu_name: str | None) -> CommMetrics:
+    """Evaluate the existing NIC model for a named destination without touching CUDA."""
     time_ms = _compute_inter_device_p2p_time_ms(message_size_bytes, gpu_name)
 
     if time_ms <= 0.0:

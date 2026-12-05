@@ -396,9 +396,9 @@ impl CompressedBlockIndexerOp {
         &self.resolved
     }
 
-    pub fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+    pub(crate) fn compile_write(&self, b: &mut CostTreeBuilder) -> Vec<CostNode> {
         let name = &self.name;
-        let mut leaves = vec![
+        vec![
             leaf(b, name, "q_quant", &*self.q_quant),
             leaf(b, name, "k_compress", &*self.k_compress),
             // `compress_and_update_state_decode`: two launches.
@@ -407,10 +407,22 @@ impl CompressedBlockIndexerOp {
                 child: Box::new(leaf(b, name, "k_compress_decode", &*self.k_compress_decode)),
             },
             leaf(b, name, "k_store", &*self.k_store),
+        ]
+    }
+
+    pub(crate) fn compile_prefill_search(&self, b: &mut CostTreeBuilder) -> Vec<CostNode> {
+        let name = &self.name;
+        vec![
             leaf(b, name, "logits", &*self.logits),
             leaf(b, name, "block_max", &*self.block_max),
             leaf(b, name, "block_topk", &*self.block_topk),
-        ];
+        ]
+    }
+
+    pub fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+        let name = &self.name;
+        let mut leaves = self.compile_write(b);
+        leaves.extend(self.compile_prefill_search(b));
         if let Some(k) = &self.decode_metadata {
             leaves.push(leaf(b, name, "decode_metadata", &**k));
         }
@@ -424,7 +436,7 @@ impl CompressedBlockIndexerOp {
     }
 
     /// Fills the leaves in [`Self::compile`] order; a leaf with no rows is zero.
-    pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+    pub(crate) fn eval_write(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
         let r = &self.resolved;
         let pairs = &input.prefill_query_context_pairs;
         let prefill_rows: u32 = pairs.iter().map(|&(q, _)| q).sum();
@@ -452,7 +464,11 @@ impl CompressedBlockIndexerOp {
             tokens(stored_keys(input, r.compress_ratio)),
         );
 
-        let chunks: Vec<ChunkWork> = chunk_plan(pairs, r.chunk_rows)
+    }
+
+    pub(crate) fn eval_prefill_search(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        let r = &self.resolved;
+        let chunks: Vec<ChunkWork> = chunk_plan(&input.prefill_query_context_pairs, r.chunk_rows)
             .iter()
             .map(|pieces| ChunkWork::new(pieces, r.compress_ratio, 0))
             .collect();
@@ -487,6 +503,12 @@ impl CompressedBlockIndexerOp {
             |c| block_topk(c).into(),
         );
 
+    }
+
+    pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        self.eval_write(input, ev);
+        self.eval_prefill_search(input, ev);
+        let decode = decode_work(input, &self.resolved);
         let w = decode.unwrap_or(DecodeWork::EMPTY);
         let live = decode.is_some();
         let logits = DsaPagedMqaLogitsDecodeKernelInput {

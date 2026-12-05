@@ -5,10 +5,8 @@
 //! pulls the KV across the shared `GpuCluster` before decoding to completion.
 //!
 //! The KV transfer cost comes from the `p2p_inter` L1 kernel (per-link bandwidth
-//! profiled vs message size); `build_transfer_cost` wires it. Wired pairings are
-//! `llama3_dense_tp` → `llama3_dense_tp` and `llama3_dense_tp` →
-//! `llama3_dp_attn_tp_ffn`; other pairings bail until a concrete experiment
-//! needs them.
+//! profiled vs message size). Supported pairings include Llama TP/DP, Ergo,
+//! and context-parallel MiniMax-M4 prefill with request-owned decode.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,7 +95,7 @@ impl Deployment for PdDeployment {
 
         // Only the pairs actually exercised are wired (add a new arm when a new
         // pairing is needed). Each arm builds both pools' concrete models (own
-        // dims/TP) then assembles the flow. Today: tp→tp and tp→dp_attn.
+        // dims/TP) then assembles the flow.
         match (&pg.arch, &dg.arch) {
             (
                 IterArchSel::Llama3DenseTp { tp_size: ptp, .. },
@@ -219,11 +217,32 @@ impl Deployment for PdDeployment {
                     cost,
                 ))
             }
+            (
+                IterArchSel::MinimaxM4CpPrefillEpMoe { max_batch_tokens, .. },
+                IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { tp_size, dp_size, .. },
+            ) => {
+                ensure!(*tp_size >= 2 && *dp_size >= 1, "owner decode needs projection groups of at least two ranks");
+                let mut prefill_wc = prefill_wc;
+                let chunk = prefill_wc.max_batch_tokens.unwrap_or(*max_batch_tokens);
+                ensure!(chunk > 0 && chunk <= *max_batch_tokens,
+                    "PD prefill chunk budget {chunk} is outside CP's 1..={max_batch_tokens} node budget");
+                prefill_wc.max_batch_tokens = Some(chunk);
+                let p = {
+                    let _scope = bridge.with_backend_overrides("prefill", cfg.backends.get("prefill"));
+                    Arc::new(arch_build::minimax_m4_target(&pg.arch, &pg.gpu, MODEL_NAME, bridge)?)
+                };
+                let d = {
+                    let _scope = bridge.with_backend_overrides("decode", cfg.backends.get("decode"));
+                    Arc::new(arch_build::minimax_m4_target(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)
+                };
+                Ok(assemble_pd_flow(p, d, store, prefill_wc, decode_wc, log_dir,
+                    pg.gpu.clone(), dg.gpu.clone(), prefill_cfg, decode_cfg, cost))
+            }
             (p, d) => bail!(
                 "pd: unsupported prefill/decode arch pairing \
                  (got prefill={p:?}, decode={d:?}); wired pairs: \
                  dense_tp→dense_tp, dense_tp→dp_attn_tp_ffn, \
-                 ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe"
+                 ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe, minimax_m4_cp_prefill_ep_moe→minimax_m4_owner_attn_ep_moe_dspark"
             ),
         }
     }
@@ -324,6 +343,27 @@ fn worker_config(
         max_model_len,
         ..WorkerConfig::default()
     };
+    match worker {
+        IterWorkerSel::PdPrefill {
+            max_batch_tokens, ..
+        } => {
+            ensure!(
+                *max_batch_tokens != Some(0),
+                "PD prefill max_batch_tokens must be positive"
+            );
+            config.max_batch_tokens = *max_batch_tokens;
+        }
+        IterWorkerSel::PdDecode {
+            short_append_max_tokens,
+            ..
+        } => {
+            config.short_append_max_tokens = short_append_max_tokens.filter(|&limit| limit > 0);
+            if config.short_append_max_tokens.is_some() {
+                config.prefix_cache = Default::default();
+            }
+        }
+        _ => {}
+    }
     worker.kv_accounting().apply("pd", &mut config)?;
     Ok(config)
 }

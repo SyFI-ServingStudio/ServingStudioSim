@@ -1,0 +1,41 @@
+# Two NVLink nodes, one for CP prefill and one for request-owned target decode.
+# Each 50 GB target-only KV pool fits the g8 budget from the M4 weight estimate
+# (0.9 × 288 GB − 192.7 GB weights − 16 GB workspace).
+deployment: pd
+workload:
+  trace_files: [trace/diverse_100.csv]
+  input_file_format: text-generation-independent
+  arrival_mode: trace_timed
+  run_to_end: true
+io:
+  log_dir: logs/minimax_m4_b300_cp_prefill_owner_pd
+pools:
+  prefill:
+    groups:
+      - gpu: NVIDIA B300
+        replicas: 1
+        arch:
+          type: minimax_m4_cp_prefill_ep_moe
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          tp_size: 8
+          max_batch_tokens: 8192
+        worker:
+          type: pd_prefill
+          attn_gpu_memory_gb: 50
+          max_batch_tokens: 8192
+  decode:
+    groups:
+      - gpu: NVIDIA B300
+        replicas: 1
+        arch:
+          type: minimax_m4_owner_attn_ep_moe_dspark
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          tp_size: 8
+          dp_size: 1
+          draft_tokens: 0
+        worker:
+          type: pd_decode
+          attn_gpu_memory_gb: 50
+          short_append_max_tokens: 1024

@@ -196,6 +196,7 @@ impl RequestLedger {
         units: u64,
         kv_tokens: u64,
     ) {
+        self.forget_chunked_prefill(request);
         self.placement.remove(&request);
         if let Some((previous_partition, previous_units, _)) =
             self.held.insert(request, (partition, units, kv_tokens))

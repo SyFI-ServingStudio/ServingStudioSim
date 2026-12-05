@@ -48,6 +48,10 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
 use crate::arch::kv_layout::{
     ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
+mod target;
+pub use target::MinimaxM4TargetModel;
+use crate::worklet::minimax_m4_attn_cp_tp::{collective, MinimaxM4AttnCpTpWorklet, CP_RANKS};
+use crate::timing::kernels::{FixedCollectiveKernel, FixedCollectiveKernelInput, FixedCollectiveOp};
 use crate::common::Fabric;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -340,6 +344,7 @@ pub struct MinimaxM4Parallel {
     /// Request-owned attention (each rank its own requests, KV and indexer)
     /// with W_q / W_o sharded over the `tp_size` projection group.
     pub owner_attention: bool,
+    pub cp_prefill: bool,
     pub draft_nccl_all_reduce: bool,
     pub backends: MinimaxM4Backends,
 }
@@ -373,7 +378,7 @@ impl MinimaxM4Parallel {
     /// Attention DP groups the scheduler fills: one per rank under owner
     /// attention, else one per TP group.
     pub fn attn_owner_groups(&self) -> u16 {
-        if self.owner_attention {
+        if self.cp_prefill { 1 } else if self.owner_attention {
             self.ep_size()
         } else {
             self.dp_size
@@ -382,7 +387,7 @@ impl MinimaxM4Parallel {
 
     /// Ranks one request's attention state is placed on.
     pub fn attn_shards(&self) -> u16 {
-        if self.owner_attention {
+        if self.cp_prefill { CP_RANKS as u16 } else if self.owner_attention {
             1
         } else {
             self.tp_size
@@ -540,6 +545,7 @@ fn row_all_gather(b: &MinimaxM4Backends, gpu: &str, tp: u32, h: u32, max_total: 
         dtype: DType::Bf16,
         fabric: Fabric::Nvlink.as_str().to_string(),
         max_total_tokens: max_total,
+        extra_total_tokens: Vec::new(),
     }
 }
 
@@ -552,6 +558,8 @@ pub struct MinimaxM4Model {
     num_dense_layers: u32,
     num_moe_layers: u32,
     num_aux_layers: u32,
+    prefix_broadcast: Option<Op<FixedCollectiveKernel>>,
+    index_compress_ratio: u32,
     embed_lookup: Op<ElementwiseKernel>,
     embed_rs: Option<Op<MoeEpReduceScatterKernel>>,
     layer0_attn: AttnSublayer,
@@ -577,6 +585,7 @@ pub struct MinimaxM4Model {
 /// The attention sublayer of a layer: TP heads (TP / DP arch) or owner
 /// attention with TP projections (owner arch).
 enum AttnSublayer {
+    Cp(MinimaxM4AttnCpTpWorklet),
     Tp(MinimaxM4AttnTpWorklet),
     Owner(MinimaxM4AttnOwnerTpWorklet),
 }
@@ -586,9 +595,12 @@ impl AttnSublayer {
         name: String,
         cfg: &MinimaxM4AttnTpWorkletConfig,
         owner: bool,
+        cp: bool,
         bridge: &PerfApiBridge,
     ) -> std::result::Result<Self, BuildError> {
-        Ok(if owner {
+        Ok(if cp {
+            Self::Cp(MinimaxM4AttnCpTpWorklet::build(name, cfg, bridge)?)
+        } else if owner {
             Self::Owner(MinimaxM4AttnOwnerTpWorklet::build(
                 name,
                 MinimaxM4AttnOwnerTpWorklet::resolve_config(cfg),
@@ -605,6 +617,7 @@ impl AttnSublayer {
 
     fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
         match self {
+            Self::Cp(_) => unreachable!("CP compiles across all ranks"),
             Self::Tp(w) => w.compile(b),
             Self::Owner(w) => w.compile(b),
         }
@@ -612,6 +625,7 @@ impl AttnSublayer {
 
     fn eval(&self, g: &GroupStep, ev: &mut Evaluator) {
         match self {
+            Self::Cp(_) => unreachable!("CP evaluates across all ranks"),
             Self::Tp(w) => w.eval(
                 &MinimaxM4AttnTpWorkletInput {
                     num_tokens: g.num_tokens,
@@ -650,6 +664,8 @@ struct GroupStep {
 
 #[derive(Clone, Debug)]
 struct MultiStep {
+    cp_ranks: Vec<OwnerAttnInput>,
+    broadcast_prefixes: Vec<u32>,
     groups: Vec<GroupStep>,
     /// Tokens on the busiest EP rank: `cdiv(max_g padded rows, tp)`.
     ep_rank_tokens: u32,
@@ -697,7 +713,15 @@ pub fn build(
     let g = g.as_str();
     let b = parallel.backends.clone();
     let h = model.hidden_size;
-    let max_total = parallel.max_step_rows().div_ceil(tp) * tp;
+    let group_budget = if parallel.cp_prefill {
+        parallel.max_step_rows().div_ceil(dp)
+    } else {
+        parallel.max_step_rows()
+    };
+    let max_total = group_budget.div_ceil(tp) * tp;
+    // A full CP chunk exchanges a balanced group total, even when that total
+    // falls between the standard ragged-collective sweep points.
+    let cp_totals: Vec<u32> = parallel.cp_prefill.then_some(max_total).into_iter().collect();
     let decode_q_len = parallel.draft_tokens + 1;
 
     // Prologue: BF16 vocab-parallel embedding, then its partial sums
@@ -716,7 +740,7 @@ pub fn build(
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: max_total,
-                extra_total_tokens: Vec::new(),
+                extra_total_tokens: cp_totals.clone(),
             },
             MoeEpReduceScatterKernel::build,
             bridge,
@@ -771,28 +795,36 @@ pub fn build(
             ..attn_cfg.clone()
         },
         owner,
+        parallel.cp_prefill,
         bridge,
     )?;
-    let dense_attn = AttnSublayer::build(format!("{name}.dense_layers.attn"), &attn_cfg, owner, bridge)?;
+    let dense_attn = AttnSublayer::build(format!("{name}.dense_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
+    let mut dense_config = MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
+        gpu_name: g.to_string(),
+        tp_size: tp,
+        hidden_size: h,
+        intermediate_size: model.intermediate_size,
+        max_total_tokens: max_total,
+        fused_ag_min_rows: parallel.fused_ag_min_rows,
+        fused_rs_min_rows: parallel.fused_rs_min_rows,
+        gemm_backends: b.fp8_gemm.clone(),
+        fused_ag_backends: b.fused_ag_gemm.clone(),
+        fused_rs_backends: b.cute_gemm_rs.clone(),
+        act_backends: b.act.clone(),
+        sp_collective_backends: b.sp_collective.clone(),
+    });
+    if let Some(ag) = &mut dense_config.ag {
+        ag.extra_total_tokens = cp_totals.clone();
+    }
+    if let Some(rs) = &mut dense_config.rs {
+        rs.extra_total_tokens = cp_totals.clone();
+    }
     let dense_mlp = MinimaxM4DenseMlpTpWorklet::build(
         format!("{name}.dense_layers.mlp"),
-        MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
-            gpu_name: g.to_string(),
-            tp_size: tp,
-            hidden_size: h,
-            intermediate_size: model.intermediate_size,
-            max_total_tokens: max_total,
-            fused_ag_min_rows: parallel.fused_ag_min_rows,
-            fused_rs_min_rows: parallel.fused_rs_min_rows,
-            gemm_backends: b.fp8_gemm.clone(),
-            fused_ag_backends: b.fused_ag_gemm.clone(),
-            fused_rs_backends: b.cute_gemm_rs.clone(),
-            act_backends: b.act.clone(),
-            sp_collective_backends: b.sp_collective.clone(),
-        }),
+        dense_config,
         bridge,
     )?;
-    let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, bridge)?;
+    let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
     let moe_mega = (parallel.moe_path == MoePath::MegaMoe)
         .then(|| {
             MinimaxM4MegaMoeEpWorklet::build(
@@ -876,7 +908,9 @@ pub fn build(
         bridge,
     )?;
     let final_ag = if has_tp {
-        Some(atomic(&epi, "final_ag", row_all_gather(&b, g, tp, h, max_total), RowAllGatherKernel::build, bridge)?)
+        let mut config = row_all_gather(&b, g, tp, h, max_total);
+        config.extra_total_tokens = cp_totals;
+        Some(atomic(&epi, "final_ag", config, RowAllGatherKernel::build, bridge)?)
     } else {
         None
     };
@@ -937,7 +971,11 @@ pub fn build(
     if draft.is_none() {
         kv_layout.parts.retain(|part| part.model != ModelRole::Draft);
     }
+    let prefix_broadcast = parallel.cp_prefill.then(|| atomic(&name, "prefix_broadcast",
+        collective(g, CP_RANKS, FixedCollectiveOp::Broadcast), FixedCollectiveKernel::build, bridge)).transpose()?;
     let mut out = MinimaxM4Model {
+        prefix_broadcast,
+        index_compress_ratio: model.index_compress_ratio,
         name,
         parallel,
         num_dense_layers: model.num_dense_layers(),
@@ -1025,8 +1063,23 @@ impl MinimaxM4Model {
         }
     }
 
+    fn compile_attn(&self, attn: &AttnSublayer, b: &mut CostTreeBuilder) -> CostNode {
+        match attn {
+            AttnSublayer::Cp(w) => w.compile(b),
+            _ => self.dp_max(b, |b| attn.compile(b)),
+        }
+    }
+
+    fn eval_attn(&self, attn: &AttnSublayer, step: &MultiStep, ev: &mut Evaluator) {
+        match attn {
+            AttnSublayer::Cp(w) => w.eval(&step.cp_ranks, ev),
+            _ => { for g in &step.groups { attn.eval(g, ev); } }
+        }
+    }
+
     pub fn cost_tree(&self) -> CostTree {
         let mut b = CostTreeBuilder::new();
+        let broadcast = self.prefix_broadcast.as_ref().map(|op| op.compile(&mut b));
         let prologue = self.dp_max(&mut b, |b| {
             let mut ch = vec![self.embed_lookup.compile(b)];
             if let Some(rs) = &self.embed_rs {
@@ -1040,7 +1093,7 @@ impl MinimaxM4Model {
         let layer_0 = CostNode::Labeled {
             label: "layer_0 [MSA2 + paged-logits schedule + SwiGLU FP8]".to_string(),
             child: Box::new(CostNode::Sum(vec![
-                self.dp_max(&mut b, |b| self.layer0_attn.compile(b)),
+                self.compile_attn(&self.layer0_attn, &mut b),
                 self.dp_max(&mut b, |b| self.dense_mlp.compile(b)),
             ])),
         };
@@ -1049,7 +1102,7 @@ impl MinimaxM4Model {
             child: Box::new(CostNode::Scale {
                 n: self.num_dense_layers - 1,
                 child: Box::new(CostNode::Sum(vec![
-                    self.dp_max(&mut b, |b| self.dense_attn.compile(b)),
+                    self.compile_attn(&self.dense_attn, &mut b),
                     self.dp_max(&mut b, |b| self.dense_mlp.compile(b)),
                 ])),
             }),
@@ -1063,7 +1116,7 @@ impl MinimaxM4Model {
             child: Box::new(CostNode::Scale {
                 n: self.num_moe_layers,
                 child: Box::new(CostNode::Sum(vec![
-                    self.dp_max(&mut b, |b| self.moe_attn.compile(b)),
+                    self.compile_attn(&self.moe_attn, &mut b),
                     match (&self.moe_mega, &self.moe_ag) {
                         (Some(m), _) => m.compile(&mut b),
                         (None, Some(a)) => a.compile(&mut b),
@@ -1072,7 +1125,8 @@ impl MinimaxM4Model {
                 ])),
             }),
         };
-        let mut top = vec![prologue, layer_0, dense_layers, moe_layers];
+        let mut top: Vec<_> = broadcast.into_iter().collect();
+        top.extend([prologue, layer_0, dense_layers, moe_layers]);
         if let Some(aux) = &self.aux_gather {
             top.push(self.dp_max(&mut b, |b| CostNode::Labeled {
                 label: format!("aux_gather [x{} DSpark target layers]", self.num_aux_layers),
@@ -1209,6 +1263,7 @@ impl MinimaxM4Model {
             let groups = groups.chunks(tp as usize).map(merge_owner_steps).collect();
             debug_assert_eq!(dp, expected / tp as usize);
             return Ok(MultiStep {
+                cp_ranks: Vec::new(), broadcast_prefixes: Vec::new(),
                 groups,
                 ep_rank_tokens,
                 ep_per_rank_tokens,
@@ -1220,6 +1275,7 @@ impl MinimaxM4Model {
             .flat_map(|g| std::iter::repeat(g.shard_tokens).take(tp as usize))
             .collect();
         Ok(MultiStep {
+            cp_ranks: Vec::new(), broadcast_prefixes: Vec::new(),
             groups,
             ep_rank_tokens: ep_pad.div_ceil(tp),
             ep_per_rank_tokens,
@@ -1227,6 +1283,17 @@ impl MinimaxM4Model {
     }
 
     fn eval_step(&self, step: MultiStep, ev: &mut Evaluator) {
+        if let Some(op) = &self.prefix_broadcast {
+            let mut total = LeafMetrics::ZERO;
+            let mut bytes = 0;
+            for &tokens in &step.broadcast_prefixes {
+                let bytes_per_peer = self.kv_cache_layout.parts.iter()
+                    .map(|p| p.one_copy_bytes_at(u64::from(tokens))).sum();
+                total.add_fanin(op.kernel.eval(&FixedCollectiveKernelInput { bytes_per_peer }));
+                bytes += bytes_per_peer;
+            }
+            ev.push(total, || FixedCollectiveKernelInput { bytes_per_peer: bytes }.into());
+        }
         let tp = u32::from(self.parallel.tp_size);
         let sp_coll = |g: &GroupStep| MoeEpCollectiveKernelInput {
             per_rank_tokens: g.per_rank_rows.clone(),
@@ -1247,16 +1314,12 @@ impl MinimaxM4Model {
             })
             .collect();
         for attn in [&self.layer0_attn, &self.dense_attn] {
-            for g in &step.groups {
-                attn.eval(g, ev);
-            }
+            self.eval_attn(attn, &step, ev);
             for m in &mlp_inputs {
                 self.dense_mlp.eval(m, ev);
             }
         }
-        for g in &step.groups {
-            self.moe_attn.eval(g, ev);
-        }
+        self.eval_attn(&self.moe_attn, &step, ev);
         if let Some(m) = &self.moe_mega {
             m.eval(
                 &MinimaxM4MegaMoeEpWorkletInput {
@@ -1427,6 +1490,7 @@ mod tests {
             fused_rs_min_rows: u32::MAX,
             moe_path: MoePath::AgRs,
             owner_attention: false,
+            cp_prefill: false,
             draft_nccl_all_reduce: false,
             backends: MinimaxM4Backends::default(),
         }
@@ -1454,6 +1518,70 @@ mod tests {
             owner_attention: true,
             ..parallel(g, 8 / g)
         })
+    }
+
+    #[test]
+    fn cp_prefill_costs_row_owners_replication_and_projection_exchanges() {
+        use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+        for width in [1, 2, 4, 8] {
+            let model = MinimaxM4TargetModel(build_with(MinimaxM4Parallel {
+                draft_tokens: 0, cp_prefill: true,
+                ..parallel(width, 8 / width)
+            }));
+            assert_eq!(model.num_attn_dp_groups(), 1);
+            assert_eq!(model.num_attn_shards(), 8);
+            let layout = model.kv_cache_layout();
+            assert_eq!(layout.parts.len(), 2);
+            layout.check_placement(8).unwrap();
+            let mut batch = UnifiedArchInput {
+                groups: vec![ArchGroupInput {
+                    prefill_chunk_pairs: vec![(65_536, 8192)], batch_tokens: 8192,
+                    prefill_tokens: 8192, ..Default::default()
+                }],
+                cp_prefix_broadcast_tokens: vec![65_536],
+                ..Default::default()
+            };
+            let manifest = model.cost_log_manifest();
+            for first in [true, false] {
+                if !first { batch.cp_prefix_broadcast_tokens.clear(); }
+                let mut inputs = Vec::new();
+                model.eval_iter_with_inputs(&batch, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+                assert_eq!(inputs.len(), manifest.slots.len());
+                let packed = |suffix: &str| -> Vec<u64> {
+                    manifest.slots.iter().zip(&inputs).filter(|(s,_)| s.name.ends_with(suffix))
+                        .map(|(_,i)| match i {
+                            SlotInput::FixedCollective(args) => args.bytes_per_peer,
+                            _ => panic!("wrong CP collective input"),
+                        }).collect()
+                };
+                assert_eq!(packed(".prefix_broadcast"), [if first { 65_536 * 18_564 } else { 0 }]);
+                assert_eq!(packed(".new_kv_all_gather"), [1024 * 273; 3]);
+                for (leg, dim) in [(".q_to_rows", 256), (".o_to_heads", 192)] {
+                    let calls = if width == 1 { 0 } else { 3 * 8 / width };
+                    assert_eq!(packed(leg), vec![1024 * (128 / u64::from(width)) * dim; calls.into()]);
+                }
+                let mut ranges: Vec<_> = manifest.slots.iter().zip(&inputs)
+                    .filter(|(s, _)| s.name.ends_with("layer_0.attn.attn_prefill"))
+                    .map(|(s,i)| {
+                        assert_eq!(s.kernel_config["num_q_heads"]["value"], 128);
+                        match i {
+                            SlotInput::SparseSharedKvMqaAttention(x) => (x.context_len, x.num_rows),
+                            _ => panic!("wrong CP attention input"),
+                        }
+                    }).collect();
+                ranges.sort();
+                assert_eq!(ranges, (1..=8).map(|i| (65_536 + i*1024, 1024)).collect::<Vec<_>>());
+            }
+
+            batch.groups[0].prefill_chunk_pairs = vec![(7, 17), (8, 1), (123, 3)];
+            batch.groups[0].prefill_tokens = 21;
+            batch.groups[0].batch_tokens = 21;
+            let mut inputs = Vec::new();
+            model.eval_iter_with_inputs(&batch, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+            assert_eq!(inputs.len(), manifest.slots.len());
+            batch.cp_prefix_broadcast_tokens.push(99);
+            assert!(model.check_input(&batch).is_err());
+        }
     }
 
     #[test]

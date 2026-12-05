@@ -37,6 +37,7 @@ use crate::timing::kernels::{
     MoeFusedTopkKernelInput, MoeSumKernelInput, MoeTopkSoftplusSqrtKernelInput,
     Mxfp4MarlinMoeGemmKernelInput, Nvfp4FusedMoeKernelInput, Nvfp4QuantKernelInput,
     SparseMlaShardQKernelInput,
+    FixedCollectiveKernelInput,
     P2pInterKernelInput, P2pIntraKernelInput, PackedKvCacheGatherKernelInput,
     QKvRmsNormKernelInput, QnormRopeKvInsertKernelInput, RelBiasAttentionKernelInput,
     ResidualRmsNormKernelInput, RmsNormKernelInput, RsSconvAgResidualRmsNormKernelInput,
@@ -342,6 +343,7 @@ log_inputs! {
     FusedAgGemm => FusedAgGemmKernelInput,
     RsSconvAgResidualRmsNorm => RsSconvAgResidualRmsNormKernelInput,
     SandwichGatedResidualRmsNorm => SandwichGatedResidualRmsNormKernelInput,
+    FixedCollective => FixedCollectiveKernelInput,
     P2pIntra    => P2pIntraKernelInput,
     P2pInter    => P2pInterKernelInput,
 }

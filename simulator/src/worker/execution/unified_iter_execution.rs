@@ -31,6 +31,8 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         out: &mut UnifiedArchInput,
     ) {
         let num_partitions = kv_store.num_partitions();
+        out.cp_prefix_broadcast_tokens.clear();
+        let broadcast = self.model.broadcasts_prefill_prefix();
         out.groups
             .resize_with(num_partitions, ArchGroupInput::default);
         out.groups.truncate(num_partitions);
@@ -41,6 +43,12 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
             kv_store.visit_prefill_admits(partition, |request| {
                 let resolved_prefill = kv_store.resolved_prefill_context(request);
                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
+                if broadcast
+                    && prefix_tokens > 0
+                    && prefix_tokens == resolved_prefill.resident_prefix_tokens()
+                {
+                    out.cp_prefix_broadcast_tokens.push(prefix_tokens);
+                }
                 group
                     .prefill_chunk_pairs
                     .push((prefix_tokens, chunk_tokens));

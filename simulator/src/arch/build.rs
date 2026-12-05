@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
@@ -3262,6 +3262,9 @@ pub fn build_iter_model(
         sel @ IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
             Box::new(ergo_vllm_mxfp4_tp_attn_ep_moe(sel, gpu, name, bridge)?)
         }
+        IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => {
+            Box::new(minimax_m4_target(sel, gpu, name, bridge)?)
+        }
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
@@ -5418,6 +5421,12 @@ pub fn minimax_m4_ep_moe_dspark(
                 draft_tokens,
                 ..
             } => (model, draft_config, *tp_size, *dp_size, max_model_len, max_batch_tokens, draft_tokens),
+            IterArchSel::MinimaxM4CpPrefillEpMoe {
+                model, tp_size, max_model_len, max_batch_tokens, ..
+            } => {
+                ensure!(matches!(tp_size, 1 | 2 | 4 | 8), "CP projection width must be 1, 2, 4 or 8");
+                (model, &None, *tp_size, 8 / tp_size, max_model_len, max_batch_tokens, &0)
+            }
             _ => bail!("{sel:?} is not a MiniMax-M4 arch"),
         };
     let owner_attention = matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. });
@@ -5429,32 +5438,20 @@ pub fn minimax_m4_ep_moe_dspark(
         } => (fused_ag_min_rows, fused_rs_min_rows),
         _ => (&u32::MAX, &u32::MAX),
     };
-    let (IterArchSel::MinimaxM4TpAttnEpMoeDspark {
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        cudagraph_capture_sizes,
-        moe_path,
-        ..
-    }
-    | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        cudagraph_capture_sizes,
-        moe_path,
-        ..
-    }
-    | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
-        routing,
-        routing_seed,
-        expert_popularity_file,
-        cudagraph_capture_sizes,
-        moe_path,
-        ..
-    }) = sel
-    else {
-        unreachable!("matched above")
+    let (routing, routing_seed, expert_popularity_file, moe_path) = match sel {
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { routing, routing_seed, expert_popularity_file, moe_path, .. }
+        | IterArchSel::MinimaxM4CpPrefillEpMoe { routing, routing_seed, expert_popularity_file, moe_path, .. } =>
+            (routing, routing_seed, expert_popularity_file, moe_path),
+        _ => unreachable!("matched above"),
+    };
+    let cudagraph_capture_sizes = match sel {
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark { cudagraph_capture_sizes, .. }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { cudagraph_capture_sizes, .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { cudagraph_capture_sizes, .. } =>
+            cudagraph_capture_sizes.clone(),
+        _ => Vec::new(),
     };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
         bail!("MiniMax-M4 rejects num_layers/sim_num_layers overrides: the dense/MoE schedule is fixed");
@@ -5484,7 +5481,7 @@ pub fn minimax_m4_ep_moe_dspark(
         gpu_name: gpu.to_string(),
         max_model_len: *max_model_len,
         max_batch_tokens: *max_batch_tokens,
-        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        cudagraph_capture_sizes,
         draft_tokens: *draft_tokens,
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
@@ -5492,10 +5489,22 @@ pub fn minimax_m4_ep_moe_dspark(
         draft_nccl_all_reduce: matches!(sel, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
             draft_nccl_all_reduce: true, ..
         }),
+        cp_prefill: matches!(sel, IterArchSel::MinimaxM4CpPrefillEpMoe { .. }),
         owner_attention,
         backends: Default::default(),
     };
     m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
         "building MiniMax-M4 TP/DP-attention + EP-MegaMoE + DSpark (often a missing profile.db row)",
     )
+}
+
+
+/// Ordinary PD workers generate one target token per decode step.
+pub fn minimax_m4_target(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge)
+    -> Result<crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel> {
+    ensure!(matches!(sel, IterArchSel::MinimaxM4CpPrefillEpMoe { .. } |
+        IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }),
+        "MiniMax-M4 PD requires CP prefill or target-only owner decode (draft_tokens=0)");
+    Ok(crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel(
+        minimax_m4_ep_moe_dspark(sel, gpu, name, bridge)?))
 }

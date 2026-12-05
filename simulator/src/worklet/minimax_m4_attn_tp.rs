@@ -247,6 +247,7 @@ impl MinimaxM4AttnTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
+                extra_total_tokens: Vec::new(),
             }),
             // q heads of this rank, the one shared KV vector and the indexer's
             // W_IQ (16 x 128) + W_IK (128), the last three replicated.
@@ -573,6 +574,14 @@ pub(crate) fn eval_sparse_attention(
         };
         push(attn_decode, i, false, ev);
     }
+    eval_sparse_prefill(attn_prefill, prefill_chunks, ev);
+}
+
+pub(crate) fn eval_sparse_prefill(
+    attn_prefill: &Op<SparseSharedKvMqaAttentionKernel>,
+    prefill_chunks: &[(u32, u32)],
+    ev: &mut Evaluator,
+) {
     let mut acc = LeafMetrics::ZERO;
     let (mut rows, mut ctx) = (0u32, 0u32);
     for &(prefix, append) in prefill_chunks {

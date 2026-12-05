@@ -941,6 +941,7 @@ impl Deployment for UnifiedDeployment {
                     build_speculative_worker,
                 ))
             }
+            IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => bail!("use the CP prefill architecture in the PD prefill pool"),
             IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
@@ -1696,6 +1697,7 @@ mod tests {
         assert!(error.contains("Barebone"));
 
         let pd_prefill = IterWorkerSel::PdPrefill {
+            max_batch_tokens: None,
             attn_gpu_memory_gb: 80.0,
             gpu_time_multiplier: 1.0,
             prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,

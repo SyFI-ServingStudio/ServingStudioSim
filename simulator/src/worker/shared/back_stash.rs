@@ -71,6 +71,7 @@ pub fn model_probe<M: IterwiseUnifiedModel>(model: Arc<M>, groups: usize) -> Bac
         let input = UnifiedArchInput {
             groups: vec![ArchGroupInput::default(); groups],
             tokens_per_source_rank: Vec::new(),
+            cp_prefix_broadcast_tokens: Vec::new(),
             back_pass: Some(back.to_vec()),
         };
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());

@@ -4,7 +4,7 @@
 //! token/KV gates and prefill/decode/done transitions. Candidate facts are frozen
 //! once at enqueue, so batch formation never re-reads the request store.
 
-use crate::common::{RequestId, SessionInput, Time, UnifiedStage};
+use crate::common::{PdStage, RequestId, SessionInput, Time, UnifiedStage};
 use crate::worker::admission::{
     prefill_fits_budget, AdmissionCandidate, EnqueueSequence, IterAdmission, LoadBalance,
     PendingOrderPolicy,
@@ -32,6 +32,27 @@ struct PartitionTokenUsage {
     admitted_prefill_tokens: u32,
 }
 
+/// Stage codes are interpreted using the deployment's vocabulary.
+#[derive(Clone, Copy)]
+enum StageVocabulary {
+    Unified,
+    Pd,
+}
+
+impl StageVocabulary {
+    fn code(self, stage: UnifiedStage) -> u16 {
+        if matches!(self, Self::Unified) {
+            return stage as u16;
+        }
+        (match stage {
+            UnifiedStage::Pending => PdStage::PendingPrefill,
+            UnifiedStage::Prefill => PdStage::Prefill,
+            UnifiedStage::Decode => PdStage::Decode,
+            UnifiedStage::Done => PdStage::Done,
+        }) as u16
+    }
+}
+
 pub struct LocalPrefillDecodeAdmission<P: PendingOrderPolicy> {
     policy: P,
     policy_context: P::Context,
@@ -39,6 +60,7 @@ pub struct LocalPrefillDecodeAdmission<P: PendingOrderPolicy> {
     per_partition_token_budget: u32,
     balance: LoadBalance,
     partition_token_usage: Vec<PartitionTokenUsage>,
+    stages: StageVocabulary,
 }
 
 impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
@@ -55,7 +77,13 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
             per_partition_token_budget: max_batch_tokens.unwrap_or(u32::MAX),
             balance,
             partition_token_usage: Vec::new(),
+            stages: StageVocabulary::Unified,
         }
+    }
+
+    pub(crate) fn with_pd_stages(mut self) -> Self {
+        self.stages = StageVocabulary::Pd;
+        self
     }
 
     pub(crate) fn accept_message(
@@ -77,7 +105,11 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
             let session_input = record.request.definition.session;
             let arrival_time = record.request.core.arrival_time;
             let conversation_start_time = session_input.session_start_or(arrival_time);
-            context.stamp_stage(record, arrival_time, UnifiedStage::Pending as u16);
+            context.stamp_stage(
+                record,
+                arrival_time,
+                self.stages.code(UnifiedStage::Pending),
+            );
             (
                 fresh_prompt_tokens,
                 remaining_output_tokens,
@@ -180,7 +212,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
     /// Retained session KV is a hard worker-local affinity. Round-robin is
     /// consulted only for a cold or evicted session, so a blocked cache owner
     /// waits instead of creating another copy on a different partition.
-    fn choose_prefill_partition<K: PrefixKv>(
+    pub(crate) fn choose_prefill_partition<K: PrefixKv>(
         &mut self,
         kv_store: &K,
         session_input: SessionInput,
@@ -213,7 +245,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
         let record = &mut store[candidate.request_id];
         record
             .record_prefix_cache_hit_tokens(reservation.resolved_prefill.resident_prefix_tokens());
-        context.stamp_stage(record, now, UnifiedStage::Prefill as u16);
+        context.stamp_stage(record, now, self.stages.code(UnifiedStage::Prefill));
     }
 
     fn pop_selected(&mut self, candidate: AdmissionCandidate) {
@@ -225,11 +257,11 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
         );
     }
 
-    pub(crate) fn complete_iteration(
+    pub(crate) fn complete_iteration<E: From<WorkerEventCommon>>(
         &mut self,
         kv_store: &mut (impl IterWorkerKv + PrefixKv),
         context: &WorkerContext,
-        events: &mut Vec<WorkerEventCommon>,
+        events: &mut Vec<E>,
         now: Time,
     ) {
         for partition in 0..kv_store.num_partitions() as u16 {
@@ -241,7 +273,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
                     let record = &mut store[request];
                     record.record_token(now, context.log_tokens());
                     if record.is_complete() {
-                        context.stamp_stage(record, now, UnifiedStage::Done as u16);
+                        context.stamp_stage(record, now, self.stages.code(UnifiedStage::Done));
                         completed.push(request);
                     }
                 });
@@ -258,7 +290,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
                         kv_store.prefill_tokens_to_compute(request);
                     record.record_first_token(now, context.log_tokens());
                     if record.is_complete() {
-                        context.stamp_stage(record, now, UnifiedStage::Done as u16);
+                        context.stamp_stage(record, now, self.stages.code(UnifiedStage::Done));
                         completed.push(request);
                     } else {
                         let post_prefill_context_tokens =
@@ -268,7 +300,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
                             .definition
                             .target_output_tokens
                             .saturating_sub(record.progress.output_tokens_emitted);
-                        context.stamp_stage(record, now, UnifiedStage::Decode as u16);
+                        context.stamp_stage(record, now, self.stages.code(UnifiedStage::Decode));
                         to_finalize.push((
                             request,
                             post_prefill_context_tokens,
@@ -289,10 +321,13 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
 
             for request in completed {
                 kv_store.release_retaining_prefix(request, partition, now);
-                events.push(WorkerEventCommon::RequestComplete {
-                    worker: context.id,
-                    req: request,
-                });
+                events.push(
+                    WorkerEventCommon::RequestComplete {
+                        worker: context.id,
+                        req: request,
+                    }
+                    .into(),
+                );
             }
 
             kv_store.sample_submit(partition, now);

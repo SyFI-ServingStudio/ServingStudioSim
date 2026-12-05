@@ -43,6 +43,7 @@ pub mod engram_lookup;
 pub mod expand_swa_index;
 pub mod fa4_varlen_attention;
 pub mod fa4_varlen_projection;
+pub mod fixed_collective;
 pub mod flashinfer_attn_decode;
 pub mod flashinfer_attn_prefill;
 pub mod flashinfer_attn_rect;
@@ -301,6 +302,10 @@ pub use expand_swa_index::{
 pub use fa4_varlen_attention::{
     Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput,
     Fa4VarlenAttentionSpec,
+};
+pub use fixed_collective::{
+    FixedCollectiveKernel, FixedCollectiveKernelConfig, FixedCollectiveKernelInput, FixedCollectiveOp,
+    FixedCollectiveSpec,
 };
 pub use flashinfer_attn_decode::{
     FlashinferAttnDecodeKernel, FlashinferAttnDecodeKernelConfig, FlashinferAttnDecodeKernelInput,

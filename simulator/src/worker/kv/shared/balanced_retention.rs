@@ -65,6 +65,15 @@ pub(crate) struct RetainedScale {
 impl RetainedScale {
     pub(crate) const ONE: Self = Self { num: 1, den: 1 };
 
+    /// Keep one owner copy when an active request's KV was replicated across ranks.
+    pub(crate) fn one_of(copies: u16) -> Self {
+        assert!(copies > 0);
+        Self {
+            num: 1,
+            den: u64::from(copies),
+        }
+    }
+
     /// The scaled charge of `units`, rounded up.
     pub(crate) fn charge(self, units: u64) -> u64 {
         if self == Self::ONE {

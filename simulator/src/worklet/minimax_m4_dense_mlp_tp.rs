@@ -138,6 +138,7 @@ impl MinimaxM4DenseMlpTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
+                extra_total_tokens: Vec::new(),
             }),
             gate_up: fp8_gemm(2 * inter, cfg.hidden_size),
             act: SiluAndMulKernelConfig {
