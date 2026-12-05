@@ -1,5 +1,7 @@
 """Paged compressed-key block selection for decode and speculative verification."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
@@ -23,12 +25,12 @@ class FusedBlockIndexerDecodeArgs(KernelArgs):
         unit="tokens", doc="Final query position, inclusive length in original tokens."
     )
     next_n: int = arg(unit="tokens", doc="Consecutive causal query rows per request.")
-    num_heads: int = arg(doc="Index query heads per row.")
-    head_dim: int = arg(doc="Dimensions per index query and compressed key.")
+    num_heads: int = arg(unit="heads", doc="Index query heads per row.")
+    head_dim: int = arg(unit="elements", doc="Dimensions per index query and compressed key.")
     compress_ratio: int = arg(unit="tokens", doc="Tokens pooled into one completed index key.")
     block_size: int = arg(unit="tokens", doc="Original tokens per selected block.")
-    page_size: int = arg(doc="Compressed keys per physical page.")
-    top_k: int = arg(doc="Maximum blocks kept per query row, including the first and local block.")
+    page_size: int = arg(unit="keys", doc="Compressed keys per physical page.")
+    top_k: int = arg(unit="blocks", doc="Maximum blocks kept per query row, including the first and local block.")
     dtype: DType = arg(doc="Index query and key storage format, including its group scales.")
 
 
@@ -41,7 +43,7 @@ DOC = KernelDoc(
         "smaller block ID winning ties. The first block and the query's own block are mandatory."
     ),
     category="Attention",
-    subcategory="Sparse attention",
+    subcategory="DSA",
     formula=("FLOPs = 2 × heads × head_dim × sum of valid compressed keys over query rows",),
     default_metric="time_ms",
     method=CUPTI_METHOD
