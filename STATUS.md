@@ -1,3 +1,7 @@
+2026-12-04 21:39 PT. Restored all 2,145,122 capped waits; 26,054,024 AgentX rounds verified. Post-idle-cap gate passed (6357 Python, 2010 Rust). All three owner g4 v3.1 runs reached 180 min. DP8 and owner sweep running; TP8 will use the requalified H16 replay rows when published.
+
+2026-12-04 21:34 PT. Full trace: merged latest lanes and passed CPU gate. Restoring recorded AgentX waits, rebuilding with runtime idle caps, and preparing 42 runs.
+
 # MiniMax-M4 integration
 
 2026-12-04 20:31 PT. Complete. See FINAL.md for all 26 B200 iterations, the five-way attention selections, modelled communication, and exact source cutoffs. The release build and CPU gate passed (6,357 Python, 2,008 Rust). B200 has 29 unmeasured MNNVL keys for owner g4 and 2,520 supplemental attention keys. All 25,817 B300 work keys are unique. Both work sets reproduce byte for byte.
