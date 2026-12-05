@@ -94,7 +94,7 @@ const MAX_ENCODE_THREADS: usize = 4;
 /// Rows per chunk for a row of these sizes: [`CHUNK_BYTE_BUDGET`] worth, at
 /// least one and at most [`STREAM_FLUSH_ROWS`].
 fn rows_per_chunk(groups: usize, slots: usize, slot_inputs: usize) -> usize {
-    let slot_bytes = 3 * std::mem::size_of::<f32>() + 2 * std::mem::size_of::<u8>();
+    let slot_bytes = 4 * std::mem::size_of::<f32>() + 2 * std::mem::size_of::<u8>();
     let row_bytes = std::mem::size_of::<CostLogEntry>()
         + groups * std::mem::size_of::<GroupInputLog>()
         + slots * slot_bytes
@@ -112,7 +112,7 @@ fn slot_list_column(column: &str) -> ColumnPath {
 }
 
 /// Every per-slot list column. One row carries ~1,271 slots on a GLM-5.2-class
-/// deployment, so these six hold three orders of magnitude more cells than all
+/// deployment, so these seven hold three orders of magnitude more cells than all
 /// the scalar columns combined — which is why their per-cell encoding options,
 /// and only theirs, decide whether the writer thread keeps up with the sim.
 fn slot_list_columns() -> Vec<ColumnPath> {
@@ -123,6 +123,7 @@ fn slot_list_columns() -> Vec<ColumnPath> {
         "slot_flops",
         "slot_bytes",
         "slot_backend",
+        "slot_routing_imbalance_ms",
     ]
     .iter()
     .map(|column| slot_list_column(column))
@@ -377,6 +378,7 @@ impl CostLogger {
             self.buf.slot_flops.reserve(rows * slot_len);
             self.buf.slot_bytes.reserve(rows * slot_len);
             self.buf.slot_backends.reserve(rows * slot_len);
+            self.buf.slot_routing_imbalance.reserve(rows * slot_len);
             self.buf.slot_inputs.reserve(rows * slot_input_len);
         }
         entry.group_len = group_len;
@@ -393,6 +395,9 @@ impl CostLogger {
         self.buf
             .slot_backends
             .extend(slots.iter().map(|l| l.backend_index));
+        self.buf
+            .slot_routing_imbalance
+            .extend(slots.iter().map(|l| l.routing_imbalance_ms));
         self.buf.group_logs.append(groups);
         self.buf.slot_inputs.extend_from_slice(slot_inputs);
         self.buf.entries.push(entry);
@@ -563,6 +568,7 @@ mod tests {
                 chunk.slot_flops.push(seed * 977.0);
                 chunk.slot_bytes.push(seed * 31.5);
                 chunk.slot_backends.push((slot % 3) as u8);
+                chunk.slot_routing_imbalance.push(0.0);
                 // Half short (`{"m":N}`, 9 B), half list-carrying (~34 B), for a
                 // ~21 B/cell mean — the real 8h run's `slot_input` averaged 19.4 B
                 // (24.0 GB uncompressed over 1.24e9 cells), and serde_json cost
@@ -663,7 +669,7 @@ mod tests {
         };
         let rows = batch.num_rows();
 
-        // Element paths of the six per-slot list columns — the ones carrying
+        // Element paths of the per-slot list columns — the ones carrying
         // ~1.24e9 cells on the run that backpressured. Built part-by-part on
         // purpose: `ColumnPath::from("a.list.item")` does NOT split on `.` (it
         // makes a one-part path), so a dotted string silently matches nothing and
@@ -855,6 +861,7 @@ mod tests {
                 },
                 coverage: CoverageFlags::EMPTY,
                 backend_index: 0,
+                routing_imbalance_ms: 0.0,
             }];
             let mut groups = Vec::new();
             let slot_inputs = vec![SingleGemmKernelInput { m: 1 }.into()];
@@ -958,6 +965,7 @@ mod tests {
             },
             coverage: CoverageFlags::EMPTY,
             backend_index: 0,
+            routing_imbalance_ms: 0.0,
         }];
         let mut groups = Vec::new();
         let slot_inputs = Vec::new();
@@ -1024,6 +1032,7 @@ mod tests {
             },
             coverage: CoverageFlags::EMPTY,
             backend_index: 0,
+            routing_imbalance_ms: 0.0,
         }];
         for iter_id in 0..rows {
             let entry = CostLogEntry {
