@@ -1,0 +1,158 @@
+{
+  "gpu": "NVIDIA B200",
+  "h128_cute": {
+    "build": [
+      "Built SM100a H128 single-stream CuTe, splits=1",
+      "Built SM100a H128 single-stream CuTe, splits=2",
+      "Built SM100a H128 single-stream CuTe, splits=4",
+      "Built SM100a H128 single-stream CuTe, splits=8",
+      "Built SM103a H128 single-stream CuTe, splits=1",
+      "Built SM103a H128 single-stream CuTe, splits=2",
+      "Built SM103a H128 single-stream CuTe, splits=4",
+      "Built SM103a H128 single-stream CuTe, splits=8"
+    ],
+    "commit": "67e3faab",
+    "files": {
+      "profiling/runners/attention/sparse_shared_kv_cute_decode.py": "d1a1cdbb310423b30ecbdcb59140a55229d8a06080a5fc122ed56b8517ec1641",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/LICENSE.FA4": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/__init__.py": "a6130eaa2d8a9e37dce5c409871b41359795850e05259c733d8c1526ff2d2526",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in": "0e0eaa158ab673bc357fc0d561b3e3937bdff2e1efc3106331905866a361cdab",
+      "profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py": "e157b25559db1377c56b6ec42b9bb1be8e1b60b7fab74549f4f45fc77313bb18"
+    },
+    "image_smoke": {
+      "failures": [],
+      "gpus": [
+        0
+      ],
+      "pieces": 1,
+      "specs": 12,
+      "units": 1,
+      "work": "work-cute-smoke.json"
+    },
+    "measured_rank_steps": 16,
+    "oracle_logs": {
+      "cancel": "45251ea174ba44c586c45daa2ebf9d87cc7f98d1b3a2ada6d8f0f9767716cfba",
+      "gate": "96f2d144f59d5a28bb34a9661ff886372f6b2f0602834d38124513b2cc853b50",
+      "unit": "ac8e24655a58960f66409325d305a430e0e6596101548dab8044844c0a6328e5"
+    },
+    "smoke_allocation": 26889,
+    "workload_allocation": 26946
+  },
+  "h16_gluon": [
+    {
+      "build_count_by_sm": {
+        "100": 13,
+        "103": 13
+      },
+      "build_sha256": "27ffb4556432b6cacfce1f85fd4a6fd34490aafea1daea164a30aba1a9845be4",
+      "commit": "3bd16df4",
+      "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_single_buffer",
+      "files": {
+        "README.md": "9eff53ab39557d3861b431db58ef747efd085a6ac352aaf7889d30d74dd7767d",
+        "build.txt": "b5263bc41520514c5028de1953f689fd736d707b11c656163de96df6444395d4",
+        "compile_sm.py": "a88b650855a16947baa177bd1bc90427034d970a30021360a47e1b94e930a112",
+        "environment.json": "46392d18849d48dfae6105f890b423192d4392692cb1950f9d7149cec283e791",
+        "kernel.py": "37af3bb8acd432a81b944a34c526972c9202701c8149708427912b9025510803",
+        "table.csv": "3cd31c9854c7ec69e14241f7e79456412f5e4322fb523e529473e0d2d6a40cc4",
+        "trace_steps.json": "529c175234405ce890daf8a0252c9a92aec65ad17d312d319425b2a33fee504b",
+        "validation.txt": "b0d7f5e5b46a53b966659998d069b57c44dd5ca3be9ad388620d54c36f29a687",
+        "weighted.csv": "c5270d46fba12a4cf21ef09a7265f3ea43f67135f105367b1d0615e53100a8d8",
+        "workload-environment.json": "71871202bad006c8ef7de0c4d6c58bec291d99733b2450c5c9d73a62294632e2",
+        "workload.csv": "e916dbf0b8d34c8910fff87c89fba47d3a584b4557f30bf2774358d427b25938"
+      },
+      "image_smoke": {
+        "failures": [],
+        "gpus": [
+          0
+        ],
+        "pieces": 1,
+        "specs": 12,
+        "units": 1,
+        "work": "work-gluon-smoke.json"
+      },
+      "manifest": "0fd23dfb6bf786b007a6ff5f683d7174af1b28fe940310e12ddb3e86185f62b5",
+      "measured_rank_steps": 18,
+      "oracle_log_sha256": "cfed8ad11d5815da7a76f0ffe98d9db8e4d16eaaeb4acb89ee1c0e623dd6dca4",
+      "smoke_allocation": 26889,
+      "timing_data_sha256": "abef6f1bcb9de1611e4cc1be4c45c67235da7b27f576c7aff0fea980b0d827bb"
+    },
+    {
+      "build_count_by_sm": {
+        "100": 20,
+        "103": 20
+      },
+      "build_sha256": "77024d739130b99619db24986cf44d35058d92cce0b0580d00ff97a65d310185",
+      "commit": "796d6dd6",
+      "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_balanced",
+      "files": {
+        "README.md": "cb606a112dbadf69a4003bf41b6b24ac27ffea06dd484417859582e633e32b08",
+        "build.txt": "d04aa94b4c42186d30e10f1e9ead6649c332b6c6a91de80a3e8350b72900180e",
+        "compile_sm.py": "724b5104ffb05c9a1da32bc474c485c2336c371ede171130f3c0a8dcffa9295e",
+        "environment.json": "c9f16de3fef5a3992516f964f331222d6020bf3d892b6fd14d77b8cc52c3e741",
+        "kernel.py": "b923121e76ef35b1f00b12356470d79fae79456018304a669f9a6a32b037d905",
+        "table.csv": "80d8c911f446510d5348e72bcaa6c810852e3b7a435412829c1abc37d20d75f8",
+        "trace_steps.json": "529c175234405ce890daf8a0252c9a92aec65ad17d312d319425b2a33fee504b",
+        "validation.txt": "1148782ba9451464047d2b6473c0a7c7c88cc82de6a8da8e9c03f93bde1c43ae",
+        "weighted.csv": "541268cd867638269e3927252f699686b0d09d4297a63726afbd2cd1405ee8c7",
+        "workload-environment.json": "29329583d528a3fa1f6d62be91a62f16380ed69274f9244aeae9a13d08df69df",
+        "workload.csv": "2ae3c7014a968f3c37090fc77783e67190d9fca007f22c4b8859a713b7e697de"
+      },
+      "image_smoke": {
+        "failures": [],
+        "gpus": [
+          0
+        ],
+        "pieces": 1,
+        "specs": 12,
+        "units": 1,
+        "work": "work-gluon-smoke.json"
+      },
+      "manifest": "f28382c2af519e5177b6108a8f58a2a995fde524e12ec41a154b6e3a89a2a658",
+      "measured_rank_steps": 18,
+      "oracle_log_sha256": "42cbdd95389cf643eae66a230b3d54c17a8728a67eb3f01142a78d39dd1b142f",
+      "smoke_allocation": 26889,
+      "timing_data_sha256": "39a8fed6066a44205085cd302eb054c8dcd06717824b12306f3dbeed908efa9b"
+    },
+    {
+      "build_count_by_sm": {
+        "100": 20,
+        "103": 20
+      },
+      "build_sha256": "c6a00743cff33b873e414448d64571ea70eaca93068cab487205c393f44080bf",
+      "commit": "587a389b",
+      "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_page_mask",
+      "files": {
+        "README.md": "1de2f48394acc8b508f010a79391b0d2d6daf2fa9b076248193b121be8c9c00c",
+        "build.txt": "c7dcff5993b236f9749ebe8d7c687d4f3b6345b08478a6e97ae46bf1725fb97b",
+        "compile_sm.py": "724b5104ffb05c9a1da32bc474c485c2336c371ede171130f3c0a8dcffa9295e",
+        "environment.json": "2d8d88f89761c6aff9a783837d87448288676f1e0f24cb06cd97fa3b85dab8d1",
+        "kernel.py": "b8f6fd90a90d8385854347e76bdde5c3639480962999a0319a2748a207bfef55",
+        "table.csv": "af9142c483891d6f26652782d35ed7012aa50f7f2e4f8bb3ec3c55a8d1ec18ee",
+        "trace_steps.json": "529c175234405ce890daf8a0252c9a92aec65ad17d312d319425b2a33fee504b",
+        "validation.txt": "3eaac74370a57267b71bcd2b6ed735f5971fd2cd332b65121b45e6fb075b1654",
+        "weighted.csv": "419938ec6f6908dd9b331e5d527d2b06d40eae389a130531e52f91ead7535b6f",
+        "workload-environment.json": "f5f2351ad4d38f33af87dbb84ee3d94d7d02eb2d9f3904dcd3a4881775b0b766",
+        "workload.csv": "a1e265d5fe59c75a11c40c1ed6dac2908650d656b0e8143ddd3ffe3a9daa1ef6"
+      },
+      "image_smoke": {
+        "failures": [],
+        "gpus": [
+          2
+        ],
+        "pieces": 1,
+        "specs": 12,
+        "units": 1,
+        "work": "work-gluon-smoke.json"
+      },
+      "manifest": "09963106f0839ddd9482daac84a2c8229944c5b4cdd7c914529688cce6c0f013",
+      "measured_rank_steps": 18,
+      "oracle_log_sha256": "42cbdd95389cf643eae66a230b3d54c17a8728a67eb3f01142a78d39dd1b142f",
+      "smoke_allocation": 26946,
+      "timing_data_sha256": "d244327a735dd7f277aa95e0adab52d312cb29d006850a7105a840f7229e7506"
+    }
+  ],
+  "image": "vibesim-profiler-vllm:7985875755474f91",
+  "image_id": "sha256:fa22ad0479f43f93377e3c68908e289be5010ef88847bb63f8a9c924f1e77359",
+  "timed_cache_displacement_bytes": 268435456,
+  "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference"
+}
