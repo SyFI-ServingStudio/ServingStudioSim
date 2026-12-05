@@ -62,6 +62,11 @@ def main(matched=False):
         return D/'runs_verified'/base/(r['trace']+'_'+l+'_c'+r[k])
     jobs={path(r,k) for r in ops for k in ('c_lo','c_hi')};jobs=sorted(jobs,key=lambda f:(f/'raw/request_slo.parquet').stat().st_size,reverse=True)
     with ThreadPoolExecutor(12) as pool:results=dict(zip(jobs,pool.map(measure,jobs)))
+    packed_coverage={}
+    if not matched:
+        from ideal_packed_coverage import audit
+        for run in jobs:
+            packed_coverage[run]=audit(D/'ideal_reference/packed'/run.parent.name/run.name)
     output=[]
     curves=list(csv.DictReader((D/"ideal_curves.csv").open()))
     for r in ops:
@@ -73,6 +78,8 @@ def main(matched=False):
         out.update(mix);out.update(pricing='packed complete requests, 65536 rows, infinite HBM; timing columns from closed-loop replay',max_batch_tokens=65536)
         out['packed_service_req_s_gpu']=mix['requests']/mix['executed_tokens']*1e6/mix['total']
         if not matched:
+            u,v=(packed_coverage[path(r,k)] for k in ('c_lo','c_hi'))
+            out.update({k:u[k]*(1-w)+v[k]*w for k in u})
             peak=max((v for v in curves if v['trace']==r['trace']),key=lambda v:float(v['req_s_gpu']))
             out.update(window_peak_req_s_gpu=peak['req_s_gpu'],window_peak_c=peak['c'],peak_half_drift_pct=peak['half_drift_pct'],
                        saturation_qualified=r['point']=='saturation',per_user_tok_s='',tpot_p90_ms='')
