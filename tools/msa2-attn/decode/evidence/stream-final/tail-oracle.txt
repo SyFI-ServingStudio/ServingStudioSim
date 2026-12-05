@@ -1,0 +1,90 @@
+OK H=128 rows=149 group=9 context=8193 normal
+OK H=128 rows=149 group=9 context=8193 ragged
+OK H=128 rows=149 group=9 context=8193 outlier
+OK H=128 rows=149 group=9 context=8193 empty
+OK signed H=128 rows=149 group=9 signed: worst 0.00706
+OK signed H=128 rows=149 group=9 new selections: worst 0.02451
+OK signed H=128 rows=149 group=9 empty: worst 0.00000
+OK split cancellation H=128 rows=149 group=9 delta=2 expected=0.00390625 got=0.00390625
+OK split cancellation H=128 rows=149 group=9 delta=1 expected=0.00195312 got=0.00195312
+OK split cancellation H=128 rows=149 group=9 delta=0.5 expected=0.000976562 got=0.000991821
+OK split cancellation H=128 rows=149 group=9 delta=0.25 expected=0.000488281 got=0.000492096
+OK split cancellation H=128 rows=149 group=9 delta=0.125 expected=0.000244141 got=0.000246048
+OK split cancellation H=128 rows=149 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+OK tile cancellation H=128 rows=149 group=9
+TAIL_GRAPH_NORMAL16 149 mutated table, request, position, duplicate selection
+OK H=128 rows=159 group=9 context=8193 normal
+OK H=128 rows=159 group=9 context=8193 ragged
+OK H=128 rows=159 group=9 context=8193 outlier
+OK H=128 rows=159 group=9 context=8193 empty
+OK signed H=128 rows=159 group=9 signed: worst 0.00821
+OK signed H=128 rows=159 group=9 new selections: worst 0.01469
+OK signed H=128 rows=159 group=9 empty: worst 0.00000
+OK split cancellation H=128 rows=159 group=9 delta=2 expected=0.00390625 got=0.00390625
+OK split cancellation H=128 rows=159 group=9 delta=1 expected=0.00195312 got=0.00195312
+OK split cancellation H=128 rows=159 group=9 delta=0.5 expected=0.000976562 got=0.000991821
+OK split cancellation H=128 rows=159 group=9 delta=0.25 expected=0.000488281 got=0.000492096
+OK split cancellation H=128 rows=159 group=9 delta=0.125 expected=0.000244141 got=0.000246048
+OK split cancellation H=128 rows=159 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+OK tile cancellation H=128 rows=159 group=9
+TAIL_GRAPH_NORMAL16 159 mutated table, request, position, duplicate selection
+OK H=128 rows=176 group=9 context=8193 normal
+OK H=128 rows=176 group=9 context=8193 ragged
+OK H=128 rows=176 group=9 context=8193 outlier
+OK H=128 rows=176 group=9 context=8193 empty
+OK signed H=128 rows=176 group=9 signed: worst 0.00503
+OK signed H=128 rows=176 group=9 new selections: worst 0.00469
+OK signed H=128 rows=176 group=9 empty: worst 0.00000
+OK split cancellation H=128 rows=176 group=9 delta=2 expected=0.00390625 got=0.00390625
+OK split cancellation H=128 rows=176 group=9 delta=1 expected=0.00195312 got=0.00195312
+OK split cancellation H=128 rows=176 group=9 delta=0.5 expected=0.000976562 got=0.000991821
+OK split cancellation H=128 rows=176 group=9 delta=0.25 expected=0.000488281 got=0.000492096
+OK split cancellation H=128 rows=176 group=9 delta=0.125 expected=0.000244141 got=0.000246048
+OK split cancellation H=128 rows=176 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+OK tile cancellation H=128 rows=176 group=9
+TAIL_GRAPH_NORMAL16 176 mutated table, request, position, duplicate selection
+OK H=128 rows=306 group=9 context=8193 normal
+OK H=128 rows=306 group=9 context=8193 ragged
+OK H=128 rows=306 group=9 context=8193 outlier
+OK H=128 rows=306 group=9 context=8193 empty
+OK signed H=128 rows=306 group=9 signed: worst 0.01608
+OK signed H=128 rows=306 group=9 new selections: worst 0.01608
+OK signed H=128 rows=306 group=9 empty: worst 0.00000
+OK split cancellation H=128 rows=306 group=9 delta=2 expected=0.00390625 got=0.00390625
+OK split cancellation H=128 rows=306 group=9 delta=1 expected=0.00195312 got=0.00195312
+OK split cancellation H=128 rows=306 group=9 delta=0.5 expected=0.000976562 got=0.000991821
+OK split cancellation H=128 rows=306 group=9 delta=0.25 expected=0.000488281 got=0.000492096
+OK split cancellation H=128 rows=306 group=9 delta=0.125 expected=0.000244141 got=0.000246048
+OK split cancellation H=128 rows=306 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+OK tile cancellation H=128 rows=306 group=9
+TAIL_GRAPH_NORMAL16 306 mutated table, request, position, duplicate selection
+OK H=128 rows=324 group=9 context=8193 normal
+OK H=128 rows=324 group=9 context=8193 ragged
+OK H=128 rows=324 group=9 context=8193 outlier
+OK H=128 rows=324 group=9 context=8193 empty
+OK signed H=128 rows=324 group=9 signed: worst 0.00511
+OK signed H=128 rows=324 group=9 new selections: worst 0.00866
+OK signed H=128 rows=324 group=9 empty: worst 0.00000
+OK split cancellation H=128 rows=324 group=9 delta=2 expected=0.00390625 got=0.00390625
+OK split cancellation H=128 rows=324 group=9 delta=1 expected=0.00195312 got=0.00195312
+OK split cancellation H=128 rows=324 group=9 delta=0.5 expected=0.000976562 got=0.000991821
+OK split cancellation H=128 rows=324 group=9 delta=0.25 expected=0.000488281 got=0.000492096
+OK split cancellation H=128 rows=324 group=9 delta=0.125 expected=0.000244141 got=0.000246048
+OK split cancellation H=128 rows=324 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+OK tile cancellation H=128 rows=324 group=9
+TAIL_GRAPH_NORMAL16 324 mutated table, request, position, duplicate selection
+OK H=128 rows=891 group=9 context=8193 normal
+OK H=128 rows=891 group=9 context=8193 ragged
+OK H=128 rows=891 group=9 context=8193 outlier
+OK H=128 rows=891 group=9 context=8193 empty
+OK signed H=128 rows=891 group=9 signed: worst 0.00959
+OK signed H=128 rows=891 group=9 new selections: worst 0.02045
+OK signed H=128 rows=891 group=9 empty: worst 0.00000
+OK split cancellation H=128 rows=891 group=9 delta=2 expected=0.00390625 got=0.00390625
+OK split cancellation H=128 rows=891 group=9 delta=1 expected=0.00195312 got=0.00195312
+OK split cancellation H=128 rows=891 group=9 delta=0.5 expected=0.000976562 got=0.000991821
+OK split cancellation H=128 rows=891 group=9 delta=0.25 expected=0.000488281 got=0.000492096
+OK split cancellation H=128 rows=891 group=9 delta=0.125 expected=0.000244141 got=0.000246048
+OK split cancellation H=128 rows=891 group=9 delta=0.0625 expected=0.00012207 got=0.00012207
+OK tile cancellation H=128 rows=891 group=9
+TAIL_GRAPH_NORMAL16 891 mutated table, request, position, duplicate selection

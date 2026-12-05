@@ -1,0 +1,65 @@
+rows,warp,range,duration_us
+306,0,Process complete waves,50.72
+306,0,Process final context split,8.768
+306,1,Process complete waves,50.72
+306,1,Process final context split,8.768
+306,2,Process complete waves,50.72
+306,2,Process final context split,8.768
+306,3,Process complete waves,50.72
+306,3,Process final context split,8.768
+306,4,Process complete waves,50.72
+306,4,Process final context split,8.768
+306,5,Process complete waves,50.72
+306,5,Process final context split,8.768
+306,6,Process complete waves,50.72
+306,6,Process final context split,8.768
+306,7,Process complete waves,50.752
+306,7,Process final context split,8.768
+306,8,Process complete waves,50.752
+306,8,Process final context split,8.768
+306,9,Process complete waves,50.72
+306,9,Process final context split,8.768
+306,10,Process complete waves,50.72
+306,10,Process final context split,8.768
+306,11,Process complete waves,50.72
+306,11,Process final context split,8.8
+306,12,Process complete waves,50.72
+306,12,Process final context split,8.864
+306,13,Process complete waves,50.72
+306,13,Process final context split,8.768
+306,14,Process complete waves,50.72
+306,14,Process final context split,8.768
+306,15,Process complete waves,50.688
+306,15,Process final context split,8.768
+891,0,Process complete waves,146.848
+891,0,Process final context split,6.944
+891,1,Process complete waves,146.848
+891,1,Process final context split,6.944
+891,2,Process complete waves,146.848
+891,2,Process final context split,6.912
+891,3,Process complete waves,146.848
+891,3,Process final context split,6.912
+891,4,Process complete waves,146.848
+891,4,Process final context split,6.944
+891,5,Process complete waves,146.88
+891,5,Process final context split,6.944
+891,6,Process complete waves,146.848
+891,6,Process final context split,6.944
+891,7,Process complete waves,146.88
+891,7,Process final context split,6.944
+891,8,Process complete waves,146.88
+891,8,Process final context split,6.944
+891,9,Process complete waves,146.848
+891,9,Process final context split,6.944
+891,10,Process complete waves,146.88
+891,10,Process final context split,6.912
+891,11,Process complete waves,146.848
+891,11,Process final context split,6.912
+891,12,Process complete waves,146.848
+891,12,Process final context split,7.072
+891,13,Process complete waves,146.88
+891,13,Process final context split,6.944
+891,14,Process complete waves,146.848
+891,14,Process final context split,6.944
+891,15,Process complete waves,146.848
+891,15,Process final context split,6.944
