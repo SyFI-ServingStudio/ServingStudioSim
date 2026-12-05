@@ -57,7 +57,7 @@ def make_inputs(
     return q, cache, *meta, out
 
 
-def reference(args, page, row):
+def reference(args, page, row, *, ordered_dot=False):
     q, kv, blocks, tables, req, pos, out = args
     ids = blocks[row].long()
     ids = ids[ids >= 0]
@@ -68,7 +68,17 @@ def reference(args, page, row):
     physical = tables[req[row].long(), tokens // page].long() * page + tokens % page
     # Index bytes (also works on CPU backends without FP8 advanced indexing).
     k = kv.view(torch.uint8)[physical].view(kv.dtype).float()
-    s = (q[row].float() @ k.T) / math.sqrt(k.shape[-1])
+    query = q[row].float()
+    if ordered_dot:
+        # cuBLAS chooses different reduction trees across CUDA releases. A
+        # large common score can turn their rounding differences into different
+        # probabilities. Define a reproducible FP32 oracle for such fixtures.
+        scores = query.new_zeros((query.shape[0], k.shape[0]))
+        for dim in range(k.shape[-1]):
+            scores.addcmul_(query[:, dim, None], k[None, :, dim])
+    else:
+        scores = query @ k.T
+    s = scores / math.sqrt(k.shape[-1])
     return (s.softmax(dim=-1) @ k[:, -out.shape[-1] :]).to(out.dtype)
 
 

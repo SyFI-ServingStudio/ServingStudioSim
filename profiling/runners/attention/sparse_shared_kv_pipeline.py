@@ -22,6 +22,7 @@ from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared,
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from profiling.runners.attention.sparse_shared_kv_layout import get_tmem_reg_layout
+from profiling.runners.attention.sparse_shared_kv_precision import _ordered_row
 
 
 @gluon.jit
@@ -265,6 +266,8 @@ def _soft(
 def _pipeline(
     QDESC,
     DESC,
+    Q,
+    KV,
     BLOCK,
     TAB,
     REQ,
@@ -340,6 +343,14 @@ def _pipeline(
     for i in gl.static_range(2):
         mbarrier.invalidate(sr.index(i))
         mbarrier.invalidate(pr.index(i))
+    # E4M3 keys are bounded by 448. The query L1 norm therefore
+    # bounds every selected raw score before the 1/16 attention scale.
+    q_layout: gl.constexpr = BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
+    q_abs = gl.abs(q.load(gl.constexpr(q_layout)).to(gl.float32))
+    raw_score_bound = gl.max(gl.sum(q_abs, 1), 0) * 448.0
+    needs_ordered = raw_score_bound > 131072.0
+    if needs_ordered != 0:
+        _ordered_row(Q, KV, BLOCK, TAB, REQ, POS, OUT, C, H, K, P, q_row_offset)
 
 
 def make_launch(
@@ -357,6 +368,8 @@ def make_launch(
         _pipeline[(rows,)](
             q_desc,
             desc,
+            q,
+            kv,
             blocks,
             table,
             req,

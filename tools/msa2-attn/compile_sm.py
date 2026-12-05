@@ -58,7 +58,9 @@ if not (opts.ping or opts.fast):
 sig = dict(
     zip(
         _pipeline.arg_names,
-        [q_sig, desc, "*i32", "*i32", "*i32", "*i32", "*bf16"]
+        [q_sig, desc]
+        + ([] if opts.ping or opts.fast else ["*fp8e4nv", "*fp8e4nv"])
+        + ["*i32", "*i32", "*i32", "*i32", "*bf16"]
         + (["*i32"] if opts.fast else [])
         + ["i32"]
         + ["constexpr"] * len(const),

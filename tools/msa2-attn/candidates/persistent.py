@@ -14,6 +14,8 @@ from profiling.runners.attention.sparse_shared_kv_pipeline import _pipeline
 def _persistent(
     Q,
     DESC,
+    RAW_Q,
+    KV,
     BLOCK,
     TAB,
     REQ,
@@ -39,6 +41,8 @@ def _persistent(
             _pipeline(
                 Q,
                 DESC,
+                RAW_Q,
+                KV,
                 BLOCK + off * K,
                 TAB,
                 REQ + off,
@@ -94,6 +98,8 @@ def make_launch(args, page, *, mode=0, stages=3, waves=1, bn=128, headtile=None,
         _persistent[grid](
             q_arg,
             desc,
+            q,
+            kv,
             blocks,
             table,
             req,

@@ -35,10 +35,22 @@ def check(backend):
         for sign in (1, -1):
             q[:, :, :64].fill_(sign * magnitude)
             kv[:, :64].fill_(magnitude)
-            expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
+            expected = torch.stack(
+                [reference(args, 16, row, ordered_dot=magnitude == 448) for row in range(len(q))]
+            )
             launch()
             check_output(out, expected)
             assert torch.equal(out[:2], expected[:2])
+            if magnitude == 448:
+                native = torch.stack([reference(args, 16, row) for row in range(len(q))])
+                error = (out.float() - native.float()).norm(dim=-1)
+                scale = native.float().norm(dim=-1).clamp_min(1e-30)
+                print(
+                    f"{backend} default cuBLAS extreme-fixture error {(error / scale).max().item():.4%}",
+                    flush=True,
+                )
+                if heads == 128:
+                    check_output(out, native)
             print(
                 f"{backend} signed common logit offset {sign * 4 * magnitude**2} passed", flush=True
             )
