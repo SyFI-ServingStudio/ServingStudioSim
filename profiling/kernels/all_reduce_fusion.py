@@ -126,15 +126,15 @@ register(
 # One-shot vs two-shot is FlashInfer's AUTO rule inside the call, not an arg.
 # vLLM sizes the workspace, and bounds the tensors it sends here, by a budget
 # keyed by the exact compute capability (SM103 is not SM100); the runner
-# reproduces SM100's (``SM100_MAX_SIZE_MB``), so the backend is SM100 only
-# until it carries another capability's budget.
+# carries SM100's and SM103's (``MAX_SIZE_MB_BY_CAPABILITY``), so the backend
+# runs on exactly those two.
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
         backend="flashinfer_mnnvl",
         supports=BackendSupport(
             compute=frozenset({DType.BF16}),
-            sm_targets=frozenset({"sm_100a"}),
+            sm_targets=frozenset({"sm_100a", "sm_103a"}),
         ),
         runner_ref=RunnerRef(
             module_name="profiling.runners.comm.flashinfer_mnnvl",

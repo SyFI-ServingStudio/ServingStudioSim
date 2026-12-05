@@ -55,6 +55,13 @@ from profiling.runners.metrics import RunnerResult
 # (simulator/src/timing/kernels/all_reduce_fusion.rs) checks these rows against
 # the simulator's copy of vLLM's table.
 SM100_MAX_SIZE_MB: dict[int, float] = {2: 64, 4: 32, 8: 1, 16: 64}
+# The same table's SM103 (B300) row, ``FI_ALLREDUCE_FUSION_MAX_SIZE_MB[103]``.
+SM103_MAX_SIZE_MB: dict[int, float] = {2: 64, 4: 64, 8: 4, 16: 64}
+#: vLLM keys the budget by the exact compute capability.
+MAX_SIZE_MB_BY_CAPABILITY: dict[tuple[int, int], dict[int, float]] = {
+    (10, 0): SM100_MAX_SIZE_MB,
+    (10, 3): SM103_MAX_SIZE_MB,
+}
 MIB = 1024 * 1024
 # vLLM ``PDL_ADVANCE_LAUNCH_TOKENS``; FlashInfer ignores it on MNNVL but the
 # call keeps production's arguments.
@@ -72,8 +79,29 @@ MIN_TIMED_OPERATIONS = 1000
 _ELEM_SIZE = {DType.BF16: 2, DType.FP16: 2, DType.FP32: 4}
 
 
-def max_workspace_bytes(num_gpus: int) -> int:
-    return int(SM100_MAX_SIZE_MB[num_gpus] * MIB)
+def _device_capability() -> tuple[int, int]:
+    """The measuring device's capability; SM100 where no GPU is visible (CPU tests)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return tuple(torch.cuda.get_device_capability())
+    except ImportError:
+        pass
+    return (10, 0)
+
+
+def budget_table(capability: tuple[int, int] | None = None) -> dict[int, float]:
+    capability = _device_capability() if capability is None else capability
+    if capability not in MAX_SIZE_MB_BY_CAPABILITY:
+        raise ProfilerNotImplemented(
+            f"no vLLM FlashInfer all-reduce budget for compute capability {capability}"
+        )
+    return MAX_SIZE_MB_BY_CAPABILITY[capability]
+
+
+def max_workspace_bytes(num_gpus: int, capability: tuple[int, int] | None = None) -> int:
+    return int(budget_table(capability)[num_gpus] * MIB)
 
 
 def uses_oneshot(num_gpus: int, num_tokens: int, hidden_dim: int, dtype: DType) -> bool:
@@ -85,6 +113,7 @@ def spec_error(spec: dict) -> str | None:
     """Reason vLLM would not route ``spec`` to the MNNVL all-reduce, else None."""
     num_gpus = int(spec["num_gpus"])
     if num_gpus not in SM100_MAX_SIZE_MB:
+        # Every capability's table has the same TP keys (a Rust test checks both).
         sizes = "/".join(str(size) for size in sorted(SM100_MAX_SIZE_MB))
         return (
             f"the FlashInfer MNNVL all-reduce runner measures TP {sizes}, got {num_gpus}"
