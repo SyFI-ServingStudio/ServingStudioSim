@@ -11,6 +11,7 @@ p.add_argument("out", type=Path)
 p.add_argument("--sim", default="target/release/simulator")
 p.add_argument("--gpu", default="NVIDIA B300")
 p.add_argument("--smoke", action="store_true")
+p.add_argument("--backend", default="split_decode", choices=("split_decode", "cute_paged_decode"))
 p.add_argument("--heads", type=int, nargs="+", default=[16, 128])
 p.add_argument("--group", type=int, nargs="+", default=[1, 9])
 args = p.parse_args()
@@ -28,7 +29,7 @@ for h, g in product(args.heads, args.group):
         kv_dtype="fp8_e4m3",
     )
     kind = "sparse_shared_kv_mqa_attention"
-    backend = "split_decode"
+    backend = args.backend
     cfg = dict(**fields, gpu_name=args.gpu, backends=[backend])
     query = dict(op="grid", kind=kind, config=cfg)
     axes = json.loads(

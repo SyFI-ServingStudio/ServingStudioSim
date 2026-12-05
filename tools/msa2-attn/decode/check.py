@@ -1,12 +1,14 @@
 """Check each selected path and all rows against the shared independent FP32 oracle."""
 
+import argparse
+
 import torch
 
-from profiling.runners.attention.sparse_shared_kv_decode import make_launch
+from profiling.runners.attention.sparse_shared_kv_decode import make_launch as default_launch
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
 
 
-def check(rows, context, heads, group):
+def check(rows, context, heads, group, make_launch=default_launch):
     args = make_inputs(rows, context, heads, 256, 192, 16, 128, group)
     q, kv, blocks, table, req, pos, o = args
     launch = make_launch(args, 16)
@@ -42,6 +44,15 @@ def check(rows, context, heads, group):
 
 
 if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--backend", choices=["split_decode", "cute_paged_decode"], default="split_decode"
+    )
+    cfg = p.parse_args()
+    if cfg.backend == "cute_paged_decode":
+        from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+    else:
+        make_launch = default_launch
     for h in (16, 128):
         for s in [(1, 2065, 1), (9, 32771, 9), (48, 2051, 9), (150, 8195, 1)]:
-            check(s[0], s[1], h, s[2])
+            check(s[0], s[1], h, s[2], make_launch=make_launch)
