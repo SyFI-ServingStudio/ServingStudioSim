@@ -1,0 +1,65 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "compress_state_prefill": "71be31dce847c8fa85ca54a0254cb135e7ce1f5d07bc589f206163b5d16549c2",
+      "mega_gate": "6566795853bb9943e011aea8f75e96859bdc85ac5f42fbe50fa894ecf44a7bc0",
+      "mega_moe": "41ec02b3f2c328a4fedcce96bfcd3293f3f6fe58aa8705cbd7c48bc69ef17c87"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/tmp4xajdj4i/base"
+  },
+  "output": {
+    "files": {
+      "compress_state_prefill": "f66995be5deaa43d322d029e8a94fb93a2e69b9088946731c7ae3f4d45992028",
+      "mega_gate": "9e54584d0545176fdccbff7c51a8874f613a1f77273bd86f412077ab2de0e1bf",
+      "mega_moe": "c6f0b20fcb60fab8fc273872a5b3b4521b251c6b1e2913cdcf5d1fb5db6baa68"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/tmp4xajdj4i/merged",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "compress_state_prefill": "78d7d98f49fb7601b5ba59b7efe3216f892ff5f5a40e76feb761cb8fc9efafa1",
+      "mega_gate": "5b15c6a9c9154bffd958815637c3816b029de97e649d84e51ef1768755451313",
+      "mega_moe": "0fcc4fc66e5e33fd4968c1458f284ea42930b639611be64ce157427e45b531d7"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/measured_pp16"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 24,
+    "left_rows": 11920,
+    "right_rows": 24,
+    "table_count": 3
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 8,
+      "left_rows": 192,
+      "right_rows": 8,
+      "table": "compress_state_prefill"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 8,
+      "left_rows": 329,
+      "right_rows": 8,
+      "table": "mega_gate"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 8,
+      "left_rows": 11399,
+      "right_rows": 8,
+      "table": "mega_moe"
+    }
+  ]
+}

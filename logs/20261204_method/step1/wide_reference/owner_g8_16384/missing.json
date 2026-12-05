@@ -1,0 +1,347 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "compress_state_prefill",
+   "backend": "tilelang",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 9216,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 10240,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 11264,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 12288,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 13312,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 14336,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 15360,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 16384,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 20480,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 24576,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 28672,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 32768,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 65536,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 98304,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 131072,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    }
+   ]
+  },
+  {
+   "kernel_kind": "mega_gate",
+   "backend": "deepgemm_sm100",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 9216,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 10240,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 11264,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 12288,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 13312,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 14336,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 15360,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 16384,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    }
+   ]
+  },
+  {
+   "kernel_kind": "row_all_gather",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096
+     ],
+     "hidden_size": 1536,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      3511,
+      3511,
+      3511,
+      3511,
+      3511,
+      3511,
+      3510
+     ],
+     "hidden_size": 1536,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 1536,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  },
+  {
+   "kernel_kind": "moe_ep_reduce_scatter",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096
+     ],
+     "hidden_size": 2048,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      3511,
+      3511,
+      3511,
+      3511,
+      3511,
+      3511,
+      3510
+     ],
+     "hidden_size": 2048,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 2048,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  },
+  {
+   "kernel_kind": "fused_norm_rope_cast",
+   "backend": "tilelang",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 65536,
+     "num_heads": 16,
+     "head_dim": 128,
+     "rope_dim": 64,
+     "norm": true,
+     "cast_format": "mxfp4",
+     "output": "quantized",
+     "block_size": 0,
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 98304,
+     "num_heads": 16,
+     "head_dim": 128,
+     "rope_dim": 64,
+     "norm": true,
+     "cast_format": "mxfp4",
+     "output": "quantized",
+     "block_size": 0,
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 131072,
+     "num_heads": 16,
+     "head_dim": 128,
+     "rope_dim": 64,
+     "norm": true,
+     "cast_format": "mxfp4",
+     "output": "quantized",
+     "block_size": 0,
+     "dtype": "bf16"
+    }
+   ]
+  }
+ ]
+}

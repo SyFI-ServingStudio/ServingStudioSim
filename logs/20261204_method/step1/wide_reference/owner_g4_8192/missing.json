@@ -1,0 +1,134 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "compress_state_prefill",
+   "backend": "tilelang",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 9216,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 10240,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 11264,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 12288,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 13312,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 14336,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 15360,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 16384,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 20480,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 24576,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 28672,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 32768,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    }
+   ]
+  },
+  {
+   "kernel_kind": "row_all_gather",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 4,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 4,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 3072,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  },
+  {
+   "kernel_kind": "moe_ep_reduce_scatter",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 4,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  }
+ ]
+}

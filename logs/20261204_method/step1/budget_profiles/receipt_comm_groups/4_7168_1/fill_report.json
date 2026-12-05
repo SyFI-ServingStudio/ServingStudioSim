@@ -1,0 +1,17 @@
+{
+  "work": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/comm_groups/4_7168_1.json",
+  "specs": 4,
+  "gpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "units": 2,
+  "pieces": 2,
+  "failures": []
+}

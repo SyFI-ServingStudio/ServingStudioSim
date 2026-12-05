@@ -1,0 +1,54 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "moe_ep_reduce_scatter": "0d1839962d86d74f816e65b0eb2d0bd56ed900a451e1c65a4c7c71350b495dbf",
+      "row_all_gather": "2ff50e30a852e5d9f15a11b06d6696ca40344f5853ab091b1ce92d5398cbc518"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/tmpcfx16knl/previous"
+  },
+  "output": {
+    "files": {
+      "moe_ep_reduce_scatter": "5f5f28b63c0202606ae981f379cf91a34941cd92df45d7929151ae5fa4e0b7d0",
+      "row_all_gather": "0d8bcbbb7b0b4fcedc7930bc128e9f5b6286a878cb9818ff6a3e98087dd1dada"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/tmpcfx16knl/merged",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "moe_ep_reduce_scatter": "e6ee38db4c2e954833d95b622daa49117baee339412868c4b7eee6a1a9d6537e",
+      "row_all_gather": "2059c4fbf9732a2c5571babd74af0ef4c9cc3df92b0ed37e345d99a87075ebc5"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/measured_comm_groups"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 17,
+    "left_rows": 707,
+    "right_rows": 17,
+    "table_count": 2
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 5,
+      "left_rows": 419,
+      "right_rows": 5,
+      "table": "moe_ep_reduce_scatter"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 12,
+      "left_rows": 288,
+      "right_rows": 12,
+      "table": "row_all_gather"
+    }
+  ]
+}

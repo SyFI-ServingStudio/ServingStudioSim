@@ -1,0 +1,115 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "compress_state_prefill",
+   "backend": "tilelang",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 9216,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 10240,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 11264,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 12288,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 13312,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 14336,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 15360,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 16384,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    }
+   ]
+  },
+  {
+   "kernel_kind": "row_all_gather",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      2048
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      4096,
+      1756,
+      1756,
+      1756,
+      1755,
+      1755,
+      1755,
+      1755
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      1171,
+      1171,
+      1170,
+      1170,
+      1170,
+      1170,
+      1170
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  }
+ ]
+}

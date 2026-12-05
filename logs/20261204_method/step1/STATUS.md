@@ -1,4 +1,7 @@
 # MiniMax-M4 独立 prefill
+
+00:43 PST。PP8 的 16K 微批通过原生形状检查，补测的 24 个 B200 单卡点全部成功，另有 672 MiB 的八卡 P2P、16K 的 EP8 MegaMoE 与 32K 的压缩测点。EP1 最大实测已从 8192 升到 16384；65,536 行的解析 MegaMoE 随之从 16.035 修正为 19.408 ms/层，当前按新锚点重算理想设备和实际布局。独立 GEMM 在实际 CP 形状与虚拟 EP1 形状下的单位算量效率不同，逐项审计保留成本和 GFLOP/token，两种单位可以区分工作量与效率变化。
+
 00:33 PST。第二项修复使 owner 的投影组网格覆盖 g × 每 owner 上限，原始 MoE 实参保持不变。g8 8×8192 @128 Ki 的集合通信由 81.6 增至 336.3 ms，使用 measured MNNVL、EP8 MegaMoE 与有标记的载荷外推。完整诊断见 OWNER_CORRECTION.md。65,536 行的理想表已发布；AgentX 饱和在真实闭环中 MoE 15.860，完美装批 15.840。
 00:18 PST。修复后的 AgentX C1024 整窗复算：g8 的 MegaMoE 26.4474、gate 0.3506，合计 26.7981；g4 分别为 26.4481、0.3506，合计 26.7987 GPU·s/1M。两组操作点 MegaMoE 越界迭代数均为 0。旧 g8 的 12,132 个迭代全部越界。逐步原始行数、耗时与分母见 owner_moe_steps.csv。
 00:17 PST。Step 2 已核对 238 份 owner 日志和 1,343,156 个记录步，最大 225 行/rank，越界 0。cx-scale 当前 31 个 prefill 和 2 个 corrected_prefill 运行均受影响，12,629 个记录步越界，已查 decode 为 0；见 owner_external_impact.csv。旧理想表归档至 ideal_reference/old8k，65,536 行理想运行将重新生成顶层 ideal_points.csv。

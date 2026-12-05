@@ -1,0 +1,139 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "compress_state_prefill",
+   "backend": "tilelang",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 9216,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 10240,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 11264,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 12288,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 13312,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 14336,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 15360,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    },
+    {
+     "num_tokens": 16384,
+     "head_dim": 128,
+     "compress_ratio": 2,
+     "state_size": 4
+    }
+   ]
+  },
+  {
+   "kernel_kind": "mega_gate",
+   "backend": "deepgemm_sm100",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_tokens": 9216,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 10240,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 11264,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 12288,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 13312,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 14336,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 15360,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    },
+    {
+     "num_tokens": 16384,
+     "hidden_size": 7168,
+     "num_experts": 384,
+     "num_physical_experts": 384,
+     "top_k": 4,
+     "scoring_func": "sqrtsoftplus",
+     "dtype": "bf16"
+    }
+   ]
+  }
+ ]
+}

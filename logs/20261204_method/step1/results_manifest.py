@@ -6,7 +6,7 @@ def main():
     rows=[]
     for ok in sorted((D/'runs_verified').glob('*/*/success')):
         r=ok.parent;v=r.parent.name
-        if v.startswith(('smoke','pp_probe','cp_probe','age_')):continue
+        if v.startswith(('smoke','pp_probe','cp_probe','age_','ideal_probe')):continue
         p=D/'presets_verified'/f'{v}_{r.name}.yaml';s=json.loads((r/'summary.json').read_text())
         t,l=r.name.split('_',1);l,c=l.rsplit('_c',1)
         rows.append(dict(campaign=v,trace=t,layout=l,concurrency=int(c),duration_ms=s['sim_ms'],

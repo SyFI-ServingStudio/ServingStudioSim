@@ -10,8 +10,10 @@ from launcher.exec import _build_subprocess_env
 from memory import target_budget
 P=D.parents[2]
 base=D/"templates"
-def runtime_for(layout):
-    return D/("runtime_pp" if layout=="pp8" else "runtime_cp" if layout.startswith("cp") else "runtime")
+def runtime_for(layout,budget=0):
+    if (D/"calibrated_wide.enabled").exists() and (layout.startswith("owner_") or (layout in ("dp8","tp8") and budget>8192)):
+        return D/"runtime_wide"
+    return D/("runtime_pp" if layout in ("pp8","virtual") else "runtime_cp" if layout.startswith("cp") else "runtime")
 def make(trace,layout,c,version,src,duration):
     archbase=layout if layout in ("tp8","owner_g8","owner_g4") else "owner_g8"
     cfg=yaml.safe_load((base/f"agentx_{archbase}_d600_s16_c128.yaml").read_text())
@@ -74,6 +76,18 @@ def make(trace,layout,c,version,src,duration):
             pw["max_batch_tokens"]=4096
             orig["pools"]["stage"]["groups"][0]["arch"]["max_batch_tokens"]=4096
         cfg=orig
+    if version.startswith(("fixed_","greedy_")):
+        budget=int(version.split("_")[1])
+        group=cfg["pools"]["stage" if layout=="pp8" else "main"]["groups"][0]
+        group["worker"].update(max_batch_tokens=budget,load_budget_low_tokens=0,load_budget_backlog_lo_tokens=0,load_budget_backlog_hi_tokens=0)
+        group["arch"]["max_batch_tokens"]=max(8192,budget) if layout!="pp8" else budget
+        if version.startswith("greedy_"):
+            assert layout=="pp8"
+            group["worker"].update(microbatch_split="greedy",min_microbatch_tokens=0)
+        override=D/"budget_preflight"/f"{layout}_{budget}"/"selected.json"
+        if override.exists():
+            plan=json.loads(override.read_text())
+            if plan.get("arch_cap"):group["arch"]["max_batch_tokens"]=plan["arch_cap"]
     cfg.pop("analyze_subjects",None)
     cfg["workload"]=dict(trace_files=[str(src)],input_file_format="text-generation-session-execution-v2",
         input_file_tags=["dependency"] if trace=="agentx" else [],arrival_mode="saturated",max_concurrency=c,
@@ -95,19 +109,27 @@ def spawn_when_available(command, log, env, runtime):
             for proc in Path("/proc").glob("[0-9]*/cmdline"):
                 try: args=proc.read_bytes().split(b"\0")
                 except OSError: continue
-                if len(args)>2 and args[1]==b"run" and str(D).encode() in args[2]: active+=1
+                if len(args)>2 and args[1] in (b"run",b"timing-predict") and str(D).encode() in args[2]: active+=1
             free=int(subprocess.check_output(["free","-g"],text=True).splitlines()[1].split()[3])
             if active<20 and free>210:
                 return subprocess.Popen(command,cwd=runtime,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         time.sleep(2)
 def run_one(args):
+    folder,_=args
+    with (folder/"coordinate.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        return run_locked(args)
+def run_locked(args):
     folder,preset=args
     if (folder/"success").exists(): return
-    layout=folder.name.split("_",1)[1].rsplit("_c",1)[0];runtime=runtime_for(layout)
+    layout=folder.name.split("_",1)[1].rsplit("_c",1)[0];budget=int(folder.parent.name.split("_")[1]) if folder.parent.name.startswith("fixed_") else 0
+    runtime=runtime_for(layout,budget)
     env=_build_subprocess_env()
     env["PYTHONPATH"]=str(runtime)+os.pathsep+env["PYTHONPATH"]
     env.update(SERVINGSTUDIO_NO_GPU="1",OPENBLAS_NUM_THREADS="1",RAYON_NUM_THREADS="1",OMP_NUM_THREADS="1",TOKIO_WORKER_THREADS="1")
-    env["M4_CHUNK_OBSERVATIONS"]=str(folder/"chunks.csv")
+    if runtime.name=="runtime_wide":env["VIBESIM_PROFILE_DB"]=str(D/"wide_reference/analytic_db")
+    if layout=="virtual":env["VIBESIM_PROFILE_DB"]=str(D/"ideal_reference/analytic_db")
+    if not folder.parent.name.startswith(("fixed_","greedy_")):env["M4_CHUNK_OBSERVATIONS"]=str(folder/"chunks.csv")
     with (folder/"stdout.log").open("w") as f:
         ret=spawn_when_available([runtime/"target/release/simulator","run",preset,"--error-json",folder/"error.json"],f,env,runtime)
         ret.wait()
@@ -116,16 +138,26 @@ def run_one(args):
         (folder/"error.json").unlink(missing_ok=True)
     (folder/("success" if ret.returncode==0 else "failure")).write_text(str(ret.returncode))
     print(folder.name,ret.returncode,flush=True)
+from functools import lru_cache
+@lru_cache(maxsize=None)
+def historical(campaign,trace,layout):
+    points=[]
+    for root,version in ((D/'runs_verified',campaign),(D/'runs_verified','production'),(D/'runs',campaign)):
+        for summary in (root/version).glob(f'{trace}_{layout}_c*/summary.json'):
+            try:
+                info=json.loads(summary.read_text())
+                points.append((int(summary.parent.name.rsplit('_c',1)[1]),info['wall_s']))
+            except (KeyError,ValueError):continue
+        if points:break
+    return points
 def priority(task):
     run=task[0]
-    trace,layout,load=run.name.split("_",1)[0],run.name.split("_",1)[1].rsplit("_c",1)[0],int(run.name.rsplit("_c",1)[1])
-    observed=[]
-    for summary in (D/"runs"/run.parent.name).glob(f"{trace}_{layout}_c*/summary.json"):
-        try:
-            data=json.loads(summary.read_text())
-            c=int(summary.parent.name.rsplit("_c",1)[1]); observed.append((abs(c-load)/max(c,load),data["wall_s"]))
-        except (KeyError,ValueError):continue
-    return min(observed)[1] if observed else load*(4 if layout=="tp8" else 1)
+    trace,rest=run.name.split('_',1)
+    layout,num=rest.rsplit('_c',1);load=int(num)
+    points=historical(run.parent.name,trace,layout)
+    if points:
+        return min(points,key=lambda p:abs(p[0]-load)/max(p[0],load))[1]
+    return load*(4 if layout=='tp8' else 1)
 def rolling(tasks):
     remaining=sorted({str(p): (r,p) for r,p in tasks if not (r/"success").exists()}.values(),key=priority,reverse=True)
     print(subprocess.check_output(["free","-g"],text=True),flush=True)

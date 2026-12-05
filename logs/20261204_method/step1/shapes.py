@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 import yaml
-from wave import R,D,_build_subprocess_env,runtime_for
+from wave import R,D,_build_subprocess_env,runtime_for,spawn_when_available
 from ledger import category
 from reduce import write
 SHAPES=[(65536,512,1),(131072,2048,1),(262144,8192,1),(458752,512,1),(131072,512,8)]
@@ -15,8 +15,9 @@ def collect(layout):
     except StopIteration:return []
     runtime=runtime_for(layout); pp=layout=='pp8'
     arch=cfg['pools']['stage' if pp else 'main']['groups'][0]['arch'];cp=layout.startswith('cp')
+    shapes=SHAPES+([(131072,8192,8)] if layout in ('owner_g8','owner_g4','dp8') else [])
     cases=[]
-    for prefix,chunk,n in SHAPES:
+    for prefix,chunk,n in shapes:
         partitions=1 if pp or cp or layout=='tp8' else 8
         groups=[{'prefill_chunk_pairs':[]} for _ in range(partitions)]
         for k in range(n):groups[k%partitions]['prefill_chunk_pairs'].append([prefix,chunk])
@@ -27,11 +28,14 @@ def collect(layout):
     config.write_text(json.dumps({'arch':{'iter' if pp or cp else 'speculative_iter':arch},'gpu':'NVIDIA B200','log_dir':str(folder),'cases_file':'cases.json'}))
     env=_build_subprocess_env();env.update(SERVINGSTUDIO_NO_GPU='1',RAYON_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
     env['PYTHONPATH']=str(runtime)+':'+env['PYTHONPATH']
-    with (folder/'predict.log').open('w') as log:subprocess.run([runtime/'target/release/simulator','timing-predict',config],check=True,cwd=runtime,env=env,stdout=log,stderr=subprocess.STDOUT)
+    if runtime.name=='runtime_wide':env['VIBESIM_PROFILE_DB']=str(D/'wide_reference/analytic_db')
+    with (folder/'predict.log').open('w') as log:
+        proc=spawn_when_available([runtime/'target/release/simulator','timing-predict',config],log,env,runtime);proc.wait()
+        if proc.returncode:raise RuntimeError(folder/'predict.log')
     raw=folder/'raw';section=json.loads(next((raw/'cost_manifest').glob('*')).read_text())['sections'][0]
     slots=section['slots']; rows=pq.read_table(next((raw/'cost_log').glob('*'))).to_pylist()
     results=[]
-    for (prefix,chunk,n),row in zip(SHAPES,rows,strict=True):
+    for (prefix,chunk,n),row in zip(shapes,rows,strict=True):
         nodes=section['nodes'];paths=[]
         for node in reversed(nodes):
             op,v=next(iter(node.items()))
@@ -67,7 +71,7 @@ def collect(layout):
             elif k in ('deep_select_topk','candidate_block_max','qk_norm_rope_fp8_kv_write','rms_norm','silu_and_mul','clamped_swiglu'):
                 floor=b/8e12*1000;method='cold materialized inputs and outputs / peak HBM'
             elif k=='mega_moe':
-                floor=max(fl/9e15,b/8e12)*1000;method='busiest rank logical work, optimistic FP4 peak / HBM'
+                floor=max(fl/4.5e15,b/8e12)*1000;method='MXFP8 activations, MXFP4 weights: FP8 compute peak and cold HBM'
             elif k=='sparse_shared_kv_mqa_attention':
                 floor=fl/4.5e15*1000;method='FP8 arithmetic only; selected KV shared among rows'
             elif k=='mqa_logits_prefill_chunk':
