@@ -94,7 +94,7 @@ for backend, summary, url in (
         "Unswapped CuTe DSL SM100 sparse prefill with 4 KiB page TMA; two cooperating "
         "softmax warpgroups split each score tile and write FP8 probabilities to TMEM. "
         "Above 148 rows, persistent CTAs stream KV and MMA across rows, with a "
-        "partly emulated exp2. "
+        "partly emulated exp2 and the row epilogue on the softmax warps. "
         "No separate V cache or remap.",
         "https://github.com/Dao-AILab/flash-attention/tree/cee706055392ec091d41f43a03000dfd965e1709/flash_attn/cute",
     ),

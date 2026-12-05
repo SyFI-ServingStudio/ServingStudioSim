@@ -1,0 +1,266 @@
+"""Route E variant generator: text transforms of routes/d_softmax/frozen/msa2_fa4_softmax (cross.ptx.in).
+
+make(name, extra=fn, stamp_=bool) copies the base package to variants/<name> and rewrites cross.ptx.in.
+Stamps reuse routes/d_softmax/gen.py stamp()/kernel_py() (layout [cta][warp16][tile 64][slot 8] u64).
+"""
+import re,shutil,sys,importlib.util
+from pathlib import Path
+HERE=Path(__file__).parent
+SRC=HERE.parent/'d_softmax/frozen/msa2_fa4_softmax'
+V=HERE/'variants'
+_s=importlib.util.spec_from_file_location('dgen',HERE.parent/'d_softmax/gen.py');dgen=importlib.util.module_from_spec(_s);_s.loader.exec_module(dgen)
+
+def make(name,extra=None,stamp_=False,cfg=None):
+    d=V/name
+    if d.exists():shutil.rmtree(d)
+    shutil.copytree(SRC,d,ignore=shutil.ignore_patterns('evidence','__pycache__','READY','SHA256SUMS','GENERATOR*'))
+    p=d/'cross.ptx.in';s=p.read_text()
+    if stamp_:
+        s=dgen.stamp(s);k=d/'kernel.py';k.write_text(dgen.kernel_py(k.read_text()))
+    if extra:
+        r=extra(s)
+        if isinstance(r,tuple):s,files=r
+        else:s,files=r,{}
+        for fn,f in files.items():q=d/fn;q.write_text(f(q.read_text()))
+    p.write_text(s);(d/'VARIANT').write_text(repr(dict(extra=getattr(extra,'__name__',None),stamp=stamp_))+'\n')
+
+# ---- L2 prefetch of pages D tiles ahead (producer warp, before the stage-free wait) ----------------
+PROD_TOP='PROD_LOOP: and.b32 ks,c_g,3;'
+def l2pf(D):
+    def f(s):
+        assert s.count(PROD_TOP)==1
+        b=(f'PROD_LOOP: add.u32 tw,t,{D}; setp.lt.u32 pred,tw,c_n; @pred bra PFL_IN;\n'
+           '    sub.u32 tw,tw,c_n; add.u32 xx,c_k,1; setp.ge.u32 p2,xx,c_nrows; @p2 bra PFL_SKIP;\n'
+           '    and.b32 yy,xx,1; shr.u32 zz,xx,1; and.b32 zz,zz,1; mad.lo.u32 br,yy,8,sm; add.u32 br,br,175424; mbarrier.test_wait.parity.shared::cta.b64 ok,[br],zz; @!ok bra PFL_SKIP;\n'
+           '    mad.lo.u32 sp,yy,4,sm; ld.shared.u32 zz,[sp+175360]; setp.ge.u32 p2,tw,zz; @p2 bra PFL_SKIP; mul.lo.u32 off,yy,1536; bra PFL_GO;\n'
+           '    PFL_IN: mov.u32 off,c_moff;\n'
+           '    PFL_GO: and.b32 pp,lane,7; mad.lo.u32 idx,tw,8,pp; mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,172160; add.u32 sp,sp,off; ld.shared.u32 phys,[sp]; ld.shared.u32 valid,[sp+1024];\n'
+           '    shl.b32 phys,phys,1; mov.u32 zz,0; setp.lt.u32 p2,lane,8; setp.gt.and.u32 p2,valid,0,p2; @p2 cp.async.bulk.prefetch.tensor.4d.L2.global.tile [desc,{zz,zz,zz,phys}];\n'
+           '    PFL_SKIP: and.b32 ks,c_g,3;')
+        return s.replace(PROD_TOP,b,1)
+    f.__name__=f'l2pf{D}';return f
+
+# ---- latency probes (wrong output; timing/stamps only) ------------------------------------------
+PHYS_LD='mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,172160; add.u32 sp,sp,c_moff; ld.shared.u32 phys,[sp]; shl.b32 phys,phys,1;'
+def probe_hot(s):
+    """every TMA reads page 0..7 of the KV cache (always L2-hot)."""
+    assert s.count(PHYS_LD)==1;return s.replace(PHYS_LD,'and.b32 phys,lane,7; shl.b32 phys,phys,1;',1)
+def probe_1page(s):
+    """each stage loads one 4 KiB page instead of 8 (expect_tx 4096, lane 0 only)."""
+    a='@pred mbarrier.arrive.expect_tx.shared::cta.b64 _,[br],32768;';assert s.count(a)==1;s=s.replace(a,a.replace('32768','4096'),1)
+    a='setp.lt.u32 pred,lane,8; @pred cp.async.bulk.tensor';assert s.count(a)==1;return s.replace(a,'setp.lt.u32 pred,lane,1; @pred cp.async.bulk.tensor',1)
+
+def run1():
+    make('e_base');make('e_base_st',stamp_=True)
+    for D in (4,8,12):make(f'e_pf{D}',extra=l2pf(D));make(f'e_pf{D}_st',extra=l2pf(D),stamp_=True)
+    make('e_hot_st',extra=probe_hot,stamp_=True);make('e_hot',extra=probe_hot)
+    make('e_1pg_st',extra=probe_1page,stamp_=True);make('e_1pg',extra=probe_1page)
+
+# ---- P out of S: QK(t) issued before PV(t-2) ------------------------------------------------------
+# TMEM: S0 0..127, S1 128..255 (pure S), O 256..447, mass 448..463, sfb 464..471, sfa[side] 472+4*side, P 480..511.
+# Reset MMA reads A=0 from 256 B of SMEM zeros at +175488 (SWIZZLE_NONE, LBO 128, SBO 0).
+# New named barrier 10+side (416 = 256 softmax + 128 correction arrive, MMA syncs): S(t) consumed.
+# P-free: softmax(t) waits stage-empty(PV(t-1)) before the P store; correction(t) waits stage-empty(PV(t-2)) before sfa.
+# Reset masks indexed by t&3.
+def rep1(s,a,b,n=1):
+    assert s.count(a)==n,(s.count(a),a[:80]);return s.replace(a,b)
+ZDESC=70368744701952   # version bit 46 | LBO 128>>4 at bit 16; layout SWIZZLE_NONE
+def ponly(s,fallback=True):
+    s=rep1(s,'.reg .b32 ea0,','.reg .b32 c_ord,ea0,')
+    # zeros for the reset MMA (all threads pass META_END before the proxy fence + bar.sync 0)
+    s=rep1(s,'    META_END:\n','    META_END: setp.lt.u32 pred,tid,16; mov.u32 xx,0; mad.lo.u32 sp,tid,16,sm; @pred st.shared.v4.u32 [sp+175488],{xx,xx,xx,xx};\n')
+    # MMA side: P/sfa columns, mask slot t&3, reset from SMEM zeros
+    s=rep1(s,'mad.lo.u32 pcol,side,128,tbase; add.u32 pcol,pcol,64;','add.u32 pcol,tbase,480;',2)
+    s=rep1(s,'mad.lo.u32 sfa,side,128,tbase; add.u32 sfb,tbase,464; mad.lo.u32 sp,side,16,sm;','mad.lo.u32 sfa,side,4,tbase; add.u32 sfa,sfa,472; add.u32 sfb,tbase,464; and.b32 sp,t,3; mad.lo.u32 sp,sp,16,sm;',2)
+    a=('    add.u32 xx,tbase,472;\n    cvt.u64.u32 dsB,bp; or.b64 dsB,dsB,9223442955356864512; mov.u32 idesc,137691152; @leader tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[xx],dsB,idesc,{mask0,mask1,mask2,mask3},0;')
+    b=(f'    add.u32 xx,sm,175488; shr.u32 xx,xx,4; cvt.u64.u32 dsA,xx; or.b64 dsA,dsA,{ZDESC};\n    cvt.u64.u32 dsB,bp; or.b64 dsB,dsB,9223442955356864512; mov.u32 idesc,137691152; @leader tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],dsA,dsB,idesc,{{mask0,mask1,mask2,mask3}},0;')
+    s=rep1(s,a,b,2)
+    # MMA order: [consumed(t-2)] QK(t) then PV(t-2); fall back to PV first if K(t) has not landed yet
+    i=s.index('    MMA_STEP: setp.lt.u32 pred,c_gq,2; @pred bra MMA_QK;\n');i2=i+len('    MMA_STEP: setp.lt.u32 pred,c_gq,2; @pred bra MMA_QK;\n')
+    j=s.index('    MMA_QK: mov.u32 t,c_gq;\n')
+    k=s.index('    add.u32 c_gq,c_gq,1; add.u32 c_tq,c_tq,1;',j)
+    pva=s[i2:j];qk=s[j:k]
+    assert pva.rstrip().endswith('PV_DONEA:')
+    pvc=pva
+    for lab in ('PV_GOA','W_OFA','W_PA','RESET_DONEA','PV_DONEA'):pvc=pvc.replace(lab,lab[:-1]+'C')
+    head=('    MMA_STEP: setp.lt.u32 pred,c_gq,2; @pred bra MMA_QK;\n'
+          '    and.b32 xx,c_gq,1; add.u32 br,xx,10; W_SC: bar.sync br,416;\n')
+    if fallback:
+        head+=('    and.b32 ks,c_gq,3; shr.u32 phase,c_gq,2; and.b32 phase,phase,1; mad.lo.u32 br,ks,8,sm; add.u32 br,br,177280; mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; mov.u32 c_ord,0; @ok bra MMA_QK; mov.u32 c_ord,1;\n'+pva)
+    else:
+        head+='    mov.u32 c_ord,0;\n'
+    tail=('    setp.lt.u32 pred,c_gq,2; @pred bra QK_ADV; setp.ne.u32 pred,c_ord,0; @pred bra QK_ADV;\n'+pvc+'    QK_ADV: ')
+    s=s[:i]+head+qk+tail+s[k:]
+    s=rep1(s,'    MMA_FLUSH: setp.ge.u32 pred,c_gp,c_gq; @pred bra END;\n','    MMA_FLUSH: setp.ge.u32 pred,c_gp,c_gq; @pred bra END; and.b32 xx,c_gp,1; add.u32 br,xx,10; bar.sync br,416;\n')
+    # softmax: consumed arrive after the S loads; P-free wait; P to cols 480+
+    s=rep1(s,'ld.shared.v4.u32 {vld0,vld1,vld2,vld3},[sp];\ntcgen05.wait::ld.sync.aligned;','ld.shared.v4.u32 {vld0,vld1,vld2,vld3},[sp];\ntcgen05.wait::ld.sync.aligned; tcgen05.fence::before_thread_sync; add.u32 br,side,10; bar.arrive br,416;')
+    a='    mad.lo.u32 pcol,group,16,scol; add.u32 pcol,pcol,64; tcgen05.st'
+    s=rep1(s,a,('    setp.eq.u32 p2,c_g,0; @p2 bra PFREE_OK; sub.u32 yy,c_g,1; and.b32 xx,yy,3; shr.u32 yy,yy,2; and.b32 yy,yy,1; mad.lo.u32 br,xx,8,sm; add.u32 br,br,177312;'
+                ' W_PFR: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],yy; @!ok bra W_PFR; tcgen05.fence::after_thread_sync; PFREE_OK:\n'
+                '    add.u32 scol,haddr,416;\n'+a))
+    # correction: consumed arrive after the ones column; sfa slot + PV(t-2) guard; mask slot t&3; no TMEM zero block
+    a='    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;\n'
+    s=rep1(s,a,a+'    add.u32 br,side,10; bar.arrive br,416;\n')
+    s=rep1(s,'    add.u32 tmp,haddr,472; mov.b32 xx,0; tcgen05.st.sync.aligned.32x32b.x8.b32 [tmp],{xx,xx,xx,xx,xx,xx,xx,xx}; tcgen05.wait::st.sync.aligned;','    tcgen05.wait::st.sync.aligned;')
+    s=rep1(s,'and.b32 xx,warp,3; mad.lo.u32 sfa,side,128,tbase; add.u32 sfa,sfa,xx;',
+           ('setp.lt.u32 p2,c_g,2; @p2 bra SFA_OK; sub.u32 yy,c_g,2; and.b32 zz,yy,3; shr.u32 yy,yy,2; and.b32 yy,yy,1; mad.lo.u32 br,zz,8,sm; add.u32 br,br,177312;'
+            ' W_SFA: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],yy; @!ok bra W_SFA; tcgen05.fence::after_thread_sync; SFA_OK:\n'
+            'and.b32 xx,warp,3; mad.lo.u32 sfa,side,4,tbase; add.u32 sfa,sfa,472; add.u32 sfa,sfa,xx;'))
+    s=rep1(s,'vote.sync.ballot.b32 mask0,!changed,0xffffffff; mad.lo.u32 sp,side,16,sm;','vote.sync.ballot.b32 mask0,!changed,0xffffffff; and.b32 sp,c_g,3; mad.lo.u32 sp,sp,16,sm;')
+    return s
+def ponly_nf(s):return ponly(s,False)
+
+def run2():
+    make('e_po',extra=ponly);make('e_po_st',extra=ponly,stamp_=True)
+    make('e_ponf',extra=ponly_nf);make('e_ponf_st',extra=ponly_nf,stamp_=True)
+
+# ---- softmax warps do the row epilogue (after P(t0) of the next row); correction keeps only per-tile work ----
+def sepi_block(sfx):
+    L=[f'    and.b32 phase,c_t,1; add.u32 br,sm,175440; W_SE{sfx}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SE{sfx}; tcgen05.fence::after_thread_sync;',
+       '    add.u32 tmp,haddr,448; tcgen05.ld.sync.aligned.32x32b.x1.b32 {den},[tmp]; mad.lo.u32 ocol,group,96,haddr; add.u32 ocol,ocol,256;']
+    for q in range(3):
+        regs=', '.join(f'x{32*q+i}' for i in range(32))
+        L.append(f'    add.u32 tmp,ocol,{32*q}; tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{regs}}},[tmp];')
+    L.append('    tcgen05.wait::ld.sync.aligned; tcgen05.fence::before_thread_sync; add.u32 br,sm,175448; mbarrier.arrive.shared::cta.b64 _,[br];')
+    L.append('    max.f32 den,den,0f0da24260; rcp.approx.ftz.f32 nrm,den;')
+    L.append(f'    setp.eq.u32 pred,c_t,0; @pred bra SDW{sfx}; sub.u32 xx,c_t,1; and.b32 phase,xx,1; add.u32 br,sm,175464; W_SD{sfx}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SD{sfx}; SDW{sfx}:')
+    L.append('    and.b32 xx,c_t,1; mul.lo.u32 c_qoff,xx,182272; add.u32 c_qoff,c_qoff,sm; add.u32 c_m,sm,182272; setp.lt.u32 cpred,head,@H@;')
+    for q in range(3):
+        b=32*q
+        L.append(''.join(f'mul.f32 x{b+2*i},x{b+2*i},nrm; mul.f32 x{b+2*i+1},x{b+2*i+1},nrm; cvt.rn.bf16x2.f32 pk{i},x{b+2*i+1},x{b+2*i}; ' for i in range(16)))
+        for m in range(4):
+            J=4*q+m;r=','.join(f'pk{4*m+k}' for k in range(4))
+            L.append(f'    mad.lo.u32 xx,group,12,{J}; mad.lo.u32 xx,head,24,xx; shr.u32 yy,xx,3; and.b32 yy,yy,7; xor.b32 yy,xx,yy; setp.lt.u32 p2,yy,2048; selp.u32 zz,c_qoff,c_m,p2; mad.lo.u32 zz,yy,16,zz; @cpred st.shared.v4.b32 [zz],{{{r}}};')
+    L.append('    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];')
+    return '\n'.join(L)+'\n'
+def sepi(s):
+    s=rep1(s,'setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,128,1,p2;','setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,256,1,p2;')
+    a='    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP; add.u32 c_k,c_k,1; bra SOFT_ROW;'
+    s=rep1(s,a,'    setp.ne.u32 pred,t,0; @pred bra SE_SKIP; setp.eq.u32 pred,c_k,0; @pred bra SE_SKIP; sub.u32 c_t,c_k,1;\n'+sepi_block('A')+'    SE_SKIP:\n'+a)
+    s=rep1(s,'    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;','    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra SOFT_FIN;')
+    s=rep1(s,'    CORRECT: ','    SOFT_FIN: setp.eq.u32 pred,c_nrows,0; @pred bra END; sub.u32 c_t,c_nrows,1;\n'+sepi_block('B')+'    bra END;\n    CORRECT: ')
+    i=s.index('    and.b32 phase,c_k,1; add.u32 br,sm,175440; W_EPI:')
+    e='    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];\n    add.u32 c_k,c_k,1; bra CORR_ROW;'
+    j=s.index(e,i)
+    s=s[:i]+'    add.u32 c_k,c_k,1; bra CORR_ROW;'+s[j+len(e):]
+    assert 'W_EPI' not in s and 'W_DRN' not in s
+    return s
+
+def run3():
+    make('e_se',extra=sepi);make('e_se_st',extra=sepi,stamp_=True)
+
+def sepi_ool(s):
+    """sepi with the in-loop epilogue placed out of line (after the softmax code), hot loop stays contiguous."""
+    s=rep1(s,'setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,128,1,p2;','setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,256,1,p2;')
+    a='    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP; add.u32 c_k,c_k,1; bra SOFT_ROW;'
+    s=rep1(s,a,'    setp.eq.u32 pred,t,0; setp.ne.and.u32 pred,c_k,0,pred; @pred bra SE_A; SE_RET:\n'+a)
+    s=rep1(s,'    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;','    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra SOFT_FIN;')
+    s=rep1(s,'    CORRECT: ','    SE_A: sub.u32 c_t,c_k,1;\n'+sepi_block('A')+'    bra SE_RET;\n    SOFT_FIN: setp.eq.u32 pred,c_nrows,0; @pred bra END; sub.u32 c_t,c_nrows,1;\n'+sepi_block('B')+'    bra END;\n    CORRECT: ')
+    i=s.index('    and.b32 phase,c_k,1; add.u32 br,sm,175440; W_EPI:')
+    e='    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];\n    add.u32 c_k,c_k,1; bra CORR_ROW;'
+    j=s.index(e,i);s=s[:i]+'    add.u32 c_k,c_k,1; bra CORR_ROW;'+s[j+len(e):]
+    return s
+def run4():
+    make('e_seo',extra=sepi_ool);make('e_seo_st',extra=sepi_ool,stamp_=True)
+
+def sepi_peel(s):
+    """sepi with tile 0 of each row peeled out of the softmax loop; the epilogue of row k-1 follows the peeled tile."""
+    s=rep1(s,'setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,128,1,p2;','setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,256,1,p2;')
+    i=s.index('    SOFT_LOOP: ');e='    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP; add.u32 c_k,c_k,1; bra SOFT_ROW;'
+    j=s.index(e,i);body=s[i+len('    SOFT_LOOP: '):j]
+    labs=set(re.findall(r'\b([A-Z][A-Z0-9_]*):',body));assert 'W_SOFT' in labs,labs
+    b0=body
+    for l in sorted(labs,key=len,reverse=True):b0=re.sub(r'\b'+l+r'\b',l+'_P0',b0)
+    new=('    '+b0+'    add.u32 t,t,1; add.u32 c_g,c_g,1;\n'
+         '    setp.eq.u32 pred,c_k,0; @pred bra SE_SKIP0; sub.u32 c_t,c_k,1;\n'+sepi_block('A')+'    SE_SKIP0:\n'
+         '    setp.ge.u32 pred,t,c_n; @pred bra SOFT_NEXTROW;\n'
+         '    SOFT_LOOP: '+re.sub(r'\.reg [^;]*;','',body)+'    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP;\n    SOFT_NEXTROW: add.u32 c_k,c_k,1; bra SOFT_ROW;')
+    s=s[:i]+new+s[j+len(e):]
+    s=rep1(s,'    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;','    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra SOFT_FIN;')
+    s=rep1(s,'    CORRECT: ','    SOFT_FIN: setp.eq.u32 pred,c_nrows,0; @pred bra END; sub.u32 c_t,c_nrows,1;\n'+sepi_block('B')+'    bra END;\n    CORRECT: ')
+    i=s.index('    and.b32 phase,c_k,1; add.u32 br,sm,175440; W_EPI:')
+    e='    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];\n    add.u32 c_k,c_k,1; bra CORR_ROW;'
+    j=s.index(e,i);s=s[:i]+'    add.u32 c_k,c_k,1; bra CORR_ROW;'+s[j+len(e):]
+    return s
+def run6():
+    make('e_sep',extra=sepi_peel);make('e_sep_st',extra=sepi_peel,stamp_=True)
+
+# ---- split epilogue: correction cols [0,CC) right after O-full; softmax groups the rest after the peeled tile 0 ----
+def epi_stores(L,q,jexpr_group,J0):
+    """normalize x[32q..32q+31] and store 4 chunks; J = J0 + 4q + m (+ group*jexpr_group)"""
+    b=32*q
+    L.append(''.join(f'mul.f32 x{b+2*i},x{b+2*i},nrm; mul.f32 x{b+2*i+1},x{b+2*i+1},nrm; cvt.rn.bf16x2.f32 pk{i},x{b+2*i+1},x{b+2*i}; ' for i in range(16)))
+    for m in range(4):
+        J=J0+4*q+m;r=','.join(f'pk{4*m+k}' for k in range(4))
+        g=f'mad.lo.u32 xx,group,{jexpr_group},{J};' if jexpr_group else f'mov.u32 xx,{J};'
+        L.append(f'    {g} mad.lo.u32 xx,head,24,xx; shr.u32 yy,xx,3; and.b32 yy,yy,7; xor.b32 yy,xx,yy; setp.lt.u32 p2,yy,2048; selp.u32 zz,c_qoff,c_m,p2; mad.lo.u32 zz,yy,16,zz; @cpred st.shared.v4.b32 [zz],{{{r}}};')
+def epi_head(L,sfx,rowreg):
+    L.append(f'    and.b32 phase,{rowreg},1; add.u32 br,sm,175440; W_SE{sfx}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SE{sfx}; tcgen05.fence::after_thread_sync;')
+    L.append('    add.u32 tmp,haddr,448; tcgen05.ld.sync.aligned.32x32b.x1.b32 {den},[tmp];')
+def epi_mid(L,sfx,rowreg):
+    L.append('    max.f32 den,den,0f0da24260; rcp.approx.ftz.f32 nrm,den;')
+    L.append(f'    setp.eq.u32 pred,{rowreg},0; @pred bra SDW{sfx}; sub.u32 xx,{rowreg},1; and.b32 phase,xx,1; add.u32 br,sm,175464; W_SD{sfx}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SD{sfx}; SDW{sfx}:')
+    L.append(f'    and.b32 xx,{rowreg},1; mul.lo.u32 c_qoff,xx,182272; add.u32 c_qoff,c_qoff,sm; add.u32 c_m,sm,182272; setp.lt.u32 cpred,head,@H@;')
+def soft_epi(sfx,CC):
+    CS=(192-CC)//2;n=CS//32;L=[]
+    epi_head(L,sfx,'c_t')
+    L.append(f'    mad.lo.u32 ocol,group,{CS},haddr; add.u32 ocol,ocol,{256+CC};')
+    for q in range(n):
+        regs=', '.join(f'x{32*q+i}' for i in range(32));L.append(f'    add.u32 tmp,ocol,{32*q}; tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{regs}}},[tmp];')
+    L.append('    tcgen05.wait::ld.sync.aligned; tcgen05.fence::before_thread_sync; add.u32 br,sm,175448; mbarrier.arrive.shared::cta.b64 _,[br];')
+    epi_mid(L,sfx,'c_t')
+    for q in range(n):epi_stores(L,q,CS//8,CC//8)
+    L.append('    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];')
+    return '\n'.join(L)+'\n'
+def corr_epi(CC):
+    n=CC//32;L=[]
+    epi_head(L,'C','c_k')
+    L.append('    tcgen05.wait::ld.sync.aligned;')
+    epi_mid(L,'C','c_k')
+    for q in range(n):
+        regs=', '.join(f'x{i}' for i in range(32))
+        L.append(f'    add.u32 tmp,haddr,{256+32*q}; tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{regs}}},[tmp]; tcgen05.wait::ld.sync.aligned;')
+        if q==n-1:L.append('    tcgen05.fence::before_thread_sync; add.u32 br,sm,175448; mbarrier.arrive.shared::cta.b64 _,[br];')
+        epi_stores(L,0,0,4*q)
+    L.append('    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];')
+    return '\n'.join(L)+'\n'
+def split_epi(CC):
+    def f(s):
+        s=rep1(s,'setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,128,1,p2;','setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,384,1,p2;')
+        i=s.index('    SOFT_LOOP: ');e='    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP; add.u32 c_k,c_k,1; bra SOFT_ROW;'
+        j=s.index(e,i);body=s[i+len('    SOFT_LOOP: '):j]
+        labs=set(re.findall(r'\b([A-Z][A-Z0-9_]*):',body))
+        b0=body
+        for l in sorted(labs,key=len,reverse=True):b0=re.sub(r'\b'+l+r'\b',l+'_P0',b0)
+        new=('    '+b0+'    add.u32 t,t,1; add.u32 c_g,c_g,1;\n'
+             '    setp.eq.u32 pred,c_k,0; @pred bra SE_SKIP0; sub.u32 c_t,c_k,1;\n'+soft_epi('A',CC)+'    SE_SKIP0:\n'
+             '    setp.ge.u32 pred,t,c_n; @pred bra SOFT_NEXTROW;\n'
+             '    SOFT_LOOP: '+re.sub(r'\.reg [^;]*;','',body)+'    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP;\n    SOFT_NEXTROW: add.u32 c_k,c_k,1; bra SOFT_ROW;')
+        s=s[:i]+new+s[j+len(e):]
+        s=rep1(s,'    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;','    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra SOFT_FIN;')
+        s=rep1(s,'    CORRECT: ','    SOFT_FIN: setp.eq.u32 pred,c_nrows,0; @pred bra END; sub.u32 c_t,c_nrows,1;\n'+soft_epi('B',CC)+'    bra END;\n    CORRECT: ')
+        i=s.index('    and.b32 phase,c_k,1; add.u32 br,sm,175440; W_EPI:')
+        e='    add.u32 br,sm,175456; mbarrier.arrive.shared::cta.b64 _,[br];\n    add.u32 c_k,c_k,1; bra CORR_ROW;'
+        j=s.index(e,i);s=s[:i]+corr_epi(CC)+'    add.u32 c_k,c_k,1; bra CORR_ROW;'+s[j+len(e):]
+        return s
+    f.__name__=f'split_epi{CC}';return f
+def nsleep(labels,ns=32):
+    def f(s):
+        for lab in labels:
+            a=f'{lab}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra {lab};'
+            assert s.count(a)==1,lab
+            s=s.replace(a,f'{lab}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok nanosleep.u32 {ns}; @!ok bra {lab};')
+        return s
+    return f
+def chain(*fs):
+    def f(s):
+        for g in fs:s=g(s)
+        return s
+    f.__name__='_'.join(getattr(g,'__name__','x') for g in fs);return f
+def run7():
+    for CC in (64,128):make(f'e_sp{CC}',extra=split_epi(CC));make(f'e_sp{CC}_st',extra=split_epi(CC),stamp_=True)
+    ns=nsleep(['W_SQK','W_STAT'])
+    make('e_sep_ns',extra=chain(sepi_peel,ns));make('e_sep_ns_st',extra=chain(sepi_peel,ns),stamp_=True)
+
+if __name__=='__main__':
+    globals()[sys.argv[1]]()

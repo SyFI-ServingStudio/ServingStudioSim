@@ -1,4 +1,4 @@
-"""Route D softmax variant of the crossrow kernel (routes/d_softmax/gen.py: corr_early + idiv + emu=20)."""
+"""Route E variant of the crossrow kernel (routes/e_ring/gen.py: sepi_peel + nanosleep in correction spins, on routes/d_softmax msa2_fa4_softmax)."""
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
