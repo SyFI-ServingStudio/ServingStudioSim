@@ -12,7 +12,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify(directory, registered=None):
+def verify(directory, registered=None, *, audit_only=False):
     root = directory.resolve()
     ready = (root / "READY").read_text()
     for name in ("SHA256SUMS", "kernel.py"):
@@ -39,8 +39,12 @@ def verify(directory, registered=None):
         raise ValueError("Missing or invalid complete-call latency in table.csv")
     if registered and digest(registered) != digest(root / "kernel.py"):
         raise ValueError(f"{registered} differs from the frozen kernel")
+    hold = re.search(r"^HOLD\b[^\n]*", ready, re.I | re.M)
+    if hold and not audit_only:
+        raise ValueError(f"Explorer suspended release: {hold.group()}")
+    status = "  HOLD" if hold else ""
     print(
-        f"{directory.name}  {digest(root / 'kernel.py')}  {len(seen)} files  {len(table)} timings"
+        f"{directory.name}  {digest(root / 'kernel.py')}  {len(seen)} files  {len(table)} timings{status}"
     )
 
 
@@ -48,5 +52,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--registered", type=Path, help="Also compare a vendored kernel file")
+    parser.add_argument(
+        "--audit-only", action="store_true", help="Verify historical bytes even on explorer HOLD"
+    )
     args = parser.parse_args()
-    verify(args.directory, args.registered)
+    verify(args.directory, args.registered, audit_only=args.audit_only)
