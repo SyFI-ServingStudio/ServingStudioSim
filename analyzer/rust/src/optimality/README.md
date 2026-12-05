@@ -34,7 +34,8 @@ above the same call under forced-balance routing, with that balanced call's
 FLOPs/bytes. Every rung from R2 takes `slot_time_ms − slot_routing_imbalance_ms`
 (`fold::balanced_time_ms`); rows carrying a value are folded once more at
 observed times, and the difference is `imbalance_routing`, the routing part of
-`R1 − R2` (level field beside `imbalance`, per kernel `routing_imbalance`). See
+`R1 − R2`: cross-rank imbalance plus within-rank expert skew, since the
+reference is uniform over every slot (level field beside `imbalance`, per kernel `routing_imbalance`). See
 `doc/components/optimal_analyze.md`, "Routed-expert imbalance inside a fused EP
 MoE leaf". A log without the column folds as before.
 

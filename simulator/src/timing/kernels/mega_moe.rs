@@ -69,7 +69,7 @@ impl MegaMoeKernelConfig {
     /// forced load balance): equal expected rows on every slot and rank, the
     /// same total routed rows (`ep_size · num_tokens · top_k`). It is the
     /// balanced reference a routed call's time is compared with
-    /// ([`crate::op::moe::MegaMoeLayersOp`]). Forced balance ignores the
+    /// ([`crate::op::moe::MegaMoeBalancedReference`]). Forced balance ignores the
     /// demand, so it is set to uniform: one reference serves every layer, and
     /// a forced-balance run reads the same profile rows.
     pub fn with_balanced_routing(&self) -> Self {
