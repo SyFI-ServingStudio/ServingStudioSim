@@ -51,7 +51,7 @@ struct ScoreArgs {
     unsigned long long *trace;
     unsigned *planes;
 };
-template <int R, int KStages, int DStages> constexpr int tensor_columns() {
+template <int R, int KStages, int DStages> __host__ __device__ constexpr int tensor_columns() {
     constexpr int used = DStages * (16 * R) + KStages * 4 + ((16 * R + 127) / 128) * 4;
     return used <= 64 ? 64 : used <= 128 ? 128 : used <= 256 ? 256 : 512;
 }
