@@ -480,7 +480,8 @@ impl DraftTpAllReduce {
 
     fn eval(&self, rows: u32, ev: &mut Evaluator) {
         let zero = rows == 0;
-        let use_fused = !zero && self.fused.is_some() && rows <= self.max_fused_tokens;
+        let use_fused = !zero && self.fused.is_some()
+            && (rows <= self.max_fused_tokens || self.large.is_none());
         if let Some(fused) = &self.fused {
             push(fused, AllReduceFusionKernelInput { num_tokens: rows }, !use_fused, ev);
         }
