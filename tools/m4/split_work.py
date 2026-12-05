@@ -9,6 +9,10 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--out", required=True, type=Path)
 p.add_argument("--gpu", required=True)
 p.add_argument("inputs", nargs="+", type=Path)
+p.add_argument("--only-missing", type=Path, metavar="DB",
+               help="Keep rows absent from this profile DB, using the registered argument schema.")
+p.add_argument("--retarget", action="store_true",
+               help="Look up these same shapes on --gpu, regardless of the input GPU.")
 args = p.parse_args()
 files = defaultdict(dict)
 for path in args.inputs:
@@ -19,9 +23,23 @@ for path in args.inputs:
         raise ValueError(f"{path}: unrecognized schema")
     for unit in doc["units"]:
         kind, backend, gpu = (unit[k] for k in ("kernel_kind", "backend", "gpu_name"))
+        if args.retarget:
+            gpu = args.gpu
         if gpu != args.gpu:
             raise ValueError(f"{path}: unexpected GPU {gpu}")
-        for spec in unit["specs"]:
+        specs = unit["specs"]
+        if args.only_missing:
+            from profiling.db.batch import coerce_args
+            from profiling.db.registry import find_kernel_profiler_spec
+            from profiling.db.table import MissingEntry, Table
+
+            registered = find_kernel_profiler_spec(kind, backend)
+            table = Table(registered, args.only_missing)
+            typed = [coerce_args(registered.args_schema, spec) for spec in specs]
+            results = table.query(typed, backend=backend, gpu_name=gpu)
+            specs = [spec for spec, result in zip(specs, results, strict=True)
+                     if isinstance(result, MissingEntry)]
+        for spec in specs:
             group = kind
             if kind == "sparse_shared_kv_mqa_attention":
                 group = "attention-decode" if spec["rows_per_request"] else "attention-prefill"
