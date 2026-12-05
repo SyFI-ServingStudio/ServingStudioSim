@@ -12,6 +12,19 @@ from batched import force_displacement, full_reference, two_cta
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output
 
+DEFAULT_INPUTS = Path(__file__).with_name("evidence") / "workload-step-inputs.json"
+
+
+def workload_step(deployment, requests, mean_k):
+    for step in json.loads(DEFAULT_INPUTS.read_text()):
+        if (
+            step["deployment"] == deployment
+            and step["requests"] == requests
+            and step["target_mean"] == 1024 * mean_k
+        ):
+            return step
+    raise ValueError(f"No {deployment} verify step for {requests} requests at {mean_k} Ki tokens")
+
 
 def workload_metadata(lengths, seed):
     rng = np.random.default_rng(seed)
@@ -92,7 +105,7 @@ def main():
     p.add_argument(
         "--inputs",
         type=Path,
-        default=Path(__file__).with_name("evidence") / "workload-step-inputs.json",
+        default=DEFAULT_INPUTS,
     )
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--deployment", choices=["dp8", "tp8"], required=True)

@@ -185,21 +185,11 @@ if __name__ == "__main__":
     if a.target_k is None:
         args = physical_inputs(a.rows, 131072, 128, 9)
     else:
-        import json
-        from pathlib import Path
+        from workload_bench import workload_inputs, workload_step
 
-        from workload_bench import workload_inputs
-
-        steps = json.loads(
-            (Path(__file__).with_name("evidence") / "workload-step-inputs.json").read_text()
-        )
-        rank_step = next(
-            s
-            for s in steps
-            if s["deployment"] == "dp8"
-            and 9 * s["requests"] == a.rows
-            and s["target_mean"] == 1024 * a.target_k
-        )
+        if a.rows % 9:
+            p.error("A workload verify step has nine rows per request")
+        rank_step = workload_step("dp8", a.rows // 9, a.target_k)
         args = workload_inputs(rank_step["lengths"], 128, 3945)
     q, kv, ids, table, req, pos, out = args
     c = geometry(

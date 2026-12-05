@@ -6,7 +6,7 @@ from statistics import median
 import cutlass
 import cutlass.cute as cute
 import torch
-from batched import force_displacement, physical_inputs
+from batched import force_displacement, full_reference, physical_inputs
 from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
@@ -21,7 +21,7 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     geometry,
     make_launch,
 )
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output, reference
+from profiling.runners.attention.sparse_shared_kv_inputs import check_output
 
 STAGES = ("setup", "ring", "scaffold", "qk", "softmax", "pv", "main", "full")
 
@@ -50,7 +50,8 @@ def body(c, stage):
         mad.lo.u32 sp,ks,32768,sm; ld.shared.u32 tmp,[sp+32768]; xor.b32 sums0,sums0,tmp;
         mad.lo.u32 br,ks,8,sm; add.u32 br,br,169120; mbarrier.arrive.shared::cta.b64 _,[br];
         add.u32 t,t,1; setp.lt.u32 pred,t,{16 // c.splits}; @pred bra RING_LOOP;
-        mad.lo.u32 idx,bi,{c.splits},split; mul.wide.u32 gp,idx,{128 * 192 * (4 if c.splits > 1 else 2)};
+        mad.lo.u32 idx,bi,{c.splits},split;
+        mul.wide.u32 gp,idx,{128 * 192 * (4 if c.splits > 1 else 2)};
         add.u64 gp,gp,optr; st.global.u32 [gp],sums0; bra END;
         """
         return source[:start] + consumer + prod + source[end:]
@@ -110,10 +111,17 @@ class Prefix(PagedAttention):
         _probe(ptrs, smem, self.config, self.stage)
 
 
-def run(rows, stages, repeats, ncu):
-    args = physical_inputs(rows, 131072, 128, 9)
+def run(rows, stages, repeats, ncu, rank_step=None):
+    if rank_step is None:
+        args = physical_inputs(rows, 131072, 128, 9)
+        label = ("LEDGER", rows)
+    else:
+        from workload_bench import workload_inputs
+
+        args = workload_inputs(rank_step["lengths"], 128, 3945)
+        label = ("WORKLOAD_LEDGER", rank_step["regime"], rows, rank_step["target_mean"] // 1024)
     q, kv, ids, table, req, pos, out = args
-    expected = torch.stack([reference(args, 16, i) for i in range(rows)])
+    expected = full_reference(args, 16)
     full = make_launch(args, 16)
     full()
     check_output(out, expected)
@@ -172,12 +180,14 @@ def run(rows, stages, repeats, ncu):
             us = 1000 * Timer.cupti(calls[s], warmup=3, min_duration_ms=5, min_rep=12, max_rep=64)
             results[s].append(us)
     for name, values in results.items():
-        print("LEDGER", rows, c.splits, name, median(values), *values, flush=True)
+        print(*label, c.splits, name, median(values), *values, flush=True)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--rows", type=int, nargs="+", default=[36, 1152])
+    shapes = p.add_mutually_exclusive_group()
+    shapes.add_argument("--rows", type=int, nargs="+")
+    shapes.add_argument("--workload-target", nargs="+", metavar="REQUESTS:MEAN_K")
     p.add_argument("--stages", nargs="+", choices=STAGES, default=STAGES)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--ncu", action="store_true")
@@ -185,5 +195,13 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = False
     if not a.ncu:
         force_displacement()
-    for rows in a.rows:
-        run(rows, a.stages, a.repeats, a.ncu)
+    if a.workload_target:
+        from workload_bench import workload_step
+
+        for spec in a.workload_target:
+            requests, mean_k = (int(x) for x in spec.split(":"))
+            rank_step = workload_step("dp8", requests, mean_k)
+            run(requests * 9, a.stages, a.repeats, a.ncu, rank_step)
+    else:
+        for rows in a.rows or (36, 1152):
+            run(rows, a.stages, a.repeats, a.ncu)
