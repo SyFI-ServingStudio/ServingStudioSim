@@ -49,12 +49,14 @@ def check(call, weights):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
+    sizes = (512, 1024, 2048, 4096, 8192)
+    parser.add_argument("--tokens", type=int, nargs="+", choices=sizes, default=sizes)
     args = parser.parse_args()
     histograms = json.loads(args.work.read_text())["units"][0]["specs"]
     cases = []
     for hist in histograms:
         n = hist["num_tokens"]
-        if n not in (512, 1024, 2048, 4096, 8192):
+        if n not in args.tokens:
             continue
         spec = dict(
             num_tokens=n,
