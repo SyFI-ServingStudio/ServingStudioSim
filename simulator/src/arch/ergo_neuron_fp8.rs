@@ -250,6 +250,10 @@ pub struct ErgoNeuronParallel {
     /// Decode MoE slope per gathered row (ms), and the per-layer region overhead
     /// of per-layer decode regions (ms; 0 = the fused-collective `b` model).
     pub decode_moe_row_ms: f32,
+    /// Global decode attention: scale on the fold-model time (0 = KV bytes / 2)
+    /// and a fixed extra per global layer per decode step (ms).
+    pub kv_attn_scale: f32,
+    pub global_layer_extra_ms: f32,
     pub decode_layer_overhead_ms: f32,
     /// Speculative decoding (DSPARK): drafts per verify (0 = off), the verify
     /// step's cost over a 1-token decode step, and the drafter per step (ms).
@@ -327,6 +331,8 @@ impl ErgoNeuronParallel {
             coll_a_scale: 1.0,
             coll_moe_a_scale: 1.0,
             decode_moe_row_ms: 0.0,
+            kv_attn_scale: 0.0,
+            global_layer_extra_ms: 0.0,
             decode_layer_overhead_ms: 0.0,
             draft_tokens: 0,
             verify_extra_ms: 0.0,
@@ -1910,8 +1916,15 @@ impl ErgoNeuronCore {
                             y.m.time_ms = (0.03 + 0.93e-6 * (rows * keys) as f32) * scale(rows as u32);
                         }
                         if mixer == Mixer::Global {
-                            // What-if FP8 KV: the KV-read-bound decode core reads half the bytes.
-                            y.m.time_ms *= f32::from(p.global_kv_bytes as u16) / 2.0;
+                            // FP8 KV: half the KV bytes (`kv_attn_scale` > 0 overrides, e.g.
+                            // 1.0 when FP8 dequant offsets the saving), plus the per-layer
+                            // extra of the gated-split layout (j364: 8 stripes + dequant).
+                            y.m.time_ms *= if p.kv_attn_scale > 0.0 {
+                                p.kv_attn_scale
+                            } else {
+                                f32::from(p.global_kv_bytes as u16) / 2.0
+                            };
+                            y.m.time_ms += p.global_layer_extra_ms;
                         }
                         x.add(y);
                     }

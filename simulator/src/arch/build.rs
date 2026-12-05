@@ -2486,6 +2486,8 @@ fn ergo_neuron_core(
         coll_a_scale: spec.coll_a_scale as f32,
         coll_moe_a_scale: spec.coll_moe_a_scale as f32,
         decode_moe_row_ms: spec.decode_moe_row_ms as f32,
+        kv_attn_scale: spec.kv_attn_scale as f32,
+        global_layer_extra_ms: spec.global_layer_extra_ms as f32,
         decode_layer_overhead_ms: spec.decode_layer_overhead_ms as f32,
         draft_tokens,
         verify_extra_ms: spec.verify_extra_ms as f32,

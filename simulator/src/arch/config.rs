@@ -493,6 +493,12 @@ pub struct ErgoNeuronSpec {
     pub decode_moe_row_ms: f64,
     #[serde(default)]
     #[param(default = 0.0)]
+    pub kv_attn_scale: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub global_layer_extra_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
     pub decode_layer_overhead_ms: f64,
     /// Speculative selector only: verify-step excess over a 1-token decode step
     /// and the drafter per step (ms).
