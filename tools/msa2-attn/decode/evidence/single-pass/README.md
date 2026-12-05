@@ -19,3 +19,5 @@ The five controlled S4 comparisons use the individual patches in [experiments](.
 The nine alternating cold comparisons between the swizzled output release and its immediate parent are in [cursor-paired.csv](drain/cursor-paired.csv). Four real workload shapes use `rows:mean_K` and the S4 continuity fixture uses `1152`.
 
 [Workload ladders](drain/workload-ledger.csv) retain request-level context heterogeneity. For 99 and 34 requests, each tail rung executes the complete prefix before progressively adding work to the final split. The prefix-only measurement uses a separate call. [Workload IKET](drain/workload-iket.csv) records the two kernel phases for those shapes and the individual warp ranges for 81 and 29 requests. The Perfetto files are stored alongside the table.
+
+The [Rust grid audit](drain/rust-grid.csv) evaluates each measured B200 coordinate with a single backend and its exact verify width. The maximum relative error compares the Rust time with the SQLite row. Each SHA-256 covers the ordered JSON sequence of row count, context, measured milliseconds and profiling run key, sorted by row count and context.
