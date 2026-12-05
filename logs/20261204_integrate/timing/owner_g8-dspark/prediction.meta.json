@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "prediction_id": "p_953bb7a040e04a5c99ae4314c6e90a71",
+  "selector": "speculative_iter",
+  "arch_type": "minimax_m4_owner_attn_ep_moe_dspark",
+  "gpu": "NVIDIA B200",
+  "gpu_count": 8,
+  "config_file": "predict-owner_g8-dspark.json",
+  "cases_file": "prediction.cases.json",
+  "case_count": 6
+}

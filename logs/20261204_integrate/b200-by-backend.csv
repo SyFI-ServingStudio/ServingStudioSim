@@ -1,0 +1,7 @@
+kernel_kind,backend,default_arch,ag_rs_extra,qualification_extra,unique_rows
+all_reduce_fusion,flashinfer_mnnvl,29,0,0,29
+sparse_shared_kv_mqa_attention,cute_paged_decode,0,0,36,36
+sparse_shared_kv_mqa_attention,gluon_paged_tcgen05,0,0,36,36
+sparse_shared_kv_mqa_attention,split_decode,0,0,36,36
+sparse_shared_kv_mqa_attention,tilelang,0,0,2376,2376
+sparse_shared_kv_mqa_attention,triton,0,0,36,36

@@ -1,0 +1,197 @@
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Profile DB merge published
+Output: /raid/kanzhu/ServingStudio/tmp/tmp428xljy_/union
+Report: /raid/kanzhu/ServingStudio/wt-minimax-m4/logs/20261204_integrate/merges/fill-db-13efd74b.json
+Rows: 0 inserted, 93 duplicates, 0 conflicts
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Profile DB merge published
+Output: /raid/kanzhu/ServingStudio/tmp/tmpd_gj1ghx/union
+Report: /raid/kanzhu/ServingStudio/wt-minimax-m4/logs/20261204_integrate/merges/fill-db_gemm_a-13efd74b.json
+Rows: 0 inserted, 136 duplicates, 0 conflicts
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Profile DB merge published
+Output: /raid/kanzhu/ServingStudio/tmp/tmpfoivdo6z/union
+Report: /raid/kanzhu/ServingStudio/wt-minimax-m4/logs/20261204_integrate/merges/fill-db_gemm_b-13efd74b.json
+Rows: 0 inserted, 136 duplicates, 0 conflicts
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Profile DB merge published
+Output: /raid/kanzhu/ServingStudio/tmp/tmpocn9m_dz/union
+Report: /raid/kanzhu/ServingStudio/wt-minimax-m4/logs/20261204_integrate/merges/b200-db-13efd74b.json
+Rows: 0 inserted, 55 duplicates, 0 conflicts
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.17s
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+uv sync
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Resolved 99 packages in 0.84ms
+Audited 96 packages in 1ms
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.0.3, pluggy-1.6.0
+rootdir: /raid/kanzhu/ServingStudio/wt-minimax-m4
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.14.1, xdist-3.8.0
+created: 16/16 workers
+16 workers [6396 items]
+
+......................................................................s. [  1%]
+......................................................s................. [  2%]
+........................................................................ [  3%]
+........................................................................ [  4%]
+........................................................................ [  5%]
+........................................................................ [  6%]
+.................................s...................................... [  7%]
+........................................................................ [  9%]
+........................................................................ [ 10%]
+.................................s............sss....................... [ 11%]
+........................................................................ [ 12%]
+........................................................................ [ 13%]
+........................................................................ [ 14%]
+........................................................................ [ 15%]
+........................................................................ [ 16%]
+........................................................................ [ 18%]
+........................................................................ [ 19%]
+........................................................................ [ 20%]
+........................................................................ [ 21%]
+........................................................................ [ 22%]
+........................................................................ [ 23%]
+........................................................................ [ 24%]
+........................................................................ [ 25%]
+........................................................................ [ 27%]
+........................................................................ [ 28%]
+........................................................................ [ 29%]
+...................................................................s.... [ 30%]
+........................................................................ [ 31%]
+........................................................................ [ 32%]
+........................................................................ [ 33%]
+........................................................................ [ 34%]
+........................................................................ [ 36%]
+........................................................................ [ 37%]
+........................................................................ [ 38%]
+........................................................................ [ 39%]
+........................................................................ [ 40%]
+........................................................................ [ 41%]
+........................................................................ [ 42%]
+......................................................................s. [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 46%]
+........................................................................ [ 47%]
+........................................................................ [ 48%]
+........................................................................ [ 49%]
+........................................................................ [ 50%]
+........................................................................ [ 51%]
+........................................................................ [ 52%]
+........................................................................ [ 54%]
+........................................................................ [ 55%]
+........................................................................ [ 56%]
+........................................................................ [ 57%]
+...................................................s.................... [ 58%]
+..........................s......s...................................... [ 59%]
+......................................s................................. [ 60%]
+........................................................................ [ 61%]
+........................................................................ [ 63%]
+........................................................................ [ 64%]
+........................................................................ [ 65%]
+........................................................................ [ 66%]
+.......................s................................................ [ 67%]
+........................................................................ [ 68%]
+........................................................................ [ 69%]
+........................................................................ [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 73%]
+........................................................................ [ 74%]
+........................................................................ [ 75%]
+........................................................................ [ 76%]
+........................................................................ [ 77%]
+........................................................................ [ 78%]
+........................................................................ [ 79%]
+........................................................................ [ 81%]
+........................................................................ [ 82%]
+........................................................................ [ 83%]
+........................................................................ [ 84%]
+........................................................................ [ 85%]
+..................................................................sss... [ 86%]
+..............s.sss.ss.................................................. [ 87%]
+........................................................................ [ 88%]
+....................s................................................... [ 90%]
+........................................................................ [ 91%]
+........................................................................ [ 92%]
+.................................s..sss.ss..ss.sss.s.....ss...s......... [ 93%]
+........................................................................ [ 94%]
+........................................................................ [ 95%]
+........................................................................ [ 96%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+............................................................             [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: 16 warnings
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/torch/cuda/__init__.py:1007: UserWarning: Can't initialize NVML
+    raw_cnt = _raw_device_count_nvml()
+
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2060: DeprecationWarning: tcgen05.OperandMajorMode is deprecated, use cute.nvgpu.OperandMajorMode instead
+    a_major_mode: tcgen05.OperandMajorMode,
+
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2062: DeprecationWarning: tcgen05.OperandMajorMode is deprecated, use cute.nvgpu.OperandMajorMode instead
+    b_major_mode: tcgen05.OperandMajorMode,
+
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:99: DeprecationWarning: tcgen05.OperandMajorMode is deprecated, use cute.nvgpu.OperandMajorMode instead
+    from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
+
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params8-workload8-400-no upload 'abc']
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params8-workload8-400-no upload 'abc']
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=3640274) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_presets_list_axes_captures_and_a_configuration_says_what_it_runs
+tests/test_public_simulate.py::test_presets_list_axes_captures_and_a_configuration_says_what_it_runs
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=3639396) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_a_request_ending_inside_the_draft_window_is_served_whole
+tests/test_public_simulate.py::test_a_request_ending_inside_the_draft_window_is_served_whole
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=3640550) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params15-workload15-422-None]
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params15-workload15-422-None]
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=3639338) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_an_uploaded_workload_is_kept_and_simulated
+tests/test_public_simulate.py::test_an_uploaded_workload_is_kept_and_simulated
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=3641455) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params1-workload1-400-has no member]
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params1-workload1-400-has no member]
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=3639430) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================ 6357 passed, 39 skipped, 43 warnings in 34.32s ================
+test result: ok. 2008 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 4.83s

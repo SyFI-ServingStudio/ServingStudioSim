@@ -1,0 +1,162 @@
+[
+  {
+    "run": "dp8-decode",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  },
+  {
+    "run": "dp8-dspark",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  },
+  {
+    "run": "owner_g4-decode",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  },
+  {
+    "run": "owner_g4-dspark",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": true
+  },
+  {
+    "run": "owner_g8-decode",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  },
+  {
+    "run": "owner_g8-dspark",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  },
+  {
+    "run": "tp8-decode",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  },
+  {
+    "run": "tp8-dspark",
+    "candidates": {
+      "decode": [
+        "cute_paged_decode",
+        "gluon_paged_tcgen05",
+        "split_decode",
+        "tilelang",
+        "triton"
+      ],
+      "prefill": [
+        "fa4_paged_prefill",
+        "sm100_paged_umma",
+        "tilelang",
+        "triton",
+        "trtllm_selected_pages"
+      ]
+    },
+    "draft_nccl_all_reduce": false
+  }
+]

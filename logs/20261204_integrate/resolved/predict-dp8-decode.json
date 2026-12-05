@@ -1,0 +1,15 @@
+{
+  "arch": {
+    "speculative_iter": {
+      "type": "minimax_m4_dp_attn_ep_moe_dspark",
+      "model_config": "model/config/minimax_m4.json",
+      "fp8": true,
+      "dp_size": 8,
+      "draft_tokens": 0,
+      "max_model_len": 1048576
+    }
+  },
+  "gpu": "NVIDIA B200",
+  "log_dir": "logs/20261204_integrate/timing/dp8-decode",
+  "cases_file": "dp8-decode-cases.json"
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "groups": [
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      },
+      {
+        "decode_count": 2,
+        "average_decode_length": 131072
+      }
+    ]
+  }
+]

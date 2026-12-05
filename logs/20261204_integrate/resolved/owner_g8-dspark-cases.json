@@ -1,0 +1,207 @@
+[
+ {
+  "groups": [
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 16,
+    "average_decode_length": 131072
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      2048
+     ]
+    ]
+   },
+   {},
+   {},
+   {},
+   {},
+   {},
+   {},
+   {}
+  ]
+ },
+ {
+  "groups": [
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072,
+    "prefill_chunk_pairs": [
+     [
+      65536,
+      512
+     ]
+    ]
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 2,
+    "average_decode_length": 131072
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 4,
+    "average_decode_length": 131072
+   }
+  ]
+ },
+ {
+  "groups": [
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   },
+   {
+    "decode_count": 128,
+    "average_decode_length": 131072
+   }
+  ]
+ }
+]

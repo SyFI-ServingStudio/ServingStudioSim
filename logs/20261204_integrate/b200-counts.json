@@ -1,0 +1,7 @@
+{
+  "specs": 2549,
+  "files": {
+    "all_reduce_fusion-4-7168-bf16-nvlink": 29,
+    "attention-decode": 2520
+  }
+}
