@@ -49,7 +49,10 @@ def check():
     if large.exists():
         newer = records(large)
         original = records(OLD / "ep1_moe_measured.csv")
-        assert len(original) == 55 and set(original[0]) <= set(newer[0])
+        # 55 was the row count when the old study froze this file; the m4-pricing rerun regenerated it
+        # (195 rows, committed in 154c9e70). Pin the committed file by row count and content hash.
+        assert len(original) == 195 and sha(OLD / "ep1_moe_measured.csv") == "0217278e331b55b7e60d2585b5f188e62b02b8b9148e4c92add58984e0c96ccf"
+        assert set(original[0]) <= set(newer[0])
         assert {12288, 16384, 24576, 32768, 49152, 65536} <= {int(r["num_tokens"]) for r in newer}
         for row in newer:
             assert int(row["ep_size"]) == 1 and int(row["num_experts"]) == 384
