@@ -1,0 +1,43 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "p2p_intra": "a0c2736c6aa1aab82154386f60cf1e9abc49f363eb7186ac7a3162a17fd8d66d"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-pp/tmp/pp/base-p2p"
+  },
+  "output": {
+    "files": {
+      "p2p_intra": "74c982ee6c3bac8c941374375e9dc64d16e65c3d7608ecc6905fc39164939edd"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-pp/tmp/pp/merged-p2p",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "p2p_intra": "4c89978f9cf3c5f735ef582891f2a4df7a53657d710ab15d65cb583e5b6ff83f"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-pp/tmp/pp/p2p-db"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 1,
+    "left_rows": 57,
+    "right_rows": 1,
+    "table_count": 1
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 1,
+      "left_rows": 57,
+      "right_rows": 1,
+      "table": "p2p_intra"
+    }
+  ]
+}
