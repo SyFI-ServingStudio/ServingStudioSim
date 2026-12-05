@@ -6,6 +6,7 @@ The stage clock follows pipeline_stage_worker.rs, with eight batches in flight.
 
 import argparse
 import csv
+import gzip
 import itertools
 import json
 import math
@@ -101,7 +102,12 @@ def main():
             ["target/release/simulator", "timing-predict", config_file], env=env, check=True
         )
     raw = run_dir / "raw"
-    section = json.loads((raw / "cost_manifest/worker_predict_0.json").read_text())["sections"][0]
+    manifest = raw / "cost_manifest/worker_predict_0.json"
+    if manifest.exists():
+        contents = manifest.read_bytes()
+    else:
+        contents = gzip.decompress(manifest.with_suffix(".json.gz").read_bytes())
+    section = json.loads(contents)["sections"][0]
     rows = pq.read_table(raw / "cost_log/worker_predict_0.parquet").to_pylist()
     stage_rows, ledger, clocks = [], [], []
     leaves = stage_leaves(section)
