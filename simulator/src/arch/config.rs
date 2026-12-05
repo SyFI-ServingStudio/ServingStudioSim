@@ -482,6 +482,26 @@ pub struct ErgoNeuronSpec {
     #[serde(default = "default_ergo_one")]
     #[param(default = 1.0)]
     pub coll_b_scale: f64,
+    #[serde(default = "default_ergo_one")]
+    #[param(default = 1.0)]
+    pub coll_a_scale: f64,
+    #[serde(default = "default_ergo_one")]
+    #[param(default = 1.0)]
+    pub coll_moe_a_scale: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub decode_moe_row_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub decode_layer_overhead_ms: f64,
+    /// Speculative selector only: verify-step excess over a 1-token decode step
+    /// and the drafter per step (ms).
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub verify_extra_ms: f64,
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub drafter_ms: f64,
     #[serde(default)]
     #[param(default = 0.0)]
     pub global_prefill_fixed_ms: f64,
@@ -1821,6 +1841,17 @@ pub enum IterArchSel {
         #[serde(flatten)]
         neuron: ErgoNeuronSpec,
     },
+    /// [`Self::ErgoNeuronFp8`] with DSPARK speculative decoding (verify rows
+    /// spread one per DP group; acceptance from the trace).
+    ErgoNeuronFp8Speculative {
+        #[serde(flatten)]
+        model: ModelSpec,
+        #[serde(flatten)]
+        neuron: ErgoNeuronSpec,
+        #[serde(default = "default_glm53_neuron_draft_tokens")]
+        #[param(default = 3, cache_key)]
+        draft_tokens: u32,
+    },
 }
 
 impl IterArchSel {
@@ -1860,7 +1891,8 @@ impl IterArchSel {
             | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { model, .. }
             | Self::Glm53FlashNeuronFp8 { model, .. }
             | Self::Glm53FlashNeuronFp8Speculative { model, .. }
-            | Self::ErgoNeuronFp8 { model, .. } => model,
+            | Self::ErgoNeuronFp8 { model, .. }
+            | Self::ErgoNeuronFp8Speculative { model, .. } => model,
         }
     }
 
@@ -1890,7 +1922,8 @@ impl IterArchSel {
             }
             Self::Glm53FlashNeuronFp8 { neuron, .. }
             | Self::Glm53FlashNeuronFp8Speculative { neuron, .. } => Ok(neuron.max_model_len),
-            Self::ErgoNeuronFp8 { neuron, .. } => Ok(neuron.max_model_len),
+            Self::ErgoNeuronFp8 { neuron, .. }
+            | Self::ErgoNeuronFp8Speculative { neuron, .. } => Ok(neuron.max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,

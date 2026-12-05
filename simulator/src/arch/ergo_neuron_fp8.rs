@@ -50,7 +50,9 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{
+    IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput,
+};
 use crate::arch::glm53_flash_neuron_fp8::{KindTimeScale, RegionGranularity};
 use crate::arch::kv_layout::{gqa_placement, EngineOverhead, KvCacheLayout, KvCachePart};
 use crate::common::Fabric;
@@ -241,6 +243,19 @@ pub struct ErgoNeuronParallel {
     pub decode_step_extra_ms: f32,
     pub host_step_ms: f32,
     pub coll_b_scale: f32,
+    /// Scale on the fused-collective per-layer `a` (all kinds), and on the MoE
+    /// `a` alone (0 when the MoE row already includes its collectives).
+    pub coll_a_scale: f32,
+    pub coll_moe_a_scale: f32,
+    /// Decode MoE slope per gathered row (ms), and the per-layer region overhead
+    /// of per-layer decode regions (ms; 0 = the fused-collective `b` model).
+    pub decode_moe_row_ms: f32,
+    pub decode_layer_overhead_ms: f32,
+    /// Speculative decoding (DSPARK): drafts per verify (0 = off), the verify
+    /// step's cost over a 1-token decode step, and the drafter per step (ms).
+    pub draft_tokens: u32,
+    pub verify_extra_ms: f32,
+    pub drafter_ms: f32,
     /// Engine prefill MoE per 1k gathered rows (0 = the moe_partial rows).
     pub prefill_moe_ms_per_k: f32,
     /// Fixed per-1k-token chunk work per global / local prefill layer (j186).
@@ -309,6 +324,13 @@ impl ErgoNeuronParallel {
             decode_step_extra_ms: 0.0,
             host_step_ms: 0.0,
             coll_b_scale: 1.0,
+            coll_a_scale: 1.0,
+            coll_moe_a_scale: 1.0,
+            decode_moe_row_ms: 0.0,
+            decode_layer_overhead_ms: 0.0,
+            draft_tokens: 0,
+            verify_extra_ms: 0.0,
+            drafter_ms: 0.0,
             prefill_moe_ms_per_k: 0.0,
             global_prefill_fixed_ms: 0.0,
             local_prefill_fixed_ms: 0.0,
@@ -913,6 +935,8 @@ impl ForwardShape {
 #[derive(Clone, Debug, Default)]
 struct GroupStep {
     decode_reqs: u32,
+    /// Verify rows per decode request (1 without speculation).
+    query_len: u32,
     decode_max_kv: u32,
     /// Sum of the decode requests' KV lengths (paged attention reads each
     /// request's own context, not the longest).
@@ -1768,9 +1792,10 @@ impl ErgoNeuronCore {
                         Mixer::Local => local.0,
                         Mixer::Global => global.0,
                     },
-                    Op::RsWorld => moe.0,
+                    Op::RsWorld => moe.0 * p.coll_moe_a_scale,
                     _ => 0.0,
-                } * comm_scale(rows);
+                } * comm_scale(rows)
+                    * p.coll_a_scale;
             }
             return (x, None);
         }
@@ -1938,8 +1963,9 @@ impl ErgoNeuronCore {
                     && p.decode_moe_ms > 0.0
                     && n > 0
                 {
-                    // NKI decode MoE measured per layer in chained blocks (j226/j238).
-                    x.m.time_ms = p.decode_moe_ms;
+                    // NKI decode MoE measured per layer in chained blocks (j226/j238),
+                    // plus a per-gathered-row slope (j322 / j338: 1 -> 32 rows).
+                    x.m.time_ms = p.decode_moe_ms + p.decode_moe_row_ms * n as f32;
                 }
                 if ffn == Ffn::Moe
                     && self.forwards[plan.forward].view == View::Prefill
@@ -2062,7 +2088,15 @@ impl ErgoNeuronCore {
         // Fused decode collectives: `b` once per collective-bearing region (the
         // region's largest `b` among its layer kinds).
         let mut skew = 0.0;
-        if p.fused_coll && fw.view == View::Decode && decode_rows > 0 {
+        if fw.view == View::Decode
+            && decode_rows > 0
+            && p.decode_layer_overhead_ms > 0.0
+            && p.region_granularity == RegionGranularity::Layer
+        {
+            // Per-layer decode regions (block = 1): launch + sync + in-region
+            // collective skew per layer, fitted to j322 / j338.
+            skew = fw.layer_count() as f32 * p.decode_layer_overhead_ms;
+        } else if p.fused_coll && fw.view == View::Decode && decode_rows > 0 {
             let (local, global, moe) = fused_coll_ab(decode_rows, p.moe_tp);
             let (local, global, moe) = (
                 (local.0, local.1 * p.coll_b_scale),
@@ -2105,6 +2139,7 @@ impl ErgoNeuronCore {
         if let Some(v) = inputs.as_deref_mut() {
             v.clear();
         }
+        let spec = target.iter().any(|g| g.decode_reqs > 0 && g.query_len > 1);
         let shapes = self.shapes(target);
         let empty = ForwardShape::default();
         let view_index = |v: View| match v {
@@ -2185,7 +2220,13 @@ impl ErgoNeuronCore {
         }
         if let Some(slot) = self.leaves.iter().position(|l| l.op == Op::Step) {
             slots[slot].m.time_ms = if any {
-                self.parallel.step_overhead_ms + self.parallel.host_step_ms
+                self.parallel.step_overhead_ms
+                    + self.parallel.host_step_ms
+                    + if spec {
+                        self.parallel.verify_extra_ms + self.parallel.drafter_ms
+                    } else {
+                        0.0
+                    }
             } else {
                 0.0
             };
@@ -2213,6 +2254,7 @@ fn spread_over_groups(one: &GroupStep, dp: usize) -> Vec<GroupStep> {
     let mut groups = vec![
         GroupStep {
             decode_max_kv: one.decode_max_kv,
+            query_len: one.query_len,
             ..Default::default()
         };
         dp
@@ -2243,6 +2285,7 @@ fn unified_targets(batch: &UnifiedArchInput) -> Vec<GroupStep> {
         .iter()
         .map(|g| GroupStep {
             decode_reqs: g.decode_kv_lens.len() as u32,
+            query_len: 1,
             decode_max_kv: g.decode_kv_lens.iter().copied().max().unwrap_or(0),
             decode_sum_kv: g.decode_kv_lens.iter().map(|&k| u64::from(k)).sum(),
             chunks: g.prefill_chunk_pairs.clone(),
@@ -2290,6 +2333,87 @@ impl IterwiseUnifiedModel for ErgoNeuronFp8Model {
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.core.kv.clone()
+    }
+
+    fn gpus_per_replica(&self) -> u16 {
+        self.core.parallel.world as u16
+    }
+
+    fn num_attn_dp_groups(&self) -> u16 {
+        self.core.kv_partitions() as u16
+    }
+}
+
+/// DSPARK verify: the k + 1 verify rows of a request are spread one per DP
+/// group by the engine, so the step's device shape is the 1-token decode's;
+/// the measured verify excess and the drafter are charged per step
+/// (`verify_extra_ms`, `drafter_ms`). Acceptance comes from the trace.
+fn speculative_targets(batch: &SpeculativeArchInput) -> Vec<GroupStep> {
+    batch
+        .groups
+        .iter()
+        .map(|g| GroupStep {
+            decode_reqs: g.decode_requests.len() as u32,
+            query_len: g
+                .decode_requests
+                .iter()
+                .map(|r| r.query_len)
+                .max()
+                .unwrap_or(1)
+                .max(1),
+            decode_max_kv: g.decode_requests.iter().map(|r| r.kv_len).max().unwrap_or(0),
+            decode_sum_kv: g.decode_requests.iter().map(|r| u64::from(r.kv_len)).sum(),
+            chunks: g.prefill_chunk_pairs.clone(),
+        })
+        .collect()
+}
+
+/// Ergo on Trainium2 with DSPARK speculative decoding.
+pub struct ErgoNeuronFp8SpeculativeModel {
+    pub core: ErgoNeuronCore,
+}
+
+impl SpeculativeUnifiedModel for ErgoNeuronFp8SpeculativeModel {
+    fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
+        if batch.draft_tokens != self.core.parallel.draft_tokens {
+            return Err(format!(
+                "{}: built for {} draft tokens, the batch drafts {}",
+                self.core.name, self.core.parallel.draft_tokens, batch.draft_tokens
+            ));
+        }
+        self.core.check_groups(batch.groups.len())
+    }
+
+    fn eval_speculative_iter(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+    ) -> LeafMetrics {
+        self.core.eval(speculative_targets(batch), slots, scratch, None)
+    }
+
+    fn eval_speculative_iter_with_inputs(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+        inputs: &mut Vec<SlotInput>,
+    ) -> LeafMetrics {
+        self.core
+            .eval(speculative_targets(batch), slots, scratch, Some(inputs))
+    }
+
+    fn cost_log_manifest(&self) -> CostManifest {
+        self.core.manifest.clone()
+    }
+
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        self.core.kv.clone()
+    }
+
+    fn max_model_len(&self) -> u32 {
+        self.core.parallel.max_model_len
     }
 
     fn gpus_per_replica(&self) -> u16 {

@@ -82,6 +82,7 @@ pub fn list_params() -> Value {
                         ("glm53_flash_neuron_fp8", Glm53NeuronSpec::PARAMS),
                         ("glm53_flash_neuron_fp8_speculative", Glm53NeuronSpec::PARAMS),
                         ("ergo_neuron_fp8", ErgoNeuronSpec::PARAMS),
+                        ("ergo_neuron_fp8_speculative", ErgoNeuronSpec::PARAMS),
                     ],
                 ),
                 "layer_wise_attn": providers(AttnArchSel::SCHEMA),

@@ -564,6 +564,9 @@ pub enum IterWorkerSel {
         /// and cap running requests at their largest decode bucket.
         #[serde(default)]
         max_requests_per_partition: Option<u32>,
+        /// Host-DRAM prefix-cache tier per GPU (GB); see ChunkedPrefill.
+        #[serde(default)]
+        prefix_host_tier_gb: Option<f64>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -713,6 +716,10 @@ impl IterWorkerSel {
     pub(crate) fn prefix_host_tier_bytes(&self) -> u64 {
         match self {
             Self::ChunkedPrefill {
+                prefix_host_tier_gb: Some(gb),
+                ..
+            }
+            | Self::Speculative {
                 prefix_host_tier_gb: Some(gb),
                 ..
             } => (gb * 1e9) as u64,

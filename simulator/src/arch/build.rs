@@ -2417,8 +2417,36 @@ pub fn ergo_neuron_fp8(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::ergo_neuron_fp8::ErgoNeuronFp8Model> {
+    Ok(crate::arch::ergo_neuron_fp8::ErgoNeuronFp8Model {
+        core: ergo_neuron_core(model_spec, spec, 0, gpu, name, bridge)?,
+    })
+}
+
+/// Ergo with DSPARK speculative decoding.
+pub fn ergo_neuron_fp8_speculative(
+    model_spec: &ModelSpec,
+    spec: &ErgoNeuronSpec,
+    draft_tokens: u32,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_neuron_fp8::ErgoNeuronFp8SpeculativeModel> {
+    ensure!(draft_tokens > 0, "ergo_neuron_fp8_speculative needs draft_tokens >= 1");
+    Ok(crate::arch::ergo_neuron_fp8::ErgoNeuronFp8SpeculativeModel {
+        core: ergo_neuron_core(model_spec, spec, draft_tokens, gpu, name, bridge)?,
+    })
+}
+
+fn ergo_neuron_core(
+    model_spec: &ModelSpec,
+    spec: &ErgoNeuronSpec,
+    draft_tokens: u32,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_neuron_fp8::ErgoNeuronCore> {
     use crate::arch::ergo_neuron_fp8::{
-        ErgoModelCfg, ErgoNeuronCore, ErgoNeuronFp8Model, ErgoNeuronImpls, ErgoNeuronParallel,
+        ErgoModelCfg, ErgoNeuronCore, ErgoNeuronImpls, ErgoNeuronParallel,
     };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
         bail!("ergo_neuron_fp8 rejects num_layers/sim_num_layers overrides");
@@ -2455,6 +2483,13 @@ pub fn ergo_neuron_fp8(
         decode_step_extra_ms: spec.decode_step_extra_ms as f32,
         host_step_ms: spec.host_step_ms as f32,
         coll_b_scale: spec.coll_b_scale as f32,
+        coll_a_scale: spec.coll_a_scale as f32,
+        coll_moe_a_scale: spec.coll_moe_a_scale as f32,
+        decode_moe_row_ms: spec.decode_moe_row_ms as f32,
+        decode_layer_overhead_ms: spec.decode_layer_overhead_ms as f32,
+        draft_tokens,
+        verify_extra_ms: spec.verify_extra_ms as f32,
+        drafter_ms: spec.drafter_ms as f32,
         global_prefill_fixed_ms: spec.global_prefill_fixed_ms as f32,
         local_prefill_fixed_ms: spec.local_prefill_fixed_ms as f32,
         cp_prefill_overhead: spec.cp_prefill_overhead as f32,
@@ -2500,12 +2535,10 @@ pub fn ergo_neuron_fp8(
             .map(|e| Glm53NeuronKindTimeScale::parse(e))
             .collect::<Result<Vec<_>>>()?,
     };
-    Ok(ErgoNeuronFp8Model {
-        core: ErgoNeuronCore::build(name.to_string(), &model_cfg, parallel, bridge).context(
-            "building Ergo FP8 on Trainium2 (often a missing Neuron profile.db row: run \
-             tools/neuron-bench-import/ergo_rows.py)",
-        )?,
-    })
+    ErgoNeuronCore::build(name.to_string(), &model_cfg, parallel, bridge).context(
+        "building Ergo FP8 on Trainium2 (often a missing Neuron profile.db row: run \
+         tools/neuron-bench-import/ergo_rows.py)",
+    )
 }
 
 /// GLM-5.3-Flash FP8 on Trainium2 (glm5-trn2 seed engine), no MTP.
@@ -3041,7 +3074,8 @@ pub fn build_iter_model(
         | IterArchSel::DeepseekV41VllmDspark { .. }
         | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-        | IterArchSel::Glm53FlashNeuronFp8Speculative { .. } => {
+        | IterArchSel::Glm53FlashNeuronFp8Speculative { .. }
+        | IterArchSel::ErgoNeuronFp8Speculative { .. } => {
             bail!("timing-predict: use arch.speculative_iter for a speculative model")
         }
         IterArchSel::Glm53FlashNeuronFp8 { model, neuron } => {
@@ -3171,6 +3205,21 @@ pub fn build_speculative_iter_model(
                 *decoder_swa_bounded_replay,
                 *max_num_batched_tokens,
                 cudagraph_capture_sizes,
+                gpu,
+                name,
+                bridge,
+            )?),
+            *draft_tokens,
+        )),
+        IterArchSel::ErgoNeuronFp8Speculative {
+            model,
+            neuron,
+            draft_tokens,
+        } => Ok((
+            Box::new(ergo_neuron_fp8_speculative(
+                model,
+                neuron,
+                *draft_tokens,
                 gpu,
                 name,
                 bridge,
@@ -3501,7 +3550,8 @@ fn build_arch(
                     | IterArchSel::DeepseekV41VllmDspark { .. }
                     | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
                     | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-                    | IterArchSel::Glm53FlashNeuronFp8Speculative { .. } => {
+                    | IterArchSel::Glm53FlashNeuronFp8Speculative { .. }
+                    | IterArchSel::ErgoNeuronFp8Speculative { .. } => {
                         let (model, draft_tokens) = build_speculative_iter_model(
                             selector,
                             gpu,
