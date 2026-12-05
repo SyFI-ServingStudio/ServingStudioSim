@@ -1,0 +1,11 @@
+# H128 CuTe controls on B200
+
+The first compensated kernel is af25244a. Its high E4M3 probability and its residual both contribute to PV. Its split path writes an unnormalized FP32 numerator and an FP32 denominator and maximum. Measurements used disjoint request caches, a 256 MiB displacement and the full call through BF16 output. The workload CSV retains all three repeats from each backend on all 16 captured DP8 steps.
+
+At S4, the page-only ring took 99.18 µs versus 122.44 µs for the best independent row-gather control. Adding the softmax warps and converting probabilities into both planes raised the QK rung from 115.72 to 209.89 µs. Packing all high quartets before expanding them into residual pairs reduced full-call time from 247.07 to 202.44 µs in the matched encoder study. Staging the next query and its page IDs after the last TMA issue reduced the first implementation from 246.77 to 223.03 µs independently. These two differences share the original baseline.
+
+For 1×9@186K, writing coalesced quartets directly from TMEM and reading that layout in the merge took 13.91 µs versus 16.02 µs for the ordinary FP32 partial layout. Four- and eight-CTA clusters, an atomic last-CTA reduction, and a separate warp-per-head merge were also tested. The experiment CSV records the median and range of three alternating captures per candidate. Rows with different experiment names have separately measured baselines.
+
+The resident-tile control executes QK and both PV products and verifies both output accumulators. Linear regression of elapsed time on issued FLOPs across 8, 32, 64 and 128 repeats gives 4.168 PFLOP/s with a 21.98 µs intercept on this 592-CTA grid. The S4 logical one-plane MMA floor is 64.9 µs at this rate. The two-plane implementation issues 386.5 GFLOPs at S4, giving a 92.7 µs arithmetic floor.
+
+The IKET files contain CTA 0. Every traced run passed the full output oracle. The range CSV retains IKET's event counts. On the elected MMA warp the decoder labels two joins and one fewer TMA-wait range per persistent row. The other warp and tile counts match the implementation. The timelines have instrumentation overhead. The CUPTI ladders provide the reported cold-call durations.
