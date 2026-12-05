@@ -81,7 +81,7 @@ def body(c, stage):
     cut(sync, "bar.sync 3,128;", sync, after="W_EPI:")
     if stage == "pv":
         return source
-    slot = f"mad.lo.u32 ks,iter,16,t; rem.u32 ks,ks,{PERSISTENT_SLOTS};"
+    slot = "mov.u32 ks,seqslot;"
     cut(slot, "mad.lo.u32 br,ks,8,sm;", slot, after="W_P:")
     cut(sync, "CORR_SKIP:", sync, after="W_PREV:")
     if stage == "softmax":

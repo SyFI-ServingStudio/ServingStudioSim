@@ -26,6 +26,7 @@
 @ALLOCATE@
 ROW_LOOP:
     mov.u32 iter,0;
+@CURSOR_INIT@
     // One 128-head query and the page IDs for this CTA's contiguous split.
     setp.ge.u32 pred,tid,@PAGES_PER_SPLIT@;
     @pred bra META_END;
@@ -105,6 +106,7 @@ PROD_NEW:
     @pred mbarrier.arrive.expect_tx.shared::cta.b64 _,[br],32768;
     setp.lt.u32 pred,lane,8;
     @pred cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes [sp],[desc,{zz,zz,zz,phys}],[br];
+@ADVANCE_SLOT@
     add.u32 t,t,1;
     setp.lt.u32 pred,t,@NT@;
     @pred bra PROD_LOOP;
@@ -259,16 +261,7 @@ W_SOFT:
 @LOAD_VALID@
     tcgen05.wait::ld.sync.aligned;
 @SCORE_READ@
-    mov.u32 tmp,vld0;
-    min.u32 tmp,tmp,vld1;
-    min.u32 tmp,tmp,vld2;
-    min.u32 tmp,tmp,vld3;
-    min.u32 tmp,tmp,vld4;
-    min.u32 tmp,tmp,vld5;
-    min.u32 tmp,tmp,vld6;
-    min.u32 tmp,tmp,vld7;
-    setp.eq.u32 ok,tmp,16;
-    @ok bra ALL_VALID;
+@CHECK_VALID@
 @MASK@
 ALL_VALID:
 @MAX@

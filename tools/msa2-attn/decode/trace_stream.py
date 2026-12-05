@@ -78,7 +78,7 @@ def segments(c):
     commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];"
     span("mov.u32 ap,", commit, "Issue QK", after="W_QK:")
     span(
-        "mad.lo.u32 ks,iter,16,t;" if c.prefetch else "rem.u32 ks,t,4;",
+        "mov.u32 ks,seqslot;" if c.prefetch else "rem.u32 ks,t,4;",
         commit,
         "Issue PV from the KV ring",
         after="W_P:",

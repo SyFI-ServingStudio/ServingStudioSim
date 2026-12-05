@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-
 # Two query banks and five KV slots each occupy 32 KiB. Pack the CTA's
 # page maps, normalization state and barriers into the final 3 KiB.
 KV_BYTES = 32768
@@ -19,6 +18,7 @@ PERSISTENT_SLOTS = 5
 CONTROL = (2 + PERSISTENT_SLOTS) * KV_BYTES
 PERSISTENT_BYTES = CONTROL + 3072
 TMEM_POINTER = CONTROL + 352
+PARTIAL_PAGE_BITS = CONTROL + 288
 PAGE_MAPS = CONTROL + 384
 ROW_MAXIMA = PAGE_MAPS + 1024
 FINAL_DEN = ROW_MAXIMA + 1024
@@ -190,7 +190,18 @@ def _metadata(c, row, cursor, bank):
         # A signed logical index is validated before translation. A physical
         # page number uses fewer than 27 bits on both supported devices.
         base = PAGE_MAPS
-        store = "bfi.b32 phys,valid,phys,27,5; st.shared.b32 [sp],phys;"
+        # A warp translates 32 pages. Its ballot covers four tiles. The two
+        # maps each have four words, and their lifetime follows the query bank.
+        bank_offset = (
+            "and.b32 flagoff,iter,1; shl.b32 flagoff,flagoff,4;" if bank else "mov.u32 flagoff,0;"
+        )
+        store = f"""
+            bfi.b32 phys,valid,phys,27,5; st.shared.b32 [sp],phys;
+            setp.lt.u32 p2,valid,16; vote.sync.ballot.b32 bits,p2,0xffffffff;
+            {bank_offset}
+            shr.u32 xx,{cursor},5; mad.lo.u32 flagoff,xx,4,flagoff; add.u32 flagoff,flagoff,sm;
+            setp.eq.u32 p2,lane,0; @p2 st.shared.b32 [flagoff+{PARTIAL_PAGE_BITS}],bits;
+        """
     else:
         base = 163968
         store = "st.shared.u32 [sp],phys; st.shared.u32 [sp+1024],valid;"
@@ -281,6 +292,8 @@ def _row_schedule(c):
     # has finished with the query. KV slots have independent PV credits.
     schedule = dict.fromkeys(
         (
+            "CURSOR_INIT",
+            "ADVANCE_SLOT",
             "ROW_BANKS",
             "MAP_READY",
             "FIRST_RING",
@@ -325,17 +338,30 @@ def _row_schedule(c):
         mul.lo.u32 qbase,xx,32768;
         mul.lo.u32 mbase,xx,512;
     """
+    # The loader and both issuers traverse identical tile sequences. Each
+    # warp keeps its slot and barrier phase across persistent row boundaries.
+    advance_slot = f"""
+        add.u32 seqslot,seqslot,1; setp.eq.u32 p2,seqslot,{PERSISTENT_SLOTS};
+        @p2 mov.u32 seqslot,0; @p2 xor.b32 seqphase,seqphase,1;
+    """
     schedule.update(
         # Each 128-column score bank can be overwritten as soon as its
         # four softmax warps have loaded the scores. Keep the two probability
         # operands in TMEM columns 448..511 until their respective PVs retire.
+        CURSOR_INIT="""
+            .reg .u32 seqslot,seqphase,bits,flagoff,curpage,partial;
+            mov.u32 seqslot,0; mov.u32 seqphase,0;
+        """,
+        ADVANCE_SLOT=advance_slot,
         ISSUE_START="mov.u32 t,0; bra MMA_Q;",
         QK_TILE="",
         PV_NEXT=f"""
+            {advance_slot}
             add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra MMA_PV;
             {_advance(c, "PV_ROW")}
         """,
         QK_NEXT=f"""
+            {advance_slot}
             add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra MMA_Q;
             {_advance(c, "MMA_ROW")}
         """,
@@ -444,10 +470,29 @@ def _storage(c, tiles):
         count_loads.append(f"ld.shared.u32 vld{j},[sp+{j * 4}];")
         if persistent:
             count_loads.append(f"shr.u32 vld{j},vld{j},27;")
-    # The five-slot ring carries over the row boundary. A global tile
-    # number determines both its slot and its mbarrier generation.
-    tile = "ks" if persistent else "t"
-    phase_tile = "phase" if persistent else "t"
+    counts = "\n".join(count_loads)
+    if persistent:
+        load_valid = f"""
+            mad.lo.u32 curpage,t,2,side; and.b32 xx,iter,1; shl.b32 xx,xx,4;
+            shr.u32 yy,curpage,2; mad.lo.u32 flagoff,yy,4,xx; add.u32 flagoff,flagoff,sm;
+            ld.shared.u32 bits,[flagoff+{PARTIAL_PAGE_BITS}]; and.b32 xx,curpage,3;
+            shl.b32 xx,xx,3; shr.u32 partial,bits,xx; and.b32 partial,partial,255;
+        """
+        check_valid = "setp.eq.u32 ok,partial,0; @ok bra ALL_VALID;\n" + counts
+    else:
+        load_valid = counts
+        check_valid = """
+    mov.u32 tmp,vld0;
+    min.u32 tmp,tmp,vld1;
+    min.u32 tmp,tmp,vld2;
+    min.u32 tmp,tmp,vld3;
+    min.u32 tmp,tmp,vld4;
+    min.u32 tmp,tmp,vld5;
+    min.u32 tmp,tmp,vld6;
+    min.u32 tmp,tmp,vld7;
+    setp.eq.u32 ok,tmp,16;
+    @ok bra ALL_VALID;
+        """
     plan = dict(
         KV_SLOTS=slots,
         KV_BASE=base,
@@ -464,10 +509,10 @@ def _storage(c, tiles):
         STATE_BASE=ROW_MAXIMA if persistent else 166016,
         MAX_BASE=ROW_MAXIMA if persistent else 168064,
         UNPACK_PHYSICAL="and.b32 phys,phys,0x7FFFFFF;" if persistent else "",
-        LOAD_VALID="\n".join(count_loads),
-        KV_SLOT=("mad.lo.u32 ks,iter,16,t; " if persistent else "") + f"rem.u32 ks,{tile},{slots};",
-        KV_PHASE=("mad.lo.u32 phase,iter,16,t; " if persistent else "")
-        + f"div.u32 phase,{phase_tile},{slots};",
+        LOAD_VALID=load_valid,
+        CHECK_VALID=check_valid,
+        KV_SLOT="mov.u32 ks,seqslot;" if persistent else f"rem.u32 ks,t,{slots};",
+        KV_PHASE="mov.u32 phase,seqphase;" if persistent else f"div.u32 phase,t,{slots};",
         PREVIOUS_SLOT=("mad.lo.u32 tmp,iter,16,tmp; " if persistent else "")
         + f"rem.u32 yy,tmp,{slots};",
     )
@@ -523,7 +568,10 @@ def _storage(c, tiles):
                 sub.f32 fa,m,old; mul.f32 fa,fa,0f3db8aa3b; ex2.approx.ftz.f32 fa,fa;
                 fma.rn.f32 den,den,fa,z;
             """,
-            LAST_PV=f"add.u32 br,sm,{free + 8 * ((tiles - 1) % slots)}; mov.u32 phase,{((tiles - 1) // slots) % 2};",
+            LAST_PV=(
+                f"add.u32 br,sm,{free + 8 * ((tiles - 1) % slots)}; "
+                f"mov.u32 phase,{((tiles - 1) // slots) % 2};"
+            ),
         )
     return plan
 
