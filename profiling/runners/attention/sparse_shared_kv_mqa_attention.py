@@ -84,6 +84,10 @@ def _profile(
             from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
 
             launch = make_launch(args, block_size)
+        elif backend == "gluon_paged_tcgen05":
+            from profiling.runners.attention.sparse_shared_kv_explorer_gluon import make_launch
+
+            launch = make_launch(args, block_size)
         elif backend == "split_decode":
             from profiling.runners.attention.sparse_shared_kv_decode import make_launch
 
@@ -144,3 +148,7 @@ def profile_sm100_paged_umma(**kwargs):
 
 def profile_cute_paged_decode(**kwargs):
     return _profile("cute_paged_decode", **kwargs)
+
+
+def profile_gluon_paged_tcgen05(**kwargs):
+    return _profile("gluon_paged_tcgen05", **kwargs)

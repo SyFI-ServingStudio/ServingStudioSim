@@ -107,6 +107,11 @@ for backend, summary, url in (
         None,
     ),
     (
+        "gluon_paged_tcgen05",
+        "Paged Gluon FP8 UMMA attention for decode and speculative verification.",
+        None,
+    ),
+    (
         "split_decode",
         "Block-split FP8 MQA decode and multi-token verification, including partial reduction.",
         None,
