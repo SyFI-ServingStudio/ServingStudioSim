@@ -1773,6 +1773,7 @@ pools:
             max_batch_tokens: 8192,
             draft_tokens,
             acceptance_seed: Some(7),
+            srpt: false,
             prefix_tiers: Default::default(),
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
@@ -1781,6 +1782,27 @@ pools:
             kv_accounting: Default::default(),
             prefill_chunk_alignment: None,
             dp_placement: DpPlacement::RoundRobin,
+        }
+    }
+
+    #[test]
+    fn speculative_srpt_orders_both_fresh_and_started_prefills() {
+        use crate::worker::admission::StartedOrder;
+
+        let mut selector = speculative_worker(3);
+        for enabled in [false, true] {
+            let IterWorkerSel::Speculative { srpt, .. } = &mut selector else {
+                unreachable!()
+            };
+            *srpt = enabled;
+            let mut config = WorkerConfig::default();
+            selector.apply_chunked_scheduling("unified", &mut config).unwrap();
+            if enabled {
+                assert_eq!(config.pending_order, PendingOrderKind::ShortestPrefillFirst);
+                assert_eq!(config.started_order, StartedOrder::ShortestRemaining);
+            } else {
+                assert_eq!(config.started_order, StartedOrder::StartOrder);
+            }
         }
     }
 

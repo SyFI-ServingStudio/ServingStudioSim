@@ -1275,6 +1275,10 @@ pub enum IterWorkerSel {
         /// Per-attention-rank host tiers behind the retained prefix cache.
         #[serde(flatten)]
         prefix_tiers: PrefixTierSpec,
+        /// Schedule fresh and partially processed prefills by remaining tokens.
+        #[serde(default)]
+        #[param(default = false)]
+        srpt: bool,
         /// Chunked-prefill cap: max tokens per batch. Decode spends it in query
         /// rows, so a resident decode costs the whole verify width here, and
         /// every scheduled request also costs the arch's drafting slots
@@ -1558,6 +1562,13 @@ impl IterWorkerSel {
         owner: &str,
         config: &mut WorkerConfig,
     ) -> Result<()> {
+        if let Self::Speculative { srpt, .. } = self {
+            if *srpt {
+                config.pending_order = PendingOrderKind::ShortestPrefillFirst;
+                config.started_order = StartedOrder::ShortestRemaining;
+            }
+            return Ok(());
+        }
         let (
             max_batch_tokens,
             srpt,

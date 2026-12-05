@@ -125,7 +125,8 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         balance,
         SpeculativeDecodeCompletion::new(draft_tokens, model.max_model_len(), acceptance_seed),
         drafting_slots,
-    );
+    )
+    .with_started_order(config.started_order);
     let mut admission = match chunk_end_alignment {
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
