@@ -63,7 +63,7 @@ for lane in "${lanes[@]}"; do
             if git cat-file -e "HEAD:$note" 2>/dev/null; then
                 git restore --source=HEAD --staged --worktree -- "$note"
             else
-                git rm --ignore-unmatch -- "$note"
+                git rm -f --ignore-unmatch -- "$note"
             fi
         fi
     done
