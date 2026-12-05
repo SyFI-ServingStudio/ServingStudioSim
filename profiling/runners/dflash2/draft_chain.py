@@ -117,6 +117,8 @@ def profile_qk_norm_rope_fp8_kv_write_triton(
     page_size: int,
     input_dtype: Any,
     kv_dtype: Any,
+    rope_dim: int | None = None,
+    shared_kv: bool | None = None,
 ) -> ComputeMetrics:
     _positive(
         num_tokens=num_tokens,
@@ -125,6 +127,11 @@ def profile_qk_norm_rope_fp8_kv_write_triton(
         head_dim=head_dim,
         page_size=page_size,
     )
+    if (rope_dim is not None and rope_dim != head_dim) or shared_kv:
+        raise ProfilerNotImplemented(
+            "qk_norm_rope_fp8 rotates whole heads into separate K/V planes; "
+            "the partial-RoPE shared-K/V form is backend triton_shared_kv"
+        )
     if (str(input_dtype), str(kv_dtype)) != ("bf16", "fp8_e4m3") or head_dim != 128:
         raise ProfilerNotImplemented(
             "qk_norm_rope_fp8 takes bf16 qkv, an fp8 cache and head_dim 128"

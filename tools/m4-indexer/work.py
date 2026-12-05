@@ -1,0 +1,125 @@
+"""Write the profiling work list of the compressed-block indexer + shared-K/V glue kinds.
+
+The configs below are what `CompressedBlockIndexerOp::resolve` and
+`shared_kv_norm_rope_write_config` produce for the MiniMax-M4 geometry
+(16 index heads x 128, rope 64, 4:1 compression, 16-token blocks, top-128,
+index page 64 keys, verify width 1 and 9; main branch 256-d shared KV, rope 64,
+page 16, 16 or 128 query heads per rank) over a generic deployment range
+(1M context, 32768 tokens per rank per step). Each config's grid comes from the
+Rust `KernelSpec` through `simulator kernel-query rows`, so the list is exactly
+what a cache build of those configs would ask for.
+
+    uv run python tools/m4-indexer/work.py --gpu-name "NVIDIA B300" --out work_b300.json
+    uv run python -m profiling fill --work work_b300.json --db <profile_db dir> --output-dir <dir>
+
+`profiling fill` measures only the specs the DB is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_MODEL_LEN = 1 << 20
+MAX_TOKENS = 32768
+NEXT_NS = (1, 9)
+
+
+def configs(gpu: str) -> list[tuple[str, dict]]:
+    """(kind, KernelConfig JSON) of every leaf the op and the glue build."""
+    fused = dict(
+        backends=["tilelang"], gpu_name=gpu, head_dim=128, rope_dim=64, norm=True,
+        cast_format="mxfp4", dtype="bf16", max_tokens_per_rank=MAX_TOKENS,
+    )
+    out: list[tuple[str, dict]] = [
+        ("fused_norm_rope_cast", {**fused, "num_heads": 16, "output": "quantized", "block_size": 0}),
+        ("fused_norm_rope_cast", {**fused, "num_heads": 1, "output": "cache", "block_size": 64}),
+        ("compress_state_prefill", dict(
+            backends=["tilelang"], gpu_name=gpu, head_dim=128, compress_ratio=2,
+            state_size=12, max_tokens_per_rank=MAX_TOKENS,
+        )),
+        ("elementwise", dict(
+            backends=["triton"], gpu_name=gpu, input_bytes_per_token=1024,
+            output_bytes_per_token=1024,
+        )),
+        ("mqa_logits_prefill_chunk", dict(
+            backends=["deepgemm_sm100"], gpu_name=gpu, compress_ratio=4, num_heads=16,
+            head_dim=128, dtype="mxfp4_e2m1", max_context_len=MAX_MODEL_LEN,
+        )),
+        ("candidate_block_max", dict(
+            backends=["tilelang"], gpu_name=gpu, compress_ratio=4, block_size=4,
+            dtype="bf16", max_context_len=MAX_MODEL_LEN,
+        )),
+        ("deep_select_topk", dict(
+            backends=["deep_select"], gpu_name=gpu, top_k=128, dtype="bf16",
+            max_row_len=MAX_MODEL_LEN // 16,
+        )),
+    ]
+    for next_n in NEXT_NS:
+        out.append(("paged_mqa_logits_metadata", dict(
+            backends=["deepgemm_sm100"], gpu_name=gpu, next_n=next_n, block_size=64,
+        )))
+        out.append(("dsa_paged_mqa_logits_decode", dict(
+            backends=["deepgemm_fp4"], gpu_name=gpu, next_n=next_n,
+            max_model_len=MAX_MODEL_LEN // 4, num_heads=16, head_dim=128, block_size=64,
+            q_dtype="mxfp4_e2m1", cache_dtype="mxfp4_e2m1", scale_dtype="mxfp4_e2m1",
+            weight_dtype="bf16", output_dtype="bf16", context_mode="uniform",
+            page_mapping="unique_scattered", cache_format="page_planar_fp4_ue8m0_scale",
+            clean_logits=False,
+        )))
+    for q_heads in (16, 128):
+        out.append(("qk_norm_rope_fp8_kv_write", dict(
+            backends=["triton_shared_kv"], gpu_name=gpu, num_qo_heads=q_heads, num_kv_heads=1,
+            head_dim=256, page_size=16, input_dtype="bf16", kv_dtype="fp8_e4m3",
+            rope_dim=64, shared_kv=True,
+        )))
+    return out
+
+
+def rows(binary: Path, kind: str, config: dict) -> tuple[str, list[dict]]:
+    request = json.dumps({"op": "rows", "kind": kind, "config": config})
+    done = subprocess.run(
+        [str(binary), "kernel-query"], input=request, capture_output=True, text=True, check=True
+    )
+    reply = json.loads(done.stdout)
+    specs = []
+    for row in reply["rows"]:
+        if not row["feasible"]:
+            continue
+        args = dict(row["args"])
+        args.pop("backend")
+        specs.append(args)
+    return reply["backend"], specs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--gpu-name", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/simulator"))
+    args = parser.parse_args()
+    units: dict[tuple[str, str], list[dict]] = {}
+    for kind, config in configs(args.gpu_name):
+        backend, specs = rows(args.binary, kind, config)
+        bucket = units.setdefault((kind, backend), [])
+        bucket.extend(s for s in specs if s not in bucket)
+    document = {
+        "schema_version": 1,
+        "units": [
+            {"kernel_kind": kind, "backend": backend, "gpu_name": args.gpu_name, "specs": specs}
+            for (kind, backend), specs in units.items()
+        ],
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(document, indent=1) + "\n")
+    for (kind, backend), specs in units.items():
+        print(f"{kind:32s} {backend:18s} {len(specs):5d}")
+    print(f"total {sum(len(s) for s in units.values())} specs -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -39,7 +39,7 @@ def test_sparse_candidate_math():
         lambda: mqa_logits_prefill_chunk_deepgemm.validate(8, 64, 1, 32, 128, "fp8_e4m3"),
         lambda: sparse_mqa_logits_prefill_deepgemm.validate(8, 64, 1, 2047, 8, "mxfp4_e2m1"),
         lambda: sparse_mqa_logits_prefill_deepgemm.validate(8, 64, 1, 2048, 32, "mxfp4_e2m1"),
-        lambda: candidate_block_max_tilelang.validate(8, 64, 1, 4, "bf16"),
+        lambda: candidate_block_max_tilelang.validate(8, 64, 1, 32, "bf16"),
         lambda: deep_select_topk_cuda.validate(8, 64, 8192, "bf16"),
         lambda: deep_select_topk_cuda.validate(8, 64, 512, "fp32"),
     ],
@@ -53,6 +53,8 @@ def test_validate_accepts_deepinfer_shapes():
     assert mqa_logits_prefill_chunk_deepgemm.validate(8192, 131072, 2, 32, 128, "mxfp4_e2m1")
     assert sparse_mqa_logits_prefill_deepgemm.validate(140, 131072, 1, 2048, 8, "mxfp4_e2m1")
     assert candidate_block_max_tilelang.validate(140, 131072, 1, 8, "bf16")
+    # A 4:1-compressed index scored per 16-token block: 4 keys per block.
+    assert candidate_block_max_tilelang.validate(8192, 1048576, 4, 4, "bf16")
     assert deep_select_topk_cuda.validate(140, 16384, 2048, "bf16")
 
 

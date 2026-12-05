@@ -311,6 +311,8 @@ impl Dflash2DraftAttnLocalWorklet {
                     page_size: *page_size,
                     input_dtype: cfg.dtype,
                     kv_dtype: cfg.attn_kv_dtype,
+                    rope_dim: None,
+                    shared_kv: None,
                 },
             ),
             attention_large_batch: cfg.attention_large_batch.as_ref().map(

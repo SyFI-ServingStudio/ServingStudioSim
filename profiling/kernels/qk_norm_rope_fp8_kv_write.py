@@ -7,6 +7,16 @@ for an fp8 attention call, and the rotated keys with the raw values are written
 as fp8 into a paged FlashAttention-layout cache (``[pages, kv_heads, page,
 2 * head_dim]``, K then V) at each row's slot. It replaces q_norm, k_norm, RoPE,
 the query QuantFP8 and ``reshape_and_cache_flash``.
+
+Optional args select the shared-K/V MQA form (MiniMax-M4 MSA2 main branch,
+report §2.1 eq. 1): ``rope_dim`` rotates only the leading ``rope_dim``
+elements of each head (absent = the whole head), and ``shared_kv`` writes one
+vector per KV head (the normalized, partially rotated key, whose trailing
+``head_dim - rope_dim`` elements are the value) into a ``[pages, kv_heads,
+page, head_dim]`` cache instead of separate K and V planes; the packed input is
+then ``[T, (Hq + Hkv) * head_dim]``. Absent, both keep the keys of the rows
+written before they existed. Same contract otherwise (per-head RMSNorm, static
+per-tensor fp8 scales), so a variant of this kind, not a new one.
 """
 
 from __future__ import annotations
@@ -14,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -36,6 +46,18 @@ class QkNormRopeFp8KvWriteArgs(KernelArgs):
     page_size: int = arg(unit="tokens", doc="Tokens per KV-cache page.")
     input_dtype: DType = arg(doc="Element type of the qkv input.")
     kv_dtype: DType = arg(doc="Element type of the query output and the KV cache.")
+    rope_dim: int | None = optional_arg(
+        unit="elements",
+        same_as="head_dim",
+        doc="Leading elements of each head NeoX RoPE rotates; absent when the whole head is rotated.",
+    )
+    shared_kv: bool | None = optional_arg(
+        absent=False,
+        doc=(
+            "One cached vector per KV head serves as key and value (the value is its "
+            "non-rotated tail): no value plane is read or written. Absent: separate K and V."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -56,6 +78,7 @@ DOC = KernelDoc(
     formula=(
         "q' = fp8(RoPE(RMSNorm(q))), k' = fp8(RoPE(RMSNorm(k))), v' = fp8(v)",
         "GB/s = num_tokens · head_dim · ((Hq + 2 Hkv) · 2 + Hq + 2 Hkv) / time",
+        "shared_kv: GB/s = num_tokens · head_dim · (Hq + Hkv) · 3 / time",
     ),
     default_metric="time_ms",
     method=(
@@ -67,6 +90,9 @@ DOC = KernelDoc(
         "Not bit-exact with the incumbent: about 95% of fp8 codes match, the "
         "rest differ by bf16 rounding of small values.",
         "Scales are 1.0 (the draft is unquantized).",
+        "The shared-K/V form (rope_dim / shared_kv set) is an in-repo Triton kernel "
+        "(runners/attention/qk_norm_rope_fp8_shared_kv.py) checked against an unfused "
+        "torch reference; no serving framework ships this boundary for the model yet.",
     ),
     reference=None,
 )
@@ -87,7 +113,40 @@ register(
         subprocess_env="vllm_env",
         doc=BackendDoc(
             summary=(
-                "In-repo qk_norm_rope_fp8 Triton kernel (runners/dflash2/draft_chain_vendor.py)."
+                "In-repo qk_norm_rope_fp8 Triton kernel (runners/dflash2/draft_chain_vendor.py): "
+                "whole-head RoPE, separate K/V planes."
+            )
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="triton_shared_kv",
+        # Plain Triton (no arch-specific instructions); bf16 in, fp8 out.
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            kv=frozenset({DType.FP8_E4M3}),
+            min_compute_capability=(8, 9),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.qk_norm_rope_fp8_shared_kv",
+            function_name="profile_qk_norm_rope_fp8_kv_write_triton_shared_kv",
+        ),
+        table_name=KIND,
+        args_schema=QkNormRopeFp8KvWriteArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        # Needs only torch + triton; the DeepInfer image also serves the
+        # indexer kinds this boundary runs beside.
+        subprocess_env="deepinfer_env",
+        doc=BackendDoc(
+            summary=(
+                "In-repo Triton kernel for the shared-K/V MQA form "
+                "(runners/attention/qk_norm_rope_fp8_shared_kv.py): per-head RMSNorm, NeoX "
+                "RoPE on the leading rope_dim elements, fp8 query, one fp8 cache vector per "
+                "KV head."
             )
         ),
     )
