@@ -19,7 +19,11 @@
 //! | `decode_block_max` | `candidate_block_max` | decode rows | as `block_max` |
 //! | `decode_topk` | `deep_select_topk` | decode rows | as `block_topk` |
 //!
-//! Proxies (labelled, each an epilogue or ordering difference over the same
+//! For supported geometry, `decode_fused` prices the complete selection using
+//! MXFP4 dots, the exact head and block maxima, and deterministic FP16 top-k.
+//! The faster of this leaf and the three decode chain leaves wins at each input.
+//!
+//! Proxies in the unfused path (each an epilogue or ordering difference over the same
 //! data movement and GEMM work):
 //!
 //! - The logits kernels reduce heads as DSA does (`Σ_h w_h · ReLU(q_h · k)`);
@@ -48,6 +52,7 @@
 
 use std::sync::Arc;
 
+use crate::common::gpu::compute_capability;
 use crate::op::attention::byte_rate_placeholder_shape;
 use crate::op::attention::deepseek_v41_deepinfer_indexer::{chunk_plan, chunk_rows, ChunkWork};
 use crate::timing::bridge::DType;
@@ -57,15 +62,16 @@ use crate::timing::kernels::{
     DeepSelectTopkKernel, DeepSelectTopkKernelConfig, DeepSelectTopkKernelInput,
     DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig,
     DsaPagedMqaLogitsDecodeKernelInput, ElementwiseKernel, ElementwiseKernelConfig,
-    ElementwiseKernelInput, FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig,
+    ElementwiseKernelInput, FusedBlockIndexerDecodeKernel, FusedBlockIndexerDecodeKernelConfig,
+    FusedBlockIndexerDecodeKernelInput, FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig,
     FusedNormRopeCastKernelInput, MqaLogitsPrefillChunkKernel, MqaLogitsPrefillChunkKernelConfig,
     MqaLogitsPrefillChunkKernelInput, PagedMqaLogitsMetadataKernel,
     PagedMqaLogitsMetadataKernelConfig, PagedMqaLogitsMetadataKernelInput,
     QkNormRopeFp8KvWriteKernelConfig,
 };
 use crate::timing::{
-    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
-    SlotInput,
+    BuildError, CostNode, CostTreeBuilder, CoverageFlags, Dim, Evaluator, LeafMetrics,
+    PerfApiBridge, Probe, SlotInput,
 };
 
 /// The widest window DeepInfer's prefill compressor (`compress_state_prefill`)
@@ -142,6 +148,7 @@ pub struct CompressedBlockIndexerOpResolved {
     pub block_topk: DeepSelectTopkKernelConfig,
     pub decode_metadata: Option<PagedMqaLogitsMetadataKernelConfig>,
     pub decode_logits: DsaPagedMqaLogitsDecodeKernelConfig,
+    pub decode_fused: Option<FusedBlockIndexerDecodeKernelConfig>,
 }
 
 pub struct CompressedBlockIndexerOp {
@@ -155,6 +162,7 @@ pub struct CompressedBlockIndexerOp {
     pub block_topk: Arc<DeepSelectTopkKernel>,
     pub decode_metadata: Option<Arc<PagedMqaLogitsMetadataKernel>>,
     pub decode_logits: Arc<DsaPagedMqaLogitsDecodeKernel>,
+    pub decode_fused: Option<Arc<FusedBlockIndexerDecodeKernel>>,
     pub decode_block_max: Arc<CandidateBlockMaxKernel>,
     pub decode_topk: Arc<DeepSelectTopkKernel>,
     resolved: CompressedBlockIndexerOpResolved,
@@ -257,6 +265,30 @@ impl CompressedBlockIndexerOp {
                     next_n: cfg.decode_next_n,
                     block_size: cfg.index_page_keys,
                 }),
+            decode_fused: (matches!(compute_capability(&gpu), Some((10, 0 | 3)))
+                && (
+                    cfg.num_heads,
+                    cfg.head_dim,
+                    ratio,
+                    cfg.select_block_size,
+                    cfg.index_page_keys,
+                    cfg.select_topk_blocks,
+                ) == (16, 128, 4, 16, 64, 128)
+                && (1..=9).contains(&cfg.decode_next_n)
+                && cfg.max_model_len <= 1 << 20)
+                .then(|| FusedBlockIndexerDecodeKernelConfig {
+                    backends: vec!["split_context", "cooperative_grid"],
+                    gpu_name: gpu.clone(),
+                    next_n: cfg.decode_next_n,
+                    num_heads: cfg.num_heads,
+                    head_dim: cfg.head_dim,
+                    compress_ratio: ratio,
+                    block_size: cfg.select_block_size,
+                    page_size: cfg.index_page_keys,
+                    top_k: cfg.select_topk_blocks,
+                    dtype: fp4,
+                    max_context_len: cfg.max_model_len,
+                }),
             decode_logits: DsaPagedMqaLogitsDecodeKernelConfig {
                 backends: cfg.decode_logits_backends.clone(),
                 gpu_name: gpu.clone(),
@@ -327,6 +359,19 @@ impl CompressedBlockIndexerOp {
                 .map(|c| PagedMqaLogitsMetadataKernel::build(slot("decode_metadata"), c, bridge))
                 .transpose()?
                 .map(Arc::new),
+            decode_fused: match r
+                .decode_fused
+                .as_ref()
+                .map(|cfg| {
+                    FusedBlockIndexerDecodeKernel::build(slot("decode_fused"), cfg.clone(), bridge)
+                })
+                .transpose()
+            {
+                Ok(kernel) => kernel.map(Arc::new),
+                // A profile DB shipped before the fused kind still prices the chain.
+                Err(BuildError::MissingEntry { .. }) => None,
+                Err(error) => return Err(error),
+            },
             decode_logits: Arc::new(DsaPagedMqaLogitsDecodeKernel::build(
                 slot("decode_logits"),
                 r.decode_logits.clone(),
@@ -372,6 +417,9 @@ impl CompressedBlockIndexerOp {
         leaves.push(leaf(b, name, "decode_logits", &*self.decode_logits));
         leaves.push(leaf(b, name, "decode_block_max", &*self.decode_block_max));
         leaves.push(leaf(b, name, "decode_topk", &*self.decode_topk));
+        if let Some(k) = &self.decode_fused {
+            leaves.push(leaf(b, name, "decode_fused", &**k));
+        }
         CostNode::Sum(leaves)
     }
 
@@ -441,6 +489,50 @@ impl CompressedBlockIndexerOp {
 
         let w = decode.unwrap_or(DecodeWork::EMPTY);
         let live = decode.is_some();
+        let logits = DsaPagedMqaLogitsDecodeKernelInput {
+            batch_size: w.requests,
+            context_len: w.keys,
+        };
+        let block_max = CandidateBlockMaxKernelInput {
+            num_queries: w.rows,
+            context_len: w.context,
+        };
+        let topk = DeepSelectTopkKernelInput {
+            num_rows: w.rows,
+            row_len: w.blocks,
+        };
+        let fused_input = FusedBlockIndexerDecodeKernelInput {
+            batch_size: w.requests,
+            context_len: w.context,
+        };
+        let mut chain = if live {
+            [
+                self.decode_logits.eval(&logits),
+                self.decode_block_max.eval(&block_max),
+                self.decode_topk.eval(&topk),
+            ]
+        } else {
+            [LeafMetrics::ZERO; 3]
+        };
+        let mut fused = LeafMetrics::ZERO;
+        let mut use_chain = live;
+        if let Some(k) = &self.decode_fused {
+            if live {
+                let candidate = k.eval(&fused_input);
+                // The step's schedule is shared across layers. Choose on the common
+                // per-layer boundary so all identical layers agree on whether it is needed.
+                if !candidate.coverage.contains(CoverageFlags::NO_COVERAGE)
+                    && (chain
+                        .iter()
+                        .any(|x| x.coverage.contains(CoverageFlags::NO_COVERAGE))
+                        || candidate.m.time_ms < chain.iter().map(|x| x.m.time_ms).sum::<f32>())
+                {
+                    fused = candidate;
+                    chain = [LeafMetrics::ZERO; 3];
+                    use_chain = false;
+                }
+            }
+        }
         if let Some(k) = &self.decode_metadata {
             push_if(
                 ev,
@@ -448,36 +540,15 @@ impl CompressedBlockIndexerOp {
                 PagedMqaLogitsMetadataKernelInput {
                     batch_size: w.requests,
                 },
-                live,
+                use_chain,
             );
         }
-        push_if(
-            ev,
-            &*self.decode_logits,
-            DsaPagedMqaLogitsDecodeKernelInput {
-                batch_size: w.requests,
-                context_len: w.keys,
-            },
-            live,
-        );
-        push_if(
-            ev,
-            &*self.decode_block_max,
-            CandidateBlockMaxKernelInput {
-                num_queries: w.rows,
-                context_len: w.context,
-            },
-            live,
-        );
-        push_if(
-            ev,
-            &*self.decode_topk,
-            DeepSelectTopkKernelInput {
-                num_rows: w.rows,
-                row_len: w.blocks,
-            },
-            live,
-        );
+        ev.push(chain[0], || logits.into());
+        ev.push(chain[1], || block_max.into());
+        ev.push(chain[2], || topk.into());
+        if self.decode_fused.is_some() {
+            ev.push(fused, || fused_input.into());
+        }
     }
 }
 
@@ -685,6 +756,11 @@ mod tests {
     fn resolve_follows_the_report_geometry() {
         let r = CompressedBlockIndexerOp::resolve(&config());
         assert_eq!(r.keys_per_block, 4);
+        let fused = r.decode_fused.as_ref().expect("MXFP4 decode available");
+        assert_eq!(
+            (fused.num_heads, fused.head_dim, fused.next_n),
+            (16, 128, 9)
+        );
         assert_eq!(r.block_max.block_size, 4);
         assert_eq!(r.block_topk.top_k, 128);
         assert_eq!(r.block_topk.max_row_len, 65_536);
@@ -699,6 +775,19 @@ mod tests {
         assert_eq!(r.k_compress.compress_ratio, 2);
         // 262144-key bf16 rows: the chunk caps at 8192 rows.
         assert_eq!(r.chunk_rows, 8192);
+    }
+
+    #[test]
+    fn fused_selection_requires_supported_geometry() {
+        let mut cfg = config();
+        cfg.decode_next_n = 5;
+        assert!(CompressedBlockIndexerOp::resolve(&cfg)
+            .decode_fused
+            .is_some());
+        cfg.select_topk_blocks = 64;
+        assert!(CompressedBlockIndexerOp::resolve(&cfg)
+            .decode_fused
+            .is_none());
     }
 
     #[test]
@@ -775,15 +864,18 @@ mod tests {
         let mut b = CostTreeBuilder::new();
         let root = op.compile(&mut b);
         let tree = b.finish(root);
+        let decode = |requests: usize, context: u32| CompressedBlockIndexerOpInput {
+            prefill_query_context_pairs: vec![],
+            decode_kv_lens: vec![context - 1; requests * 9],
+            decode_rows: (requests * 9) as u32,
+        };
         let scenarios = [
-            (
-                "decode 64x9 @128K",
-                CompressedBlockIndexerOpInput {
-                    prefill_query_context_pairs: vec![],
-                    decode_kv_lens: vec![131_071; 64 * 9],
-                    decode_rows: 64 * 9,
-                },
-            ),
+            ("decode 1x9 @50K", decode(1, 50_000)),
+            ("decode 2x9 @168K", decode(2, 168_000)),
+            ("decode 5x9 @163K", decode(5, 163_000)),
+            ("decode 10x9 @154K", decode(10, 154_000)),
+            ("decode 64x9 @128K", decode(64, 131_072)),
+            ("decode 128x9 @128K", decode(128, 131_072)),
             (
                 "prefill 8192 @128K",
                 CompressedBlockIndexerOpInput {
@@ -798,6 +890,60 @@ mod tests {
             let mut ev = Evaluator::new(&mut buf);
             op.eval(&input, &mut ev);
             assert_eq!(ev.filled(), tree.n_slots());
+            if let (Some(k), Some(w)) = (&op.decode_fused, decode_work(&input, &op.resolved)) {
+                let fused = k
+                    .eval(&FusedBlockIndexerDecodeKernelInput {
+                        batch_size: w.requests,
+                        context_len: w.context,
+                    })
+                    .m
+                    .time_ms;
+                let logits = op
+                    .decode_logits
+                    .eval(&DsaPagedMqaLogitsDecodeKernelInput {
+                        batch_size: w.requests,
+                        context_len: w.keys,
+                    })
+                    .m
+                    .time_ms;
+                let block = op
+                    .decode_block_max
+                    .eval(&CandidateBlockMaxKernelInput {
+                        num_queries: w.rows,
+                        context_len: w.context,
+                    })
+                    .m
+                    .time_ms;
+                let select = op
+                    .decode_topk
+                    .eval(&DeepSelectTopkKernelInput {
+                        num_rows: w.rows,
+                        row_len: w.blocks,
+                    })
+                    .m
+                    .time_ms;
+                let chain = logits + block + select;
+                let slot = |suffix: &str| {
+                    tree.slots
+                        .iter()
+                        .zip(&buf)
+                        .find(|(slot, _)| slot.name.ends_with(suffix))
+                        .expect("compiled selection slot")
+                        .1
+                        .m
+                        .time_ms
+                };
+                let active_chain =
+                    slot("decode_logits") + slot("decode_block_max") + slot("decode_topk");
+                assert!((active_chain + slot("decode_fused") - chain.min(fused)).abs() < 1e-6);
+                assert_eq!(slot("decode_fused") > 0.0, fused < chain);
+                assert_eq!(slot("decode_metadata") > 0.0, fused >= chain);
+                println!(
+                    "{label} selection: fused={:.3}us chain={:.3}us",
+                    1000. * fused,
+                    1000. * chain
+                );
+            }
             let total: f32 = tree
                 .slots
                 .iter()

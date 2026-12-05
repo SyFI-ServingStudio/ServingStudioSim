@@ -6,8 +6,8 @@ The configs below are what `CompressedBlockIndexerOp::resolve` and
 index page 64 keys, verify width 1 and 9; main branch 256-d shared KV, rope 64,
 page 16, 16 or 128 query heads per rank) over a generic deployment range
 (1M context, 32768 tokens per rank per step). Each config's grid comes from the
-Rust `KernelSpec` through `simulator kernel-query rows`, so the list is exactly
-what a cache build of those configs would ask for.
+Rust `KernelSpec` through `simulator kernel-query rows`. Fused work also includes
+exact workload points for checking the cache between its grid points.
 
     uv run python tools/m4-indexer/work.py --gpu-name "NVIDIA B300" --out work_b300.json
     uv run python -m profiling fill --work work_b300.json --db <profile_db dir> --output-dir <dir>
@@ -26,6 +26,30 @@ from pathlib import Path
 MAX_MODEL_LEN = 1 << 20
 MAX_TOKENS = 32768
 NEXT_NS = (1, 9)
+# Exact off-grid measurements accompany the interpolation grid. The simulator
+# still prices arbitrary requests from the generic Rust axes.
+DECODE_TARGETS = (
+    (1, 50000),
+    (1, 96000),
+    (1, 100000),
+    (1, 185000),
+    (1, 186000),
+    (1, 302000),
+    (2, 56000),
+    (2, 104000),
+    (2, 106000),
+    (2, 162000),
+    (2, 168000),
+    (2, 302000),
+    (5, 112000),
+    (5, 163000),
+    (9, 117000),
+    (10, 154000),
+    (100, 120000),
+    (128, 131072),
+    (200, 150000),
+    (270, 160000),
+)
 
 
 def configs(gpu: str) -> list[tuple[str, dict]]:
@@ -59,6 +83,12 @@ def configs(gpu: str) -> list[tuple[str, dict]]:
         )),
     ]
     for next_n in NEXT_NS:
+        for backend in ("split_context", "cooperative_grid"):
+            out.append(("fused_block_indexer_decode", dict(
+                backends=[backend], gpu_name=gpu, next_n=next_n, num_heads=16, head_dim=128,
+                compress_ratio=4, block_size=16, page_size=64, top_k=128, dtype="mxfp4_e2m1",
+                max_context_len=MAX_MODEL_LEN,
+            )))
         out.append(("paged_mqa_logits_metadata", dict(
             backends=["deepgemm_sm100"], gpu_name=gpu, next_n=next_n, block_size=64,
         )))
@@ -99,11 +129,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--gpu-name", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--fused-only", action="store_true")
     parser.add_argument("--binary", type=Path, default=Path("target/debug/simulator"))
     args = parser.parse_args()
     units: dict[tuple[str, str], list[dict]] = {}
     for kind, config in configs(args.gpu_name):
+        if args.fused_only and kind != "fused_block_indexer_decode":
+            continue
         backend, specs = rows(args.binary, kind, config)
+        if kind == "fused_block_indexer_decode" and config["next_n"] == 9:
+            have = {(row["batch_size"], row["context_len"]) for row in specs}
+            specs.extend({**specs[0], "batch_size": b, "context_len": c}
+                         for b, c in DECODE_TARGETS if (b, c) not in have)
         bucket = units.setdefault((kind, backend), [])
         bucket.extend(s for s in specs if s not in bucket)
     document = {
