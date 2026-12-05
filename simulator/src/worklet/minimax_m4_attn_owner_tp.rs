@@ -176,6 +176,7 @@ impl MinimaxM4AttnOwnerTpWorklet {
             dtype: DType::Bf16,
             fabric: Fabric::Nvlink.as_str().to_string(),
             max_total_tokens: cfg.max_total_tokens,
+            extra_total_tokens: Vec::new(),
         };
         let rs = |hidden: u32| MoeEpReduceScatterKernelConfig {
             backends: cfg.sp_collective_backends.clone(),

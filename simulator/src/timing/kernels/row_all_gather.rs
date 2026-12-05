@@ -7,7 +7,7 @@ use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
 use crate::timing::kernels::engine::{register_kernel, KernelSpec};
 use crate::timing::kernels::moe_ep_all_gather::{
-    canonical_tokens, collective_grid, MoeEpCollectiveKernelInput,
+    canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line, MoeEpCollectiveKernelInput,
 };
 use crate::timing::sweep::SweepGrid;
 use crate::timing::{Dim, KernelConfig};
@@ -24,6 +24,9 @@ pub struct RowAllGatherKernelConfig {
     pub fabric: String,
     /// Largest row count summed over the group; bounds the total-row axis.
     pub max_total_tokens: u32,
+    /// Additional equal-split totals that the model exchanges at its chunk boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_total_tokens: Vec<u32>,
 }
 
 pub struct RowAllGatherSpec;
@@ -35,7 +38,7 @@ impl KernelSpec for RowAllGatherSpec {
     const KIND: KernelKind = "row_all_gather";
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        collective_grid(config.max_total_tokens)
+        collective_grid_with_totals(config.max_total_tokens, &config.extra_total_tokens)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -45,6 +48,7 @@ impl KernelSpec for RowAllGatherSpec {
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_2d(|total, ragged_max| {
             canonical_tokens(config.num_gpus, total as u32, ragged_max as u32).is_none()
+                || extra_total_off_the_zero_line(total as u32, ragged_max as u32)
         })
     }
 

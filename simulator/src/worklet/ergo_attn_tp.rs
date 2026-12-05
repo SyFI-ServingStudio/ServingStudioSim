@@ -271,6 +271,7 @@ impl ErgoAttnTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
+                extra_total_tokens: Vec::new(),
             }),
             wqkv_gemm: SingleGemmKernelConfig {
                 backends: cfg.gemm_backends.clone(),

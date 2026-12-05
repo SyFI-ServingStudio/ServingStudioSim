@@ -165,6 +165,7 @@ impl GroupGatherScatterConfig {
                 dtype: DType::Bf16,
                 fabric: FABRIC.into(),
                 max_total_tokens,
+                extra_total_tokens: Vec::new(),
             },
             scatter: MoeEpReduceScatterKernelConfig {
                 backends: PUSH_OR_PULL_BACKENDS.to_vec(),

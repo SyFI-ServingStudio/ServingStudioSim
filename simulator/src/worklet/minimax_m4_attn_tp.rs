@@ -247,6 +247,7 @@ impl MinimaxM4AttnTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
+                extra_total_tokens: Vec::new(),
             }),
             // q heads of this rank, the one shared KV vector and the indexer's
             // W_IQ (16 x 128) + W_IK (128), the last three replicated.

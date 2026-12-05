@@ -545,6 +545,7 @@ fn row_all_gather(b: &MinimaxM4Backends, gpu: &str, tp: u32, h: u32, max_total: 
         dtype: DType::Bf16,
         fabric: Fabric::Nvlink.as_str().to_string(),
         max_total_tokens: max_total,
+        extra_total_tokens: Vec::new(),
     }
 }
 
@@ -718,6 +719,9 @@ pub fn build(
         parallel.max_step_rows()
     };
     let max_total = group_budget.div_ceil(tp) * tp;
+    // A full CP chunk exchanges a balanced group total, even when that total
+    // falls between the standard ragged-collective sweep points.
+    let cp_totals: Vec<u32> = parallel.cp_prefill.then_some(max_total).into_iter().collect();
     let decode_q_len = parallel.draft_tokens + 1;
 
     // Prologue: BF16 vocab-parallel embedding, then its partial sums
@@ -736,7 +740,7 @@ pub fn build(
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: max_total,
-                extra_total_tokens: Vec::new(),
+                extra_total_tokens: cp_totals.clone(),
             },
             MoeEpReduceScatterKernel::build,
             bridge,
@@ -795,22 +799,29 @@ pub fn build(
         bridge,
     )?;
     let dense_attn = AttnSublayer::build(format!("{name}.dense_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
+    let mut dense_config = MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
+        gpu_name: g.to_string(),
+        tp_size: tp,
+        hidden_size: h,
+        intermediate_size: model.intermediate_size,
+        max_total_tokens: max_total,
+        fused_ag_min_rows: parallel.fused_ag_min_rows,
+        fused_rs_min_rows: parallel.fused_rs_min_rows,
+        gemm_backends: b.fp8_gemm.clone(),
+        fused_ag_backends: b.fused_ag_gemm.clone(),
+        fused_rs_backends: b.cute_gemm_rs.clone(),
+        act_backends: b.act.clone(),
+        sp_collective_backends: b.sp_collective.clone(),
+    });
+    if let Some(ag) = &mut dense_config.ag {
+        ag.extra_total_tokens = cp_totals.clone();
+    }
+    if let Some(rs) = &mut dense_config.rs {
+        rs.extra_total_tokens = cp_totals.clone();
+    }
     let dense_mlp = MinimaxM4DenseMlpTpWorklet::build(
         format!("{name}.dense_layers.mlp"),
-        MinimaxM4DenseMlpTpWorklet::resolve_config(&MinimaxM4DenseMlpTpWorkletConfig {
-            gpu_name: g.to_string(),
-            tp_size: tp,
-            hidden_size: h,
-            intermediate_size: model.intermediate_size,
-            max_total_tokens: max_total,
-            fused_ag_min_rows: parallel.fused_ag_min_rows,
-            fused_rs_min_rows: parallel.fused_rs_min_rows,
-            gemm_backends: b.fp8_gemm.clone(),
-            fused_ag_backends: b.fused_ag_gemm.clone(),
-            fused_rs_backends: b.cute_gemm_rs.clone(),
-            act_backends: b.act.clone(),
-            sp_collective_backends: b.sp_collective.clone(),
-        }),
+        dense_config,
         bridge,
     )?;
     let moe_attn = AttnSublayer::build(format!("{name}.moe_layers.attn"), &attn_cfg, owner, parallel.cp_prefill, bridge)?;
@@ -897,7 +908,9 @@ pub fn build(
         bridge,
     )?;
     let final_ag = if has_tp {
-        Some(atomic(&epi, "final_ag", row_all_gather(&b, g, tp, h, max_total), RowAllGatherKernel::build, bridge)?)
+        let mut config = row_all_gather(&b, g, tp, h, max_total);
+        config.extra_total_tokens = cp_totals;
+        Some(atomic(&epi, "final_ag", config, RowAllGatherKernel::build, bridge)?)
     } else {
         None
     };

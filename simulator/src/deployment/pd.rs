@@ -5,10 +5,8 @@
 //! pulls the KV across the shared `GpuCluster` before decoding to completion.
 //!
 //! The KV transfer cost comes from the `p2p_inter` L1 kernel (per-link bandwidth
-//! profiled vs message size); `build_transfer_cost` wires it. Wired pairings are
-//! `llama3_dense_tp` → `llama3_dense_tp` and `llama3_dense_tp` →
-//! `llama3_dp_attn_tp_ffn`; other pairings bail until a concrete experiment
-//! needs them.
+//! profiled vs message size). Supported pairings include Llama TP/DP, Ergo,
+//! and context-parallel MiniMax-M4 prefill with request-owned decode.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,14 +91,21 @@ impl Deployment for PdDeployment {
         // The KV-transfer cost source: the profiled inter-node p2p curve, keyed
         // on the decode GPU (receiver). Built once here (the bridge lives at L7)
         // and handed to the flow's shared `GpuCluster`.
-        let IterWorkerSel::PdDecode { kv_transfer_profile_gpu, .. } = &dg.worker else {
+        let IterWorkerSel::PdDecode {
+            kv_transfer_profile_gpu,
+            ..
+        } = &dg.worker
+        else {
             unreachable!("validated above")
         };
-        let cost = build_transfer_cost(kv_transfer_profile_gpu.as_deref().unwrap_or(&dg.gpu), bridge)?;
+        let cost = build_transfer_cost(
+            kv_transfer_profile_gpu.as_deref().unwrap_or(&dg.gpu),
+            bridge,
+        )?;
 
         // Only the pairs actually exercised are wired (add a new arm when a new
         // pairing is needed). Each arm builds both pools' concrete models (own
-        // dims/TP) then assembles the flow. Today: tp→tp and tp→dp_attn.
+        // dims/TP) then assembles the flow.
         match (&pg.arch, &dg.arch) {
             (
                 IterArchSel::Llama3DenseTp { tp_size: ptp, .. },
@@ -222,7 +227,16 @@ impl Deployment for PdDeployment {
                     cost,
                 ))
             }
-            (IterArchSel::MinimaxM4CpPrefillEpMoe { .. }, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. }) => {
+            (
+                IterArchSel::MinimaxM4CpPrefillEpMoe { max_batch_tokens, .. },
+                IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { tp_size, dp_size, .. },
+            ) => {
+                ensure!(*tp_size >= 2 && *dp_size >= 1, "owner decode needs projection groups of at least two ranks");
+                let mut prefill_wc = prefill_wc;
+                let chunk = prefill_wc.max_batch_tokens.unwrap_or(*max_batch_tokens);
+                ensure!(chunk > 0 && chunk <= *max_batch_tokens,
+                    "PD prefill chunk budget {chunk} is outside CP's 1..={max_batch_tokens} node budget");
+                prefill_wc.max_batch_tokens = Some(chunk);
                 let p = {
                     let _scope = bridge.with_backend_overrides("prefill", cfg.backends.get("prefill"));
                     Arc::new(arch_build::minimax_m4_target(&pg.arch, &pg.gpu, MODEL_NAME, bridge)?)

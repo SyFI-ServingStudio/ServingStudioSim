@@ -88,7 +88,9 @@ impl MinimaxM4AttnCpTpWorklet {
         bridge: &PerfApiBridge,
     ) -> Result<Self, BuildError> {
         let width = cfg.tp_size as usize;
-        let r = MinimaxM4AttnOwnerTpWorklet::resolve_projections(cfg);
+        let mut r = MinimaxM4AttnOwnerTpWorklet::resolve_projections(cfg);
+        r.ag.extra_total_tokens.push(cfg.max_total_tokens);
+        r.rs.extra_total_tokens.push(cfg.max_total_tokens);
         let slot = |s: &str| format!("{name}.{s}");
         let all_to_all = collective(&cfg.gpu_name, width, FixedCollectiveOp::AllToAll);
         let (q_proj, exchange) = if width > 1 {
