@@ -4,9 +4,9 @@
 
 ## Routing and measurements
 
-For decode/verify request groups 1 and 9, the final candidates are `triton`, `split_decode`, `cute_paged_decode` and `gluon_paged_tcgen05`. Use the minimum *measured on the target GPU*. CuTe switches between register MMA at tiny H16, guarded split-free H16 swapAB at batch, and FlashInfer's persistent 2-CTA 192+64 MLA with an in-bounds merge at H128. The standalone Gluon explorer overlaps H16 TMA and UMMA issue and has a warp-per-head split merge. The simulator needs no fitted overhead. The table below documents the first `split_decode` baseline; the independent long-context study and complete ledgers supersede its initial bottleneck diagnosis. See [the ledger](LEDGER.md) and the worktree-root `HANDOFF.md` for the frozen sources, row coverage, wider shape matrix and limitations.
+For one to nine rows per request, compare the measured B200 rows for `triton`, `split_decode`, `cute_paged_decode` and `gluon_paged_tcgen05`. Physical page IDs and causal masks can differ between any two rows. The separate prefill path uses its own backend list. [The ledger](LEDGER.md) records the ordered kernel ablations. The [unique-page study](page-floor-study/RESULTS.md) measures the cost of random physical placement independently of the row-gather pipeline.
 
-For one- and nine-row request groups, use the simulator's **best of `split_decode` and `triton`**. Don't replace prefill's backend list. Of 666 matched B200 grid points, 586 favor `split_decode`; it is over 10% slower on 16 (mostly short contexts or two-row wide-head batches). Keep both measured caches. Raw hardware- and implementation-dependent times must be remeasured on B300.
+The table below records the initial comparison between `split_decode` and Triton. Across its 666 matched B200 grid points at widths one and nine, `split_decode` won 586 and was over 10% slower on 16. The full comparisons use all registered backends and the measurements on the target GPU.
 
 Within `split_decode`, a tiny head tile uses warp `mma.sync.m16n8k32` with E4M3 operands, bypassing the baseline's FP16-expanded MMA. On larger TP tiles, QK swaps operands: the M dimension is 128 selected tokens and the N dimension is 16 real heads; transposed PV has 64+128 nonrotary lanes on M. The wide-head path splits the 128 heads into 64-head tiles. When enough CTAs are available it separates a TMA page producer, a QK/PV MMA issuer and a softmax warpgroup. This pipelines the next QK and tile load with the current PV. Its PV accumulator stays in TMEM unless the max increases enough to require rescaling. Splits address underfilled shapes, not the semantic identity of a request. No two verify rows are assumed to select the same pages.
 
@@ -31,7 +31,7 @@ These are synthetic shuffled page tables and independent selections conditional 
 
 The original native kernel and both new candidates have separate ordered ablation ladders. [The ledger](LEDGER.md) reports the cumulative times, signed marginal costs and NCU cross-checks for each request geometry. The four study shapes have independent physical pools, context 131072 and nine query rows per request. Headline benchmarks displace 256 MiB before every **logical call**, never between a split and its merge. The installed B200 timer in the original profile database actually displaced 265,289,728 bytes (twice the 132,644,864-byte L2), not the 64 MiB suggested by its stale docstring. This was checked against an explicit 268,435,456-byte displacement. The earlier `evidence/b200.csv` uses the capped profiler allocation; the uncapped production-shape study is separate.
 
-For role-level timing, open the `*.pftrace.gz` CuTe IKET captures and `*.cta0.json.gz` Gluon Proton captures in `evidence/`. H128 uses separate K/Q loader, V loader, MMA issuer, softmax and correction groups; the underfilled capture includes the page map and output merge. The H16 fast trace records all 16 tiles in the selected CTA. Instrumented warp intervals overlap and are not CUPTI wall time.
+For role-level timing, open the `*.pftrace.gz` CuTe IKET captures and `*.cta0.json.gz` Gluon Proton captures in `evidence/`. The historical two-CTA H128 trace has separate K/Q loader, V loader, MMA issuer, softmax and correction groups; the underfilled capture includes the page map and output merge. The H16 fast trace records all 16 tiles in the selected CTA. Instrumented warp intervals overlap and are not CUPTI wall time.
 
 ## Reproduce
 
@@ -50,10 +50,10 @@ python tools/msa2-attn/decode/floors.py --lib tmp/floor.so --surface /raid/kanzh
 
 `floors.py` checks a 64-bit sum of every selected 32-bit word and every output byte before timing an instrument-light variant. The calibrated flat lookup is optional external data (`floor_lookup.py` and `floor_surface.json` from B200); don't substitute either B200 comparator for B300.
 
-For B300, generate the work file from the simulator's *actual* grid on the CPU host; pass `--smoke` to generate a 12-point pilot. Copy the generated JSON and checkout to the vLLM profiler runtime, then run the fill there. No copied B200 cubins, timings or extra register flags.
+For B300, generate the work file from the simulator's *actual* grid on the CPU host; pass `--smoke --group 1 9` to generate a 12-point pilot per backend. The full work file defaults to verifier widths one through nine. Copy the generated JSON and checkout to the vLLM profiler runtime, then run the fill there. No copied B200 cubins, timings or extra register flags.
 
 ```sh
-python tools/msa2-attn/decode/work.py tmp/decode-b300-smoke.json --sim target/release/simulator --smoke
+python tools/msa2-attn/decode/work.py tmp/decode-b300-smoke.json --sim target/release/simulator --smoke --group 1 9
 python tools/msa2-attn/decode/work.py tmp/decode-b300.json --sim target/release/simulator
 VIBESIM_PROFILE_RUNTIME=in-image python -m profiling fill --work tmp/decode-b300-smoke.json --db tmp/decode-b300-pilot-db --output-dir tmp/decode-b300-pilot
 VIBESIM_PROFILE_RUNTIME=in-image python -m profiling fill --work tmp/decode-b300.json --db profiling/profile_db --output-dir tmp/decode-b300-fill

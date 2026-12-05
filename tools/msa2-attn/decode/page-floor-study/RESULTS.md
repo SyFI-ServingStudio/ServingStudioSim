@@ -6,8 +6,8 @@ A random permutation of 4 GiB of pages sustained **7.24 TB/s**, including addres
 |---|---:|---:|---:|---:|---:|---:|
 | S1, 69,578,752 B | 16,987 | 512 MiB | 11.79 | 12.58 | 13.20 | 5.27 |
 | S3, 556,466,176 B | 135,856 | 4 GiB | 76.04 | 77.54 | 80.54 | 6.91 |
-| 512 MiB | 131,072 | 4 GiB | 73.56 | 75.00 | 78.01 | 6.88 |
-| 4 GiB | 1,048,576 | 4 GiB | 569.50 | 572.26 | 593.22 | 7.24 |
+| 512 MiB | 131,072 | 4 GiB | 73.56 | 74.95 | 78.01 | 6.88 |
+| 4 GiB | 1,048,576 | 4 GiB | 569.49 | 572.26 | 593.22 | 7.24 |
 
 S1 and S3 used 16 and 128 independent request tables, respectively, nine rows per request and a 131,072-token context. We deduplicated and reordered the physical page IDs before timing. The numerator counts each selected page once. Both flat controls read the same number of bytes from the same allocation. The sequential-ID column retains the random winner's launch geometry and indirect addressing. The fastest flat column allows a separate launch geometry and computes addresses directly.
 
