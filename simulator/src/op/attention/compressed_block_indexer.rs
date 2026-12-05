@@ -14,6 +14,8 @@
 //! | `logits` | `mqa_logits_prefill_chunk` / `deepgemm_sm100` | prefill rows, per chunk | FP4 MQA logits of every row against its compressed keys |
 //! | `block_max` | `candidate_block_max` / `tilelang` | prefill rows, per chunk | max over each block's `select_block_size / compress_ratio` keys; the last valid (local) block forced in |
 //! | `block_topk` | `deep_select_topk` / `deep_select` | prefill rows, per chunk | top-`select_topk_blocks` blocks of each row |
+//! | `prefill_fused` | `fused_block_indexer_prefill` / `persistent_tiles` | one causal request piece | prices the complete exact paged selection as an alternative to the three packed-chunk leaves |
+//! | `decode_stream` | `fused_block_indexer_decode` / `persistent_tiles` | decode requests | persistent scoring and compact-rank selection, with a request grid through 2048 |
 //! | `decode_metadata` | `paged_mqa_logits_metadata` | decode requests (once per step) | DeepGEMM's paged schedule, built by one layer per step |
 //! | `decode_logits` | `dsa_paged_mqa_logits_decode` / `deepgemm_fp4` | decode requests x `next_n` | paged FP4 logits |
 //! | `decode_block_max` | `candidate_block_max` | decode rows | as `block_max` |
@@ -63,8 +65,10 @@ use crate::timing::kernels::{
     DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig,
     DsaPagedMqaLogitsDecodeKernelInput, ElementwiseKernel, ElementwiseKernelConfig,
     ElementwiseKernelInput, FusedBlockIndexerDecodeKernel, FusedBlockIndexerDecodeKernelConfig,
-    FusedBlockIndexerDecodeKernelInput, FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig,
-    FusedNormRopeCastKernelInput, MqaLogitsPrefillChunkKernel, MqaLogitsPrefillChunkKernelConfig,
+    FusedBlockIndexerDecodeKernelInput, FusedBlockIndexerPrefillKernel,
+    FusedBlockIndexerPrefillKernelConfig, FusedBlockIndexerPrefillKernelInput,
+    FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput,
+    MqaLogitsPrefillChunkKernel, MqaLogitsPrefillChunkKernelConfig,
     MqaLogitsPrefillChunkKernelInput, PagedMqaLogitsMetadataKernel,
     PagedMqaLogitsMetadataKernelConfig, PagedMqaLogitsMetadataKernelInput,
     QkNormRopeFp8KvWriteKernelConfig,
@@ -146,6 +150,7 @@ pub struct CompressedBlockIndexerOpResolved {
     pub logits: MqaLogitsPrefillChunkKernelConfig,
     pub block_max: CandidateBlockMaxKernelConfig,
     pub block_topk: DeepSelectTopkKernelConfig,
+    pub prefill_fused: Option<FusedBlockIndexerPrefillKernelConfig>,
     pub decode_metadata: Option<PagedMqaLogitsMetadataKernelConfig>,
     pub decode_logits: DsaPagedMqaLogitsDecodeKernelConfig,
     pub decode_fused: Option<FusedBlockIndexerDecodeKernelConfig>,
@@ -160,9 +165,11 @@ pub struct CompressedBlockIndexerOp {
     pub logits: Arc<MqaLogitsPrefillChunkKernel>,
     pub block_max: Arc<CandidateBlockMaxKernel>,
     pub block_topk: Arc<DeepSelectTopkKernel>,
+    pub prefill_fused: Option<Arc<FusedBlockIndexerPrefillKernel>>,
     pub decode_metadata: Option<Arc<PagedMqaLogitsMetadataKernel>>,
     pub decode_logits: Arc<DsaPagedMqaLogitsDecodeKernel>,
     pub decode_fused: Option<Arc<FusedBlockIndexerDecodeKernel>>,
+    pub decode_stream: Option<Arc<FusedBlockIndexerDecodeKernel>>,
     pub decode_block_max: Arc<CandidateBlockMaxKernel>,
     pub decode_topk: Arc<DeepSelectTopkKernel>,
     resolved: CompressedBlockIndexerOpResolved,
@@ -191,6 +198,16 @@ impl CompressedBlockIndexerOp {
         let gpu = cfg.gpu_name.clone();
         let rows = cfg.max_tokens_per_rank;
         let fp4 = DType::Mxfp4E2m1;
+        let paged_selection = matches!(compute_capability(&gpu), Some((10, 0 | 3)))
+            && (
+                cfg.num_heads,
+                cfg.head_dim,
+                ratio,
+                cfg.select_block_size,
+                cfg.index_page_keys,
+                cfg.select_topk_blocks,
+            ) == (16, 128, 4, 16, 64, 128)
+            && cfg.max_model_len <= 1 << 20;
         let fused = |heads: u32, output: &str, block: u32| FusedNormRopeCastKernelConfig {
             backends: cfg.kv_backends.clone(),
             gpu_name: gpu.clone(),
@@ -265,21 +282,24 @@ impl CompressedBlockIndexerOp {
                     next_n: cfg.decode_next_n,
                     block_size: cfg.index_page_keys,
                 }),
-            decode_fused: (matches!(compute_capability(&gpu), Some((10, 0 | 3)))
-                && (
-                    cfg.num_heads,
-                    cfg.head_dim,
-                    ratio,
-                    cfg.select_block_size,
-                    cfg.index_page_keys,
-                    cfg.select_topk_blocks,
-                ) == (16, 128, 4, 16, 64, 128)
-                && (1..=9).contains(&cfg.decode_next_n)
-                && cfg.max_model_len <= 1 << 20)
-                .then(|| FusedBlockIndexerDecodeKernelConfig {
+            prefill_fused: paged_selection.then(|| FusedBlockIndexerPrefillKernelConfig {
+                backends: vec!["persistent_tiles"],
+                gpu_name: gpu.clone(),
+                num_heads: cfg.num_heads,
+                head_dim: cfg.head_dim,
+                compress_ratio: ratio,
+                block_size: cfg.select_block_size,
+                page_size: cfg.index_page_keys,
+                top_k: cfg.select_topk_blocks,
+                dtype: fp4,
+                max_context_len: cfg.max_model_len,
+            }),
+            decode_fused: (paged_selection && (1..=9).contains(&cfg.decode_next_n)).then(|| {
+                FusedBlockIndexerDecodeKernelConfig {
                     backends: vec!["split_context", "cooperative_grid"],
                     gpu_name: gpu.clone(),
                     next_n: cfg.decode_next_n,
+                    max_batch_size: 512,
                     num_heads: cfg.num_heads,
                     head_dim: cfg.head_dim,
                     compress_ratio: ratio,
@@ -288,7 +308,8 @@ impl CompressedBlockIndexerOp {
                     top_k: cfg.select_topk_blocks,
                     dtype: fp4,
                     max_context_len: cfg.max_model_len,
-                }),
+                }
+            }),
             decode_logits: DsaPagedMqaLogitsDecodeKernelConfig {
                 backends: cfg.decode_logits_backends.clone(),
                 gpu_name: gpu.clone(),
@@ -359,19 +380,18 @@ impl CompressedBlockIndexerOp {
                 .map(|c| PagedMqaLogitsMetadataKernel::build(slot("decode_metadata"), c, bridge))
                 .transpose()?
                 .map(Arc::new),
-            decode_fused: match r
-                .decode_fused
-                .as_ref()
-                .map(|cfg| {
-                    FusedBlockIndexerDecodeKernel::build(slot("decode_fused"), cfg.clone(), bridge)
-                })
-                .transpose()
-            {
-                Ok(kernel) => kernel.map(Arc::new),
-                // A profile DB shipped before the fused kind still prices the chain.
-                Err(BuildError::MissingEntry { .. }) => None,
-                Err(error) => return Err(error),
-            },
+            prefill_fused: optional_profile(r.prefill_fused.as_ref().map(|cfg| {
+                FusedBlockIndexerPrefillKernel::build(slot("prefill_fused"), cfg.clone(), bridge)
+            }))?,
+            decode_fused: optional_profile(r.decode_fused.as_ref().map(|cfg| {
+                FusedBlockIndexerDecodeKernel::build(slot("decode_fused"), cfg.clone(), bridge)
+            }))?,
+            decode_stream: optional_profile(r.decode_fused.as_ref().map(|cfg| {
+                let mut cfg = cfg.clone();
+                cfg.backends = vec!["persistent_tiles"];
+                cfg.max_batch_size = 2048;
+                FusedBlockIndexerDecodeKernel::build(slot("decode_stream"), cfg, bridge)
+            }))?,
             decode_logits: Arc::new(DsaPagedMqaLogitsDecodeKernel::build(
                 slot("decode_logits"),
                 r.decode_logits.clone(),
@@ -411,6 +431,9 @@ impl CompressedBlockIndexerOp {
             leaf(b, name, "block_max", &*self.block_max),
             leaf(b, name, "block_topk", &*self.block_topk),
         ];
+        if let Some(k) = &self.prefill_fused {
+            leaves.push(leaf(b, name, "prefill_fused", &**k));
+        }
         if let Some(k) = &self.decode_metadata {
             leaves.push(leaf(b, name, "decode_metadata", &**k));
         }
@@ -419,6 +442,9 @@ impl CompressedBlockIndexerOp {
         leaves.push(leaf(b, name, "decode_topk", &*self.decode_topk));
         if let Some(k) = &self.decode_fused {
             leaves.push(leaf(b, name, "decode_fused", &**k));
+        }
+        if let Some(k) = &self.decode_stream {
+            leaves.push(leaf(b, name, "decode_stream", &**k));
         }
         CostNode::Sum(leaves)
     }
@@ -452,40 +478,88 @@ impl CompressedBlockIndexerOp {
             tokens(stored_keys(input, r.compress_ratio)),
         );
 
-        let chunks: Vec<ChunkWork> = chunk_plan(pairs, r.chunk_rows)
-            .iter()
-            .map(|pieces| ChunkWork::new(pieces, r.compress_ratio, 0))
-            .collect();
-        let logits = |c: &ChunkWork| MqaLogitsPrefillChunkKernelInput {
-            num_queries: c.rows,
-            context_len: c.context,
+        // The incumbent packs a whole chunk. The persistent prefill invocation
+        // shares its keys within one request, so price one call per request piece.
+        let mut totals = [LeafMetrics::ZERO; 4];
+        let empty = ChunkWork {
+            rows: 0,
+            context: 0,
+            row_len: 0,
         };
-        sum_push(
-            ev,
-            &chunks,
-            |c| self.logits.eval(&logits(c)),
-            |c| logits(c).into(),
-        );
-        let block_max = |c: &ChunkWork| CandidateBlockMaxKernelInput {
-            num_queries: c.rows,
-            context_len: c.context,
-        };
-        sum_push(
-            ev,
-            &chunks,
-            |c| self.block_max.eval(&block_max(c)),
-            |c| block_max(c).into(),
-        );
-        let block_topk = |c: &ChunkWork| DeepSelectTopkKernelInput {
-            num_rows: c.rows,
-            row_len: c.row_len.div_ceil(r.keys_per_block).max(1),
-        };
-        sum_push(
-            ev,
-            &chunks,
-            |c| self.block_topk.eval(&block_topk(c)),
-            |c| block_topk(c).into(),
-        );
+        let mut logged = [empty; 4];
+        for pieces in chunk_plan(pairs, r.chunk_rows) {
+            let c = ChunkWork::new(&pieces, r.compress_ratio, 0);
+            let chain = [
+                self.logits.eval(&MqaLogitsPrefillChunkKernelInput {
+                    num_queries: c.rows,
+                    context_len: c.context,
+                }),
+                self.block_max.eval(&CandidateBlockMaxKernelInput {
+                    num_queries: c.rows,
+                    context_len: c.context,
+                }),
+                self.block_topk.eval(&DeepSelectTopkKernelInput {
+                    num_rows: c.rows,
+                    row_len: c.row_len.div_ceil(r.keys_per_block).max(1),
+                }),
+            ];
+            if let Some(k) = &self.prefill_fused {
+                let mut fused = LeafMetrics::ZERO;
+                for &(rows, context) in &pieces {
+                    fused.add_fanin(k.eval(&FusedBlockIndexerPrefillKernelInput {
+                        num_queries: rows,
+                        context_len: context,
+                    }));
+                }
+                if faster(fused, &chain) {
+                    totals[3].add_fanin(fused);
+                    if logged[3].rows == 0 {
+                        logged[3] = ChunkWork {
+                            rows: pieces[0].0,
+                            context: pieces[0].1,
+                            row_len: 0,
+                        };
+                    }
+                    continue;
+                }
+            }
+            for (i, m) in chain.into_iter().enumerate() {
+                totals[i].add_fanin(m);
+                if logged[i].rows == 0 {
+                    logged[i] = c;
+                }
+            }
+        }
+        ev.push(totals[0], || {
+            MqaLogitsPrefillChunkKernelInput {
+                num_queries: logged[0].rows,
+                context_len: logged[0].context,
+            }
+            .into()
+        });
+        ev.push(totals[1], || {
+            CandidateBlockMaxKernelInput {
+                num_queries: logged[1].rows,
+                context_len: logged[1].context,
+            }
+            .into()
+        });
+        ev.push(totals[2], || {
+            DeepSelectTopkKernelInput {
+                num_rows: logged[2].rows,
+                row_len: logged[2].row_len.div_ceil(r.keys_per_block).max(1),
+            }
+            .into()
+        });
+        if self.prefill_fused.is_some() {
+            ev.push(totals[3], || {
+                FusedBlockIndexerPrefillKernelInput {
+                    num_queries: logged[3].rows,
+                    context_len: logged[3].context,
+                }
+                .into()
+            });
+        }
 
         let w = decode.unwrap_or(DecodeWork::EMPTY);
         let live = decode.is_some();
@@ -514,23 +588,29 @@ impl CompressedBlockIndexerOp {
         } else {
             [LeafMetrics::ZERO; 3]
         };
-        let mut fused = LeafMetrics::ZERO;
+        let mut selected = [LeafMetrics::ZERO; 2];
         let mut use_chain = live;
-        if let Some(k) = &self.decode_fused {
-            if live {
-                let candidate = k.eval(&fused_input);
-                // The step's schedule is shared across layers. Choose on the common
-                // per-layer boundary so all identical layers agree on whether it is needed.
-                if !candidate.coverage.contains(CoverageFlags::NO_COVERAGE)
-                    && (chain
-                        .iter()
-                        .any(|x| x.coverage.contains(CoverageFlags::NO_COVERAGE))
-                        || candidate.m.time_ms < chain.iter().map(|x| x.m.time_ms).sum::<f32>())
-                {
-                    fused = candidate;
-                    chain = [LeafMetrics::ZERO; 3];
-                    use_chain = false;
+        if live {
+            let mut best = None;
+            for (i, kernel) in [&self.decode_fused, &self.decode_stream]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(k) = kernel {
+                    let time = k.eval(&fused_input);
+                    if faster(time, &chain)
+                        && best.is_none_or(|(_, prior): (_, LeafMetrics)| {
+                            time.m.time_ms < prior.m.time_ms
+                        })
+                    {
+                        best = Some((i, time));
+                    }
                 }
+            }
+            if let Some((which, value)) = best {
+                selected[which] = value;
+                chain = [LeafMetrics::ZERO; 3];
+                use_chain = false;
             }
         }
         if let Some(k) = &self.decode_metadata {
@@ -547,7 +627,10 @@ impl CompressedBlockIndexerOp {
         ev.push(chain[1], || block_max.into());
         ev.push(chain[2], || topk.into());
         if self.decode_fused.is_some() {
-            ev.push(fused, || fused_input.into());
+            ev.push(selected[0], || fused_input.clone().into());
+        }
+        if self.decode_stream.is_some() {
+            ev.push(selected[1], || fused_input.into());
         }
     }
 }
@@ -713,24 +796,20 @@ impl TokenCount for ElementwiseKernelInput {
     }
 }
 
-/// One leaf: every chunk's call summed, the first chunk's shape logged.
-fn sum_push(
-    ev: &mut Evaluator,
-    chunks: &[ChunkWork],
-    eval: impl Fn(&ChunkWork) -> LeafMetrics,
-    log: impl Fn(&ChunkWork) -> SlotInput,
-) {
-    let mut metrics = LeafMetrics::ZERO;
-    for chunk in chunks {
-        metrics.add_fanin(eval(chunk));
+/// A database shipped before any optional backend can still price the incumbent.
+fn optional_profile<K>(built: Option<Result<K, BuildError>>) -> Result<Option<Arc<K>>, BuildError> {
+    match built.transpose() {
+        Ok(kernel) => Ok(kernel.map(Arc::new)),
+        Err(BuildError::MissingEntry { .. }) => Ok(None),
+        Err(err) => Err(err),
     }
-    let empty = ChunkWork {
-        rows: 0,
-        context: 0,
-        row_len: 0,
-    };
-    let first = chunks.first().copied().unwrap_or(empty);
-    ev.push(metrics, || log(&first));
+}
+
+fn faster(candidate: LeafMetrics, chain: &[LeafMetrics]) -> bool {
+    let missing = |m: &LeafMetrics| m.coverage.contains(CoverageFlags::NO_COVERAGE);
+    !missing(&candidate)
+        && (chain.iter().any(missing)
+            || candidate.m.time_ms < chain.iter().map(|m| m.m.time_ms).sum::<f32>())
 }
 
 #[cfg(test)]
@@ -953,9 +1032,25 @@ mod tests {
                 };
                 let active_chain =
                     slot("decode_logits") + slot("decode_block_max") + slot("decode_topk");
-                assert!((active_chain + slot("decode_fused") - chain.min(fused)).abs() < 1e-6);
-                assert_eq!(slot("decode_fused") > 0.0, fused < chain);
-                assert_eq!(slot("decode_metadata") > 0.0, fused >= chain);
+                let stream = op.decode_stream.as_ref().map_or(f32::INFINITY, |k| {
+                    k.eval(&FusedBlockIndexerDecodeKernelInput {
+                        batch_size: w.requests,
+                        context_len: w.final_context,
+                    })
+                    .m
+                    .time_ms
+                });
+                let active_stream = op
+                    .decode_stream
+                    .as_ref()
+                    .map_or(0.0, |_| slot("decode_stream"));
+                assert!(
+                    (active_chain + slot("decode_fused") + active_stream
+                        - chain.min(fused).min(stream))
+                    .abs()
+                        < 1e-6
+                );
+                assert_eq!(slot("decode_metadata") > 0.0, chain <= fused.min(stream));
                 println!(
                     "{label} selection: fused={:.3}us chain={:.3}us",
                     1000. * fused,

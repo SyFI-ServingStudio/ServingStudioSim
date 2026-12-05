@@ -81,7 +81,7 @@ use crate::timing::kernels::{
 };
 use crate::timing::kernels::{
     CandidateBlockMaxKernelInput, DeepSelectTopkKernelInput, FusedBlockIndexerDecodeKernelInput,
-    MqaLogitsPrefillChunkKernelInput,
+    FusedBlockIndexerPrefillKernelInput, MqaLogitsPrefillChunkKernelInput,
     SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
 };
 use crate::timing::kernels::{
@@ -237,6 +237,7 @@ log_inputs! {
     CandidateBlockMax => CandidateBlockMaxKernelInput,
     DeepSelectTopk => DeepSelectTopkKernelInput,
     FusedBlockIndexerDecode => FusedBlockIndexerDecodeKernelInput,
+    FusedBlockIndexerPrefill => FusedBlockIndexerPrefillKernelInput,
     Bf16FusedMoe => Bf16FusedMoeKernelInput,
     Nvfp4Quant => Nvfp4QuantKernelInput,
     SparseMlaShardQ => SparseMlaShardQKernelInput,

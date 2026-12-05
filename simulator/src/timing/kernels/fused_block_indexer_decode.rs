@@ -23,6 +23,13 @@ pub struct FusedBlockIndexerDecodeKernelConfig {
     #[compute_dtype]
     pub dtype: DType,
     pub max_context_len: u32,
+    /// Largest request count to profile; older configurations covered 512.
+    #[serde(default = "default_max_batch_size")]
+    pub max_batch_size: u32,
+}
+
+fn default_max_batch_size() -> u32 {
+    512
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -54,7 +61,7 @@ impl KernelSpec for FusedBlockIndexerDecodeSpec {
             contexts.push(short);
         }
         SweepGrid::new(vec![
-            Axis::values([1, 2, 4, 8, 16, 32, 64, 128, 256, 512]),
+            Axis::values((0..=c.max_batch_size.max(2).ilog2()).map(|i| 1u32 << i)),
             Axis::values(contexts),
         ])
     }
@@ -68,7 +75,7 @@ impl KernelSpec for FusedBlockIndexerDecodeSpec {
             (c.num_heads, c.head_dim, c.compress_ratio, c.block_size, c.page_size, c.top_k)
                 == (16, 128, 4, 16, 64, 128)
                 && c.dtype == DType::Mxfp4E2m1 && (1..=9).contains(&c.next_n)
-                && (1..=1_048_576).contains(&c.max_context_len),
+                && (1..=1_048_576).contains(&c.max_context_len) && c.max_batch_size.is_power_of_two(),
             "fused block selection requires 16x128 MXFP4, 4:1 pooling, 64-key pages, 16-token blocks, top-128, at most nine rows and 65536 blocks"
         );
         Ok(())

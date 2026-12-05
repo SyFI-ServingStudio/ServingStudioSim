@@ -57,6 +57,11 @@ for backend, runner, summary in (
         "Context-parallel scoring followed by a row-parallel radix selection.",
     ),
     (
+        "persistent_tiles",
+        "profile_persistent_tiles",
+        "Persistent paged tiles write compact block scores for a row-parallel radix select.",
+    ),
+    (
         "cooperative_grid",
         "profile_cooperative_grid",
         "A single resident CUDA grid scores the keys, synchronizes and selects blocks.",
