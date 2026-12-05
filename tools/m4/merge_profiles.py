@@ -1,6 +1,7 @@
 """Fold one Git lane's changed kind files, or a fill directory, into profile_db."""
 import argparse
 from contextlib import closing
+from functools import lru_cache
 import json
 from pathlib import Path
 import shutil
@@ -47,7 +48,40 @@ def sql_value(value):
     return bytes.fromhex(value["bytes_hex"]) if isinstance(value, dict) else value
 
 
-def base_refresh(report, base, left, right):
+def lane_history(ancestor, lane, tmp):
+    """Find exact measurements published between a common base and a later refresh."""
+    @lru_cache
+    def versions(filename):
+        commits = git("rev-list", "--ancestry-path", "--first-parent", "--reverse",
+                      f"{ancestor}..{lane}^", "--", DB / filename).decode().splitlines()
+        paths = []
+        for commit in commits:
+            path = tmp / f"{commit}-{filename}"
+            extract(commit, DB / filename, path)
+            if path.is_file():
+                paths.append(path)
+        return paths
+    return versions
+
+
+def matches_earlier_release(paths, conflict, query, key):
+    # The integrator can have a complete registrar grid before its data commit
+    # lands. Accept a later revision only when the lane published that exact row.
+    table = conflict["table"]
+    record = conflict["left"]
+    fields = ", ".join(f'"{column}"' for column in record)
+    expected = tuple(sql_value(value) for value in record.values())
+    for path in paths:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+            names = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+            if set(record) <= names:
+                row = conn.execute(f'SELECT {fields} FROM "{table}" WHERE {query}', key).fetchone()
+                if row == expected:
+                    return True
+    return False
+
+
+def base_refresh(report, base, left, right, history=None):
     """Retain independent measurements. Accept a refresh only against its exact ancestor."""
     for conflict in report["conflicts"]:
         table = conflict["table"]
@@ -67,7 +101,11 @@ def base_refresh(report, base, left, right):
                     conn.commit()
                 break
         else:
-            raise ValueError(f"Independent edits to {table} {key}. See {report['output']['path']}")
+            if not history or not matches_earlier_release(history(filename), conflict, query, key):
+                raise ValueError(f"Independent edits to {table} {key}. See {report['output']['path']}")
+            with closing(sqlite3.connect(left / filename)) as conn:
+                conn.execute(f'DELETE FROM "{table}" WHERE {query}', key)
+                conn.commit()
 
 
 def fold(args, temp):
@@ -105,7 +143,8 @@ def fold(args, temp):
             raise ValueError("Merge did not publish output")
         shutil.copy2(args.report, args.report.with_suffix(".three-way.json"))
         if args.lane or args.refresh_from:
-            base_refresh(report, base, left, right)
+            base_refresh(report, base, left, right,
+                         lane_history(ancestor, args.lane, temp) if args.lane else None)
         else:
             repeats = json.loads(Path(__file__).with_name("parallel_comm_repeats.json").read_text())
             for conflict in report["conflicts"]:
