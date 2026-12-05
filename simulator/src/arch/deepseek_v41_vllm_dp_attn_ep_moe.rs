@@ -87,6 +87,7 @@ use crate::worklet::{
     DeepseekV41MoeFfnDpEpWorkletResolved, DeepseekV41MoeFfnDpRankInput, DeepseekV41MoeFfnEpWorklet,
     DeepseekV41PrologueTpWorklet, DeepseekV41PrologueTpWorkletConfig,
     DeepseekV41PrologueTpWorkletInput, DeepseekV41PrologueTpWorkletResolved, OwnTokenShared,
+    VllmMhcEntry,
 };
 
 const ARCH_KIND: &str = "deepseek_v41_vllm_dp_attn_ep_moe";
@@ -762,6 +763,11 @@ pub(crate) fn vllm_mega_ffn_config(
         act: ffn.shared_act,
         down: ffn.shared_down,
     });
+    // vLLM keeps its own mHC entry whatever the MoE backend.
+    cfg.vllm_entry = Some(VllmMhcEntry {
+        entry: ffn.entry,
+        mhc_overlap: ffn.mhc_overlap,
+    });
     Ok(cfg)
 }
 
@@ -821,6 +827,7 @@ pub(crate) fn mega_ffn_config(
         },
         price_mean_rank: false,
         own_token_shared: None,
+        vllm_entry: None,
     })
 }
 
@@ -2090,6 +2097,62 @@ mod tests {
         assert_eq!(count(".routed.fused_moe"), 0);
         assert!(count(".routed.mega_moe") > 0);
         assert_eq!(count(".routed.mega_gate"), 40);
+    }
+
+    /// Catches the vLLM mega MoE taking DeepInfer's fused `mega_mhc` entry:
+    /// vLLM picks its mHC entry whatever the MoE backend, so the entry and the
+    /// side-stream coefficients are the plain vLLM FFN's, leaf for leaf.
+    #[test]
+    fn vllm_mega_moe_keeps_the_vllm_mhc_entry() {
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let mut p = parallel();
+        p.vllm_mega_moe = Some(VllmMegaMoe {
+            num_redundant_experts: 0,
+            draft_num_redundant_experts: 0,
+            prefill_chunk_tokens: None,
+        });
+        let mega = build(
+            "dp".into(),
+            resolve_configs(&build_configs(&cfg(), &p, &uniform_demand()).unwrap()),
+            &bridge,
+        )
+        .unwrap();
+        let plain = built();
+        let entry_leaves = |model: &DeepseekV41VllmDpModel| -> Vec<String> {
+            model
+                .cost_log_manifest()
+                .slots
+                .iter()
+                .map(|s| s.name.clone())
+                .filter(|n| n.contains(".ffn.entry."))
+                .collect()
+        };
+        let mega_entry = entry_leaves(&mega);
+        assert!(!mega_entry.is_empty());
+        assert_eq!(mega_entry, entry_leaves(&plain));
+        assert!(mega_entry
+            .iter()
+            .any(|n| n.ends_with(".entry.mega_mhc_post_pre")));
+        assert!(mega_entry
+            .iter()
+            .any(|n| n.contains(".entry.mhc_overlap.coefficients")));
+        assert!(!mega
+            .cost_log_manifest()
+            .slots
+            .iter()
+            .any(|s| s.name.ends_with(".entry.mega_mhc")));
+
+        // Compile and eval agree leaf for leaf on a mixed step.
+        let batch = input(vec![
+            group(&[(0, 512)], &[4096, 8192]),
+            group(&[], &[2048]),
+            group(&[(1024, 256)], &[]),
+            group(&[], &[]),
+        ]);
+        let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+        mega.eval_iter_with_inputs(&batch, &mut slots, &mut scratch, &mut inputs);
+        assert_eq!(inputs.len(), mega.cost_log_manifest().slots.len());
     }
 
     /// Catches the sparse candidate schedule priced on every consumer (they

@@ -20,10 +20,16 @@
 //!
 //! DeepInfer's `hc.py` has no mHC side stream, so there is no overlap
 //! boundary: the entry is always the one `mega_mhc` launch.
+//!
+//! vLLM's `moe_backend: deep_gemm_mega_moe` reuses this worklet for the gate
+//! and the group kernel only. vLLM's decoder layer picks its mHC entry without
+//! regard to the MoE backend (`models/deepseek_v41/nvidia/model.py`,
+//! `mhc_pre_delayed_*`), so that path keeps vLLM's entry and its side-stream
+//! mHC coefficients ([`VllmMhcEntry`]).
 
 use std::sync::Arc;
 
-use super::deepseek_v41_common::eval_or_zero;
+use super::deepseek_v41_common::{eval_or_zero, MhcOverlapBoundary, MhcOverlapBoundaryResolved};
 use super::deepseek_v41_moe_ffn_dp_ep::{
     DeepseekV41MoeFfnDpEpWorkletInput, DeepseekV41MoeFfnDpRankInput,
 };
@@ -36,8 +42,9 @@ use crate::timing::kernels::mega_mhc::SF_LAYOUT_MEGA_MOE;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MegaGateKernel,
     MegaGateKernelConfig, MegaGateKernelInput, MegaMhcKernel, MegaMhcKernelConfig,
-    MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput, SingleGemmKernel,
-    SingleGemmKernelConfig, SingleGemmKernelInput,
+    MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput, MhcFusedPostPreRmsNormKernel,
+    MhcRmsNormKernelConfig, MhcRmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
+    SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
 use crate::timing::{LeafMetrics, Probe};
@@ -81,6 +88,29 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorkletConfig {
     /// mean the kernel is priced at; the excess, `k(busiest) - k(mean)` per
     /// kernel, is charged after the kernel.
     pub own_token_shared: Option<OwnTokenShared>,
+    /// `Some` on vLLM's mega MoE path: the entry is vLLM's own mHC entry and
+    /// side-stream coefficients, not DeepInfer's `mega_mhc`.
+    pub vllm_entry: Option<VllmMhcEntry>,
+}
+
+/// vLLM's FFN entry (from `DeepseekV41MoeFfnEpWorklet::resolve_config`), for
+/// [`DeepseekV41MegaMoeFfnDpEpWorkletConfig::vllm_entry`].
+#[derive(Clone, Debug)]
+pub struct VllmMhcEntry {
+    pub entry: MhcRmsNormKernelConfig,
+    pub mhc_overlap: MhcOverlapBoundaryResolved,
+}
+
+/// The FFN entry this worklet charges.
+pub enum MegaFfnEntry {
+    /// DeepInfer: one DeepGEMM `mega_mhc` launch.
+    Mega(Op<MegaMhcKernel>),
+    /// vLLM: the fused post-pre mHC launch, or the overlap path's caller-stream
+    /// half with its coefficients on the side stream beside the exchange.
+    Vllm {
+        entry: Op<MhcFusedPostPreRmsNormKernel>,
+        mhc_overlap: MhcOverlapBoundary,
+    },
 }
 
 /// The shared expert's kernel configs, for [`DeepseekV41MegaMoeFfnDpEpWorkletConfig::own_token_shared`].
@@ -102,7 +132,7 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorkletResolved {
 
 pub struct DeepseekV41MegaMoeFfnDpEpWorklet {
     pub name: String,
-    pub entry: Op<MegaMhcKernel>,
+    pub entry: MegaFfnEntry,
     pub gate: Op<MegaGateKernel>,
     pub mega_moe: MegaMoeLayersOp,
     /// `Some` with [`OwnTokenShared`]: the busiest rank's excess shared expert.
@@ -188,7 +218,22 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
         }
         let r = resolved.clone();
         Ok(Self {
-            entry: op!(MegaMhcKernel, r.entry, "entry.mega_mhc"),
+            entry: match r.raw_cfg.vllm_entry.clone() {
+                None => MegaFfnEntry::Mega(op!(MegaMhcKernel, r.entry, "entry.mega_mhc")),
+                // The vLLM FFN's own op names.
+                Some(vllm) => MegaFfnEntry::Vllm {
+                    entry: op!(
+                        MhcFusedPostPreRmsNormKernel,
+                        vllm.entry,
+                        "entry.mega_mhc_post_pre"
+                    ),
+                    mhc_overlap: MhcOverlapBoundary::build(
+                        &format!("{name}.entry"),
+                        vllm.mhc_overlap,
+                        bridge,
+                    )?,
+                },
+            },
             gate: op!(MegaGateKernel, r.gate, "routed.mega_gate"),
             mega_moe: MegaMoeLayersOp::build(format!("{name}.routed.mega_moe"), &r.mega_moe, bridge)?,
             excess_shared: match &r.raw_cfg.own_token_shared {
@@ -218,7 +263,16 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
 
     /// One rank's launches before the group kernel.
     pub fn compile_local(&self, b: &mut CostTreeBuilder) -> Vec<CostNode> {
-        vec![self.entry.compile(b), self.gate.compile(b)]
+        let mut leaves = match &self.entry {
+            MegaFfnEntry::Mega(entry) => vec![entry.compile(b)],
+            MegaFfnEntry::Vllm { entry, mhc_overlap } => {
+                let mut leaves = vec![entry.compile(b)];
+                leaves.extend(mhc_overlap.compile_entry(b));
+                leaves
+            }
+        };
+        leaves.push(self.gate.compile(b));
+        leaves
     }
 
     /// The group kernel.
@@ -236,14 +290,33 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                     "busiest"
                 }
             ),
-            child: Box::new(match &self.excess_shared {
-                Some((gate_up, act, down)) => CostNode::Sum(vec![
-                    self.mega_moe.compile(b),
-                    gate_up.compile(b),
-                    act.compile(b),
-                    down.compile(b),
-                ]),
-                None => self.mega_moe.compile(b),
+            child: Box::new({
+                let chain = match &self.excess_shared {
+                    Some((gate_up, act, down)) => CostNode::Sum(vec![
+                        self.mega_moe.compile(b),
+                        gate_up.compile(b),
+                        act.compile(b),
+                        down.compile(b),
+                    ]),
+                    None => self.mega_moe.compile(b),
+                };
+                match &self.entry {
+                    MegaFfnEntry::Mega(_) => chain,
+                    // vLLM: every rank's side-stream mHC coefficients run
+                    // beside the group kernel, as on its NCCL exchange.
+                    MegaFfnEntry::Vllm { mhc_overlap, .. } => {
+                        let coefficients = CostNode::Max {
+                            overlap: 1.0,
+                            children: (0..self.resolved.raw_cfg.ep_size)
+                                .map(|_| mhc_overlap.compile_beside(Vec::new(), b))
+                                .collect(),
+                        };
+                        CostNode::Parallel {
+                            overlap: 1.0,
+                            children: vec![chain, coefficients],
+                        }
+                    }
+                }
             }),
         }
     }
@@ -251,7 +324,21 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
     pub fn eval_local(&self, input: &DeepseekV41MoeFfnDpRankInput, ev: &mut Evaluator) {
         let rows = input.num_tokens;
         let zero = rows == 0;
-        eval_or_zero(&self.entry, MegaMhcKernelInput { num_tokens: rows }, zero, ev);
+        match &self.entry {
+            MegaFfnEntry::Mega(entry) => {
+                eval_or_zero(entry, MegaMhcKernelInput { num_tokens: rows }, zero, ev);
+            }
+            MegaFfnEntry::Vllm { entry, mhc_overlap } => {
+                let overlap = !zero && input.mhc_overlap;
+                eval_or_zero(
+                    entry,
+                    MhcRmsNormKernelInput { num_tokens: rows },
+                    zero || overlap,
+                    ev,
+                );
+                mhc_overlap.eval_entry(rows, overlap, ev);
+            }
+        }
         eval_or_zero(
             &self.gate,
             MegaGateKernelInput { num_tokens: rows },
@@ -293,6 +380,12 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                 ev,
             );
             push_excess(down, |m| SingleGemmKernelInput { m }, busiest, tokens, ev);
+        }
+        if let MegaFfnEntry::Vllm { mhc_overlap, .. } = &self.entry {
+            for rank in &input.ranks {
+                let live = rank.num_tokens > 0 && rank.mhc_overlap;
+                mhc_overlap.eval_side(rank.num_tokens, live, false, ev);
+            }
         }
     }
 }
