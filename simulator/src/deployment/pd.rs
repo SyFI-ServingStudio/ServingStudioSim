@@ -324,6 +324,27 @@ fn worker_config(
         max_model_len,
         ..WorkerConfig::default()
     };
+    match worker {
+        IterWorkerSel::PdPrefill {
+            max_batch_tokens, ..
+        } => {
+            ensure!(
+                *max_batch_tokens != Some(0),
+                "PD prefill max_batch_tokens must be positive"
+            );
+            config.max_batch_tokens = *max_batch_tokens;
+        }
+        IterWorkerSel::PdDecode {
+            short_append_max_tokens,
+            ..
+        } => {
+            config.short_append_max_tokens = short_append_max_tokens.filter(|&limit| limit > 0);
+            if config.short_append_max_tokens.is_some() {
+                config.prefix_cache = Default::default();
+            }
+        }
+        _ => {}
+    }
     worker.kv_accounting().apply("pd", &mut config)?;
     Ok(config)
 }

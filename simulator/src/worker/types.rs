@@ -168,6 +168,8 @@ pub enum PdPrefillEvent {
 /// triggers the KV pull from the sender's comm group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdDecodeMsg {
+    /// Compute the uncached input on its decode owner, then continue locally.
+    LocalPrefill(RequestId),
     /// Admit a new request — same shape as the universal `Request` (kept
     /// flat so call sites are single-level).
     Request(RequestId),
@@ -227,6 +229,13 @@ impl From<RequestId> for PdPrefillMsg {
         Self::Request(req)
     }
 }
+impl From<WorkerEventCommon> for PdDecodeEvent {
+    fn from(event: WorkerEventCommon) -> Self {
+        let WorkerEventCommon::RequestComplete { worker, req } = event;
+        Self::RequestComplete { worker, req }
+    }
+}
+
 impl From<RequestId> for PdDecodeMsg {
     fn from(req: RequestId) -> Self {
         Self::Request(req)
@@ -247,6 +256,7 @@ impl From<RequestId> for PdDecodeMsg {
 pub struct TransferPlan {
     pub send_gid: u16,
     pub recv_gid: u16,
+    pub partition: u16,
     pub tokens: u64,
     pub prefill_worker: WorkerId,
 }
@@ -564,6 +574,8 @@ pub struct WorkerConfig {
     /// budget is applied per DP group. See
     /// [`crate::worker::admission::prefill_fits_budget`].
     pub max_batch_tokens: Option<u32>,
+    /// PD bypass threshold, measured in uncached input tokens at the decode pool.
+    pub short_append_max_tokens: Option<u32>,
     /// Queue discipline the admission lifecycle uses to pick the head it gates
     /// (from the worker selector). The iter-wise lifecycles and the pipeline
     /// head read it.
@@ -683,6 +695,7 @@ impl Default for WorkerConfig {
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             max_batch_tokens: None,
+            short_append_max_tokens: None,
             pending_order: crate::worker::admission::PendingOrderKind::default(),
             batch_policy: crate::worker::config::BatchPolicy::Mix,
             kv_admission: crate::worker::config::KvAdmissionConfig::FullFootprint,

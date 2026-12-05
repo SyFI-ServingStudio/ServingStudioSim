@@ -1696,6 +1696,7 @@ mod tests {
         assert!(error.contains("Barebone"));
 
         let pd_prefill = IterWorkerSel::PdPrefill {
+            max_batch_tokens: None,
             attn_gpu_memory_gb: 80.0,
             gpu_time_multiplier: 1.0,
             prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
