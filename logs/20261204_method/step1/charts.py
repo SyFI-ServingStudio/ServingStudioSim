@@ -9,6 +9,9 @@ def rows(path):
         except ValueError:return x
     return [{k:number(v) for k,v in r.items()} for r in csv.DictReader(path.open())]
 data={k:rows(D/(v+'.csv')) for k,v in dict(curve='curves',point='operating_points',detail='decomposition_and_tiers',tail='tail',cache='cache_controls',sched='scheduling',alt='alternative_curves').items()}
+data['budgetCurve']=[{k:r.get(k) for k in ('trace','layout','budget','unit','c','req_s_gpu','ttft_mean_s','ttft_p90_s','physical_total_tok_s_gpu','half_drift_pct','oldest_unfinished_s','capacity_busy_pct')} for r in rows(D/'budget_curves.csv')] if (D/'budget_curves.csv').exists() else []
+data['ideal']=rows(D/'ideal_comparison.csv') if (D/'ideal_comparison.csv').exists() else []
+data['fixed']=rows(D/'budget_points.csv') if (D/'budget_points.csv').exists() else []
 from collections import defaultdict
 shapes=defaultdict(lambda:defaultdict(float))
 for f in sorted(D.glob('kernel_shapes*.csv')):

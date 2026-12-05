@@ -6,7 +6,7 @@ import numpy as np
 import pyarrow.csv as ac
 import pyarrow.parquet as pq
 from reduce import D,LO,HI,W,workload,write
-from ledger import times_and_tokens,decompose,tier,GROUPS,pipeline_activity
+from ledger import times_and_tokens,decompose,tier,GROUPS,pipeline_activity,active_kv_write
 def source_data():
     full={}; new={}
     for t in ['agentx','v31']:
@@ -83,7 +83,7 @@ def summarize():
         for label,a,b,w in select(rr):
             base=dict(trace=t,layout=l,point=label,c_lo=a['c'],c_hi=b['c'],weight_hi=w)
             interp=lambda k:float(a[k])*(1-w)+float(b[k])*w
-            operating.append(dict(**base,**{k:interp(k) for k in ['req_s_gpu','physical_total_tok_s_gpu','original_io_equivalent_tok_s_gpu','ttft_mean_s','ttft_p90_s','busy_pct','half_drift_pct','oldest_unfinished_s','extra_cross_candidate_tok_per_req','extra_cross_hit_tok_per_req','extra_cross_recovery_pct']}))
+            operating.append(dict(**base,per_user_tok_s="",tpot_p90_ms="",**{k:interp(k) for k in ['req_s_gpu','physical_total_tok_s_gpu','original_io_equivalent_tok_s_gpu','ttft_mean_s','ttft_p90_s','busy_pct','half_drift_pct','oldest_unfinished_s','extra_cross_candidate_tok_per_req','extra_cross_hit_tok_per_req','extra_cross_recovery_pct']}))
             combo=[]
             for r in [a,b]:
                 run=D/'runs_verified/production'/f"{t}_{l}_c{r['c']}"
@@ -93,7 +93,11 @@ def summarize():
                     ts=compute_tail(run,t,news)
                     x.update(zip(['short_compute_pct','medium_compute_pct','large_compute_pct','tail_compute_pct','tail_compute_lower_pct','tail_compute_upper_pct'],ts))
                     cache.write_text(json.dumps(x))
-                combo.append(json.loads(cache.read_text()))
+                detail=json.loads(cache.read_text())
+                if 'executed_kv_write_GBps_gpu' not in detail:
+                    detail['executed_kv_write_GBps_gpu']=active_kv_write(run,detail['executed_tokens'])
+                    cache.write_text(json.dumps(detail))
+                combo.append(detail)
             d=dict(**base,**{k:combo[0][k]*(1-w)+combo[1][k]*w for k in combo[0]})
             for metric in ('pct_req','pct_sum_ttft','pct_processed'):
                 def tail_stat(c):

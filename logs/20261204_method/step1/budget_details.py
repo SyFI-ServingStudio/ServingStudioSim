@@ -70,4 +70,17 @@ def details(run):
         waits=barrier_costs(run,item['executed_tokens'])
         assert abs(sum(waits.values())-item['rank_wait'])<max(.002,item['rank_wait']*.0001),(run,waits,item['rank_wait'])
         return {**item,**coverage,**waits,**queue_stats(run)}
-    return cached(run,'budget-detail-v2.json',calc)
+    result=cached(run,'budget-detail-v2.json',calc)
+    def per_layer(p):
+        files=sorted((p/'raw/cost_log').glob('*.parquet'))
+        if len(files)>1:
+            assert result['rank_wait_attention']==result['rank_wait_dense_mlp']==0
+            return dict(attention_wait_us_per_layer_step=0.,dense_wait_us_per_layer_step=0.)
+        x=pq.read_table(files[0],columns=['wall_start_ms','total_time_ms'])
+        start,ms=x[0].to_numpy(),x[1].to_numpy()
+        ov=np.maximum(0.,np.minimum(HI,start+ms)-np.maximum(LO,start))
+        steps=np.divide(ov,ms,out=np.zeros_like(ov),where=ms>0).sum(dtype=np.float64)
+        factor=result['executed_tokens']/8/steps
+        return dict(attention_wait_us_per_layer_step=result['rank_wait_attention']*factor/68,
+                    dense_wait_us_per_layer_step=result['rank_wait_dense_mlp']*factor/4)
+    return {**result,**cached(run,'per-layer-wait-v1.json',per_layer)}

@@ -81,6 +81,8 @@ def main(matched=False):
             u,v=(packed_coverage[path(r,k)] for k in ('c_lo','c_hi'))
             out.update({k:u[k]*(1-w)+v[k]*w for k in u})
             peak=max((v for v in curves if v['trace']==r['trace']),key=lambda v:float(v['req_s_gpu']))
+            kernel=next(v for v in csv.DictReader((D/'ideal_pricing.csv').open()) if v['kind']=='mega_moe' and v['rows']=='65536')
+            out.update(ep1_65536_layer_ms=kernel['time_ms'],ep1_65536_price_class=kernel['price_class'],ep1_65536_price_rule=kernel['rule'],ep1_lower_anchor=kernel['measured_anchor'],ep1_upper_or_previous_anchor=kernel['second_measured_shape'])
             out.update(window_peak_req_s_gpu=peak['req_s_gpu'],window_peak_c=peak['c'],peak_half_drift_pct=peak['half_drift_pct'],
                        saturation_qualified=r['point']=='saturation',per_user_tok_s='',tpot_p90_ms='')
         output.append(out)

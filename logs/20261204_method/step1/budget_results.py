@@ -52,6 +52,13 @@ def assemble(quick=False):
                     status,a,d,w=match;lo,hi=a['c'],d['c']
                     fields=['req_s_gpu','ttft_mean_s','ttft_p90_s','physical_total_tok_s_gpu','actual_prefill_tok_s_gpu','original_io_equivalent_tok_s_gpu','half_drift_pct','oldest_unfinished_s','capacity_busy_pct']
                     row=dict(**base,status=status,c_lo=lo,c_hi=hi,weight_hi=float(w),**{k:float(a[k])*(1-w)+float(d[k])*w for k in fields})
+                    before=[r for r in nonempty if r['c']<lo]
+                    after=[r for r in nonempty if r['c']>hi]
+                    row.update(lo_mean_s=a['ttft_mean_s'],hi_mean_s=d['ttft_mean_s'],
+                        lo_req_s_gpu=a['req_s_gpu'],hi_req_s_gpu=d['req_s_gpu'])
+                    for label,neighbor in [('previous',max(before,key=lambda r:r['c'],default=None)),('next',min(after,key=lambda r:r['c'],default=None))]:
+                        if neighbor:
+                            row[label+'_c']=neighbor['c'];row[label+'_req_s_gpu']=neighbor['req_s_gpu']
                     points.append(row);jobs.append((row,sources[t,l,b,lo],sources[t,l,b,hi],w))
     if not quick:
         paths=sorted({p for _,a,d,_ in jobs for p in [a,d]})

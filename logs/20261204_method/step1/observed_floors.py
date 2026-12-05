@@ -10,4 +10,4 @@ for r in csv.DictReader((P/'workload-floor-comparison.csv').open()):
     f=floors[key(r)]
     rows.append({**r,**{k:f[k] for k in ['compulsory_read_bytes','output_bytes','valid_tokens','unique_tokens','resident_fp8_compute_ref_us','exp_throughput_ref_us']}})
 with (D/'attention_measured_floors.csv').open('w') as out:
-    w=csv.DictWriter(out,fieldnames=rows[0]);w.writeheader();w.writerows(rows)
+    w=csv.DictWriter(out,lineterminator="\n",fieldnames=rows[0]);w.writeheader();w.writerows(rows)

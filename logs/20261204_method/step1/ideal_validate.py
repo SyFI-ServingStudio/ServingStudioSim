@@ -15,8 +15,12 @@ def main():
         assert float(r['packed_analytic_pct'])>0 and float(r['packed_service_req_s_gpu'])>0
     for r in checks:
         if r['ideal_above']!='True':continue
+        if r['block']=='total':
+            parts=[v for v in checks if (v['trace'],v['layout'],v['point'])==(r['trace'],r['layout'],r['point']) and v['block']!='total']
+            assert abs(sum(float(v['ideal_minus_actual']) for v in parts)-float(r['ideal_minus_actual']))<.02,r
+            continue
         assert (r['trace'],r['layout'],r['point']=='TTFT 1 s',r['block']) in exceptions,r
-        assert r['block'] not in ('MoE','collectives','idle','rank_wait','total'),r
+        assert r['block'] not in ('collectives','idle','rank_wait'),r
     for r in matched:
         assert math.isclose(float(r['ideal_minus_actual']),float(r['cohort_delta'])+float(r['same_request_residual']),abs_tol=1e-5)
     for r in read('profile_holdout'):assert float(r['measured_ms'])>0

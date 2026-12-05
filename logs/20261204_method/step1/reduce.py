@@ -10,8 +10,11 @@ LO,HI=3600000,10800000
 W=(HI-LO)/1000
 def write(name,rows):
     if rows:
-        with (D/name).open('w') as f:
-            w=csv.DictWriter(f,fieldnames=list(dict.fromkeys(k for row in rows for k in row)));w.writeheader();w.writerows(rows)
+        import os
+        target=D/name; temporary=target.with_name(target.name+f'.{os.getpid()}.tmp')
+        with temporary.open('w') as f:
+            w=csv.DictWriter(f,lineterminator="\n",fieldnames=list(dict.fromkeys(k for row in rows for k in row)));w.writeheader();w.writerows(rows)
+        temporary.replace(target)
 def sources():
     res={}
     for t in ['agentx','v31']:
@@ -20,7 +23,8 @@ def sources():
         res[t]=tuple(a[k].to_numpy().astype('int64') for k in ('input_len','prefix_len','output_len'))
     return res
 def workload(run,src):
-    t,l,c=run.name.split('_c')[0].split('_',1)+[int(run.name.split('_c')[-1])]
+    label,num=run.name.rsplit('_c',1)
+    t,l=label.split('_',1);c=int(num)
     cols='request_id arrival_time_ms ttft_ms finish_decode_time_ms num_output_tokens completed prefill_processed declared_prefix_tokens prefix_cache_hit_tokens fresh_prompt_tokens'.split()
     a=pq.read_table(run/'raw/request_slo.parquet',columns=cols)
     a={k:a[k].to_numpy() for k in cols}

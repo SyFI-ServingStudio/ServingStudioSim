@@ -81,6 +81,15 @@ def pipeline_activity(run):
     transfer_gbps_per_gpu=np.sum(size[mask]*(end[mask]-start[mask])/span[mask])/W/8/1e9
     intervals.append(np.column_stack((start[mask],end[mask])))
     return active,peak,max(0.,merged_span(intervals)-active),transfer_gbps_per_gpu
+def active_kv_write(run,tokens):
+    p=json.loads((run/'raw/kv_cache.json').read_text())['pools'][0]['result']
+    bpt=p['bytes_at_max_model_len']/p['max_model_len']
+    if '_pp8_' in run.name:
+        # The limiting-stage report includes nine layers; PP8 stores all 68
+        # layers once across the node. No padding/allocator writes are inferred.
+        bpt=p['one_copy_bytes_at_max_model_len']/p['max_model_len']/9*68
+    return tokens*bpt/W/8/1e9
+
 def decompose(run):
     a=times_and_tokens(run,True)
     if not len(a):return {}
@@ -90,7 +99,7 @@ def decompose(run):
     union,_,exposed,volume=pipeline_activity(run) if '_pp' in run.name else (sums[1],sums[1],0.,0.)
     return dict(**dict(zip(GROUPS,sums[3:]*norm)),rank_wait=max(0,wait)*norm,
                 stage_bubble=max(0.,union-sums[1])*norm,pipe_transfer_only=exposed*norm,pipe_send_GBps_gpu=volume,idle=max(0.,W*1000-union-exposed)*norm,
-                total=gpu*W*1e6/tokens,executed_tokens=tokens,busy_pct=100*sums[1]/(W*1000))
+                total=gpu*W*1e6/tokens,executed_tokens=tokens,executed_kv_write_GBps_gpu=active_kv_write(run,tokens),busy_pct=100*sums[1]/(W*1000))
 def tier(run):
     raw=run/'raw'
     pool={p['group_id']:p for p in json.loads((raw/'kv_cache.json').read_text())['pools']}

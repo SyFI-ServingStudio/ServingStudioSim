@@ -13,7 +13,7 @@ def input_rows(text):
 def audit(root):
     grid=defaultdict(list)
     for r in csv.DictReader((D/'ideal_pricing.csv').open()):
-        if 'interpolation' not in r['rule']:grid[r['kind']].append(int(r['measured_anchor']))
+        if r.get('price_class','extrapolated')=='extrapolated':grid[r['kind']].append(int(r['measured_anchor']))
     raw=root/'raw';f=next((raw/'cost_log').glob('*'));s=json.loads(next((raw/'cost_manifest').glob('*')).read_text())['sections'][0]
     coef=weights(s).sum(axis=1);kinds=[v['kind'] for v in s['slots']];ix=[(i,k,min(grid[k])) for i,k in enumerate(kinds) if k in grid]
     total=out_of_grid=absent=0.;estimated=defaultdict(float)

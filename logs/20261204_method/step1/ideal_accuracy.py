@@ -8,6 +8,7 @@ from ledger import GROUPS,category,weights,matrix
 def read_points(run):
     grid=defaultdict(list)
     for v in csv.DictReader((D/'ideal_pricing.csv').open()):
+        if v.get('price_class','extrapolated')!='extrapolated':continue
         spec=json.loads(v['source_spec'])
         key=v['kind']
         grid[key].append((spec,int(v['rows']),int(v['measured_anchor']),v['rule']))

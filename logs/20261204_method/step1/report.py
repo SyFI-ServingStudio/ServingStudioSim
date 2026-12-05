@@ -75,6 +75,16 @@ def main():
     if points and 'extra_cross_candidate_tok_per_req' in points[0]:
         add('AgentX 的跨流声明可与命中逐请求核对。下表只计超过本流可复用长度的额外部分。完成集合由实际回放决定，因此关闭共享前后的闭环吞吐变化还包含集合变化。')
         add(table(['布局','点','额外声明 tok/请求','实际额外命中 tok/请求','额外前缀兑现率'],[[names[r['layout']],op(r),fmt(r['extra_cross_candidate_tok_per_req'],0),fmt(r['extra_cross_hit_tok_per_req'],0),fmt(r['extra_cross_recovery_pct'],1)+'%'] for r in points if r['trace']=='agentx']))
+    audit=read('owner_moe_reconciliation')
+    if audit:
+        add('## Owner 专家并行网格的逐步核验')
+        add('AgentX C1024 的满步在八个 owner 上各执行 8192 行，节点分母为 65536 行。MegaMoE 接收最忙 owner 的 8192 行，账本按 64 个 MoE 层累计。原建表代码把每个 owner 的上限再次除以投影组宽，g8 只查到 1024 行、g4 只查到 2048 行；g8 在 8192 行处从窄网格外推成 2097.28 µs/层。修正后查得实测 3385.25 µs/层，计算为 3385.25 × 64 / 8192 = 26.447 GPU·s/百万 token。')
+        add(table(['AgentX C1024','版本','窗口步数','MoE 外推步数','MegaMoE GPU·s/1M','gate','合计'],[[('g4' if 'g4' in r['run'] else 'g8'),('修复后' if 'corrected' in r['version'] else '修复前'),r['iters'],r['extrapolated_moe_iterations'],fmt(r['moe_kernel_gpu_s_1M'],3),fmt(r['gate_gpu_s_1M'],3),fmt(r['total_moe_gpu_s_1M'],3)] for r in audit]))
+        example=read('owner_saturation_example')
+        if example:
+            e=example[0]
+            add(f"最终选择的饱和运行 {e['run']} 在第 {e['iter_id']} 步处理 {int(e['executed_node_tokens']):,} 个节点 token，MegaMoE 收到 {int(e['logged_moe_rows_per_rank']):,} 行/rank。64 层 MegaMoE 耗时 {fmt(e['step_mega_ms'],3)} ms，gate 耗时 {fmt(e['step_gate_ms'],3)} ms，同步整步 {fmt(e['step_total_ms'],3)} ms。窗口全部 {int(e['iters']):,} 步中，MoE 越界步数为 {e['extrapolated_moe_iterations']}，含 gate 的 MoE 为 {fmt(e['total_moe_gpu_s_1M'],3)} GPU·s/1M。")
+        add('同一修复同时扩大了投影组的行数上限，八个 owner 各有 8192 行时，g8 投影路径按节点 65536 行计价。独立通信在 128 Ki 前缀的该形状上从 81.6 修正为 336.3 ms，MoE 保持 219.5 ms。Step 2 的 238 份 owner decode 日志共有 1,343,156 个记录步，最大 225 行/rank，越界步数为零。已核查的 cx-scale prefill 和 corrected_prefill 各有 31 和 2 个运行越界；已查的 scale decode 均在网格内。此处统计截至 00:15 PST 的已完成运行。[全部饱和迭代与耗时（压缩 CSV）](owner_saturation_steps.csv.gz) · [逐步样本](owner_moe_steps.csv) · [窗口对账](owner_moe_reconciliation.csv) · [跨任务影响清单](owner_external_impact.csv) · [修复补丁](owner_grid.patch)')
     add('## 每百万实际 prefill token 的八卡时间')
     add('每行以窗口内实际执行的 prefill token 为分母。DP 与 owner 的并行子树取各 rank 时间的平均值，同步迭代时长减该均值计入 rank 等待。MoE 内部的通信及专家不均衡包含在 MoE 内核成本中。PP 逐段积分，同一微批的 token 在八段间平均计数，任一段工作期间其他段空闲的时间计入气泡。所有段都空闲、仅传激活的时间独立列出。')
     add(table(['负载','布局','点','总 GPU·s','空闲','rank 等待','流水气泡 / 仅传输','MoE','GEMM','index logits / select','MSA2','独立集合通信','KV 等'],[
@@ -83,19 +93,29 @@ def main():
     if any(r['layout']=='pp8' for r in det):
         rs=[r for r in det if r['trace']=='agentx' and r['layout']=='pp8']
         if rs:add('PP8 内部没有同步 attention rank。用八段独立日志区分流水气泡、全部段一起空闲和仅传激活。AgentX 在'+ '、'.join(f"{op(r)} 点的气泡占八卡时间 {100*float(r['stage_bubble'])/float(r['total']):.1f}%，激活发送 {float(r['pipe_send_GBps_gpu']):.2f} GB/s/GPU" for r in rs)+'。')
+    from ideal_report import section as ideal_section
+    line.extend(ideal_section())
     add('## 前缀驻留、搬运与主机限制')
     add('主线每卡配置 600 GB DRAM（50 GB/s）和 2 TB SSD（10 GB/s）。HBM 被逐出的前缀进入独占式 DRAM，DRAM 的受害条目进入 SSD。读排队预算为 1 s，超过预算时允许调度器略过该请求。命中比例以完成请求的完整 prompt 为分母。按请求最终使用的 tier、实际从该层加载的 token 以及层间交接记录分配 credit，四类合计 100%。')
-    add(table(['负载','布局','点','HBM / DRAM / SSD 命中 (%)','需计算 (%)','HBM 等效复用 GB/s','DRAM 读 / 写','SSD 读 / 写','PCIe H2D / D2H (%)'],[
-        [T[r['trace']],names[r['layout']],op(r),' / '.join(fmt(r[k+'_pct'],1) for k in ['hbm','dram','ssd']),fmt(r['miss_pct'],1),fmt(r['hbm_hit_equiv_GBps_gpu']),fmt(r['dram_read_GBps_gpu'])+' / '+fmt(r['dram_write_GBps_gpu']),fmt(r['ssd_read_GBps_gpu'])+' / '+fmt(r['ssd_write_GBps_gpu']),fmt(r['pcie_h2d_pct'],1)+' / '+fmt(r['pcie_d2h_pct'],1)] for r in det]))
+    add(table(['负载','布局','点','HBM / DRAM / SSD 命中 (%)','需计算 (%)','HBM 等效复用 / 新 KV 写','DRAM 读 / 写','SSD 读 / 写','PCIe H2D / D2H (%)'],[
+        [T[r['trace']],names[r['layout']],op(r),' / '.join(fmt(r[k+'_pct'],1) for k in ['hbm','dram','ssd']),fmt(r['miss_pct'],1),fmt(r['hbm_hit_equiv_GBps_gpu'])+' / '+fmt(r.get('executed_kv_write_GBps_gpu')),fmt(r['dram_read_GBps_gpu'])+' / '+fmt(r['dram_write_GBps_gpu']),fmt(r['ssd_read_GBps_gpu'])+' / '+fmt(r['ssd_write_GBps_gpu']),fmt(r['pcie_h2d_pct'],1)+' / '+fmt(r['pcie_d2h_pct'],1)] for r in det]))
     if cp:add('CP 的活跃请求在八个 rank 上计算，完成后只有一个 owner 保留完整 KV。独立 CP 前端只有一个调度分区。主线为它汇总八个 owner 的主机容量，每次读取按一份 KV 和一个端口计时，然后另计八卡前缀广播。单端口排队是保守假设，八个端口完全并行的敏感性单独计算。')
-    add('表中带宽均为每卡十进制 GB/s。HBM 等效复用由命中 token × KV 字节数换算，与注意力物理访存有不同含义。HBM 因缓存 DMA 发出的读等于 DRAM 写，收到的写等于 DRAM 读加 SSD 读。DRAM 到 SSD 的受害写不穿过 GPU。写入字节由 retain 增量计，当前模型未将写通道排队加入执行关键路径。该限制对接近 50 GB/s 的 TP8 尤其重要。')
-    add('TraceLab 的 TP8 在饱和点每卡需约 41 GB/s 上行读入，SSD 的 10 GB/s 读口也已接近上限。owner 的 KV 按请求归属留在一张卡上，传输开销明显较小。关闭 host 或缩小 DRAM 后，即使在相同并发，重算、服务时间和实际吞吐都会变化。[HBM-only、32/150/600 GB DRAM 对照](cache_controls.csv)')
+    add('表中带宽均为每卡十进制 GB/s。HBM 等效复用由命中 token × 缓存副本字节数换算。新 KV 写由实际执行的行数 × 活跃布局的 KV 字节数换算。两列分别描述缓存复用与新 KV 的逻辑写入，稀疏注意力的物理 HBM 事务还取决于缓存行和片上复用。HBM 因缓存 DMA 发出的读等于 DRAM 写，收到的写等于 DRAM 读加 SSD 读。DRAM 到 SSD 的受害写不穿过 GPU。写入字节由 retain 增量计，当前模型未将写通道排队加入执行关键路径。该限制对接近 50 GB/s 的 TP8 尤其重要。')
+    add('TraceLab 的 TP8 在饱和点有明显的主机读取负载，SSD 和 DRAM 均有贡献。owner 的 KV 按请求归属留在一张卡上，传输开销明显较小。关闭 host 或缩小 DRAM 后，即使在相同并发，重算、服务时间和实际吞吐都会变化。[HBM-only、32/150/600 GB DRAM 对照](cache_controls.csv)')
     cf=[]
     for t,l,c in [('agentx','tp8','320'),('v31','tp8','640'),('agentx','owner_g8','320')]:
         for v,vname in [('hbm','仅 HBM'),('dram32','32 GB'),('dram150','150 GB'),('production','600 GB')]:
             r=next((k for k in caps if (k['trace'],k['layout'],k['c'],k['campaign'])==(t,l,c,v)),None)
             if r:cf.append([T[t]+' '+names[l],c,vname,fmt(r['req_s_gpu'],3),fmt(r['ttft_mean_s']),fmt(r['miss_pct'],1),fmt(r['ssd_read_GBps_gpu'])])
     add(table(['负载与布局','C','DRAM/GPU','req/s/GPU','平均 TTFT (s)','未命中 (%)','SSD 读 GB/s/GPU'],cf))
+    bw=read('host_bandwidth')
+    if bw:
+        br=[]
+        for t,l,c in [('agentx','tp8','256'),('v31','tp8','640'),('agentx','owner_g8','1024')]:
+            subset=[z for z in bw if (z['trace'],z['layout'],z['c'])==(t,l,c)]
+            br.append([T[t]+' '+names[l],c,*[next((fmt(z['req_s_gpu'],3)+' / '+fmt(z['ttft_mean_s']) for z in subset if z['campaign']==v),'—') for v in ['production','dram_half','ssd_half','tier_double']]])
+        add(table(['同容量，每格 req/s/GPU / 平均 TTFT (s)','C','DRAM 50、SSD 10','仅 DRAM 降至 25','仅 SSD 降至 5','两者带宽加倍'],br))
+        add('AgentX TP8 对读带宽有可见响应，owner g8 在相同测试中的变化较小。TraceLab TP8 的高通道占用值得关注，但在这一闭环 C640 对照中，同时加倍带宽未提高完成率。完成请求的构成和缓存保留顺序会随 I/O 到达时刻改变，平均占用率本身不足以认定带宽是唯一瓶颈。[只改带宽的对照](host_bandwidth.csv)')
     add('## 长新输入对延迟和算力的贡献')
     add('按原 trace 扣除可共享前缀后的新输入分箱。下表长请求阈值为 32,768 token。计算占比按迭代和实际请求 ID 联结，混合迭代按各类执行的行数分摊内核 GPU 时间。区间下界只计全部行都来自长请求的迭代；上界计所有包含长请求的迭代。等待与空闲不分摊给请求。')
     add(table(['负载','布局','点','请求 (%)','执行 token (%)','TTFT 总和 (%)','内核 GPU·s (%)','算力下界–上界 (%)'],[
@@ -126,12 +146,12 @@ def main():
             kk=r['kernel'];parts[kk][0]+=float(r['critical_ms']);parts[kk][1]+=float(r['reference_floor_ms'] or 0)
         for k,(ms,low) in sorted(parts.items(),key=lambda x:-x[1][0])[:3]:breakdown.append([names[l],k,fmt(ms),fmt(low) if low else '—',fmt(ms-low) if low else '—'])
     add(table(['2K 新行 @ 128 Ki','主耗时内核','关键路径 ms','参考下界 ms','差值 ms'],breakdown))
-    add('下界采用 B200 稠密峰值 FP8 4.5 PF/s、BF16 2.25 PF/s、乐观 FP4 9 PF/s、HBM 8 TB/s 和 NVLink 单向 900 GB/s。独立 GEMM、MegaMoE 取本地字节与算术时间的较大值。稀疏 attention 和 index logits 只计算术下界，以免将跨 query 重用的 KV 字节重复作为必读量。集合通信按平均 rank 的必需载荷换算。外推时个别预测低于形状载荷下界，负差值保留作模型缺口。其余缺少独立工作量的槽留空。')
+    add('下界采用 B200 稠密峰值 FP8 4.5 PF/s、BF16 2.25 PF/s、FP4 index logits 的乐观峰值 9 PF/s、HBM 8 TB/s 和 NVLink 单向 900 GB/s。独立 GEMM、MegaMoE 取本地字节与算术时间的较大值。MegaMoE 的权重为 MXFP4，激活为 MXFP8，计算下界采用 FP8 峰值。稀疏 attention 和 index logits 只计算术下界，以免将跨 query 重用的 KV 字节重复作为必读量。集合通信按平均 rank 的必需载荷换算。对每个可计算下界的形状保留带符号差值，便于检查公式和外推。其余缺少独立工作量的槽留空。')
     floors=read('attention_measured_floors')
     if floors:
         f=floors[0]
         add(f"独立 attention lane 已对 {len(floors)} 个实际工作形状记录冷缓存 B200 结果。例如 {f['deployment']} 的 {f['rows']} 行、结束上下文 {f['end_context']}，原始内核 {fmt(f['before_us'],1)} µs、优化后 {fmt(f['after_us'],1)} µs，随机选页 gather 为 {fmt(f['selected_page_gather_us'],1)} µs，连续表面下界 {fmt(f['flat_surface_us'],1)} µs。这组数据来自已有 CUPTI 实验，CPU 部署扫描不产生新的硬件测量。[逐形状测量](attention_measured_floors.csv)")
-    add('计时覆盖按已归入 kernel 的 GPU 时间加权。外推标志来自真实执行路径上的 L1 缓存查询，覆盖率为零的占位与网格内插值分开记录。Owner 的 MegaMoE、集合通信存在较高的网格外推，部分 8K 单 owner 形状的 dense MLP 按组内最大 shard 填充到多 rank，实际请求行数和被查询的通信形状有差异。下面给出各布局操作点端点的范围。')
+    add('计时覆盖按已归入 kernel 的 GPU 时间加权。外推标志来自真实执行路径上的 L1 缓存查询，覆盖率为零的占位与网格内插值分开记录。Owner 的 EP 网格按每个 rank 建表，投影及相关集合通信按投影组的总行数建表。部分不均衡形状中，dense MLP 按组内最大 shard 填充，通信查询的行数可能超过请求的实际行数。宽网格中估算的端点在预算表中另行标识。下面给出各布局操作点端点的范围。')
     cr=[]
     for l in layouts:
         rr=[r for r in cov if r['layout']==l]
@@ -142,10 +162,18 @@ def main():
     if alts:
         add('同一架构保留 8K 的内核配置，把每个 owner 的调度上限收紧到 1K 或 2K，可以观察覆盖和结果对请求分批的依赖。PP8 另列 4K even 微批的扫描。按相同规则提取下表。')
         add(table(['负载','布局','预算对照','一秒 req/s/GPU','饱和或观测峰 req/s/GPU'],[[T[t],names[l],v,*(next((fmt(r['req_s_gpu'],3) for r in alts if (r['trace'],r['layout'],r['campaign'])==(t,l,v) and (r['point']=='TTFT 1 s')==low),'—') for low in (True,False))] for t,l,v in sorted({(r['trace'],r['layout'],r['campaign']) for r in alts})]))
+    pp4=read('pp4k_cost_and_tiers')
+    if pp4:
+        add(table(['PP8，4K 微批','点','GPU·s/1M','流水气泡','全空闲','仅传激活','长请求的请求 / 算力占比','DRAM / SSD 读 GB/s/GPU'],[
+          [T[r['trace']],op(r),fmt(r['total'],1),fmt(r['stage_bubble'],1),fmt(r['idle'],1),fmt(r['pipe_transfer_only'],2),
+           fmt(r.get('tail_pct_req'),1)+'% / '+fmt(r['tail_compute_pct'],1)+'%',fmt(r['dram_read_GBps_gpu'])+' / '+fmt(r['ssd_read_GBps_gpu'])] for r in pp4]))
+        add('[PP8 4K 的完整算力及缓存分解](pp4k_cost_and_tiers.csv)')
     add('[逐内核槽时间和覆盖](kernel_shapes.csv) · [实跑形状和外推归因](coverage_and_geometry.csv) · [预算敏感性](alternative_curves.csv) · [预算对照覆盖](alternative_coverage.csv)')
+    from budget_report import section
+    line.extend(section())
     add('## 适用范围与复现')
     add('PP4×2 的每台四卡副本必须容纳全部目标权重；即使均匀分配也超过 B300 每卡 288 GB。按 PP 架构的实际四段布局，权重为 305.2/391.1/391.1/393.9 GB，尚未计工作区和 KV，因此不画该布局的曲线。')
-    add('后续需补 B300 计时、热点 owner 形状的 B200 精确通信与 MoE 测点，以及有真实路由分布的 M4 语料。当前专家路由使用均匀分布。独立 P 模拟也不含真实 decode 占用及 P:D 网络竞争。对于目标为端到端每用户速度的部署，需与 Step 2 及真实 PD 回放共同验证。')
+    add('后续需补 B300 计时、剩余不均衡 owner 形状的精确通信测点及超出 16K 行的 EP1 MegaMoE 锚点，以及有真实路由分布的 M4 语料。当前专家路由使用均匀分布。独立 P 模拟也不含真实 decode 占用及 P:D 网络竞争。对于目标为端到端每用户速度的部署，需与 Step 2 及真实 PD 回放共同验证。')
     add('[复现步骤及冻结版本](REPRODUCE.md) · [全部运行清单](run_manifest.csv) · [操作点选择和聚合](summarize.py) · [逐 rank 与缓存账本](ledger.py)')
     (D/'FINAL.md').write_text('\n\n'.join(line)+'\n')
 if __name__=='__main__':main()

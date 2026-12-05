@@ -32,13 +32,15 @@ def audit(run):
     out.update({f"extrap_{k}_pct":100*v/share[0] for k,v in zip(GROUPS,group_extrap)})
     for key,vals in [('batch_new_rows',sizes),('chunk_new_rows',chunks),('chunk_prefix',prefixes)]:
         if len(vals):out.update({key+'_'+q:float(v) for q,v in zip(('p10','p50','p90'),np.quantile(vals,[.1,.5,.9]))})
+    from calibrated_coverage import calc
+    out.update(calc(run))
     return out
 def main():
     ops=list(csv.DictReader((D/'operating_points.csv').open()))
     tasks={(r['trace'],r['layout'],int(c)) for r in ops for c in [r['c_lo'],r['c_hi']]}
     def task(x):
         t,l,c=x;run=D/'runs_verified/production'/f'{t}_{l}_c{c}';cache=run/'coverage.json'
-        if not cache.exists() or 'extrap_MoE_pct' not in json.loads(cache.read_text()):cache.write_text(json.dumps(audit(run)))
+        if not cache.exists() or 'analytic_candidate_gpu_pct' not in json.loads(cache.read_text()):cache.write_text(json.dumps(audit(run)))
         return dict(trace=t,layout=l,c=c,**json.loads(cache.read_text()))
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(4) as pool:rows=list(pool.map(task,sorted(tasks)))

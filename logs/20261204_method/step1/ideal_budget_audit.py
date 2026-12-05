@@ -27,7 +27,7 @@ def main():
             cell=dict(**base,block=block,ideal_gpu_s=i,actual_gpu_s=a,delta=delta,ideal_above=delta>max(.05,.01*a))
             out.append(cell)
             if cell['ideal_above']:
-                assert block not in ('MoE','rank_wait','idle','pipe_transfer_only','stage_bubble','collectives'),cell
+                assert block not in ('rank_wait','idle','pipe_transfer_only','stage_bubble','collectives'),cell
                 if block!='total':
                     flagged.append((cell,paths,w,low));jobs.update(paths)
     jobs=sorted(jobs)

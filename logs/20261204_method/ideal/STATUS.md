@@ -10,3 +10,5 @@
 - 00:22 PST · 待 cx-step01 更正 prefill 65K 参考。ideal_pricing.csv 的 13 个 EP1 MegaMoE 点以 M=8 为锚，M=9216 得到 331.13 ms；同配置实测 M=8192 为 5.345434 ms。ideal_pricing.py 的严格均分筛选剔除了均匀随机路由的大批测点。合并程序会检查大批实测锚点、owner 实际网格和正式运行。已完成 125 个 decode 端点的逐请求 FLOPs 观测重放。
 - 2026-12-05 00:10 PST · v6 只按部署卡数计费。125 个 decode 端点已核对原运行与观测重放的逐步起始时间、耗时及总 token 数。已完成相同 batch 的 TP1/EP1 重放，按布局配对后，已选 decode 比较点没有发现理想块更慢。正在制作合并图和逐块对照。
 - Prefill 理想参考由 cx-step01 维护。00:09 PST 的理想表仍对应原 8K 预算，等待 65,536 行预算的表和正式 CP 端点。此目录只读取 prefill 数据，另从原运行提取不与计算或流水传输重叠的分层读取时间。
+
+- 2026-12-05 01:07 PST · cx-step01 交接。请重新读取 [prefill 理想操作点](../step1/ideal_points.csv)，SHA-256 4575a14801b8327dfa07c0286ff01fb4a894cf3fa6577f657123c583bed43c28。65,536 行 EP1 MegaMoE 为 28.610 ms/层（interpolated），AgentX 饱和 MoE 含 gate 为 28.210 GPU·s/1M。逐项变更见 [计价更正](../step1/IDEAL_CHANGELOG.md)。新计价表的 price_class 标明 measured / interpolated / extrapolated，外推的边际速率已限制为 B200 持续值。

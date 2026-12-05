@@ -1,11 +1,14 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MiniMax-M4 · 独立 prefill</title>
 <style>
-*{box-sizing:border-box}body{margin:0;color:#182b35;background:#fbfbf8;font:16px/1.6 system-ui,sans-serif}main{max-width:80rem;margin:auto;padding:38px clamp(14px,3vw,44px) 60px}h1{font-size:clamp(28px,4vw,47px);line-height:1.17;margin:0 0 10px;letter-spacing:-.04em}h2{margin:0;font-size:1.28rem}p{color:#475b65;margin:.5em 0 1em}section{padding:24px 0;border-top:1px solid #b5c4c7}header{margin-bottom:22px}.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.seg{display:inline-flex;flex-wrap:wrap;gap:3px}.seg button,select{font:inherit;font-size:.87rem;color:#24414b;background:#fff;border:1px solid #bdcacc;border-radius:4px;padding:5px 10px;cursor:pointer}.seg button[aria-pressed=true]{background:#244b54;color:#fff}.plot{height:400px;position:relative}@media(max-width:620px){.plot{height:360px}main{padding-top:22px}}select{margin-left:8px}canvas{max-width:100%}
+*{box-sizing:border-box}body{margin:0;color:#182b35;background:#fbfbf8;font:16px/1.6 system-ui,sans-serif}main{max-width:80rem;margin:auto;padding:38px clamp(14px,3vw,44px) 60px}h1{font-size:clamp(28px,4vw,47px);line-height:1.17;margin:0 0 10px;letter-spacing:-.04em}h2{margin:0;font-size:1.28rem}p{color:#475b65;margin:.5em 0 1em}section{padding:24px 0;border-top:1px solid #b5c4c7}header{margin-bottom:22px}.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.seg{display:inline-flex;flex-wrap:wrap;gap:3px}.seg button,select{font:inherit;font-size:.87rem;color:#24414b;background:#fff;border:1px solid #bdcacc;border-radius:4px;padding:5px 10px;cursor:pointer}.seg{gap:0}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:4px 0 0 4px;margin-left:0}.seg button:last-child{border-radius:0 4px 4px 0}.seg button:focus-visible{outline:2px solid #d79711;outline-offset:-2px}.seg button[aria-pressed=true]{background:#244b54;color:#fff}.plot{height:400px;position:relative}@media(max-width:620px){.plot{height:360px}main{padding-top:22px}}select{margin-left:8px}canvas{max-width:100%}
 </style><main><header><h1>MiniMax-M4 独立 prefill</h1><p>单节点八卡，B200 内核计时与 B300 显存预算。横轴采用窗口内完成请求计算的实际吞吐。统计窗口为模拟第 1–3 小时。</p><div class="seg" id="trace"></div></header>
 <section><div class="bar"><h2>首 token 延迟与每卡请求率</h2><div class="seg" id="stat"></div></div><p>圆点按闭环并发递增相连。菱形标出平均 TTFT 一秒交点，三角形标出饱和或观测峰值。悬停查看并发、首 token 延迟和两个半窗的吞吐差异。</p><div class="plot"><canvas id="lat"></canvas></div></section>
 <section><div class="bar"><h2>每百万实际 prefill token 的 GPU·秒</h2><div class="seg" id="op"></div></div><p>成本按迭代与统计窗口交叠的时长计入。切换操作点同时更新下方的缓存与长尾图。</p><div class="plot"><canvas id="cost"></canvas></div></section>
+<section><div class="bar"><h2>与理想八卡扩展的逐项成本差</h2><div class="seg" id="idealGroup"></div></div><p>首行是保留所有前缀的虚拟单设备，EP1 各内核按单卡时间的八分之一定价。上方操作点选择同步更新本图。悬停查看绝对成本和相对理想行的差值。</p><div class="plot" style="height:480px"><canvas id="ideal"></canvas></div></section>
 <section><div class="bar"><h2>前缀命中与分层流量</h2><div class="seg" id="tier"></div></div><p>命中以完整 prompt 为分母。HBM 的等效复用速率由命中 token 换算；主机读写按实际搬运的 KV 字节计。</p><div class="plot"><canvas id="kv"></canvas></div></section>
 <section><h2>至少 32 Ki 新输入的请求</h2><p>四个指标的分母分别为完成请求数、TTFT 总和、执行的 prefill token 数和内核 GPU·秒。混合迭代按行分摊算力，悬停给出算力占比上下界。</p><div class="plot"><canvas id="tail"></canvas></div></section>
+<section><div class="bar"><h2>固定 prefill 预算与每卡请求率</h2><div class="seg" id="fixedPoint"></div></div><p>TP8 与 CP 按节点计，DP 与 owner 按 rank 计，PP8 按流水微批计。横轴最后一列为 2K–8K 自适应对照。圆点表示原生网格内，方点表示存在网格外查询，三角点表示其时间占比超过 5%，星形点表示宽网格使用了解析端点。菱形表示自适应对照。悬停可见两类覆盖率。</p><div class="plot"><canvas id="fixed"></canvas></div></section>
+<section><div class="bar"><h2>各固定预算的完整延迟曲线</h2><div><label>布局<select id="budgetLayout"></select></label> <span class="seg" id="budgetLatency"></span></div></div><p>每条线对应一个预算，按闭环并发递增连线。悬停可核对实际吞吐、均值和 p90，以及两个子窗之间的漂移。</p><div class="plot"><canvas id="budgetLoads"></canvas></div></section>
 <section><div class="bar"><h2>每 rank 的行预算如何影响吞吐与 TTFT</h2><div class="seg" id="variant"></div></div><p>各条线按并发递增连接。Owner 的 1K、2K 表示每个请求拥有者的预算上限；PP8 的 4K 表示每个流水微批的上限。</p><div class="plot"><canvas id="budget"></canvas></div></section>
 <section><div class="bar"><h2>代表形状的内核耗时</h2><label>布局<select id="layout"></select></label></div><p>单个工作迭代的关键路径按内核组归类。形状依次给出请求数、新输入行数与缓存前缀长度。悬停查看可计算的部分参考下界。</p><div class="plot"><canvas id="shape"></canvas></div></section>
 </main><script>/*CHARTJS*/</script><script>
@@ -13,12 +16,18 @@ const d=/*DATA*/;
 const pal=['#16737c','#ba5937','#675993','#548139','#b07b27','#397cbc','#a83d71','#638896','#755344','#63696b'];
 const names={tp8:'TP8',dp8:'DP8',owner_g4:'Owner g4',owner_g8:'Owner g8',cp8:'CP-TP g8',cp4:'CP-TP g4',cp2:'CP-TP g2',cp1:'CP-TP g1',pp8:'PP8'};
 const order=['tp8','dp8','owner_g8','owner_g4','cp8','cp4','cp2','cp1','pp8'];const cols=Object.fromEntries(order.map((l,i)=>[l,pal[i]]));
-let st={trace:'agentx',stat:'ttft_mean_s',op:'TTFT 1 s',tier:'hit',layout:'tp8',variant:'ttft_mean_s'};
+let st={budgetLayout:'tp8',budgetLatency:'ttft_mean_s',idealGroup:'kernel',fixedPoint:'TTFT 1 s',trace:'agentx',stat:'ttft_mean_s',op:'TTFT 1 s',tier:'hit',layout:'tp8',variant:'ttft_mean_s'};
 let charts={}; const fmt=(x,k=2)=>Number(x).toLocaleString('zh-CN',{maximumFractionDigits:k});
 function seg(id,items){let div=document.getElementById(id);for(let [key,label] of items){let b=document.createElement('button');b.type='button';b.textContent=label;b.dataset.v=key;b.onclick=()=>{st[id]=key;draw()};div.append(b)}}
 seg('trace',[['agentx','AgentX 完整版'],['v31','TraceLab v3.1']]);seg('stat',[['ttft_mean_s','均值'],['ttft_p90_s','p90']]);seg('op',[['TTFT 1 s','平均 TTFT 一秒'],['saturation','饱和 / 观测峰值']]);seg('tier',[['hit','命中占比'],['traffic','GB/s/GPU']]);
+seg('budgetLatency',[['ttft_mean_s','均值'],['ttft_p90_s','p90']]);
+seg('idealGroup',[['kernel','内核种类'],['worklet','Worklet']]);
+seg('fixedPoint',[['TTFT 1 s','平均 TTFT 一秒'],['saturation','饱和 / 观测峰值']]);
 seg('variant',[['ttft_mean_s','均值'],['ttft_p90_s','p90']]);
 let layout=document.querySelector('#layout');for(let l of order.filter(x=>d.shape.some(r=>r.layout===x))){let o=new Option(names[l],l);layout.add(o)}layout.onchange=()=>{st.layout=layout.value;draw()};
+const budgetLayout=document.querySelector('#budgetLayout');
+for(const v of [...order,'pp8_even'])budgetLayout.add(new Option(v==='pp8_even'?'PP8 even':(v==='pp8'?'PP8 greedy':names[v]),v));
+budgetLayout.onchange=()=>{st.budgetLayout=budgetLayout.value;draw()};
 function chart(id,cfg){if(charts[id])charts[id].destroy();charts[id]=new Chart(document.getElementById(id),cfg)}
 function series(rows,fields,stacked,id,yTitle,detail){const data={labels:rows.map(x=>x.label),datasets:fields.map(([key,label],i)=>({label,data:rows.map(x=>x[key]??0),borderColor:pal[i%pal.length],backgroundColor:pal[i%pal.length],borderWidth:0}))};chart(id,{type:'bar',data,options:{responsive:true,maintainAspectRatio:false,animation:false,scales:{x:{stacked},y:{stacked,beginAtZero:true,title:{display:true,text:yTitle}}},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{afterLabel:e=>detail(rows[e.dataIndex],fields[e.datasetIndex][0])}}}}})}
 function draw(){
@@ -37,8 +46,57 @@ function draw(){
  const kernels=['MoE','GEMM','index logits','index select','MSA2 attention','collectives','KV / norm / other'];
  const bounds=r=>'操作点 C = '+r.c_lo+(r.c_lo===r.c_hi?'':'–'+r.c_hi);
  series(det,[...kernels.map(x=>[x,x]),['rank_wait','rank 等待'],['stage_bubble','流水线气泡'],['pipe_transfer_only','仅流水线传输'],['idle','整机空闲']],true,'cost','GPU·s / 1M prefill token',r=>[bounds(r),'合计 '+fmt(r.total)]);
- series(det,st.tier==='hit'?[['hbm_pct','HBM'],['dram_pct','DRAM'],['ssd_pct','SSD'],['miss_pct','需计算']]:[['hbm_hit_equiv_GBps_gpu','HBM 等效复用'],['hbm_dma_read_GBps_gpu','HBM DMA 读'],['hbm_dma_write_GBps_gpu','HBM DMA 写'],['dram_read_GBps_gpu','DRAM 读'],['dram_write_GBps_gpu','DRAM 写'],['ssd_read_GBps_gpu','SSD 读'],['ssd_write_GBps_gpu','SSD 写']],st.tier==='hit','kv',st.tier==='hit'?'占完整 prompt (%)':'GB/s/GPU',r=>[bounds(r),'PCIe H2D '+fmt(r.pcie_h2d_pct)+'%']);
+ const ideal=d.ideal.filter(pick).sort((a,b)=>order.indexOf(a.layout)-order.indexOf(b.layout));
+ const idealK=st.idealGroup==='kernel'?kernels:['attention worklet','dense MLP','routed MoE','prologue and output','standalone communication','other worklets'];
+ const sumFields=[...idealK,'rank_wait','stage_bubble','pipe_transfer_only','idle'];
+ const descriptions={rank_wait:'rank 等待',stage_bubble:'流水气泡',pipe_transfer_only:'仅传激活',idle:'全部空闲'};
+ chart('ideal',{type:'bar',data:{labels:ideal.map(r=>names[r.layout]||'理想设备 ×8'),datasets:sumFields.map((k,i)=>({label:descriptions[k]||k,data:ideal.map(r=>r[k]),backgroundColor:pal[i%pal.length]}))},options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,animation:false,scales:{x:{stacked:true,beginAtZero:true,title:{display:true,text:'GPU·s / 百万实际 prefill token'}},y:{stacked:true}},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{afterLabel:e=>{let r=ideal[e.dataIndex],k=sumFields[e.datasetIndex],x=r['delta_'+k];return ['相对理想 '+(x>=0?'+':'')+fmt(x,2)+'，合计 '+fmt(r.total,1),'并发 '+r.c_lo+'–'+r.c_hi+' · '+r.point]}}}}}});
+ series(det,st.tier==='hit'?[['hbm_pct','HBM'],['dram_pct','DRAM'],['ssd_pct','SSD'],['miss_pct','需计算']]:[['hbm_hit_equiv_GBps_gpu','HBM 等效复用'],['executed_kv_write_GBps_gpu','HBM 新 KV 写'],['hbm_dma_read_GBps_gpu','HBM DMA 读'],['hbm_dma_write_GBps_gpu','HBM DMA 写'],['dram_read_GBps_gpu','DRAM 读'],['dram_write_GBps_gpu','DRAM 写'],['ssd_read_GBps_gpu','SSD 读'],['ssd_write_GBps_gpu','SSD 写']],st.tier==='hit','kv',st.tier==='hit'?'占完整 prompt (%)':'GB/s/GPU',r=>[bounds(r),'PCIe H2D '+fmt(r.pcie_h2d_pct)+'%']);
  series(det,[['tail_pct_req','请求'],['tail_pct_sum_ttft','TTFT 总和'],['tail_pct_processed','执行 token'],['tail_compute_pct','内核算力']],false,'tail','占比 (%)',r=>[bounds(r),'算力界 '+fmt(r.tail_compute_lower_pct)+'% – '+fmt(r.tail_compute_upper_pct)+'%']);
+ const axis=['512','1K','2K','4K','8K','16K','32K','自适应'];
+ const sizes=[512,1024,2048,4096,8192,16384,32768,'adaptive'];
+ const fixed=[...order,'pp8_even'].map(l=>{
+   const rr=d.fixed.filter(r=>r.layout===l&&r.trace===st.trace&&r.target===st.fixedPoint&&r.req_s_gpu!=null);
+   const pts=sizes.map((b,i)=>{const r=rr.find(r=>r.budget===b);return r?{...r,x:axis[i],y:r.req_s_gpu}:{x:axis[i],y:null}});
+   return {label:l==='pp8_even'?'PP8 even':l==='pp8'?'PP8 greedy':names[l],data:pts,spanGaps:false,borderColor:cols[l]||'#212631',backgroundColor:cols[l]||'#212631',borderWidth:2,pointRadius:5,
+     pointStyle:e=>e.raw?.budget==='adaptive'?'rectRot':e.raw?.analytic_candidate_gpu_pct>0?'star':e.raw?.extrapolated_kernel_gpu_pct>5?'triangle':e.raw?.extrapolated_kernel_gpu_pct>0?'rect':'circle',
+     segment:{borderDash:e=>e.p1DataIndex===7?[4,4]:[]}};
+ }).filter(s=>s.data.some(p=>p.y!=null));
+ function fixedLabel(e){
+   const r=e.raw;
+   return [e.dataset.label+' · '+r.x+' · '+r.status,fmt(r.y,3)+' req/s/GPU，'+fmt(r.physical_total_tok_s_gpu,0)+' tok/s/GPU',
+     '并发 '+r.c_lo+'–'+r.c_hi+'，TTFT 均值 / p90 '+fmt(r.ttft_mean_s)+' / '+fmt(r.ttft_p90_s)+' s',
+     '网格外推 '+fmt(r.extrapolated_kernel_gpu_pct,1)+'%，解析端点区间 ≤'+fmt(r.analytic_candidate_gpu_pct,1)+'%，rank 等待 '+fmt(r.rank_wait,1)+' GPU·s/1M',
+     '短请求首次准入 p90 '+fmt(r.short_queue_p90_ms,1)+' ms'];
+ }
+ chart('fixed',{type:'line',data:{labels:axis,datasets:fixed},options:{
+   responsive:true,maintainAspectRatio:false,animation:false,
+   scales:{x:{title:{display:true,text:'最大 token 数，1K = 1024'}},y:{beginAtZero:true,title:{display:true,text:'req/s/GPU'}}},
+   plugins:{legend:{position:'bottom'},tooltip:{callbacks:{label:fixedLabel}}}
+ }});
+ const families=sizes.map((b,i)=>{
+   const pts=d.budgetCurve.filter(r=>r.trace===st.trace&&r.layout===st.budgetLayout&&r.budget===b&&r[st.budgetLatency]>0)
+    .sort((a,b)=>a.c-b.c).map(r=>({...r,x:r.req_s_gpu,y:r[st.budgetLatency]}));
+   return {label:axis[i],data:pts,showLine:true,pointRadius:3,borderWidth:2,borderColor:pal[i],backgroundColor:pal[i],borderDash:b==='adaptive'?[5,4]:[]}
+ }).filter(s=>s.data.length);
+ for(const [target,label,style] of [['TTFT 1 s','平均 TTFT 一秒','rectRot'],['saturation','饱和 / 观测峰值','triangle']]){
+   const points=d.fixed.filter(r=>r.trace===st.trace&&r.layout===st.budgetLayout&&r.target===target&&r.req_s_gpu>0)
+     .map(r=>({...r,x:r.req_s_gpu,y:r[st.budgetLatency],c:r.c_lo===r.c_hi?r.c_lo:r.c_lo+'–'+r.c_hi,
+       sourceBudget:r.budget==='adaptive'?'自适应':r.budget+' token'}));
+   if(points.length)families.push({label,data:points,showLine:false,pointStyle:style,pointRadius:7,
+     backgroundColor:target==='saturation'?'#282d3b':'#fff',borderWidth:2,borderColor:'#2e343a'});
+ }
+ function latencyLabel(e){
+   const r=e.raw;
+   return [e.dataset.label+(r.sourceBudget?' · '+r.sourceBudget:'')+' · 并发 '+r.c,'请求率 '+fmt(r.req_s_gpu,3)+'，每卡总 tok/s '+fmt(r.physical_total_tok_s_gpu,0),
+     'TTFT 均值 / p90 '+fmt(r.ttft_mean_s,3)+' / '+fmt(r.ttft_p90_s,3)+' s',
+     '半窗漂移 '+fmt(r.half_drift_pct,1)+'%，末端最长等待 '+fmt(r.oldest_unfinished_s,1)+' s'];
+ }
+ chart('budgetLoads',{type:'scatter',data:{datasets:families},options:{
+   responsive:true,maintainAspectRatio:false,animation:false,
+   scales:{x:{title:{display:true,text:'req/s/GPU'},beginAtZero:true},y:{type:'logarithmic',title:{display:true,text:'TTFT（秒，对数）'}}},
+   plugins:{legend:{position:'bottom'},tooltip:{callbacks:{label:latencyLabel}}}
+ }});
  const budgets=[]; const limits={owner1k:'1K',owner2k:'2K',pp4k:'4K',production:'8K'};
  for(let l of ['owner_g4','owner_g8','pp8'])for(let v of (l==='pp8'?['pp4k','production']:['owner1k','owner2k','production'])){
   let pts=(v==='production'?d.curve:d.alt).filter(r=>r.layout===l&&r.trace===st.trace&&r.campaign===v&&r[st.variant]>0).sort((a,b)=>a.c-b.c).map(r=>({...r,x:r.req_s_gpu,y:r[st.variant]}));if(!pts.length)continue;

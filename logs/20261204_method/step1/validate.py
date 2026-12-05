@@ -20,7 +20,7 @@ for r in curve:
 for name in ['FINAL.md','REPRODUCE.md','../step0/FINAL.md']:
     p=D/name
     for link in re.findall(r'\]\(([^)]+)\)',p.read_text()):
-        if '://' not in link:assert (p.parent/link).is_file(),link
+        if '://' not in link and not link.startswith('#'):assert (p.parent/link.split('#',1)[0]).is_file(),link
 assert all(float(r['uncovered_kernel_gpu_pct'])==0 for r in data('coverage_and_geometry'))
 expected=set(sys.argv[1:]);seen={r['layout'] for r in curve}
 if expected:assert seen==expected,(seen,expected)

@@ -30,5 +30,10 @@ def main():
         assert abs(f('rank_wait')-sum(f('rank_wait_'+k) for k in ('attention','dense_mlp','other')))<max(.005,f('rank_wait')*.0001)
         assert abs(f('total')-sum(f(k) for k in GROUPS+['rank_wait','stage_bubble','pipe_transfer_only','idle']))<max(.01,f('total')*.00002)
         assert f('uncovered_kernel_gpu_pct')==0
+    assert all(r['usable']=='True' for r in qualified),[r for r in qualified if r['usable']!='True']
+    for r in points:
+        assert int(r['tested_loads'])>=6,(r['trace'],r['layout'],r['budget'],r['tested_loads'])
+        if not r.get('req_s_gpu'):
+            assert r['target']=='TTFT 1 s' and int(r['min_load'])==1 and float(r['lowest_observed_mean_s'])>1,r
     print(len(c),'loads and',len(points),'budget cells verified;',len(expected),'qualified budget geometries')
 if __name__=='__main__':main()

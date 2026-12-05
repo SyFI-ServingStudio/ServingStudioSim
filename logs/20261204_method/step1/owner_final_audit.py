@@ -25,5 +25,7 @@ def main():
             writer.writerow(row)
         small,whole=audit(D/'runs_verified/production'/target,'corrected_saturation',store)
     tmp.replace(output);samples+=small;totals.append(whole)
+    full=next(v for v in small if v['executed_node_tokens']==65536 and v['window_overlap']>.99999)
+    write('owner_saturation_example.csv',[{**full,**{k:v for k,v in whole.items() if k!='executed_node_tokens'},'window_executed_node_tokens':whole['executed_node_tokens']}])
     write('owner_moe_steps.csv',samples);write('owner_moe_reconciliation.csv',totals)
 if __name__=='__main__':main()
