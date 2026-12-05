@@ -21,6 +21,28 @@ def extract(rev, path, target):
         target.write_bytes(git("show", blob))
 
 
+def snapshot(source, target):
+    # A fill may still have a writer, with committed pages in its WAL.
+    with closing(sqlite3.connect(f"file:{source.resolve()}?mode=ro", uri=True)) as src:
+        with closing(sqlite3.connect(target)) as dst:
+            src.backup(dst)
+
+
+def upgrade_if_needed(directory):
+    from profiling.db.migrate import SCHEMA_VERSION
+
+    for path in directory.glob("*.db"):
+        with closing(sqlite3.connect(path)) as conn:
+            metadata = conn.execute("select 1 from sqlite_master where name='_db_metadata'").fetchone()
+            version = metadata and conn.execute(
+                "select value from _db_metadata where key='schema_version'"
+            ).fetchone()
+        if not version or int(version[0]) != SCHEMA_VERSION:
+            subprocess.run(["uv", "run", "python", "-m", "launcher", "kernel-profile",
+                            "migrate-db", str(directory)], check=True)
+            return
+
+
 def sql_value(value):
     return bytes.fromhex(value["bytes_hex"]) if isinstance(value, dict) else value
 
@@ -60,7 +82,7 @@ def fold(args, temp):
             extract(ancestor, path, base / path.name)
     else:
         for path in args.fill.glob("*.db"):
-            shutil.copy2(path, right / path.name)
+            snapshot(path, right / path.name)
         if not list(right.iterdir()):
             raise ValueError(f"No kind databases in {args.fill}")
     if not list(right.iterdir()):
@@ -68,7 +90,9 @@ def fold(args, temp):
     for path in right.iterdir():
         dest = DB / path.name
         if dest.exists():
-            shutil.copy2(dest, left / path.name)
+            snapshot(dest, left / path.name)
+    for directory in (left, right, base):
+        upgrade_if_needed(directory)
     cmd = ["uv", "run", "python", "-m", "launcher", "kernel-profile", "merge-db",
            str(left), str(right), "--output", str(out), "--report", str(args.report)]
     result = subprocess.run(cmd)
