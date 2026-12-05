@@ -367,21 +367,21 @@ class _Layer:
         all_w = gather(inputs["topk_weights"])
         l1, l1_sf, l2, l2_sf = self._raw_routed
 
-        def dequant(w: Any, sf: Any) -> Any:
-            return torch.stack(
-                [cast_back_from_fp4(w[e], sf[e], gran_k=32) for e in range(w.shape[0])]
-            )
-
-        partial = ref.expert_partial(
-            torch,
-            all_x,
-            all_idx,
-            all_w,
-            dequant(l1, l1_sf),
-            dequant(l2, l2_sf),
-            self.rank * self.local_experts,
-            ACTIVATION_CLAMP,
-        )
+        # An EP1 rank owns every expert. Expanding all their weights to FP32
+        # at once can exceed device memory even though the measured kernel fits.
+        # Keep the reference accumulation in slot order, dequantizing one
+        # selected expert at a time.
+        partial = torch.zeros_like(all_x)
+        first = self.rank * self.local_experts
+        for slot in all_idx.unique(sorted=True).tolist():
+            local = slot - first
+            if 0 <= local < self.local_experts:
+                partial += ref.expert_partial(
+                    torch, all_x, all_idx, all_w,
+                    cast_back_from_fp4(l1[local], l1_sf[local], gran_k=32).unsqueeze(0),
+                    cast_back_from_fp4(l2[local], l2_sf[local], gran_k=32).unsqueeze(0),
+                    slot, ACTIVATION_CLAMP,
+                )
         dist.all_reduce(partial)
         expected = partial[self.rank * num_tokens : (self.rank + 1) * num_tokens]
         if self._raw_shared is not None:
