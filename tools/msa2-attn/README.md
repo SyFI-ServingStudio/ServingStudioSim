@@ -1,5 +1,7 @@
 # Shared-vector sparse MQA
 
+The latest paired prefill measurements, stage costs and B200 profile revisions are in [the prefill report](../../FINAL.md). The trace-shaped tables below record the original comparison at `e9c4aa9c`.
+
 This profiler implements a speculative attention boundary, not an existing inference engine. The QK dot uses all 256 E4M3 components; the weighted values are the nonrotary 192-component suffix of the **same vector**. None of the backends times an indexer or a cache write. `triton` splits the pages on underfilled shapes and counts the merge; `tilelang` is the row-outer reference. `sm100_paged_umma` uses a three-stage page-TMA ring: for H16, gather tokens on M and the 16 real heads on N (no padding); for H128 use the heads on M and retain P in TMEM. `trtllm_selected_pages` instead remaps each row into a virtual request, runs ordinary paged 256/256 TRTLLM-generation attention with the physical input aliased as both K and V, and writes only the 192 nonrotary outputs. Its remap and suffix-copy launches count. This does **not** run a padded 576/512 MLA proxy. `benchmark.csv` is B200 kernel-only, cold-L2 CUPTI time; `floor` is a gather-only microbenchmark with a checksum, not a theoretical lower bound. It can itself be inefficient.
 
 Inside an allocated GPU runtime with Torch, Triton, TileLang 0.1.12, CUDA toolkit and CUPTI:
