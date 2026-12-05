@@ -1,5 +1,7 @@
 # MiniMax-M4 integration
 
+2026-12-04 20:24 PT. The integrator has merged all 540 fused indexer rows, the final-anchor FA4 measurements for H16 and H128 (621 rows), all 315 centered native H16 prefill rows, and the 1,503-row H16 page-mask Gluon release. The remaining default-grid gap is 29 TP4 MNNVL measurements. H128 CuTe is refreshing in the registrar; the first 495 rows passed its image check.
+
 2026-12-04 20:09 PT. On all four layouts, the full five-candidate prefill and five-candidate decode sets are now priced. All 1,287 TileLang rows and all 315 remeasured H16 FA4 rows match their source run keys. All four ag_rs configurations also run. Fused indexer canonical measurement and the 76 remaining H128 FA4 replay rows are running in the shared pool.
 
 2026-12-04 19:57 PT. All four layouts have run through timing-predict and Analyzer. Owner g4 target-only decode is 17.72 ms for 16 requests. With measured TP4 NCCL draft reductions, g4 verification is 36.00 ms for the 16-request case. The 29 MNNVL measurements remain queued. The H16 guarded prefill release is merged. Its new FA4 counterpart is being remeasured on H16 before the final comparison.
