@@ -1,0 +1,11 @@
+B200, shared allocation 26889. Per-row FP32 oracle, TF32 disabled. Check all nine rows and 16 heads per row.
+FAIL gluon_decode.py b3ad0b932485e4793c5ac7923839b73f9109d00443b403339003116fdc9eef93 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL gluon_decode_h16_overlap.py 7e2b9f054c4fc1719ff5d8b600be7822f10329f4a166c20fa1ff5a805400fdf1 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL gluon_decode_splitmerge.py c79ee4b7890ec7b5fb327b2f992ebe3cc0d92a74e73d62bd49504d9171a24df8 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL gluon_decode_v1.py 61e751162fce78fed2680ba46dd3314d440ea42ecaaec6db5771133d254e7a7c H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL h16_compensated_adaptive/kernel.py f8a6930b86c36aec74c84382a7a62cd09c74fb72035e891813d4e87ee44a2637 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL h16_compensated_balanced/kernel.py b923121e76ef35b1f00b12356470d79fae79456018304a669f9a6a32b037d905 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL h16_compensated_page_mask/kernel.py b8f6fd90a90d8385854347e76bdde5c3639480962999a0319a2748a207bfef55 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+FAIL h16_compensated_replay/kernel.py 827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642 H16, rows=9, amplitude=0.03125, cross_split=True, distractor=False, padded=True, first component 1.3113021850585938e-06 against 9.5367431640625e-07
+FAIL h16_compensated_single_buffer/kernel.py 37af3bb8acd432a81b944a34c526972c9202701c8149708427912b9025510803 H16, rows=9, amplitude=0.5, cross_split=False, distractor=False, padded=False, first component 0.0 against 3.0517578125e-05
+Reproduced canonical all-row test failure: H16, rows=9, amplitude=0.03125, cross_split=True, distractor=False, padded=True, first component 1.9073486328125e-06 against 9.5367431640625e-07

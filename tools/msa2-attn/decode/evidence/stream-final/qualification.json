@@ -1,4 +1,10 @@
 {
+  "active_decode_verify_b200": {
+    "cute_paged_decode": 3006,
+    "gluon_paged_tcgen05": 1503,
+    "split_decode": 3006,
+    "triton": 3006
+  },
   "extra_controls": {
     "rectangular_pool": 26889,
     "rectangular_source_stamp": "571dd05ef79be49dad0e685c97aba5593210ff1f-dirty",
@@ -25,10 +31,12 @@
       "cancellation-graph.csv"
     ],
     "h128_cute": "d5c78147",
-    "h16_gluon_registered": "42bf249f",
-    "historical_profile_rows": "retained for simulator use on measured input distributions",
+    "h16_gluon_former_commit": "42bf249f",
+    "h16_gluon_registration": "withdrawn",
+    "historical_profile_rows": "H16 Gluon removed from active DB. Other registered backends retain measurements for their tested distributions.",
     "reason": "Small signed head outputs exceed the canonical per-row FP32 relative L2 tolerance of 0.06.",
-    "regression": "tools/msa2-attn/decode/check.py --signed-heads"
+    "regression": "tools/msa2-attn/decode/check.py --signed-heads",
+    "withdrawal": "h16-withdrawal.txt"
   },
   "gpu": "NVIDIA B200",
   "h128_cute": {
@@ -428,7 +436,7 @@
   "timed_cache_displacement_bytes": 268435456,
   "torch_reference": "TF32 disabled, FP32 accumulation, BF16 output, per-head relative L2 <= 0.06, exact zeros for zero reference",
   "unregistered_h16_successor": {
-    "decision": "rejected for unrestricted use, no row refresh",
+    "decision": "Rejected. H16 Gluon disabled and its former 1,503 active B200 rows removed.",
     "directory": "../m4-explore/x-gluon-dec/frozen/h16_compensated_replay",
     "host_alternating_padding_grouped_sign_relative_error": [
       0.375,
