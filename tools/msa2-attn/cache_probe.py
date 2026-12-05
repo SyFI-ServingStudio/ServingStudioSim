@@ -63,7 +63,7 @@ if __name__ == "__main__":
 
         src = sqlite3.connect(a.measured_db / (KIND + ".db"))
         with a.csv.open("w") as out:
-            w = csv.writer(out)
+            w = csv.writer(out, lineterminator="\n")
             w.writerow(["heads", "rows", "end_context", "true_best_us", "estimated_us", "ratio"])
             for h in (16, 128):
                 cfg = config(h, a.gpu) | dict(backends=BACKENDS, gpu_name=a.gpu)
