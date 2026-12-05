@@ -1,0 +1,75 @@
+--- a/simulator/src/worker/cost_buffers.rs
++++ b/simulator/src/worker/cost_buffers.rs
+@@ -95,0 +96,4 @@
++    usage_ms: Vec<f64>,
++    busy_ms: f64,
++    geom: [f64; 4],
++    max_group_rows: u32,
+@@ -131,0 +136,9 @@
++impl Drop for CostBuffers {
++    fn drop(&mut self) {
++        if let Some(path) = std::env::var_os("M4_USAGE") {
++            let usage = serde_json::json!({"busy_ms": self.busy_ms, "slot_ms": self.usage_ms,"geom":self.geom,"max_group_rows":self.max_group_rows});
++            std::fs::write(path, usage.to_string()).expect("save study observer");
++        }
++    }
++}
++
+@@ -164,0 +178 @@
++            usage_ms: Vec::new(), busy_ms: 0., geom: [0.; 4], max_group_rows: 0,
+@@ -338,0 +353,10 @@
++        // Read-only study observer. Clip each actual execution to hours 1–3.
++        let dt = f64::from(agg.m.time_ms);
++        let overlap = (now.as_ms() + dt).min(10_800_000.) - now.as_ms().max(3_600_000.);
++        if section == "iter" && overlap > 0. {
++            self.busy_ms += overlap;
++            self.usage_ms.resize(self.slots.len(), 0.);
++            for (total, leaf) in self.usage_ms.iter_mut().zip(&self.slots) {
++                *total += f64::from(leaf.m.time_ms) * (overlap / dt);
++            }
++        }
+@@ -384,0 +409,23 @@
++    // Count canonical, unpadded target work. Each covered causal query j sees
++    // prefix+j keys. A prefill chunk projects its last row; verify projects all.
++    fn record_geometry(
++        &mut self, now: Time, dt: Time, group_rows: u32,
++        chunks: impl Iterator<Item=(u32,u32,u32)>,
++    ) {
++        let elapsed = dt.as_ms();
++        let overlap = (now.as_ms()+elapsed).min(10_800_000.) - now.as_ms().max(3_600_000.);
++        if overlap <= 0. { return; }
++        self.max_group_rows = self.max_group_rows.max(group_rows);
++        let weight = overlap/elapsed;
++        for (prefix, query, logits) in chunks {
++            let p = f64::from(prefix);
++            let q = f64::from(query);
++            let uncapped = f64::from(query.min(2048u32.saturating_sub(prefix)));
++            let context = q * (p + (q+1.)/2.);
++            let selected = uncapped*(p+(uncapped+1.)/2.)+(q-uncapped)*2048.;
++            for (dst,v) in self.geom.iter_mut().zip([q,f64::from(logits),selected,context]) {
++                *dst += weight*v;
++            }
++        }
++    }
++
+@@ -409 +456 @@
+-        if model.logs_decode_kv_lens() {
++        let elapsed = if model.logs_decode_kv_lens() || std::env::var_os("M4_USAGE").is_some() {
+@@ -425,0 +473,4 @@
++        };
++        for g in &arch_input.groups {
++            self.record_geometry(now, elapsed, g.batch_tokens, g.prefill_chunk_pairs.iter()
++                .map(|&(p,q)| (p,q,1)).chain(g.decode_kv_lens.iter().map(|&k| (k-1,1,1))));
+@@ -426,0 +478 @@
++        elapsed
+@@ -452 +504 @@
+-        self.run_section_scaled(
++        let elapsed = self.run_section_scaled(
+@@ -469 +521,6 @@
+-        )
++        );
++        for g in &arch_input.groups {
++            self.record_geometry(now, elapsed, g.batch_tokens, g.prefill_chunk_pairs.iter()
++                .map(|&(p,q)| (p,q,1)).chain(g.decode_requests.iter().map(|r| (r.kv_len-r.query_len,r.query_len,r.query_len))));
++        }
++        elapsed
