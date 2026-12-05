@@ -5,6 +5,9 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 if [[ -f ../.env ]]; then source ../.env; fi
 [[ "$(git branch --show-current)" == minimax-m4 ]]
+# Serialize only integrators in this worktree. Lane checkouts remain independent.
+exec 9>"$(git rev-parse --git-path m4-integration.lock)"
+flock -n 9 || { echo "Another integration is running in this worktree" >&2; exit 1; }
 git diff --quiet && git diff --cached --quiet || { echo "Commit tracked edits before integration" >&2; exit 1; }
 [[ ! -e "$(git rev-parse --git-path MERGE_HEAD)" ]]
 reports=logs/20261204_integrate/merges
@@ -29,6 +32,7 @@ for lane in m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload; d
     git merge --no-commit --no-ff "$tip" || git rev-parse --verify -q MERGE_HEAD >/dev/null
     # HEAD now contains the verified semantic union, including any row refresh.
     git restore --source=HEAD --staged --worktree -- "$db"
+    uv run python tools/m4/merge_modules.py
     if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
         git diff --name-only --diff-filter=U
         echo "Resolve remaining code conflicts, commit the merge, and rerun." >&2
@@ -49,6 +53,7 @@ if ! git diff --quiet -- "$arch"; then
     git commit -m "arch: select all registered phase-compatible attention backends" -- "$arch"
 fi
 git submodule update --init -- alignment/load_generator/req-frontend
+export PYO3_PYTHON="$(uv run python -c 'from launcher.exec import _launcher_python; print(_launcher_python())')"
 uv run cargo build --workspace --release
 uv run cargo build -p analyzer --bin analyze
 just test-cpu
