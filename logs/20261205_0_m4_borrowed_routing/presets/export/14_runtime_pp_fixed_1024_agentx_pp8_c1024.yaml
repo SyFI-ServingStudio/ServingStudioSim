@@ -1,0 +1,61 @@
+deployment: pp
+workload:
+  trace_files:
+  - /raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step0/agentx_long.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags:
+  - dependency
+  arrival_mode: saturated
+  max_concurrency: 1024
+  request_rate: 1.0
+  tick_dt_us: 100
+  run_to_end: false
+  duration_ms: 10800000
+  tree_idle_cap_s: 300.0
+  system_idle_cap_s: 10.0
+io:
+  log_dir: /raid/kanzhu/ServingStudio/wt-m4-routing/logs/20261205_0_m4_borrowed_routing/export_runs/14_runtime_pp_fixed_1024_agentx_pp8_c1024
+  cost_log_mode: full
+  kv_log_stride: 256
+  log_level: warn
+  quiet: false
+  force_cache_build: false
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  stage:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 1
+      arch:
+        type: minimax_m4_pp
+        fp8: true
+        model_config: model/config/minimax_m4.json
+        pp_size: 8
+        max_batch_tokens: 1024
+        routing: popularity
+        expert_popularity_file: /raid/kanzhu/ServingStudio/wt-m4-routing/tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+      worker:
+        type: pipeline_chunked_prefill
+        external_decode: true
+        attn_gpu_memory_gb: 36.158799872
+        kv_block_tokens: 16
+        max_batch_tokens: 1024
+        microbatch_split: even
+        min_microbatch_tokens: 512
+        pending_order: shortest-prefill-first
+        srpt: true
+        dram_tier_gb: 600
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        ssd_tier_gb: 2000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        force_schedule_after_ms: 10000.0
+        load_budget_low_tokens: 0
+        load_budget_backlog_lo_tokens: 0
+        load_budget_backlog_hi_tokens: 0
+        prefix_tier_balanced_load: true
+    placement: least-queued
