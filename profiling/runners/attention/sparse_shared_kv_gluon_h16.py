@@ -204,7 +204,7 @@ def _accurate(
 
 
 @gluon.jit
-def _speculate(
+def _bounded_soft(
     BLK,
     POS,
     PART,
@@ -325,6 +325,225 @@ def _speculate(
             gl.store(STATS + off, m)
             gl.store(STATS + off + H, z)
     pl.exit_scope("output_write")
+
+
+@gluon.jit
+def _online_soft(
+    BLK,
+    POS,
+    PART,
+    STATS,
+    ps,
+    st,
+    oa,
+    ob,
+    sr,
+    pr,
+    od,
+    H: gl.constexpr,
+    BH: gl.constexpr,
+    M: gl.constexpr,
+    K: gl.constexpr,
+    NT: gl.constexpr,
+    NS: gl.constexpr,
+    SOFT: gl.constexpr,
+    Q,
+    KV,
+    TAB,
+    REQ,
+    C,
+):
+    r = gl.program_id(2)
+    hg = gl.program_id(1)
+    sp = gl.program_id(0)
+    pos = gl.load(POS + r)
+    rs: gl.constexpr = get_layout_variant(
+        gl.float32,
+        (M, BH),
+        T((M, BH), 1),
+        num_warps=gl.num_warps(),
+        variant="16x256b" if SOFT == 2 else "32x32b",
+    )
+    ra: gl.constexpr = get_tmem_reg_layout(
+        gl.float32, (64, 2 * BH), T((64, 2 * BH), 1), num_warps=gl.num_warps()
+    )
+    rb: gl.constexpr = get_tmem_reg_layout(
+        gl.float32, (128, 2 * BH), T((128, 2 * BH), 1), num_warps=gl.num_warps()
+    )
+    sf: gl.constexpr = (
+        rs if SOFT >= 1 else B([2, 1], [8, 4], [gl.num_warps(), 1], [0, 1])
+    )
+    reg: gl.constexpr = B([1, 8], [4, 8], [gl.num_warps(), 1], [1, 0])
+    h = hg * BH + gl.arange(0, BH, layout=gl.constexpr(S(1, reg)))
+    m = gl.full((BH,), -1e30, gl.float32, layout=gl.constexpr(S(0, sf)))
+    den = gl.full((M, BH), 0.0, gl.float32, layout=gl.constexpr(sf))
+    full = gl.full((M,), False, gl.int1, layout=gl.constexpr(S(1, sf)))
+    for i in range(NT):
+        side = i % 2
+        phase = i // 2 & 1
+        j = (sp * NT + i) * M + gl.arange(0, M, layout=gl.constexpr(S(1, sf)))
+        b = gl.load(BLK + r * K + j // 16, j // 16 < K, other=-1)
+        valid = (b >= 0) & (b * 16 + j % 16 <= pos)
+        full |= (b >= 0) & (b * 16 + 15 <= pos)
+        pl.enter_scope("soft_wait_QK")
+        mb.wait(sr.index(side), phase)
+        pl.exit_scope("soft_wait_QK")
+        pl.enter_scope("softmax")
+        x = gl.convert_layout(st.index(side).load(rs), sf) * (1.4426950408889634 / 16.0)
+        x = gl.where(valid[:, None], x, -float("inf"))
+        correct = gl.max(gl.max((x > m[None, :] + 7.0).to(gl.int32), 0), 0) != 0
+        alpha = gl.full((BH,), 1.0, gl.float32, layout=gl.constexpr(S(0, sf)))
+        if correct:
+            mx = gl.max(x, 0)
+            new = gl.maximum(m, mx - 1.0)
+            alpha = gl.exp2(m - new)
+            den *= alpha[None, :]
+            m = new
+        val = gl.exp2(x - m[None, :])
+        den += val
+        hi = val.to(gl.float8e4nv)
+        lo = ((val - hi.to(gl.float32)) * 32.0).to(gl.float8e4nv)
+        if i > 0:
+            mb.wait(od.index((i - 1) % 2), (i - 1) // 2 & 1)
+        ps.index(0).store(gl.reshape(gl.join(hi, lo), (M, 2 * BH)))
+        fence_async_shared()
+        pl.exit_scope("softmax")
+        if i > 0 and correct:
+            pl.enter_scope("output_rescale")
+            mb.wait(od.index((i - 1) % 2), (i - 1) // 2 & 1)
+            alpha2 = gl.reshape(gl.join(alpha, alpha), (2 * BH,))
+            oa.store(
+                oa.load(ra) * gl.convert_layout(alpha2, gl.constexpr(S(0, ra)))[None, :]
+            )
+            ob.store(
+                ob.load(rb) * gl.convert_layout(alpha2, gl.constexpr(S(0, rb)))[None, :]
+            )
+            pl.exit_scope("output_rescale")
+        mb.arrive(pr.index(side), count=1)
+    pl.enter_scope("soft_wait_final_PV")
+    mb.wait(od.index((NT - 1) % 2), (NT - 1) // 2 & 1)
+    pl.exit_scope("soft_wait_final_PV")
+    pl.enter_scope("output_write")
+    if gl.max(full.to(gl.int32), 0) == 0:
+        _accurate(Q, KV, BLK, TAB, REQ, POS, PART, STATS, C, K, NT, M, NS)
+    else:
+        ahi, alo = gl.split(gl.reshape(oa.load(ra), (64, BH, 2)))
+        bhi, blo = gl.split(gl.reshape(ob.load(rb), (128, BH, 2)))
+        a = ahi + alo * (1.0 / 32)
+        v = bhi + blo * (1.0 / 32)
+        la: gl.constexpr = a.type.layout
+        lb: gl.constexpr = v.type.layout
+        z = gl.sum(den, 0)
+        if NS == 1:
+            inv = 1.0 / gl.maximum(z, 1e-30)
+            a *= gl.convert_layout(inv, gl.constexpr(S(0, la)))[None, :]
+            v *= gl.convert_layout(inv, gl.constexpr(S(0, lb)))[None, :]
+        ha = gl.arange(0, BH, layout=gl.constexpr(S(0, la)))
+        hb = gl.arange(0, BH, layout=gl.constexpr(S(0, lb)))
+        da = gl.arange(0, 64, layout=gl.constexpr(S(1, la)))
+        db = gl.arange(0, 128, layout=gl.constexpr(S(1, lb)))
+        gl.store(
+            PART + ((r * NS + sp) * 16 + ha[None, :]).to(gl.int64) * 192 + da[:, None],
+            a,
+        )
+        gl.store(
+            PART
+            + ((r * NS + sp) * 16 + hb[None, :]).to(gl.int64) * 192
+            + 64
+            + db[:, None],
+            v,
+        )
+        if NS > 1:
+            hs = hg * BH + gl.arange(0, BH, layout=gl.constexpr(S(0, sf)))
+            off = (r * NS + sp) * 2 * H + hs
+            gl.store(STATS + off, m)
+            gl.store(STATS + off + H, z)
+    pl.exit_scope("output_write")
+
+
+@gluon.jit
+def _speculate(
+    BLK,
+    POS,
+    PART,
+    STATS,
+    ps,
+    st,
+    oa,
+    ob,
+    sr,
+    pr,
+    od,
+    H: gl.constexpr,
+    BH: gl.constexpr,
+    M: gl.constexpr,
+    K: gl.constexpr,
+    NT: gl.constexpr,
+    NS: gl.constexpr,
+    SOFT: gl.constexpr,
+    Q,
+    KV,
+    TAB,
+    REQ,
+    C,
+):
+    r = gl.program_id(2)
+    sample_layout: gl.constexpr = B([1], [32], [gl.num_warps()], [0])
+    ds = gl.arange(0, 32, layout=gl.constexpr(sample_layout))
+    qmax = gl.max(gl.abs(gl.load(Q + r * 16 * 256 + ds).to(gl.float32)), 0)
+    wide = qmax >= 8.0
+    if wide:
+        _online_soft(
+            BLK,
+            POS,
+            PART,
+            STATS,
+            ps,
+            st,
+            oa,
+            ob,
+            sr,
+            pr,
+            od,
+            H,
+            BH,
+            M,
+            K,
+            NT,
+            NS,
+            SOFT,
+            Q,
+            KV,
+            TAB,
+            REQ,
+            C,
+        )
+    else:
+        _bounded_soft(
+            BLK,
+            POS,
+            PART,
+            STATS,
+            ps,
+            st,
+            oa,
+            ob,
+            sr,
+            pr,
+            od,
+            H,
+            BH,
+            M,
+            K,
+            NT,
+            NS,
+            SOFT,
+            Q,
+            KV,
+            TAB,
+            REQ,
+            C,
+        )
 
 
 @gluon.jit
