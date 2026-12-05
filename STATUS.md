@@ -1,4 +1,5 @@
 # M4 CP prefill
+- 22:45 PT. Confirmed the B300 work contains 8925 unique keys across 21 L1 kinds. The checked-head CPU and preset gates passed again; all 345 analyzer tests passed, including communication classification. The shared 8-GPU reservation remains pending for 23:32 PT.
 - 22:10 PT. The normal L7 simulator with an isolated functional-test collective fixture completed the four-request mixed session trace. D handled 64/1024 rows locally; P used five chunks, one prefix broadcast, two one-owner handoffs (380190720 and 608305152 bytes). Fixture runtimes are excluded. The same trace is queued for the measured DB.
 - 22:03 PT. All 436 new B200 single-GPU rows passed exact output checks and merged with zero conflicts (1c862395). Remaining 265 distinct B200 cache misses are all queued on run8. Official B300 PD export and KV report succeeded; full B300 work contains 8925 missing specs in 44 units.
 - 21:58 PT. Verified p2p_inter source: B200 uses the simulator’s inter-node latency table; B300 uses its 44 GB/s model. Materialized both analytical curves on CPU with explicit provenance. PD now uses the receiver’s own curve with no override.
