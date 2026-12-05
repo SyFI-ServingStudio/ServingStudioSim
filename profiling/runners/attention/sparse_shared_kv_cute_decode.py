@@ -122,6 +122,10 @@ def make_launch(args, page, *, splits=None):
         from .sparse_shared_kv_cute_warp import make_launch as warp_launch
 
         return warp_launch(args, page)
+    if h == 16 and r >= 32 and 64 <= width <= 128:
+        from .sparse_shared_kv_cute_batched import make_launch as swap_launch
+
+        return swap_launch(args, page)
     if h == 16:
         # The partially populated 2-CTA tile supports H<128 only without split KV.
         splits = 1

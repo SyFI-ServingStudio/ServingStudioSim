@@ -141,7 +141,7 @@ class Decode:
         if sp * 2 + w // 2 < self.K:
             bid = B[row, sp * 2 + w // 2]
         ph = T[REQ[row], max(bid, 0)]
-        tok = ph * 16 + w % 2 * 8 + g
+        tok = cutlass.Int64(ph) * 16 + w % 2 * 8 + g
         s = (Float32(0.0),) * 4
         for k in cutlass.range_constexpr(8):
             a = (
