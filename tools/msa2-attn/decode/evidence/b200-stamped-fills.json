@@ -92,6 +92,39 @@
       "specs": 162,
       "work_sha256": "854370487e4b314a9481042c3a48dd862c77c88ff3f4a3ee8d7bd50014328b35"
     },
+    "gluon_paged_tcgen05-h16-g123": {
+      "backend": "gluon_paged_tcgen05",
+      "git_hash": "587a389b0e34e4a784a8eb74ea7ad06f9b196177-dirty",
+      "measurement_sha256": "89cee9e8e50759e6e1d8480fa9181b677ce5312a5e8b720172376f65c4ef3dd5",
+      "report_sha256": "46b5d65c2a1d4118b56bf65e17508f088a7e828a29d79d257d1245f4b23f16b5",
+      "slurm_allocation": 26889,
+      "snapshot": "h16-587a389b",
+      "source_manifest_sha256": "8a9ce5c4d77c35dc1083641b662c1253dda2cd18661234f59878961a137dadaf",
+      "specs": 495,
+      "work_sha256": "f2a5fcbc51647a180aec5253c41982a4e483a64a6c4b6971bbde687655687d64"
+    },
+    "gluon_paged_tcgen05-h16-g456": {
+      "backend": "gluon_paged_tcgen05",
+      "git_hash": "587a389b0e34e4a784a8eb74ea7ad06f9b196177-dirty",
+      "measurement_sha256": "6e9886ad691bebe359f50c8dd20e0d1b82e0fff491cc62529ef3dba9dc17cc3f",
+      "report_sha256": "1321f3c549f195da08029ee539ae3fcb855a2495937124474490323ce2b70a3a",
+      "slurm_allocation": 26889,
+      "snapshot": "h16-587a389b",
+      "source_manifest_sha256": "8a9ce5c4d77c35dc1083641b662c1253dda2cd18661234f59878961a137dadaf",
+      "specs": 504,
+      "work_sha256": "7d8a57736cb21a44a5b030d2899288ffea9e33884f022c3bb164e6433b8017bb"
+    },
+    "gluon_paged_tcgen05-h16-g789": {
+      "backend": "gluon_paged_tcgen05",
+      "git_hash": "587a389b0e34e4a784a8eb74ea7ad06f9b196177-dirty",
+      "measurement_sha256": "3d2028a6363f5246e239d4bd91ea2e2be39cf44e67a8be15ce207d6c0e25dad3",
+      "report_sha256": "a13530861204e31d1096d58b2c2411416a70f3b520d70895c2f778d940dfef7c",
+      "slurm_allocation": 26889,
+      "snapshot": "h16-587a389b",
+      "source_manifest_sha256": "8a9ce5c4d77c35dc1083641b662c1253dda2cd18661234f59878961a137dadaf",
+      "specs": 504,
+      "work_sha256": "29964b983034fbfcccf91c9befbd30457b2a40ba0963c91a0728198854e4eab8"
+    },
     "split_decode-g6": {
       "backend": "split_decode",
       "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",
