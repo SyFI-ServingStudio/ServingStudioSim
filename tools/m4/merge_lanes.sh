@@ -32,21 +32,27 @@ for lane in m4-arch m4-indexer m4-attn m4-attn-decode m4-parallel m4-workload; d
     git -c merge.conflictStyle=merge merge --no-commit --no-ff "$tip" || git rev-parse --verify -q MERGE_HEAD >/dev/null
     # HEAD now contains the verified semantic union, including any row refresh.
     git restore --source=HEAD --staged --worktree -- "$db"
-    # This lane keeps its registrar notes at the repository root. Archive the
-    # snapshot beside its own tools while preserving the integration status.
-    if [[ "$lane" == m4-attn-decode ]]; then
-        for note in STATUS.md HANDOFF.md FINAL.md; do
-            if git cat-file -e "$tip:$note" 2>/dev/null; then
-                git show "$tip:$note" > "tools/msa2-attn/decode/$note"
-                git add -- "tools/msa2-attn/decode/$note"
-                if git cat-file -e "HEAD:$note" 2>/dev/null; then
-                    git restore --source=HEAD --staged --worktree -- "$note"
-                else
-                    git rm --ignore-unmatch -- "$note"
-                fi
+    # Registrars may publish root-level progress/final reports. Keep their text
+    # with the relevant lane without replacing the integrator's reports.
+    notes=(STATUS.md FINAL.md HANDOFF.md)
+    case "$lane" in
+        m4-attn-decode) note_dir=tools/msa2-attn/decode ;;
+        m4-attn) note_dir=tools/msa2-attn; notes=(STATUS.md FINAL.md) ;;
+        m4-indexer|m4-workload) note_dir="tools/$lane" ;;
+        *) note_dir="tools/m4/lane-notes/$lane" ;;
+    esac
+    for note in "${notes[@]}"; do
+        if git cat-file -e "$tip:$note" 2>/dev/null; then
+            mkdir -p "$note_dir"
+            git show "$tip:$note" > "$note_dir/$note"
+            git add -- "$note_dir/$note"
+            if git cat-file -e "HEAD:$note" 2>/dev/null; then
+                git restore --source=HEAD --staged --worktree -- "$note"
+            else
+                git rm --ignore-unmatch -- "$note"
             fi
-        done
-    fi
+        fi
+    done
     uv run python tools/m4/merge_modules.py
     if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
         git diff --name-only --diff-filter=U
