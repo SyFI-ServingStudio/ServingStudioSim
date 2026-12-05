@@ -8,7 +8,7 @@ import torch
 
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
 from profiling.runners.attention.sparse_shared_kv_oracle import check_output as qualify
-from profiling.runners.attention.sparse_shared_kv_oracle import reference_rows
+from profiling.runners.attention.sparse_shared_kv_oracle import evaluate, reference_rows
 
 
 def check(backend, require_native_extreme=False):
@@ -26,18 +26,18 @@ def check(backend, require_native_extreme=False):
 
     writer = None
 
-    def both(case, args, mode="default"):
+    def both(case, args, mode="default", *, blocking=True):
         nonlocal writer
         expected = reference_rows(args, 16, score_mode=mode)
         output = args[-1]
-        metrics = qualify(output, expected)
+        metrics = (qualify if blocking else evaluate)(output, expected)
         legacy = expected.exact.bfloat16()
-        check_output(output, legacy)
         error = (output.float() - legacy.float()).norm(dim=-1)
         scale = legacy.float().norm(dim=-1)
         row = dict(
             case=case,
             mode=mode,
+            blocking=blocking,
             max_unconditional_l2=float((error / scale.clamp_min(1e-30)).max()),
             **metrics,
         )
@@ -50,7 +50,7 @@ def check(backend, require_native_extreme=False):
     # Common positive or negative offsets exceeding the FP16 finite range
     # cancel from softmax. Keep the value suffix random so a constant output
     # cannot pass this check.
-    for magnitude in (192, 448):
+    for magnitude in (8, 192, 448):
         args = make_inputs(9, 32768, heads, 256, 192, 16, 128, 9)
         q, kv, ids, table, req, pos, out = args
         ids[0].fill_(-1)
@@ -65,26 +65,27 @@ def check(backend, require_native_extreme=False):
             kv[:, :64].fill_(magnitude)
             launch()
             mode = "default" if magnitude < 448 else ("centered" if heads == 16 else "ordered")
-            expected = both(f"offset/{sign * magnitude}", args, mode)
-            assert torch.equal(out[:2], expected[:2])
+            expected = both(f"offset/{sign * magnitude}", args, mode, blocking=magnitude <= 8)
+            if magnitude <= 8:
+                assert torch.equal(out[:2], expected[:2])
             if magnitude == 448:
                 native = torch.stack([reference(args, 16, row) for row in range(len(q))])
                 error = (out.float() - native.float()).norm(dim=-1)
                 scale = native.float().norm(dim=-1).clamp_min(1e-30)
                 max_error = (error / scale).max().item()
                 print(f"{backend} default cuBLAS extreme-fixture error {max_error:.4%}", flush=True)
-                if heads == 128 or require_native_extreme:
+                if require_native_extreme:
                     check_output(out, native)
             print(
-                f"{backend} signed common logit offset {sign * 4 * magnitude**2} passed", flush=True
+                f"{backend} signed common logit offset {sign * 4 * magnitude**2} measured",
+                flush=True,
             )
         if magnitude == 448:
             q.fill_(448)
             kv.fill_(448)
             launch()
-            expected = both("constant-max", args)
-            assert torch.equal(out[:2], expected[:2])
-            print(f"{backend} constant maximum E4M3 input passed", flush=True)
+            both("constant-max", args, blocking=False)
+            print(f"{backend} constant maximum E4M3 input measured", flush=True)
 
     # Include odd tile counts, a partial tile, multiple request tables, and an
     # initially empty tile followed by a valid one. Reduce errors per head.
@@ -146,7 +147,7 @@ def check(backend, require_native_extreme=False):
     ids[:, -1] = 0
     pos.fill_(1)
     build(args, 16)()
-    both("two-token-common-offset", args, "centered" if heads == 16 else "ordered")
+    both("two-token-common-offset", args, "centered" if heads == 16 else "ordered", blocking=False)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,311 @@
+"""Cold B200 prefill timing and FP32 qualification at the trace medians.
+
+Use the pinned profiler image. Each case keeps the allocation, request map, and
+selection addresses fixed. Stratify the random pages by tile to make it possible
+to force a strict maximum increase on every tile without changing the addresses.
+"""
+
+import argparse
+import csv
+import importlib
+import math
+import statistics
+from pathlib import Path
+
+import torch
+import triton
+import triton.language as tl
+from cold_time import cold_us
+
+from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
+from profiling.runners.attention.sparse_shared_kv_oracle import (
+    Reference,
+    evaluate,
+    quantize_weight,
+    reference_rows,
+)
+
+
+@triton.jit
+def _ordered_scores(Q, K, S, heads: tl.constexpr, tokens: tl.constexpr):
+    """One sequential FP32 FMA per input channel, parallel over scores."""
+    r = tl.program_id(2)
+    h = tl.program_id(1) * 16 + tl.arange(0, 16)
+    t = tl.program_id(0) * 64 + tl.arange(0, 64)
+    total = tl.full((16, 64), 0.0, tl.float32)
+    for dim in range(256):
+        q = tl.load(Q + (r * 256 + dim) * heads + h).to(tl.float32)
+        k = tl.load(K + (r * 256 + dim) * tokens + t).to(tl.float32)
+        total = tl.fma(q[:, None], k[None, :], total)
+    tl.store(S + (r * heads + h[:, None]) * tokens + t[None, :], total)
+
+
+def quantized_p(score, value, heads):
+    # The two native schedules use a common denominator built before the FP8
+    # conversion. Put each tile's numerator and denominator on the same scale.
+    row_max = score.amax(-1, keepdim=True)
+    anchor = torch.full_like(row_max, -1e30)
+    numerator = torch.zeros_like(value[:, :1, :]).expand(-1, heads, -1).clone()
+    denominator = torch.zeros_like(anchor)
+    growth = 0
+    for i, tile in enumerate(score.split(128, dim=-1)):
+        peak = tile.amax(-1, keepdim=True)
+        if i:
+            growth += int((peak > anchor + 2.0).sum())
+        if heads == 16:
+            anchor = torch.maximum(peak, anchor)
+            shift = 8
+        else:
+            anchor = torch.where(peak > anchor + 2, peak, anchor)
+            shift = 5
+        exponent = (tile - anchor) * math.log2(math.e) + shift
+        if heads == 128:
+            lut = torch.arange(tile.shape[-1], device=tile.device) % 4 < 2
+            exponent = torch.where(lut, (exponent * 32).round() / 32, exponent)
+        weight = exponent.exp2()
+        lift = ((anchor - row_max) * math.log2(math.e) - shift).exp2()
+        numerator += (quantize_weight(weight, "e4m3") @ value[:, i * 128 : (i + 1) * 128]) * lift
+        denominator += weight.sum(-1, keepdim=True) * lift
+    return numerator / denominator, growth
+
+
+def batch_reference(args, sl, mode):
+    q, kv, blocks, tables, requests, pos, _ = args
+    ids = blocks[sl]
+    offsets = torch.arange(16, device=q.device)
+    valid = (ids[:, :, None] >= 0) & (16 * ids[:, :, None] + offsets <= pos[sl, None, None])
+    pages = tables[requests[sl, None].long(), ids.clamp_min(0).long()].long()
+    physical = (pages[:, :, None] * 16 + offsets).flatten(1)
+    k = kv.view(torch.uint8)[physical].view(kv.dtype)
+    query = q[sl]
+    rows, heads, _ = query.shape
+    if mode == "ordered":
+        tokens = physical.shape[1]
+        scores = torch.empty((rows, heads, tokens), device=q.device)
+        _ordered_scores[(tokens // 64, heads // 16, rows)](
+            query.transpose(1, 2).contiguous(),
+            k.transpose(1, 2).contiguous(),
+            scores,
+            heads,
+            tokens,
+        )
+    else:
+        keys = k.float()
+        if mode == "centered":
+            # All rows in the stress grid start with a visible token.
+            keys -= keys[:, :1].clone()
+        scores = query.float() @ keys.transpose(1, 2)
+    scores *= 1 / 16
+    scores.masked_fill_(~valid.flatten(1)[:, None, :], -torch.inf)
+    value = k[:, :, 64:].float()
+    p = scores.softmax(-1)
+    exact = p @ value
+    magnitude = p @ value.abs()
+    fp8, growth = quantized_p(scores, value, heads)
+    return Reference(exact, magnitude, fp8), growth
+
+
+def qualify(args, mode, case):
+    q, *_, out = args
+    ref_rows = [0, len(q) // 2, len(q) - 1]
+    direct = reference_rows(args, 16, ref_rows, score_mode=mode)
+    totals = {}
+    legacy = 0.0
+    growth = 0
+    for start in range(0, len(q), 32):
+        sl = slice(start, start + 32)
+        ref, changes = batch_reference(args, sl, mode)
+        growth += changes
+        for j, r in enumerate(ref_rows):
+            if start <= r < start + 32:
+                # Compaction can change the last few bits in the FP32 PV
+                # reduction. The ordered QK itself uses identical FMA order.
+                for name in ("exact", "magnitude"):
+                    torch.testing.assert_close(
+                        getattr(ref, name)[r - start],
+                        getattr(direct, name)[j],
+                        atol=3e-5,
+                        rtol=1e-4,
+                    )
+        metrics = evaluate(out[sl], ref, require_signal=True)
+        for key, v in metrics.items():
+            totals[key] = (
+                max(totals.get(key, 0), v) if key.startswith("max_") else totals.get(key, 0) + v
+            )
+        rounded = ref.exact.bfloat16().float()
+        err = (out[sl].float() - rounded).norm(dim=-1) / rounded.norm(dim=-1).clamp_min(1e-30)
+        legacy = max(legacy, err.max().item())
+    totals["max_unconditional_l2"] = legacy
+    totals["growth_transitions"] = growth
+    if case in ("every_tile", "rms_growth"):
+        assert growth == len(q) * q.shape[1] * 15, (growth, len(q), q.shape[1])
+    return totals
+
+
+def draw_activations(args, distribution, seed=29481):
+    """No released gamma was available. Use a deterministic near-one gain profile."""
+    generator = torch.Generator(device=args[0].device).manual_seed(seed)
+    gamma = torch.linspace(0.875, 1.125, 256, device=args[0].device)
+    for tensor in args[:2]:
+        for chunk in tensor.view(-1, 256).split(8192):
+            values = torch.randn(chunk.shape, device=chunk.device, generator=generator)
+            if distribution == "rmsnorm":
+                values *= values.square().mean(-1, keepdim=True).rsqrt()
+                values *= gamma
+            elif distribution != "unit_normal":
+                raise ValueError(distribution)
+            chunk.copy_(values)
+
+
+def make_cases(rows, context, heads, domain="saturation"):
+
+    args = make_inputs(rows, context, heads, 256, 192, 16, 128, 0)
+    q, kv, ids, tab, _, pos, _ = args
+    stripes = torch.arange(128, device=q.device) // 8
+    last_group = ((pos // 16)[:, None] - stripes) // 16
+    ids.copy_(torch.minimum(ids // 16, last_group) * 16 + stripes)
+    if domain == "realistic":
+        draw_activations(args, "rmsnorm")
+    original_q = q.clone()
+    original_k = kv.clone()
+
+    def install(case):
+        q.copy_(original_q)
+        kv.copy_(original_k)
+        if case == "rms_growth":
+            # Each of 256 components is +/-1 in K and +1 in Q. Increase
+            # sign agreement by 17 channels per tile. Both RMS values are 1.
+            q.fill_(1)
+            stripe = torch.arange(tab.shape[1], device=q.device) % 16
+            channel = torch.arange(256, device=q.device)
+            vals = torch.where(channel[None, :] < 17 * stripe[:, None], 1.0, -1.0)
+            kv.view(torch.uint8).view(-1, 16, 256)[tab[0].long()] = vals.to(kv.dtype).view(
+                torch.uint8
+            )[:, None, :]
+        elif case == "unit_normal":
+            draw_activations(args, "unit_normal")
+        elif case == "every_tile":
+            q[:, :, :64].fill_(4)
+            value = ((torch.arange(tab.shape[1], device=q.device) % 16) * 2).float()
+            kv.view(torch.uint8).view(-1, 16, 256)[tab[0].long(), :, :64] = value.to(kv.dtype).view(
+                torch.uint8
+            )[:, None, None]
+        elif case != "normal":
+            magnitude = 8 if domain == "realistic" else (-448 if domain == "negative" else 448)
+            kv[:, :64].fill_(abs(magnitude))
+            if case == "one":
+                q[rows // 2, :, :64].fill_(magnitude)
+            elif case == "ten_pct":
+                q[::10, :, :64].fill_(magnitude)
+            elif case == "all":
+                q[:, :, :64].fill_(magnitude)
+            else:
+                raise ValueError(case)
+
+    return args, install
+
+
+TARGETS = {
+    16: [
+        (512, 65536),
+        (2048, 133120),
+        (8093, 24549),
+        (8093, 48936),
+        (8093, 96240),
+        (8093, 170148),
+        (2761, 94571),
+        (2752, 184992),
+    ],
+    128: [
+        (512, 65536),
+        (2048, 133120),
+        (8192, 24576),
+        (8192, 48000),
+        (8192, 90112),
+        (8192, 172032),
+        (2695, 95232),
+        (2752, 184864),
+    ],
+}
+CASES = ("normal", "one", "ten_pct", "all", "every_tile")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("heads", type=int, choices=[16, 128])
+    p.add_argument("out", type=Path)
+    p.add_argument("--module", help="Alternate FA4 package for independent comparison")
+    p.add_argument("--domain", choices=("realistic", "saturation", "negative"), default="realistic")
+    p.add_argument("--limit", type=int)
+    p.add_argument("--repeats", type=int, default=7)
+    opts = p.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    heads = opts.heads
+    if opts.module:
+        build = importlib.import_module(opts.module).make_launch
+    elif heads == 16:
+        from profiling.runners.attention.sparse_shared_kv_mqa_attention import (
+            make_umma_launch as build,
+        )
+    else:
+        from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch as build
+    cases = (
+        ("normal", "one", "ten_pct", "all", "rms_growth", "unit_normal")
+        if opts.domain == "realistic"
+        else CASES
+    )
+    with opts.out.open("w", newline="") as f:
+        writer = None
+        for rows, end in TARGETS[heads][: opts.limit]:
+            args, install = make_cases(rows, end, heads, opts.domain)
+            launch = build(args, 16)
+            results = {}
+            windows = {case: [] for case in cases}
+            for case in cases:
+                install(case)
+                launch()
+                mode = (
+                    "default"
+                    if opts.domain == "realistic" or case in ("normal", "every_tile")
+                    else ("centered" if heads == 16 else "ordered")
+                )
+                metrics = qualify(args, mode, case)
+                metrics["checked_heads"] = metrics.pop("heads")
+                results[case] = dict(
+                    heads=heads, rows=rows, end_context=end, case=case, score_mode=mode, **metrics
+                )
+                print(
+                    "QA",
+                    rows,
+                    end,
+                    case,
+                    metrics["primary_fail"],
+                    metrics["secondary_fail"],
+                    metrics["max_unconditional_l2"],
+                    flush=True,
+                )
+            for rep in range(opts.repeats):
+                for i in range(len(cases)):
+                    case = cases[(i + rep) % len(cases)]
+                    if opts.domain == "realistic" and any(
+                        results[case][k] for k in ("primary_fail", "secondary_fail", "zeroed_heads")
+                    ):
+                        continue
+                    install(case)
+                    windows[case].append(cold_us(launch))
+            for case in cases:
+                times = windows[case]
+                record = dict(
+                    **results[case],
+                    median_us=statistics.median(times) if times else "",
+                    windows_us=" ".join(f"{v:.4f}" for v in times),
+                )
+                if writer is None:
+                    writer = csv.DictWriter(f, fieldnames=record)
+                    writer.writeheader()
+                writer.writerow(record)
+            f.flush()
+
+
+if __name__ == "__main__":
+    main()
