@@ -24,11 +24,13 @@ p.add_argument("--soft-parts", action="store_true")
 p.add_argument("--controls", action="store_true")
 p.add_argument("--profile-all", action="store_true")
 p.add_argument("--profile-rung", type=int, default=None)
+p.add_argument("--rows", type=int, default=2048)
+p.add_argument("--prefix", type=int, default=131072)
 p.add_argument("--heads", type=int, default=16)
 p.add_argument("--reps", type=int, default=3)
 o = p.parse_args()
-r = 2048
-prefix = 131072
+r = o.rows
+prefix = o.prefix
 c = prefix + r
 h = o.heads
 a = make_inputs(r, c, h, 256, 192, 16, 128, 0)
@@ -47,9 +49,11 @@ if o.soft_parts:
         + [("production", make_umma_launch(a, 16))]
     )
     results = {n: [] for n, _ in opts}
-    for _, f in opts:
+    for name, f in opts:
         f()
         torch.cuda.synchronize()
+        if name == "production":
+            check_output(out[[0, r // 2, r - 1]], expect)
     for rep in range(5):
         for ix in rng.permutation(len(opts)):
             name, f = opts[ix]
@@ -84,6 +88,8 @@ elif o.controls:
     for name, f in opts:
         f()
         torch.cuda.synchronize()
+        if name in ("PV-epi-runtime", "full"):
+            check_output(out[[0, r // 2, r - 1]], expect)
     import numpy as np
 
     rng = np.random.default_rng(375)
