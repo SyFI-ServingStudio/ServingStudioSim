@@ -161,6 +161,12 @@ class PreparedStreamIndexer:
             if row_tiles < sms:
                 splits = (context_len + 512 * (variant + 1) - 1) // (512 * (variant + 1))
                 chunk = max(1, min(chunk, (splits * row_tiles + sms - 1) // sms))
+                tasks = row_tiles * ((splits + chunk - 1) // chunk)
+                if rows <= 9 and sms < tasks <= 2 * sms:
+                    # Fit each request's context partitions into one complete wave.
+                    # A partially occupied second wave repeats the pipeline drain.
+                    partitions = sms // row_tiles
+                    chunk = (splits + partitions - 1) // partitions
             groups = 0 if context_len <= 2048 else (context_len + 511) // 512
             self._maps = ctypes.create_string_buffer(4 * 128 + 63)
             addr = (ctypes.addressof(self._maps) + 63) & -64
