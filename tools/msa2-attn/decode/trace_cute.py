@@ -76,8 +76,8 @@ class Instrument(ast.NodeTransformer):
         call = ast.unparse(node.value.func)
         name = call.split(".")[-1]
         if name in ("wait_and_advance", "acquire_and_advance"):
-            edge=call.split(".")[0].removesuffix("_producer").removesuffix("_consumer")
-            label=f"{self.role}.wait.{edge}"
+            edge = call.split(".")[0].removesuffix("_producer").removesuffix("_consumer")
+            label = f"{self.role}.wait.{edge}"
         elif name in ("_load_q_tma", "_load_k_one_tile", "_load_v_one_tile"):
             label = f"{self.role}.load"
         elif name.startswith("_gemm_qk"):
@@ -142,15 +142,16 @@ def main():
             setattr(cute.core, attr, getattr(cute, attr))
     with tempfile.TemporaryDirectory() as root:
         load_traced(Path(root))
-        from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
         from batched import physical_inputs
-        from profiling.profilers.cupti_kernel_profiler import clear_l2_cache
-        from profiling.runners.attention.sparse_shared_kv_inputs import check_output,reference
 
-        x = physical_inputs(args.rows,args.context,128,9)
+        from profiling.profilers.cupti_kernel_profiler import clear_l2_cache
+        from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+        from profiling.runners.attention.sparse_shared_kv_inputs import check_output, reference
+
+        x = physical_inputs(args.rows, args.context, 128, 9)
         ex = reference(x, 16, 0)
         fn = make_launch(x, 16)
-        clear_l2_cache(torch.ones(256*2**20//4,device=x[0].device,dtype=torch.float32))
+        clear_l2_cache(torch.ones(256 * 2**20 // 4, device=x[0].device, dtype=torch.float32))
         fn()
         torch.cuda.synchronize()
         check_output(x[-1][0], ex)

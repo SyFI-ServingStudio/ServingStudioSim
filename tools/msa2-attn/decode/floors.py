@@ -13,15 +13,26 @@ p = argparse.ArgumentParser()
 p.add_argument("--lib", required=True)
 p.add_argument("--surface", required=True)
 p.add_argument("--shape", nargs="+", required=True)
+p.add_argument("--full-physical", action="store_true")
+p.add_argument("--flush-mib", type=int)
 opt = p.parse_args()
 sys.path.insert(0, opt.surface)
 from floor_lookup import floor_lookup  # noqa: E402 (optional external calibration surface)
 
+if opt.flush_mib:
+    from batched import force_displacement
+
+    force_displacement(opt.flush_mib)
 lib = ct.CDLL(opt.lib).run
 lib.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 9 + [ct.c_int] * 4
 for sh in opt.shape:
     r, c, h, g = map(int, sh.split(":"))
-    q, kv, b, tab, req, pos, o = make_inputs(r, c, h, 256, 192, 16, 128, g)
+    if opt.full_physical:
+        from batched import physical_inputs
+
+        q, kv, b, tab, req, pos, o = physical_inputs(r, c, h, g)
+    else:
+        q, kv, b, tab, req, pos, o = make_inputs(r, c, h, 256, 192, 16, 128, g)
 
     def tokens(rows):
         idx = b[rows].long()

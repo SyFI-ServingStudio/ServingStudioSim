@@ -1,0 +1,11 @@
+shape,rung,stage,gpu__time_duration.sum,dram__bytes_read.sum,dram__bytes_write.sum,lts__t_bytes.sum,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,sm__warps_active.avg.pct_of_peak_sustained_active,smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio,smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio,smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio
+S2,A,map,5056.0,161280.0,0.0,661184.0,0.0,1.6422,10.572,1.338,0.0
+S2,A,attention,13568.0,18681600.0,0.0,57047040.0,0.0,16.8507,10.1365,0.6052,0.5465
+S2,A,merge,8608.0,7119104.0,0.0,14853312.0,0.0,67.0602,27.2294,2.6887,0.0
+S4,A,map,5824.0,4754432.0,0.0,13207936.0,0.0,10.6932,13.1911,1.8267,0.0
+S4,A,attention,168000.0,595738624.0,3269632.0,1739304544.0,0.0,17.1829,11.0945,0.1465,0.0315
+S2,E,map,4960.0,161792.0,0.0,702976.0,0.0,1.5751,9.0577,1.3467,0.0
+S2,E,attention,16512.0,18692352.0,0.0,68381184.0,11.3946,16.3587,4.0602,0.7565,0.4672
+S2,E,merge,8384.0,7119104.0,0.0,14901184.0,0.0,71.7561,25.3303,2.4528,0.0
+S4,E,map,5920.0,4754688.0,0.0,13183648.0,0.0,11.0081,12.9442,1.7918,0.0
+S4,E,attention,247360.0,594983424.0,50817792.0,1917910816.0,26.8509,17.1315,3.4231,0.6112,0.1224
