@@ -60,8 +60,12 @@ pub(crate) fn build_pd_prefill_worker<M: IterwiseUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
-    let admission =
-        PrefillHandoffAdmission::new(PendingOrder::new(config.pending_order), (), send_group_id);
+    let admission = PrefillHandoffAdmission::new(
+        PendingOrder::new(config.pending_order),
+        (),
+        send_group_id,
+        config.max_batch_tokens,
+    );
 
     IterBatchWorker::from_components(
         essentials.context,
@@ -84,6 +88,84 @@ mod tests {
     use crate::common::{RequestId, SessionInput, Time};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::worker::types::{PdPrefillEvent, PdPrefillMsg};
+
+    /// Capture the actual L4 inputs for a request spanning three iterations.
+    #[derive(Default)]
+    struct RecordingModel(std::sync::Mutex<Vec<crate::arch::contract::UnifiedArchInput>>);
+
+    impl IterwiseUnifiedModel for RecordingModel {
+        fn broadcasts_prefill_prefix(&self) -> bool {
+            true
+        }
+
+        fn eval_iter(
+            &self,
+            batch: &crate::arch::contract::UnifiedArchInput,
+            slots: &mut Vec<crate::timing::LeafMetrics>,
+            scratch: &mut Vec<crate::timing::LeafMetrics>,
+        ) -> crate::timing::LeafMetrics {
+            self.0.lock().unwrap().push(batch.clone());
+            FakeModel::for_ms(1.0).eval_iter(batch, slots, scratch)
+        }
+
+        fn gpus_per_replica(&self) -> u16 {
+            1
+        }
+
+        fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+            FakeModel::for_ms(1.0).kv_cache_layout()
+        }
+    }
+
+    #[test]
+    fn pd_prefill_chunks_once_broadcasts_each_cached_prefix_and_packs_the_tail() {
+        let store = shared_with(&[(0, 10, 2), (1, 2, 2)]);
+        for (request, prefix_tokens) in [(0, 100), (1, 8)] {
+            store.borrow_mut()[RequestId(request)]
+                .request
+                .definition
+                .session = SessionInput::PinnedPrefix { prefix_tokens };
+        }
+        let model = Arc::new(RecordingModel::default());
+        let mut worker = build_pd_prefill_worker(
+            WorkerId(0),
+            "prefill",
+            Arc::clone(&model),
+            Rc::clone(&store),
+            WorkerConfig {
+                max_batch_tokens: Some(4),
+                ..WorkerConfig::default()
+            },
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        worker.enqueue(PdPrefillMsg::Request(RequestId(0)));
+        worker.enqueue(PdPrefillMsg::Request(RequestId(1)));
+        let mut events = Vec::new();
+        for ms in 0..3 {
+            worker.tick(Time::from_ms(ms as f64), &mut events);
+            assert!(events.is_empty());
+        }
+        worker.tick(Time::from_ms(3.0), &mut events);
+        let steps = model.0.lock().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].groups[0].prefill_chunk_pairs, [(100, 4)]);
+        assert_eq!(steps[1].groups[0].prefill_chunk_pairs, [(104, 4)]);
+        assert_eq!(steps[2].groups[0].prefill_chunk_pairs, [(108, 2), (8, 2)]);
+        assert_eq!(steps[0].cp_prefix_broadcast_tokens, [100]);
+        assert!(steps[1].cp_prefix_broadcast_tokens.is_empty());
+        assert_eq!(steps[2].cp_prefix_broadcast_tokens, [8]);
+        let handed_off: Vec<_> = events
+            .iter()
+            .map(|e| match e {
+                PdPrefillEvent::PrefillDone { req, kv_tokens, .. } => (req.0, *kv_tokens),
+                _ => panic!("request still needs decode"),
+            })
+            .collect();
+        assert_eq!(handed_off, [(0, 110), (1, 10)]);
+    }
 
     #[test]
     fn prefill_emits_handoff() {

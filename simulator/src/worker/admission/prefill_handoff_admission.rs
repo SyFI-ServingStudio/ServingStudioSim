@@ -4,7 +4,7 @@ use crate::common::{PdStage, RequestId, Time};
 use crate::worker::admission::{
     AdmissionCandidate, EnqueueSequence, IterAdmission, PendingOrderPolicy,
 };
-use crate::worker::kv::{HandoffKv, PrefixKv, ResolvedPrefillContext};
+use crate::worker::kv::{ChunkedPrefillKv, HandoffKv, ResolvedPrefillContext};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{IterBatchPlan, PdPrefillEvent, PdPrefillMsg};
 
@@ -13,23 +13,32 @@ pub struct PrefillHandoffAdmission<P: PendingOrderPolicy> {
     policy_context: P::Context,
     enqueue_sequence: EnqueueSequence,
     send_group_id: u16,
+    max_batch_tokens: Option<u32>,
+    continuing: Option<RequestId>,
     /// Reused deferred transitions avoid mutating KV while its membership view is
     /// borrowed, without allocating a fresh membership snapshot each iteration.
     transitions: Vec<(RequestId, u64, bool)>,
 }
 
 impl<P: PendingOrderPolicy> PrefillHandoffAdmission<P> {
-    pub(crate) fn new(policy: P, policy_context: P::Context, send_group_id: u16) -> Self {
+    pub(crate) fn new(
+        policy: P,
+        policy_context: P::Context,
+        send_group_id: u16,
+        max_batch_tokens: Option<u32>,
+    ) -> Self {
         Self {
             policy,
             policy_context,
             enqueue_sequence: EnqueueSequence::default(),
             send_group_id,
+            max_batch_tokens,
+            continuing: None,
             transitions: Vec::new(),
         }
     }
 
-    fn admit<K: PrefixKv>(
+    fn admit<K: ChunkedPrefillKv>(
         &self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -39,7 +48,7 @@ impl<P: PendingOrderPolicy> PrefillHandoffAdmission<P> {
         now: Time,
     ) {
         let partition = 0;
-        kv_store.reserve_prefill_context(
+        kv_store.reserve_chunked_prefill_context(
             candidate.request_id,
             partition,
             resolved_prefill,
@@ -67,7 +76,7 @@ impl<P: PendingOrderPolicy> PrefillHandoffAdmission<P> {
 impl<P, K> IterAdmission<K> for PrefillHandoffAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: HandoffKv + PrefixKv,
+    K: HandoffKv + ChunkedPrefillKv,
 {
     type Msg = PdPrefillMsg;
     type Event = PdPrefillEvent;
@@ -112,31 +121,44 @@ where
     ) -> bool {
         batch_plan.reset_decode_participation(kv_store.num_partitions(), false);
         let partition = 0;
-        if let Some(candidate) = self.policy.peek() {
-            let resolved_prefill = kv_store.preview_prefill_context(
-                partition,
-                candidate.fresh_prompt_tokens,
-                candidate.session_input,
-            );
-            let footprint = kv_store.footprint(
-                candidate.request_id,
-                resolved_prefill.post_prefill_context_tokens(),
-                0,
-            );
-            if kv_store.fits(partition, &footprint) {
-                self.pop_selected(candidate);
-                self.admit(
-                    kv_store,
-                    context,
-                    candidate,
-                    resolved_prefill,
-                    footprint,
-                    now,
+        let mut budget = self.max_batch_tokens.unwrap_or(u32::MAX);
+        while budget > 0 {
+            let request = if let Some(request) = self.continuing.take() {
+                request
+            } else {
+                let Some(candidate) = self.policy.peek() else {
+                    break;
+                };
+                let resolved = kv_store.preview_prefill_context(
+                    partition,
+                    candidate.fresh_prompt_tokens,
+                    candidate.session_input,
                 );
+                let footprint = kv_store.footprint(
+                    candidate.request_id,
+                    resolved.post_prefill_context_tokens(),
+                    0,
+                );
+                if !kv_store.fits(partition, &footprint) {
+                    break;
+                }
+                self.pop_selected(candidate);
+                self.admit(kv_store, context, candidate, resolved, footprint, now);
+                candidate.request_id
+            };
+            let remaining = kv_store
+                .resolved_prefill_context(request)
+                .remaining_prefill_tokens();
+            let chunk = remaining.min(budget);
+            kv_store.schedule_prefill_chunk(request, partition, chunk);
+            budget -= chunk;
+            if chunk < remaining {
+                self.continuing = Some(request);
+            }
+            if self.max_batch_tokens.is_none() {
+                break;
             }
         }
-
-        kv_store.drain_ready();
         kv_store.has_prefill_admit(partition)
     }
 
@@ -154,8 +176,11 @@ where
             let mut store = context.requests.borrow_mut();
             kv_store.visit_prefill_admits(partition, |request| {
                 let record = &mut store[request];
-                record.progress.prefill_tokens_processed =
-                    kv_store.prefill_tokens_to_compute(request);
+                record.progress.prefill_tokens_processed +=
+                    kv_store.resolved_prefill_context(request).active_chunk().1;
+                if self.continuing == Some(request) {
+                    return;
+                }
                 record.record_first_token(now, context.log_tokens());
                 let kv_tokens = kv_store.post_prefill_context_tokens(request);
                 let complete = record.is_complete();
@@ -172,6 +197,9 @@ where
             });
         }
 
+        if let Some(request) = self.continuing {
+            kv_store.complete_prefill_chunk(request);
+        }
         for &(request, kv_tokens, complete) in &self.transitions {
             if complete {
                 kv_store.release_retaining_prefix(request, partition, now);
@@ -198,6 +226,9 @@ where
     }
 
     fn cancel_pending(&mut self, request: RequestId) -> bool {
+        if self.continuing == Some(request) {
+            self.continuing = None;
+        }
         self.policy.remove(request).is_some()
     }
 }

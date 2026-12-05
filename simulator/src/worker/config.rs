@@ -1447,6 +1447,9 @@ pub enum IterWorkerSel {
     },
     /// PD prefill half: prefills then hands off to a decode pool (no local decode).
     PdPrefill {
+        /// Maximum new rows across requests per prefill iteration. Absent runs one entire request.
+        #[serde(default)]
+        max_batch_tokens: Option<u32>,
         /// GPU memory for the worker (GB; primarily KV cache budget).
         #[param(default = 80.0)]
         attn_gpu_memory_gb: f64,
@@ -1477,6 +1480,10 @@ pub enum IterWorkerSel {
         /// default the deployment looks up the receiver GPU's own measurements.
         #[serde(default)]
         kv_transfer_profile_gpu: Option<String>,
+        /// Route a request directly to this pool when its uncached append fits this many rows.
+        /// Enables opportunistic retention of completed sessions on their decode owners.
+        #[serde(default)]
+        short_append_max_tokens: Option<u32>,
         /// GPU memory for the worker (GB; primarily KV cache budget).
         #[param(default = 80.0)]
         attn_gpu_memory_gb: f64,

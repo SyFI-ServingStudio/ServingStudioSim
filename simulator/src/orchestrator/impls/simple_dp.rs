@@ -26,13 +26,19 @@ pub enum DpPlacementPolicy {
 /// a session whose prefix KV is retained on some worker must go back to the
 /// worker retaining the most of it (ties to the lower index). `None` (a cold,
 /// standalone or fully evicted session) leaves the choice to the load policy.
-pub(crate) fn session_affine_worker(retained_tokens: impl IntoIterator<Item = u32>) -> Option<usize> {
+pub(crate) fn session_affine_worker(
+    retained_tokens: impl IntoIterator<Item = u32>,
+) -> Option<usize> {
+    largest_prefix(retained_tokens).map(|(idx, _)| idx)
+}
+
+fn largest_prefix(retained_tokens: impl IntoIterator<Item = u32>) -> Option<(usize, u32)> {
     let mut best = None;
     let mut best_tokens = 0;
     for (idx, tokens) in retained_tokens.into_iter().enumerate() {
         if tokens > best_tokens {
             best_tokens = tokens;
-            best = Some(idx);
+            best = Some((idx, tokens));
         }
     }
     best
@@ -91,6 +97,15 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
     }
 
     // ── Outward API (called by L6b) ───────────────────────────────────────────
+
+    /// Worker retaining the most of this session and the corresponding reusable tokens.
+    pub(crate) fn best_prefix(&self, session: SessionInput) -> Option<(WorkerId, u32)> {
+        let retained = self
+            .workers
+            .iter()
+            .map(|worker| worker.retained_prefix_tokens(session));
+        largest_prefix(retained).map(|(idx, tokens)| (self.workers[idx].id(), tokens))
+    }
 
     /// Pick a worker via the pool's placement policy and enqueue `msg` into it.
     /// Deployment-agnostic primitive over `W::Msg`: the unified flow admits a
@@ -191,7 +206,10 @@ where
     /// policy. Workers that retain nothing across requests report 0 and keep
     /// the plain load policy.
     pub fn admit_session(&mut self, rid: RequestId, session: SessionInput) {
-        let retained = self.workers.iter().map(|w| w.retained_prefix_tokens(session));
+        let retained = self
+            .workers
+            .iter()
+            .map(|w| w.retained_prefix_tokens(session));
         let idx = session_affine_worker(retained).unwrap_or_else(|| self.choose_worker_idx());
         self.workers[idx].enqueue(W::Msg::from(rid));
         if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {

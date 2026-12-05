@@ -14,12 +14,11 @@
 use std::collections::VecDeque;
 
 use crate::common::{PdStage, RequestId, Time, WorkerId};
-use crate::worker::admission::LoadBalance;
+use crate::worker::admission::{FifoOrder, LocalPrefillDecodeAdmission};
 use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::iter_worker::IterWorker;
-use crate::worker::kv::{IterWorkerKv, KvCacheStore, SharedKvAccounting};
-use crate::worker::shared::advance_scope::AdvanceScope;
+use crate::worker::kv::{IterWorkerKv, KvCacheStore, PrefixKv, SharedKvAccounting};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
     BatchFsmState, IterBatchPlan, IterCursor, PdDecodeEvent, PdDecodeMsg, TransferPlan,
@@ -31,6 +30,7 @@ pub(super) const PULL_BUDGET_FRACTION: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug)]
 struct InFlightPull {
+    partition: u16,
     request: RequestId,
     pull_end: Time,
     prefill_worker: WorkerId,
@@ -39,7 +39,7 @@ struct InFlightPull {
 
 struct PullPipeline {
     /// KV is resident locally but has not entered a decode partition.
-    pending_decodes: VecDeque<(RequestId, u64)>,
+    pending_decodes: VecDeque<(RequestId, u64, u16)>,
     /// O(1) token sum paired with every `pending_decodes` push/pop.
     pending_decode_tokens: u64,
     /// Handoffs not yet submitted; these tokens do not occupy local KV.
@@ -48,7 +48,7 @@ struct PullPipeline {
     in_flight: Option<InFlightPull>,
     pull_budget_tokens: u64,
     cluster: SharedGpuCluster,
-    receive_group_id: u16,
+    receive_groups: Vec<u16>,
     /// Sizes a pulled request's KV transfer.
     kv_accounting: SharedKvAccounting,
 }
@@ -61,7 +61,7 @@ struct DecodeIterationFsm {
 
 pub struct PullDecodeWorker<K, E>
 where
-    K: IterWorkerKv,
+    K: IterWorkerKv + PrefixKv,
     E: IterModelExecution<K>,
 {
     context: WorkerContext,
@@ -69,7 +69,7 @@ where
     execution: E,
     input: E::Input,
     batch_plan: IterBatchPlan,
-    balance: LoadBalance,
+    local_admission: LocalPrefillDecodeAdmission<FifoOrder>,
     pull_pipeline: PullPipeline,
     decode_fsm: DecodeIterationFsm,
 }
@@ -79,7 +79,7 @@ pub type PdDecodeWorker<M> = PullDecodeWorker<KvCacheStore, UnifiedIterExecution
 
 impl<K, E> PullDecodeWorker<K, E>
 where
-    K: IterWorkerKv,
+    K: IterWorkerKv + PrefixKv,
     E: IterModelExecution<K>,
 {
     #[allow(clippy::too_many_arguments)]
@@ -87,9 +87,9 @@ where
         context: WorkerContext,
         kv_store: K,
         execution: E,
-        balance: LoadBalance,
+        local_admission: LocalPrefillDecodeAdmission<FifoOrder>,
         cluster: SharedGpuCluster,
-        receive_group_id: u16,
+        receive_groups: Vec<u16>,
         pull_budget_tokens: u64,
         kv_accounting: SharedKvAccounting,
     ) -> Self {
@@ -99,7 +99,7 @@ where
             execution,
             input: Default::default(),
             batch_plan: IterBatchPlan::default(),
-            balance,
+            local_admission,
             pull_pipeline: PullPipeline {
                 pending_decodes: VecDeque::new(),
                 pending_decode_tokens: 0,
@@ -107,7 +107,7 @@ where
                 in_flight: None,
                 pull_budget_tokens,
                 cluster,
-                receive_group_id,
+                receive_groups,
                 kv_accounting,
             },
             decode_fsm: DecodeIterationFsm {
@@ -124,7 +124,7 @@ where
 
 impl<K, E> IterWorker for PullDecodeWorker<K, E>
 where
-    K: IterWorkerKv,
+    K: IterWorkerKv + PrefixKv,
     E: IterModelExecution<K>,
 {
     type Msg = PdDecodeMsg;
@@ -136,6 +136,7 @@ where
 
     fn enqueue(&mut self, msg: Self::Msg) {
         match msg {
+            PdDecodeMsg::LocalPrefill(request) => self.on_msg_local_prefill(request),
             PdDecodeMsg::Request(request) => self.on_msg_request(request),
             PdDecodeMsg::Handoff {
                 req,
@@ -152,9 +153,10 @@ where
 
     fn status(&self) -> WorkerStatus {
         let active_requests = (0..self.kv_store.num_partitions() as u16)
-            .map(|partition| self.kv_store.live_decode_count(partition))
+            .map(|partition| self.kv_store.status_active(partition))
             .sum();
-        let queued_requests = self.pull_pipeline.pending_decodes.len()
+        let queued_requests = self.local_admission.queued_requests() as usize
+            + self.pull_pipeline.pending_decodes.len()
             + self.pull_pipeline.pending_pulls.len()
             + usize::from(self.pull_pipeline.in_flight.is_some());
         WorkerStatus {
@@ -162,13 +164,34 @@ where
             active_requests,
         }
     }
+
+    fn retained_prefix_tokens(&self, session: crate::common::SessionInput) -> u32 {
+        self.kv_store.retained_prefix_tokens(session)
+    }
 }
 
 impl<K, E> PullDecodeWorker<K, E>
 where
-    K: IterWorkerKv,
+    K: IterWorkerKv + PrefixKv,
     E: IterModelExecution<K>,
 {
+    fn on_msg_local_prefill(&mut self, request: RequestId) {
+        self.local_admission
+            .accept_message(&self.kv_store, request.into(), &self.context);
+    }
+
+    fn owner_partition(&mut self, request: RequestId) -> u16 {
+        let session = self.context.requests.borrow()[request]
+            .request
+            .definition
+            .session;
+        self.local_admission.choose_prefill_partition(
+            &self.kv_store,
+            session,
+            self.kv_store.num_partitions(),
+        )
+    }
+
     /// Direct-admit test path: the request's prompt KV is already resident.
     fn on_msg_request(&mut self, request: RequestId) {
         let tokens = {
@@ -176,9 +199,10 @@ where
             let record = &store[request];
             record.request.definition.prompt_tokens as u64
         };
+        let partition = self.owner_partition(request);
         self.pull_pipeline
             .pending_decodes
-            .push_back((request, tokens));
+            .push_back((request, tokens, partition));
         self.pull_pipeline.pending_decode_tokens += tokens;
 
         let mut store = self.context.requests.borrow_mut();
@@ -195,11 +219,13 @@ where
         tokens: u64,
         prefill_worker: WorkerId,
     ) {
+        let partition = self.owner_partition(request);
         self.pull_pipeline.pending_pulls.push_back((
             request,
             TransferPlan {
                 send_gid: send_group_id,
-                recv_gid: self.pull_pipeline.receive_group_id,
+                recv_gid: self.pull_pipeline.receive_groups[usize::from(partition)],
+                partition,
                 tokens,
                 prefill_worker,
             },
@@ -234,9 +260,11 @@ where
                 if now < pull.pull_end {
                     return;
                 }
-                self.pull_pipeline
-                    .pending_decodes
-                    .push_back((pull.request, pull.tokens));
+                self.pull_pipeline.pending_decodes.push_back((
+                    pull.request,
+                    pull.tokens,
+                    pull.partition,
+                ));
                 self.pull_pipeline.pending_decode_tokens += pull.tokens;
                 self.pull_pipeline.in_flight = None;
 
@@ -284,6 +312,7 @@ where
             self.pull_pipeline.in_flight = Some(InFlightPull {
                 request,
                 pull_end,
+                partition: transfer.partition,
                 prefill_worker: transfer.prefill_worker,
                 tokens: transfer.tokens,
             });
@@ -319,10 +348,7 @@ where
         let num_partitions = self.kv_store.num_partitions();
         self.batch_plan
             .reset_decode_participation(num_partitions, true);
-        let had_decode =
-            (0..num_partitions as u16).any(|partition| self.kv_store.has_live_decode(partition));
-
-        if let Some(&(request, prompt_kv)) = self.pull_pipeline.pending_decodes.front() {
+        if let Some(&(request, prompt_kv, partition)) = self.pull_pipeline.pending_decodes.front() {
             let remaining = {
                 let store = self.context.requests.borrow();
                 let record = &store[request];
@@ -332,7 +358,7 @@ where
                     .target_output_tokens
                     .saturating_sub(record.progress.output_tokens_emitted)
             };
-            let partition = self.balance.choose(num_partitions) as u16;
+
             let footprint = self
                 .kv_store
                 .footprint(request, prompt_kv as u32, remaining);
@@ -344,7 +370,14 @@ where
                     .saturating_sub(prompt_kv);
                 // `reserve` makes the KV partition sticky; `commit_resident`
                 // immediately clears the transient promise and enters decode.
-                self.kv_store.reserve(request, partition, footprint, now);
+                let resolved = {
+                    let store = self.context.requests.borrow();
+                    let def = &store[request].request.definition;
+                    self.kv_store
+                        .preview_prefill_context(partition, def.prompt_tokens, def.session)
+                };
+                self.kv_store
+                    .reserve_prefill_context(request, partition, resolved, footprint, now);
                 self.kv_store
                     .commit_resident(request, partition, prompt_kv, remaining);
 
@@ -354,9 +387,10 @@ where
             }
         }
 
-        let still_decoding =
-            (0..num_partitions as u16).any(|partition| self.kv_store.has_live_decode(partition));
-        if !had_decode && !still_decoding {
+        if !self
+            .local_admission
+            .form_batch(&mut self.kv_store, &self.context, now)
+        {
             return false;
         }
         self.decode_fsm.iteration += 1;
@@ -398,39 +432,17 @@ where
     }
 
     fn complete_iteration(&mut self, now: Time, events: &mut Vec<PdDecodeEvent>) {
-        for partition in 0..self.kv_store.num_partitions() as u16 {
-            let mut completed = Vec::new();
-            {
-                let mut store = self.context.requests.borrow_mut();
-                self.kv_store.visit_decode_members(partition, |request, _| {
-                    let record = &mut store[request];
-                    record.record_token(now, self.context.log_tokens());
-                    if record.is_complete() {
-                        self.context.stamp_stage(record, now, PdStage::Done as u16);
-                        completed.push(request);
-                    }
-                });
-            }
-
-            self.kv_store
-                .advance(AdvanceScope::WholePartition(partition), 1);
-
-            for request in completed {
-                self.kv_store.release(request, partition);
-                events.push(PdDecodeEvent::RequestComplete {
-                    worker: self.context.id,
-                    req: request,
-                });
-            }
-            self.kv_store.sample_submit(partition, now);
-        }
+        self.local_admission
+            .complete_iteration(&mut self.kv_store, &self.context, events, now);
     }
 
     fn next_wakeup(&self, now: Time) -> Option<Time> {
         let pull_wakeup = self.pull_pipeline.in_flight.map(|pull| pull.pull_end);
         let compute_wakeup = match self.decode_fsm.worker_state {
             WorkerFsmState::Idle => {
-                if self.pull_pipeline.pending_decodes.is_empty() {
+                if self.pull_pipeline.pending_decodes.is_empty()
+                    && self.local_admission.queued_requests() == 0
+                {
                     None
                 } else {
                     Some(now)
@@ -451,13 +463,16 @@ where
 
     /// Remove a request from the landed backlog or its sticky KV partition.
     pub fn release_request(&mut self, request: RequestId, current_kv: u64) -> Option<u16> {
+        if self.local_admission.cancel_pending(request) {
+            return None;
+        }
         if let Some(position) = self
             .pull_pipeline
             .pending_decodes
             .iter()
-            .position(|&(pending, _)| pending == request)
+            .position(|&(pending, _, _)| pending == request)
         {
-            let (_, tokens) = self
+            let (_, tokens, _) = self
                 .pull_pipeline
                 .pending_decodes
                 .remove(position)
@@ -597,6 +612,49 @@ mod tests {
         let mut cluster = cluster.borrow_mut();
         cluster.allocate(99, 99, 1, "sender-gpu", "prefill");
         cluster.register_comm_group(0, 1, "prefill", 99)
+    }
+
+    #[test]
+    fn transfer_receiver_and_resident_owner_are_the_same_partition() {
+        let store = prefilled_store(&[(0, 16, 20), (1, 16, 20)]);
+        let cluster = test_cluster();
+        let send_gid = register_test_sender(&cluster);
+        let mut worker = build_pd_decode_worker(
+            WorkerId(0),
+            "decode",
+            Arc::new(FakeModel::with_dp_groups(1.0, 2)),
+            store,
+            WorkerConfig::default(),
+            None,
+            PoolId(0),
+            "test-gpu",
+            Rc::clone(&cluster),
+        );
+        for id in [0, 1] {
+            worker.enqueue(PdDecodeMsg::Handoff {
+                req: RequestId(id),
+                send_gid,
+                tokens: 16,
+                prefill_worker: WorkerId(99),
+            });
+        }
+        let endpoints: Vec<_> = cluster.borrow().comm_groups().collect();
+        for (id, plan) in &worker.pull_pipeline.pending_pulls {
+            assert_eq!(plan.partition as u32, id.0);
+            assert_eq!(endpoints[usize::from(plan.recv_gid)].1, plan.partition + 1);
+            assert_eq!(endpoints[usize::from(plan.recv_gid)].2, 1);
+        }
+        let mut events = Vec::new();
+        for ms in 0..5 {
+            worker.tick(Time::from_ms(ms as f64), &mut events);
+        }
+        for partition in [0, 1] {
+            let mut members = Vec::new();
+            worker
+                .kv_store
+                .visit_decode_members(partition, |request, _| members.push(request));
+            assert_eq!(members, [RequestId(u32::from(partition))]);
+        }
     }
 
     #[test]
