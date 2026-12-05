@@ -1,0 +1,6 @@
+set -e
+cd /raid/kanzhu/ServingStudio/wt-m4-pricing; source /raid/kanzhu/ServingStudio/.env
+for n in step1_runtime step1_runtime_pp step1_runtime_cp step1_runtime_wide step2_runtime wt-m4-pricing; do
+  ( python3 tools/m4-pricing/replace_merge.py logs/20261205_0_m4_pricing/db5/$n logs/20261205_0_m4_pricing/db6/$n /raid/kanzhu/ServingStudio/wt-m4-attn/logs/20261205_0_fa4_coop_refill/fill_db /raid/kanzhu/ServingStudio/wt-m4-attn/logs/20261205_1_prefill_h16_umma_rows/fill_db /raid/kanzhu/ServingStudio/wt-m4-attn-decode/logs/20261205_0_decode_release_rows/fill_db /raid/kanzhu/ServingStudio/wt-m4-indexer/logs/20261205_0_persistent_tiles_rows/fill_db > logs/20261205_0_m4_pricing/db6/$n.build.log 2>&1 && echo "db6 $n ok" || echo "db6 $n FAIL" ) &
+  ( python3 tools/m4-pricing/replace_merge.py logs/20261205_0_m4_pricing/db5/$n logs/20261205_0_m4_pricing/db6_noidx/$n /raid/kanzhu/ServingStudio/wt-m4-attn/logs/20261205_0_fa4_coop_refill/fill_db /raid/kanzhu/ServingStudio/wt-m4-attn/logs/20261205_1_prefill_h16_umma_rows/fill_db /raid/kanzhu/ServingStudio/wt-m4-attn-decode/logs/20261205_0_decode_release_rows/fill_db > logs/20261205_0_m4_pricing/db6_noidx/$n.build.log 2>&1 && echo "noidx $n ok" || echo "noidx $n FAIL" ) &
+done; wait; echo ALLDONE

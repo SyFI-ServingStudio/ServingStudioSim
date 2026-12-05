@@ -10,7 +10,8 @@ GROUPS=['MoE','GEMM','index logits','index select','MSA2 attention','collectives
 def category(slot):
     n=slot['name']; k=slot['kind']
     if '.moe.' in n or k in ('mega_gate','mega_moe'):return 'MoE'
-    if k=='mqa_logits_prefill_chunk':return 'index logits'
+    # fused_block_indexer_{prefill,decode} score and select in one kernel; booked as logits (the scoring share dominates)
+    if k in ('mqa_logits_prefill_chunk','fused_block_indexer_prefill','fused_block_indexer_decode'):return 'index logits'
     if k in ('deep_select_topk','candidate_block_max'):return 'index select'
     if k=='sparse_shared_kv_mqa_attention':return 'MSA2 attention'
     if any(x in k for x in ('gather','scatter','all_to_all','collective','all_reduce')) and 'gemm' not in k:return 'collectives'
