@@ -1,0 +1,331 @@
+"""Route A: persistent CTA over rows with a continuous KV ring and MMA stream.
+
+Built from the cooperative base template (full.ptx.in) by text surgery; the per-tile softmax,
+correction, QK and PV instruction bodies are the base ones. Changes:
+  * grid = G persistent CTAs; CTA bi owns rows row(k) = RBASE + k*RSTRIDE, k < nrows.
+  * warps 14-15 prefetch Q (double buffer) and page metadata (double buffer) for row k+2
+    as soon as row k's last PV has completed (OFULL), and arrive QREADY[k&1].
+  * ring slot / phase, S/P side and all mbarrier phases run on a global tile counter g that
+    continues across rows; gather starts the next row's pages as soon as a stage frees.
+  * MMA issues QK(g) right after PV(g-2) regardless of row boundaries. PV of a row's first tile
+    waits OFREE (previous row's O drained into registers by the correction warpgroup).
+  * epilogue: the correction WG waits OFULL, reads O 32 columns at a time, normalises and stores
+    BF16 straight to global (no SMEM staging, so Q / ring are never clobbered), arriving OFREE
+    after its last TMEM load.
+Template parameters: ROWS,H,WIDTH,PAGES,NT,CHUNK (0: fixed NT tiles, 1: per-row tile count from data),
+RSTRIDE/RBASE expressions chosen by ROWMAP.
+"""
+import re
+from pathlib import Path
+
+X = Path('/raid/kanzhu/ServingStudio/m4-explore/x-fa4')
+BASE = X / 'frozen/msa2_fa4_cooperative_exp'
+
+QB1 = 182272                 # second Q buffer (32 KiB, 1024-aligned)
+MBD = 173696 - 172160        # meta buffer 1 in the base's free gap (phys 173696, valid 174720)
+NTILE = 175360               # u32 ntile[2]
+SCR = 175376                 # u32 scratch[2] (per prefetch warp max slot)
+SCR4 = 175392                # u32 scratch[4] (row-0 prologue, per warp 0-3)
+NB = 175424                  # mbarriers: QREADY0, QREADY1, OFULL, OFREE, STAGED, DRAINED
+EXTRA = 215040               # 16 KiB output staging tail (units 2048..3071); units 0..2047 use the dead Q buffer
+SMEM = 231424
+
+
+def _between(s, a, b, inclusive_b=False):
+    i = s.index(a)
+    j = s.index(b, i)
+    return s[i:j + (len(b) if inclusive_b else 0)]
+
+
+def build(epi='v8', ofree_early=True, fast0=False):
+    staged = epi in ('stage', 'stage2')
+    s = (BASE / 'full.ptx.in').read_text()
+    head = s[:s.index('    // Stage row inputs')]
+    head = head.replace('.reg .b32 tid,', '.reg .b32 ea0,ea1,ea2,es0,es1,es2,c_k,c_b,c_n,c_g,c_t,c_moff,c_qoff,c_nrows,c_rbase,c_rstride,c_kq,c_tq,c_nq,c_gq,c_kp,c_tp,c_np,c_gp,c_m,tid,', 1)
+    head = head.replace('.reg .pred leader,', '.reg .pred cpred,leader,', 1)
+
+    # ---------------- prologue ----------------
+    barinit = _between(s, '    setp.lt.u32 pred,tid,18;', '    BAR_END:')
+    alloc = _between(s, '    setp.eq.u32 pred,warp,12; @!pred bra ALLOC_END;', '    ALLOC_END:', True)
+    pro = f'''    // Persistent prologue: barriers, TMEM, row ownership. Q and metadata come from warps 14-15.
+{barinit}    BAR_END:
+    setp.lt.u32 pred,tid,18; @pred bra NB_END; setp.ge.u32 pred,tid,24; @pred bra NB_END;
+    sub.u32 xx,tid,18; mad.lo.u32 br,xx,8,sm; add.u32 br,br,{NB}; setp.eq.u32 p2,xx,3; setp.eq.or.u32 p2,xx,4,p2; selp.u32 tmp,128,1,p2; mbarrier.init.shared::cta.b64 [br],tmp;
+    NB_END:
+{alloc}
+    @ROWMAP@
+{{fast0_code}}    bar.sync 0; add.u32 sp,sm,172032; ld.shared.u32 tbase,[sp];
+{{fast0_post}}
+setp.lt.u32 pred,warp,8; @pred bra SOFT; setp.lt.u32 pred,warp,12; @pred bra CORRECT;
+        setmaxnreg.dec.sync.aligned.u32 40;
+        setp.eq.u32 pred,warp,12; @pred bra MMA; setp.eq.u32 pred,warp,13; @pred bra PRODUCE; bra PREFETCH;
+'''
+    if fast0:
+        q0 = _between(s, '    sub.u32 idx,tid,128; setp.ge.u32 pred,idx,256; @pred bra Q_SKIP;', '    cp.async.commit_group; Q_SKIP:', True)
+        q0 = q0.replace('mov.u32 row,bi; min.u32 row,row,@LASTROW@;', 'min.u32 row,c_rbase,@LASTROW@;')
+        m0 = _between(s, '    shr.u32 side,tid,7; setp.ge.u32 pred,side,1; @pred bra META_END;', '    META_END:')
+        m0 = m0.replace('mov.u32 row,bi; min.u32 row,row,@LASTROW@;', 'min.u32 row,c_rbase,@LASTROW@;')
+        m0 += ('    setp.gt.s32 pred,valid,0; add.u32 xx,head,1; selp.u32 xx,xx,0,pred; redux.sync.max.u32 xx,xx,0xffffffff; '
+               f'mad.lo.u32 sp,warp,4,sm; setp.eq.u32 pred,lane,0; @pred st.shared.u32 [sp+{SCR4}],xx;\n    META_END:\n')
+        fast0_code = q0 + '\n' + m0 + '    cp.async.wait_group 0; fence.proxy.async.shared::cta;\n'
+        fast0_post = (f'    setp.ne.u32 pred,tid,0; @pred bra F0_DONE; ld.shared.v4.u32 {{xx,yy,zz,ev}},[sm+{SCR4}]; max.u32 xx,xx,yy; max.u32 zz,zz,ev; max.u32 xx,xx,zz; '
+                      f'max.u32 xx,xx,1; add.u32 xx,xx,15; shr.u32 xx,xx,4; shl.b32 xx,xx,1; @FIXNT@ st.shared.u32 [sm+{NTILE}],xx; add.u32 br,sm,{NB}; mbarrier.arrive.shared::cta.b64 _,[br]; F0_DONE:\n')
+    else:
+        fast0_code = fast0_post = ''
+    pro = pro.replace('{fast0_code}', fast0_code).replace('{fast0_post}', fast0_post)
+    # row-loop helper: wait QREADY[c_k&1] parity (c_k>>1)&1, then c_n = ntile, c_moff = meta offset.
+    def row_start(lbl, k='c_k'):
+        return (f'and.b32 c_b,{k},1; shr.u32 phase,{k},1; and.b32 phase,phase,1; mad.lo.u32 br,c_b,8,sm; add.u32 br,br,{NB}; '
+                f'W_{lbl}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_{lbl}; '
+                f'mad.lo.u32 sp,c_b,4,sm; ld.shared.u32 c_n,[sp+{NTILE}]; mul.lo.u32 c_moff,c_b,{MBD};\n')
+
+    # ---------------- prefetch (warps 14-15) ----------------
+    qload = _between(s, '    QLOAD:', '    cp.async.commit_group; Q_SKIP:')
+    qload = qload.replace('QLOAD:', 'PFQ:').replace('bra QLOAD;', 'bra PFQ;')
+    qload = qload.replace('mov.u32 row,bi; min.u32 row,row,@LASTROW@;', 'mad.lo.u32 row,c_k,c_rstride,c_rbase;')
+    qload = qload.replace('add.u32 sp,sp,sm;', 'add.u32 sp,sp,sm; add.u32 sp,sp,c_qoff;')
+    qload = qload.replace('add.u32 idx,idx,256;', 'add.u32 idx,idx,64;')
+    assert qload.count('c_qoff') == 1 and 'add.u32 idx,idx,64;' in qload
+    meta = _between(s, '    mov.u32 row,bi; min.u32 row,row,@LASTROW@; mul.wide.u32 gp,row,4;', '    META_END:')
+    meta = meta.replace('mov.u32 row,bi; min.u32 row,row,@LASTROW@;', 'mad.lo.u32 row,c_k,c_rstride,c_rbase;')
+    meta = re.sub(r'\bhead\b', 'c_t', meta)
+    meta = meta.replace('mad.lo.u32 sp,tid,4,sm; add.u32 sp,sp,172160;', 'mad.lo.u32 sp,c_t,4,sm; add.u32 sp,sp,172160; add.u32 sp,sp,c_moff;')
+    assert 'c_moff' in meta
+    def drain(sfx):
+        # warps 14-15 copy row c_t's staged BF16 output (swizzled 16 B units) to global, coalesced.
+        return f'''    and.b32 phase,c_t,1; add.u32 br,sm,{NB + 32}; W_ST{sfx}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_ST{sfx};
+    and.b32 xx,c_t,1; mul.lo.u32 c_qoff,xx,{QB1}; add.u32 c_qoff,c_qoff,sm; add.u32 c_m,sm,{EXTRA - 32768};
+    mad.lo.u32 row,c_t,c_rstride,c_rbase; mul.lo.u32 idx,row,@H@; mul.wide.u32 gp,idx,384; add.u64 gp,gp,optr; sub.u32 xx,tid,448;
+    DR{sfx}: shr.u32 yy,xx,3; and.b32 yy,yy,7; xor.b32 yy,xx,yy; setp.lt.u32 cpred,yy,2048; selp.u32 zz,c_qoff,c_m,cpred; mad.lo.u32 zz,yy,16,zz;
+    ld.shared.v4.b32 {{pk0,pk1,pk2,pk3}},[zz]; mul.wide.u32 dsA,xx,16; add.u64 dsA,dsA,gp; st.global.v4.b32 [dsA],{{pk0,pk1,pk2,pk3}};
+    add.u32 xx,xx,64; setp.lt.u32 pred,xx,@VECN@; @pred bra DR{sfx};
+    bar.sync 2,64; setp.eq.u32 pred,tid,448; add.u32 br,sm,{NB + 40}; @pred mbarrier.arrive.shared::cta.b64 _,[br];
+'''
+    if staged:
+        pfwait = f'''    sub.u32 c_t,c_k,2;
+{drain('A')}'''
+        pftail = f'''    PF_TAIL: setp.lt.u32 pred,c_nrows,2; selp.u32 c_t,0,c_nrows,pred; @!pred sub.u32 c_t,c_t,2;
+    PF_TL: setp.ge.u32 pred,c_t,c_nrows; @pred bra END;
+{drain('B')}    add.u32 c_t,c_t,1; bra PF_TL;
+'''
+        pfexit = 'PF_TAIL'
+    else:
+        pfwait = f'''    sub.u32 xx,c_k,2; and.b32 phase,xx,1; add.u32 br,sm,{NB + 16}; W_PFO: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_PFO;
+'''
+        pftail = ''
+        pfexit = 'END'
+    pf = f'''    PREFETCH: mov.u32 c_k,@K0@; mov.u32 c_m,0;
+    PF_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra {pfexit};
+    setp.lt.u32 pred,c_k,2; @pred bra PF_GO;
+{pfwait}    PF_GO: and.b32 c_b,c_k,1; mul.lo.u32 c_qoff,c_b,{QB1}; mul.lo.u32 c_moff,c_b,{MBD};
+    sub.u32 idx,tid,448;
+{qload}    cp.async.commit_group;
+    mov.u32 c_m,0; sub.u32 c_t,tid,448;
+    PF_META:
+{meta}    setp.gt.s32 pred,valid,0; add.u32 xx,c_t,1; selp.u32 xx,xx,0,pred; max.u32 c_m,c_m,xx;
+    add.u32 c_t,c_t,64; setp.lt.u32 pred,c_t,128; @pred bra PF_META;
+    redux.sync.max.u32 c_m,c_m,0xffffffff; and.b32 xx,warp,1; mad.lo.u32 sp,xx,4,sm; setp.eq.u32 pred,lane,0; @pred st.shared.u32 [sp+{SCR}],c_m;
+    cp.async.wait_group 0; fence.proxy.async.shared::cta; bar.sync 2,64;
+    setp.ne.u32 pred,tid,448; @pred bra PF_NEXT;
+    ld.shared.v2.u32 {{xx,yy}},[sm+{SCR}]; max.u32 xx,xx,yy; max.u32 xx,xx,1; add.u32 xx,xx,15; shr.u32 xx,xx,4; shl.b32 xx,xx,1; @FIXNT@
+    mad.lo.u32 sp,c_b,4,sm; st.shared.u32 [sp+{NTILE}],xx;
+    mad.lo.u32 br,c_b,8,sm; add.u32 br,br,{NB}; mbarrier.arrive.shared::cta.b64 _,[br];
+    PF_NEXT: bar.sync 2,64; add.u32 c_k,c_k,1; bra PF_ROW;
+{pftail}'''
+    # The trailing bar.sync 2,64 keeps the SCR scratch from being rewritten before thread 448 reads it.
+
+    # ---------------- gather (warp 13) ----------------
+    prod = _between(s, '        PRODUCE: mov.u32 t,0;', '    MMA: elect.sync')
+    prod = prod.replace('        PRODUCE: mov.u32 t,0;\n', f'        PRODUCE: mov.u32 c_k,0; mov.u32 c_g,0;\n    PROD_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;\n    ' + row_start('PQR') + '    mov.u32 t,0;\n')
+    prod = prod.replace('PROD_LOOP: rem.u32 ks,t,4; setp.lt.u32 pred,t,4; @pred bra PROD_NEW; div.u32 phase,t,4;',
+                        'PROD_LOOP: rem.u32 ks,c_g,4; setp.lt.u32 pred,c_g,4; @pred bra PROD_NEW; div.u32 phase,c_g,4;')
+    prod = prod.replace('add.u32 sp,sp,172160; ld.shared.u32 phys,[sp];', 'add.u32 sp,sp,172160; add.u32 sp,sp,c_moff; ld.shared.u32 phys,[sp];')
+    prod = prod.replace('add.u32 t,t,1; setp.lt.u32 pred,t,@NT@; @pred bra PROD_LOOP; bra END;',
+                        'add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra PROD_LOOP; add.u32 c_k,c_k,1; bra PROD_ROW;')
+    assert prod.count('c_g') >= 4 and 'c_moff' in prod and 'c_n;' in prod
+
+    # ---------------- MMA (warp 12) ----------------
+    pvb = _between(s, '        add.u32 br,side,8; W_P: bar.sync br,416;', '    MMA_Q:')
+    pvb = pvb.replace('setp.ge.u32 pred,t,1;', 'setp.ge.u32 pred,c_tp,1;')
+    assert 'c_tp' in pvb
+
+    def pv(sfx):
+        b = pvb.replace('W_P:', f'W_P{sfx}:').replace('RESET_DONE', f'RESET_DONE{sfx}')
+        return (f'''    setp.ne.u32 pred,c_tp,0; @pred bra PV_GO{sfx};
+    and.b32 xx,c_kp,1; mad.lo.u32 sp,xx,4,sm; ld.shared.u32 c_np,[sp+{NTILE}];
+    setp.eq.u32 pred,c_kp,0; @pred bra PV_GO{sfx};
+    sub.u32 xx,c_kp,1; and.b32 phase,xx,1; add.u32 br,sm,{NB + 24}; W_OF{sfx}: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_OF{sfx};
+    PV_GO{sfx}: mov.u32 t,c_gp; and.b32 side,t,1;
+{b}    add.u32 c_tp,c_tp,1; add.u32 c_gp,c_gp,1; setp.lt.u32 pred,c_tp,c_np; @pred bra PV_DONE{sfx};
+    add.u32 br,sm,{NB + 16}; @leader tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br]; mov.u32 c_tp,0; add.u32 c_kp,c_kp,1;
+    PV_DONE{sfx}:
+''')
+    qkb = _between(s, '    rem.u32 ks,t,4; div.u32 phase,t,4;', '    MMA_NEXT:')
+    qkb = qkb.replace('mov.u32 ap,0; add.u32 ap,ap,sm;', 'add.u32 ap,c_qoff,sm;')
+    assert 'c_qoff' in qkb
+    mma = f'''    MMA: elect.sync _|leader,0xffffffff; mov.u32 c_kq,0; mov.u32 c_gq,0; mov.u32 c_kp,0; mov.u32 c_tp,0; mov.u32 c_gp,0;
+    MQ_ROW: setp.ge.u32 pred,c_kq,c_nrows; @pred bra MMA_FLUSH;
+    {row_start('MQR', 'c_kq')}    mov.u32 c_nq,c_n; mul.lo.u32 c_qoff,c_b,{QB1}; mov.u32 c_tq,0;
+    MMA_STEP: setp.lt.u32 pred,c_gq,2; @pred bra MMA_QK;
+{pv('A')}    MMA_QK: mov.u32 t,c_gq;
+{qkb}    add.u32 c_gq,c_gq,1; add.u32 c_tq,c_tq,1; setp.lt.u32 pred,c_tq,c_nq; @pred bra MMA_STEP; add.u32 c_kq,c_kq,1; bra MQ_ROW;
+    MMA_FLUSH: setp.ge.u32 pred,c_gp,c_gq; @pred bra END;
+{pv('B')}    bra MMA_FLUSH;
+'''
+
+    # ---------------- softmax (warps 0-7) ----------------
+    soft = _between(s, '    SOFT: setmaxnreg.inc', '    // Publish E8M0 scales')
+    soft = soft.replace('mov.f32 old,0ff149f2ca; mov.u32 t,0;\n',
+                        'mov.u32 c_k,0; mov.u32 c_g,0;\n    SOFT_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;\n    ' + row_start('SR') + '    mov.u32 t,0;\n')
+    soft = soft.replace('SOFT_LOOP: and.b32 side,t,1; shr.u32 phase,t,1;', 'SOFT_LOOP: and.b32 side,c_g,1; shr.u32 phase,c_g,1;')
+    soft = soft.replace('mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,173184;', 'mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,173184; add.u32 sp,sp,c_moff;')
+    soft = soft.replace('add.u32 t,t,1; setp.lt.u32 pred,t,@NT@; @pred bra SOFT_LOOP; bra END;',
+                        'add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP; add.u32 c_k,c_k,1; bra SOFT_ROW;')
+    assert soft.count('c_g') >= 4 and 'c_moff' in soft and 'SOFT_ROW' in soft
+
+    # ---------------- correction (warps 8-11) + epilogue ----------------
+    corr = _between(s, '    CORRECT: mov.f32 old,0fcb800000;', '    mov.u32 side,0;\n    EPI_LOOP:')
+    corr = corr.replace('add.u32 haddr,haddr,tbase; mov.u32 t,0;\n',
+                        'add.u32 haddr,haddr,tbase; mov.u32 c_k,0; mov.u32 c_g,0;\n    CORR_ROW: setp.ge.u32 pred,c_k,c_nrows; @pred bra END;\n    ' + row_start('CR') + '    mov.u32 t,0; mov.f32 old,0fcb800000;\n')
+    corr = corr.replace('CORR_LOOP: and.b32 side,t,1; shr.u32 ev,t,1;', 'CORR_LOOP: and.b32 side,c_g,1; shr.u32 ev,c_g,1;')
+    corr = corr.replace('setp.ne.u32 pred,t,0; @pred bra CONST_DONE;', 'setp.ne.u32 pred,c_g,0; @pred bra CONST_DONE;')
+    corr = corr.replace('and.b32 ks,t,3;', 'and.b32 ks,c_g,3;')
+    corr = corr.replace('add.u32 t,t,1; setp.lt.u32 pred,t,@NT@; @pred bra CORR_LOOP;', 'add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra CORR_LOOP;')
+    assert corr.count('c_g') >= 5
+    ep = [f'''    and.b32 phase,c_k,1; add.u32 br,sm,{NB + 16}; W_EPI: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_EPI; tcgen05.fence::after_thread_sync;
+    add.u32 tmp,haddr,448; tcgen05.ld.sync.aligned.32x32b.x1.b32 {{den}},[tmp]; tcgen05.wait::ld.sync.aligned; max.f32 den,den,0f0da24260; rcp.approx.ftz.f32 nrm,den;
+    @STAGEPRE@
+    add.u32 ocol,haddr,256; mad.lo.u32 row,c_k,c_rstride,c_rbase; mad.lo.u32 idx,row,@H@,head; mul.wide.u32 gp,idx,384; add.u64 gp,gp,optr; setp.lt.u32 cpred,head,@H@;
+''']
+    stagepre = (f'setp.eq.u32 pred,c_k,0; @pred bra DW_OK; sub.u32 xx,c_k,1; and.b32 phase,xx,1; add.u32 br,sm,{NB + 40}; W_DRN: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_DRN; DW_OK: '
+                f'and.b32 xx,c_k,1; mul.lo.u32 c_qoff,xx,{QB1}; add.u32 c_qoff,c_qoff,sm; add.u32 c_m,sm,{EXTRA - 32768};') if staged else ''
+    ep[0] = ep[0].replace('@STAGEPRE@', stagepre)
+    xs = ', '.join(f'x{i}' for i in range(32))
+    if epi == 'stage2':
+        # unit u=head*24+i, i=8j+l: swizzled = head*24+8j + (l ^ ((3*head+j)&7)); units < 2048 live in the dead Q buffer.
+        pre = ''
+        for j in range(3):
+            pre += (f'    mad.lo.u32 xx,head,24,{8*j}; setp.lt.u32 p2,xx,2048; selp.u32 zz,c_qoff,c_m,p2; mad.lo.u32 ea{j},xx,16,zz; '
+                    f'mad.lo.u32 yy,head,3,{j}; and.b32 es{j},yy,7;\n')
+        ep.append(pre)
+        sets = [', '.join(f'x{i}' for i in range(16)), ', '.join(f'x{i}' for i in range(16, 32))]
+        e = f'    tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{sets[0]}}},[ocol]; tcgen05.wait::ld.sync.aligned;\n'
+        for c in range(12):
+            cur, nxt = c % 2, (c + 1) % 2
+            if c < 11:
+                e += f'    add.u32 tmp,ocol,{16 * (c + 1)}; tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{sets[nxt]}}},[tmp];\n'
+            o = 16 * cur
+            e += '    ' + ' '.join(f'mul.f32 x{o+2*i},x{o+2*i},nrm; mul.f32 x{o+2*i+1},x{o+2*i+1},nrm; cvt.rn.bf16x2.f32 pk{i},x{o+2*i+1},x{o+2*i};' for i in range(8)) + '\n'
+            for m in range(2):
+                i = 2 * c + m; j, l = i // 8, i % 8
+                e += f'    xor.b32 yy,es{j},{l}; mad.lo.u32 zz,yy,16,ea{j}; @cpred st.shared.v4.b32 [zz],{{pk{4*m},pk{4*m+1},pk{4*m+2},pk{4*m+3}}};\n'
+            if c < 11:
+                e += '    tcgen05.wait::ld.sync.aligned;\n'
+            if c == 10:
+                e += f'    tcgen05.fence::before_thread_sync; add.u32 br,sm,{NB + 24}; mbarrier.arrive.shared::cta.b64 _,[br];\n'
+        ep.append(e)
+    for c in (range(6) if epi != 'stage2' else []):
+        e = f'    add.u32 tmp,ocol,{32 * c}; tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{xs}}},[tmp]; tcgen05.wait::ld.sync.aligned;\n'
+        if c == 5 and ofree_early:
+            e += f'    tcgen05.fence::before_thread_sync; add.u32 br,sm,{NB + 24}; mbarrier.arrive.shared::cta.b64 _,[br];\n'
+        e += ' '.join(f'mul.f32 x{2*i},x{2*i},nrm; mul.f32 x{2*i+1},x{2*i+1},nrm; cvt.rn.bf16x2.f32 pk{i},x{2*i+1},x{2*i};' for i in range(16)) + '\n'
+        if epi == 'stage':
+            for i in range(4):
+                e += (f'    mad.lo.u32 xx,head,24,{4*c+i}; shr.u32 yy,xx,3; and.b32 yy,yy,7; xor.b32 yy,xx,yy; setp.lt.u32 p2,yy,2048; selp.u32 zz,c_qoff,c_m,p2; mad.lo.u32 zz,yy,16,zz; '
+                      f'@cpred st.shared.v4.b32 [zz],{{pk{4*i},pk{4*i+1},pk{4*i+2},pk{4*i+3}}};\n')
+        elif epi == 'v8':
+            e += f'    @cpred st.global.v8.b32 [gp+{64 * c}],{{pk0,pk1,pk2,pk3,pk4,pk5,pk6,pk7}}; @cpred st.global.v8.b32 [gp+{64 * c + 32}],{{pk8,pk9,pk10,pk11,pk12,pk13,pk14,pk15}};\n'
+        else:
+            e += ''.join(f'    @cpred st.global.v4.b32 [gp+{64 * c + 16 * j}],{{pk{4*j},pk{4*j+1},pk{4*j+2},pk{4*j+3}}};\n' for j in range(4))
+        ep.append(e)
+    if not ofree_early:
+        ep.append(f'    tcgen05.fence::before_thread_sync; add.u32 br,sm,{NB + 24}; mbarrier.arrive.shared::cta.b64 _,[br];\n')
+    if staged:
+        ep.append(f'    add.u32 br,sm,{NB + 32}; mbarrier.arrive.shared::cta.b64 _,[br];\n')
+    ep.append('    add.u32 c_k,c_k,1; bra CORR_ROW;\n')
+    corr += ''.join(ep)
+
+    end = s[s.index('    END: bar.sync 0;'):]
+    pf = pf.replace('@K0@', '1' if fast0 else '0')
+    body = head + pro + pf + prod + mma + soft + corr + end
+    for lbl in ('W_P:', 'W_QK:', 'W_SOFT:', 'W_STAT:', 'W_LOAD:'):
+        assert body.count(lbl) == (2 if lbl == 'W_P:' else 1) or lbl == 'W_P:', lbl
+    return body
+
+
+def rowmap(mode):
+    if mode == 'strided':   # row = bi + k*G
+        return ('mov.u32 c_rbase,bi; mov.u32 c_rstride,%nctaid.x; setp.ge.u32 pred,bi,@ROWS@; '
+                'sub.u32 xx,@ROWS@,bi; add.u32 xx,xx,c_rstride; sub.u32 xx,xx,1; div.u32 c_nrows,xx,c_rstride; @pred mov.u32 c_nrows,0;')
+    if mode == 'contig':    # row = bi*PER + k, PER = ceil(R/G)
+        return ('mov.u32 c_rstride,1; mov.u32 yy,%nctaid.x; add.u32 xx,@ROWS@,yy; sub.u32 xx,xx,1; div.u32 xx,xx,yy; mul.lo.u32 c_rbase,bi,xx; '
+                'setp.ge.u32 pred,c_rbase,@ROWS@; sub.u32 yy,@ROWS@,c_rbase; min.u32 c_nrows,xx,yy; @pred mov.u32 c_nrows,0;')
+    raise ValueError(mode)
+
+
+KERNEL_PATCH = {
+    "grid=(self.cfg.rows,1,1)": "grid=(grid_of(self.cfg),1,1)",
+    "from .ptxbody import Cfg,generate": "from .ptxbody import Cfg,generate,grid_of",
+}
+
+PTXBODY = '''"""Route A cross-row persistent variant. See crossrow.py in routes/a_crossrow."""
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+import re,struct
+
+def fl(x):return '0f'+struct.pack('>f',x).hex()
+@dataclass(frozen=True)
+class Cfg:
+    rows:int;heads:int;pages:int;width:int
+    bn:int=128;stages:int=4;singleton:int=1;fast:int=5791;emu:int=16;smem:int=@SMEM@
+
+SMS=148
+def grid_of(c):return max(1,min(c.rows,@GRIDMUL@*SMS))
+
+def use_chunk(c):
+    return c.pages <= 128 or c.rows+2048 >= c.pages*16
+
+@lru_cache(1)
+def _template():return (Path(__file__).parent/'cross.ptx.in').read_text()
+ROWMAP=@ROWMAPSRC@
+
+def generate(c):
+    assert c.rows>=1 and c.heads in (16,128) and c.pages>=1 and 1<=c.width<=128
+    n=2*((c.width+15)//16)
+    params=dict(VECN=c.heads*24,ROWS=c.rows,LASTROW=c.rows-1,WIDTH=c.width,PAGES=c.pages,H=c.heads,NT=n,FIXNT='' if use_chunk(c) else f'mov.u32 xx,{n};',HALFSTAT=180224)
+    s=_template().replace('@ROWMAP@',ROWMAP)
+    return re.sub(r'@([A-Z]+)@',lambda m:str(params[m[1]]),s)
+'''
+
+
+def make(name, mode='strided', gridmul=1, fallback=False, **kw):
+    import shutil
+    d = X / 'routes/a_crossrow/variants' / name
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    for f in ('LICENSE.FA4', '__init__.py', 'kernel.py'):
+        shutil.copy(BASE / f, d / f)
+    k = (d / 'kernel.py').read_text()
+    for a, b in KERNEL_PATCH.items():
+        assert a in k
+        k = k.replace(a, b)
+    k = k.replace("if trace:\n        from .tile_trace import TileTraced\n        cls=TileTraced", "if trace:raise NotImplementedError('trace')")
+    if fallback:
+        # One row per CTA gives the persistent loop nothing to overlap: R <= #SM uses the base kernel verbatim.
+        shutil.copytree(BASE, d / 'base1', ignore=shutil.ignore_patterns('evidence', '__pycache__', 'READY', 'SHA256SUMS', 'LICENSE.FA4', 'README.md', 'ruff.toml', 'compile_sm.py'))
+        a = '    import torch\n    q,kv,blocks,table,req,pos,out=args;r,h,d=q.shape\n'
+        assert a in k
+        k = k.replace(a, a + '    if r<=SMS:\n        from .base1 import make_launch as base_launch\n        return base_launch(args,page,trace=trace)\n', 1)
+        k = k.replace('from .ptxbody import Cfg,generate,grid_of', 'from .ptxbody import Cfg,generate,grid_of,SMS')
+    (d / 'kernel.py').write_text(k)
+    (d / 'cross.ptx.in').write_text(build(**kw))
+    src = PTXBODY.replace('@SMEM@', str(SMEM)).replace('@GRIDMUL@', str(gridmul)).replace('@ROWMAPSRC@', repr(rowmap(mode)))
+    (d / 'ptxbody.py').write_text(src)
+    return d
+
+
+if __name__ == '__main__':
+    import sys
+    make(sys.argv[1] if len(sys.argv) > 1 else 'cross_v0')

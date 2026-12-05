@@ -6,7 +6,7 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
-from .ptxbody import Cfg,generate
+from .ptxbody import Cfg,generate,grid_of,SMS
 
 @dsl_user_op
 def _body(args,buf,c,*,loc=None,ip=None):
@@ -18,7 +18,7 @@ class FA4:
     def __init__(self,cfg):self.cfg=cfg
     @cute.jit
     def __call__(self,q:cute.Pointer,desc:cute.Pointer,blocks:cute.Pointer,table:cute.Pointer,req:cute.Pointer,pos:cute.Pointer,out:cute.Pointer,stream:cuda.CUstream):
-        self.kernel(q,desc,blocks,table,req,pos,out).launch(grid=(self.cfg.rows,1,1),block=(512,1,1),min_blocks_per_mp=1,smem=self.cfg.smem,stream=stream)
+        self.kernel(q,desc,blocks,table,req,pos,out).launch(grid=(grid_of(self.cfg),1,1),block=(512,1,1),min_blocks_per_mp=1,smem=self.cfg.smem,stream=stream)
     @cute.kernel
     def kernel(self,q:cute.Pointer,desc:cute.Pointer,blocks:cute.Pointer,table:cute.Pointer,req:cute.Pointer,pos:cute.Pointer,out:cute.Pointer):
         buf=cute.arch.get_dyn_smem(cutlass.Uint8,alignment=1024)
@@ -43,6 +43,9 @@ def make_launch(args,page=16,*,trace=False):
     """
     import torch
     q,kv,blocks,table,req,pos,out=args;r,h,d=q.shape
+    if r<=SMS:
+        from .base1 import make_launch as base_launch
+        return base_launch(args,page,trace=trace)
     if not all(t.is_cuda and t.device==q.device and t.is_contiguous() for t in args):raise ValueError('Expected contiguous tensors on one GPU')
     if page!=16 or d!=256 or h not in (16,128) or out.shape!=(r,h,192) or tuple(kv.shape[1:])!=(256,) or kv.shape[0]%16:raise ValueError('Unsupported MSA2 dimensions')
     if q.dtype!=torch.float8_e4m3fn or kv.dtype!=q.dtype or out.dtype!=torch.bfloat16 or any(x.dtype!=torch.int32 for x in (blocks,table,req,pos)):raise ValueError('Expected E4M3 Q/KV, INT32 metadata and BF16 output')
@@ -50,9 +53,7 @@ def make_launch(args,page=16,*,trace=False):
     c=Cfg(r,h,table.shape[1],blocks.shape[1]);desc=_descriptor(kv)
     ptrs=[make_ptr(cutlass.Uint8,x.data_ptr(),cute.AddressSpace.gmem,assumed_align=4) for x in (q,desc,blocks,table,req,pos,out)]
     cls=FA4
-    if trace:
-        from .tile_trace import TileTraced
-        cls=TileTraced
+    if trace:raise NotImplementedError('trace')
     stream=lambda:cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     kernel=cute.compile(cls(c),*ptrs,stream())
     def launch():
