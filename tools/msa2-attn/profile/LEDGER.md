@@ -1,5 +1,7 @@
 # What costs time in prefill on B200?
 
+These are the original measurements from `e9c4aa9c`. Reproduce them from that revision. The updated kernel and signed cold ladder are described in [the continuation report](../../../FINAL.md).
+
 At 2,048 new rows after a 131,072-token prefix, the winning H16 kernel takes **144 µs**, about **1.78× the measured 80.63 µs cold gather envelope**. Its largest addition after the real page-gather stage is the score-to-probability path. The H128 FA4 winner takes **292 µs**; exponentiation and QK are the largest exposed compute costs. All CUPTI times below exclude the 256 MiB read displacement executed before every logical call. These are synthetic selections on B200, not a framework or B300 measurement.
 
 ## Floor, before interpreting a gap

@@ -1,5 +1,7 @@
 # M4 attention / prefill handoff
 
+This handoff records the baseline at `e9c4aa9c`. The subsequent H16 optimization and H128 registrations are recorded in [FINAL.md](FINAL.md).
+
 **Outcome:** `m4-attn` adds the profiled `sparse_shared_kv_mqa_attention` kind and its atomic `Op<SparseSharedKvMqaAttentionKernel>`. For the actual trace-shaped prefill range on B200, use the warp-specialized Gluon `sm100_paged_umma` at H16 (TP8) and the elected CuTe `fa4_paged_prefill` at H128 (DP8). Keep the other measured backends as candidates for small/off-grid calls. There is no measurement of the actual model, no alignment claim, and **no B300 measurement or allocation**.
 
 ## Frozen implementations and integration

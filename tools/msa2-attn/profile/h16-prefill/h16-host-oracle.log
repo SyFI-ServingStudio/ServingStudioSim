@@ -1,0 +1,14 @@
+sm100_paged_umma signed common logit offset 147456 passed
+sm100_paged_umma signed common logit offset -147456 passed
+sm100_paged_umma default cuBLAS extreme-fixture error 14.4794%
+sm100_paged_umma signed common logit offset 802816 passed
+sm100_paged_umma default cuBLAS extreme-fixture error 14.4794%
+sm100_paged_umma signed common logit offset -802816 passed
+sm100_paged_umma constant maximum E4M3 input passed
+sm100_paged_umma H16 context=1 all rows and heads passed
+sm100_paged_umma H16 context=33 all rows and heads passed
+sm100_paged_umma H16 context=129 all rows and heads passed
+sm100_paged_umma H16 context=257 all rows and heads passed
+sm100_paged_umma H16 context=2049 all rows and heads passed
+sm100_paged_umma H16 context=16385 all rows and heads passed
+sm100_paged_umma H16 context=133120 all rows and heads passed

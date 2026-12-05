@@ -1,7 +1,7 @@
 metric,unit,value
-dram__bytes_read.sum,byte,43599360
-dram__bytes_write.sum,byte,226048
-lts__t_bytes.sum,byte,1147150144
-sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,%,12.06
+dram__bytes_read.sum,byte,43615744
+dram__bytes_write.sum,byte,579584
+lts__t_bytes.sum,byte,1146705024
+sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,%,12.40
 launch__registers_per_thread,register/thread,120
 launch__waves_per_multiprocessor,,6.92

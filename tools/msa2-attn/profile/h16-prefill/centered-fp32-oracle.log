@@ -1,0 +1,2 @@
+CPU centered FP32 versus GPU centered FP64, relative head maximum 2.035884426732082e-05
+CPU centered FP32 versus host default FP32 0.14522813260555267

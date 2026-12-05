@@ -93,6 +93,10 @@ def check(backend, require_native_extreme=False):
             ids[5].fill_(-1)
             ids[5, -2:] = torch.tensor([0, 1], device=q.device)
             pos[5] = 18
+            # A positive page ID can still identify a wholly future tile.
+            ids[7].fill_(-1)
+            ids[7, 0] = 1
+            pos[7] = 0
             q[6:].copy_((q[6:].float() * 16).to(q.dtype))
         expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
         launch = build(args, 16)
