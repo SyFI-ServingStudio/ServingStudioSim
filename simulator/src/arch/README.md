@@ -173,6 +173,16 @@ schema; no second hand-maintained config union belongs here.
 - PD:
   - Llama3 TP prefill → Llama3 TP decode
   - Llama3 TP prefill → Llama3 DP-attention/TP-FFN decode
+  - MiniMax-M4 `minimax_m4_cp_prefill_ep_moe` → `minimax_m4_owner_attn_ep_moe_dspark`
+    with `draft_tokens: 0`. The prefill pool spans eight ranks. Its `tp_size`
+    selects the Q/O projection group width (1, 2, 4 or 8). Each request's
+    contiguous row segments run full-head attention on the eight ranks. Main
+    and compressed index KV are replicated before the indexer searches the
+    new chunk. A nonempty resident prefix is broadcast once per request. On
+    handoff, one decode rank receives the context over its profiled or modeled
+    inter-node link. The example preset sets `short_append_max_tokens` to
+    1024, so a request with at most 1024 uncached input rows prefills on D.
+    See [the two-pool preset](../../../presets/minimax_m4/minimax_m4_b300_cp_prefill_owner_pd.yaml).
 - AFD:
   - Qwen3 BF16 attention + `qwen3_ffn_moe`
   - Qwen3 FP8 attention + `qwen3_fp8_ffn_moe`
