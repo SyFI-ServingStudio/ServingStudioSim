@@ -45,7 +45,7 @@ NAMES = {
     "W_SCORE": "Wait for score bank",
     "W_SCORE_BANK": "Wait for score bank",
     "W_O_FREE": "Wait for output bank",
-    "W_P_BANK": "Wait for preceding PV before state reuse",
+    "W_P_BANK": "Wait for PV before state reuse",
 }
 
 
