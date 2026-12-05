@@ -121,7 +121,12 @@ def make_launch(args, page, *, splits=None):
     if not 1 <= width <= 128:
         raise ValueError("expected 1..128 selected pages")
     if splits is None:
-        if h == 128:
+        small_h128 = h == 128 and r <= 18
+        if small_h128:
+            from .sparse_shared_kv_small.h128_parallel_split.kernel import make_launch as native
+        elif h == 16 and r <= torch.cuda.get_device_properties(q.device).multi_processor_count:
+            from .sparse_shared_kv_small.h16_small_verify.kernel import make_launch as native
+        elif h == 128:
             from .sparse_shared_kv_cute_stream import make_launch as native
         elif r >= 32 and width >= 64:
             from .sparse_shared_kv_cute_batched import make_launch as native
@@ -133,7 +138,7 @@ def make_launch(args, page, *, splits=None):
             t if t.is_contiguous() else torch.empty_like(t, memory_format=torch.contiguous_format)
             for t in args
         )
-        if h == 128 and width < 128:
+        if h == 128 and not small_h128 and width < 128:
             selected = torch.full((r, 128), -1, device=b.device, dtype=b.dtype)
             prepared = (*prepared[:2], selected, *prepared[3:])
         launch = native(prepared, page)

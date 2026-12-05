@@ -1,0 +1,5 @@
+READY，供 decode 登记方校验并登记。
+SHA256(SHA256SUMS) = a9294fcd50e507e6c725003db9808c768d9bb58aa5ea6a732b6ae873a95e0ae2
+SHA256(kernel.py) = 57e091e49289cc23af3856277b2f33acb1d1262b631d1ab3fa75c5baa2e03cdf
+TP8/H16，在 1 与 2 请求时使用单次启动的 warp MMA 和 DSMEM 归并。1 请求每个 CTA 处理 256 个 token，2 请求处理 128 个。中等批量转为 CuTe TMA 环，Q 的加载与页表读取重叠。若两倍查询行数不超过 SM 数，每行由同一 cluster 的两个 CTA 协作；其余每行一个 CTA。在 B200 的十个工作点里，5 请求走双 CTA，9/10 请求走单 CTA。warp 内核按 split 最大值居中。CuTe 环直接将指数截到可表示的正 E4M3 范围，以同一组已编码的权重计算分子和分母。
+实测表 table.csv；发布验证 qualification.jsonl；报告项 diagnostics.jsonl。

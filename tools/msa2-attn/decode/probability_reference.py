@@ -124,6 +124,19 @@ def probability_model(name, build, args):
         plan = Schedule(tile, splits, threshold=4.0, head_group=group)
         if compensated:
             plan = replace(plan, fixed=True, shift=-1.0, encoding="gluon-pair")
+    elif name == "cute_paged_decode" and rows <= 18:
+        if heads == 128:
+            splits = 16 if rows <= 9 else 8
+        else:
+            splits = 8 if rows <= 9 else 16
+        # Every split covers the same number of virtual padded page slots.
+        plan = Schedule(tile=2048 // splits, splits=splits, shift=8.0)
+    elif name == "cute_paged_decode" and heads == 16 and rows <= sms:
+        def ring_reference(score, value, valid, row):
+            encoded = score.clamp(max=55.0).exp().clamp(2**-9, 448).to(torch.float8_e4m3fn).float()
+            return (encoded @ value) / encoded.sum(-1, keepdim=True)
+
+        return ring_reference
     elif name == "cute_paged_decode" and heads == 16:
         if rows >= 32 and width >= 64:
             plan = Schedule(threshold=4.0, shift=3.0)
