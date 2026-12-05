@@ -1,4 +1,4 @@
-"""Warp-specialized swapAB prefill. One TMA producer, one MMA issuer and
+"""Warp-specialized swapAB prefill. Two page-loading warps, one MMA issuer and
 one softmax/correction warpgroup. QK of tile n+1 overlaps softmax/PV of n;
 P is the right-hand operand of VᵀPᵀ and must reside in SMEM on SM100.
 """
@@ -41,7 +41,13 @@ def _load(
     free,
     perpage: gl.constexpr,
     lookup: gl.constexpr = 0,
+    producer: gl.constexpr = 0,
+    producers: gl.constexpr = 1,
 ):
+    if not perpage and producer != 0:
+        return
+    page_begin: gl.constexpr = producer * (B // P) // producers
+    page_end: gl.constexpr = (producer + 1) * (B // P) // producers
     width: gl.constexpr = desc.block_type.shape[-1]
     row = gl.program_id(0)
     req = gl.load(req_ptr + row)
@@ -59,7 +65,7 @@ def _load(
         pl.enter_scope("load: remap and TMA")
         bar = ready.index(s)
         sm = ks.index(s)
-        mbarrier.expect(bar, B * 256)
+        mbarrier.expect(bar, (page_end - page_begin) * P * 256 if perpage else B * 256)
         if perpage:
             if lookup:
                 lane = gl.arange(0, B // P, layout=gl.constexpr(idxlayout))
@@ -70,7 +76,7 @@ def _load(
                 else:
                     logical = gl.load(blocks + row * K + cols, cols < K, other=-1)
                     phys = gl.load(table + req * C + logical, logical >= 0, other=-1)
-            for b in gl.static_range(B // P):
+            for b in gl.static_range(page_begin, page_end):
                 if lookup:
                     page = gl.sum(gl.where(lane == b, phys, 0), 0)
                 else:
@@ -190,6 +196,30 @@ def _scale_output(values, alpha):
 
 
 @gluon.jit
+def _fma2(a, b, c):
+    return gl.inline_asm_elementwise(
+        asm="{ .reg .b64 a,b,c,o; mov.b64 a,{$2,$3}; mov.b64 b,{$4,$5}; mov.b64 c,{$6,$7}; fma.rn.f32x2 o,a,b,c; mov.b64 {$0,$1},o; }",
+        constraints="=f,=f,f,f,f,f,f,f",
+        args=[a, b, c],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@gluon.jit
+def _rescale_accumulator(accumulator, alpha, H: gl.constexpr):
+    # The two PV panels occupy adjacent head-column ranges in TMEM.
+    reg_layout: gl.constexpr = get_tmem_reg_layout(
+        gl.float32, (128, 2 * H), TensorMemoryLayout((128, 2 * H), 1), 4, instr_variant="32x32b"
+    )
+    head_layout: gl.constexpr = SliceLayout(0, reg_layout)
+    head_index = gl.arange(0, 2 * H, layout=gl.constexpr(head_layout)) % H
+    full_alpha = gl.gather(gl.convert_layout(alpha, gl.constexpr(head_layout)), head_index, axis=0)
+    accumulator.store(_scale_output(accumulator.load(reg_layout), full_alpha[None, :]))
+
+
+@gluon.jit
 def _soft(
     blocks,
     pos_ptr,
@@ -205,6 +235,7 @@ def _soft(
     score_ready,
     p_ready,
     free,
+    oc,
     stages: gl.constexpr,
     SOFT: gl.constexpr = 0,
 ):
@@ -213,7 +244,7 @@ def _soft(
     if SOFT == 0:
         soft: gl.constexpr = BlockedLayout([2, 1], [8, 4], [4, 1], [0, 1])
     elif SOFT == 1:
-        soft: gl.constexpr = BlockedLayout([4, 1], [8, 4], [1, 4], [0, 1])
+        soft: gl.constexpr = BlockedLayout([8, 1], [8, 4], [1, 4], [0, 1])
     elif SOFT == 2:
         soft: gl.constexpr = BlockedLayout([4, 1], [32, 1], [1, 4], [0, 1])
     elif SOFT == 3:
@@ -227,9 +258,6 @@ def _soft(
         TensorMemoryLayout((B, H), 1),
         num_warps=4,
         instr_variant="16x64b" if H == 16 and B == 128 else "32x32b",
-    )
-    ra: gl.constexpr = get_tmem_reg_layout(
-        gl.float32, (64, H), TensorMemoryLayout((64, H), 1), num_warps=4, instr_variant="16x64b"
     )
     rb: gl.constexpr = get_tmem_reg_layout(
         gl.float32, (128, H), TensorMemoryLayout((128, H), 1), num_warps=4, instr_variant="16x64b"
@@ -261,47 +289,39 @@ def _soft(
             valid = (b >= 0) & (b * P + j % P <= pos)
             scores = gl.where(valid[:, None], scores, -float("inf"))
         tile_max = gl.max(scores, 0)
-        # Eight binary exponent steps of headroom fit in E4M3 (256 < 448).
-        rescale = tile_max > m + 88.722839111673
-        update_output = gl.max(rescale.to(gl.int32), 0) != 0
-        new_max = gl.where(rescale, tile_max, m)
+        # Both PV and the denominator use the same power-of-two P scale.
+        new_max = gl.maximum(m, tile_max)
         log2_scale: gl.constexpr = 1.4426950408889634 / 16.0
         alpha = gl.exp2((m - new_max) * log2_scale)
         m = new_max
-        bias = m * -log2_scale
-        p = gl.exp2(gl.fma(scores, log2_scale, bias[None, :]))
+        bias = gl.fma(m, -log2_scale, 5.0)
+        p = gl.exp2(_fma2(scores, log2_scale, bias[None, :]))
 
         ps.index(i % 2).store(p.to(gl.float8e4nv))
         fence_async_shared()
         pl.exit_scope("softmax: scores to P")
         pl.enter_scope("softmax: correct O")
-        if i > 0 and update_output:
+        if i > 0:
             # Completing PV both releases the K stage and makes O readable.
             mbarrier.wait(free.index((i - 1) % stages), ((i - 1) // stages) & 1)
-            oa.store(
-                _scale_output(
-                    oa.load(ra), gl.convert_layout(alpha, gl.constexpr(SliceLayout(0, ra)))[None, :]
-                )
-            )
-            ob.store(
-                _scale_output(
-                    ob.load(rb), gl.convert_layout(alpha, gl.constexpr(SliceLayout(0, rb)))[None, :]
-                )
-            )
+            _rescale_accumulator(oc, alpha, H)
         mbarrier.arrive(p_ready.index(i % 2), count=1)
         pl.exit_scope("softmax: correct O")
-        partial_den = partial_den * alpha[None, :] + p
+        partial_den = _fma2(partial_den, alpha[None, :], p)
     mbarrier.wait(free.index((n - 1) % stages), ((n - 1) // stages) & 1)
     den = gl.sum(partial_den, 0)
     pl.enter_scope("epilogue: normalize and store")
     inv_den = 1.0 / gl.maximum(den, 1e-30)
+    ra: gl.constexpr = get_tmem_reg_layout(
+        gl.float32, (64, H), TensorMemoryLayout((64, H), 1), 4, instr_variant="16x64b"
+    )
     a = oa.load(ra) * gl.convert_layout(inv_den, gl.constexpr(SliceLayout(0, ra)))[None, :]
     b = ob.load(rb) * gl.convert_layout(inv_den, gl.constexpr(SliceLayout(0, rb)))[None, :]
     a = gl.convert_layout(gl.permute(a, (1, 0)), g)
     b = gl.convert_layout(gl.permute(b, (1, 0)), g)
     h = gl.arange(0, H, layout=gl.constexpr(SliceLayout(1, g)))
-    da = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, g)))
     db = gl.arange(0, 128, layout=gl.constexpr(SliceLayout(0, g)))
+    da = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, g)))
     gl.store(out + (row * H + h[:, None]) * 192 + da[None, :], a)
     gl.store(out + (row * H + h[:, None]) * 192 + 64 + db[None, :], b)
     pl.exit_scope("epilogue: normalize and store")
@@ -339,22 +359,27 @@ def _pipeline(
         gl.float8e4nv, [2, B, H], NVMMASharedLayout(64, 8, transposed=True)
     )
     ss = allocate_tensor_memory(gl.float32, [2, B, H], TensorMemoryLayout((B, H), 1))
-    oa = allocate_tensor_memory(gl.float32, [64, H], TensorMemoryLayout((64, H), 1))
-    ob = allocate_tensor_memory(gl.float32, [128, H], TensorMemoryLayout((128, H), 1))
+    oc = allocate_tensor_memory(gl.float32, [128, 2 * H], TensorMemoryLayout((128, 2 * H), 1))
+    # The M=64 and M=128 PV instructions write disjoint TMEM columns.
+    # A 128-row view covers both for one packed load, scale and store.
+    small_layout: gl.constexpr = TensorMemoryLayout((64, H), 1)
+    oa = oc._reinterpret(gl.float32, [64, 4 * H], small_layout).slice(0, H)
+    ob = oc.slice(H, H)
     ready = gl.allocate_shared_memory(gl.int64, [ST, 1], mbarrier.MBarrierLayout())
     free = gl.allocate_shared_memory(gl.int64, [ST, 1], mbarrier.MBarrierLayout())
     sr = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
     pr = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
     for i in gl.static_range(ST):
-        mbarrier.init(ready.index(i), count=1)
+        mbarrier.init(ready.index(i), count=2 if PP else 1)
         mbarrier.init(free.index(i), count=1)
     for i in gl.static_range(2):
         mbarrier.init(sr.index(i), count=1)
         mbarrier.init(pr.index(i), count=1)
     gl.warp_specialize(
         [
-            (_soft, (BLOCK, POS, OUT, H, K, P, B, p, ss, oa, ob, sr, pr, free, ST, SOFT)),
-            (_load, (DESC, BLOCK, TAB, REQ, POS, C, K, P, B, ST, k, ready, free, PP, LOOKUP)),
+            (_soft, (BLOCK, POS, OUT, H, K, P, B, p, ss, oa, ob, sr, pr, free, oc, ST, SOFT)),
+            (_load, (DESC, BLOCK, TAB, REQ, POS, C, K, P, B, ST, k, ready, free, PP, LOOKUP, 0, 2)),
+            (_load, (DESC, BLOCK, TAB, REQ, POS, C, K, P, B, ST, k, ready, free, PP, LOOKUP, 1, 2)),
             (
                 _mma,
                 (
@@ -376,8 +401,8 @@ def _pipeline(
                 ),
             ),
         ],
-        [1, 1],
-        [32, 32],
+        [1, 1, 1],
+        [32, 32, 32],
     )
     mbarrier.invalidate(q_ready)
     for i in gl.static_range(ST):

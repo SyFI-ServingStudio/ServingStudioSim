@@ -38,9 +38,12 @@ def quantized_p(score, value, heads):
         if i:
             growth += int((peak > previous_peak).sum())
         previous_peak = torch.maximum(previous_peak, peak)
-        threshold = 8 / math.log2(math.e) if heads == 16 else 5.5
-        anchor = torch.where(peak > anchor + threshold, peak, anchor)
-        shift = 0
+        if heads == 16:
+            anchor = torch.maximum(anchor, peak)
+            shift = 5
+        else:
+            anchor = torch.where(peak > anchor + 5.5, peak, anchor)
+            shift = 0
         exponent = (tile - anchor) * math.log2(math.e) + shift
         if heads == 128:
             lut = torch.arange(tile.shape[-1], device=tile.device) % 4 < 2
@@ -114,6 +117,8 @@ def qualify(args, case):
             "ten_pct": (len(q) + 9) // 10,
         }[case]
         assert growth == changed_rows * q.shape[1] * (15 if case == "rms_growth" else 1)
+    if case == "staggered":
+        assert growth == len(q) * (q.shape[1] // 16) * 15
     return totals
 
 
@@ -151,7 +156,21 @@ def make_cases(rows, context, heads):
         elif case != "normal":
             # Controlled workloads keep physical addresses fixed across cases.
             stripe = torch.arange(tab.shape[1], device=q.device) % 16
-            if case == "rms_growth":
+            if case == "staggered":
+                # Sixteen orthogonal unit-RMS sign vectors. Every warp sees a
+                # fresh head cross the rescale threshold on each later tile.
+                indices = torch.arange(256, device=q.device)
+                words = torch.arange(16, device=q.device)[:, None] & indices[None, :]
+                parity = words ^ (words >> 2)
+                parity = (parity ^ (parity >> 1)) & 1
+                signs = (1 - 2 * parity).to(kv.dtype)
+                q.copy_(
+                    signs.view(torch.uint8)[torch.arange(heads, device=q.device) % 16].view(q.dtype)
+                )
+                kv.view(torch.uint8).view(-1, 16, 256)[tab[0].long()] = signs.view(torch.uint8)[
+                    stripe, None, :
+                ]
+            elif case == "rms_growth":
                 q.fill_(1)
                 channel = torch.arange(256, device=q.device)
                 vals = torch.where(channel[None, :] < 17 * stripe[:, None], 1.0, -1.0)
@@ -211,6 +230,9 @@ def main():
     p.add_argument("heads", type=int, choices=[16, 128])
     p.add_argument("out", type=Path)
     p.add_argument("--module", help="Alternate FA4 package for independent comparison")
+    p.add_argument(
+        "--cases", nargs="+", choices=(*CASES, "staggered"), default=(*CASES, "staggered")
+    )
     p.add_argument("--limit", type=int)
     p.add_argument("--repeats", type=int, default=7)
     opts = p.parse_args()
@@ -224,7 +246,7 @@ def main():
         )
     else:
         from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch as build
-    cases = CASES
+    cases = opts.cases
     failures = []
     with opts.out.open("w", newline="") as f:
         writer = None

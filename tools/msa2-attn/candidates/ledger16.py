@@ -25,7 +25,7 @@ from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared,
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from profiling.runners.attention.sparse_shared_kv_layout import get_tmem_reg_layout
-from profiling.runners.attention.sparse_shared_kv_pipeline import _scale_output
+from profiling.runners.attention.sparse_shared_kv_pipeline import _fma2, _rescale_accumulator
 
 
 @gluon.jit
@@ -47,7 +47,12 @@ def _load(
     lookup: gl.constexpr,
     rung: gl.constexpr,
     witness,
+    producer: gl.constexpr,
 ):
+    if not perpage and producer != 0:
+        return
+    page_begin: gl.constexpr = producer * (B // P) // 2
+    page_end: gl.constexpr = (producer + 1) * (B // P) // 2
     width: gl.constexpr = desc.block_type.shape[-1]
     row = gl.program_id(0)
     req = gl.load(req_ptr + row)
@@ -56,7 +61,7 @@ def _load(
         ai = gl.arange(0, triton.next_power_of_2(K), layout=gl.constexpr(idxlayout))
         all_b = gl.load(blocks + row * K + ai, ai < K, other=-1)
         all_p = gl.load(table + req * C + all_b, all_b >= 0, other=-1)
-    if rung == -1:
+    if rung == -1 and producer == 0:
         gl.store(witness + row * 16 * 192 + 32, gl.sum(all_p, 0))
     for i in range(triton.cdiv(K * P, B)):
         s = i % stages
@@ -70,7 +75,7 @@ def _load(
         if rung < 0:
             mbarrier.arrive(bar, count=1)
         else:
-            mbarrier.expect(bar, B * 256)
+            mbarrier.expect(bar, (page_end - page_begin) * P * 256 if perpage else B * 256)
             if perpage:
                 if lookup:
                     lane = gl.arange(0, B // P, layout=gl.constexpr(idxlayout))
@@ -83,7 +88,7 @@ def _load(
                     else:
                         logical = gl.load(blocks + row * K + cols, cols < K, other=-1)
                         phys = gl.load(table + req * C + logical, logical >= 0, other=-1)
-                for b in gl.static_range(B // P):
+                for b in gl.static_range(page_begin, page_end):
                     if lookup:
                         page = gl.sum(gl.where(lane == b, phys, 0), 0)
                     else:
@@ -193,6 +198,7 @@ def _soft(
     score_ready,
     p_ready,
     free,
+    oc,
     stages: gl.constexpr,
     SPEC: gl.constexpr,
     SOFT: gl.constexpr,
@@ -205,7 +211,7 @@ def _soft(
     if SOFT == 0:
         soft: gl.constexpr = BlockedLayout([2, 1], [8, 4], [4, 1], [0, 1])
     elif SOFT == 1:
-        soft: gl.constexpr = BlockedLayout([4, 1], [8, 4], [1, 4], [0, 1])
+        soft: gl.constexpr = BlockedLayout([8, 1], [8, 4], [1, 4], [0, 1])
     elif SOFT == 2:
         soft: gl.constexpr = BlockedLayout([4, 1], [32, 1], [1, 4], [0, 1])
     elif SOFT == 3:
@@ -256,9 +262,7 @@ def _soft(
                 valid = (b >= 0) & (b * P + j % P <= pos)
                 scores = gl.where(valid[:, None], scores, -float("inf"))
             top = gl.maximum(m, gl.max(scores, 0))
-            rescale = top > m + 88.722839111673
-            rescale_output = (not SPEC) or gl.max(rescale.to(gl.int32), 0) != 0
-            new = gl.where((not SPEC) | rescale, top, m)
+            new = top
             alpha = gl.exp2((m - new) * (1.4426950408889634 / 16.0))
             m = new
             if tap == 0:
@@ -268,10 +272,10 @@ def _soft(
                     p = gl.where(valid[:, None], scores - m[None, :], 0.0)
                 else:
                     p = gl.exp2(
-                        gl.fma(
+                        _fma2(
                             scores,
-                            (1.4426950408889634 / 16.0),
-                            (m * -(1.4426950408889634 / 16.0))[None, :],
+                            1.4426950408889634 / 16.0,
+                            gl.fma(m, -1.4426950408889634 / 16.0, 5.0)[None, :],
                         )
                     )
 
@@ -280,23 +284,12 @@ def _soft(
                     fence_async_shared()
             pl.exit_scope("softmax: mask max exp2 sum")
             pl.enter_scope("softmax: correct O")
-            if RUNG >= 3 and i > 0 and rescale_output:
+            if RUNG >= 3 and i > 0:
                 mbarrier.wait(free.index((i - 1) % stages), ((i - 1) // stages) & 1)
-                oa.store(
-                    _scale_output(
-                        oa.load(ra),
-                        gl.convert_layout(alpha, gl.constexpr(SliceLayout(0, ra)))[None, :],
-                    )
-                )
-                ob.store(
-                    _scale_output(
-                        ob.load(rb),
-                        gl.convert_layout(alpha, gl.constexpr(SliceLayout(0, rb)))[None, :],
-                    )
-                )
+                _rescale_accumulator(oc, alpha, H)
         mbarrier.arrive(p_ready.index(i % 2), count=1)
         if RUNG >= 2 and tap != 0:
-            partial_den = partial_den * alpha[None, :] + p
+            partial_den = _fma2(partial_den, alpha[None, :], p)
         pl.exit_scope("softmax: correct O")
     mbarrier.wait(free.index((n - 1) % stages), ((n - 1) // stages) & 1)
     if RUNG >= 2 and tap != 0:
@@ -361,14 +354,15 @@ def _pipeline(
         gl.float8e4nv, [2, B, H], NVMMASharedLayout(64, 8, transposed=True)
     )
     ss = allocate_tensor_memory(gl.float32, [2, B, H], TensorMemoryLayout((B, H), 1))
-    oa = allocate_tensor_memory(gl.float32, [64, H], TensorMemoryLayout((64, H), 1))
-    ob = allocate_tensor_memory(gl.float32, [128, H], TensorMemoryLayout((128, H), 1))
+    oc = allocate_tensor_memory(gl.float32, [128, 2 * H], TensorMemoryLayout((128, 2 * H), 1))
+    oa = oc._reinterpret(gl.float32, [64, 4 * H], TensorMemoryLayout((64, H), 1)).slice(0, H)
+    ob = oc.slice(H, H)
     ready = gl.allocate_shared_memory(gl.int64, [ST, 1], mbarrier.MBarrierLayout())
     free = gl.allocate_shared_memory(gl.int64, [ST, 1], mbarrier.MBarrierLayout())
     sr = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
     pr = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
     for i in gl.static_range(ST):
-        mbarrier.init(ready.index(i), count=1)
+        mbarrier.init(ready.index(i), count=2 if PP else 1)
         mbarrier.init(free.index(i), count=1)
     for i in gl.static_range(2):
         mbarrier.init(sr.index(i), count=1)
@@ -392,6 +386,7 @@ def _pipeline(
                     sr,
                     pr,
                     free,
+                    oc,
                     ST,
                     SPEC,
                     SOFT,
@@ -402,7 +397,49 @@ def _pipeline(
             ),
             (
                 _load,
-                (DESC, BLOCK, TAB, REQ, POS, C, K, P, B, ST, k, ready, free, PP, LOOKUP, RUNG, OUT),
+                (
+                    DESC,
+                    BLOCK,
+                    TAB,
+                    REQ,
+                    POS,
+                    C,
+                    K,
+                    P,
+                    B,
+                    ST,
+                    k,
+                    ready,
+                    free,
+                    PP,
+                    LOOKUP,
+                    RUNG,
+                    OUT,
+                    0,
+                ),
+            ),
+            (
+                _load,
+                (
+                    DESC,
+                    BLOCK,
+                    TAB,
+                    REQ,
+                    POS,
+                    C,
+                    K,
+                    P,
+                    B,
+                    ST,
+                    k,
+                    ready,
+                    free,
+                    PP,
+                    LOOKUP,
+                    RUNG,
+                    OUT,
+                    1,
+                ),
             ),
             (
                 _mma,
@@ -424,8 +461,8 @@ def _pipeline(
                 ),
             ),
         ],
-        [1, 1],
-        [32, 32],
+        [1, 1, 1],
+        [32, 32, 32],
     )
     mbarrier.invalidate(q_ready)
     for i in gl.static_range(ST):

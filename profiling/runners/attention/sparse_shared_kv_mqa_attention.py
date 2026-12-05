@@ -13,8 +13,7 @@ def make_umma_launch(args, page):
     if q.shape[1] == 16:
         from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
 
-        # All selected physical page IDs are prefetched by one warp. Keep one
-        # warp's token reduction local to its heads (no inter-warp softmax).
+        # Two warps gather disjoint pages. The softmax warpgroup rescales both PV panels together.
         return make_launch(args, page, perpage=True, width=q.shape[-1], swiz=128, lookup=2, soft=1)
     from profiling.runners.attention.sparse_shared_kv_ping import make_launch
 
