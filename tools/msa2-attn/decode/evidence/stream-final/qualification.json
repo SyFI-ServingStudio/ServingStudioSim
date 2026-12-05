@@ -18,12 +18,26 @@
     "sensitivity_shapes": 34
   },
   "general_serving_status": {
+    "data_commit": "6dc70999dd611f6cf49c55d8cc9f3f2e7636b8a7",
     "disposition": "qualified on B200",
     "evidence": "../requalification/",
+    "flashmla_comparator_manifest_sha256": "2ff8641f8d7446d28df1e01d463c14d83ba22a845b9483f8f734173018e351ef",
     "gates": "Per element |out-ref| <= 1/64 + (5/64) S; exact zero at S=0; conditioned head relative L2 <= 6%; finite values and structural fixtures.",
     "h128_cute": "d5c78147",
     "h16_gluon": "h16_compensated_replay",
-    "kernel_sha256": "827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642"
+    "kernel_sha256": "827d696ff4dc6a52b6d8370deacceb1f2750f753335f2b0713c2f6b0fbc31642",
+    "pool_allocations": {
+      "calibration": 26947,
+      "host_fixtures_and_workloads": 26947,
+      "image": 26948,
+      "paired_timings": 26947,
+      "replay_fill": 26948
+    },
+    "prefill_audited_commit": "08b85fcf669e39806f914429686835b8b5d0bd17",
+    "prefill_trtllm_selected_pages": "Fails both gates for duplicate current pages at H16 and H128; see FINAL.md.",
+    "registration_commit": "815f86e2e122aa93bc0be28ab95ee5e1eee7749f",
+    "replay_manifest_sha256": "4307f8459e1ad88c1db5291820e2ff2495ac9229a9e929e40970ac817a80430e",
+    "verification_code": "02299cd6"
   },
   "gpu": "NVIDIA B200",
   "h128_cute": {
