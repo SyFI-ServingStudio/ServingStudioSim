@@ -1,0 +1,8 @@
+gpu,backend,heads,rows_per_request,expected_grid_points,measured_grid_points,outliers,min_us,max_us
+NVIDIA B200,triton,16,0,315,315,0,4.0358,5957.58
+NVIDIA B200,triton,128,0,306,306,0,4.7937,31736.5993
+NVIDIA B200,trtllm_selected_pages,16,0,315,315,0,9.862,1402.0446
+NVIDIA B200,trtllm_selected_pages,128,0,306,306,0,13.3974,3378.51
+NVIDIA B200,sm100_paged_umma,16,0,315,315,0,5.2045,1182.9885
+NVIDIA B200,sm100_paged_umma,128,0,306,306,0,10.1145,6322.9014
+NVIDIA B200,fa4_paged_prefill,128,0,306,306,0,8.1666,2610.4573

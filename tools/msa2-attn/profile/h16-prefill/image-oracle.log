@@ -1,0 +1,30 @@
+sm100_paged_umma signed common logit offset 147456 passed
+sm100_paged_umma signed common logit offset -147456 passed
+sm100_paged_umma default cuBLAS extreme-fixture error 4.1869%
+sm100_paged_umma signed common logit offset 802816 passed
+sm100_paged_umma default cuBLAS extreme-fixture error 4.1869%
+sm100_paged_umma signed common logit offset -802816 passed
+sm100_paged_umma constant maximum E4M3 input passed
+sm100_paged_umma H16 context=1 all rows and heads passed
+sm100_paged_umma H16 context=33 all rows and heads passed
+sm100_paged_umma H16 context=129 all rows and heads passed
+sm100_paged_umma H16 context=257 all rows and heads passed
+sm100_paged_umma H16 context=2049 all rows and heads passed
+sm100_paged_umma H16 context=16385 all rows and heads passed
+sm100_paged_umma H16 context=133120 all rows and heads passed
+fa4_paged_prefill signed common logit offset 147456 passed
+fa4_paged_prefill signed common logit offset -147456 passed
+fa4_paged_prefill default cuBLAS extreme-fixture error 2.1407%
+fa4_paged_prefill signed common logit offset 802816 passed
+fa4_paged_prefill default cuBLAS extreme-fixture error 2.1407%
+fa4_paged_prefill signed common logit offset -802816 passed
+fa4_paged_prefill constant maximum E4M3 input passed
+fa4_paged_prefill H128 context=1 all rows and heads passed
+fa4_paged_prefill H128 context=33 all rows and heads passed
+fa4_paged_prefill H128 context=129 all rows and heads passed
+fa4_paged_prefill H128 context=257 all rows and heads passed
+fa4_paged_prefill H128 context=2049 all rows and heads passed
+fa4_paged_prefill H128 context=16385 all rows and heads passed
+fa4_paged_prefill H128 context=133120 all rows and heads passed
+SM100 H16 perpage=True: 293152 cubin bytes, 114796 B shared memory, 64 TMEM columns
+SM103 H16 perpage=True: 304888 cubin bytes, 114796 B shared memory, 64 TMEM columns
