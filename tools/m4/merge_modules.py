@@ -9,7 +9,7 @@ rust_decl = re.compile(
     r"(?:pub(?:\(crate\))?\s+)?mod\s+\w+;"
     r"|pub use [\w:]+(?:(?:\{[\w\s,]+\})?);"
 )
-python_import = re.compile(r"\w+,\s*(?:# noqa: F401)?")
+python_import = re.compile(r"\w+,[ \t]*(?:# noqa: F401)?")
 hunk = re.compile(r"^<<<<<<< [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n", re.M | re.S)
 
 

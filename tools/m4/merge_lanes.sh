@@ -59,7 +59,7 @@ parallel_fill=../wt-m4-parallel/logs/20261204_parallel/fill
 mega_fill=../m4-explore/x-megamoe/results/b200/db
 for source in "$parallel_fill/db" "$parallel_fill/db_gemm_a" "$parallel_fill/db_gemm_b" "$mega_fill"; do
     label=$(basename "$(dirname "$source")")-$(basename "$source")
-    uv run python -m tools.m4.merge_profiles --fill "$source" --report "$reports/$label.json"
+    uv run python -m tools.m4.merge_profiles --fill "$source" --report "$reports/$label-$(git rev-parse --short HEAD).json"
     save_db "fold $source"
 done
 uv run python -m tools.m4.attention_backends
