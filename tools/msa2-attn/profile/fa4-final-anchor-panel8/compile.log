@@ -1,0 +1,6 @@
+/raid/kanzhu/ServingStudio/m4-explore/x-fa4/study/endpanel8/compile_sm.py:9: DSLDeprecationWarning: cutlass.cute.AddressSpace is deprecated; use cutlass.AddressSpace instead.
+  p=make_ptr(cutlass.Uint8,4096,cute.AddressSpace.gmem,assumed_align=4)
+sm_100a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.9.0
+sm_103a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.9.0
+sm_100a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.5.1
+sm_103a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.5.1

@@ -1,0 +1,9 @@
+STRESS endpanel8 normal worst 0.02274920605123043 zero 0 singleton_exact True
+STRESS endpanel8 tail worst 0.048721082508563995 zero 0 singleton_exact True
+REFERENCE endpanel8 large_rope fp32_vs_centered_fp64 0.1511230319738388
+REFERENCE endpanel8 large_rope candidate_vs_centered_fp64 0.15092140436172485
+STRESS endpanel8 large_rope worst 0.021240796893835068 zero 0 singleton_exact True
+REFERENCE endpanel8 large_rope_negative fp32_vs_centered_fp64 0.1511230319738388
+REFERENCE endpanel8 large_rope_negative candidate_vs_centered_fp64 0.15092140436172485
+STRESS endpanel8 large_rope_negative worst 0.021240796893835068 zero 0 singleton_exact True
+STRESS endpanel8 identical worst 0.0 zero 0 singleton_exact True
