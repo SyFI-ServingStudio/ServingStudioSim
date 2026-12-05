@@ -59,3 +59,83 @@ The DeepInfer image `vibesim-profiler-deepinfer:2c7a71d2b5a109a7` used nvcc 13.3
 uv run python -m profiling fill --work tools/m4-indexer/work_fused_b300.json \
   --db profiling/profile_db --output-dir logs/fused_block_indexer_b300
 ```
+
+## Round 2 — large-batch verify and prefill
+
+On B200, the persistent paged scorer beat the materialized three-kernel chain at all 12 measured decode points (4–2000 requests, nine verify rows each) and all ten prefill points (one request, 2048 or 8192 rows, 64K–448K final context). Each comparison uses the same FP4 query, scattered key cache and causal row ends. The incumbent prefill receives its contiguous copy of K and scales before timing. CUPTI measures the complete GPU-active selection boundary after a 256 MiB L2 displacement. The chain uses its existing weighted-ReLU logits proxy. The persistent path implements the MSA2 max over heads and compressed keys. Shared decode schedule setup and query/key preparation are outside these times. [Decode measurements](tools/m4-indexer/results/round2/decode.jsonl) · [Prefill measurements](tools/m4-indexer/results/round2/prefill.jsonl)
+
+| B200 verify, requests × 9 | Final context | Chain, µs | Persistent, µs | Speedup |
+|---|---:|---:|---:|---:|
+| 4 | 160000 | 22.47 | 14.10 | 1.59× |
+| 10 | 154000 | 29.14 | 19.47 | 1.50× |
+| 16 | 131072 | 32.76 | 20.92 | 1.57× |
+| 31 | 150000 | 52.41 | 37.06 | 1.41× |
+| 64 | 131072 | 78.03 | 54.52 | 1.43× |
+| 100 | 120000 | 109.45 | 73.21 | 1.49× |
+| 128 | 131072 | 138.73 | 98.42 | 1.41× |
+| 200 | 150000 | 240.85 | 173.36 | 1.39× |
+| 270 | 160000 | 326.25 | 247.72 | 1.32× |
+| 512 | 131072 | 490.13 | 342.56 | 1.43× |
+| 1024 | 131072 | 944.48 | 654.25 | 1.44× |
+| 2000 | 131072 | 1819.12 | 1243.28 | 1.46× |
+
+| B200 prefill final context | 2048 rows chain, µs | 2048 persistent, µs | 8192 rows chain, µs | 8192 persistent, µs |
+|---:|---:|---:|---:|---:|
+| 64000 | 111.99 | 94.07 | 380.23 | 297.34 |
+| 94000 | 162.92 | 126.62 | 535.22 | 407.51 |
+| 166000 | 247.20 | 208.04 | 805.13 | 716.75 |
+| 262144 | 354.71 | 300.25 | 1181.46 | 1062.92 |
+| 448000 | 579.22 | 510.86 | 1964.99 | 1877.11 |
+
+The scorer assigns one persistent CTA per SM. A verify query tile holds all nine rows of one request. The scorer loads the keys and scales of each page once for those nine rows. Prefill uses eight-row tiles. The native MXFP4 MMA pipeline rotates three 128-key accumulators, reads four rows at a time from tensor memory and computes the head and four-key maxima in registers. It writes two bytes per candidate block per row. The second launch transposes those ranks into bit planes in registers, takes eight radix steps, then emits the selected IDs in ascending order with a fixed-depth search. Contexts with at most 128 blocks require one enumeration launch. Equal scores favor the smaller ID, and the first and local blocks have reserved ranks. The row ends and context dimensions determine task counts. The ranking algorithm has fixed work for each geometry. [CUDA scorer](profiling/runners/attention/block_indexer_stream/mainloop.cuh) · [Selection](profiling/runners/attention/block_indexer_stream/dense_select.cuh)
+
+At 10 requests and 154K context, the original partition assigned 150 tasks to 148 SMs. Two CTAs had to drain their pipelines and process a second task. Giving each task eight context tiles instead of seven reduced this same-input run from 24.08 to 19.64 µs. At 16 requests and 131072 context, ten tiles per task reduced 26.10 to 20.99 µs. The final dispatcher uses the available SM count and active query tiles to fit this case in one wave. [Partition trial](tools/m4-indexer/results/round2/partition-trial.jsonl)
+
+### Floors and phase accounting
+
+The first three time columns below are independent lower-bound references. The key floor covers one logical read of the compressed cache per request. The select floor uses the memory-bound library surface for reading the compact ranks and writing the IDs. The MMA floor divides the causal FP4 dot count by **7.258 PFLOP/s**, measured on this B200 by adding 64 native MMA pairs per tile at 10 requests and 154K context. The timed kernel then adds the paged loader, MMA, TMEM readout, maxima, encoding/stores and merge in order. The six phase columns begin with the measured loader time, then give the successive differences. They sum to the diagnostic boundary. Their values include overlap and occupancy changes. All times are µs. [Raw runs](tools/m4-indexer/results/round2/ledger.jsonl) · [Complete ledger with loader controls and warp medians](tools/m4-indexer/results/round2/phase-ledger.csv)
+
+| Input | Key read | MMA | Select I/O | Loader | + MMA | + TMEM | + max | + encode/store | + merge | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 × 9 / 154K | 6.24 | 1.96 | 2.72 | 9.07 | 0.43 | 0.23 | 0.68 | 2.77 | 6.22 | 19.41 |
+| 31 × 9 / 150K | 13.29 | 5.90 | 3.29 | 18.84 | 0.48 | 0.49 | 1.41 | 8.47 | 7.60 | 37.30 |
+| 100 × 9 / 120K | 29.83 | 15.24 | 4.54 | 38.79 | 0.56 | 1.11 | 2.17 | 19.87 | 10.53 | 73.03 |
+| 270 × 9 / 160K | 99.83 | 54.85 | 9.28 | 118.91 | 4.82 | 3.11 | 12.51 | 74.08 | 34.08 | 247.52 |
+| 2000 × 9 / 131072 | 594.35* | 332.87 | 41.97 | 680.82 | 21.27 | 19.71 | 58.27 | 340.33 | 122.59 | 1242.99 |
+| 2048 / 64K | 2.65 | 18.20 | 5.03 | 33.15 | 3.98 | 2.10 | 9.12 | 28.20 | 17.03 | 93.59 |
+| 2048 / 448K | 3.58 | 129.16 | 18.05 | 167.83 | 27.05 | 16.19 | 54.13 | 177.97 | 66.26 | 509.43 |
+| 8192 / 94K | 2.70 | 103.91 | 15.72 | 122.76 | 21.92 | 14.37 | 51.55 | 141.21 | 55.97 | 407.78 |
+| 8192 / 166K | 2.83 | 187.13 | 25.49 | 208.19 | 39.17 | 25.92 | 87.49 | 248.67 | 105.34 | 714.78 |
+| 8192 / 448K | 3.58 | 513.08 | 63.53 | 562.67 | 67.91 | 62.42 | 228.14 | 689.93 | 263.53 | 1874.59 |
+
+\* At 2000 requests, 4.46 GB exceeds the measured library surface. The table uses the fastest validated local flat-read probe at that size. At 100/120K, the local flat read took 29.6 µs. Paged transfer and synchronization took 36.99 µs with contiguous pages and 38.82 µs with scattered pages. Once the loads and MMA overlapped, producing the compact ranks added 19.87 µs and their selection added another 10.53 µs.
+
+Prefill reuses each request's small K cache in L2 across query tiles. At 8192/448K, one logical K read is 7.62 MB. The CTA schedule requests 7.73 GB of page transfers over the chunk, calculated from the page ranges and ring reuse. This is traffic requested by the program, with cache hits included. The loader took 542.52 µs on contiguous pages and 562.99 µs on scattered pages. Encoding and storing ranks added 689.93 µs, and the merge added 263.53 µs. Per-warp globaltimer medians from the traced selection grid were 2.91 µs to load/transpose, 3.55 µs for the radix passes, 0.42 µs for prefix counts and 0.54 µs to emit. Multiple waves of CTAs process the 8192 rows. The uninstrumented binary supplies all performance measurements. [Warp timestamp samples](tools/m4-indexer/results/round2/traces)
+
+### Correctness and precision
+
+The frozen implementation passed the original 20 structural inputs at both schedules, including deterministic ties and forced first/local IDs. The suite checked every ID, padding slot, and graph replay where specified. At the 22 paired points, sampled recall against ranking the supplied MXFP4 operands with FP32 scores was 99.80–100%. On three normalized Gaussian fixtures, **104,990** sampled natural block scores matched FP32 accumulation rounded to FP16 exactly. Their relative L2 error against FP32 scores was 0.0217%, and the largest elementwise error used 0.30% of the tolerance. Compared with the original Gaussian inputs before FP4 quantization, top-128 recall was 72.27–77.34%, and score relative L2 was 6.53–6.54%. The earlier overflow fixture also applies to this FP16 ranking contract. [Validation and numeric results](tools/m4-indexer/results/round2/validation.jsonl)
+
+### Simulator decisions and registration
+
+The op compares the full selection boundary at each input. Decode evaluates both existing fused backends, the new persistent backend, and the materialized chain. Prefill sums one persistent launch pair for each distinct request piece in a packed chunk and compares this sum with the three packed incumbent leaves. Only the winning leaves contribute latency and energy. In the real-DB test, a two-chunk prefill selected the persistent path. For 128 requests contributing four rows each, the op selected the packed incumbent. [Op wiring and integration test](simulator/src/op/attention/compressed_block_indexer.rs)
+
+The simulator selected the measured hardware winner for **all 12 round-2 decode and all ten prefill points**. Across all 38 decode shapes from both rounds it matched 31. On the other seven, all at one or two requests, the selected older split kernel cost 0.09–0.57 µs more in the direct comparison. The persistent cache's median/max absolute timing error against direct canonical rows was 1.23%/5.43% across the 38 decode shapes and 0.14%/4.46% across ten prefill shapes, including grid points. Large-batch costs use the mean final context. Within-batch length skew remains a source of prediction error. [Decode decisions](tools/m4-indexer/results/round2/decode-decisions.csv) · [Prefill decisions](tools/m4-indexer/results/round2/prefill-decisions.csv) · [All three decode schedules on matched inputs](tools/m4-indexer/results/round2/decode-schedules.jsonl)
+
+B200 has **507 new unique measurements** under `persistent_tiles`. Decode has 144 single-row and 177 nine-row measurements. Prefill has 186 measurements. Commit `03259e7e` adds the initial 507 at source `d45a7f59`. The final partition policy is `2b15fb85`. Exactly 20 of the 507 work items changed launch partition on B200, and data commit `956222a3` replaces those 20 measurements. The other 487 execute the original partition and retain its provenance. All 540 existing fused decode rows were preserved. The refresh verified every expected key, SQLite integrity, and zero flagged outliers. Six unit tests and the live-DB integration test passed. [Decode DB](profiling/profile_db/fused_block_indexer_decode.db) · [Prefill DB](profiling/profile_db/fused_block_indexer_prefill.db)
+
+The CUDA body built for sm_100a and sm_103a in the pinned DeepInfer image. B300 has offline compilation coverage and a 507-spec work list. The frozen source, build hashes, qualification measurements and profiler registration are in the READY manifest. [READY](tools/m4-indexer/frozen/persistent_tiles/READY) · [SHA256 manifest](tools/m4-indexer/frozen/persistent_tiles/SHA256SUMS) · [B300 work](tools/m4-indexer/work_stream_b300.json)
+
+On a B300 profiling host, collect the hardware rows with the following command.
+
+```bash
+uv run python -m profiling fill --work tools/m4-indexer/work_stream_b300.json \
+  --db profiling/profile_db --output-dir logs/persistent_block_indexer_b300
+```
+
+Regenerate the cost comparisons and the ablation ledger from the shipped B200 evidence with the matching simulator binary.
+
+```bash
+cargo build -p simulator --bin simulator
+PYTHONPATH="$PWD" uv run --no-sync python tools/m4-indexer/report_stream.py
+```

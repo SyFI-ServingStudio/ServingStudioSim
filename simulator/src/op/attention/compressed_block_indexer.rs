@@ -874,9 +874,9 @@ mod tests {
             .decode_fused
             .is_some());
         cfg.select_topk_blocks = 64;
-        assert!(CompressedBlockIndexerOp::resolve(&cfg)
-            .decode_fused
-            .is_none());
+        let unsupported = CompressedBlockIndexerOp::resolve(&cfg);
+        assert!(unsupported.decode_fused.is_none());
+        assert!(unsupported.prefill_fused.is_none());
     }
 
     #[test]
@@ -966,6 +966,11 @@ mod tests {
             decode_kv_lens: vec![context - 1; requests * 9],
             decode_rows: (requests * 9) as u32,
         };
+        let prefill = |pairs: Vec<(u32, u32)>| CompressedBlockIndexerOpInput {
+            prefill_query_context_pairs: pairs,
+            decode_kv_lens: vec![],
+            decode_rows: 0,
+        };
         let scenarios = [
             ("decode 1x9 @50K", decode(1, 50_000)),
             ("decode 2x9 @168K", decode(2, 168_000)),
@@ -973,14 +978,14 @@ mod tests {
             ("decode 10x9 @154K", decode(10, 154_000)),
             ("decode 64x9 @128K", decode(64, 131_072)),
             ("decode 128x9 @128K", decode(128, 131_072)),
+            ("decode 270x9 @160K", decode(270, 160_000)),
+            ("decode 2000x9 @128K", decode(2000, 131_072)),
+            ("prefill 8192 @128K", prefill(vec![(8192, 131_072)])),
             (
-                "prefill 8192 @128K",
-                CompressedBlockIndexerOpInput {
-                    prefill_query_context_pairs: vec![(8192, 131_072)],
-                    decode_kv_lens: vec![],
-                    decode_rows: 0,
-                },
+                "prefill two chunks",
+                prefill(vec![(8200, 94_000), (12, 65_536)]),
             ),
+            ("prefill many requests", prefill(vec![(4, 8192); 128])),
         ];
         for (label, input) in scenarios {
             let mut buf = vec![LeafMetrics::ZERO; tree.n_slots()];
@@ -1052,9 +1057,61 @@ mod tests {
                 );
                 assert_eq!(slot("decode_metadata") > 0.0, chain <= fused.min(stream));
                 println!(
-                    "{label} selection: fused={:.3}us chain={:.3}us",
+                    "{label} selection: legacy_fused={:.3}us persistent={:.3}us chain={:.3}us",
                     1000. * fused,
+                    1000. * stream,
                     1000. * chain
+                );
+            }
+            if let Some(fused) = &op.prefill_fused {
+                let mut expected = 0.0;
+                for pieces in chunk_plan(&input.prefill_query_context_pairs, op.resolved.chunk_rows)
+                {
+                    let c = ChunkWork::new(&pieces, op.resolved.compress_ratio, 0);
+                    let stream: f32 = pieces
+                        .iter()
+                        .map(|&(rows, context)| {
+                            fused
+                                .eval(&FusedBlockIndexerPrefillKernelInput {
+                                    num_queries: rows,
+                                    context_len: context,
+                                })
+                                .m
+                                .time_ms
+                        })
+                        .sum();
+                    let logits = op.logits.eval(&MqaLogitsPrefillChunkKernelInput {
+                        num_queries: c.rows,
+                        context_len: c.context,
+                    });
+                    let block = op.block_max.eval(&CandidateBlockMaxKernelInput {
+                        num_queries: c.rows,
+                        context_len: c.context,
+                    });
+                    let select = op.block_topk.eval(&DeepSelectTopkKernelInput {
+                        num_rows: c.rows,
+                        row_len: c.row_len.div_ceil(op.resolved.keys_per_block).max(1),
+                    });
+                    expected += stream.min(logits.m.time_ms + block.m.time_ms + select.m.time_ms);
+                }
+                let active: f32 = tree
+                    .slots
+                    .iter()
+                    .zip(&buf)
+                    .filter(|(slot, _)| {
+                        [
+                            "indexer.logits",
+                            "indexer.block_max",
+                            "indexer.block_topk",
+                            "indexer.prefill_fused",
+                        ]
+                        .contains(&slot.name.as_str())
+                    })
+                    .map(|(_, m)| m.m.time_ms)
+                    .sum();
+                assert!(
+                    (expected - active).abs() < 1e-5,
+                    "{label}: expected {expected}, got {active}"
                 );
             }
             let total: f32 = tree

@@ -1,0 +1,20 @@
+# Persistent paged block indexer
+
+Frozen source on `m4-indexer` at `2b15fb852193e7020733a3666ce697e1866b0d61`. Verify from the worktree root with `sha256sum -c tools/m4-indexer/frozen/persistent_tiles/SHA256SUMS`. The manifest covers the CUDA sources, entry points, validation and timing evidence. Source paths resolve in the frozen Git tree.
+
+| B200 input | Persistent, µs | Incumbent, µs |
+|---|---:|---:|
+| 10 × 9 at 154000 | 19.47 | 29.14 |
+| 31 × 9 at 150000 | 37.06 | 52.41 |
+| 100 × 9 at 120000 | 73.21 | 109.45 |
+| 270 × 9 at 160000 | 247.72 | 326.25 |
+| 2000 × 9 at 131072 | 1243.28 | 1819.12 |
+| Prefill 8192 at 94000 | 407.51 | 535.22 |
+| Prefill 8192 at 448000 | 1877.11 | 1964.99 |
+
+All 40 original case/schedule checks passed. Normalized FP4 operand tests matched every sampled FP16-rounded block score and passed the 6% relative-L2 gate. Both kinds use the backend `persistent_tiles`. B300 hardware work is in `tools/m4-indexer/work_stream_b300.json`.
+
+The official DeepInfer image `2c7a71d2b5a109a7` built these production shared libraries (SHA256).
+
+- sm_100a `2b37fbe179168005a1e434279ca6613414b59e0c8852c7965bd27717bf04a177`
+- sm_103a `681653a92110b05d61e3b508e163dee3823f1f1fc7731fa0e99198a9fe139487`
