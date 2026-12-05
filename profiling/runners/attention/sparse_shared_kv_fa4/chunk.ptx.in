@@ -698,7 +698,7 @@ cvt.rn.satfinite.e4m3x2.f32 pair0,x125,x124; cvt.rn.satfinite.e4m3x2.f32 pair1,x
     add.u32 pcol,scol,64; tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, pk8, pk9, pk10, pk11, pk12, pk13, pk14, pk15, pk16, pk17, pk18, pk19, pk20, pk21, pk22, pk23, pk24, pk25, pk26, pk27, pk28, pk29, pk30, pk31}; tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;
     bar.warp.sync 0xffffffff; mad.lo.u32 br,side,8,sm; add.u32 br,br,169168; setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];
     add.u32 t,t,1; setp.lt.u32 pred,t,nhalf; @pred bra SOFT_LOOP; bra END;
-    // Publish E8M0 scales and the 128 row-enable bits before PV.
+    // Publish E8M0 scales and the 128 row-disable bits before PV.
     CORRECT: mov.f32 old,0fcb800000; setmaxnreg.dec.sync.aligned.u32 88; and.b32 xx,warp,3; shl.b32 haddr,xx,21; add.u32 haddr,haddr,tbase; mov.u32 t,0;
     CORR_LOOP: and.b32 side,t,1; shr.u32 ev,t,1; and.b32 phase,ev,1; mad.lo.u32 br,side,8,sm; add.u32 br,br,169184; W_STAT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_STAT;
     mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; ld.shared.f32 tile_base,[sp+170240];

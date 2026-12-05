@@ -78,7 +78,7 @@ class TileTraced(FA4):
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_decrease(88)
             for t in range(nt):
                 iket.range_push('Correction: wait for rowmax',t);step(args,b,self.cfg,t,'corr_wait');iket.range_pop()
-                iket.range_push('Correction: align O and mass',t);step(args,b,self.cfg,t,'corr');iket.range_pop()
+                iket.range_push('Correction: scales and row masks',t);step(args,b,self.cfg,t,'corr');iket.range_pop()
             iket.range_push('Epilogue: normalize, store BF16');step(args,b,self.cfg,0,'epi');iket.range_pop()
         else:
             if cutlass.const_expr(self.cfg.fast&8):cute.arch.setmaxregister_decrease(40)
@@ -87,7 +87,7 @@ class TileTraced(FA4):
                     for t in range(nt+2):
                         if t>=2:
                             iket.range_push('MMA: wait for P and O',t-2);step(args,b,self.cfg,t-2,'pv_wait');iket.range_pop()
-                            iket.range_push('MMA: accumulate PV and mass',t-2);step(args,b,self.cfg,t-2,'pv');iket.range_pop()
+                            iket.range_push('MMA: reset rows, add PV and mass',t-2);step(args,b,self.cfg,t-2,'pv');iket.range_pop()
                         if t<nt:
                             iket.range_push('MMA: wait for gathered K',t);step(args,b,self.cfg,t,'qk_wait');iket.range_pop()
                             iket.range_push('MMA: issue QK',t);step(args,b,self.cfg,t,'qk');iket.range_pop()
