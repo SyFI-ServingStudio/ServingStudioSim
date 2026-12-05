@@ -1,5 +1,27 @@
 {
   "fills": {
+    "cute_paged_decode-h16-g234": {
+      "backend": "cute_paged_decode",
+      "git_hash": "61457bf491e73ee999469033c447b8ec1c0ba779-dirty",
+      "measurement_sha256": "60ed5df7123d14f0da945278e4836c74d7a348be16a349b98679485e71ce430e",
+      "report_sha256": "9058614fd601e5124490fb75c07870ff2e139972682d58d96bcd9159c09de52d",
+      "slurm_allocation": 26889,
+      "snapshot": "test-snapshot-fp32",
+      "source_manifest_sha256": "b3b295f53914436bb512c61dc4e85562003a94ca98fb2f3cf2e5e11cfb637646",
+      "specs": 495,
+      "work_sha256": "918a3fb7371852b3ccf7f545ec36791d65e3c93b3923a767223f1cfb5ebb6979"
+    },
+    "cute_paged_decode-h16-g5678": {
+      "backend": "cute_paged_decode",
+      "git_hash": "61457bf491e73ee999469033c447b8ec1c0ba779-dirty",
+      "measurement_sha256": "633350ba0cb9877b67cf475eeab2c6bd773ae6ee13e71cd9dbbeb559944224c9",
+      "report_sha256": "07720f455cbd60463e54a13eec1c036fa01d366db3af6a415bc067b5f33d1ba3",
+      "slurm_allocation": 26889,
+      "snapshot": "test-snapshot-fp32",
+      "source_manifest_sha256": "b3b295f53914436bb512c61dc4e85562003a94ca98fb2f3cf2e5e11cfb637646",
+      "specs": 675,
+      "work_sha256": "1a3d7aba043f2a4705d341994c1c31fc7672a7086694a6525164979ac03b83a2"
+    },
     "gluon_paged_tcgen05-h128-g2": {
       "backend": "gluon_paged_tcgen05",
       "git_hash": "b27155465bdbe77c7b5ec738bc7b3c6dac6f1058-dirty",

@@ -1,7 +1,7 @@
 // Derived from the elected FA4 SW64 kernel. See LICENSE.FA4.
 {
     .reg .b32 tid,warp,lane,head,side,bi,row,sm,tbase,ap,bp,sp,tmp,xx,yy,zz,u,pp,phys,valid,lg,pos,req,idx,off,chunk,tok,byte,br,ks,t,xit,phase,scol,ocol,pcol,idesc,tw,ev,haddr,orig,sums<8>,pk<64>,vld<8>;
-    .reg .u32 split;
+    .reg .u32 split,qbase,mbase,nq,nm,nrow;
     .reg .b64 stats;
     .reg .b64 packed<8>, gp,qptr,bptr,tableptr,reqptr,posptr,optr,desc,dsA,dsB;
     .reg .f32 x<128>,m,old,den,alpha,z,tmpf,mx<8>,sum<8>,nrm,bias,fa,fb,fc;
@@ -29,37 +29,11 @@
     tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmp],512;
 ALLOC_END:
 ROW_LOOP:
+@SELECT_ROW@
     // One 128-head query and the page IDs for this CTA's contiguous split.
     setp.ge.u32 pred,tid,@PAGES_PER_SPLIT@;
     @pred bra META_END;
-    mov.u32 row,bi;
-    mul.wide.u32 gp,row,4;
-    add.u64 gp,gp,reqptr;
-    ld.global.u32 req,[gp];
-    mul.wide.u32 gp,row,4;
-    add.u64 gp,gp,posptr;
-    ld.global.s32 pos,[gp];
-    mad.lo.u32 off,split,@PAGES_PER_SPLIT@,head;
-    mad.lo.u32 idx,row,128,off;
-    mul.wide.u32 gp,idx,4;
-    add.u64 gp,gp,bptr;
-    ld.global.s32 lg,[gp];
-    setp.lt.u32 pred,lg,@PAGES@;
-    mad.lo.u32 idx,req,@PAGES@,lg;
-    mul.wide.u32 gp,idx,4;
-    add.u64 gp,gp,tableptr;
-    mov.u32 phys,0;
-    @pred ld.global.u32 phys,[gp];
-    shl.b32 tmp,lg,4;
-    sub.s32 valid,pos,tmp;
-    add.s32 valid,valid,1;
-    min.s32 valid,valid,16;
-    max.s32 valid,valid,0;
-    @!pred mov.u32 valid,0;
-    mad.lo.u32 sp,tid,4,sm;
-    add.u32 sp,sp,163968;
-    st.shared.u32 [sp],phys;
-    st.shared.u32 [sp+1024],valid;
+@LOAD_META@
 META_END:
     setp.lt.u32 pred,tid,18;
     @!pred bra BAR_END;
@@ -73,38 +47,11 @@ META_END:
     @p2 mov.u32 tmp,8;
     mbarrier.init.shared::cta.b64 [br],tmp;
 BAR_END:
+@PREFETCH_INIT@
     // Coalesced 16-byte Q loads to [channel strip][head][64], with SW64 addressing.
     mov.u32 idx,tid;
-QLOAD:
-    shr.u32 side,idx,11;
-    mov.u32 row,bi;
-    shr.u32 tok,idx,4;
-    and.b32 tok,tok,127;
-    and.b32 byte,idx,3;
-    and.b32 chunk,idx,15;
-    shr.u32 chunk,chunk,2;
-    shr.u32 tmp,tok,1;
-    and.b32 tmp,tmp,3;
-    xor.b32 byte,byte,tmp;
-    shl.b32 byte,byte,4;
-    mad.lo.u32 off,chunk,8192,byte;
-    mad.lo.u32 off,tok,64,off;
-    mad.lo.u32 sp,side,32768,off;
-    add.u32 sp,sp,sm;
-    mad.lo.u32 pp,row,128,tok;
-    shl.b32 pp,pp,4;
-    and.b32 tmp,idx,15;
-    add.u32 pp,pp,tmp;
-    mul.wide.u32 gp,pp,16;
-    add.u64 gp,gp,qptr;
-    setp.lt.u32 pred,tok,128;
-    selp.u32 tmp,16,0,pred;
-    cp.async.cg.shared.global [sp],[gp],16,tmp;
-    add.u32 idx,idx,512;
-    setp.lt.u32 pred,idx,2048;
-    @pred bra QLOAD;
-    cp.async.commit_group;
-    cp.async.wait_group 0;
+@LOAD_Q@
+QREADY:
     fence.proxy.async.shared::cta;
     bar.sync 0;
     add.u32 sp,sm,163840;
@@ -118,6 +65,7 @@ QLOAD:
     @pred bra MMA;
     setp.eq.u32 pred,warp,13;
     @pred bra PRODUCE;
+@PREFETCH_NEXT@
     bra END;
 // Four 32 KiB slots. Eight lanes each issue one 4 KiB TMA into the current slot.
 PRODUCE:
@@ -143,6 +91,7 @@ PROD_NEW:
     add.u32 idx,idx,pp;
     mad.lo.u32 sp,idx,4,sm;
     add.u32 sp,sp,163968;
+@META_OFFSET@
     ld.shared.u32 phys,[sp];
     shl.b32 phys,phys,1;
     mov.u32 zz,0;
@@ -159,6 +108,7 @@ PROD_NEW:
     add.u32 t,t,1;
     setp.lt.u32 pred,t,@NT@;
     @pred bra PROD_LOOP;
+@START_PREFETCH@
     bra END;
 // Issue QK two tiles ahead. PV consumes the same SW64 pages with the V suffix offset.
 MMA:
@@ -206,7 +156,7 @@ W_QK:
     @!ok bra W_QK;
     tcgen05.fence::after_thread_sync;
     and.b32 side,t,1;
-    mov.u32 ap,0;
+    mov.u32 ap,@Q_BASE@;
     add.u32 ap,ap,sm;
     mad.lo.u32 bp,ks,32768,sm;
     add.u32 bp,bp,32768;
@@ -309,6 +259,7 @@ W_SOFT:
     mul.lo.u32 idx,idx,8;
     mad.lo.u32 sp,idx,4,sm;
     add.u32 sp,sp,164992;
+@META_OFFSET@
     ld.shared.u32 vld0,[sp+0];
     ld.shared.u32 vld1,[sp+4];
     ld.shared.u32 vld2,[sp+8];
@@ -468,36 +419,8 @@ W_EPI:
     ex2.approx.ftz.f32 fa,fa;
     fma.rn.f32 den,den,fa,z;
 @STORE_STATS@
-    max.f32 den,den,0f0da24260;
-    rcp.approx.ftz.f32 nrm,den;
-    mad.lo.u32 ocol,side,0,haddr;
-    add.u32 ocol,ocol,256;
-    mov.u32 row,bi;
-    mad.lo.u32 idx,row,128,head;
-    mul.wide.u32 gp,idx,@ROW_BYTES@;
-    add.u64 gp,gp,optr;
-    setp.lt.u32 pred,row,@ROWS@;
-    setp.lt.and.u32 pred,head,128,pred;
-@NORMALIZE@
-    bar.sync 3,128;
-    mad.lo.u32 row,row,@SPLITS@,split;
-    mad.lo.u32 idx,row,128,0;
-    mul.wide.u32 gp,idx,@ROW_BYTES@;
-    add.u64 gp,gp,optr;
-    mov.u32 xx,head;
-DRAIN:
-    shr.u32 yy,xx,3;
-    and.b32 yy,yy,7;
-    xor.b32 yy,xx,yy;
-    mad.lo.u32 yy,yy,16,sm;
-    ld.shared.v4.b32 {pk0,pk1,pk2,pk3},[yy];
-    mul.wide.u32 dsA,xx,16;
-    add.u64 dsA,dsA,gp;
-    st.global.v4.b32 [dsA],{pk0,pk1,pk2,pk3};
-    add.u32 xx,xx,128;
-    setp.lt.u32 pred,xx,@DRAIN_VECTORS@;
-    @pred bra DRAIN;
-    add.u32 side,side,1;
+@OUTPUT@
+
 END:
     bar.sync 0;
     @NEXT_ROW@ setp.eq.u32 pred,warp,12;

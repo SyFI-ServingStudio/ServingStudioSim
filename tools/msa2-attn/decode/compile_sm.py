@@ -28,6 +28,7 @@ def compile_stream(arch):
         Geometry,
         PagedAttention,
         _merge,
+        _merge_quartets,
     )
 
     pointer = make_ptr(cutlass.Uint8, 4096, cute.AddressSpace.gmem, assumed_align=4)
@@ -41,14 +42,18 @@ def compile_stream(arch):
             options=f"--gpu-arch=sm_{arch}a",
         )
         if splits > 1:
+            kernel = _merge_quartets if splits >= 4 else _merge
+            constants = {"SPLITS": splits}
+            if splits == 2:
+                constants["HEADS"] = 4
             signature = dict(
                 zip(
-                    _merge.arg_names,
-                    ["*fp32", "*fp32", "*bf16", "constexpr", "constexpr"],
+                    kernel.arg_names,
+                    ["*fp32", "*fp32", "*bf16", *(["constexpr"] * len(constants))],
                     strict=True,
                 )
             )
-            source = ASTSource(_merge, signature, {"SPLITS": splits, "HEADS": 4})
+            source = ASTSource(kernel, signature, constants)
             triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": 4})
         print(f"Built SM{arch}a H128 single-stream CuTe, splits={splits}")
 

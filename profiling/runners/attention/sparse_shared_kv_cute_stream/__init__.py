@@ -38,7 +38,7 @@ class PagedAttention:
         self.kernel(ptrs).launch(
             grid=(self.config.grid, 1, 1),
             block=(512, 1, 1),
-            smem=172032,
+            smem=self.config.shared_bytes,
             min_blocks_per_mp=1,
             stream=stream,
         )
@@ -95,6 +95,36 @@ def _merge(partial, stats, out, SPLITS: tl.constexpr, HEADS: tl.constexpr):
     )
 
 
+@triton.jit
+def _merge_quartets(partial, stats, out, SPLITS: tl.constexpr):
+    head_group = tl.program_id(0)
+    channels = tl.program_id(1)
+    row = tl.program_id(2)
+    lane = tl.arange(0, 256)
+    head = head_group * 8 + lane // 4 % 8
+    channel = channels * 32 + lane // 32 * 4 + lane % 4
+    index = (row * SPLITS * 128 + head) * 2
+    mx = tl.full((256,), -float("inf"), tl.float32)
+    for i in tl.static_range(SPLITS):
+        mx = tl.maximum(mx, tl.load(stats + index + i * 256 + 1))
+    num = tl.full((256,), 0, tl.float32)
+    den = tl.full((256,), 0, tl.float32)
+    for i in tl.static_range(SPLITS):
+        adjusted = tl.load(stats + index + i * 256 + 1) - mx
+        weight = tl.exp2(adjusted * 0.09016844005556021)
+        den += tl.load(stats + index + i * 256) * weight
+        pos = (((row * SPLITS + i) * 48 + channel // 4) * 128 + head) * 4 + channel % 4
+        num += tl.load(partial + pos) * weight
+    tl.store(out + (row * 128 + head) * 192 + channel, num / tl.maximum(den, 1e-30))
+
+
+def merge_partials(partial, stats, out, splits):
+    if splits >= 4:
+        _merge_quartets[(16, 6, len(out))](partial, stats, out, splits, num_warps=4)
+    else:
+        _merge[(32, len(out))](partial, stats, out, splits, 4, num_warps=4)
+
+
 def geometry(rows, pages, sms):
     # Each CTA processes at least two 128-token tiles. Add splits only while
     # the CTAs fit in one wave. Without splits each CTA keeps its TMEM across rows.
@@ -144,7 +174,7 @@ def make_launch(args, page):
         _ = args, desc
         kernel(ptrs, stream())
         if splits > 1:
-            _merge[(32, rows)](partial, stats, out, splits, 4, num_warps=4)
+            merge_partials(partial, stats, out, splits)
         return out
 
     return launch
