@@ -4011,6 +4011,50 @@ mod tests {
         assert_eq!(built.cost_log_manifest().slots.len(), 72);
     }
 
+    /// Ergo's SGLang options: `residual` picks the layout, and the two time
+    /// scales must be positive and finite.
+    #[test]
+    fn ergo_dspark_reads_residual_and_time_scales() {
+        let build = |extra: &str| {
+            let raw = format!(
+                r#"{{"type":"ergo_vllm_mxfp4_tp_attn_ep_moe_dspark","model_config":"{}",
+                    "fp8":false,"draft_tokens":8,"tp_size":8,"dp_size":1,"max_model_len":131072,
+                    "routing":"uniform"{extra}}}"#,
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("model/config/ergo_mxfp4.json")
+                    .display()
+            );
+            let selector: IterArchSel = serde_json::from_str(&raw).unwrap();
+            let bridge = PerfApiBridge::new_uninit_for_test();
+            bridge.enable_enumerate();
+            ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(&selector, "NVIDIA B200", "ergo", &bridge).map(
+                |model| {
+                    model
+                        .cost_log_manifest()
+                        .slots
+                        .iter()
+                        .any(|slot| slot.name.contains("_ar_oneshot"))
+                },
+            )
+        };
+        // Default and explicit sequence parallelism: no TP all-reduce leaves.
+        assert!(!build("").unwrap());
+        assert!(!build(r#","residual":"sequence_parallel""#).unwrap());
+        assert!(build(
+            r#","residual":"replicated","nccl_allreduce_time_scale":1.283,"prefill_attn_time_scale":0.71"#
+        )
+        .unwrap());
+
+        let error = |extra: &str| build(extra).err().expect("refused").to_string();
+        assert!(error(r#","residual":"sharded""#).contains("residual must be"));
+        for bad in ["0.0", "-1.0"] {
+            assert!(error(&format!(r#","nccl_allreduce_time_scale":{bad}"#))
+                .contains("nccl_allreduce_time_scale must be > 0"));
+            assert!(error(&format!(r#","prefill_attn_time_scale":{bad}"#))
+                .contains("prefill_attn_time_scale must be > 0"));
+        }
+    }
+
     /// A GLM-5.3-Flash arch builds only the checkpoint whose precision its tag
     /// names: the FP8 and NVFP4 tags share one graph, so a mismatch would
     /// otherwise build silently at the wrong precision.
@@ -5187,6 +5231,9 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         draft_tokens,
         fused_ag_min_rows,
         fused_rs_min_rows,
+        residual,
+        nccl_allreduce_time_scale,
+        prefill_attn_time_scale,
         routing,
         routing_seed,
         expert_popularity_file,
@@ -5239,6 +5286,27 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         draft_tokens: *draft_tokens,
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
+        sequence_parallel: match residual.as_deref().unwrap_or("sequence_parallel") {
+            "sequence_parallel" => true,
+            "replicated" => false,
+            other => bail!("residual must be sequence_parallel or replicated, got {other:?}"),
+        },
+        nccl_allreduce_time_scale: {
+            let x = nccl_allreduce_time_scale.unwrap_or(1.0);
+            anyhow::ensure!(
+                x > 0.0 && x.is_finite(),
+                "nccl_allreduce_time_scale must be > 0, got {x}"
+            );
+            x as f32
+        },
+        prefill_attn_time_scale: {
+            let x = prefill_attn_time_scale.unwrap_or(1.0);
+            anyhow::ensure!(
+                x > 0.0 && x.is_finite(),
+                "prefill_attn_time_scale must be > 0, got {x}"
+            );
+            x as f32
+        },
         backends: Default::default(),
     };
     ergo::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
@@ -5307,6 +5375,9 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe(
         draft_tokens: 0,
         fused_ag_min_rows: *fused_ag_min_rows,
         fused_rs_min_rows: *fused_rs_min_rows,
+        nccl_allreduce_time_scale: 1.0,
+        prefill_attn_time_scale: 1.0,
+        sequence_parallel: true,
         backends: Default::default(),
     };
     ergo::build_nospec(name.to_string(), &model, parallel, &demand, bridge)

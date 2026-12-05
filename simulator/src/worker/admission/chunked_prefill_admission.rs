@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use crate::common::{RequestId, SessionInput, Time, UnifiedStage};
 use crate::worker::config::{
     BatchPolicy, BoundedFutureKvAdmissionConfig, DecodeRetractionPolicy, KvAdmissionConfig,
+    PrefillScheduleMode,
 };
 use crate::worker::kv::{ChunkedPrefillKv, ResolvedPrefillContext, TieredPrefixKv};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
@@ -127,6 +128,24 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
     back: Option<BackBatching>,
+    /// Prefill runs only on every Nth executed step (vLLM
+    /// `--prefill-schedule-interval`); 1 runs it on every step.
+    prefill_schedule_interval: u64,
+    /// Steps that ran a batch: the engine's `num_executed_steps`, shared by
+    /// every partition as the DP engine core shares its step counter.
+    executed_steps: u64,
+    /// Whose rule the interval follows; see [`PrefillScheduleMode`].
+    prefill_schedule_mode: PrefillScheduleMode,
+    /// SGLang mode: decode-only rounds still owed by the last prefill batch
+    /// (`Scheduler._prefill_decode_interval_remaining`).
+    decode_rounds_owed: u64,
+    /// SGLang mode: the interval applies only while this many requests decode.
+    prefill_schedule_min_decodes: u32,
+    /// Engine-side running cap (decoding + started prefills), per partition.
+    max_running_requests: Option<u32>,
+    /// Per partition: requests were still waiting after its last step that
+    /// ran prefill, which lifts the throttle (vLLM `prefill_capacity_bound`).
+    prefill_capacity_bound: Vec<bool>,
 }
 
 /// What gates one partition's fresh-prompt admission in the iteration being
@@ -136,6 +155,8 @@ pub(super) struct FreshAdmissionStep {
     admits: bool,
     /// Future verify-window slots left (speculative decode only).
     future_decode_slots: Option<u32>,
+    /// Fresh prompts the engine-side running cap still allows this step.
+    running_slots: Option<u32>,
 }
 
 /// A chunked-prefill lifecycle's back-pass batching state (see
@@ -230,7 +251,49 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             session_partitions: None,
             external_decode: None,
             back: None,
+            prefill_schedule_interval: 1,
+            executed_steps: 0,
+            prefill_schedule_mode: PrefillScheduleMode::Vllm,
+            decode_rounds_owed: 0,
+            prefill_schedule_min_decodes: 0,
+            max_running_requests: None,
+            prefill_capacity_bound: Vec::new(),
         }
+    }
+
+    /// Run prefill only on every `interval`th executed step, as vLLM's
+    /// `--prefill-schedule-interval` (`EngineCore._should_throttle_prefills`,
+    /// `Scheduler.schedule(throttle_prefills)`). On a throttled step a partition
+    /// with a running decode schedules no prefill at all, neither a waiting
+    /// request nor the next chunk of a started one; its decodes still run. The
+    /// throttle does not apply to a partition with no running decode, nor while
+    /// its last prefill-bearing step left requests waiting.
+    pub(crate) fn with_prefill_schedule_interval(mut self, interval: u32) -> Self {
+        assert!(interval > 0, "prefill_schedule_interval must be positive");
+        self.prefill_schedule_interval = u64::from(interval);
+        self
+    }
+
+    /// Follow `mode`'s rule for the interval. In [`PrefillScheduleMode::Sglang`]
+    /// the interval counts decode-only rounds after each prefill batch, as
+    /// SGLang's `--prefill-decode-interval`; a backlog does not lift it.
+    pub(crate) fn with_prefill_schedule_mode(mut self, mode: PrefillScheduleMode) -> Self {
+        self.prefill_schedule_mode = mode;
+        self
+    }
+
+    /// SGLang `--prefill-decode-interval-min-bs`: below this many decoding
+    /// requests the interval is not applied.
+    pub(crate) fn with_prefill_schedule_min_decodes(mut self, min_decodes: u32) -> Self {
+        self.prefill_schedule_min_decodes = min_decodes;
+        self
+    }
+
+    /// SGLang `--max-running-requests`: admit a fresh prompt only while the
+    /// partition's decoding plus started-prefill requests are below `cap`.
+    pub(crate) fn with_max_running_requests(mut self, cap: Option<u32>) -> Self {
+        self.max_running_requests = cap;
+        self
     }
 
     /// Batch the back pass of a bounded-replay arch through `stash`.
@@ -764,6 +827,9 @@ where
             if candidate.remaining_output_tokens > 1 && step.future_decode_slots == Some(0) {
                 break;
             }
+            if step.running_slots == Some(0) {
+                break;
+            }
             let resolved_prefill = kv_store.preview_prefill_context(
                 partition,
                 candidate.fresh_prompt_tokens,
@@ -840,6 +906,9 @@ where
                 if let Some(slots) = step.future_decode_slots.as_mut() {
                     *slots -= 1;
                 }
+            }
+            if let Some(slots) = step.running_slots.as_mut() {
+                *slots -= 1;
             }
             kv_store.reserve_chunked_prefill_context(
                 candidate.request_id,
@@ -1065,10 +1134,48 @@ where
         // Started prompts keep partition-local priority, in start order, until
         // their prompt is complete unless the started order is shortest-remaining,
         // matching one EngineCore scheduler queue per DP partition.
+        let sglang = self.prefill_schedule_mode == PrefillScheduleMode::Sglang;
+        let throttled = if sglang {
+            // `_should_defer_prefill`: nothing owed, or nothing decoding (no
+            // decode to protect), admits prefill and clears the debt.
+            let decoding: u32 = (0..num_partitions as u16)
+                .map(|p| kv_store.live_decode_count(p))
+                .sum();
+            if self.decode_rounds_owed == 0 {
+                false
+            } else if decoding == 0 || decoding < self.prefill_schedule_min_decodes {
+                self.decode_rounds_owed = 0;
+                false
+            } else {
+                self.decode_rounds_owed -= 1;
+                true
+            }
+        } else {
+            self.prefill_schedule_interval > 1
+                && self.executed_steps % self.prefill_schedule_interval != 0
+        };
+        self.prefill_capacity_bound.resize(num_partitions, false);
+        // Started prompts before this step's fill: their continuation chunks
+        // run this step too, and are not among the fresh prefill admits.
+        let started_before: Vec<Vec<RequestId>> = self
+            .started_prefills
+            .iter()
+            .map(|started| started.iter().map(|c| c.request_id).collect())
+            .collect();
         for (partition, budget) in remaining_budgets.into_iter().enumerate() {
+            if throttled
+                && (sglang || !self.prefill_capacity_bound[partition])
+                && kv_store.has_live_decode(partition as u16)
+            {
+                continue;
+            }
             let mut step = FreshAdmissionStep {
                 admits: !retracted_before_admission,
                 future_decode_slots: future_decode_slots.as_ref().map(|slots| slots[partition]),
+                running_slots: self.max_running_requests.map(|cap| {
+                    cap.saturating_sub(kv_store.live_decode_count(partition as u16))
+                        .saturating_sub(self.started_prefills[partition].len() as u32)
+                }),
             };
             self.fill_prefill(
                 self.started_order,
@@ -1079,6 +1186,28 @@ where
                 budget,
                 now,
             );
+            // vLLM records this on every step that was not deferred.
+            self.prefill_capacity_bound[partition] = self.partition_policies[partition].0.len() > 0;
+        }
+        // Tell each partition's order how much prefill this step runs: every
+        // scheduled chunk, continuation chunks included (an aged order's clock).
+        for partition in 0..num_partitions {
+            let mut running: Vec<RequestId> =
+                started_before.get(partition).cloned().unwrap_or_default();
+            kv_store.visit_prefill_admits(partition as u16, |request| running.push(request));
+            running.sort_unstable();
+            running.dedup();
+            let tokens: u64 = running
+                .iter()
+                .map(|&request| {
+                    u64::from(kv_store.resolved_prefill_context(request).active_chunk().1)
+                })
+                .sum();
+            if tokens > 0 {
+                self.partition_policies[partition]
+                    .0
+                    .on_prefill_scheduled(tokens);
+            }
         }
 
         let mut had_prefill = false;
@@ -1088,6 +1217,12 @@ where
             if !mixes_prefill_with_decode && partition_has_prefill {
                 batch_plan.set_partition_runs_decode(partition, false);
             }
+        }
+
+        // `_arm_prefill_decode_interval`: a batch that runs prefill owes the
+        // next `interval` rounds to decode.
+        if sglang && had_prefill {
+            self.decode_rounds_owed = self.prefill_schedule_interval;
         }
 
         let had_decode = match bounded_config {
@@ -1123,6 +1258,9 @@ where
         } else {
             has_batch
         };
+        if has_batch {
+            self.executed_steps += 1;
+        }
         if has_batch && query_width > 1 {
             let decode_completion = &self.decode_completion;
             let mut store = context.requests.borrow_mut();
@@ -1265,6 +1403,27 @@ where
             if let Some(external_decode) = &mut self.external_decode {
                 external_decode.hand_back(kv_store, partition, now);
             }
+        }
+        // A data-parallel engine counts its prefill cadence per wave: when no
+        // rank has an unfinished request, `DPEngineCoreProc.run_busy_loop`
+        // ends the wave and resets `step_counter`, so the next burst starts at
+        // step 0. A single engine counts `num_executed_steps` for its lifetime.
+        let num_partitions = kv_store.num_partitions();
+        if num_partitions > 1
+            && self.prefill_schedule_interval > 1
+            && self
+                .partition_policies
+                .iter()
+                .all(|(policy, _)| policy.len() == 0)
+            && self.reads.len() == 0
+            && self.started_prefills.iter().all(Vec::is_empty)
+            && self
+                .back
+                .as_ref()
+                .is_none_or(|back| back.waiting.is_empty())
+            && (0..num_partitions as u16).all(|partition| !kv_store.has_live_decode(partition))
+        {
+            self.executed_steps = 0;
         }
     }
 

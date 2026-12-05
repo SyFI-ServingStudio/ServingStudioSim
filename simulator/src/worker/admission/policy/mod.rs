@@ -67,6 +67,17 @@ pub enum PendingOrder {
 }
 
 impl PendingOrder {
+    /// `kind`, with SGLang's shortest-prefill aging when it is
+    /// shortest-prefill-first and `aging > 0`.
+    pub fn new_aged(kind: PendingOrderKind, aging: f64) -> Self {
+        match kind {
+            PendingOrderKind::ShortestPrefillFirst if aging > 0.0 => {
+                Self::ShortestJobFirst(ShortestJobFirst::by_aged(JobSize::PrefillTokens, aging))
+            }
+            _ => Self::new(kind),
+        }
+    }
+
     pub fn new(kind: PendingOrderKind) -> Self {
         match kind {
             PendingOrderKind::SessionStart => Self::SessionStart(SessionStartOrder::new()),
@@ -112,6 +123,11 @@ impl PendingOrderPolicy for PendingOrder {
     #[inline]
     fn refresh_head(&mut self, resident_prefix_tokens: &mut dyn FnMut(AdmissionCandidate) -> u32) {
         dispatch!(self, inner => inner.refresh_head(resident_prefix_tokens))
+    }
+
+    #[inline]
+    fn on_prefill_scheduled(&mut self, tokens: u64) {
+        dispatch!(self, inner => inner.on_prefill_scheduled(tokens))
     }
 
     #[inline]
@@ -263,6 +279,12 @@ pub trait PendingOrderPolicy {
     /// nothing, and the lifecycle calls this unconditionally.
     fn refresh_head(&mut self, _resident_prefix_tokens: &mut dyn FnMut(AdmissionCandidate) -> u32) {
     }
+
+    /// `tokens` of prefill ran in this policy's partition in one step: every
+    /// scheduled chunk, a started prompt's continuation chunks included (SGLang
+    /// `Scheduler.run_batch` adds `batch.extend_num_tokens` to
+    /// `processed_tokens_counter`). Default no-op: only an aged order reads it.
+    fn on_prefill_scheduled(&mut self, _tokens: u64) {}
 
     fn peek(&self) -> Option<AdmissionCandidate>;
     fn pop(&mut self, context: &mut Self::Context) -> Option<AdmissionCandidate>;

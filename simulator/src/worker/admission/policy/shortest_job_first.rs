@@ -69,6 +69,15 @@ pub struct ShortestJobFirst {
     queued_kv_tokens: u64,
     queued_prompt_tokens: u64,
     size: JobSize,
+    /// SGLang `--shortest-prefill-aging-factor`: each prefill token run while
+    /// a request waits lowers its rank by this many tokens. Every waiter ages
+    /// by the same count, so the rank is the static key
+    /// `work + aging * handed_out_at_enqueue`. 0 is pure shortest-first.
+    aging: f64,
+    /// Prefill tokens run in this partition so far, chunk by chunk as they are
+    /// scheduled (SGLang's `processed_tokens_counter`), fed by
+    /// [`PendingOrderPolicy::on_prefill_scheduled`].
+    handed_out: u64,
 }
 
 impl ShortestJobFirst {
@@ -83,6 +92,16 @@ impl ShortestJobFirst {
             ..Self::default()
         }
     }
+
+    /// Order by `size`, aged as SGLang's `--shortest-prefill-aging-factor`.
+    pub fn by_aged(size: JobSize, aging: f64) -> Self {
+        assert!(aging >= 0.0 && aging.is_finite(), "aging must be >= 0");
+        Self {
+            size,
+            aging,
+            ..Self::default()
+        }
+    }
 }
 
 impl PendingOrderPolicy for ShortestJobFirst {
@@ -91,12 +110,16 @@ impl PendingOrderPolicy for ShortestJobFirst {
     fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
-        let work = self.size.of(&candidate);
+        let work = self.size.of(&candidate) + (self.aging * self.handed_out as f64) as u64;
         self.queue.push(ShortestWorkFirst { candidate, work });
     }
 
     fn peek(&self) -> Option<AdmissionCandidate> {
         self.queue.peek().map(|entry| entry.candidate)
+    }
+
+    fn on_prefill_scheduled(&mut self, tokens: u64) {
+        self.handed_out += tokens;
     }
 
     fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
@@ -211,6 +234,57 @@ mod tests {
 
         assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(0));
         assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+    }
+
+    #[test]
+    fn aging_lets_a_long_waiter_pass_a_shorter_late_arrival() {
+        // A (50 tokens) waits; B (10) goes first and 10 prefill tokens run.
+        // C (45) arrives after that: pure shortest-first takes C, but A has aged
+        // by 1.0 x 10 tokens since C's clock started, so A (50) beats C (45 + 10).
+        let order = |aging: f64| {
+            let mut policy = if aging > 0.0 {
+                ShortestJobFirst::by_aged(JobSize::PrefillTokens, aging)
+            } else {
+                ShortestJobFirst::by(JobSize::PrefillTokens)
+            };
+            policy.push(candidate(0, 0, 50, 1), &mut ());
+            policy.push(candidate(1, 1, 10, 1), &mut ());
+            assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+            policy.on_prefill_scheduled(10);
+            policy.push(candidate(2, 2, 45, 1), &mut ());
+            [policy.pop(&mut ()), policy.pop(&mut ())].map(|c| c.unwrap().request_id.0)
+        };
+        assert_eq!(order(0.0), [2, 0]);
+        assert_eq!(order(1.0), [0, 2]);
+        // Too little aging to close the 5-token gap: still shortest-first.
+        assert_eq!(order(0.4), [2, 0]);
+    }
+
+    #[test]
+    fn only_scheduled_prefill_ages_waiters() {
+        // Popping a request runs none of its prefill: the clock moves only when
+        // tokens are scheduled.
+        let mut policy = ShortestJobFirst::by_aged(JobSize::PrefillTokens, 1.0);
+        policy.push(candidate(0, 0, 64, 1), &mut ());
+        policy.pop(&mut ());
+        policy.push(candidate(1, 1, 7, 1), &mut ());
+        policy.on_prefill_scheduled(8);
+        policy.push(candidate(2, 2, 5, 1), &mut ());
+        // Keys 7 + 0 and 5 + 8: the earlier, longer waiter goes first.
+        assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+    }
+
+    #[test]
+    fn aged_ordering_is_chosen_only_for_shortest_prefill_first() {
+        use crate::worker::admission::policy::{PendingOrder, PendingOrderKind};
+        assert!(matches!(
+            PendingOrder::new_aged(PendingOrderKind::ShortestPrefillFirst, 0.5),
+            PendingOrder::ShortestJobFirst(ShortestJobFirst { aging, .. }) if aging == 0.5
+        ));
+        assert!(matches!(
+            PendingOrder::new_aged(PendingOrderKind::Fifo, 0.5),
+            PendingOrder::Fifo(_)
+        ));
     }
 
     #[test]

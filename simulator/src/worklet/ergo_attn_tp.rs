@@ -137,6 +137,14 @@ pub struct ErgoAttnTpWorkletConfig {
     pub kv_block_size: u32,
     /// Largest total token count across TP ranks for SP collective sweep grids.
     pub max_total_tokens: u32,
+    /// vLLM's sequence-parallel residual (`true`): row all-gather before `wqkv`,
+    /// reduce-scatter after `wo`, norms on `T_shard`. `false` is SGLang's TP
+    /// layout: the residual is replicated, `wqkv`/`wo` run on all `T` rows with
+    /// no gather/scatter, and the caller charges the all-reduce after `wo`.
+    pub sequence_parallel: bool,
+    /// Multiplies the `attn_prefill` kernel's DB time: the DB prices BF16
+    /// Q/K/V, SGLang's FP8-KV `trtllm_mha` runs FP8 Q/K/V (1.0 = as priced).
+    pub prefill_attn_time_scale: f32,
     /// `VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS` (2048).
     pub fused_ag_min_rows: u32,
     /// `VLLM_ERGO_SP_FUSED_REDUCE_SCATTER_MIN_ROWS` (1024).
@@ -168,6 +176,7 @@ pub struct ErgoAttnTpWorkletResolved {
     pub attn_decode: PagedAttnBatchDecodeKernelConfig,
     pub prefill_kv_dequant: Option<ElementwiseKernelConfig>,
     pub attn_prefill: PagedAttnBatchPrefillKernelConfig,
+    pub prefill_attn_time_scale: f32,
     pub wo_gemm: SingleGemmKernelConfig,
     pub wo_rs: Option<MoeEpReduceScatterKernelConfig>,
     pub wo_fused_rs: Option<CuteGemmRsKernelConfig>,
@@ -206,6 +215,7 @@ pub struct ErgoAttnTpWorklet {
     attn_decode_tier1: Option<Op<PagedAttnBatchDecodeKernel>>,
     prefill_kv_dequant: Option<Op<ElementwiseKernel>>,
     attn_prefill: Op<PagedAttnBatchPrefillKernel>,
+    prefill_attn_time_scale: f32,
     wo_gemm: Op<SingleGemmKernel>,
     wo_rs: Option<Op<MoeEpReduceScatterKernel>>,
     wo_fused_rs: Option<Op<CuteGemmRsKernel>>,
@@ -254,8 +264,9 @@ impl ErgoAttnTpWorklet {
         } else {
             None
         };
-        let has_tp = cfg.tp_size > 1;
+        let has_tp = cfg.tp_size > 1 && cfg.sequence_parallel;
         ErgoAttnTpWorkletResolved {
+            prefill_attn_time_scale: cfg.prefill_attn_time_scale,
             tp_size: cfg.tp_size,
             is_global,
             heads_per_rank,
@@ -468,6 +479,7 @@ impl ErgoAttnTpWorklet {
                     bridge,
                 )?),
             ),
+            prefill_attn_time_scale: r.prefill_attn_time_scale,
             wo_gemm: Op::new(
                 mk("wo_gemm"),
                 Arc::new(SingleGemmKernel::build(mk("wo_gemm"), r.wo_gemm, bridge)?),
@@ -660,14 +672,17 @@ impl ErgoAttnTpWorklet {
         } else {
             input.prefill_chunks.clone()
         };
-        push(
-            &self.attn_prefill,
-            PagedAttnBatchPrefillKernelInput {
-                requests: prefill_reqs,
-            },
-            input.prefill_chunks.is_empty(),
-            ev,
-        );
+        let prefill_input = PagedAttnBatchPrefillKernelInput {
+            requests: prefill_reqs,
+        };
+        let mut prefill_metrics = if input.prefill_chunks.is_empty() {
+            LeafMetrics::ZERO
+        } else {
+            self.attn_prefill.kernel.eval(&prefill_input)
+        };
+        prefill_metrics.m.time_ms *= self.prefill_attn_time_scale;
+        prefill_metrics.m.energy_j *= self.prefill_attn_time_scale;
+        ev.push(prefill_metrics, || prefill_input.clone().into());
 
         // 5. wo: when tp > 1, cute_gemm_rs if T >= 1024 else single_gemm + moe_ep_reduce_scatter;
         //    when tp == 1, single_gemm directly (no TP communication).

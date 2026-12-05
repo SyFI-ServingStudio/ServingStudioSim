@@ -107,7 +107,12 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     let acceptance_seed = config.speculative_acceptance_seed.unwrap_or(0);
     let admission = ChunkedPrefillAdmission::with_decode_completion(
         (0..num_partitions)
-            .map(|_| (PendingOrder::new(config.pending_order), ()))
+            .map(|_| {
+                (
+                    PendingOrder::new_aged(config.pending_order, config.pending_order_aging),
+                    (),
+                )
+            })
             .collect(),
         max_batch_tokens,
         config.batch_policy,
@@ -119,7 +124,11 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     let admission = match chunk_end_alignment {
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
-    };
+    }
+    .with_prefill_schedule_interval(config.prefill_schedule_interval)
+    .with_prefill_schedule_mode(config.prefill_schedule_mode)
+    .with_prefill_schedule_min_decodes(config.prefill_schedule_min_decodes)
+    .with_max_running_requests(config.max_running_requests);
 
     IterBatchWorker::from_components(
         essentials.context,

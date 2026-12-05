@@ -59,8 +59,14 @@ pub struct ErgoMegaMoeEpWorkletResolved {
 
 #[derive(Clone, Debug, Default)]
 pub struct ErgoMegaMoeEpWorkletInput {
-    /// Per-rank token shard `T_shard = cdiv(T, tp)`.
+    /// Per-rank token shard `T_shard = cdiv(T, tp)`: the rows the router, top-k
+    /// and post-FFN norm run on (all `T` rows when the residual is replicated).
     pub shard_tokens: u32,
+    /// Rows the expert kernel is priced at, when they differ from
+    /// `shard_tokens`. SGLang's all-reduce EP routes every token on every rank
+    /// and each rank runs its own experts on them: the same expert work per rank
+    /// as EP dispatch of `cdiv(T, ep)` rows, so the kernel is priced there.
+    pub expert_tokens: Option<u32>,
 }
 
 pub struct ErgoMegaMoeEpWorklet {
@@ -186,10 +192,11 @@ impl ErgoMegaMoeEpWorklet {
             zero,
             ev,
         );
+        let e = input.expert_tokens.unwrap_or(m);
         push(
             &self.mega_moe,
-            MegaMoeRelu2PostnormKernelInput { num_tokens: m },
-            zero,
+            MegaMoeRelu2PostnormKernelInput { num_tokens: e },
+            zero || e == 0,
             ev,
         );
         push(

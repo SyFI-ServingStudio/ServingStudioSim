@@ -42,7 +42,7 @@ use crate::worker::config::PrefixTierSpec;
 use crate::worker::{
     build_barebone_worker, build_chunked_prefill_worker, build_hp_worker, build_speculative_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
-    KvAdmissionConfig, PendingOrderKind, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
+    KvAdmissionConfig, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
 use super::Deployment;
@@ -145,6 +145,7 @@ impl Deployment for UnifiedDeployment {
                 batch_policy,
                 kv_admission,
                 gpu_time_multiplier,
+                pending_order,
                 // Read by the two helpers below so this arm keeps the same
                 // bindings as its siblings.
                 ..
@@ -152,7 +153,7 @@ impl Deployment for UnifiedDeployment {
                 *attn_gpu_memory_gb,
                 *gpu_time_multiplier,
                 Some(*max_batch_tokens),
-                PendingOrderKind::Fifo,
+                *pending_order,
                 PrefixCacheMode::Opportunistic,
                 PrefixCachePolicy::Lru,
                 None,
@@ -173,6 +174,13 @@ impl Deployment for UnifiedDeployment {
             prefix_cache_max_gpu_memory_gb,
             attn_gpu_memory_gb,
         )?;
+        let PrefillScheduleSettings {
+            prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            max_running_requests,
+            pending_order_aging,
+        } = prefill_schedule_settings(&g.worker)?;
         let mut worker_config = WorkerConfig {
             attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
             log_output_token_times: cfg.io.log_output_token_times,
@@ -195,6 +203,11 @@ impl Deployment for UnifiedDeployment {
                 | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
                 _ => DpPlacement::RoundRobin,
             },
+            prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            max_running_requests,
+            pending_order_aging,
             back_batching: match &g.worker {
                 IterWorkerSel::ChunkedPrefill {
                     back_flush,
@@ -1370,6 +1383,63 @@ fn prefill_gpu_time_multiplier(worker: &IterWorkerSel) -> anyhow::Result<Option<
     Ok(multiplier)
 }
 
+/// How a worker throttles prefill and caps running requests: the vLLM / SGLang
+/// scheduling knobs the `chunked_prefill` and `speculative` selectors carry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrefillScheduleSettings {
+    prefill_schedule_interval: u32,
+    prefill_schedule_mode: crate::worker::config::PrefillScheduleMode,
+    prefill_schedule_min_decodes: u32,
+    max_running_requests: Option<u32>,
+    pending_order_aging: f64,
+}
+
+/// Read and validate [`PrefillScheduleSettings`]; every other worker gets the
+/// defaults (prefill every step, no cap, pure order).
+fn prefill_schedule_settings(worker: &IterWorkerSel) -> anyhow::Result<PrefillScheduleSettings> {
+    let settings = match worker {
+        IterWorkerSel::ChunkedPrefill {
+            prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            max_running_requests,
+            pending_order_aging,
+            ..
+        }
+        | IterWorkerSel::Speculative {
+            prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            max_running_requests,
+            pending_order_aging,
+            ..
+        } => PrefillScheduleSettings {
+            prefill_schedule_interval: *prefill_schedule_interval,
+            prefill_schedule_mode: *prefill_schedule_mode,
+            prefill_schedule_min_decodes: prefill_schedule_min_decodes.unwrap_or(0),
+            max_running_requests: *max_running_requests,
+            pending_order_aging: pending_order_aging.unwrap_or(0.0),
+        },
+        _ => PrefillScheduleSettings {
+            prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: 0,
+            max_running_requests: None,
+            pending_order_aging: 0.0,
+        },
+    };
+    if !(settings.pending_order_aging >= 0.0 && settings.pending_order_aging.is_finite()) {
+        bail!("unified: worker.pending_order_aging must be >= 0");
+    }
+    if settings.max_running_requests == Some(0) {
+        bail!("unified: worker.max_running_requests must be at least 1");
+    }
+    if settings.prefill_schedule_interval == 0 {
+        bail!("unified: worker.prefill_schedule_interval must be at least 1");
+    }
+    Ok(settings)
+}
+
 /// Draft candidate count, carried by the `speculative` selector only. Every other
 /// worker leaves it at `0`, which is what marks it as not speculating.
 fn speculative_draft_tokens(worker: &IterWorkerSel) -> u32 {
@@ -1561,6 +1631,11 @@ mod tests {
             max_batch_tokens: 2048,
             batch_policy: BatchPolicy::Mix,
             kv_admission: crate::worker::config::KvAdmissionSpec::default(),
+            prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: None,
+            max_running_requests: None,
+            pending_order_aging: None,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             dp_placement: DpPlacement::RoundRobin,
@@ -1747,9 +1822,15 @@ pools:
             attn_gpu_memory_gb: 180.0,
             max_batch_tokens: 8192,
             draft_tokens,
+            pending_order: crate::worker::PendingOrderKind::Fifo,
             acceptance_seed: Some(7),
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
+            prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: None,
+            max_running_requests: None,
+            pending_order_aging: None,
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             kv_accounting: Default::default(),
@@ -1845,6 +1926,90 @@ pools:
         for worker in [barebone_worker(), hp_worker(), chunked_prefill_worker()] {
             assert_eq!(speculative_draft_tokens(&worker), 0);
             assert_eq!(speculative_acceptance_seed(&worker), None);
+        }
+    }
+
+    #[test]
+    fn a_speculative_worker_parses_sglang_scheduling() {
+        let worker: IterWorkerSel = serde_yaml::from_str(
+            r#"
+type: speculative
+attn_gpu_memory_gb: 180.0
+max_batch_tokens: 8192
+draft_tokens: 3
+pending_order: shortest-prefill-first
+pending_order_aging: 0.5
+prefill_schedule_interval: 4
+prefill_schedule_mode: sglang
+prefill_schedule_min_decodes: 2
+max_running_requests: 32
+"#,
+        )
+        .expect("speculative worker parses");
+        let IterWorkerSel::Speculative { pending_order, .. } = &worker else {
+            panic!("expected the speculative selector")
+        };
+        // Before, the speculative worker always ran FIFO.
+        assert_eq!(
+            *pending_order,
+            crate::worker::PendingOrderKind::ShortestPrefillFirst
+        );
+        assert_eq!(
+            prefill_schedule_settings(&worker).unwrap(),
+            PrefillScheduleSettings {
+                prefill_schedule_interval: 4,
+                prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Sglang,
+                prefill_schedule_min_decodes: 2,
+                max_running_requests: Some(32),
+                pending_order_aging: 0.5,
+            }
+        );
+    }
+
+    #[test]
+    fn scheduling_settings_default_off_and_reject_impossible_values() {
+        // Defaults: vLLM's every-step prefill, no cap, pure order.
+        let defaults = prefill_schedule_settings(&chunked_prefill_worker()).unwrap();
+        assert_eq!(
+            defaults.prefill_schedule_mode,
+            crate::worker::config::PrefillScheduleMode::Vllm
+        );
+        assert_eq!(defaults.max_running_requests, None);
+        assert_eq!(defaults.pending_order_aging, 0.0);
+        assert_eq!(prefill_schedule_settings(&hp_worker()).unwrap(), defaults);
+
+        let with = |edit: &dyn Fn(&mut IterWorkerSel)| {
+            let mut worker = chunked_prefill_worker();
+            edit(&mut worker);
+            prefill_schedule_settings(&worker).unwrap_err().to_string()
+        };
+        let cap_zero = with(&|w| {
+            if let IterWorkerSel::ChunkedPrefill {
+                max_running_requests,
+                ..
+            } = w
+            {
+                *max_running_requests = Some(0);
+            }
+        });
+        assert!(
+            cap_zero.contains("max_running_requests must be at least 1"),
+            "{cap_zero}"
+        );
+        for aging in [-1.0, f64::NAN, f64::INFINITY] {
+            let error = with(&|w| {
+                if let IterWorkerSel::ChunkedPrefill {
+                    pending_order_aging,
+                    ..
+                } = w
+                {
+                    *pending_order_aging = Some(aging);
+                }
+            });
+            assert!(
+                error.contains("pending_order_aging must be >= 0"),
+                "{aging}: {error}"
+            );
         }
     }
 
