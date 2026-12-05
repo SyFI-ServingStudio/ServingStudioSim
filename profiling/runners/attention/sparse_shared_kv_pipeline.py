@@ -59,10 +59,13 @@ def _load(
     for i in range(triton.cdiv(K * P, B)):
         s = i % stages
         phase = (i // stages) & 1
-        pl.enter_scope("load: wait ring")
+        # Proton cannot lower two separately instrumented copies of this warp role.
+        if producer == 0:
+            pl.enter_scope("load: wait ring")
         mbarrier.wait(free.index(s), phase ^ 1)
-        pl.exit_scope("load: wait ring")
-        pl.enter_scope("load: remap and TMA")
+        if producer == 0:
+            pl.exit_scope("load: wait ring")
+            pl.enter_scope("load: remap and TMA")
         bar = ready.index(s)
         sm = ks.index(s)
         mbarrier.expect(bar, (page_end - page_begin) * P * 256 if perpage else B * 256)
@@ -96,7 +99,8 @@ def _load(
             block = gl.load(blocks + row * K + j // P, j < K * P, other=-1)
             page = gl.load(table + req * C + block, block >= 0, other=-1)
             tma.async_gather(desc, page * P + j % P, 0, bar, sm)
-        pl.exit_scope("load: remap and TMA")
+        if producer == 0:
+            pl.exit_scope("load: remap and TMA")
 
 
 @gluon.jit
