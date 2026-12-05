@@ -175,6 +175,9 @@ struct PredictConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PredictCase {
+    /// Resident prefixes that first enter context parallelism this step.
+    #[serde(default)]
+    cp_prefix_broadcast_tokens: Vec<u32>,
     groups: Vec<PredictGroup>,
 }
 
@@ -638,6 +641,10 @@ fn iter_inputs(
         .map(|(idx, case)| {
             // Mirror `UnifiedIterExecution`: exact ragged EP source sizes are a
             // model-declared input capability, derived from the same DP groups.
+            let mut case = case;
+            let cp_prefix_broadcast_tokens = std::mem::take(&mut case.cp_prefix_broadcast_tokens);
+            ensure!(cp_prefix_broadcast_tokens.is_empty() || model.broadcasts_prefill_prefix(),
+                "prefix broadcasts require a context-parallel prefill arch");
             let groups = case
                 .into_groups(expected_groups, max_model_len)
                 .with_context(|| format!("case {idx}"))?;
@@ -647,6 +654,7 @@ fn iter_inputs(
                 Vec::new()
             };
             let input = UnifiedArchInput {
+                cp_prefix_broadcast_tokens,
                 groups,
                 tokens_per_source_rank,
                 back_pass: None,

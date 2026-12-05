@@ -85,3 +85,5 @@ minimax_m4_dp_attn_ep_moe_dspark:
   name: "DP attention, EP MegaMoE, DSpark speculative decoding"
 minimax_m4_owner_attn_ep_moe_dspark:
   name: "Request-owned attention, TP projections, EP MegaMoE, DSpark speculative decoding"
+minimax_m4_cp_prefill_ep_moe:
+  name: "Context-parallel prefill, TP projections, EP MoE"

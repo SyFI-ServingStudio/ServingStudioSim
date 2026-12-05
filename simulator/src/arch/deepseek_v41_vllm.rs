@@ -2796,7 +2796,7 @@ mod tests {
             &UnifiedArchInput {
                 groups: vec![ArchGroupInput::default(), ArchGroupInput::default()],
                 tokens_per_source_rank: vec![],
-                back_pass: None,
+                ..Default::default()
             },
             None,
         )
@@ -2948,7 +2948,7 @@ mod tests {
         UnifiedArchInput {
             groups: vec![group(prefill, decode)],
             tokens_per_source_rank: vec![],
-            back_pass: None,
+            ..Default::default()
         }
     }
 

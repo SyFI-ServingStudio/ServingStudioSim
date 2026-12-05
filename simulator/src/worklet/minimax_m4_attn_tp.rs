@@ -573,6 +573,14 @@ pub(crate) fn eval_sparse_attention(
         };
         push(attn_decode, i, false, ev);
     }
+    eval_sparse_prefill(attn_prefill, prefill_chunks, ev);
+}
+
+pub(crate) fn eval_sparse_prefill(
+    attn_prefill: &Op<SparseSharedKvMqaAttentionKernel>,
+    prefill_chunks: &[(u32, u32)],
+    ev: &mut Evaluator,
+) {
     let mut acc = LeafMetrics::ZERO;
     let (mut rows, mut ctx) = (0u32, 0u32);
     for &(prefix, append) in prefill_chunks {

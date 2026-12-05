@@ -2222,7 +2222,7 @@ mod tests {
             let batch = UnifiedArchInput {
                 groups,
                 tokens_per_source_rank: vec![514; usize::from(dp_size)],
-                back_pass: None,
+                ..Default::default()
             };
             let mut slots = Vec::new();
             let mut scratch = Vec::new();
@@ -2546,7 +2546,7 @@ mod tests {
                 total_kv_len: 100_001,
             }],
             tokens_per_source_rank: vec![1],
-            back_pass: None,
+            ..Default::default()
         };
         nospec.eval_iter_with_inputs(&ns_hit, &mut slots, &mut scratch, &mut inputs);
         match &inputs[ns_dec] {

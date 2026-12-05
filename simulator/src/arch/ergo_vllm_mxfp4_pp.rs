@@ -1008,7 +1008,7 @@ mod tests {
                 total_kv_len: 4096 + 8192,
             }],
             tokens_per_source_rank: vec![514],
-            back_pass: None,
+            ..Default::default()
         };
         let mut slots = Vec::new();
         let mut scratch = Vec::new();
@@ -1046,7 +1046,7 @@ mod tests {
                 total_kv_len: 100_001,
             }],
             tokens_per_source_rank: vec![1],
-            back_pass: None,
+            ..Default::default()
         };
         stage0.eval_iter_with_inputs(&hit, &mut slots, &mut scratch, &mut inputs);
         match &inputs[i_dec] {
@@ -1072,7 +1072,7 @@ mod tests {
                 total_kv_len: 1,
             }],
             tokens_per_source_rank: vec![1],
-            back_pass: None,
+            ..Default::default()
         };
         stage0.eval_iter_with_inputs(&prompt1, &mut slots, &mut scratch, &mut inputs);
         match &inputs[i_pre] {

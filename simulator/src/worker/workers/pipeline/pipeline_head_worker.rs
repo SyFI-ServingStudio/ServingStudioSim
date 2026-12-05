@@ -329,6 +329,7 @@ where
             let back = UnifiedArchInput {
                 groups: vec![Default::default(); input.groups.len()],
                 tokens_per_source_rank: Vec::new(),
+                cp_prefix_broadcast_tokens: Vec::new(),
                 back_pass: input.back_pass.take(),
             };
             input.back_pass = Some(vec![Vec::new(); back.back_pass.as_ref().unwrap().len()]);

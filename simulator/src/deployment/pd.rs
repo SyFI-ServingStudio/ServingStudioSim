@@ -93,7 +93,10 @@ impl Deployment for PdDeployment {
         // The KV-transfer cost source: the profiled inter-node p2p curve, keyed
         // on the decode GPU (receiver). Built once here (the bridge lives at L7)
         // and handed to the flow's shared `GpuCluster`.
-        let cost = build_transfer_cost(&dg.gpu, bridge)?;
+        let IterWorkerSel::PdDecode { kv_transfer_profile_gpu, .. } = &dg.worker else {
+            unreachable!("validated above")
+        };
+        let cost = build_transfer_cost(kv_transfer_profile_gpu.as_deref().unwrap_or(&dg.gpu), bridge)?;
 
         // Only the pairs actually exercised are wired (add a new arm when a new
         // pairing is needed). Each arm builds both pools' concrete models (own
@@ -219,11 +222,23 @@ impl Deployment for PdDeployment {
                     cost,
                 ))
             }
+            (IterArchSel::MinimaxM4CpPrefillEpMoe { .. }, IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. }) => {
+                let p = {
+                    let _scope = bridge.with_backend_overrides("prefill", cfg.backends.get("prefill"));
+                    Arc::new(arch_build::minimax_m4_target(&pg.arch, &pg.gpu, MODEL_NAME, bridge)?)
+                };
+                let d = {
+                    let _scope = bridge.with_backend_overrides("decode", cfg.backends.get("decode"));
+                    Arc::new(arch_build::minimax_m4_target(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)
+                };
+                Ok(assemble_pd_flow(p, d, store, prefill_wc, decode_wc, log_dir,
+                    pg.gpu.clone(), dg.gpu.clone(), prefill_cfg, decode_cfg, cost))
+            }
             (p, d) => bail!(
                 "pd: unsupported prefill/decode arch pairing \
                  (got prefill={p:?}, decode={d:?}); wired pairs: \
                  dense_tp→dense_tp, dense_tp→dp_attn_tp_ffn, \
-                 ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe"
+                 ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe, minimax_m4_cp_prefill_ep_moe→minimax_m4_owner_attn_ep_moe_dspark"
             ),
         }
     }

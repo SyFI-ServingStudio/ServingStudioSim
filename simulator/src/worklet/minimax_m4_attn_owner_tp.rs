@@ -139,6 +139,13 @@ impl MinimaxM4AttnOwnerTpWorklet {
             cfg.tp_size >= 2,
             "owner attention needs a projection group of >= 2 ranks"
         );
+        Self::resolve_projections(cfg)
+    }
+
+    /// The CP worklet also uses the rank-local geometry at projection width one.
+    pub(crate) fn resolve_projections(
+        cfg: &MinimaxM4AttnOwnerTpWorkletConfig,
+    ) -> MinimaxM4AttnOwnerTpWorkletResolved {
         assert!(
             cfg.num_q_heads % cfg.tp_size == 0,
             "num_q_heads {} must divide by tp_size {}",
