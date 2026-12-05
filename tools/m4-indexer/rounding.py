@@ -3,7 +3,7 @@
 import torch
 
 from profiling.runners.attention.block_indexer_native import PreparedIndexer
-from profiling.runners.attention.fused_block_indexer_decode import check, operands
+from profiling.runners.attention.fused_block_indexer_decode import check, dequant, operands
 
 
 def quant(x):
@@ -54,5 +54,25 @@ def main():
         )
 
 
+def saturation():
+    # Same seeded stress case as validate_decode. Count eligible, non-mandatory
+    # scores which become infinity, so that the threshold ties can be interpreted.
+    q, qs, cache, table, ends, _ = operands(3, 104003, 9)
+    g = torch.Generator(device=q.device).manual_seed(3)
+    qs.random_(119, 136, generator=g)
+    cache[:, 4096:].random_(119, 136, generator=g)
+    counts = []
+    for b in range(3):
+        pages = cache[table[b].long()]
+        keys = dequant(pages[:, :4096].reshape(-1, 64), pages[:, 4096:].reshape(-1, 4))
+        for r, end in enumerate(ends[b].tolist()):
+            scores = torch.full(((end + 15) // 16 * 4,), -torch.inf, device=q.device)
+            scores[: end // 4] = (dequant(q[b, r], qs[b, r]) @ keys[: end // 4].T).amax(0)
+            scores = scores.view(-1, 4).amax(1)[1:-1] * (128**-0.5)
+            counts.append(int(torch.isposinf(scores.half()).sum()))
+    print("Wide-scale FP16 +infinity counts per row among non-mandatory blocks:", counts)
+
+
 if __name__ == "__main__":
     main()
+    saturation()

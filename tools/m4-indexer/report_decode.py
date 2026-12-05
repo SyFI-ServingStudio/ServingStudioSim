@@ -66,6 +66,7 @@ def build(db_dir, logs):
             context_tokens=c,
             rows_per_request=9,
             cache_bytes=phases["cache_bytes"],
+            physical_page_bytes=b * math.ceil((c // 4) / 64) * 4352,
             flat_library_us=phases["floor_library_us"],
             flat_read_us=min(phases["cold_reads_us"]),
             mma_rate_pf_s=mma_pfs,
