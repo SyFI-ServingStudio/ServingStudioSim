@@ -38,8 +38,6 @@ def run():
         name, path = prepare(owner)
         run_prediction(name, path)
         raw = ROOT / "timing" / name / "raw/cost_log/worker_predict_0.parquet"
-        if not raw.exists():
-            return
         times.append(pq.read_table(raw, columns=["total_time_ms"])["total_time_ms"].to_pylist())
     # Match the simulator's 1 KiB..256 MiB piecewise-linear cached B200 P2P
     # curve, including last-segment extrapolation for very large handoffs.

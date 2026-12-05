@@ -57,7 +57,7 @@ def prepare(gpu, width, budget):
     return name, path
 
 
-def run_prediction(name, path):
+def run_prediction(name, path, *, allow_missing=False):
     exports = ROOT / "exports"
     exports.mkdir(parents=True, exist_ok=True)
     # The bridge appends each collector's results to the file, even on a
@@ -71,7 +71,7 @@ def run_prediction(name, path):
                                 env=env, stdout=log, stderr=subprocess.STDOUT)
     print(f"{name} exit={result.returncode}", flush=True)
     if result.returncode:
-        if not work.exists() or "missing profile entry" not in (exports / f"{name}.log").read_text():
+        if not allow_missing or not work.exists() or "missing profile entry" not in (exports / f"{name}.log").read_text():
             result.check_returncode()
 
 
@@ -82,12 +82,14 @@ def main():
                         default=[0, 1, 2, 4, 8], help="0 selects the TP8 baseline")
     parser.add_argument("--chunk", type=int, choices=[4096, 8192, 32768], default=8192)
     parser.add_argument("--run", action="store_true")
+    parser.add_argument("--allow-missing", action="store_true",
+                        help="Collect missing profile specs instead of failing the timing run")
     args = parser.parse_args()
     for width in args.width:
         name, path = prepare(args.gpu, width, args.chunk)
         if not args.run:
             continue
-        run_prediction(name, path)
+        run_prediction(name, path, allow_missing=args.allow_missing)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ def main():
     for budget in (8192, 32768):
         for width in (0, 1, 2, 4, 8):
             name, config = prepare("B300", width, budget)
-            run_prediction(name, config)
+            run_prediction(name, config, allow_missing=True)
             files.append(ROOT / "exports" / f"{name}.json")
     pd = ROOT / "exports/B300-pd.json"
     env = dict(os.environ, SERVINGSTUDIO_NO_GPU="1", CUDA_VISIBLE_DEVICES="")
