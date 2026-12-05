@@ -54,3 +54,19 @@ def test_frozen_fa4_source_hashes():
     for line in manifest.read_text().splitlines():
         digest, relative = line.split("  ")
         assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == digest, relative
+
+
+def test_centered_fp32_oracle_cancels_a_common_rotary_offset():
+    # Both tokens have the same large rotary projection. Their relative
+    # attention weight depends only on the difference between the suffixes.
+    args = make_inputs(1, 2, 1, 256, 192, 16, 1, 0, device="cpu")
+    q, cache, *_ = args
+    q.zero_()
+    cache.zero_()
+    q[:, :, :64].fill_(448)
+    cache[:, :64].fill_(448)
+    q[0, 0, 64] = 1
+    cache[1, 64] = 0.5
+    expected = torch.zeros(1, 192, dtype=torch.bfloat16)
+    expected[0, 0] = 0.5 * torch.sigmoid(torch.tensor(0.5 / 16))
+    assert torch.equal(reference(args, 16, 0, center_keys=True), expected)

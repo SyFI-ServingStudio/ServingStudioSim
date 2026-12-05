@@ -7,7 +7,7 @@ import torch
 from profiling.runners.attention.sparse_shared_kv_inputs import check_output, make_inputs, reference
 
 
-def check(backend):
+def check(backend, require_native_extreme=False):
     if backend == "sm100_paged_umma":
         from profiling.runners.attention.sparse_shared_kv_mqa_attention import (
             make_umma_launch as build,
@@ -36,7 +36,16 @@ def check(backend):
             q[:, :, :64].fill_(sign * magnitude)
             kv[:, :64].fill_(magnitude)
             expected = torch.stack(
-                [reference(args, 16, row, ordered_dot=magnitude == 448) for row in range(len(q))]
+                [
+                    reference(
+                        args,
+                        16,
+                        row,
+                        ordered_dot=magnitude == 448 and heads == 128,
+                        center_keys=magnitude == 448 and heads == 16,
+                    )
+                    for row in range(len(q))
+                ]
             )
             launch()
             check_output(out, expected)
@@ -45,11 +54,9 @@ def check(backend):
                 native = torch.stack([reference(args, 16, row) for row in range(len(q))])
                 error = (out.float() - native.float()).norm(dim=-1)
                 scale = native.float().norm(dim=-1).clamp_min(1e-30)
-                print(
-                    f"{backend} default cuBLAS extreme-fixture error {(error / scale).max().item():.4%}",
-                    flush=True,
-                )
-                if heads == 128:
+                max_error = (error / scale).max().item()
+                print(f"{backend} default cuBLAS extreme-fixture error {max_error:.4%}", flush=True)
+                if heads == 128 or require_native_extreme:
                     check_output(out, native)
             print(
                 f"{backend} signed common logit offset {sign * 4 * magnitude**2} passed", flush=True
@@ -99,4 +106,10 @@ def check(backend):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=["sm100_paged_umma", "fa4_paged_prefill"])
-    check(parser.parse_args().backend)
+    parser.add_argument(
+        "--require-native-extreme",
+        action="store_true",
+        help="Also enforce the native cuBLAS oracle on the extreme offset fixture.",
+    )
+    options = parser.parse_args()
+    check(options.backend, options.require_native_extreme)

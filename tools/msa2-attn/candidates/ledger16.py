@@ -25,7 +25,10 @@ from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared,
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from profiling.runners.attention.sparse_shared_kv_layout import get_tmem_reg_layout
-from profiling.runners.attention.sparse_shared_kv_precision import _ordered_row
+from profiling.runners.attention.sparse_shared_kv_precision import (
+    _precise_row,
+    _selected_keys_exceed,
+)
 
 
 @gluon.jit
@@ -412,10 +415,11 @@ def _pipeline(
         # The diagnostic full path uses the production score bound.
         q_layout: gl.constexpr = BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
         q_abs = gl.abs(q.load(gl.constexpr(q_layout)).to(gl.float32))
-        raw_score_bound = gl.max(gl.sum(q_abs, 1), 0) * 448.0
-        needs_ordered = raw_score_bound > 131072.0
-        if (RUNG != 5 or gl.load(CTRL) != 0) and needs_ordered:
-            _ordered_row(Q, KV, BLOCK, TAB, REQ, POS, OUT, C, H, K, P, 0)
+        query_l1 = gl.max(gl.sum(q_abs, 1), 0)
+        needs_replay = query_l1 * 448.0 > 131072.0
+        if (RUNG != 5 or gl.load(CTRL) != 0) and needs_replay:
+            if _selected_keys_exceed(KV, BLOCK, TAB, REQ, POS, C, K, P, query_l1):
+                _precise_row(Q, KV, BLOCK, TAB, REQ, POS, OUT, C, H, K, P, 0)
 
 
 def make_launch(
