@@ -1,0 +1,12 @@
+gpu,backend,heads,rows_per_request,rows,outliers,min_us,max_us,use
+NVIDIA B200,fa4_paged_prefill,128,0,306,0,7.681421,2594.8366454081633,refilled native
+NVIDIA B200,sm100_paged_umma,16,0,315,0,4.98649,1146.612180476731,refilled native
+NVIDIA B200,sm100_paged_umma,128,0,306,0,10.11449,6322.9014375,preserved
+NVIDIA B200,triton,16,0,315,0,4.035781,5957.58,preserved
+NVIDIA B200,triton,128,0,306,0,4.793661,31736.5993,preserved
+NVIDIA B200,trtllm_selected_pages,16,0,315,0,9.861996,1402.044586971587,comparator only
+NVIDIA B200,trtllm_selected_pages,128,0,306,0,13.397377,3378.50997199341,comparator only
+NVIDIA B200,triton,16,1,162,0,4.491526,6202.8953529411765,preserved decode/verify
+NVIDIA B200,triton,128,1,162,0,5.2708,32731.521,preserved decode/verify
+NVIDIA B200,triton,16,9,171,0,4.501286,6203.914117647058,preserved decode/verify
+NVIDIA B200,triton,128,9,171,0,5.19742,32734.961299999995,preserved decode/verify

@@ -1,5 +1,44 @@
 # m4-attn status
 
+- 2026-12-05 01:19 PST — 完成。H16/H128 的 293/377 个数值场景全部通过（最大条件相对 L2 为 3.663%/5.746%）。R2048/128Ki 正常输入 115.38/257.16 µs；1.75 倍增益、逐 tile 强制校正 113.30/248.08 µs。全形状最高增幅 0.10%/3.33%。B200 315+306 条最终回填在 9d15ad2d、ec0c262a，保留其他 2,214 条及其来源。Gluon 的两个 TMA warp、CuTe 的 IKET 轨迹、独立 gather、全部消融、双架构构建和 B300 工作项均在 FINAL.md。x-fa4 冻结清单已验证，TRTLLM 集成提交保留为 059aac87。
+
+- 2026-12-05 01:04 PST — H128 四种带掩码实现均通过结构门限。9369b945 在 30 个 DP8 桶的 small/large/thrash 组及 R2048 主点上均为同址五窗口加权比较中最快者（d0e20992）。H16 的 1.25/1.75 倍增益全矩阵已在 cfacc824。最终 H128 的 306 点已开始回填。完整 Python CPU 测试 6,350 项通过、38 项跳过，Rust 库 1,976 项通过、9 项忽略。
+
+- 2026-12-05 00:51 PST — 1.75 倍零均值增益让新版阈值在每个 tile 实际触发。R2048 的旧 TMEM 读改写为 282.50 µs，0 行组 245.58 µs；9369b945 用一次带行掩码的 MMA 同时重置指定头，测得 247.16/245.84 µs（+0.54%）。这两种实现对跨阈值头使用相同的 FP32 FTZ 零因子。H16 的两个加载 warp 已分别在 Proton 中验证为 warp 4 和 5，SM100a/103a 再编译通过，提交 10a9479f。
+
+- 2026-12-05 00:46 PST — H128 在 1.25 倍增益、逐 tile 轮换头时，原 MXFP8 版为 279.15 µs，正常为 259.91 µs。c90d92d5 将质量与 PV 合并为 N256 MMA，并为累加器保留 64 个指数单位，同组为 245.75/257.08 µs。三候选同址比较完成（1 个主点及 30 个 DP8 trace 桶）；新版的 64 场景已通过，正在验证真正跨过新版阈值的有界增益输入。
+
+- 2026-12-05 00:38 PST — H128 MXFP8 版本的 306 条 B200 记录已提交 c175fc98。已核对全部 621 个 native 坐标、SQLite 完整性，以及与 08b85fcf 相比其余 2,214 条的全部测量和来源字段。正在同址比较更强 1.25 倍增益下的局部重缩放候选。
+
+- 2026-12-05 00:18 PST — 两张 B200 的后继池仍在等待同机八卡分配退出。新源码和 128 个压力场景、120 个 trace 分布的原始结果已在 02358114；H16 最终数据库在 9d15ad2d。H128 尾项保持排队。
+
+- 2026-12-04 23:57 PST — 结构资格复用 decode 的逐元素与逐头门限，并在 prefill 中关闭额外的逐位相等断言。新增零均值、单位 RMS 经 1.25 倍增益的符号输入。CPU 复核确认它能使 64 位指数阈值在一个 tile 分别由 0/1/10%/全部行触发，或让每个后续 tile 轮流由不同头触发。已将这组验证与其余诊断合并在同一次 run1.sh 租约内。
+
+- 2026-12-04 23:41 PST — 最终候选的 H128 代码已提交 0b660160，固定地址的 64+60+51 项验证全部通过。普通 CPU 测试层 6,350 项通过、38 项跳过。源码与当前证据已冻结于 x-fa4/frozen/msa2_fa4_local_rescale。两张 B200 的 Slurm 池已到时限，后继池 26951 在队列中；最终 H128 回填、双架构构建、IKET/消融和配对已通过 run1.sh 等候。
+
+- 2026-12-04 23:36 PST — H16 最终 315 条 B200 数据在 9d15ad2d，零冲突，保留其余 2,520 条。H128 新候选将同一组 E4M3 P 同时送入 PV 和 P·1，均在张量核内按逐头逐 tile 比例累加。R2048 正常/单行/逐 tile 交替头分别为 258.59/254.70/250.22 µs；8 个形状的 64 个场景中，最大相对正常增幅为 0.83%。51 个结构用例、60 个 trace 分布也已通过。
+
+- 2026-12-04 23:27 PST — H16 最终固定次数版 64072172 在 R2048/128Ki 为 115.38 µs，单行 114.03 µs，交替头 113.62 µs。64 个时延场景、60 个 trace 分布、51 个结构用例和 22 个长度/重复页检查全部通过。Proton 已采到两个加载 warp 中一个及其余各角色的轨迹；另一个加载 warp 执行相同指令。H128 以 MXFP8 的逐头逐 tile 比例替代频繁的 TMEM 重缩放；部分近似指数版本只在小样本上通过，全量检查已剔除。
+
+- 2026-12-04 23:07 PST — B200 数据 9b87f11c 已回填 315+306 条，合并时零冲突，表共 2,835 条。逐 tile 交替头触发使 e9241ea1 在 R2048 增加 11.9%/10.1%。H16 将两个 PV 面板拼入连续 TMEM 并用两个 warp 分摊页读取，固定次数版在同一组输入上为 120.81/119.16/119.28 µs（正常/单调/轮流触发）。H128 硬件块缩放候选在三组输入为 272.16/262.41/262.93 µs，完整门限验证中。
+
+- 2026-12-04 22:43 PST — 注册源码 e9241ea1 删除 H16/H128 所有行重算。R2048/128Ki 前缀正常输入为 113.15/262.96 µs，逐 tile 最大值增长为 116.68/273.08 µs。每种部署的 56 个时延场景、60 个工作负载分布、51 个结构检查全部通过实用数值门限。另测在每个 tile 强制不同头触发校正的输入。两种架构均已编译，B200 正在回填。TRTLLM 保留为比较项，集成提交 059aac87。
+
+- 22:35 后的选型采用协调方最终确认的实用门限。以下是此前版本的历史记录。
+
+
+- 2026-12-04 22:25 PST — Coordinator clarified RMSNorm/unit-normal/structural/8-sigma gating; saturation is a reported stress. H16 single-pass unconditional packed TMEM correction recovers 150.5 → 124.1 µs at R2048 on post-RMSNorm inputs. H128 panel64 fixed correction improves 314.8 → 295 µs; threshold-only wins normal but costs 12–14% on sustained moderate growth. Testing hardware block scales.
+
+- 2026-12-04 22:15 PST — H16 four-group QK and local register PV passed all 40 fixed-image cases and both SM builds. R512/64K 45.60 µs normal vs 45.54 one; R2048/128Ki prefix 150.52 vs 150.47. Canonical B200 refill started. H128 fast candidate actually passes 37/40 under both new gates: 1, 4 and 2 conditioned heads fail at the short-context 8K targets. Two-token witness also misses the ordered reference on every component (0.238281 vs 0.125); strict-only passes.
+
+- 2026-12-04 22:07 PST — Full H128 40-case trace matrix passes the frozen contribution and conditioned-head gates for both no-replay candidates. H128 fast fails those same gates on short high-offset selections, so it is not eligible. Strict single-pass ordered FA4 matches the original oracle but takes 18.82 ms at R2048 even on normal data. A separate pinned SGEMM + FA4 control reduces this to 6.46 ms (5.10 ms pure FP32 QK); local correction alone cannot resolve historical H128 ordered-dot rounding. H16 reversed QK additionally failed interleaved ±448 channels; four independent, centered 64-channel panels passed all 25 mixed layouts/short selections. Optimizing and validating these before registration. TRTLLM companion commit remains 059aac87.
+
+- 2026-12-04 21:55 PST — Integration companion commit **059aac87** (branch m4-prefill-eligibility, parent minimax-m4) removes TRTLLM from the architecture prefill default, its default generator, and workload pricing. Apply this small commit to integration; it is isolated from the coordinator checkout. Repeated partial selections require repacking or a weighted merge to preserve multiplicity. Existing comparator measurements remain available explicitly. H16 fixed-work kernel passed all 40 trace/stress cases (every row and head), pinned extreme gates, SM100a/103a.
+
+- 2026-12-04 21:46 PST — H16 fixed-work register correction passes the initial centered/native checks; R2048/128K 130.86 µs normal, 130.51 µs one extreme, 130.47 µs all extreme and 130.38 µs all-tile growth. H128 reordered tensor-core QK passes the new gate on dense 2048-token selections but fails the **original ordered FP32 reference even with the new gate** on short visible selections at ±448 (32 tokens: 1152/1152 eligible heads fail). The same candidate matches mathematically centered FP32 to ~2%. This is a QK accumulation-order conflict, independent of O rescaling. Investigating strict options. Historical registrations remain intact.
+
+- 2026-12-04 21:38 PST — New robustness campaign. Both registered kernels already rescale TMEM O locally. The costly row replay repairs QK rounding at large common offsets. H16 split rotary/content QK at R512 passed centered FP32 on ±448, 43.05 µs normal and 42.85 µs all-exception. Testing register accumulation on every tile. H128 reordered QK reached 2.3% against centered FP32, 14.4% against its legacy ordered FP32. Testing the new decode gates with the original reference. No measured rows replaced yet.
+
 - 2026-12-04 20:37 PST — Final B200 H16 R2048/131072 prefix: host 144.57 → 121.93 µs, fixed profiler image 141.97 → 119.67 µs. Measured time reductions over each workload top ten (small/large/thrash): TP8 18.06%/17.75%/17.71%, DP8 9.56%/9.65%/9.95%. 60/60 buckets improved; exact signed ladders, profiler coverage, remaining exceptional latency and B300 work paths are in FINAL.md.
 
 - 2026-12-04 20:37 PST — All five inherited prefill comparator rectangles now use at least 256 MiB displacement. Refreshed 1,548 B200 rows in a81229e8, verified the 1,287 remaining measures and SQLite integrity via canonical merges.

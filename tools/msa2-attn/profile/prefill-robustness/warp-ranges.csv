@@ -1,0 +1,91 @@
+heads,warp,range,count,median_us,total_us
+16,warp 0,epilogue: normalize and store,4,0.5775,2.311
+16,warp 0,softmax: correct O,64,0.3225,19.863
+16,warp 0,softmax: scores to P,64,0.634,41.359
+16,warp 0,softmax: wait S,64,0.094,16.006
+16,warp 1,epilogue: normalize and store,4,0.5745,2.305
+16,warp 1,softmax: correct O,64,0.312,19.455
+16,warp 1,softmax: scores to P,64,0.652,42.22
+16,warp 1,softmax: wait S,64,0.094,15.979
+16,warp 2,epilogue: normalize and store,4,0.5755,2.309
+16,warp 2,softmax: correct O,64,0.3075,19.384
+16,warp 2,softmax: scores to P,64,0.6355,41.497
+16,warp 2,softmax: wait S,64,0.101,16.394
+16,warp 3,epilogue: normalize and store,4,0.5775,2.309
+16,warp 3,softmax: correct O,64,0.336,21.007
+16,warp 3,softmax: scores to P,64,0.63,41.225
+16,warp 3,softmax: wait S,64,0.093,15.949
+16,warp 4,load: remap and TMA,64,0.321,23.639
+16,warp 4,load: wait ring,64,0.712,42.351
+16,warp 5,load: remap and TMA,64,0.313,22.457
+16,warp 5,load: wait ring,64,0.7185,42.993
+16,warp 6,mma: PV issue,64,0.179,11.538
+16,warp 6,mma: QK issue,64,0.235,14.998
+16,warp 6,mma: wait K,64,0.1035,16.614
+16,warp 6,mma: wait P,64,0.419,29.472
+128,warp 0,Join and TMEM release,1,5.92,5.92
+128,warp 0,Prologue: stage Q and page map,1,1.312,1.312
+128,warp 0,"Softmax: max, exp and publish P",8,0.96,16.096
+128,warp 0,Softmax: wait for QK score,8,2.56,20.128
+128,warp 1,Join and TMEM release,1,5.92,5.92
+128,warp 1,Prologue: stage Q and page map,1,1.376,1.376
+128,warp 1,"Softmax: max, exp and publish P",8,0.944,16.0
+128,warp 1,Softmax: wait for QK score,8,2.576,20.16
+128,warp 10,Correction: scales and row masks,16,0.256,4.224
+128,warp 10,Correction: wait for rowmax,16,1.456,30.016
+128,warp 10,"Epilogue: normalize, store BF16",1,7.392,7.392
+128,warp 10,Join and TMEM release,1,0.128,0.128
+128,warp 10,Prologue: stage Q and page map,1,1.12,1.12
+128,warp 11,Correction: scales and row masks,16,0.256,4.32
+128,warp 11,Correction: wait for rowmax,16,1.456,29.92
+128,warp 11,"Epilogue: normalize, store BF16",1,7.392,7.392
+128,warp 11,Join and TMEM release,1,0.128,0.128
+128,warp 11,Prologue: stage Q and page map,1,1.12,1.12
+128,warp 12,Join and TMEM release,2,3.264,6.528
+128,warp 12,MMA: issue QK,16,0.736,11.136
+128,warp 12,"MMA: reset rows, add PV and mass",16,0.368,6.72
+128,warp 12,MMA: wait for P and O,16,0.144,8.672
+128,warp 12,MMA: wait for gathered K,15,0.256,4.032
+128,warp 12,Prologue: stage Q and page map,1,0.288,0.288
+128,warp 13,Gather: issue TMA for pages,16,0.256,4.352
+128,warp 13,Gather: wait for free KV stage,16,1.552,22.848
+128,warp 13,Join and TMEM release,1,14.464,14.464
+128,warp 13,Prologue: stage Q and page map,1,0.192,0.192
+128,warp 14,Join and TMEM release,1,41.952,41.952
+128,warp 14,Prologue: stage Q and page map,1,0.16,0.16
+128,warp 15,Join and TMEM release,1,41.92,41.92
+128,warp 15,Prologue: stage Q and page map,1,0.16,0.16
+128,warp 2,Join and TMEM release,1,5.92,5.92
+128,warp 2,Prologue: stage Q and page map,1,1.344,1.344
+128,warp 2,"Softmax: max, exp and publish P",8,0.928,16.032
+128,warp 2,Softmax: wait for QK score,8,2.56,20.128
+128,warp 3,Join and TMEM release,1,5.92,5.92
+128,warp 3,Prologue: stage Q and page map,1,1.312,1.312
+128,warp 3,"Softmax: max, exp and publish P",8,0.944,16.032
+128,warp 3,Softmax: wait for QK score,8,2.544,20.064
+128,warp 4,Join and TMEM release,1,5.92,5.92
+128,warp 4,Prologue: stage Q and page map,1,1.088,1.088
+128,warp 4,"Softmax: max, exp and publish P",8,0.768,9.952
+128,warp 4,Softmax: wait for QK score,8,3.248,26.208
+128,warp 5,Join and TMEM release,1,5.92,5.92
+128,warp 5,Prologue: stage Q and page map,1,1.056,1.056
+128,warp 5,"Softmax: max, exp and publish P",8,0.752,9.888
+128,warp 5,Softmax: wait for QK score,8,3.28,26.24
+128,warp 6,Join and TMEM release,1,5.92,5.92
+128,warp 6,Prologue: stage Q and page map,1,1.088,1.088
+128,warp 6,"Softmax: max, exp and publish P",8,0.752,9.824
+128,warp 6,Softmax: wait for QK score,8,3.28,26.368
+128,warp 7,Join and TMEM release,1,5.92,5.92
+128,warp 7,Prologue: stage Q and page map,1,1.12,1.12
+128,warp 7,"Softmax: max, exp and publish P",8,0.752,9.92
+128,warp 7,Softmax: wait for QK score,8,3.28,26.336
+128,warp 8,Correction: scales and row masks,16,0.256,4.16
+128,warp 8,Correction: wait for rowmax,16,1.456,30.048
+128,warp 8,"Epilogue: normalize, store BF16",1,7.456,7.456
+128,warp 8,Join and TMEM release,1,0.064,0.064
+128,warp 8,Prologue: stage Q and page map,1,1.12,1.12
+128,warp 9,Correction: scales and row masks,16,0.256,4.288
+128,warp 9,Correction: wait for rowmax,16,1.44,30.048
+128,warp 9,"Epilogue: normalize, store BF16",1,7.456,7.456
+128,warp 9,Join and TMEM release,1,0.064,0.064
+128,warp 9,Prologue: stage Q and page map,1,1.056,1.056
