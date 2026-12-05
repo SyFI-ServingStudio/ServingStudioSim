@@ -1,0 +1,155 @@
+--- base/block_indexer_stream/mainloop.cuh	2026-12-05 05:48:18.958917515 -0800
++++ frozen/stream_packed_epilogue/profiling/runners/attention/block_indexer_stream/mainloop.cuh	2026-12-05 06:24:46.981694485 -0800
+@@ -39,6 +39,13 @@
+ 
+ namespace deep_gemm {
+ 
++// Branch-free select (keeps lane-dependent choices out of divergent control flow).
++CUTLASS_DEVICE float sel_f32(bool p, float a, float b) {
++    float d;
++    asm("{ .reg .pred q; setp.ne.b32 q, %1, 0; selp.f32 %0, %2, %3, q; }" : "=f"(d) : "r"(int(p)), "f"(a), "f"(b));
++    return d;
++}
++
+ // The tensor-core pipeline rotates 128-key accumulators through math warpgroups.
+ // Each output is a sortable 16-bit rank for four keys, with forced IDs reserved.
+ template <uint32_t kNumHeads, uint32_t kHeadDim, uint32_t BLOCK_Q, uint32_t SPLIT_KV, uint32_t UMMA_N,
+@@ -426,7 +433,16 @@
+         while (scheduler.next_q_block(task, seq_k_end)) {
+             CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
+             smem.full_q_barriers[q_stage_idx].wait(q_phase);
+-            for (uint32_t split = 0; split < task.num_kv_splits; ++split) {
++            const bool b0 = lane_idx & 1, b1 = lane_idx & 2;
++            const uint32_t row = (b0 ? 4 : 0) + (b1 ? 2 : 0);
++            const size_t stride = size_t(groups_per_row) * 32;
++            unsigned short *const dst_task = reinterpret_cast<unsigned short *>(ranks) +
++                                             size_t(task.q_token_base + row) * stride +
++                                             (task.kv_token_base + math_thread_idx) / 4;
++            // Each split is processed by run_split; kFast marks interior splits where every
++            // key is causal for every row, no block is forced and the tile is full.
++            const auto run_split = [&](const uint32_t split, auto fast_c) {
++                constexpr bool kFast = decltype(fast_c)::value;
+                 const uint32_t key = task.kv_token_base + split * SPLIT_KV + math_thread_idx;
+                 CUTE_TIE_DECL(tmem_pipeline.advance(kNumMathWarpGroups), stage, phase);
+                 smem.full_tmem_barriers[stage].wait(phase);
+@@ -435,8 +451,96 @@
+                 if constexpr (INDEXER_STAGE < 2) {
+                     ptx::tcgen05_before_thread_sync();
+                     smem.empty_tmem_barriers[stage].arrive();
+-                    continue;
++                    return;
+                 }
++
++                if constexpr (BLOCK_Q == 8 and INDEXER_STAGE == 4) {
++                    // Prefill tile, 8 rows: head maxima per row in FP32 registers, FP16
++                    // rounding of max/sqrt(128) per key (monotone, so it commutes with the
++                    // max over the block's keys), then one packed reduce-scatter over the
++                    // quad of keys: each lane finishes rows (r, r+1) of one block.
++                    const uint32_t split_key0 = task.kv_token_base + split * SPLIT_KV;
++                    const uint32_t end0 = seq_k_end[0];
++                    const bool interior = kFast or split_key0 + SPLIT_KV <= end0 / 4;
++                    const bool force_possible = not kFast and
++                        (split_key0 == 0 or (split_key0 + SPLIT_KV - 1) / 4 >= (end0 - 1) / 16);
++                    float m[8];
++#pragma unroll
++                    for (int group = 0; group < 2; ++group) {
++                        float all[4][16];
++                        ptx::tmem_load_32dp32b<64>(stage * UMMA_N + group * 64,
++                                                   reinterpret_cast<unsigned *>(all));
++                        cutlass::arch::fence_view_async_tmem_load();
++                        if (group == 1) {
++                            ptx::tcgen05_before_thread_sync();
++                            smem.empty_tmem_barriers[stage].arrive();
++                        }
++#pragma unroll
++                        for (int j = 0; j < 4; ++j) {
++                            const float *x = all[j];
++                            float a = fmaxf(fmaxf(x[0], x[1]), x[2]), b = fmaxf(fmaxf(x[3], x[4]), x[5]);
++                            float c = fmaxf(fmaxf(x[6], x[7]), x[8]), d = fmaxf(fmaxf(x[9], x[10]), x[11]);
++                            float e = fmaxf(fmaxf(x[12], x[13]), x[14]);
++                            m[group * 4 + j] = fmaxf(fmaxf(fmaxf(a, b), c), fmaxf(fmaxf(d, e), x[15]));
++                        }
++                    }
++                    if (not interior) {
++#pragma unroll
++                        for (int i = 0; i < 8; ++i)
++                            if (key >= seq_k_end[i] / 4)
++                                m[i] = -CUDART_INF_F;
++                    }
++                    unsigned u[4];
++#pragma unroll
++                    for (int k = 0; k < 4; ++k) {
++                        __half2 h = __floats2half2_rn(m[2 * k] * 0.08838834764831845f,
++                                                      m[2 * k + 1] * 0.08838834764831845f);
++                        u[k] = *reinterpret_cast<unsigned *>(&h);
++                    }
++                    // Stage 1 (xor 1): odd lanes keep rows 4..7, even lanes rows 0..3.
++                    unsigned s0, k0, s1, k1;
++                    asm("{ .reg .pred q; setp.ne.b32 q, %4, 0;\n"
++                        "  selp.b32 %0, %5, %7, q; selp.b32 %1, %7, %5, q;\n"
++                        "  selp.b32 %2, %6, %8, q; selp.b32 %3, %8, %6, q; }"
++                        : "=r"(s0), "=r"(k0), "=r"(s1), "=r"(k1)
++                        : "r"(lane_idx & 1), "r"(u[0]), "r"(u[1]), "r"(u[2]), "r"(u[3]));
++                    unsigned a0 = s0, a1 = s1;
++                    a0 = __shfl_xor_sync(~0u, a0, 1);
++                    a1 = __shfl_xor_sync(~0u, a1, 1);
++                    __half2 A0 = __hmax2(*reinterpret_cast<__half2 *>(&k0), *reinterpret_cast<__half2 *>(&a0));
++                    __half2 A1 = __hmax2(*reinterpret_cast<__half2 *>(&k1), *reinterpret_cast<__half2 *>(&a1));
++                    // Stage 2 (xor 2): lanes with bit 1 keep the upper row pair.
++                    unsigned v0 = *reinterpret_cast<unsigned *>(&A0), v1 = *reinterpret_cast<unsigned *>(&A1), s2, k2;
++                    asm("{ .reg .pred q; setp.ne.b32 q, %2, 0;\n"
++                        "  selp.b32 %0, %3, %4, q; selp.b32 %1, %4, %3, q; }"
++                        : "=r"(s2), "=r"(k2)
++                        : "r"(lane_idx & 2), "r"(v0), "r"(v1));
++                    s2 = __shfl_xor_sync(~0u, s2, 2);
++                    __half2 h = __hmax2(*reinterpret_cast<__half2 *>(&k2), *reinterpret_cast<__half2 *>(&s2));
++                    // block_indexer::ordered: -0 folded into +0, then the sortable transform.
++                    h = __hadd2(h, __float2half2_rn(0.0f));
++                    const unsigned x = *reinterpret_cast<unsigned *>(&h);
++                    unsigned r = x ^ (((x >> 15) & 0x00010001u) * 0xffffu) ^ 0x80008000u;
++                    const uint32_t block = key / 4;
++                    auto *dst = dst_task + split * (SPLIT_KV / 4);
++                    if constexpr (kFast) {
++                        dst[0] = static_cast<unsigned short>(r & 0xffffu);
++                        dst[stride] = static_cast<unsigned short>(r >> 16);
++                    } else {
++                        if (force_possible) {
++                            const uint32_t e_lo = b0 ? (b1 ? seq_k_end[6] : seq_k_end[4]) : (b1 ? seq_k_end[2] : seq_k_end[0]);
++                            const uint32_t e_hi = b0 ? (b1 ? seq_k_end[7] : seq_k_end[5]) : (b1 ? seq_k_end[3] : seq_k_end[1]);
++                            if (block == 0 or block == (e_lo - 1) / 16) r |= 0xffffu;
++                            if (block == 0 or block == (e_hi - 1) / 16) r |= 0xffff0000u;
++                        }
++                        if (key / 128 < groups_per_row) {
++                            if (row < task.num_q_tokens)
++                                dst[0] = static_cast<unsigned short>(r & 0xffffu);
++                            if (row + 1 < task.num_q_tokens)
++                                dst[stride] = static_cast<unsigned short>(r >> 16);
++                        }
++                    }
++                } else {
+ // Each 64-column load covers four rows. Keep at most four
+ // rows live, including for the single-row verify tail.
+ #pragma unroll
+@@ -485,7 +589,22 @@
+                                 rank;
+                     }
+                 }
++                }
++            };
++            uint32_t lo = 0, hi = 0;
++            if constexpr (BLOCK_Q == 8 and INDEXER_STAGE == 4) {
++                const int S = SPLIT_KV, kvb = int(task.kv_token_base), end0 = int(seq_k_end[0]);
++                const int n_int = end0 / 4 >= kvb ? (end0 / 4 - kvb) / S : 0;
++                const int T = 4 * ((end0 - 1) / 16) + 1 - S - kvb;
++                const int f_start = T <= 0 ? 0 : (T + S - 1) / S;
++                lo = kvb == 0 ? min(1u, task.num_kv_splits) : 0u;
++                int h = min(min(n_int, f_start), int(task.num_kv_splits));
++                if (task.num_q_tokens != BLOCK_Q) h = 0;
++                hi = uint32_t(max(h, int(lo)));
+             }
++            for (uint32_t split = 0; split < lo; ++split) run_split(split, cute::false_type{});
++            for (uint32_t split = lo; split < hi; ++split) run_split(split, cute::true_type{});
++            for (uint32_t split = hi; split < task.num_kv_splits; ++split) run_split(split, cute::false_type{});
+             stream_stamp(scheduler, 3);
+             cutlass::arch::fence_view_async_shared();
+             smem.empty_q_barriers[q_stage_idx].arrive();
