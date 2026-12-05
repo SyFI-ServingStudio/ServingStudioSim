@@ -65,8 +65,9 @@ def cold_collective_ms(torch, dist, run, flush):
     fence = torch.zeros(1, device="cuda", dtype=torch.int32)
     dist.barrier()
     with torch.cuda.graph(graph):
-        dist.all_reduce(fence)
         flush.add_(1)
+        # Align the ranks after eviction so its cross-rank skew is outside timing.
+        dist.all_reduce(fence)
         start.record()
         run()
         end.record()
@@ -86,6 +87,6 @@ def _per_rank(*, rank, world_size, specs, warmup, rep):
     import torch.distributed as dist
 
     size = max(256 << 20, 2 * torch.cuda.get_device_properties(rank).L2_cache_size)
-    flush = torch.zeros(size, device="cuda", dtype=torch.uint8)
+    flush = torch.randint(0, 256, (size,), device="cuda", dtype=torch.uint8)
     results = [_measure(torch, dist, rank, world_size, spec, flush) for spec in specs]
     return results if rank == 0 else None

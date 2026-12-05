@@ -20,7 +20,7 @@ runner.write_text(source[:start] + '''def _graph_time_ms(torch, run_once, bytes_
     import torch.distributed as dist
     from profiling.runners.comm.fixed_collective import cold_collective_ms
 
-    flush = torch.zeros(256 << 20, device="cuda", dtype=torch.uint8)
+    flush = torch.randint(0, 256, (256 << 20,), device="cuda", dtype=torch.uint8)
     return cold_collective_ms(torch, dist, run_once, flush)
 
 
