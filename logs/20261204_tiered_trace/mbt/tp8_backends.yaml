@@ -1,0 +1,247 @@
+backends:
+  main/unified.prologue.embed_lookup:
+  - triton_vllm
+  main/unified.prologue.embed_rs:
+  - mnnvl_lamport
+  main/unified.layer_0.attn.in_norm:
+  - vllm_cuda
+  main/unified.layer_0.attn.ag:
+  - vllm_pynccl
+  main/unified.layer_0.attn.qkv_index_proj:
+  - deepgemm
+  main/unified.layer_0.attn.fused_ag:
+  - vllm_symm_mem
+  main/unified.layer_0.attn.qk_norm_rope_kv_write:
+  - triton_shared_kv
+  main/unified.layer_0.attn.indexer.q_quant:
+  - tilelang
+  main/unified.layer_0.attn.indexer.k_compress:
+  - tilelang
+  main/unified.layer_0.attn.indexer.k_compress_decode:
+  - triton
+  main/unified.layer_0.attn.indexer.k_store:
+  - tilelang
+  main/unified.layer_0.attn.indexer.logits:
+  - deepgemm_sm100
+  main/unified.layer_0.attn.indexer.block_max:
+  - tilelang
+  main/unified.layer_0.attn.indexer.block_topk:
+  - deep_select
+  main/unified.layer_0.attn.indexer.decode_metadata:
+  - deepgemm_sm100
+  main/unified.layer_0.attn.indexer.decode_logits:
+  - deepgemm_fp4
+  main/unified.layer_0.attn.indexer.decode_block_max:
+  - tilelang
+  main/unified.layer_0.attn.indexer.decode_topk:
+  - deep_select
+  main/unified.layer_0.attn.indexer.decode_fused:
+  - split_context
+  - cooperative_grid
+  main/unified.layer_0.attn.attn_decode:
+  - cute_paged_decode
+  - gluon_paged_tcgen05
+  - split_decode
+  - tilelang
+  - triton
+  main/unified.layer_0.attn.attn_prefill:
+  - fa4_paged_prefill
+  - sm100_paged_umma
+  - tilelang
+  - triton
+  main/unified.layer_0.attn.o_proj:
+  - deepgemm
+  main/unified.layer_0.attn.rs:
+  - mnnvl_lamport
+  main/unified.layer_0.attn.fused_rs:
+  - vllm_cutedsl
+  main/unified.layer_0.attn.post_norm:
+  - vllm_cuda
+  main/unified.dense_layers.mlp.ag:
+  - vllm_pynccl
+  main/unified.dense_layers.mlp.gate_up:
+  - deepgemm
+  main/unified.dense_layers.mlp.fused_ag:
+  - vllm_symm_mem
+  main/unified.dense_layers.mlp.silu_and_mul:
+  - vllm_cuda
+  main/unified.dense_layers.mlp.down:
+  - deepgemm
+  main/unified.dense_layers.mlp.rs:
+  - mnnvl_lamport
+  main/unified.dense_layers.mlp.fused_rs:
+  - vllm_cutedsl
+  main/unified.dense_layers.attn.in_norm:
+  - vllm_cuda
+  main/unified.dense_layers.attn.ag:
+  - vllm_pynccl
+  main/unified.dense_layers.attn.qkv_index_proj:
+  - deepgemm
+  main/unified.dense_layers.attn.fused_ag:
+  - vllm_symm_mem
+  main/unified.dense_layers.attn.qk_norm_rope_kv_write:
+  - triton_shared_kv
+  main/unified.dense_layers.attn.indexer.q_quant:
+  - tilelang
+  main/unified.dense_layers.attn.indexer.k_compress:
+  - tilelang
+  main/unified.dense_layers.attn.indexer.k_compress_decode:
+  - triton
+  main/unified.dense_layers.attn.indexer.k_store:
+  - tilelang
+  main/unified.dense_layers.attn.indexer.logits:
+  - deepgemm_sm100
+  main/unified.dense_layers.attn.indexer.block_max:
+  - tilelang
+  main/unified.dense_layers.attn.indexer.block_topk:
+  - deep_select
+  main/unified.dense_layers.attn.indexer.decode_logits:
+  - deepgemm_fp4
+  main/unified.dense_layers.attn.indexer.decode_block_max:
+  - tilelang
+  main/unified.dense_layers.attn.indexer.decode_topk:
+  - deep_select
+  main/unified.dense_layers.attn.indexer.decode_fused:
+  - split_context
+  - cooperative_grid
+  main/unified.dense_layers.attn.attn_decode:
+  - cute_paged_decode
+  - gluon_paged_tcgen05
+  - split_decode
+  - tilelang
+  - triton
+  main/unified.dense_layers.attn.attn_prefill:
+  - fa4_paged_prefill
+  - sm100_paged_umma
+  - tilelang
+  - triton
+  main/unified.dense_layers.attn.o_proj:
+  - deepgemm
+  main/unified.dense_layers.attn.rs:
+  - mnnvl_lamport
+  main/unified.dense_layers.attn.fused_rs:
+  - vllm_cutedsl
+  main/unified.dense_layers.attn.post_norm:
+  - vllm_cuda
+  main/unified.moe_layers.attn.in_norm:
+  - vllm_cuda
+  main/unified.moe_layers.attn.ag:
+  - vllm_pynccl
+  main/unified.moe_layers.attn.qkv_index_proj:
+  - deepgemm
+  main/unified.moe_layers.attn.fused_ag:
+  - vllm_symm_mem
+  main/unified.moe_layers.attn.qk_norm_rope_kv_write:
+  - triton_shared_kv
+  main/unified.moe_layers.attn.indexer.q_quant:
+  - tilelang
+  main/unified.moe_layers.attn.indexer.k_compress:
+  - tilelang
+  main/unified.moe_layers.attn.indexer.k_compress_decode:
+  - triton
+  main/unified.moe_layers.attn.indexer.k_store:
+  - tilelang
+  main/unified.moe_layers.attn.indexer.logits:
+  - deepgemm_sm100
+  main/unified.moe_layers.attn.indexer.block_max:
+  - tilelang
+  main/unified.moe_layers.attn.indexer.block_topk:
+  - deep_select
+  main/unified.moe_layers.attn.indexer.decode_logits:
+  - deepgemm_fp4
+  main/unified.moe_layers.attn.indexer.decode_block_max:
+  - tilelang
+  main/unified.moe_layers.attn.indexer.decode_topk:
+  - deep_select
+  main/unified.moe_layers.attn.indexer.decode_fused:
+  - split_context
+  - cooperative_grid
+  main/unified.moe_layers.attn.attn_decode:
+  - cute_paged_decode
+  - gluon_paged_tcgen05
+  - split_decode
+  - tilelang
+  - triton
+  main/unified.moe_layers.attn.attn_prefill:
+  - fa4_paged_prefill
+  - sm100_paged_umma
+  - tilelang
+  - triton
+  main/unified.moe_layers.attn.o_proj:
+  - deepgemm
+  main/unified.moe_layers.attn.rs:
+  - mnnvl_lamport
+  main/unified.moe_layers.attn.fused_rs:
+  - vllm_cutedsl
+  main/unified.moe_layers.attn.post_norm:
+  - vllm_cuda
+  main/unified.moe_layers.moe.gate:
+  - deepgemm_sm100
+  main/unified.moe_layers.moe.mega_moe:
+  - deepgemm_sm100
+  main/unified.aux_gather.row_all_gather:
+  - vllm_pynccl
+  main/unified.epilogue.final_norm:
+  - vllm_cuda
+  main/unified.epilogue.final_ag:
+  - vllm_pynccl
+  main/unified.epilogue.lm_head:
+  - torch_linear_vllm
+  main/unified.epilogue.batch_sharded_all_to_all:
+  - triton_vllm
+  main/unified.epilogue.batch_sharded_sample:
+  - torch_vllm
+  main/unified.epilogue.batch_sharded_gather:
+  - triton_vllm
+  main/unified.draft.fc:
+  - torch_linear_vllm
+  main/unified.draft.hidden_norm:
+  - vllm_cuda
+  main/unified.draft.mask_embedding:
+  - triton_vllm
+  main/unified.draft.embedding_all_reduce:
+  - flashinfer_mnnvl
+  main/unified.draft.embedding_all_reduce_large:
+  - nccl
+  main/unified.draft.layers.input_norm:
+  - vllm_cuda
+  main/unified.draft.layers.context_kv:
+  - torch_linear_vllm
+  main/unified.draft.layers.context_kv_store:
+  - triton_vllm
+  main/unified.draft.layers.qkv_proj:
+  - torch_linear_vllm
+  main/unified.draft.layers.qk_norm_rope:
+  - triton_vllm
+  main/unified.draft.layers.attention:
+  - vllm_fa4_split32
+  main/unified.draft.layers.o_proj:
+  - torch_linear_vllm
+  main/unified.draft.layers.attn_all_reduce:
+  - flashinfer_mnnvl
+  main/unified.draft.layers.attn_all_reduce_large:
+  - nccl
+  main/unified.draft.layers.post_norm:
+  - vllm_cuda
+  main/unified.draft.layers.gate_up:
+  - torch_linear_vllm
+  main/unified.draft.layers.silu_and_mul:
+  - vllm_cuda
+  main/unified.draft.layers.down:
+  - torch_linear_vllm
+  main/unified.draft.layers.mlp_all_reduce:
+  - flashinfer_mnnvl
+  main/unified.draft.layers.mlp_all_reduce_large:
+  - nccl
+  main/unified.draft.final_norm:
+  - vllm_cuda
+  main/unified.draft.lm_head:
+  - torch_linear_vllm
+  main/unified.draft.markov.markov_w1_gather:
+  - triton_vllm
+  main/unified.draft.markov.markov_w2:
+  - torch_linear_vllm
+  main/unified.draft.markov.bias_add:
+  - triton_vllm
+  main/unified.draft.markov.greedy_argmax:
+  - triton_vllm

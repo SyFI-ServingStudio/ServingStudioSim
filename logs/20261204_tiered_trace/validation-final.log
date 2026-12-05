@@ -1,0 +1,206 @@
+uv sync
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Resolved 99 packages in 1ms
+Audited 96 packages in 1ms
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.0.3, pluggy-1.6.0
+rootdir: /raid/kanzhu/ServingStudio/wt-minimax-m4
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.14.1, xdist-3.8.0
+created: 16/16 workers
+16 workers [6410 items]
+
+.....................................s.................................. [  1%]
+........................................................................ [  2%]
+........................................................................ [  3%]
+........................................................................ [  4%]
+.....................s.................................................. [  5%]
+........................................................s............... [  6%]
+............................................................s........... [  7%]
+........................................................................ [  8%]
+.......................................................................s [ 10%]
+s..s.................................................................... [ 11%]
+........................................................................ [ 12%]
+........................................................................ [ 13%]
+........................................................................ [ 14%]
+........................................................................ [ 15%]
+........................................................................ [ 16%]
+........................................................................ [ 17%]
+........................................................................ [ 19%]
+........................................................................ [ 20%]
+........................................................................ [ 21%]
+........................................................................ [ 22%]
+........................................................................ [ 23%]
+........................................................................ [ 24%]
+........................................................................ [ 25%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+...........................s........s................................... [ 29%]
+........................................................................ [ 30%]
+........................................................................ [ 31%]
+........................................................................ [ 32%]
+........................................................................ [ 33%]
+........................................................................ [ 34%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 38%]
+........................................................................ [ 39%]
+........................................................................ [ 40%]
+........................................................................ [ 41%]
+........................................................................ [ 42%]
+........................................................................ [ 43%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 47%]
+........................................................................ [ 48%]
+........................................................................ [ 49%]
+........................................................................ [ 50%]
+........................................................................ [ 51%]
+........................................................................ [ 52%]
+........................................................................ [ 53%]
+........................................................................ [ 55%]
+........................................................................ [ 56%]
+........................................................................ [ 57%]
+......s................................................................. [ 58%]
+.......................................s......................s......... [ 59%]
+...........................................s............................ [ 60%]
+........................................................................ [ 61%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+........................................................................ [ 65%]
+........................................................................ [ 66%]
+........................................................................ [ 67%]
+........................................................................ [ 68%]
+.....................s.................................................. [ 69%]
+........................................................................ [ 70%]
+........................................................................ [ 71%]
+........................................................................ [ 73%]
+........................................................................ [ 74%]
+........................................................................ [ 75%]
+........................................................................ [ 76%]
+........................................................................ [ 77%]
+........................................................................ [ 78%]
+........................................................................ [ 79%]
+........................................................................ [ 80%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 84%]
+........................................................................ [ 85%]
+........................................................................ [ 86%]
+........................................................................ [ 87%]
+.................................ssssssss............................... [ 88%]
+..............s......................................................... [ 89%]
+........................................................................ [ 90%]
+........................................................................ [ 92%]
+........................................................................ [ 93%]
+......................ssssss.ssssss......s..ss.......................... [ 94%]
+........................................................................ [ 95%]
+............................................s........................... [ 96%]
+........................................................................ [ 97%]
+........................................................................ [ 98%]
+........................................................................ [ 99%]
+..                                                                       [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: 16 warnings
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/torch/cuda/__init__.py:1007: UserWarning: Can't initialize NVML
+    raw_cnt = _raw_device_count_nvml()
+
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2060: DeprecationWarning: tcgen05.OperandMajorMode is deprecated, use cute.nvgpu.OperandMajorMode instead
+    a_major_mode: tcgen05.OperandMajorMode,
+
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2062: DeprecationWarning: tcgen05.OperandMajorMode is deprecated, use cute.nvgpu.OperandMajorMode instead
+    b_major_mode: tcgen05.OperandMajorMode,
+
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+tests/test_dsa_sparse_mla_attention.py::test_trtllm_fp8_rope_dim_selects_the_accepted_layout[overrides0-reached the launch]
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_autotune_cache.py::test_cache_path_separates_devices_and_library_versions
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+tests/test_kda_chunk_prefill_flashinfer.py::test_row_provenance_names_the_flashinfer_commit
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:99: DeprecationWarning: tcgen05.OperandMajorMode is deprecated, use cute.nvgpu.OperandMajorMode instead
+    from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
+
+tests/test_public_simulate.py::test_presets_list_axes_captures_and_a_configuration_says_what_it_runs
+tests/test_public_simulate.py::test_presets_list_axes_captures_and_a_configuration_says_what_it_runs
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1146315) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_the_simulators_check_of_the_run_refuses_before_it_queues
+tests/test_public_simulate.py::test_the_simulators_check_of_the_run_refuses_before_it_queues
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1144116) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[GLM/spec_speculative-params10-workload10-400-needs workload.accept_rate]
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[GLM/spec_speculative-params10-workload10-400-needs workload.accept_rate]
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1144920) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params2-workload2-400-missing ['replicas']]
+tests/test_public_simulate.py::test_a_request_the_member_cannot_run_is_refused_before_it_queues[Llama/dense_barebone-params2-workload2-400-missing ['replicas']]
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1144168) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_an_uploaded_workload_is_kept_and_simulated
+tests/test_public_simulate.py::test_an_uploaded_workload_is_kept_and_simulated
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1146354) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_a_failed_run_reports_its_cause
+tests/test_public_simulate.py::test_a_failed_run_reports_its_cause
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1144096) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_simulate.py::test_the_simulator_refuses_what_a_run_would_refuse
+tests/test_public_simulate.py::test_the_simulator_refuses_what_a_run_would_refuse
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1144073) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================ 6371 passed, 39 skipped, 45 warnings in 34.88s ================
+test result: ok. 2017 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 5.24s
+uv sync
+warning: The `extra-build-dependencies` option is experimental and may change without warning. Pass `--preview-features extra-build-dependencies` to disable this warning.
+Resolved 99 packages in 0.96ms
+Audited 96 packages in 1ms
+uv run --no-sync pytest -m presets -n 4 --dist loadfile
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.0.3, pluggy-1.6.0
+rootdir: /raid/kanzhu/ServingStudio/wt-minimax-m4
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.14.1, xdist-3.8.0
+created: 4/4 workers
+4 workers [10 items]
+
+s.........                                                               [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+.venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+.venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+.venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /raid/kanzhu/ServingStudio/wt-minimax-m4/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+tests/test_public_presets.py: 64 warnings
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1161704) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+tests/test_public_sim_presets.py: 192 warnings
+  /usr/lib/python3.12/multiprocessing/popen_fork.py:66: DeprecationWarning: This process (pid=1161630) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================= 9 passed, 1 skipped, 260 warnings in 27.26s ==================

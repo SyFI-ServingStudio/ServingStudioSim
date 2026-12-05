@@ -1,0 +1,24 @@
+{
+  "simulator_commits": {
+    "bf99a0d65935c0c297965e7e6c61537859846732": 290,
+    "baa71d2f72c3cb0273e15802e38eb63478a23942": 2
+  },
+  "srpt_off_new_binary_runs": [
+    "v31/owner_g8_d600_s64_c400",
+    "v31/owner_g4_d600_s64_c400"
+  ],
+  "runs": 292,
+  "cells": {
+    "simulated": 286,
+    "pruned": 98
+  },
+  "supplemental_dp8": 6,
+  "iterations": 31414580,
+  "max_cost_reconcile_ms": 0.00018285727128386497,
+  "max_token_timestamp_vs_counter_delta_tps": 0.0016840277777987467,
+  "max_round1_output_method_vs_exact_pct": 0.255537242829984,
+  "max_scheduled_vs_processed_input_delta_tps": 0.2836631944446708,
+  "no_coverage_iterations": 0,
+  "with_extrapolation_iterations": 31414580,
+  "analyzer_subjects_ok": 1168
+}

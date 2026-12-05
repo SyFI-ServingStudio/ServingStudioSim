@@ -1,0 +1,15 @@
+{
+  "unique_runs": 486,
+  "tier_iterations": 31414580,
+  "iterations": 53529765,
+  "uncovered": 0,
+  "extrapolated": 53529765,
+  "max_cost_reconcile_ms": 0.00018285727128386497,
+  "mbt_points": 114,
+  "simulation_hours": 1458,
+  "dp8_capacity_points": 96,
+  "srpt_pairs": 24,
+  "method_frontier_rows": 56,
+  "max_mbt_parallelism": 20,
+  "min_sampled_free_GiB": 436
+}

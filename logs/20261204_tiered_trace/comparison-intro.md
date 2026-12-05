@@ -1,0 +1,1 @@
+**相同负载的对照。** AgentX c64 和 v3.1 c50 均沿用第一轮的输入、到达策略、预设 HBM 预算和分析窗口。下表三列吞吐均按第一轮的首末 token 均摊法计算，以隔离指标口径的差异。统一用 150 GB/卡 DRAM + 64 TB/节点 SSD 展示各布局的变化。逐配置对照另含第一轮将 HBM 放大至 1,000 GB/卡的实验。[第一轮完整报告](logs/20261204_full_trace/FINAL.md) · [全部匹配对照](logs/20261204_tiered_trace/round1_equal_load.csv)
