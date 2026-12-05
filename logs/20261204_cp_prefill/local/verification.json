@@ -1,0 +1,10 @@
+{
+  "rows": 436,
+  "by_backend": {
+    "elementwise:triton_vllm": 16,
+    "silu_and_mul:vllm_cuda": 68,
+    "single_gemm:deepgemm": 272,
+    "single_gemm:torch_linear_vllm": 68,
+    "compress_state_prefill:tilelang": 12
+  }
+}
