@@ -22,15 +22,34 @@ def check(backend):
     # Common positive or negative offsets exceeding the FP16 finite range
     # cancel from softmax. Keep the value suffix random so a constant output
     # cannot pass this check.
-    for sign in (1, -1):
-        args = make_inputs(12, 4097, heads, 256, 192, 16, 128, 3)
+    for magnitude in (192, 448):
+        args = make_inputs(9, 32768, heads, 256, 192, 16, 128, 9)
         q, kv, ids, table, req, pos, out = args
-        q[:, :, :64].fill_(sign * 192)
-        kv[:, :64].fill_(192)
-        expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
-        build(args, 16)()
-        check_output(out, expected)
-        print(f"{backend} signed common logit offset {sign * 147456} passed", flush=True)
+        ids[0].fill_(-1)
+        ids[1].fill_(-1)
+        ids[1, 126] = 1
+        pos[1] = 16
+        ids[2, ::3] = -1
+        ids[3, 1::3] = -1
+        launch = build(args, 16)
+        for sign in (1, -1):
+            q[:, :, :64].fill_(sign * magnitude)
+            kv[:, :64].fill_(magnitude)
+            expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
+            launch()
+            check_output(out, expected)
+            assert torch.equal(out[:2], expected[:2])
+            print(
+                f"{backend} signed common logit offset {sign * 4 * magnitude**2} passed", flush=True
+            )
+        if magnitude == 448:
+            q.fill_(448)
+            kv.fill_(448)
+            expected = torch.stack([reference(args, 16, row) for row in range(len(q))])
+            launch()
+            check_output(out, expected)
+            assert torch.equal(out[:2], expected[:2])
+            print(f"{backend} constant maximum E4M3 input passed", flush=True)
 
     # Include odd tile counts, a partial tile, multiple request tables, and an
     # initially empty tile followed by a valid one. Reduce errors per head.
