@@ -309,7 +309,9 @@ The leaf now also reports the same call at a balanced histogram:
   The waterfall keeps one `imbalance` bucket (its buckets still sum to R0);
   each level carries `imbalance_routing` beside it when non-zero, and each
   `kernels[]` entry its additive share as `routing_imbalance` (observed minus
-  balanced contribution, so the shares add to the scope value). Scoped and
+  balanced contribution, so the shares add to the scope value). Such an entry's
+  `real` is the balanced reference; `observed_gpu_s = real + routing_imbalance`
+  is the time the leaf was priced at. Scoped and
   `kernel-limits` reports take the same balanced leaf time.
 
 The reference is a seeded draw, so at small token counts its own histogram is
