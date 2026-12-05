@@ -63,6 +63,27 @@ pub struct MegaMoeKernelInput {
     pub num_tokens: u32,
 }
 
+impl MegaMoeKernelConfig {
+    /// The same call with every token's `top_k` distinct slots drawn uniformly
+    /// over all physical slots ([`SlotPlacement::ForcedBalance`], DeepInfer's
+    /// forced load balance): equal expected rows on every slot and rank, the
+    /// same total routed rows (`ep_size · num_tokens · top_k`). It is the
+    /// balanced reference a routed call's time is compared with
+    /// ([`crate::op::moe::MegaMoeLayersOp`]). Forced balance ignores the
+    /// demand, so it is set to uniform: one reference serves every layer, and
+    /// a forced-balance run reads the same profile rows.
+    pub fn with_balanced_routing(&self) -> Self {
+        let num_experts = self.expert_demand.num_experts();
+        Self {
+            expert_demand: ExpertDemand::uniform(num_experts as u32),
+            placement: SlotPlacement::ForcedBalance {
+                num_redundant: (self.placement.num_slots(num_experts) - num_experts) as u32,
+            },
+            ..self.clone()
+        }
+    }
+}
+
 pub struct MegaMoeSpec;
 
 /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
@@ -251,6 +272,34 @@ mod tests {
         assert_eq!(token_points(65536).last(), Some(&65536.0));
         assert_eq!(token_points(1_000_000).last(), Some(&131072.0));
         assert!(token_points(1_000_000).len() <= 500);
+    }
+
+    /// The balanced reference keeps the slot count and draws every layer the
+    /// same way, whatever the layer's demand, and is its own reference.
+    #[test]
+    fn balanced_reference_is_forced_balance_over_the_same_slots() {
+        let config = dsv41_flash_ep4(5760);
+        let balanced = config.with_balanced_routing();
+        assert_eq!(
+            balanced.placement,
+            SlotPlacement::ForcedBalance { num_redundant: 32 }
+        );
+        assert!(MegaMoeSpec::validate_config(&balanced).is_ok());
+        let mut skewed = config.clone();
+        skewed.expert_demand = ExpertDemand::Popularity {
+            layerwise_global_ppm: vec![(0..384)
+                .map(|e| if e < 8 { 50_000 } else { 1563 })
+                .collect()],
+        };
+        assert_eq!(skewed.with_balanced_routing(), balanced);
+        assert_eq!(balanced.with_balanced_routing(), balanced);
+        let mut contiguous = config;
+        contiguous.placement = SlotPlacement::Contiguous;
+        contiguous.num_experts = 384;
+        assert_eq!(
+            contiguous.with_balanced_routing().placement,
+            SlotPlacement::ForcedBalance { num_redundant: 0 }
+        );
     }
 
     #[test]
