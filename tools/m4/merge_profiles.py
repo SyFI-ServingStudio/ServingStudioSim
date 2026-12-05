@@ -140,5 +140,9 @@ if __name__ == "__main__":
     parser.add_argument("--refresh-from", help="Exact Git ancestor of rows remeasured in this fill")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    if args.refresh_from:
+        if not args.fill:
+            parser.error("--refresh-from requires a fill directory")
+        subprocess.run(["git", "merge-base", "--is-ancestor", args.refresh_from, "HEAD"], check=True)
     with tempfile.TemporaryDirectory() as temp:
         fold(args, Path(temp))
