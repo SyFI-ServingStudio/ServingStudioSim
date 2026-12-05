@@ -90,6 +90,12 @@ for backend, summary, url in (
         None,
     ),
     (
+        "fa4_paged_prefill",
+        "Unswapped CuTe DSL SM100 sparse prefill with 4 KiB page TMA, two alternating "
+        "softmax warpgroups and FP8 probabilities in TMEM. No separate V cache or remap.",
+        "https://github.com/Dao-AILab/flash-attention/tree/cee706055392ec091d41f43a03000dfd965e1709/flash_attn/cute",
+    ),
+    (
         "sm100_paged_umma",
         "Whole-page TMA and native unscaled FP8 UMMA. At 16 heads, selected tokens form the M "
         "dimension; at 128, two softmax warpgroups alternate score tiles with P in TMEM.",
@@ -104,6 +110,11 @@ for backend, summary, url in (
     (
         "cute_paged_decode",
         "CuTe DSL paged shared-vector decode and speculative verification, including its merge.",
+        None,
+    ),
+    (
+        "gluon_paged_tcgen05",
+        "Paged Gluon FP8 UMMA attention for decode and speculative verification.",
         None,
     ),
     (

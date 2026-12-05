@@ -1,0 +1,11 @@
+stage,time_us,marginal_us
+empty,1.828,1.828
+empty-grid,2.295,0.467
+scaffold,24.616,22.321
+metadata,29.716,5.1
+gather,75.206,45.489
+QK,84.762,9.557
+P,134.992,50.23
+PV-no-epi-runtime,143.407,8.415
+PV-epi-runtime,146.683,3.276
+full,143.865,-2.818

@@ -7,6 +7,20 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 
 
+def make_umma_launch(args, page):
+    """Choose the orientation by geometry, not a fitted timing switch."""
+    q = args[0]
+    if q.shape[1] == 16:
+        from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
+
+        # All selected physical page IDs are prefetched by one warp. Keep one
+        # warp's token reduction local to its heads (no inter-warp softmax).
+        return make_launch(args, page, perpage=True, width=q.shape[-1], swiz=128, lookup=2, soft=3)
+    from profiling.runners.attention.sparse_shared_kv_ping import make_launch
+
+    return make_launch(args, page, normal=True)
+
+
 def _profile(
     backend,
     num_rows,
@@ -60,21 +74,22 @@ def _profile(
             from profiling.runners.attention.sparse_shared_kv_triton import make_launch
 
             launch = make_launch(args, block_size)
+        elif backend == "fa4_paged_prefill":
+            from profiling.runners.attention.sparse_shared_kv_fa4 import make_launch
+
+            launch = make_launch(args, block_size)
         elif backend == "sm100_paged_umma":
-            if num_q_heads == 16:
-                from profiling.runners.attention.sparse_shared_kv_pipeline import make_launch
-
-                launch = make_launch(args, block_size, perpage=True, width=qk_dim)
-            else:
-                from profiling.runners.attention.sparse_shared_kv_ping import make_launch
-
-                launch = make_launch(args, block_size, normal=True)
+            launch = make_umma_launch(args, block_size)
         elif backend == "trtllm_selected_pages":
             from profiling.runners.attention.sparse_shared_kv_trtllm import make_launch
 
             launch = make_launch(args, block_size)
         elif backend == "cute_paged_decode":
             from profiling.runners.attention.sparse_shared_kv_cute_decode import make_launch
+
+            launch = make_launch(args, block_size)
+        elif backend == "gluon_paged_tcgen05":
+            from profiling.runners.attention.sparse_shared_kv_explorer_gluon import make_launch
 
             launch = make_launch(args, block_size)
         elif backend == "split_decode":
@@ -93,7 +108,10 @@ def _profile(
         idx = sorted({0, num_rows // 2, num_rows - 1})
         expected = torch.stack([reference(args, block_size, i) for i in idx])
         check_output(out[idx], expected)
-        time_ms = Timer.cupti(launch, warmup=3)
+        flush_bytes = max(256 << 20, 2 * torch.cuda.get_device_properties(q.device).L2_cache_size)
+        time_ms = Timer.cupti(
+            launch, warmup=3, clear_l2_bytes=flush_bytes if rows_per_request == 0 else None
+        )
         energy = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
         valid = (
             ((pos[:, None] - blocks * block_size + 1).clamp(0, block_size) * (blocks >= 0))
@@ -137,3 +155,11 @@ def profile_sm100_paged_umma(**kwargs):
 
 def profile_cute_paged_decode(**kwargs):
     return _profile("cute_paged_decode", **kwargs)
+
+
+def profile_gluon_paged_tcgen05(**kwargs):
+    return _profile("gluon_paged_tcgen05", **kwargs)
+
+
+def profile_fa4_paged_prefill(**kwargs):
+    return _profile("fa4_paged_prefill", **kwargs)

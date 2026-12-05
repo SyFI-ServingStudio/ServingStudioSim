@@ -1,5 +1,8 @@
 """CPU semantic checks for the block-selected, value-suffix MQA profiler."""
 
+import hashlib
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -40,3 +43,11 @@ def test_fp8_correctness_guard_checks_each_head_not_only_global_error():
     actual[0, 3].zero_()
     with pytest.raises(AssertionError):
         check_output(actual, ref)
+
+
+def test_frozen_fa4_source_hashes():
+    root = Path(__file__).resolve().parents[1]
+    manifest = root / "tools/msa2-attn/fa4_files.sha256"
+    for line in manifest.read_text().splitlines():
+        digest, relative = line.split("  ")
+        assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == digest, relative
