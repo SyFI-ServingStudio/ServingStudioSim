@@ -3,8 +3,10 @@
 import argparse
 import csv
 import hashlib
+import importlib.util
 import math
 import re
+import sys
 from pathlib import Path
 
 
@@ -48,6 +50,18 @@ def verify(directory, registered=None, *, audit_only=False):
     )
 
 
+def check_frozen_cancellation(directory):
+    import torch
+    from check import check_small_score_cancellation
+
+    spec = importlib.util.spec_from_file_location("frozen_h16_runner", directory / "kernel.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    check_small_score_cancellation(9, 16, module.make_launch)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -55,5 +69,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--audit-only", action="store_true", help="Verify historical bytes even on explorer HOLD"
     )
+    parser.add_argument(
+        "--cancellation", action="store_true", help="Run the B200 signed and padded H16 oracle"
+    )
     args = parser.parse_args()
     verify(args.directory, args.registered, audit_only=args.audit_only)
+    if args.cancellation:
+        check_frozen_cancellation(args.directory.resolve())
