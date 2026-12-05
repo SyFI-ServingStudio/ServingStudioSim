@@ -1,0 +1,10 @@
+{
+  "work": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/single_extra.json",
+  "specs": 4,
+  "gpus": [
+    0
+  ],
+  "units": 1,
+  "pieces": 1,
+  "failures": []
+}

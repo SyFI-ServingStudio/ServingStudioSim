@@ -1,0 +1,10 @@
+{
+  "work": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/native_pp8_16384.json",
+  "specs": 24,
+  "gpus": [
+    0
+  ],
+  "units": 3,
+  "pieces": 3,
+  "failures": []
+}

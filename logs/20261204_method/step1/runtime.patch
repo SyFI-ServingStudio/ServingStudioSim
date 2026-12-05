@@ -1,0 +1,1643 @@
+--- a/simulator/src/common/mod.rs
++++ b/simulator/src/common/mod.rs
+@@ -24,7 +24,7 @@
+     ImageExtent, ImageGenerationDefinition, ImageGenerationRequest, ImageTextGenerationDefinition,
+     ImageTextGenerationRequest, ImageToTextDefinition, ImageToTextRequest, ImageToVideoDefinition,
+     ImageToVideoRequest, OmniGenerationDefinition, OmniGenerationProgress, OmniGenerationRequest,
+-    OmniInputSegment, OmniOutputSpec, RequestDefinition, SessionInput, SpeechGenerationDefinition,
++    OmniInputSegment, OmniOutputSpec, RequestDefinition, PrefixSource, SessionInput, SpeechGenerationDefinition,
+     SpeechGenerationRequest, TextGenerationDefinition, TextGenerationProgress,
+     TextGenerationRequest, TextToImageDefinition, TextToImageRequest, TextToSpeechDefinition,
+     TextToSpeechRequest, TextToVideoDefinition, TextToVideoRequest, VideoExtent,
+--- a/simulator/src/common/request_family/autoregressive.rs
++++ b/simulator/src/common/request_family/autoregressive.rs
+@@ -1,4 +1,15 @@
+ use crate::common::Time;
++
++/// The other session a cross-stream shared prefix is read from, and how much
++/// of the declared prefix the request's own session context still shares
++/// (0 on a session's first round; a later round's `prefix_len` when its
++/// prompt shares more with another session than with its own previous
++/// context, a "prefix break").
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PrefixSource {
++    pub session_id: u32,
++    pub own_prefix_tokens: u32,
++}
+ 
+ /// Conversation context declared for one autoregressive request.
+ ///
+@@ -22,6 +33,12 @@
+         /// Trace-declared reusable KV. This is a requirement, not an observed
+         /// cache hit; a prefix-capable KV implementation must resolve it.
+         declared_prefix_tokens: u32,
++        /// Cross-stream shared prefix (the trace's `prefix_from`): another
++        /// session whose retained context the declared prefix may be resumed
++        /// from, read without taking it, while the session's own context
++        /// serves only the first `own_prefix_tokens`. `None` keeps the
++        /// session to its own entry, as before.
++        prefix_source: Option<PrefixSource>,
+     },
+ }
+ 
+@@ -53,6 +70,49 @@
+         }
+     }
+ 
++    /// The other session a cross-stream shared prefix may be read from.
++    pub const fn prefix_source(self) -> Option<u32> {
++        match self {
++            Self::Session {
++                prefix_source: Some(source),
++                ..
++            } => Some(source.session_id),
++            _ => None,
++        }
++    }
++
++    /// How much of the declared prefix the session's own context may serve:
++    /// all of it, but under a cross-stream prefix only what the round shares
++    /// with its own previous context.
++    pub const fn own_prefix_tokens(self) -> u32 {
++        match self {
++            Self::Session {
++                prefix_source: Some(source),
++                ..
++            } => source.own_prefix_tokens,
++            _ => self.declared_prefix_tokens(),
++        }
++    }
++
++    /// This input without its cross-stream source: what the session's own
++    /// context alone resolves.
++    pub const fn without_prefix_source(self) -> Self {
++        match self {
++            Self::Session {
++                session_id,
++                session_start_time,
++                declared_prefix_tokens,
++                ..
++            } => Self::Session {
++                session_id,
++                session_start_time,
++                declared_prefix_tokens,
++                prefix_source: None,
++            },
++            other => other,
++        }
++    }
++
+     /// Prefix tokens the request's context includes before its fresh prompt:
+     /// a session's reusable-prefix requirement, or a pinned prefix.
+     pub const fn declared_prefix_tokens(self) -> u32 {
+--- a/simulator/src/common/request_family/mod.rs
++++ b/simulator/src/common/request_family/mod.rs
+@@ -25,7 +25,7 @@
+     AudioToTextRequest,
+ };
+ pub use autoregressive::{
+-    AcceptanceProfile, DecodingStrategy, SessionInput, TextGenerationProgress,
++    AcceptanceProfile, DecodingStrategy, PrefixSource, SessionInput, TextGenerationProgress,
+ };
+ pub use generated_media::GeneratedMediaProgress;
+ pub use image_to_text::{
+--- a/simulator/src/deployment/unified.rs
++++ b/simulator/src/deployment/unified.rs
+@@ -943,7 +943,15 @@
+                     build_speculative_worker,
+                 ))
+             }
+-            IterArchSel::MinimaxM4CpPrefillEpMoe { .. } => bail!("use the CP prefill architecture in the PD prefill pool"),
++            sel @ (IterArchSel::MinimaxM4CpPrefillEpMoe { .. }
++                | IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens: 0, .. }
++                | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens: 0, .. }
++                | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens: 0, .. }) => {
++                ensure_chunked_prefill_worker("M4 target", &g.worker)?;
++                let model = Arc::new(crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel(
++                    arch_build::minimax_m4_ep_moe_dspark(sel, &gpu_name, MODEL_NAME, bridge)?));
++                Ok(assemble_flow(model, store, worker_config, log_dir, gpu_name, dp_cfg, build_chunked_prefill_worker))
++            }
+             IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
+             | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
+             | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
+--- a/simulator/src/orchestrator/impls/afd.rs
++++ b/simulator/src/orchestrator/impls/afd.rs
+@@ -262,6 +262,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 12,
++            prefix_source: None,
+         };
+         flow.on_arrival(first);
+         let mut completed = Vec::new();
+@@ -290,6 +291,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 12,
++            prefix_source: None,
+         };
+         flow.on_arrival(second);
+         for step in 3_000..6_000 {
+--- a/simulator/src/orchestrator/impls/pd.rs
++++ b/simulator/src/orchestrator/impls/pd.rs
+@@ -289,6 +289,7 @@
+         let session = |prefix| crate::common::SessionInput::Session {
+             session_id: 1,
+             session_start_time: Time::ZERO,
++            prefix_source: None,
+             declared_prefix_tokens: prefix,
+         };
+         let mut cold = text_request(RequestId(0), 2, 2, Time::ZERO);
+--- a/simulator/src/orchestrator/impls/pp.rs
++++ b/simulator/src/orchestrator/impls/pp.rs
+@@ -572,6 +572,7 @@
+             request.definition.session = SessionInput::Session {
+                 session_id,
+                 session_start_time: Time::ZERO,
++                prefix_source: None,
+                 declared_prefix_tokens: 0,
+             };
+             request
+@@ -614,6 +615,7 @@
+         SessionInput::Session {
+             session_id,
+             session_start_time: Time::ZERO,
++            prefix_source: None,
+             declared_prefix_tokens,
+         }
+     }
+--- /dev/null
++++ b/simulator/src/sim/frontend/cross_prefix.rs
+@@ -0,0 +1,175 @@
++//! The optional `prefix_from,prefix_from_len` columns of
++//! `text-generation-session-execution-v2`: a cross-stream shared prefix.
++//!
++//! A row naming `prefix_from` (the request id of a row of another session in
++//! the same file, issued and finished before this one in the replay: the
++//! trace's writer guarantees that, as file order across sessions is not
++//! replay order) declares that the first `prefix_from_len` tokens
++//! of its prompt equal the leading context that request left (its prompt and
++//! output). On a session's first round that is the whole shared prefix; on a
++//! later round it exceeds the `prefix_len` the round shares with its own
++//! previous context (a "prefix break"). The row itself stays canonical
++//! (`prefix_len` the own share, `input_len` the rest of the prompt), so
++//! dropping the two columns gives the trace a consumer without them replays;
++//! blank cells mean no shared prefix.
++//!
++//! The Sim turns such a round into a session request whose declared prefix is
++//! `prefix_from_len` and whose fresh prompt is the rest, with the source's
++//! session and the own share as [`SessionInput::Session::prefix_source`]
++//! (crate::common::SessionInput): admission resumes the prefix from that
++//! session's retained context (HBM or a host tier) without taking it, and
++//! computes whatever is not there.
++//!
++//! req-frontend verifies an exact header and does not declare these columns.
++//! As with [`super::pinned_prefix`], a file without them goes straight through
++//! req-frontend's loader; a file with them is checked against the declared
++//! schema minus these columns, each row decoded into req-frontend's own row and
++//! tag types, and the whole file validated by req-frontend's `validate`.
++
++use anyhow::{anyhow, bail, Context, Result};
++use req_frontend::schema::format::text_generation::session::{
++    self, ExecutionRow, SessionPlans, SessionRound,
++};
++use req_frontend::schema::tag::RequestDependency;
++use req_frontend::schema::{
++    InputFileSchema, RequestPriority, RequestSlo, RequestSpeculative, TraceTag,
++};
++use serde::de::DeserializeOwned;
++
++pub(super) const PREFIX_FROM_COLUMN: &str = "prefix_from";
++pub(super) const PREFIX_FROM_LEN_COLUMN: &str = "prefix_from_len";
++
++/// One row's cross-stream shared prefix, as the file declares it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct CrossPrefix {
++    pub(super) source_request_id: String,
++    pub(super) tokens: u32,
++}
++
++/// The file's sessions, and per row in file order (the sessions' rounds
++/// flattened) its shared prefix; empty when the file has no such columns.
++pub(super) fn load(
++    path: &str,
++    declaration: &InputFileSchema,
++) -> Result<(SessionPlans, Vec<Option<CrossPrefix>>)> {
++    let mut reader = csv::Reader::from_path(path)
++        .with_context(|| format!("failed to open input file: {path}"))?;
++    let headers = reader
++        .headers()
++        .with_context(|| format!("failed to read the header of {path}"))?
++        .clone();
++    let from = headers.iter().position(|c| c == PREFIX_FROM_COLUMN);
++    let len = headers.iter().position(|c| c == PREFIX_FROM_LEN_COLUMN);
++    let (from, len) = match (from, len) {
++        (None, None) => return Ok((session::load(path, declaration)?, Vec::new())),
++        (Some(from), Some(len)) => (from, len),
++        _ => bail!("{path}: {PREFIX_FROM_COLUMN} and {PREFIX_FROM_LEN_COLUMN} come together"),
++    };
++    declaration
++        .verify_header(
++            headers
++                .iter()
++                .filter(|c| *c != PREFIX_FROM_COLUMN && *c != PREFIX_FROM_LEN_COLUMN),
++        )
++        .map_err(|mismatch| anyhow!("{path}: {mismatch}"))?;
++
++    let mut rows: Vec<ExecutionRow> = Vec::new();
++    let mut tags = Vec::new();
++    let mut cross = Vec::new();
++    for (index, record) in reader.records().enumerate() {
++        let at = format!("{path} line {}", index + 2);
++        let record = record.with_context(|| format!("{at}: failed to read row"))?;
++        let row: ExecutionRow = record
++            .deserialize(Some(&headers))
++            .with_context(|| format!("{at}: failed to parse a session-execution-v2 row"))?;
++        let slo: RequestSlo = decode_tag(&record, &headers, declaration, TraceTag::Slo, &at)?;
++        slo.validate(&at)?;
++        let priority: RequestPriority =
++            decode_tag(&record, &headers, declaration, TraceTag::Priority, &at)?;
++        priority.validate(&at)?;
++        let speculative: RequestSpeculative =
++            decode_tag(&record, &headers, declaration, TraceTag::Speculative, &at)?;
++        speculative.validate(&at)?;
++        let dependency: RequestDependency =
++            decode_tag(&record, &headers, declaration, TraceTag::Dependency, &at)?;
++        if declaration.carries(TraceTag::Dependency) {
++            dependency.validate(&at, row.round_idx, &row.request_id)?;
++        }
++        cross.push(parse_cross(&record[from], &record[len], &row, &at)?);
++        rows.push(row);
++        tags.push((slo, priority, speculative, dependency));
++    }
++    session::validate(&rows)
++        .with_context(|| format!("{path} is not a canonical {} trace", session::SCHEMA_NAME))?;
++    let mut sessions: SessionPlans = Vec::new();
++    for (row, (slo, priority, speculative, dependency)) in rows.into_iter().zip(tags) {
++        let round = SessionRound {
++            request_id: row.request_id,
++            session_id: row.session_id,
++            arrival_time: row.arrival_time_ms,
++            round_idx: row.round_idx,
++            prefix_len: row.prefix_len,
++            input_len: row.input_len,
++            output_len: row.output_len,
++            tool_wait_after_ms: row.tool_wait_after_ms,
++            slo,
++            priority,
++            speculative,
++            dependency,
++        };
++        match sessions.last_mut() {
++            Some((session_id, rounds)) if *session_id == round.session_id => rounds.push(round),
++            _ => sessions.push((round.session_id.clone(), vec![round])),
++        }
++    }
++    Ok((sessions, cross))
++}
++
++/// Blank cells (or a zero length) mean no shared prefix.
++fn parse_cross(from: &str, len: &str, row: &ExecutionRow, at: &str) -> Result<Option<CrossPrefix>> {
++    let (from, len) = (from.trim(), len.trim());
++    if from.is_empty() {
++        if !len.is_empty() && len != "0" {
++            bail!("{at}: {PREFIX_FROM_LEN_COLUMN}={len:?} without a {PREFIX_FROM_COLUMN}");
++        }
++        return Ok(None);
++    }
++    let tokens: u32 = len.parse().with_context(|| {
++        format!("{at}: {PREFIX_FROM_LEN_COLUMN}={len:?} is not a non-negative u32")
++    })?;
++    if tokens == 0 {
++        return Ok(None);
++    }
++    if tokens as usize <= row.prefix_len {
++        bail!(
++            "{at}: {PREFIX_FROM_LEN_COLUMN}={tokens} adds nothing to the prefix_len ({}) the \
++             round shares with its own previous context",
++            row.prefix_len
++        );
++    }
++    if tokens as usize > row.prefix_len + row.input_len {
++        bail!(
++            "{at}: {PREFIX_FROM_LEN_COLUMN}={tokens} exceeds the round's prompt ({})",
++            row.prefix_len + row.input_len
++        );
++    }
++    Ok(Some(CrossPrefix {
++        source_request_id: from.to_string(),
++        tokens,
++    }))
++}
++
++fn decode_tag<Tag: Default + DeserializeOwned>(
++    record: &csv::StringRecord,
++    headers: &csv::StringRecord,
++    declaration: &InputFileSchema,
++    tag: TraceTag,
++    at: &str,
++) -> Result<Tag> {
++    if !declaration.carries(tag) {
++        return Ok(Tag::default());
++    }
++    record
++        .deserialize(Some(headers))
++        .with_context(|| format!("{at}: failed to parse declared tag columns"))
++}
+--- a/simulator/src/sim/frontend/mod.rs
++++ b/simulator/src/sim/frontend/mod.rs
+@@ -7,6 +7,7 @@
+ //! families cannot leak into the current text-only L5 workers.
+ 
+ mod arrival;
++mod cross_prefix;
+ mod dependency;
+ mod pinned_prefix;
+ mod release;
+@@ -1159,6 +1160,140 @@
+         );
+     }
+ 
++    /// The cross-stream columns: a file without them loads as before (the
++    /// canonical v2 rows), blank cells are no shared prefix, and a head
++    /// naming an earlier request of another session declares that prefix and
++    /// computes only the rest.
++    #[test]
++    fn execution_v2_cross_stream_prefix_columns() {
++        let dir = tempfile::tempdir().unwrap();
++        let header = "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms";
++        let rows = "session_b_round_000000,b,0,0.000000,0,512,64,100.000000\n\
++                    session_b_round_000001,b,1,0.000000,576,0,64,0.000000\n\
++                    session_a_round_000000,a,0,250.000000,0,400,48,0.000000\n";
++        let load = |name: &str, body: String| {
++            let path = write_csv(dir.path(), name, &body);
++            TraceFrontend::load(&[path], &declare_execution_v2(), open_loop(1.0), uncapped())
++        };
++        let definitions = |frontend: &TraceFrontend| -> Vec<(u32, SessionInput)> {
++            frontend
++                .scheduled_requests
++                .iter()
++                .map(|r| (r.definition.prompt_tokens, r.definition.session))
++                .collect()
++        };
++        let plain = load("plain.csv", format!("{header}\n{rows}")).unwrap();
++        let blank_rows = rows.replace("\n", ",,\n");
++        let blank = load(
++            "blank.csv",
++            format!("{header},prefix_from,prefix_from_len\n{blank_rows}"),
++        )
++        .unwrap();
++        assert_eq!(
++            definitions(&plain),
++            definitions(&blank),
++            "blank cells change nothing"
++        );
++        assert!(definitions(&plain)
++            .iter()
++            .all(|(_, s)| s.prefix_source().is_none()));
++
++        let shared = format!(
++            "{header},prefix_from,prefix_from_len\n\
++             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n\
++             session_b_round_000001,b,1,0.000000,576,0,64,0.000000,,\n\
++             session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_b_round_000000,300\n"
++        );
++        let frontend = load("shared.csv", shared).unwrap();
++        let defs = definitions(&frontend);
++        assert_eq!(defs[..2], definitions(&plain)[..2]);
++        assert_eq!(
++            defs[2],
++            (
++                100,
++                SessionInput::Session {
++                    session_id: 1,
++                    session_start_time: Time::from_ms(250.0),
++                    declared_prefix_tokens: 300,
++                    prefix_source: Some(crate::common::PrefixSource {
++                        session_id: 0,
++                        own_prefix_tokens: 0,
++                    }),
++                }
++            )
++        );
++
++        // A source later in the file (file order is not replay order): the
++        // same dense ids as without the columns.
++        let forward = format!(
++            "{header},prefix_from,prefix_from_len\n\
++             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,session_a_round_000000,100\n\
++             session_b_round_000001,b,1,0.000000,576,0,64,0.000000,,\n\
++             session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,\n"
++        );
++        let frontend = load("forward.csv", forward).unwrap();
++        let defs = definitions(&frontend);
++        assert_eq!(defs[0].0, 412);
++        assert_eq!(defs[0].1.prefix_source(), Some(1));
++        assert_eq!(defs[0].1.session_id(), Some(0));
++        assert_eq!(defs[1..], definitions(&plain)[1..]);
++
++        let reject = |name: &str, last: &str, needle: &str| {
++            let body = format!(
++                "{header},prefix_from,prefix_from_len\n\
++                 session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n{last}\n"
++            );
++            let error = load(name, body).unwrap_err();
++            assert!(format!("{error:#}").contains(needle), "{name}: {error:#}");
++        };
++        reject(
++            "later_round.csv",
++            "session_b_round_000001,b,1,0.000000,576,0,64,0.000000,session_b_round_000000,10",
++            "adds nothing to the prefix_len",
++        );
++        reject(
++            "too_long.csv",
++            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_b_round_000000,401",
++            "exceeds the round's prompt",
++        );
++        reject(
++            "unknown.csv",
++            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_z_round_000000,10",
++            "is not a row of this file",
++        );
++        reject(
++            "no_source.csv",
++            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,10",
++            "without a prefix_from",
++        );
++        // A prefix break: a later round sharing 600 of its 576 + 100 prompt
++        // tokens with another session, 576 with its own previous context.
++        let brk = format!(
++            "{header},prefix_from,prefix_from_len\n\
++             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n\
++             session_b_round_000001,b,1,0.000000,576,100,64,0.000000,session_a_round_000000,600\n\
++             session_a_round_000000,a,0,250.000000,0,700,48,0.000000,,\n"
++        );
++        let defs = definitions(&load("break.csv", brk).unwrap());
++        assert_eq!(
++            defs[1],
++            (
++                76,
++                SessionInput::Session {
++                    session_id: 0,
++                    session_start_time: Time::ZERO,
++                    declared_prefix_tokens: 600,
++                    prefix_source: Some(crate::common::PrefixSource {
++                        session_id: 1,
++                        own_prefix_tokens: 576,
++                    }),
++                }
++            )
++        );
++        let one_column = format!("{header},prefix_from\n{}", rows.replace("\n", ",\n"));
++        assert!(load("one_column.csv", one_column).is_err());
++    }
++
+     fn declare_execution_v2_with(tags: &[&str]) -> InputFileSchema {
+         InputFileSchema::new(
+             InputFileFormat::TextGenerationSessionExecutionV2,
+@@ -1458,6 +1593,7 @@
+                 session_id: 0,
+                 session_start_time: Time::from_ms(4.0),
+                 declared_prefix_tokens: 512,
++                prefix_source: None,
+             }
+         );
+         assert_eq!(
+--- a/simulator/src/sim/frontend/schema.rs
++++ b/simulator/src/sim/frontend/schema.rs
+@@ -5,15 +5,17 @@
+ //! module starts after that boundary: it assigns ServingStudioSim's dense ids and turns
+ //! each shared row into one concrete [`RequestDefinition`]. The one exception is
+ //! `text-generation-independent`'s optional `prefix_len` column, which the shared
+-//! crate does not declare yet; [`super::pinned_prefix`] reads it.
++//! crate does not declare yet; [`super::pinned_prefix`] reads it. Likewise the
++//! session format's optional cross-stream `prefix_from,prefix_from_len` columns
++//! ([`super::cross_prefix`]).
+ 
+ use std::collections::{HashMap, HashSet};
+ use std::path::Path;
+ 
+ use anyhow::{bail, Context, Result};
+ use req_frontend::schema::format::{
+-    audio_to_text, image_to_text, image_to_video, omni_generation, text_generation, text_to_image,
+-    text_to_speech, text_to_video, video_to_text, ParsedIndependentRow,
++    audio_to_text, image_to_text, image_to_video, omni_generation, text_to_image, text_to_speech,
++    text_to_video, video_to_text, ParsedIndependentRow,
+ };
+ use req_frontend::schema::{RequestPriority, RequestSession, RequestSlo, RequestSpeculative};
+ 
+@@ -21,12 +23,13 @@
+     DeclaredDependency, ReleaseMetadata, ScheduledRequest, SchedulingDeclaration,
+     SessionReleaseMetadata,
+ };
++use super::cross_prefix;
+ use super::pinned_prefix::{self, TextGenerationIndependentRow};
+ use crate::common::{
+     AudioExtent, AudioTextGenerationDefinition, DecodingStrategy, ImageExtent,
+     ImageGenerationDefinition, ImageTextGenerationDefinition, ImageToVideoDefinition,
+-    OmniGenerationDefinition, RequestDefinition, RequestId, SessionInput, SloContract,
+-    SpeechGenerationDefinition, TextGenerationDefinition, Time, VideoExtent,
++    OmniGenerationDefinition, PrefixSource, RequestDefinition, RequestId, SessionInput,
++    SloContract, SpeechGenerationDefinition, TextGenerationDefinition, Time, VideoExtent,
+     VideoGenerationDefinition, VideoTextGenerationDefinition,
+ };
+ 
+@@ -82,6 +85,7 @@
+                     session_id,
+                     session_start_time,
+                     declared_prefix_tokens,
++                    prefix_source: None,
+                 },
+             )
+         }
+@@ -210,8 +214,29 @@
+                 },
+             ),
+             InputFileFormat::TextGenerationSessionExecutionV2 => {
+-                let sessions = text_generation::session::load(path, input_file_schema)?;
++                let (sessions, cross) = cross_prefix::load(path, input_file_schema)?;
+                 output.reserve(sessions.iter().map(|(_, rounds)| rounds.len()).sum());
++                // Request id -> (dense session, context it leaves), kept only for
++                // a file that declares cross-stream prefixes. A source may sit
++                // later in the file than its reader (file order is not replay
++                // order across sessions); interning the sessions here in file
++                // order assigns the same dense ids the loop below would.
++                let mut sources: HashMap<String, (u32, usize)> = HashMap::new();
++                if !cross.is_empty() {
++                    for (source_session_id, rounds) in &sessions {
++                        let session_id = source_identities.intern_session(source_session_id);
++                        for round in rounds {
++                            sources.insert(
++                                round.request_id.clone(),
++                                (
++                                    session_id,
++                                    round.prefix_len + round.input_len + round.output_len,
++                                ),
++                            );
++                        }
++                    }
++                }
++                let mut row_index = 0usize;
+                 for (source_session_id, rounds) in sessions {
+                     let session_id = source_identities.intern_session(&source_session_id);
+                     let declared_session_start_time = Time::from_ms(
+@@ -235,8 +260,48 @@
+                                     .collect(),
+                             })
+                         });
++                        let mut declared_prefix_tokens =
++                            usize_to_u32(round.prefix_len, "prefix_len")?;
++                        let mut fresh_prompt_tokens = usize_to_u32(round.input_len, "input_len")?;
++                        let mut prefix_source = None;
++                        if !cross.is_empty() {
++                            if let Some(shared) = &cross[row_index] {
++                                let &(source_session, source_context) =
++                                    sources.get(&shared.source_request_id).with_context(|| {
++                                        format!(
++                                            "request {:?}: prefix_from {:?} is not a row of this \
++                                             file",
++                                            round.request_id, shared.source_request_id
++                                        )
++                                    })?;
++                                if source_session == session_id {
++                                    bail!(
++                                        "request {:?}: prefix_from names its own session",
++                                        round.request_id
++                                    );
++                                }
++                                if shared.tokens as usize > source_context {
++                                    bail!(
++                                        "request {:?}: prefix_from_len {} exceeds the context \
++                                         {:?} leaves ({source_context})",
++                                        round.request_id,
++                                        shared.tokens,
++                                        shared.source_request_id
++                                    );
++                                }
++                                // `parse_cross` checked prefix_len < tokens
++                                // <= prefix_len + input_len.
++                                let own_prefix_tokens = declared_prefix_tokens;
++                                fresh_prompt_tokens -= shared.tokens - own_prefix_tokens;
++                                declared_prefix_tokens = shared.tokens;
++                                prefix_source = Some(PrefixSource {
++                                    session_id: source_session,
++                                    own_prefix_tokens,
++                                });
++                            }
++                        }
++                        row_index += 1;
+                         let request_id = source_identities.intern_request(round.request_id);
+-                        let declared_prefix_tokens = usize_to_u32(round.prefix_len, "prefix_len")?;
+                         output.push(ScheduledRequest {
+                             release: ReleaseMetadata {
+                                 request_id,
+@@ -252,12 +317,13 @@
+                                     .context("session request priority does not fit i32")?,
+                             },
+                             definition: Self {
+-                                prompt_tokens: usize_to_u32(round.input_len, "input_len")?,
++                                prompt_tokens: fresh_prompt_tokens,
+                                 target_output_tokens: usize_to_u32(round.output_len, "output_len")?,
+                                 session: SessionInput::Session {
+                                     session_id,
+                                     session_start_time,
+                                     declared_prefix_tokens,
++                                    prefix_source,
+                                 },
+                                 decoding: round.speculative.strategy(),
+                             },
+--- a/simulator/src/sim/run.rs
++++ b/simulator/src/sim/run.rs
+@@ -761,6 +761,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: 100,
++                prefix_source: None,
+             };
+             request.core.slo = SloContract {
+                 ttft_slo: Some(Time::from_ms(300.0)),
+--- a/simulator/src/worker/admission/chunked_prefill_admission.rs
++++ b/simulator/src/worker/admission/chunked_prefill_admission.rs
+@@ -743,7 +743,7 @@
+             let (policy, policy_context) = &mut self.partition_policies[partition_index];
+             let Some((source, candidate)) =
+                 self.reads
+-                    .peek(partition, policy, policy_context, kv_store, gate.queues)
++                    .peek(partition, policy, policy_context, kv_store, gate.queues, now, &context.requests)
+             else {
+                 break;
+             };
+--- a/simulator/src/worker/admission/fresh_reads.rs
++++ b/simulator/src/worker/admission/fresh_reads.rs
+@@ -116,9 +116,14 @@
+         policy_context: &mut P::Context,
+         kv_store: &K,
+         queues: QueueAccess,
++        now: Time,
++        requests: &crate::common::SharedRequests,
+     ) -> Option<(FreshSource, AdmissionCandidate)> {
+-        if queues.takes_pending() {
+-            if let Some(landed) = self.landed[usize::from(partition)].front() {
++        if let Some(landed) = self.landed[usize::from(partition)].front() {
++            // Reads leave the pending policy while in flight. Once overdue they
++            // must also be visible to SRPT's overdue-only pass, otherwise a
++            // continuously nonempty overdue queue can strand a completed read.
++            if queues.takes_pending() || policy.is_overdue(requests.borrow()[landed.candidate.request_id].request.core.arrival_time, now) {
+                 return Some((FreshSource::Landed, landed.candidate));
+             }
+         }
+@@ -166,6 +171,7 @@
+         policy.restore_set_aside(policy_context);
+         for (source, candidate) in passed_over.into_iter().rev() {
+             let queued = match source {
++                FreshSource::Landed if policy.has_bound() => Queued::Overdue { hit: false },
+                 FreshSource::Landed => Queued::Pending,
+                 FreshSource::Queued(queued) => queued,
+             };
+--- a/simulator/src/worker/admission/pipelined_chunked_prefill_admission.rs
++++ b/simulator/src/worker/admission/pipelined_chunked_prefill_admission.rs
+@@ -469,7 +469,7 @@
+         while remaining_budget > 0 {
+             let Some((source, candidate)) =
+                 self.reads
+-                    .peek(PARTITION, policy, policy_context, kv_store, gate.queues)
++                    .peek(PARTITION, policy, policy_context, kv_store, gate.queues, now, &context.requests)
+             else {
+                 break;
+             };
+--- a/simulator/src/worker/admission/policy/deadline.rs
++++ b/simulator/src/worker/admission/policy/deadline.rs
+@@ -302,6 +302,7 @@
+ }
+ 
+ impl<P> Deadline<P> {
++    pub fn has_bound(&self) -> bool { self.after.is_some() }
+     /// `inner` with no bound.
+     pub fn new(inner: P) -> Self {
+         Self {
+@@ -911,6 +912,7 @@
+                     session_id: id % 3,
+                     session_start_time: Time::ZERO,
+                     declared_prefix_tokens: 80,
++                    prefix_source: None,
+                 },
+                 Time::ZERO,
+                 0,
+--- a/simulator/src/worker/admission/policy/longest_prefix_match.rs
++++ b/simulator/src/worker/admission/policy/longest_prefix_match.rs
+@@ -189,6 +189,7 @@
+                 session_id,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens,
++                prefix_source: None,
+             },
+             conversation_start_time: Time::ZERO,
+             resident_prefix_tokens,
+--- a/simulator/src/worker/execution/unified_iter_execution.rs
++++ b/simulator/src/worker/execution/unified_iter_execution.rs
+@@ -16,11 +16,14 @@
+ pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
+     model: Arc<M>,
+     cost: CostBuffers,
++    observed_chunks: std::cell::RefCell<Vec<(u32, u32)>>,
++    observations: Option<std::io::BufWriter<std::fs::File>>,
+ }
+ 
+ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
+     pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
+-        Self { model, cost }
++        Self { model, cost, observed_chunks: Default::default(), observations: std::env::var_os("M4_CHUNK_OBSERVATIONS")
++            .map(|path| std::io::BufWriter::new(std::fs::File::create(path).expect("chunk log"))) }
+     }
+ 
+     fn build_input<K: IterWorkerKv + PrefixKv>(
+@@ -31,6 +34,7 @@
+         out: &mut UnifiedArchInput,
+     ) {
+         let num_partitions = kv_store.num_partitions();
++        self.observed_chunks.borrow_mut().clear();
+         out.cp_prefix_broadcast_tokens.clear();
+         let broadcast = self.model.broadcasts_prefill_prefix();
+         out.groups
+@@ -43,6 +47,7 @@
+             kv_store.visit_prefill_admits(partition, |request| {
+                 let resolved_prefill = kv_store.resolved_prefill_context(request);
+                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
++                if self.observations.is_some() { self.observed_chunks.borrow_mut().push((request.0,chunk_tokens)); }
+                 if broadcast
+                     && prefix_tokens > 0
+                     && prefix_tokens == resolved_prefill.resident_prefix_tokens()
+@@ -81,8 +86,14 @@
+         iteration: u64,
+         now: Time,
+     ) -> Time {
+-        self.cost
+-            .run_iter(self.model.as_ref(), input, iteration, now)
++        let elapsed = self.cost.run_iter(self.model.as_ref(), input, iteration, now);
++        if let Some(out) = &mut self.observations {
++            use std::io::Write;
++            for &(request, rows) in self.observed_chunks.get_mut().iter() {
++                writeln!(out, "{iteration},{request},{rows}").expect("record chunk");
++            }
++        }
++        elapsed
+     }
+ }
+ 
+--- a/simulator/src/worker/kv/kv_cache_store.rs
++++ b/simulator/src/worker/kv/kv_cache_store.rs
+@@ -28,6 +28,8 @@
+ //! work in that direction is <https://github.com/vllm-project/vllm/pull/43447>
+ //! and Marconi (<https://arxiv.org/abs/2411.19379>).
+ 
++#[cfg(test)]
++use crate::common::PrefixSource;
+ use crate::common::{RequestId, SessionInput, Time};
+ use crate::log::{
+     KvSampler, KvSubmit, PrefixCacheActivation, PrefixCacheEvent, PrefixCacheEventKind,
+@@ -164,22 +166,38 @@
+     /// prefix, and that count (ties go to the lower partition). Standalone and
+     /// pinned-prefix inputs create no affinity. Shared by in-worker partition
+     /// placement and the pool-level replica placement.
+-    pub(crate) fn retained_prefix(&self, session_input: SessionInput) -> Option<(PartitionId, u32)> {
+-        let (session_id, declared_prefix_tokens) = match session_input {
++    pub(crate) fn retained_prefix(
++        &self,
++        session_input: SessionInput,
++    ) -> Option<(PartitionId, u32)> {
++        let own_prefix_tokens = session_input.own_prefix_tokens();
++        let (session_id, declared_prefix_tokens, prefix_source) = match session_input {
+             // A pinned prefix is resident on every partition, so it creates no
+             // placement affinity.
+             SessionInput::Standalone | SessionInput::PinnedPrefix { .. } => return None,
+             SessionInput::Session {
+                 session_id,
+                 declared_prefix_tokens,
++                prefix_source,
+                 ..
+-            } => (session_id, declared_prefix_tokens),
++            } => (
++                session_id,
++                declared_prefix_tokens,
++                prefix_source.map(|source| source.session_id),
++            ),
+         };
+ 
+         let mut best_partition = None;
+         let mut best_resident_tokens = 0;
+         for (partition_index, prefix_cache) in self.prefix_caches.iter().enumerate() {
+-            let resident_tokens = prefix_cache.peek(session_id, declared_prefix_tokens);
++            // A cross-stream prefix goes where its source's context is.
++            let resident_tokens = cache_hit(
++                prefix_cache,
++                session_id,
++                own_prefix_tokens,
++                declared_prefix_tokens,
++                prefix_source,
++            );
+             if resident_tokens > best_resident_tokens {
+                 best_resident_tokens = resident_tokens;
+                 best_partition = Some(
+@@ -190,6 +208,20 @@
+         }
+         best_partition.map(|partition| (partition, best_resident_tokens))
+     }
++}
++
++/// What `cache` resumes of a session's `declared` prefix: its own entry's
++/// hit within the `own` tokens the round shares with it, or a cross-stream
++/// prefix's source entry's when that is longer (read without taking it).
++fn cache_hit(
++    cache: &PrefixCache,
++    session_id: u32,
++    own: u32,
++    declared: u32,
++    source: Option<u32>,
++) -> u32 {
++    let own = cache.peek(session_id, own);
++    source.map_or(own, |source| own.max(cache.peek(source, declared)))
+ }
+ 
+ impl IterWorkerKv for KvCacheStore {
+@@ -407,16 +439,8 @@
+         session_input: SessionInput,
+     ) -> u32 {
+         let resident = self.resident_prefix_tokens(fresh_prompt_tokens, session_input);
+-        let SessionInput::Session {
+-            session_id,
+-            declared_prefix_tokens,
+-            ..
+-        } = session_input
+-        else {
+-            return resident;
+-        };
+-        self.tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
+-            .map_or(resident, |(hit, _)| resident.max(hit.tokens as u32))
++        self.session_tier_lookup(partition, session_input)
++            .map_or(resident, |(hit, _, _)| resident.max(hit.tokens as u32))
+     }
+ 
+     fn plan_tier_read(
+@@ -428,14 +452,9 @@
+         session_input: SessionInput,
+         now: Time,
+     ) -> Option<TierReadPlan<KvFootprint>> {
+-        let SessionInput::Session {
+-            session_id,
+-            declared_prefix_tokens,
+-            ..
+-        } = session_input
+-        else {
++        if session_input.session_id().is_none() {
+             return None;
+-        };
++        }
+         let resolved = self.preview_prefill_context(partition, fresh_prompt_tokens, session_input);
+         let resident = u64::from(resolved.resident_prefix_tokens());
+         let reads = self.tier_reads.as_ref()?;
+@@ -447,9 +466,11 @@
+                 return None;
+             }
+         }
+-        let (hit, seeded) = self
+-            .tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
+-            .filter(|(hit, _)| hit.tokens > resident)?;
++        // `session_id`: the session whose context the read moves (a
++        // cross-stream prefix's source, or the request's own).
++        let (hit, seeded, session_id) = self
++            .session_tier_lookup(partition, session_input)
++            .filter(|(hit, _, _)| hit.tokens > resident)?;
+         let chain = &self.tier_chains[partition as usize];
+         // With anchors in place a round resuming from an anchor a tier holds
+         // moves only that state: the KV of HBM's entry up to the hit counts
+@@ -518,17 +539,12 @@
+         plan: TierReadPlan<KvFootprint>,
+         now: Time,
+     ) {
+-        let SessionInput::Session {
+-            session_id,
+-            declared_prefix_tokens,
+-            ..
+-        } = session_input
+-        else {
+-            unreachable!("only a session request reads from a tier");
+-        };
++        let session_id = session_input
++            .session_id()
++            .expect("only a session request reads from a tier");
+         let resident = plan.resident_tokens;
+-        let (hit, seeded) = self
+-            .tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
++        let (hit, seeded, read_session) = self
++            .session_tier_lookup(partition, session_input)
+             .expect("a planned read has a hit");
+         debug_assert_eq!((hit.tier, hit.tokens), (plan.tier, plan.hit_tokens));
+         let hold_units = plan.hold.reserved_units();
+@@ -554,12 +570,19 @@
+             reads.note_stored(partition, session_id, hit.tokens);
+             reads.note_warm_start(partition, hit.tokens);
+         }
+-        let read = chain.read(session_id, hit, resident, now);
++        // A cross-stream prefix copies its source's context (the source's
++        // tier entry stays whole), which lands in HBM as the source session's
++        // entry, for the request's admission to read in place.
++        let read = if read_session == session_id {
++            chain.read(session_id, hit, resident, now)
++        } else {
++            chain.read_shared(read_session, hit, resident, now)
++        };
+         reads.start(
+             request,
+             ReadRecord {
+-                partition,
+-                session_id,
++                partition: partition as usize as PartitionId,
++                session_id: read_session,
+                 hit,
+                 read,
+                 phase: if into_dram {
+@@ -653,7 +676,13 @@
+                 session_id,
+                 declared_prefix_tokens,
+                 ..
+-            } => self.prefix_caches[partition as usize].peek(session_id, declared_prefix_tokens),
++            } => cache_hit(
++                &self.prefix_caches[partition as usize],
++                session_id,
++                session_input.own_prefix_tokens(),
++                declared_prefix_tokens,
++                session_input.prefix_source(),
++            ),
+         };
+         ResolvedPrefillContext::new(session_input, resident_prefix_tokens, fresh_prompt_tokens)
+     }
+@@ -667,8 +696,17 @@
+         now: Time,
+     ) {
+         if let Some(session_id) = resolved_prefill.session_id() {
+-            let take_result = self.prefix_caches[partition as usize]
+-                .take(session_id, resolved_prefill.declared_prefix_tokens());
++            let slot = partition as usize;
++            let mut take_result =
++                self.prefix_caches[slot].take(session_id, resolved_prefill.own_prefix_tokens());
++            // A cross-stream prefix resumes from its source's entry when that
++            // holds more, read in place: the source keeps its entry.
++            if let Some(source) = resolved_prefill.prefix_source() {
++                let shared = self.prefix_caches[slot]
++                    .peek(source, resolved_prefill.declared_prefix_tokens());
++                take_result.hit_tokens = take_result.hit_tokens.max(shared);
++                take_result.full_hit_tokens = take_result.full_hit_tokens.max(shared);
++            }
+             // `ResolvedPrefillContext::new` borrows one token back from a fully
+             // resident prefix so that a zero-length prefill never reaches the
+             // model. The entry's position still sits at the boundary, so the
+@@ -716,7 +754,9 @@
+                 declared,
+                 u64::from(resolved_prefill.resident_prefix_tokens()),
+             );
+-            self.tier_chains[partition as usize].cut(session_id, declared);
++            // The session's own copies keep what the round shares with them.
++            let own = u64::from(resolved_prefill.own_prefix_tokens());
++            self.tier_chains[partition as usize].cut(session_id, own);
+             self.log_tier_events(partition, request, now);
+         }
+     }
+@@ -1045,6 +1085,45 @@
+         }
+     }
+ 
++    /// [`Self::tier_lookup`] of a session request's declared prefix, also in
++    /// a cross-stream prefix's source session (never a pre-run context
++    /// there), and the session whose entry serves it: the source only when
++    /// it resumes more.
++    fn session_tier_lookup(
++        &self,
++        partition: PartitionId,
++        session_input: SessionInput,
++    ) -> Option<(TierHit, bool, u32)> {
++        let SessionInput::Session {
++            session_id,
++            declared_prefix_tokens,
++            ..
++        } = session_input
++        else {
++            return None;
++        };
++        let declared = u64::from(declared_prefix_tokens);
++        let own = self
++            .tier_lookup(
++                partition,
++                session_id,
++                u64::from(session_input.own_prefix_tokens()),
++            )
++            .map(|(hit, seeded)| (hit, seeded, session_id));
++        let shared = session_input.prefix_source().and_then(|source| {
++            self.tier_reads.as_ref()?;
++            self.tier_chains
++                .get(partition as usize)?
++                .lookup(source, declared)
++                .map(|hit| (hit, false, source))
++        });
++        match (own, shared) {
++            (Some(own), Some(shared)) if shared.0.tokens > own.0.tokens => Some(shared),
++            (None, shared) => shared,
++            (own, _) => own,
++        }
++    }
++
+     /// Where a read of the session's `declared` prefix on `partition` would
+     /// come from, and whether it is a pre-run context.
+     fn tier_lookup(
+@@ -1234,7 +1313,7 @@
+             .unwrap_or(prompt_tokens);
+         let session_id = resolved_prefill.and_then(ResolvedPrefillContext::session_id);
+         let shared_tokens =
+-            resolved_prefill.map_or(0, |value| u64::from(value.declared_prefix_tokens()));
++            resolved_prefill.map_or(0, |value| u64::from(value.own_prefix_tokens()));
+         let cache_return_metadata =
+             resolved_prefill.and_then(ResolvedPrefillContext::cache_return_metadata);
+         let carried = session_id
+@@ -1328,7 +1407,7 @@
+             u64::from(value.post_prefill_context_tokens())
+         });
+         let shared_tokens =
+-            resolved_prefill.map_or(0, |value| u64::from(value.declared_prefix_tokens()));
++            resolved_prefill.map_or(0, |value| u64::from(value.own_prefix_tokens()));
+         if let Some(session_id) = session_id {
+             let carried = self.prefix_caches[partition as usize].take_carried(session_id);
+             self.retain_prefix(
+@@ -1710,6 +1789,7 @@
+             session_id,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens,
++            prefix_source: None,
+         }
+     }
+ 
+@@ -2173,6 +2253,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: 100,
++                prefix_source: None,
+             },
+         );
+         assert_eq!(resolved_prefill.resident_prefix_tokens(), 0);
+@@ -2197,6 +2278,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: 60,
++                prefix_source: None,
+             }),
+             Some(2)
+         );
+@@ -2205,6 +2287,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: 40,
++                prefix_source: None,
+             }),
+             Some(1),
+             "equal reusable lengths keep the lowest partition deterministic"
+@@ -2253,6 +2336,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 0,
++            prefix_source: None,
+         };
+         let resolved_prefill = kv_store.preview_prefill_context(0, 80, session_input);
+         let session_footprint = kv_store.footprint(RequestId(0), 80, 0);
+@@ -2439,6 +2523,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: 50,
++                prefix_source: None,
+             },
+         );
+         assert_eq!(resolved_prefill.resident_prefix_tokens(), 50);
+@@ -2693,6 +2778,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 0,
++            prefix_source: None,
+         };
+         let finish = |resume_points| {
+             let mut kv_store = state_store(
+@@ -2755,6 +2841,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 0,
++            prefix_source: None,
+         };
+         let resolved_prefill = kv_store.preview_prefill_context(0, 5_000, session);
+         let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
+@@ -2818,6 +2905,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: declared,
++                prefix_source: None,
+             };
+             let resolved = kv_store.preview_prefill_context(0, 1_000, session);
+             let context = resolved.post_prefill_context_tokens();
+@@ -2889,6 +2977,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: 0,
++                prefix_source: None,
+             };
+             let resolved = kv_store.preview_prefill_context(0, 5_000, session);
+             let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
+@@ -3083,6 +3172,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 0,
++            prefix_source: None,
+         };
+         let resolved = kv_store.preview_prefill_context(0, 8_000, session);
+         let footprint = kv_store.footprint(RequestId(0), 8_000, 500);
+@@ -3102,6 +3192,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 8_500,
++            prefix_source: None,
+         };
+         let resolved = kv_store.preview_prefill_context(0, 100, next_turn);
+         assert_eq!(resolved.resident_prefix_tokens(), 7_999);
+@@ -3267,6 +3358,7 @@
+                 session_id: 7,
+                 session_start_time: Time::ZERO,
+                 declared_prefix_tokens: prefix,
++                prefix_source: None,
+             };
+             // Starts inside the window so the first tokens grow it.
+             let resolved = kv_store.preview_prefill_context(0, 40, session(0));
+@@ -3296,4 +3388,244 @@
+             "a jump past the budget stops at the budget"
+         );
+     }
++
++    // ── cross-stream shared prefix (`SessionInput::Session::prefix_source`) ──
++
++    /// Session `session_id`'s first round sharing `declared` prompt tokens
++    /// with session `source`'s context.
++    fn cross(session_id: u32, declared: u32, source: u32) -> SessionInput {
++        SessionInput::Session {
++            session_id,
++            session_start_time: Time::ZERO,
++            declared_prefix_tokens: declared,
++            prefix_source: Some(PrefixSource {
++                session_id: source,
++                own_prefix_tokens: 0,
++            }),
++        }
++    }
++
++    /// Catches a cross-stream head that misses its source's HBM entry, or
++    /// takes it: the source session must still resume its whole context.
++    #[test]
++    fn a_cross_stream_prefix_hits_its_source_in_hbm_without_taking_it() {
++        let mut kv_store = tiered_store(10_000, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
++        complete(&mut kv_store, 1, session(1, 0), 3_000);
++        assert_eq!(kv_store.prefix_caches[0].entry_tokens(1), 3_000);
++        // Session 2 shares 2,000 tokens with session 1's context, then 500 fresh.
++        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
++        assert_eq!(resolved.resident_prefix_tokens(), 2_000);
++        assert_eq!(resolved.prefill_tokens_to_compute(), 500);
++        assert_eq!(resolved.post_prefill_context_tokens(), 2_500);
++        // Without the source it computes the whole prompt.
++        assert_eq!(
++            kv_store
++                .preview_prefill_context(0, 500, session(2, 2_000))
++                .resident_prefix_tokens(),
++            0
++        );
++        assert!(plan(&kv_store, 2, cross(2, 2_000, 1), 500, Time::ZERO).is_none());
++        admit(&mut kv_store, 2, cross(2, 2_000, 1), 500);
++        assert_eq!(
++            kv_store
++                .resolved_prefill_context(RequestId(2))
++                .resident_prefix_tokens(),
++            2_000
++        );
++        assert_eq!(
++            kv_store.prefix_caches[0].entry_tokens(1),
++            3_000,
++            "the source keeps its entry"
++        );
++        kv_store.release_retaining_prefix(RequestId(2), 0, Time::ZERO);
++        assert_eq!(kv_store.prefix_caches[0].entry_tokens(1), 3_000);
++        assert_eq!(
++            kv_store.prefix_caches[0].entry_tokens(2),
++            2_500,
++            "the head keeps its own"
++        );
++        // The source session's next round still resumes its whole context.
++        assert_eq!(
++            kv_store
++                .preview_prefill_context(0, 10, session(1, 3_000))
++                .resident_prefix_tokens(),
++            3_000
++        );
++        // A trace without the column (prefix_source None) is today's lookup.
++        assert_eq!(
++            kv_store
++                .preview_prefill_context(0, 10, session(3, 2_000))
++                .resident_prefix_tokens(),
++            0
++        );
++    }
++
++    /// Catches a cross-stream prefix that ignores what HBM evicted: past the
++    /// source's (shorter) entry the head computes, and with no entry anywhere
++    /// it computes the whole prompt.
++    #[test]
++    fn a_cross_stream_prefix_partly_evicted_computes_the_rest() {
++        let mut kv_store = KvCacheStore::new(
++            1,
++            KvAccounting::tokens_for_test(1_000),
++            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
++            None,
++            None,
++        );
++        // HBM keeps only the first 1,000 tokens of session 1's 3,000.
++        kv_store.retain_prefix(
++            RequestId(1),
++            0,
++            1,
++            3_000,
++            3_000,
++            0,
++            Carried::default(),
++            None,
++            Time::ZERO,
++            PrefixCacheRetentionReason::RequestComplete,
++        );
++        assert_eq!(kv_store.prefix_caches[0].peek(1, 3_000), 1_000);
++        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
++        assert_eq!(resolved.resident_prefix_tokens(), 1_000);
++        assert_eq!(resolved.prefill_tokens_to_compute(), 1_500);
++        kv_store.prefix_caches[0].shrink_to(0);
++        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
++        assert_eq!(resolved.resident_prefix_tokens(), 0);
++        assert_eq!(resolved.prefill_tokens_to_compute(), 2_500);
++    }
++
++    /// Catches a cross-stream read that moves its source's context out of an
++    /// exclusive tier (or cuts it), or lands it anywhere but the head's own
++    /// session: the copy is read, put back under the head, hit at admission,
++    /// and the source's tier entry stays whole.
++    #[test]
++    fn a_cross_stream_prefix_copies_its_source_from_an_exclusive_tier() {
++        let mut kv_store = tiered_store(
++            10_000,
++            &[("dram", 1.0, 1.0, TierWrites::EvictionsExclusive)],
++        );
++        complete(&mut kv_store, 1, session(1, 0), 3_000);
++        kv_store.prefix_caches[0].shrink_to(0);
++        kv_store.tier_chains[0].take_hbm_eviction(
++            LeavingContext {
++                session_id: 1,
++                positions: kv_store.accounting.resume_positions(3_000, 3_000),
++                end: StateTag::default(),
++                earlier: Vec::new(),
++            },
++        );
++        assert_eq!(tier_hit(&kv_store, 1, 3_000), Some((0, 3_000)));
++        assert_eq!(
++            kv_store.reusable_prefix_tokens(0, 500, cross(2, 2_000, 1)),
++            2_000
++        );
++        let read = plan(&kv_store, 2, cross(2, 2_000, 1), 500, Time::ZERO).expect("DRAM holds it");
++        assert_eq!(
++            (read.tier, read.hit_tokens, read.resident_tokens),
++            (0, 2_000, 0)
++        );
++        kv_store.start_tier_read(0, RequestId(2), cross(2, 2_000, 1), read, Time::ZERO);
++        assert_eq!(
++            tier_hit(&kv_store, 1, 3_000),
++            Some((0, 3_000)),
++            "the source stays in DRAM"
++        );
++        assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(2.0)));
++        assert_eq!(kv_store.take_landed_reads(Time::from_ms(3.0)).len(), 1);
++        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(3.0));
++        assert_eq!(
++            kv_store.prefix_caches[0].entry_tokens(1),
++            2_000,
++            "the copy lands as the source's HBM entry"
++        );
++        assert_eq!(kv_store.prefix_caches[0].entry_tokens(2), 0);
++        admit(&mut kv_store, 2, cross(2, 2_000, 1), 500);
++        assert_eq!(
++            kv_store
++                .resolved_prefill_context(RequestId(2))
++                .resident_prefix_tokens(),
++            2_000
++        );
++        assert_eq!(
++            kv_store.prefix_caches[0].entry_tokens(1),
++            2_000,
++            "read in place"
++        );
++        // The source's own read still finds its whole context in DRAM.
++        let read = plan(&kv_store, 3, session(1, 3_000), 10, Time::from_ms(3.0)).expect("DRAM");
++        assert_eq!(read.hit_tokens, 3_000);
++    }
++
++    /// Catches DP placement that ignores a cross-stream source: the head goes
++    /// to the partition retaining its source's context; an entry of its own
++    /// session is no use to a first round, which shares nothing with it.
++    #[test]
++    fn a_cross_stream_head_is_placed_where_its_source_is_retained() {
++        let mut kv_store = KvCacheStore::new(
++            3,
++            KvAccounting::tokens_for_test(1_000),
++            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
++            None,
++            None,
++        );
++        kv_store.prefix_caches[2].insert(5, 400, 400, 1_000, None);
++        assert_eq!(kv_store.retained_prefix_partition(session(9, 300)), None);
++        assert_eq!(
++            kv_store.retained_prefix_partition(cross(9, 300, 5)),
++            Some(2)
++        );
++        assert_eq!(kv_store.retained_prefix(cross(9, 300, 5)), Some((2, 300)));
++        kv_store.prefix_caches[1].insert(9, 350, 350, 1_000, None);
++        assert_eq!(kv_store.retained_prefix(cross(9, 300, 5)), Some((2, 300)));
++    }
++
++    /// Catches a prefix break that trusts its own entry past what the round
++    /// shares with it: session 3's previous context is 3,000 tokens but the
++    /// round shares only 1,000 with it, and 2,500 with session 1's context.
++    #[test]
++    fn a_prefix_break_resumes_its_own_share_and_the_rest_from_its_source() {
++        let mut kv_store = tiered_store(20_000, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
++        complete(&mut kv_store, 1, session(1, 0), 3_000);
++        complete(&mut kv_store, 3, session(3, 0), 3_000);
++        let brk = |source| SessionInput::Session {
++            session_id: 3,
++            session_start_time: Time::ZERO,
++            declared_prefix_tokens: 2_500,
++            prefix_source: Some(PrefixSource {
++                session_id: source,
++                own_prefix_tokens: 1_000,
++            }),
++        };
++        let resident = |kv_store: &KvCacheStore, source| {
++            kv_store
++                .preview_prefill_context(0, 200, brk(source))
++                .resident_prefix_tokens()
++        };
++        assert_eq!(resident(&kv_store, 1), 2_500);
++        assert_eq!(
++            resident(&kv_store, 9),
++            1_000,
++            "no source: only the own share"
++        );
++        admit(&mut kv_store, 4, brk(1), 200);
++        assert_eq!(
++            kv_store
++                .resolved_prefill_context(RequestId(4))
++                .resident_prefix_tokens(),
++            2_500
++        );
++        assert_eq!(
++            kv_store.prefix_caches[0].entry_tokens(3),
++            0,
++            "the own entry is taken"
++        );
++        assert_eq!(
++            kv_store.prefix_caches[0].entry_tokens(1),
++            3_000,
++            "the source keeps its"
++        );
++        kv_store.release_retaining_prefix(RequestId(4), 0, Time::ZERO);
++        assert_eq!(kv_store.prefix_caches[0].entry_tokens(3), 2_700);
++    }
+ }
+--- a/simulator/src/worker/kv/mod.rs
++++ b/simulator/src/worker/kv/mod.rs
+@@ -30,6 +30,11 @@
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct ResolvedPrefillContext {
+     session_id: Option<u32>,
++    /// A cross-stream prefix's source session ([`SessionInput::prefix_source`]).
++    prefix_source: Option<u32>,
++    /// What of the declared prefix the session's own context serves
++    /// ([`SessionInput::own_prefix_tokens`]).
++    own_prefix_tokens: u32,
+     declared_prefix_tokens: u32,
+     resident_prefix_tokens: u32,
+     prefill_tokens_to_compute: u32,
+@@ -71,6 +76,8 @@
+             .expect("post-prefill context token count overflow");
+         Self {
+             session_id: session_input.session_id(),
++            prefix_source: session_input.prefix_source(),
++            own_prefix_tokens: session_input.own_prefix_tokens(),
+             declared_prefix_tokens,
+             resident_prefix_tokens,
+             prefill_tokens_to_compute,
+@@ -84,6 +91,16 @@
+     /// `None` for a standalone request — nothing to look up or retain.
+     pub(crate) fn session_id(self) -> Option<u32> {
+         self.session_id
++    }
++
++    pub(crate) fn prefix_source(self) -> Option<u32> {
++        self.prefix_source
++    }
++
++    /// The tokens the round shares with its session's own previous context:
++    /// the declared prefix, or under a cross-stream prefix only its own part.
++    pub(crate) fn own_prefix_tokens(self) -> u32 {
++        self.own_prefix_tokens
+     }
+ 
+     pub fn resident_prefix_tokens(self) -> u32 {
+--- a/simulator/src/worker/kv/shared/tier_chain.rs
++++ b/simulator/src/worker/kv/shared/tier_chain.rs
+@@ -1285,6 +1285,31 @@
+         resident: u64,
+         now: Time,
+     ) -> TierRead {
++        self.read_from(session_id, hit, resident, now, false)
++    }
++
++    /// [`Self::read`] of another session's context for a cross-stream shared
++    /// prefix: a copy, so the entry stays whole whatever the tier's writes
++    /// (only its recency is refreshed) and no faster tier is written, as the
++    /// copy lands under the reader's own session.
++    pub(crate) fn read_shared(
++        &mut self,
++        session_id: u32,
++        hit: TierHit,
++        resident: u64,
++        now: Time,
++    ) -> TierRead {
++        self.read_from(session_id, hit, resident, now, true)
++    }
++
++    fn read_from(
++        &mut self,
++        session_id: u32,
++        hit: TierHit,
++        resident: u64,
++        now: Time,
++        shared: bool,
++    ) -> TierRead {
+         let state_tokens = self.state_tokens;
+         let earlier = self.read_states(session_id, hit);
+         let units = self.read_units(session_id, hit, resident);
+@@ -1319,7 +1344,9 @@
+         tier.counters.loaded_states += 1 + earlier.len() as u64;
+         tier.touch(session_id);
+         let entry_tokens = tier.entries[&session_id].tokens();
+-        if tier.spec.writes == TierWrites::EvictionsExclusive {
++        if shared {
++            // Cross-stream readers borrow the source entry.
++        } else if tier.spec.writes == TierWrites::EvictionsExclusive {
+             let entry = tier
+                 .remove(session_id, state_tokens)
+                 .expect("a hit has an entry");
+@@ -1351,7 +1378,7 @@
+             Some(ready),
+         );
+         for faster in 0..hit.tier {
+-            if self.tiers[faster].spec.writes == TierWrites::EveryContext {
++            if !shared && self.tiers[faster].spec.writes == TierWrites::EveryContext {
+                 // The copy is a prefix of the session's latest context, as is
+                 // the faster tier's own entry: the latest states of both stay.
+                 let kept = self.earlier_for(
+--- a/simulator/src/worker/workers/iter/build_chunked_prefill_worker.rs
++++ b/simulator/src/worker/workers/iter/build_chunked_prefill_worker.rs
+@@ -30,7 +30,7 @@
+ 
+ use super::iter_batch_worker::{ChunkedPrefillWorker, IterBatchWorker};
+ use crate::worker::workers::iter_build_essentials::{
+-    kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
++    kv_cache_store_with_retained_scale, prefill_chunk_end_quantum, prepare_iter_build_essentials,
+     resolve_kv_accounting, with_host_tiers,
+ };
+ 
+@@ -77,13 +77,17 @@
+         &kv_accounting,
+         num_partitions,
+     );
+-    let kv_store = kv_cache_store(
++    let retained_scale = if model.broadcasts_prefill_prefix() {
++        crate::worker::kv::RetainedScale::one_of(model.num_attn_shards())
++    } else { crate::worker::kv::RetainedScale::ONE };
++    let kv_store = kv_cache_store_with_retained_scale(
+         kv_accounting,
+         num_partitions,
+         model.num_attn_shards(),
+         &config,
+         essentials.sampler,
+         prefix_cache_logger,
++        retained_scale,
+     );
+     let kv_store = with_host_tiers(
+         kv_store,
+--- a/simulator/src/worker/workers/iter/build_pd_prefill_worker.rs
++++ b/simulator/src/worker/workers/iter/build_pd_prefill_worker.rs
+@@ -182,6 +182,7 @@
+     fn completed_cp_sessions_retain_one_owner_copy() {
+         use crate::worker::iter_worker::IterWorker;
+         let session = |session_id, declared_prefix_tokens| SessionInput::Session {
++            prefix_source: None,
+             session_id,
+             declared_prefix_tokens,
+             session_start_time: Time::ZERO,
+@@ -259,6 +260,7 @@
+             session_id: 7,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: 100,
++            prefix_source: None,
+         };
+         let mut worker = build_pd_prefill_worker(
+             WorkerId(0),
+@@ -344,6 +346,7 @@
+                     session_id: 7,
+                     session_start_time: Time::ZERO,
+                     declared_prefix_tokens: 100,
++                    prefix_source: None,
+                 };
+             }
+         }
+--- a/simulator/src/worker/workers/iter/build_speculative_worker.rs
++++ b/simulator/src/worker/workers/iter/build_speculative_worker.rs
+@@ -281,6 +281,7 @@
+             definition.session = SessionInput::Session {
+                 session_id: 0,
+                 session_start_time: Time::ZERO,
++                prefix_source: None,
+                 declared_prefix_tokens: 32,
+             };
+             definition.decoding = DecodingStrategy::Speculative {
+--- a/simulator/src/worker/workers/iter/iter_batch_worker.rs
++++ b/simulator/src/worker/workers/iter/iter_batch_worker.rs
+@@ -352,11 +352,13 @@
+         {
+             let mut requests = store.borrow_mut();
+             requests[RequestId(0)].request.definition.session = SessionInput::Session {
++                prefix_source: None,
+                 session_id: 10,
+                 session_start_time: Time::from_ms_u64(10),
+                 declared_prefix_tokens: 0,
+             };
+             requests[RequestId(1)].request.definition.session = SessionInput::Session {
++                prefix_source: None,
+                 session_id: 1,
+                 session_start_time: Time::from_ms_u64(1),
+                 declared_prefix_tokens: 0,
+@@ -410,6 +412,7 @@
+             let mut requests = store.borrow_mut();
+             for request in [RequestId(0), RequestId(1)] {
+                 requests[request].request.definition.session = SessionInput::Session {
++                    prefix_source: None,
+                     session_id: 7,
+                     session_start_time: Time::ZERO,
+                     declared_prefix_tokens: 100,
+@@ -470,6 +473,7 @@
+             let mut requests = store.borrow_mut();
+             for request in [RequestId(0), RequestId(1)] {
+                 requests[request].request.definition.session = SessionInput::Session {
++                    prefix_source: None,
+                     session_id: 7,
+                     session_start_time: Time::ZERO,
+                     declared_prefix_tokens: 100,
+@@ -1438,6 +1442,7 @@
+                 let mut requests = store.borrow_mut();
+                 for request in [RequestId(0), RequestId(1)] {
+                     requests[request].request.definition.session = SessionInput::Session {
++                        prefix_source: None,
+                         session_id: 7,
+                         session_start_time: Time::ZERO,
+                         declared_prefix_tokens: 100,
+@@ -1544,6 +1549,7 @@
+         let mut store = store.borrow_mut();
+         let request = &mut store[RequestId(id)].request;
+         request.definition.session = SessionInput::Session {
++            prefix_source: None,
+             session_id,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: declared,
+--- a/simulator/src/worker/workers/pipeline/pipeline_head_worker.rs
++++ b/simulator/src/worker/workers/pipeline/pipeline_head_worker.rs
+@@ -1395,6 +1395,7 @@
+             session_id,
+             session_start_time: Time::ZERO,
+             declared_prefix_tokens: declared,
++            prefix_source: None,
+         };
+         request.core.arrival_time = Time::from_ms(arrival_ms);
+     }
+@@ -2031,6 +2032,7 @@
+                     session_id: 7,
+                     session_start_time: Time::ZERO,
+                     declared_prefix_tokens: declared,
++                    prefix_source: None,
+                 };
+             }
+         }

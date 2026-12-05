@@ -1,0 +1,43 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "p2p_intra": "74c982ee6c3bac8c941374375e9dc64d16e65c3d7608ecc6905fc39164939edd"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/tmp2qbxvxz4/base"
+  },
+  "output": {
+    "files": {
+      "p2p_intra": "34014792bd4e26cc899518aedde433aac8e86b4700375005d393a7e7bb7b71a5"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/tmp2qbxvxz4/merged",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "p2p_intra": "4cd766daa0237c23e78c3dcc49143b40243bd2a49701092552f7a48fc512c588"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-method/logs/20261204_method/step1/budget_profiles/measured672"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 1,
+    "left_rows": 58,
+    "right_rows": 1,
+    "table_count": 1
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 1,
+      "left_rows": 58,
+      "right_rows": 1,
+      "table": "p2p_intra"
+    }
+  ]
+}

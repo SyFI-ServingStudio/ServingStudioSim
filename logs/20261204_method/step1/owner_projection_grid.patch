@@ -1,0 +1,11 @@
+--- a/simulator/src/arch/minimax_m4_ep_moe_dspark.rs
++++ b/simulator/src/arch/minimax_m4_ep_moe_dspark.rs
+@@ -715,6 +715,8 @@
+     let h = model.hidden_size;
+     let group_budget = if parallel.cp_prefill {
+         parallel.max_step_rows().div_ceil(dp)
++    } else if parallel.owner_attention {
++        parallel.max_step_rows().checked_mul(tp).expect("owner projection group exceeds u32")
+     } else {
+         parallel.max_step_rows()
+     };

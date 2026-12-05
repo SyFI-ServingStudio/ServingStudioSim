@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MiniMax-M4 · 八卡成本与有效算力</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: system-ui, "Microsoft YaHei", sans-serif;
+      background: #fafaf8;
+      color: #1d2b30;
+      line-height: 1.55;
+      margin: 0;
+    }
+    main {
+      max-width: 80rem;
+      margin: auto;
+      padding: 2rem clamp(0.8rem, 3vw, 2.5rem);
+    }
+    h1 {
+      font-size: clamp(1.7rem, 4vw, 2.6rem);
+      line-height: 1.15;
+      margin: 0.2rem 0 0.7rem;
+    }
+    h2 {
+      font-size: 1.25rem;
+      margin: 0.25rem 0;
+    }
+    p {
+      margin: 0.25rem 0 0.75rem;
+    }
+    nav,
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1.25rem;
+      align-items: center;
+    }
+    nav {
+      padding: 1rem 0;
+      border-top: 1px solid #bdc9cb;
+      border-bottom: 1px solid #bdc9cb;
+      margin: 1rem 0;
+    }
+    label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.9rem;
+    }
+    select,
+    button {
+      font: inherit;
+      color: inherit;
+      background: white;
+      border: 1px solid #98aaab;
+      border-radius: 0.3rem;
+      padding: 0.35rem 0.55rem;
+    }
+    button[aria-pressed="true"] {
+      color: white;
+      background: #224f57;
+    }
+    .panel {
+      margin: 1.5rem 0 2rem;
+      border-top: 2px solid #57777a;
+      padding-top: 0.6rem;
+    }
+    .canvas {
+      position: relative;
+      width: 100%;
+      background: white;
+    }
+    .summary {
+      font-variant-numeric: tabular-nums;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 0.875rem;
+      margin: 0.5rem 0 1rem;
+    }
+    th,
+    td {
+      padding: 0.35rem 0.55rem;
+      text-align: right;
+      border-bottom: 1px solid #d6dddd;
+      white-space: nowrap;
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+    }
+    th {
+      color: #3b595e;
+    }
+    td.txt {
+      text-align: left;
+    }
+    small,
+    .note {
+      color: #42565c;
+    }
+    .flag {
+      color: #913a20;
+      font-weight: 650;
+    }
+    details {
+      margin: 0.6rem 0;
+    }
+    summary {
+      cursor: pointer;
+    }
+    code {
+      overflow-wrap: anywhere;
+    }
+    .empty {
+      background: white;
+      padding: 1rem;
+    }
+    @media (max-width: 600px) {
+      main {
+        padding-top: 1rem;
+      }
+      label {
+        font-size: 0.82rem;
+      }
+      .controls {
+        gap: 0.4rem;
+      }
+    }
+  </style>
+  <main>
+    <h1>MiniMax-M4 的八卡成本与有效算力</h1>
+    <p>B200 内核计时，B300 显存预算。理想设备用单张 B200 的 1/8 时间执行内核，按 8 卡计费。</p>
+    <nav>
+      <span id="stage"></span
+      ><label
+        >负载<select id="trace">
+          <option value="agentx">AgentX</option>
+          <option value="v31">TraceLab v3.1</option>
+        </select></label
+      >
+      <label
+        >视图<select id="metric">
+          <option value="cost">逐块 GPU 成本</option>
+          <option value="tf">有效 TFLOPS/GPU</option>
+        </select></label
+      >
+      <span class="controls" id="dcontrols"
+        ><label
+          >样本<select id="cohort">
+            <option value="fit">DP8 可容纳子集</option>
+            <option value="full">完整 trace</option>
+          </select></label
+        >
+        <label
+          >解码<select id="depth">
+            <option value="8">k8 · AL 4.5</option>
+            <option value="0">k0 · 单行</option>
+          </select></label
+        >
+        <label>速度档<select id="speed"></select></label
+      ></span>
+    </nav>
+    <p id="desc"></p>
+    <div id="panels"></div>
+  </main>
+  <script>
+    __CHARTJS__;
+  </script>
+  <script>
+    const DATA = __DATA__;
+    const $ = (s) => document.querySelector(s);
+    const names = {
+      agentx: "AgentX",
+      v31: "TraceLab v3.1",
+      tp8: "TP8",
+      dp8: "DP8",
+      owner_g8: "Owner g8",
+      owner_g4: "Owner g4",
+      pp8: "PP8",
+      pp8_4k: "PP8 · 4K",
+      cp8: "CP–TP g8",
+      cp4: "CP–TP g4",
+      cp2: "CP–TP g2",
+      cp1: "CP–TP g1",
+      rank_wait: "Rank 等待",
+      stage_bubble: "流水气泡",
+      pipe_transfer_only: "流水传输",
+      idle: "空闲",
+      "prefix tier reads": "前缀读（未重叠）",
+      "waiting/idle": "等待 / 空闲",
+      "KV / norm / other": "KV / 归一化 / 其他",
+      collectives: "集合通信",
+      attention: "MSA2 attention",
+      comm: "显式通信",
+      other: "其他",
+      draft: "草稿",
+    };
+    const pretty = (x) => names[x] || x,
+      order = ["tp8", "dp8", "owner_g8", "owner_g4", "pp8", "pp8_4k", "cp8", "cp4", "cp2", "cp1"];
+    const colors = {
+      MoE: "#355e78",
+      GEMM: "#559e9a",
+      "dense GEMM": "#559e9a",
+      "index logits": "#d29a4d",
+      "index select": "#e9c77f",
+      "MSA2 attention": "#7b83b2",
+      attention: "#7b83b2",
+      indexer: "#c99643",
+      draft: "#8eab60",
+      collectives: "#bd7459",
+      comm: "#bd7459",
+      "KV / norm / other": "#9ab0b0",
+      other: "#9ab0b0",
+      "prefix tier reads": "#e6988c",
+      rank_wait: "#b7a4bd",
+      stage_bubble: "#8b819c",
+      pipe_transfer_only: "#b55771",
+      idle: "#d3d9db",
+      "waiting/idle": "#b7a4bd",
+    };
+    const fmt = (x) =>
+      x === null || x === undefined
+        ? "—"
+        : Math.abs(x) > 0 && Math.abs(x) < 0.001
+          ? x.toExponential(2)
+          : x.toLocaleString("en-US", { maximumFractionDigits: 3 });
+    const signed = (x) => (x > 0 ? "+" : "") + fmt(x),
+      lab = (r) => pretty(r.layout);
+    let stage = "prefill",
+      charts = [],
+      refLayout = "owner_g8";
+    function button(parent, label, value) {
+      let b = document.createElement("button");
+      b.textContent = label;
+      b.setAttribute("aria-pressed", stage === value);
+      b.onclick = () => {
+        stage = value;
+        rebuild();
+      };
+      parent.appendChild(b);
+    }
+    function speedMenu() {
+      let prev = $("#speed").value,
+        k = $("#depth").value,
+        opts = k === "8" ? ["85", "120", "140", "knee"] : ["55", "65", "85", "140", "knee"];
+      $("#speed").innerHTML = opts
+        .map(
+          (v) =>
+            '<option value="' + v + '">' + (v === "knee" ? "成本拐点" : v + " tok/s/user") + "</option>",
+        )
+        .join("");
+      $("#speed").value = opts.includes(prev) ? prev : opts[0];
+    }
+    function source(r, side) {
+      let a = r[side === "ideal" ? "ideal_run_lo" : "run_lo"],
+        b = r[side === "ideal" ? "ideal_run_hi" : "run_hi"],
+        w = r[side === "ideal" ? "ideal_weight_hi" : "weight_hi"];
+      return a + (a === b ? "" : " + " + b + "（上端权重 " + fmt(w) + "）");
+    }
+    function speedLabel(r) {
+      return r.stage === "decode"
+        ? r.status === "unattainable"
+          ? r.speed
+            ? "最高 " + fmt(r.speed)
+            : "无完成"
+          : (r.status === "threshold_only" ? "仅门槛，实际 " : "") + fmt(r.speed)
+        : "—";
+    }
+    function rebuild() {
+      charts.forEach((c) => c.destroy());
+      charts = [];
+      $("#panels").replaceChildren();
+      $("#stage").replaceChildren();
+      button($("#stage"), "Prefill", "prefill");
+      button($("#stage"), "Decode", "decode");
+      $("#dcontrols").style.display = stage === "decode" ? "flex" : "none";
+      let tf = $("#metric").value === "tf",
+        t = $("#trace").value;
+      $("#desc").textContent =
+        (stage === "prefill"
+          ? "分母为窗口内实际执行的 prefill token。理想柱取 Step 1 闭环操作点，将该窗口已完成请求按 65,536 行打包计时。"
+          : "分母为窗口内实际产出的 token。每个布局有自己的同批理想参考，可用下拉框选择图中的理想柱。") +
+        (tf
+          ? " 彩块共用整根柱的八卡计费时间，块内有效算力见下表。"
+          : " 悬停只显示命中的色块，点击图例可隐藏或恢复该项。");
+      let rs = DATA.filter((r) => r.stage === stage && r.trace === t);
+      if (stage === "decode")
+        rs = rs.filter(
+          (r) =>
+            r.cohort === $("#cohort").value && r.k === $("#depth").value && r.point === $("#speed").value,
+        );
+      const commonMax =
+        stage === "prefill"
+          ? Math.max(
+              ...rs
+                .filter((r) => r.real !== null)
+                .flatMap((r) => (tf ? [r.tf.real.total[0], r.tf.ideal.total[0]] : [r.real, r.ideal])),
+            )
+          : undefined;
+      const panelPoint = (r) => (r.point === "observed peak" ? "saturation" : r.point);
+      for (let point of [...new Set(rs.map(panelPoint))].sort(
+        (a, b) => Number(b === "TTFT 1 s") - Number(a === "TTFT 1 s"),
+      )) {
+        let rows = rs
+          .filter((r) => panelPoint(r) === point)
+          .sort((a, b) => order.indexOf(a.layout) - order.indexOf(b.layout));
+        makePanel(point, rows, tf, commonMax);
+      }
+    }
+    function makePanel(point, rows, tf, commonMax) {
+      let panel = document.createElement("section");
+      panel.className = "panel";
+      $("#panels").appendChild(panel);
+      let title = document.createElement("h2");
+      title.textContent =
+        pretty(rows[0].trace) +
+        " · " +
+        (stage === "prefill"
+          ? { "TTFT 1 s": "平均 TTFT 1 秒", saturation: "饱和", "observed peak": "观测峰值" }[point] ||
+            point
+          : (point === "knee" ? "成本拐点 · " : "") + fmt(rows[0].target) + " tok/s/user");
+      panel.appendChild(title);
+      let valid = rows.filter((r) => r.real !== null),
+        unit = tf ? "TFLOPS/GPU" : stage === "prefill" ? "GPU·s / 1M prefill token" : "GPU·ms / 输出 token";
+      let selected =
+        valid.find((r) => r.layout === refLayout) ||
+        valid.reduce((a, b) => (a.real < b.real ? a : b), valid[0]);
+      if (stage === "decode" && valid.length) {
+        let sel = document.createElement("select"),
+          lbl = document.createElement("label");
+        lbl.textContent = "理想柱对应布局";
+        lbl.append(sel);
+        panel.appendChild(lbl);
+        for (let r of valid) sel.add(new Option(lab(r), r.layout));
+        sel.value = selected.layout;
+        sel.onchange = () => {
+          refLayout = sel.value;
+          rebuild();
+        };
+      }
+      const tfValue = (r, side, k) => r.tf[side][k][0];
+      if (valid.length) {
+        let bars = [
+          {
+            r: selected,
+            side: "ideal",
+            label:
+              stage === "decode"
+                ? "理想 · " + lab(selected)
+                : "理想 · " + (selected.ideal_point === "observed peak" ? "观测峰值" : "8 卡"),
+          },
+          ...valid.map((r) => ({
+            r,
+            side: "real",
+            label: lab(r) + (r.status === "threshold_only" ? " · 实际 " + fmt(r.speed) : ""),
+          })),
+        ];
+        let blocks = tf ? ["MoE", "GEMM", "attention", "indexer"] : Object.keys(valid[0].cells);
+        let val = (b, k) => (tf ? tfValue(b.r, b.side, k) : b.r.cells[k][b.side]);
+        let box = document.createElement("div");
+        box.className = "canvas";
+        box.style.height = 115 + bars.length * 36 + "px";
+        let cv = document.createElement("canvas");
+        box.appendChild(cv);
+        panel.appendChild(box);
+        let chart = new Chart(cv, {
+          type: "bar",
+          data: {
+            labels: bars.map((b) => b.label),
+            datasets: blocks.map((k) => ({
+              label: pretty(k),
+              backgroundColor: colors[k],
+              data: bars.map((b) => val(b, k)),
+              borderWidth: 0,
+              maxBarThickness: 23,
+            })),
+          },
+          options: {
+            indexAxis: "y",
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            interaction: { mode: "nearest", intersect: true },
+            plugins: {
+              legend: {
+                position: "bottom",
+                labels: { usePointStyle: true, pointStyle: "rect", boxWidth: 10 },
+              },
+              tooltip: {
+                mode: "nearest",
+                intersect: true,
+                filter: (_, i) => i === 0,
+                callbacks: {
+                  title: (items) => bars[items[0].dataIndex].label,
+                  label: (c) => {
+                    let b = bars[c.dataIndex],
+                      k = blocks[c.datasetIndex],
+                      v = val(b, k);
+                    let total = tf ? tfValue(b.r, b.side, "total") : b.r[b.side];
+                    return pretty(k) + "  " + fmt(v) + " " + unit + " · " + fmt((v / total) * 100) + "%";
+                  },
+                  afterLabel: (c) => {
+                    let b = bars[c.dataIndex];
+                    return (
+                      (stage === "decode" ? "实际布局 " + speedLabel(b.r) + " tok/s/user · " : "") +
+                      source(b.r, b.side)
+                    );
+                  },
+                },
+              },
+            },
+            scales: {
+              x: {
+                stacked: true,
+                beginAtZero: true,
+                suggestedMax: commonMax,
+                title: { display: true, text: unit },
+                grid: { color: "#e1e5e4" },
+              },
+              y: { stacked: true, grid: { display: false } },
+            },
+          },
+        });
+        charts.push(chart);
+      } else {
+        let p = document.createElement("p");
+        p.className = "empty";
+        p.textContent = "本档没有达到门槛的布局。各布局的实测速度上限见下表。";
+        panel.appendChild(p);
+      }
+      let wrap = document.createElement("div");
+      wrap.className = "scroll";
+      panel.appendChild(wrap);
+      const td = (s) => "<td>" + s + "</td>";
+      let summary =
+        "<tr><th>布局</th><th>" +
+        (stage === "decode" ? "tok/s/user" : "操作点") +
+        "</th><th>实际 " +
+        unit +
+        "</th><th>理想 " +
+        unit +
+        "</th><th>实际 / 理想</th><th>" +
+        (tf ? "实测基准占比¹" : "正差最大的两块") +
+        "</th></tr>";
+      for (let r of rows) {
+        let x = r.real,
+          y = r.ideal,
+          has = x !== null;
+        if (tf && has) {
+          x = tfValue(r, "real", "total");
+          y = tfValue(r, "ideal", "total");
+        }
+        summary +=
+          "<tr>" +
+          td(lab(r)) +
+          td(
+            stage === "decode"
+              ? speedLabel(r)
+              : { "TTFT 1 s": "1 秒", saturation: "饱和", "observed peak": "仅观测峰值" }[r.point] ||
+                  r.point,
+          ) +
+          td(fmt(x)) +
+          td(fmt(y)) +
+          td(has ? fmt(x / y) + "×" : "—") +
+          td(
+            has
+              ? tf
+                ? fmt((x / 4160) * 100) + "%"
+                : r.ranked.slice(0, 2).map(pretty).join("、")
+              : "未达到",
+          ) +
+          "</tr>";
+      }
+      wrap.innerHTML = '<table class="summary">' + summary + "</table>";
+      if (tf) {
+        let note = document.createElement("small");
+        note.textContent = "¹ 实际总有效算力 / 4,160 TFLOPS。额定密集 FP8 峰值为 4,500 TFLOPS/GPU。";
+        panel.appendChild(note);
+      }
+      for (let r of valid) {
+        let d = document.createElement("details");
+        panel.appendChild(d);
+        let sum = document.createElement("summary");
+        sum.textContent = lab(r) + " · 逐块数值与运行来源";
+        d.appendChild(sum);
+        let t =
+          "<tr><th>块</th><th>实际</th><th>理想</th><th>实际 / 理想</th><th>实际 − 理想</th><th>" +
+          (tf ? "块内 TFLOPS（实 / 理）" : "定价 / 核查") +
+          "</th></tr>";
+        for (let k of tf ? ["MoE", "GEMM", "attention", "indexer"] : Object.keys(r.cells)) {
+          let a, b, n;
+          if (tf) {
+            a = tfValue(r, "real", k);
+            b = tfValue(r, "ideal", k);
+            n = fmt(r.tf.real[k][1]) + " / " + fmt(r.tf.ideal[k][1]);
+          } else {
+            let c = r.cells[k];
+            a = c.real;
+            b = c.ideal;
+            n = c.ideal_slower ? '<span class="flag">理想更慢</span>' : "";
+            if (c.endpoint_inversion)
+              n += ' <span class="flag">原端点反例 ' + c.endpoint_inversion + "</span>";
+            if (c.estimated > 0) n += " 含离格估算";
+            if (c.outside > 0) n += " 含网格外推";
+            if (!n) n = "—";
+          }
+          t +=
+            "<tr>" +
+            td(pretty(k)) +
+            td(fmt(a)) +
+            td(fmt(b)) +
+            td(b ? fmt(a / b) + "×" : a ? "理想为零" : "均为零") +
+            td(signed(a - b)) +
+            td(n) +
+            "</tr>";
+        }
+        let div = document.createElement("div");
+        div.className = "scroll";
+        div.innerHTML = "<table>" + t + "</table>";
+        d.appendChild(div);
+        if (tf) {
+          let rates = document.createElement("p");
+          let x = tfValue(r, "real", "total"),
+            y = tfValue(r, "ideal", "total");
+          rates.textContent =
+            "实际 / 理想占额定密集 FP8 峰值 " +
+            fmt(x / 45) +
+            "% / " +
+            fmt(y / 45) +
+            "%，占紧凑 MMA 实测值 " +
+            fmt(x / 41.6) +
+            "% / " +
+            fmt(y / 41.6) +
+            "%。";
+          d.appendChild(rates);
+        }
+        let src = document.createElement("small");
+        src.textContent = "实际运行 " + source(r, "real") + "。理想参考 " + source(r, "ideal") + "。";
+        d.appendChild(src);
+      }
+    }
+    for (let id of ["trace", "cohort", "depth", "speed", "metric"])
+      $("#" + id).onchange = () => {
+        if (id === "depth") speedMenu();
+        rebuild();
+      };
+    speedMenu();
+    rebuild();
+  </script>
+</html>

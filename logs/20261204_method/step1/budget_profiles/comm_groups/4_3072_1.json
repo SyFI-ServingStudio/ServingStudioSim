@@ -1,0 +1,1 @@
+{"schema_version": 1, "units": [{"kernel_kind": "row_all_gather", "backend": "mnnvl_lamport", "gpu_name": "NVIDIA B200", "specs": [{"num_gpus": 4, "per_rank_tokens": [4096, 4096, 4096, 4096], "hidden_size": 3072, "dtype": "bf16", "fabric": "nvlink"}, {"num_gpus": 4, "per_rank_tokens": [8192, 2731, 2731, 2730], "hidden_size": 3072, "dtype": "bf16", "fabric": "nvlink"}]}]}

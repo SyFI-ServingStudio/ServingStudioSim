@@ -1,0 +1,57 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniMax-M4 · 64 卡 decode 的同批理想参考</title>
+<style>
+:root{font:16px/1.55 system-ui,"Noto Sans SC",sans-serif;color:#202a32;background:#fbfbf8}*{box-sizing:border-box}main{max-width:80rem;margin:auto;padding:36px 28px 70px}
+h1{font-size:clamp(25px,3.2vw,43px);letter-spacing:-.035em;margin-bottom:6px}h2{font-size:23px;margin:0 0 8px}p{max-width:96ch;margin:5px 0 14px}
+header,section{border-bottom:1px solid #cad4d7;padding:12px 0 27px;margin-bottom:26px}
+.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:12px 0}label{font-weight:600}select{font:inherit;border:1px solid #8c9ca1;border-radius:4px;padding:5px 8px;background:white}
+.plot{position:relative;width:100%;height:380px}.scroll{overflow:auto}table{border-collapse:collapse;font-size:14px;min-width:720px;width:100%;text-align:right;font-variant-numeric:tabular-nums}th,td{padding:6px 9px;border-bottom:1px solid #e0e4e5}th:first-child,td:first-child{text-align:left}th{font-weight:600;color:#3b4d59}
+.note{color:#43565c;font-size:14px}a{color:#07556b}summary{cursor:pointer;font-weight:600}canvas{touch-action:pan-y}
+</style><main>
+<header><h1>64 卡 decode 的同批理想参考</h1><p>同一批请求在真实布局和单卡理想设备上分别花多少 GPU 时间？每个 EP64 实际值使用 GB300 NVL72 单域的部署模拟和 B200 计时，其中宽 EP MegaMoE 标为 <b>ESTIMATED EP64</b>。理想列只用单张 B200 的 EP1 测量，在 384 个本地专家与完整投影上重放相同工作。</p>
+<div class="controls"><label>负载 <select id="trace"><option value="agentx">AgentX 完整</option><option value="v31">TraceLab v3.1 完整</option></select></label>
+<label>验证深度 <select id="k"><option value="8">k8 · 每请求 9 行</option><option value="0">k0 · 每请求 1 行</option></select></label></div></header>
+<section><h2>同速度的每输出 token 成本</h2><div class="controls"><label>每用户速度 <select id="point"><option value="100">100 tok/s</option><option value="85">85 tok/s</option><option value="140">140 tok/s</option><option value="knee">各布局成本拐点</option></select></label></div>
+<p class="note">前沿上的等速值由相邻端点的输出率插值。每组最后两对八卡柱为 Step 2 的完整 trace 与可容纳子集拐点，其速度见表。点击图例可显隐各块。</p>
+<div class="plot" id="barwrap"><canvas id="bars"></canvas></div><div class="scroll"><table><thead><tr><th>布局 / 负载</th><th>取点</th><th>用户 tok/s</th><th>请求/步</th><th>实际</th><th>理想</th><th>理想 / FLOP 下限</th><th>实际输出 tok/s/GPU</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section><h2>理想成本与批量</h2><div class="controls"><label>批量 <select id="axis"><option value="req_step">请求/步</option><option value="rows_step">执行行/步</option></select></label>
+<label>纵轴 <select id="metric"><option value="ideal_cost">GPU·ms/输出 token</option><option value="effective_TF">有效 TFLOPS/GPU</option><option value="kv">实际布局所需目标 KV（TB）</option></select></label></div>
+<p class="note">圆点取源运行的全部窗口步骤。菱形将同一步的完整请求列表复制两份或四份，同时按相同比例复制输出。悬停可看目标 KV、草稿 KV、源运行及单卡 FLOP 下限。</p><div class="plot"><canvas id="curve"></canvas></div></section>
+<section><h2>实际布局的逐块差额</h2><div class="controls"><label>布局 <select id="layout"><option value="owner_g8">owner g8</option><option value="owner_g4">owner g4</option><option value="dp8">DP8</option><option value="tp8">TP8</option></select></label></div>
+<p class="note">实际列采用 ESTIMATED EP64。按实际减理想的净差额从大到小排序，理想成本为零的块单列。</p><div class="scroll"><table><thead><tr><th>块</th><th>实际</th><th>理想</th><th>实际 − 理想</th><th>绝对差</th><th>实际 / 理想</th></tr></thead><tbody id="details"></tbody></table></div></section>
+<section><h2>单层 EP1 MegaMoE 的冷 L2 计时</h2><p class="note">单张 B200、384 个 routed 专家、top-4、一个共享专家。计算下限按 4,160 TFLOPS，HBM 下限按 7.58 TB/s 计算。两条下限的交点描述算术强度；实测曲线另给出实际达到的效率。</p><div class="plot"><canvas id="moe"></canvas></div></section>
+<a href="FINAL.md">中文报告</a> · <a href="batch.csv">批量与容量 CSV</a> · <a href="blocks.csv">逐块差额 CSV</a> · <a href="sources.csv">源运行指纹</a>
+</main><script>__CHARTJS__</script><script>
+const data=__DATA__, $=id=>document.getElementById(id), F=(x,n=3)=>x==null?'—':Number(x).toLocaleString('zh-CN',{maximumFractionDigits:n});
+const names={'MoE':'MoE','dense GEMM':'稠密 GEMM',attention:'MSA2 attention',indexer:'Indexer',draft:'DSpark 草稿',comm:'显式通信',other:'其他', 'waiting/idle':'等待 / 空闲'};
+const colors=['#235673','#e39652','#378474','#8e74ae','#b86073','#b8a038','#7696a6','#a9adb1'];
+const layouts={owner_g8:'owner g8',owner_g4:'owner g4',dp8:'DP8',tp8:'TP8'};
+const lyColors={owner_g8:'#1c6880',owner_g4:'#b36e2a',dp8:'#317749',tp8:'#965782'};
+const state={};Chart.defaults.font.family='system-ui,sans-serif';Chart.defaults.color='#334853';Chart.defaults.animation=false;
+function make(id,type,datasets,options,labels){state[id]?.destroy();state[id]=new Chart($(id),{type,data:{labels,datasets},options:{responsive:true,maintainAspectRatio:false,...options}})}
+const title=text=>({display:true,text});
+function fmtRow(arr){return '<tr>'+arr.map(x=>'<td>'+x+'</td>').join('')+'</tr>'}
+function update(){
+ const tr=$('trace').value,k=+$('k').value,t=$('point').value,ly=$('layout').value;
+ const pts=data.points.filter(p=>p.trace==tr&&p.k==k&&(p.N==8||String(p.target)==t));
+ const sub=data.blocks.filter(p=>p.trace==tr&&p.k==k&&(p.N==8||String(p.target)==t));
+ const group=p=>p.N==8?'8 卡 owner g8 · '+(p.cohort==='fit'?'子集':'完整'):'64 卡 '+layouts[p.layout];
+ const bc=[];for(const p of pts.filter(p=>p.ideal!=null))for(const side of ['real','ideal'])bc.push({p,side,lab:group(p)+' · '+(side==='ideal'?'理想 EP1':p.N===64?'实际 ESTIMATED EP64':'实际')});
+ const bar=Object.keys(names).map((block,i)=>({label:names[block],backgroundColor:colors[i],data:bc.map(({p,side})=>sub.find(b=>b.N==p.N&&b.layout==p.layout&&b.cohort==p.cohort&&b.block===block)?.[side]||0)}));
+ $('barwrap').style.height=Math.max(245,bc.length*39+80)+'px';
+ make('bars','bar',bar,{indexAxis:'y',scales:{x:{stacked:true,title:title('GPU·ms / 输出 token')},y:{stacked:true,ticks:{autoSkip:false}}},plugins:{tooltip:{mode:'nearest',intersect:true,callbacks:{label(c){let {p,side}=bc[c.dataIndex];return [c.dataset.label+'  '+F(c.raw,5)+' GPU·ms/token（'+F(c.raw/p[side]*100,2)+'%）','请求/步 '+F(p.req_step,1)+'，行/步 '+F(p.rows_step,1),p.run_lo,...(p.run_lo===p.run_hi?[]:[p.run_hi+'，权重 '+F(p.weight_slow)])]}}}}},bc.map(x=>x.lab));
+ $('rows').innerHTML=pts.map(p=>fmtRow([group(p),p.state,F(p.speed,1),F(p.req_step,1),F(p.real),F(p.ideal),F(p.floor_multiple,2),F(p.throughput,0)])).join('');
+ let bl=sub.filter(b=>b.N==64&&b.layout==ly).sort((a,b)=>a.rank-b.rank);
+ $('details').innerHTML=bl.length?bl.map(b=>fmtRow([names[b.block],F(b.real,5),F(b.ideal,5),F(b.gap,5),F(b.abs_gap,5),F(b.ratio,2)])).join(''):'<tr><td colspan="6">该组合暂无配对结果，原因见上表。</td></tr>';
+ const axis=$('axis').value,metric=$('metric').value,xt=$('axis').selectedOptions[0].text,yt=$('metric').selectedOptions[0].text;
+ let br=data.batch.filter(p=>p.trace===tr&&p.k===k),sets=[];
+ function series(label,ps,col,attr,style,connect=false){if(!ps.length)return;sets.push({label,showLine:connect,borderWidth:1.4,borderColor:col,backgroundColor:col,pointStyle:style,pointRadius:4,data:ps.map(p=>({x:p[axis],y:attr(p),p})).sort((a,b)=>a.x-b.x)})}
+ for(const [l,name] of Object.entries(layouts)){const rr=br.filter(p=>p.layout===l&&p.copies===1);series(name,rr,lyColors[l],p=>metric==='kv'?p.layout_KV_bytes/1e12:p[metric],'circle')}
+ series('纯理想扩批',br.filter(p=>p.copies>1),'#161d23',p=>metric==='kv'?p.layout_KV_bytes/1e12:p[metric],'rectRot');
+ if(metric==='ideal_cost')series('逐点 FLOP 下限',br,'#9c8530',p=>p.floor,'cross');
+ if(metric==='kv')for(const l of Object.keys(layouts))series(layouts[l]+' 目标 KV 预算',br.filter(p=>p.layout===l),lyColors[l],p=>p.target_budget_bytes/1e12,'line',true);
+ make('curve','scatter',sets,{scales:{x:{type:'logarithmic',title:title(xt)},y:{type:'logarithmic',title:title(yt)}},plugins:{tooltip:{callbacks:{label(c){const p=c.raw.p;return [c.dataset.label+'  '+F(c.raw.y)+' '+yt,'请求/步 '+F(p.req_step,1)+'，行/步 '+F(p.rows_step,1),'理想 / 下限 '+F(p.floor_multiple,2)+'×，有效 '+F(p.effective_TF,0)+' TFLOPS/GPU','逻辑目标 KV '+F(p.logical_target_KV_bytes/1e12,2)+' TB，草稿 '+F(p.logical_draft_KV_bytes/1e12,2)+' TB','实际布局目标 KV '+F(p.layout_KV_bytes/1e12,2)+' / '+F(p.target_budget_bytes/1e12,2)+' TB','源 '+p.run+' ×'+p.copies]}}}}});
+}
+function roof(){let rows=data.moe;let ds=[['ms','冷 L2 实测','#205774'],['compute_ms','MMA 下限','#a66336'],['memory_ms','HBM 下限','#507641']].map(([key,label,color])=>({label,borderColor:color,backgroundColor:color,pointRadius:3,showLine:true,data:rows.map(p=>({x:+p.rows,y:+p[key],p}))}));make('moe','scatter',ds,{scales:{x:{type:'logarithmic',title:title('单卡合并执行行 / 步')},y:{type:'logarithmic',title:title('毫秒 / 层')}},plugins:{tooltip:{callbacks:{label(c){let p=c.raw.p;return [c.dataset.label+' '+F(c.raw.y,5)+' ms','M='+p.rows+'，'+F(p.tflops,0)+' TFLOPS/GPU','占实测 MMA '+F(100*p.tflops/4160,1)+'%，'+p.source]}}}}})}
+document.querySelectorAll('select').forEach(x=>x.onchange=update);update();roof();
+</script></html>

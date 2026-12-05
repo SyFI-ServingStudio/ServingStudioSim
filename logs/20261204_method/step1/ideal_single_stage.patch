@@ -1,0 +1,10 @@
+--- a/simulator/src/deployment/pp.rs
++++ b/simulator/src/deployment/pp.rs
+@@ -94,6 +94,7 @@
+                     pipeline.pipeline_kv_shares(),
+                     worker_config
+                         .max_batch_tokens
++                        .filter(|_| pipeline.stages().len() > 1)
+                         .map(|rows| u64::from(rows) * pipeline.activation_bytes_per_token()),
+                     store,
+                     worker_config,
