@@ -669,6 +669,19 @@ pub struct WorkerConfig {
     /// Attention-DP partition placement (from the chunked-prefill selector).
     /// Only multi-partition chunked-prefill workers read it.
     pub dp_placement: crate::worker::config::DpPlacement,
+    /// Prefill runs only on every Nth executed step (vLLM
+    /// `--prefill-schedule-interval`); 1 runs it on every step. Only the
+    /// chunked-prefill and speculative recipes read it.
+    pub prefill_schedule_interval: u32,
+    /// Whose rule `prefill_schedule_interval` follows (vLLM's step cadence or
+    /// SGLang's decode rounds after each prefill batch).
+    pub prefill_schedule_mode: crate::worker::config::PrefillScheduleMode,
+    /// SGLang `--prefill-decode-interval-min-bs` (0 = always apply).
+    pub prefill_schedule_min_decodes: u32,
+    /// SGLang `--max-running-requests`: decoding + started prefills.
+    pub max_running_requests: Option<u32>,
+    /// SGLang `--shortest-prefill-aging-factor` for shortest-prefill-first.
+    pub pending_order_aging: f64,
 }
 
 impl Default for WorkerConfig {
@@ -717,6 +730,11 @@ impl Default for WorkerConfig {
             speculative_draft_tokens: 0,
             speculative_acceptance_seed: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
+            prefill_schedule_interval: 1,
+            prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::Vllm,
+            prefill_schedule_min_decodes: 0,
+            max_running_requests: None,
+            pending_order_aging: 0.0,
         }
     }
 }

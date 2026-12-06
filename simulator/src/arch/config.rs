@@ -2072,6 +2072,36 @@ pub enum IterArchSel {
         #[serde(default = "default_ergo_fused_rs_min_rows")]
         #[param(default = 1024, cache_key)]
         fused_rs_min_rows: u32,
+        /// How the TP group carries the residual stream. `sequence_parallel`
+        /// (default): vLLM amazon-fmr-ergo, each rank holds `cdiv(T, tp)` rows,
+        /// all-gather before and reduce-scatter after each TP projection.
+        /// `replicated`: SGLang's Ergo (`--moe-a2a-backend none`, all-reduce EP,
+        /// `--enable-shared-experts-attn-tp`), every rank holds all `T` rows in
+        /// FP32, and each sublayer ends in a TP all-reduce (attention `wo`, the
+        /// dense MLP, and the MoE: shared and routed reduced separately on an
+        /// extend, packed into one 2T-row all-reduce on decode / verify).
+        #[serde(default)]
+        #[param(cache_key)]
+        residual: Option<String>,
+        /// Multiplies every large-message NCCL all-reduce (above the fused
+        /// one-shot limit) priced from the profile DB. 1.0 by default. Set it
+        /// when the serving container's NCCL runs another algorithm than the
+        /// profiling box did: one SGLang Ergo image we measured runs `AllReduce_bf16_RING`
+        /// at 0.511 ms per 128 MiB on 8xB200 against the DB's 0.3985 ms (1.283).
+        #[serde(default)]
+        #[param(cache_key)]
+        nccl_allreduce_time_scale: Option<f64>,
+        /// Multiplies the prefill-attention kernel (`attn_prefill`, SWA and
+        /// global layers) priced from the profile DB. 1.0 by default. The DB
+        /// prices BF16 Q/K/V on this shape; SGLang's `trtllm_mha` with an FP8
+        /// KV cache runs `fmhaSm100aKernel_QkvE4m3OBfloat16..PagedKv..Context`
+        /// (FP8 Q/K/V), which has no DB row. 0.71 fits that engine's
+        /// pure-prefill 8K chunk times by context depth (0-800K, within ~1%,
+        /// with the 1.0542 prefill time multiplier) on 8xB200;
+        /// replace it with a measured row when one exists.
+        #[serde(default)]
+        #[param(cache_key)]
+        prefill_attn_time_scale: Option<f64>,
         #[serde(default)]
         #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
         routing: RoutingKind,

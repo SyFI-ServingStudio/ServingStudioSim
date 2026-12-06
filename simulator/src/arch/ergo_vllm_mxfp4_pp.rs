@@ -439,6 +439,7 @@ impl ErgoVllmMxfp4PpStageModel {
             shard_tokens: step.num_tokens,
         };
         let moe_in = ErgoMegaMoeEpWorkletInput {
+            expert_tokens: None,
             shard_tokens: step.num_tokens,
         };
         if let Some(attn) = &self.dense_swa_attn {
@@ -690,6 +691,8 @@ pub fn build(
         decode_q_len: 1,
         kv_block_size: KV_BLOCK_TOKENS,
         max_total_tokens: max_tokens,
+        sequence_parallel: true,
+        prefill_attn_time_scale: 1.0,
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
         gemm_backends: b.bf16_gemm.clone(),
@@ -707,6 +710,7 @@ pub fn build(
         hidden_size: h,
         intermediate_size: model.first_dense_intermediate_size,
         max_total_tokens: max_tokens,
+        sequence_parallel: true,
         gemm_backends: b.bf16_gemm.clone(),
         elementwise_backends: b.elementwise.clone(),
         sp_collective_backends: b.sp_collective.clone(),
