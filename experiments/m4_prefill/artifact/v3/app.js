@@ -469,7 +469,7 @@ const DGRP = {
 const DLORD = ["owner_g8", "owner_g4", "dp8", "tp8"];
 const decRole = r => r.run.startsWith("ep8_") ? (r.run.endsWith("_c48") ? "best≥100" : (r.layout === "tp8" && r.k === 8 ? "拐点 = best≥100" : "拐点")) : "best≥100";
 const decName = r => `${LAY[r.layout]} · EP${r.ep} · k${r.k} · c${r.concurrency}`;
-const decLab = r => `${LAY[r.layout].replace(" attention", "")}${r.ep > 8 ? " EP" + r.ep : ""}\nc${r.concurrency}`;
+const decLab = r => `${LAY[r.layout].replace(" attention", "").replace("（DP=EP）", "")}${r.ep > 8 ? " EP" + r.ep : ""}\nc${r.concurrency}`;
 const decPick = (grp, pol) => (D.dec_rungs || []).filter(r => r.policy === pol && DGRP[grp](r)).sort((a, b) => DLORD.indexOf(a.layout) - DLORD.indexOf(b.layout) || a.ep - b.ep || a.concurrency - b.concurrency);
 const decKind = (run, pol, cat) => (D.dec_kinds || []).find(x => x.run === run && x.policy === pol && x.cat === cat);
 function decStack(o, rung) {
@@ -479,28 +479,43 @@ function decStack(o, rung) {
   if (rung === "obs") { out.idle = o.idle; out.imb = o.imbalance; }
   return out;
 }
+const decEP8 = o => o.run.startsWith("ep8_");
+const decRout = o => decEP8(o) ? "未单列（EP8 run 不记录，留在 MegaMoE 段）" : `${fmt(o.imbalance_routing, 1)}（占不均衡 ${fmt(o.imbalance_routing / o.imbalance * 100, 0)}%）`;
 reg("dec_bd", { grp: "ep8k8", pol: "locked", rung: "obs", view: "abs" }, s => {
   if (!D.dec_rungs) return placeholder("decode optimality 尚未产出");
   const rows = decPick(s.grp, s.pol);
   decHeat(s);
-  if (s.rung === "R6" && rows.every(r => r.R6 == null)) return placeholder("EP8 k0 没有 R6：log 缺逐请求的 KV 几何（见下）");
+  if (s.rung === "R6" && rows.every(r => r.R6 == null)) return placeholder("这组点没有 R6");
   const order = s.rung === "obs" ? [...CATS, "imb", "idle"] : CATS;
   const stacks = rows.map(o => s.rung === "R6" && o.R6 == null ? {} : decStack(o, s.rung));
+  const tots = stacks.map(st => Object.values(st).reduce((a, b) => a + b, 0));
+  const rl = s.rung === "obs" ? "R0" : s.rung;
+  const head = o => `<b>${decName(o)}</b>（${decRole(o)}）· ${o.trace === "v31" ? "TraceLab v3.1" : "AgentX"} · ${s.pol} · ${RUNGN[s.rung]}`;
+  const barSum = (o, i) => `<br>本柱合计 <b>${fmt(tots[i], 1)}</b>（= 该点 ${rl}）` + (s.rung === "obs" ? "" : ` · R0 ${fmt(o.R0, 1)} · ${rl} ÷ R0 = ${fmt(tots[i] / o.R0, 2)}`) +
+    `<br>每卡 ${fmt(o.output_tok_s_per_gpu, 0)} 输出 tok/s（整个 run）`;
   const series = order.filter(c => stacks.some(st => st[c] > 0)).map(c => ({
     name: CATN[c], type: "bar", stack: "a", barWidth: "58%", itemStyle: { color: css(CATC[c]) },
     data: rows.map((o, i) => {
       const v = stacks[i][c]; if (v == null) return { value: null };
-      const tot = Object.values(stacks[i]).reduce((a, b) => a + b, 0), k = decKind(o.run, o.policy, c);
-      let tip = `<b>${decName(o)}</b>（${decRole(o)}）· ${s.pol} · ${RUNGN[s.rung]}<br><b style="color:${css(CATC[c])}">${CATN[c]}</b> <b>${fmt(v, 1)}</b> GPU·s/1M 输出 token · 占本柱 ${fmt(v / tot * 100, 1)}%`;
+      const k = decKind(o.run, o.policy, c);
+      let tip = `${head(o)}<br><b style="color:${css(CATC[c])}">${CATN[c]}</b> <b>${fmt(v, 1)}</b> GPU·s/1M 输出 token · 占本柱 ${fmt(v / tots[i] * 100, 1)}%`;
       if (s.view === "rel") tip += `<br>÷ R0（${fmt(o.R0, 1)}）= ${fmt(v / o.R0, 3)}`;
-      if (k) tip += `<br>效率：R4a÷实测 <b>${fmt(k.R4a / k.observed, 2)}</b> · R5÷实测 ${fmt(k.R5 / k.observed, 2)}<br>实测 ${fmt(k.observed, 1)}（路由不均衡 ${fmt(k.routing_imbalance, 1)}）· 瓶颈 ${BOUND[k.bound] || k.bound || "—"}`;
-      if (c === "imb") tip += `<br>其中路由不均衡 ${fmt(o.imbalance_routing, 1)}`;
-      tip += `<br>每卡 ${fmt(o.output_tok_s_per_gpu, 0)} 输出 tok/s（整个 run）` + (k ? `<br><i>点击查看 kernel 明细</i>` : "");
+      if (k) tip += `<br>效率：R4a÷实测 <b>${fmt(k.R4a / k.observed, 2)}</b> · R5÷实测 ${fmt(k.R5 / k.observed, 2)} · 瓶颈（抽样）${BOUND[k.bound] || k.bound || "—"}`;
+      if (k && s.rung !== "obs") tip += `<br>本类实测 ${fmt(k.observed, 1)}`;
+      if (c === "moe" && decEP8(o)) tip += `<br>EP8 的路由不均衡未单列，含在本段`;
+      if (c === "imb") tip += `<br>其中借用路由的 MegaMoE 不均衡：${decRout(o)}`;
+      if (c === "idle" || c === "imb") tip += `<br>可消除损失（不属于任何 kernel）`;
+      tip += barSum(o, i) + (k ? `<br><i>点击查看 kernel 明细</i>` : "");
       return { value: s.view === "rel" ? v / o.R0 : v, tip, run: o.run, cat: c, pol: s.pol };
     }), tooltip: { formatter: p => p.data.tip } }));
+  series.push({ name: "合计", type: "bar", stack: "a", silent: true, itemStyle: { color: "transparent" }, tooltip: { show: false },
+    data: rows.map((o, i) => ({ value: 0, i })),
+    label: { show: true, position: "top", color: css("--fg"), fontSize: 11, fontWeight: 600,
+      formatter: p => { const i = p.data.i; if (!tots[i]) return ""; return s.view === "rel" ? fmt(tots[i] / rows[i].R0, 2) : fmt(tots[i], 0); } } });
   return base({ grid: { left: 80, right: 28, top: 50, bottom: 50 },
+    legend: { type: "scroll", top: 8, left: 8, right: 8, data: series.slice(0, -1).map(x => x.name), textStyle: { color: css("--fg"), fontSize: 12 }, itemWidth: 22, itemHeight: 10 },
     xAxis: ax("category", "", { data: rows.map(decLab), axisLabel: { color: css("--muted"), fontSize: 11, interval: 0 } }),
-    yAxis: yax("value", s.view === "rel" ? "÷ R0" : "GPU·s / 1M 输出 token"), series });
+    yAxis: yax("value", s.view === "rel" ? `÷ R0（柱高 = ${rl} ÷ R0）` : `GPU·s / 1M 输出 token（柱高 = ${rl}）`), series });
 });
 function decHeat(s) {
   const el = document.getElementById("dec_heat"); if (!el) return;
@@ -524,7 +539,7 @@ function decDetail(run, cat, pol) {
   const kl = (D.dec_kindlv || []).filter(x => x.run === run && x.cat === cat && x.policy === pol).sort((a, b) => b.observed - a.observed);
   el.innerHTML = `<h4>${decName(o)}（${decRole(o)}）· ${CATN[cat]} · ${pol}</h4>` +
     `<p class="kv"><span>EP 宽度 <b>EP${o.ep}</b></span><span>瓶颈（抽样）<b>${BOUND[k.bound] || k.bound || "—"}</b></span><span>占 kernel 时间 <b>${fmt(k.share * 100, 1)}%</b></span>` +
-    `<span>实测 <b>${fmt(k.observed, 1)}</b>（路由不均衡 ${fmt(k.routing_imbalance, 1)}）</span><span>R3 ${fmt(k.R3, 1)} · R4a ${fmt(k.R4a, 1)} · R5 ${fmt(k.R5, 1)} · R6 ${k.R6 == null ? "n/a" : fmt(k.R6, 1)}</span>` +
+    `<span>实测 <b>${fmt(k.observed, 1)}</b></span>` + (cat === "moe" ? `<span>路由不均衡 ${decEP8(o) ? "" : "（在不均衡段，不在实测里）"}${decRout(o)}</span>` : "") + `<span>R3 ${fmt(k.R3, 1)} · R4a ${fmt(k.R4a, 1)} · R5 ${fmt(k.R5, 1)} · R6 ${k.R6 == null ? "n/a" : fmt(k.R6, 1)}</span>` +
     `<span>kernel_gap（R3−R4a）<b>${fmt(k.kernel_gap, 1)}</b></span><span>R4a ÷ 实测 <b>${fmt(k.R4a / k.observed, 2)}</b></span></p>` +
     `<table><thead><tr><th class="l">kernel（kind）</th><th>实测</th><th>R4a</th><th>R5</th><th>R6</th><th>kernel_gap</th><th>R4a ÷ 实测</th><th>占本类</th></tr></thead><tbody>` +
     kl.map(x => `<tr><td class="l"><code>${x.kind}</code></td><td>${fmt(x.observed, 2)}</td><td>${fmt(x.R4a, 2)}</td><td>${fmt(x.R5, 2)}</td><td>${x.R6 == null ? "n/a" : fmt(x.R6, 2)}</td><td>${fmt(x.kernel_gap, 2)}</td><td>${x.observed ? fmt(x.R4a / x.observed, 2) : "—"}</td><td>${fmt(x.observed / k.observed * 100, 1)}%</td></tr>`).join("") +
@@ -538,7 +553,7 @@ reg("dec_lad", { grp: "ep8k8", pol: "locked" }, s => {
   const rows = decPick(s.grp, s.pol);
   const t = document.getElementById("t_dec_lad");
   if (t) t.innerHTML = `<table><thead><tr><th class="l">点（${s.pol}）</th><th class="l">角色</th>` + DRUNGS.map(k => `<th>${k}</th>`).join("") + `<th>不均衡中路由</th><th>R4a ÷ R0</th><th>R6 ÷ R0</th><th>输出 tok/s/GPU</th></tr></thead><tbody>` +
-    rows.map(o => `<tr><td class="l">${decName(o)}</td><td class="l">${decRole(o)}</td>` + DRUNGS.map(k => `<td>${fmt(o[k], 1)}</td>`).join("") + `<td>${fmt(o.imbalance_routing, 1)}</td><td>${fmt(o.R4a / o.R0, 2)}</td><td>${o.R6 == null ? "n/a" : fmt(o.R6 / o.R0, 2)}</td><td>${fmt(o.output_tok_s_per_gpu, 0)}</td></tr>`).join("") + `</tbody></table>`;
+    rows.map(o => `<tr><td class="l">${decName(o)}</td><td class="l">${decRole(o)}</td>` + DRUNGS.map(k => `<td>${fmt(o[k], 1)}</td>`).join("") + `<td>${decEP8(o) ? "未单列" : fmt(o.imbalance_routing, 1)}</td><td>${fmt(o.R4a / o.R0, 2)}</td><td>${o.R6 == null ? "n/a" : fmt(o.R6 / o.R0, 2)}</td><td>${fmt(o.output_tok_s_per_gpu, 0)}</td></tr>`).join("") + `</tbody></table>`;
   const dashes = ["solid", "dashed", "dotted", [10, 3, 2, 3]];
   const seen = {};
   const ser = rows.map(o => { const i = seen[o.layout] = (seen[o.layout] || 0) + 1;

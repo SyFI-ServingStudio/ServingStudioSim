@@ -204,8 +204,8 @@
 </div>
 
 <div class="sub" id="dec-bd">
-<p class="concl">在单节点拐点（owner g8 k8 c64，R0 1359 GPU·s / 1M 输出 token）上，MegaMoE 占 67%，已到 sustained 上限的 78%；indexer 和 attention 只到 13–29%，是效率最低的两类。宽 EP（EP64）的 R0 降到 460–640，但不均衡（几乎全是借用路由的 MegaMoE 不均衡）占 R0 的 28–39%，MegaMoE 效率跌到 46–51%。</p>
-<p>27 个 db7 decode 点：EP8 k8 的 5 个点（各布局的拐点 c64 和每用户 ≥100 的最好点）、EP8 k0 的 3 个点（R6/R7 于 12-06 补齐）、宽 EP 的 19 个 best≥100 点（<span class="st est">ESTIMATED</span>）。单位 <b>GPU·s / 1M 输出 token</b>，分母为整个 run 的输出 token（含第 1 小时爬坡），所以与 2a 按 [1 h, 3 h) 窗口计的吞吐略有不同。decode 没有 ideal 参考，“÷ R0”视图把每段除以本柱的 R0。</p>
+<p class="concl">在单节点拐点（owner g8 k8 c64，R0 1359 GPU·s / 1M 输出 token，batch-locked）上，MegaMoE 占 67%，已到 sustained 上限的 78%；indexer 只到 15%，attention 只到 26%，是效率最低的两类。宽 EP 的 EP64（DP 与 owner 布局）R0 降到 464–633，但不均衡占 R0 的 28–39%，其中 91–96% 是借用路由的 MegaMoE 不均衡；MegaMoE 效率跌到 46–51%。</p>
+<p>27 个 db7 decode 点：EP8 k8 的 5 个点（各布局的拐点 c64 和每用户 ≥100 的最好点）、EP8 k0 的 3 个点、宽 EP 的 19 个 best≥100 点（<span class="st est">ESTIMATED</span>）。单位 <b>GPU·s / 1M 输出 token</b>，分母为整个 run 的输出 token（含第 1 小时爬坡），所以与 2a 按 [1 h, 3 h) 窗口计的吞吐略有不同。decode 没有 ideal 参考，“÷ R0”视图把每段除以本柱的 R0。</p>
 <p class="oldnote"><b>跨部署比较请用 batch-locked（默认）。</b>unlocked 的 MegaMoE R3–R6 取决于 profiling 网格覆盖到多大 batch：owner g4 的网格到 2048 tokens/rank（算术强度 865，超过 fp8 ridge 约 562），Analyzer 按算力受限摊薄权重读取，unlocked R3 从 1003 降到 104；owner g8 和 TP8 的网格只到 1024（强度 426），unlocked 就等于 locked。所以 unlocked 下 owner g4 与 g8 的 R6 差约 6 倍，locked 下两者接近。</p>
 <figure>
   <div class="fighead"><span class="q">每 1M 输出 token 的 GPU 时间，按 kernel 类别堆叠</span>
@@ -214,13 +214,13 @@
     <span class="lab">阶梯</span><div class="seg" data-for="dec_bd" data-key="rung"><button data-v="obs">实测</button><button data-v="R4a">R4a</button><button data-v="R5">R5</button><button data-v="R6">R6</button></div>
     <span class="lab">纵轴</span><div class="seg" data-for="dec_bd" data-key="view"><button data-v="abs">绝对值</button><button data-v="rel">÷ R0</button></div></div></div>
   <div id="dec_bd" class="chart tall" role="img" aria-label="decode kernel breakdown"></div>
-  <figcaption>堆叠方式与 1b 相同：实测 = 类别 R2 + idle + 不均衡，总高 = R0。EP8 的路由不均衡没有单列（冻结的 step2 runtime 不记录 slot_routing_imbalance），留在 MegaMoE 的实测里；宽 EP 单独列出。点击一段查看 kernel 明细。</figcaption>
+  <figcaption>堆叠方式与 1b 相同：“实测”视图每段是一个类别的 R2，再加不均衡（R1 − R2）与 idle（R0 − R1），柱高 = R0；R4a / R5 / R6 视图每段是该类别在这一级的时间，柱高 = 该点的 R4a / R5 / R6。柱顶标合计。宽 EP 的借用路由不均衡在不均衡段里（悬停看其中路由的部分）；EP8 run 不记录路由不均衡，它留在 MegaMoE 段里。悬停看点的负载、角色、每卡吞吐和本柱合计，点图例隐藏或显示类别，点击一段查看 kernel 明细。</figcaption>
 </figure>
 <h3>效率矩阵：R4a ÷ 实测</h3>
 <div class="tbl" id="dec_heat"></div>
 <div id="dec_detail" class="detail"><p class="ph">点击上图的一段或矩阵中的一格，查看该点该类别的 kernel 明细。</p></div>
-<p><b>EP8 k0 的 R6 / R7（2026-12-06 补齐）</b>：原 k0 run 的 log 只有 KV 总量，没有逐请求 KV 长度，MSA2 必要工作标签无法计算。在冻结 step2 runtime 的副本里打开 <code>logs_decode_kv_lens</code> 后重跑这 3 个 run：decode_tokens 与 R0 逐位相同（TP8 5,761,462 / 14994.7，owner g4 23,794,750 / 3630.4，owner g8 26,372,587 / 3275.3），只多了逐请求 KV 长度。batch-locked 的 R6 / R7：TP8 4982.1 / 4982.1，owner g4 1716.7 / 1716.7，owner g8 1555.2 / 1555.2（GPU·s / 1M 输出 token）。TP8 locked 下 indexer 的 R5 → R6 为 333.1 → 41.4、attention 为 36.3 → 4.4，即 TP8 的每个 rank 都重复计算 indexer 和 attention。</p>
-<p class="src">来源：<code>optimality_decode/README.md</code>（“k0 的 R6/R7 补齐”一节）、<code>analyze_k0_kvlens.log</code>；重跑 <code>/scratch/kanzhu/m4_optdecode_20261205/rerun_kvlens/</code>，补丁 <code>rt_kvlens/kvlens.patch</code>。</p>
+<p><b>EP8 k0 的 R6 / R7</b>（batch-locked，GPU·s / 1M 输出 token）：TP8 4982.1，owner g4 1716.7，owner g8 1555.2，R7 与 R6 相同。TP8 的 indexer 从 R5 到 R6 由 333.1 降到 41.4，attention 由 36.3 降到 4.4：TP8 的每个 rank 都重复计算 indexer 和 attention。</p>
+<p class="src">来源：<code>optimality_decode/rungs.csv</code>、<code>kinds.csv</code>；k0 的必要工作标签需要逐请求 KV 长度，做法见 <code>optimality_decode/README.md</code>“k0 的 R6/R7 补齐”一节。</p>
 <h3>没有产出的点</h3>
 <ul>
 
@@ -231,7 +231,7 @@
 </div>
 
 <div class="sub" id="dec-lad">
-<p class="concl">EP8 k8 各点的 locked R6 约为 R0 的一半（owner g8 c64：686.7 对 1359.2）；宽 EP 最大的一级落差在 R1 → R2 的不均衡，其次是 R2 → R3 的 config。</p>
+<p class="concl">EP8 k8 各点的 locked R6 约为 R0 的一半（owner g8 c64：686.7 对 1359.2）。batch-locked 下，几乎所有点最大的一级落差是 R3 → R4a（kernel 离 sustained 上限的差距）；只有 EP64 的 DP 与 owner g4 布局是 R1 → R2 的不均衡更大（179–183 对 135–139），owner g8 EP64 两者相当（约 180）。R2 → R3（config）在 locked 下为 0。</p>
 <figure>
   <div class="fighead"><span class="q">各点的 R0 → R6 阶梯（GPU·s / 1M 输出 token，log）</span>
     <div class="ctrls"><span class="lab">点集</span><div class="seg" data-for="dec_lad" data-key="grp"><button data-v="ep8k8">EP8 k8</button><button data-v="ep8k0">EP8 k0</button><button data-v="sc_agentx">宽 EP · AgentX</button><button data-v="sc_v31">宽 EP · v3.1</button></div>
