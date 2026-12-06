@@ -74,9 +74,16 @@ pub(crate) fn kv_cache_store(
     sampler: Option<KvSampler>,
     prefix_cache_logger: Option<PrefixCacheLogger>,
 ) -> KvCacheStore {
-    let prefix_cache = config
+    let mut prefix_cache = config
         .prefix_cache
         .resolve_units(&accounting, num_attn_shards);
+    if config.prefix_host_tier_bytes > 0 && prefix_cache.max_retained_units > 0 {
+        prefix_cache.host_units = accounting.units_of_bytes(
+            config
+                .prefix_host_tier_bytes
+                .saturating_mul(u64::from(num_attn_shards.max(1))),
+        );
+    }
     KvCacheStore::new(
         num_partitions,
         accounting,

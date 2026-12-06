@@ -188,6 +188,7 @@ impl Deployment for UnifiedDeployment {
             max_prefill_chunks_per_partition: g.worker.max_prefill_chunks_per_partition(),
             max_prefill_chunk_tokens: g.worker.max_prefill_chunk_tokens(),
             max_requests_per_partition: g.worker.max_requests_per_partition(),
+            prefix_host_tier_bytes: g.worker.prefix_host_tier_bytes(),
             wave: g.worker.wave_admission(),
             max_model_len: g.arch.max_model_len().ok(),
             speculative_draft_tokens: speculative_draft_tokens(&g.worker),
@@ -869,6 +870,46 @@ impl Deployment for UnifiedDeployment {
                     &g.worker,
                 )
             }
+            IterArchSel::ErgoNeuronFp8 { neuron, .. } => {
+                ensure_chunked_prefill_worker("Ergo FP8 on Trainium2", &g.worker)?;
+                let model = Arc::new(arch_build::ergo_neuron_fp8(
+                    model_spec, neuron, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                assemble_barebone_or_chunked_flow(
+                    "Ergo FP8 on Trainium2",
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    &g.worker,
+                )
+            }
+            IterArchSel::ErgoNeuronFp8Speculative {
+                neuron,
+                draft_tokens,
+                ..
+            } => {
+                ensure_speculative(&g.worker, *draft_tokens)?;
+                let model = Arc::new(arch_build::ergo_neuron_fp8_speculative(
+                    model_spec,
+                    neuron,
+                    *draft_tokens,
+                    &gpu_name,
+                    MODEL_NAME,
+                    bridge,
+                )?);
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_speculative_worker,
+                ))
+            }
             IterArchSel::Glm53FlashNeuronFp8Speculative {
                 neuron,
                 draft_tokens,
@@ -1437,6 +1478,7 @@ mod tests {
             wave_quiet_ms: 0.0,
             wave_cap_ms: 0.0,
             wave_first_token_from_decode: false,
+            prefix_host_tier_gb: None,
             kv_accounting: Default::default(),
         }
     }

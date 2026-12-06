@@ -1,0 +1,94 @@
+# The glm5-trn2 open01 head (glm-8k1k result e03c8001 = plan 32 on plan 23; glm-8k1k-i15 result 000cea9a = the same
+# code with the cap-probe limit 70 ms, so 16 rows per DP group at C 128). Built on the R18 service model
+# (presets/trn2/glm53_flash_fp8_trn2_service_r18.yaml) and the planners' plan-32 stack (decode mHC x0.92, KDA x0.95;
+# ~/glm-sim-runs/planner-coll1/predict.py), then refit to measured timings of the head. Same layout, scheduler and
+# composition model as R18 (world 32, attn TP 8, 2 replicas, chunk 4096, wave admission, SPMD padding,
+# region_device_factor 1.1052, host_time_scale 0.28). Generator: ~/glm-sim-runs/head-open01-c128/make_preset.py.
+#
+# Kernel rows (effective kind_time_scale at the row count; R18 -> open01), each cited:
+# - decode moe_partial M 32 (8 rows/group) 0.3945 -> 0.2777, M 64 (16 rows) 0.5118 -> 0.4007: the routed decode-MoE
+#   call's cost on the step, R - Z of plan 35's service-path probe on the head's code (j156, 4494558b, ctx 8704,
+#   slowest rank): 8 rows 42.4 - 27.0 = 15.4 ms/step, 16 rows 53.9 - 29.45 = 24.45 ms/step (midpoints of
+#   53.7-54.1 and 29.4-29.5). Model rows include the shared-expert shard (not separated by the probe).
+# - decode kda / dsa / mhc_pre / mhc_post x1.2667 (8 rows) and x1.3083 (16 rows) over the plan-32 stack: NOT a kernel
+#   measurement. Fitted so the decode step equals the measured median TPOT (j152 41.94 ms at C 64, i15 j4 53.63 ms at
+#   C 128) once the MoE rows above are fixed; it holds ~4.2 / ~5.2 ms per step of non-MoE excess the model's kernel rows
+#   miss (j161: decode is device-bound, in-step device idle ~1.1 ms + ~0.9 ms between steps on c30b2277).
+# - prefill moe_partial (M 16384) 0.93 -> 1.5532 (with prefill_device_factor 0.6631: 10.93 ms/layer): the prefill MoE
+#   region (AG -> partial -> RS) measured 13.82 ms at L22, 12.01 at L4 (plan 33 step 1b, j149, 4096x8192 chunk 1,
+#   per-rank device ms): mean 12.9 ms less the model's world AG+RS 1.97 ms/layer. The row carries the hot-expert
+#   straggler (MoE partial min 6.09 / median 7.88 / max 11.12 ms at L22).
+# - prefill kda (rows 4096) x0.80: plan 5, engine attention body 6.42 -> 5.13 ms (j24); prefill dsa (rows 4096) x0.697:
+#   plan 6, DSA prefill layer 21.86 -> 15.23 ms at C 8192 (j83). Both landed in plan 23.
+# - prefill_device_factor 1.53 x 918/1768.9 = 0.7940 (planner stack) -> 0.6631: fitted so the prefill step equals the
+#   service's measured mean prefill step (j152 912.4-912.6 ms over 192 steps per replica; i15 j4 914.0 / 913.4).
+#   Service warm shapes for reference (j152): 4096x4096 844, 4096x8192 1022.7, 4096x9216 1069.5 ms.
+# Collectives (all_gather / reduce_scatter) are the simulator's own model, unscaled (kind_time_scale scales compute).
+#
+# Replays (benchmark workload: isl 8192, osl 1024, range ratio 0.8, 10C measured requests after a drained 2C warm-up):
+# `open01_A_c64` vs j152 582.93 @ 23.84; `open01_B_c128` vs i15 j4 803.13 @ 18.64. `b_*` points are what-if BOUNDS.
+deployment: unified
+
+workload:
+  trace_files: ${traces}
+  input_file_format: text-generation-independent
+  arrival_mode: saturated
+  max_concurrency: ${conc}
+  run_to_end: true
+
+io:
+  log_dir: "logs/trn2/glm53_flash_fp8_trn2_service_open01/{point}"
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+
+pools:
+  main:
+    placement: least-loaded
+    groups:
+      - gpu: "AWS Trainium2 LNC2"
+        replicas: 2
+        arch:
+          type: glm53_flash_neuron_fp8
+          model_config: model/config/glm53_flash.json
+          world: 32
+          attn_tp: 8
+          region_granularity: layer
+          prefill_buckets: [4096]
+          decode_buckets: ${decode_buckets}
+          context_buckets: [2048, 4096, 6144, 6656, 7168, 7680, 8192, 8704, 9216]
+          slots: ${slots}
+          cmax: 9216
+          max_model_len: 9216
+          kind_time_scale: ${kts}
+          region_gap_ms: 0.05
+          host_time_scale: ${hts}
+          prefill_device_factor: ${pdf}
+          region_device_factor: ${rdf}
+          spmd_padding: true
+        worker:
+          type: chunked_prefill
+          attn_gpu_memory_gb: 25.769803776
+          max_batch_tokens: ${mbt}
+          max_prefill_chunk_tokens: 4096
+          max_prefill_chunks_per_partition: 1
+          max_requests_per_partition: ${maxreq}
+          dp_placement: vllm-least-loaded
+          wave_admission: true
+          wave_quiet_ms: 100
+          wave_cap_ms: 2000
+          wave_first_token_from_decode: true
+          batch_policy: mix
+
+compound:
+  point:
+    open01_A_c64: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.44303", "moe_partial@65=3.8763"], "conc": 64, "traces": ["presets/trn2/inferencex_8k1k_c64.csv"], "decode_buckets": [8], "maxreq": 8, "slots": 9, "mbt": 4104, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    open01_B_c128: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.44303", "moe_partial@65=3.8763"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_step16_m1_c128: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.38401", "moe_partial@65=4.0416"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_step16_m3_c128: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.26597", "moe_partial@65=4.41844"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_step16_m5_c128: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.14793", "moe_partial@65=4.87278"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_moedec_x08_c128: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.222132", "moe_partial@33=1.44303", "moe_partial@65=4.84537"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_dsadec_x0715_c128: {"kts": ["dsa=0.397399", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=1.06902", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.44303", "moe_partial@65=3.8763"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_prefill_m100_c128: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.44303", "moe_partial@65=3.8763"], "conc": 128, "traces": ["presets/trn2/inferencex_8k1k_c128.csv"], "decode_buckets": [8, 16], "maxreq": 16, "slots": 17, "mbt": 4112, "pdf": 0.5789, "rdf": 1.1052, "hts": 0.28}
+    b_moedec_x08_c64: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.222132", "moe_partial@33=1.44303", "moe_partial@65=4.84537"], "conc": 64, "traces": ["presets/trn2/inferencex_8k1k_c64.csv"], "decode_buckets": [8], "maxreq": 8, "slots": 9, "mbt": 4104, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_dsadec_x0715_c64: {"kts": ["dsa=0.397399", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=1.06902", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.44303", "moe_partial@65=3.8763"], "conc": 64, "traces": ["presets/trn2/inferencex_8k1k_c64.csv"], "decode_buckets": [8], "maxreq": 8, "slots": 9, "mbt": 4104, "pdf": 0.6631, "rdf": 1.1052, "hts": 0.28}
+    b_prefill_m100_c64: {"kts": ["dsa=0.555803", "dsa@9=0.774011", "dsa@17=0.8711", "dsa@129=0.764351", "dsa@512=2.43323", "kda=0.357399", "kda@9=0.815945", "kda@129=2.7433", "mhc_post=0.471972", "mhc_post@2=0.537078", "mhc_post@129=3.94499", "mhc_pre=0.471972", "mhc_pre@2=0.898572", "mhc_pre@129=2.35795", "moe_partial=0.277665", "moe_partial@33=1.44303", "moe_partial@65=3.8763"], "conc": 64, "traces": ["presets/trn2/inferencex_8k1k_c64.csv"], "decode_buckets": [8], "maxreq": 8, "slots": 9, "mbt": 4104, "pdf": 0.5789, "rdf": 1.1052, "hts": 0.28}

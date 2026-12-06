@@ -1,0 +1,35 @@
+{
+ "kinds": {
+  "all_gather:neuron_cc": {
+   "derived:ergo-scale": 10,
+   "imported:j85": 10
+  },
+  "dense_ffn_partial:neuron_est": {
+   "fit:moe-j17": 51,
+   "est:roofline": 68
+  },
+  "embed:neuron_est": {
+   "est:roofline": 70
+  },
+  "gqa_decode:neuron_est": {
+   "fit:attn-j10-j15-j72": 1320
+  },
+  "gqa_prefill:neuron_est": {
+   "fit:attn-j10-j15-j72": 840
+  },
+  "gqa_proj:neuron_est": {
+   "fit:attn-j10": 80
+  },
+  "lm_head:neuron_est": {
+   "est:roofline": 55
+  },
+  "moe_partial:neuron_est": {
+   "fit:moe-j14-j17-j74-j84+router": 204
+  },
+  "reduce_scatter:neuron_cc": {
+   "derived:ergo-scale": 10,
+   "imported:j85": 10
+  }
+ },
+ "bench": []
+}

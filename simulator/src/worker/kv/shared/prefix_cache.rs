@@ -75,12 +75,19 @@ impl Default for PrefixCacheConfig {
 pub(crate) struct PrefixCacheBudget {
     pub(crate) max_retained_units: u64,
     pub(crate) policy: PrefixCachePolicy,
+    /// Host-DRAM tier behind the HBM tier, in the partition's units (0 = none):
+    /// an entry evicted from HBM, or one that does not fit there when its
+    /// request completes, moves to the host tier (LRU) instead of being dropped;
+    /// a later hit reloads it. Reload time is not modeled; the cache counts the
+    /// reloaded tokens ([`PrefixCache::host_stats`]).
+    pub(crate) host_units: u64,
 }
 
 impl PrefixCacheBudget {
     pub(crate) const DISABLED: Self = Self {
         max_retained_units: 0,
         policy: PrefixCachePolicy::Lru,
+        host_units: 0,
     };
 }
 
@@ -111,6 +118,7 @@ impl PrefixCacheConfig {
                 PrefixCacheBudget {
                     max_retained_units,
                     policy,
+                    host_units: 0,
                 }
             }
         }
@@ -196,6 +204,76 @@ pub(crate) struct PrefixCache {
     /// removes it), so only insert and remove touch this.
     eviction_order: BTreeSet<(u64, u64, u32)>,
     next_sequence: u64,
+    host: HostTier,
+}
+
+/// The host-DRAM tier: LRU entries that left HBM.
+#[derive(Default)]
+struct HostTier {
+    capacity_units: u64,
+    used_units: u64,
+    entries: HashMap<u32, PrefixEntry>,
+    order: BTreeSet<(u64, u32)>,
+    stats: HostTierStats,
+}
+
+/// What the host tier did over a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostTierStats {
+    /// Entries moved from HBM (or written straight) to the host tier.
+    pub(crate) offloads: u64,
+    pub(crate) offloaded_tokens: u64,
+    /// Hits served from the host tier and the tokens reloaded to HBM.
+    pub(crate) hits: u64,
+    pub(crate) hit_tokens: u64,
+    /// Host entries dropped for capacity.
+    pub(crate) evictions: u64,
+}
+
+impl HostTier {
+    fn remove(&mut self, session_id: u32) -> Option<PrefixEntry> {
+        let entry = self.entries.remove(&session_id)?;
+        self.order.remove(&(entry.last_access_sequence, session_id));
+        self.used_units -= entry.charge;
+        Some(entry)
+    }
+
+    fn insert(&mut self, session_id: u32, entry: PrefixEntry) {
+        self.remove(session_id);
+        if entry.charge > self.capacity_units || entry.positions.end() == 0 {
+            return;
+        }
+        while self.used_units + entry.charge > self.capacity_units {
+            let Some(&(_, victim)) = self.order.first() else {
+                break;
+            };
+            self.remove(victim);
+            self.stats.evictions += 1;
+        }
+        self.stats.offloads += 1;
+        self.stats.offloaded_tokens += entry.positions.end();
+        self.order.insert((entry.last_access_sequence, session_id));
+        self.used_units += entry.charge;
+        self.entries.insert(session_id, entry);
+    }
+}
+
+impl Drop for PrefixCache {
+    fn drop(&mut self) {
+        let s = self.host.stats;
+        if self.host.capacity_units > 0 {
+            tracing::info!(
+                "[prefix host tier] capacity_units={} offloads={} offloaded_tokens={} hits={} \
+                 hit_tokens={} evictions={}",
+                self.host.capacity_units,
+                s.offloads,
+                s.offloaded_tokens,
+                s.hits,
+                s.hit_tokens,
+                s.evictions
+            );
+        }
+    }
 }
 
 impl PrefixCache {
@@ -209,7 +287,17 @@ impl PrefixCache {
             entries: HashMap::new(),
             eviction_order: BTreeSet::new(),
             next_sequence: 0,
+            host: HostTier {
+                capacity_units: budget.host_units,
+                ..HostTier::default()
+            },
         }
+    }
+
+    /// What the host tier did so far.
+    #[allow(dead_code)]
+    pub(crate) fn host_stats(&self) -> HostTierStats {
+        self.host.stats
     }
 
     /// Context tokens held, as receipts report them. Every capacity decision
@@ -228,6 +316,7 @@ impl PrefixCache {
     pub(crate) fn peek(&self, session_id: u32, requested_tokens: u32) -> u32 {
         self.entries
             .get(&session_id)
+            .or_else(|| self.host.entries.get(&session_id))
             .map(|entry| entry.positions.floor(u64::from(requested_tokens)) as u32)
             .unwrap_or(0)
     }
@@ -240,7 +329,17 @@ impl PrefixCache {
     pub(crate) fn take(&mut self, session_id: u32, requested_tokens: u32) -> PrefixCacheTakeResult {
         let cache_used_before = self.used_tokens;
         let hit_tokens = self.peek(session_id, requested_tokens);
-        let removed_entry = self.remove(session_id);
+        let host_entry = self.host.remove(session_id);
+        let removed_entry = match self.remove(session_id) {
+            Some(entry) => Some(entry),
+            None => {
+                if host_entry.is_some() && hit_tokens > 0 {
+                    self.host.stats.hits += 1;
+                    self.host.stats.hit_tokens += u64::from(hit_tokens);
+                }
+                host_entry
+            }
+        };
         let entry_tokens = removed_entry
             .map(|entry| entry.positions.end())
             .unwrap_or(0);
@@ -283,12 +382,31 @@ impl PrefixCache {
         mutations.extend(self.shrink_to(effective_capacity));
         // Only kept positions are resumable, so context past the last one that
         // fits is dropped rather than retained as unusable KV.
-        let positions = self
+        let all_positions = self
             .accounting
             .resume_positions(prompt_tokens, context_tokens);
         let positions = self
             .accounting
-            .largest_fitting(&positions, effective_capacity);
+            .largest_fitting(&all_positions, effective_capacity);
+        self.host.remove(session_id);
+        if self.host.capacity_units > 0 && positions.end() < all_positions.end() {
+            // Does not fit in HBM whole: the host tier keeps all of it.
+            let sequence = self.take_sequence();
+            let entry = PrefixEntry {
+                charge: self.accounting.entry_charge(&all_positions),
+                positions: all_positions,
+                insertion_sequence: return_metadata
+                    .map(|value| value.insertion_sequence)
+                    .unwrap_or(sequence),
+                last_access_sequence: sequence,
+                frequency: return_metadata.map(|value| value.frequency).unwrap_or(0),
+            };
+            self.host.insert(session_id, entry);
+            return PrefixCacheInsertResult {
+                mutations,
+                retained_tokens: 0,
+            };
+        }
         let retained_tokens = positions.end();
         if retained_tokens == 0 {
             return PrefixCacheInsertResult {
@@ -393,6 +511,17 @@ impl PrefixCache {
     ) -> Option<PrefixCacheMutation> {
         let cache_used_before = self.used_tokens;
         let entry = self.remove(session_id)?;
+        if self.host.capacity_units > 0
+            && matches!(
+                kind,
+                PrefixCacheMutationKind::CapacityEviction
+                    | PrefixCacheMutationKind::ReplacementPolicyEviction
+            )
+        {
+            let mut moved = entry;
+            moved.last_access_sequence = self.take_sequence();
+            self.host.insert(session_id, moved);
+        }
         Some(PrefixCacheMutation {
             kind,
             session_id,
@@ -423,6 +552,7 @@ mod tests {
             PrefixCacheBudget {
                 max_retained_units,
                 policy,
+                host_units: 0,
             },
         )
     }
@@ -447,6 +577,7 @@ mod tests {
             PrefixCacheBudget {
                 max_retained_units: 1_000,
                 policy: PrefixCachePolicy::Lru,
+                host_units: 0,
             }
         );
         assert_eq!(
@@ -458,6 +589,7 @@ mod tests {
             PrefixCacheBudget {
                 max_retained_units: 400,
                 policy: PrefixCachePolicy::Fifo,
+                host_units: 0,
             }
         );
     }
@@ -565,5 +697,24 @@ mod tests {
         assert_eq!(take.entry_tokens, 60);
         assert_eq!(take.cache_used_before, 60);
         assert_eq!(take.cache_used_after, 0);
+    }
+
+    /// Catches a host tier that drops evicted KV or serves a hit it never got.
+    #[test]
+    fn host_tier_keeps_what_hbm_evicts() {
+        let mut c = cache(100, PrefixCachePolicy::Lru);
+        c.host.capacity_units = 1_000;
+        c.insert(1, 80, 80, 100, None);
+        // Session 2 needs room: session 1 moves to the host tier.
+        c.insert(2, 90, 90, 100, None);
+        assert_eq!(c.peek(1, 80), 80);
+        let hit = c.take(1, 80);
+        assert_eq!(hit.hit_tokens, 80);
+        assert_eq!(c.host_stats().hits, 1);
+        assert_eq!(c.host_stats().hit_tokens, 80);
+        // Too big for HBM at all: written straight to the host tier.
+        c.insert(3, 500, 500, 100, None);
+        assert_eq!(c.peek(3, 500), 500);
+        assert_eq!(c.used_units(), 90);
     }
 }

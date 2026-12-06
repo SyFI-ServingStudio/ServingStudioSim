@@ -25,7 +25,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::arch::config::{AttnArchSel, FfnArchSel, Glm53NeuronSpec, IterArchSel, ModelSpec};
+use crate::arch::config::{AttnArchSel, ErgoNeuronSpec, FfnArchSel, Glm53NeuronSpec, IterArchSel, ModelSpec};
 use crate::arch::contract::FfnArchInput;
 use crate::deployment::config::{IoSpec, WorkloadSpec};
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
@@ -81,6 +81,8 @@ pub fn list_params() -> Value {
                     &[
                         ("glm53_flash_neuron_fp8", Glm53NeuronSpec::PARAMS),
                         ("glm53_flash_neuron_fp8_speculative", Glm53NeuronSpec::PARAMS),
+                        ("ergo_neuron_fp8", ErgoNeuronSpec::PARAMS),
+                        ("ergo_neuron_fp8_speculative", ErgoNeuronSpec::PARAMS),
                     ],
                 ),
                 "layer_wise_attn": providers(AttnArchSel::SCHEMA),
