@@ -1,0 +1,678 @@
+<p class="kicker">ServingStudio · MiniMax-M4 · living report</p>
+<h1>MiniMax-M4 部署研究</h1>
+<p class="byline">更新于 __UPDATED__（新加坡时间）· 结果来自 ServingStudio CPU 事件模拟，kernel 计时取自 B200，显存预算取自 B300 · 页面随重跑持续更新</p>
+<p class="lede">MiniMax-M4 没有公开权重，所以这是一项推测性研究：模型结构按技术报告和研究配置搭建，专家路由借用最接近的真实模型（DeepSeek-V4.1-Flash）。本页只用当前口径：借用路由 + PR #154 的 sustained 速率，prefill 效率阶梯用 db8 定价（db7_attnbest 作对比列），decode 与宽 EP 用 db7 定价；旧口径的数字只保留在“方法与假设 → 历史口径”里，默认折叠。</p>
+
+<nav class="tabs" role="tablist" aria-label="章节">
+  <button data-tab="ov">0 概览</button><button data-tab="pf">1 Prefill</button><button data-tab="dec">2 Decode</button><button data-tab="ker">3 Kernel 优化</button><button data-tab="meth">4 方法与假设</button><button data-tab="todo">5 进行中 / 待决定</button>
+</nav>
+
+<!-- ======================= 0 概览 ======================= -->
+<section class="tab" id="tab-ov">
+<p class="concl">prefill 的部署对比以每卡 req/s 为准（实际计算 tok/s 含 miss 重算，不用来排名）。AgentX 上，db7 step1 的部署里 TTFT 1 s 点 PP8 最高（2.027 req/s，其余至多 1.345），饱和点 PP8（2.569）与 DP8（2.520）最高，DP8 要排队（TTFT p50 54 s）；PP × DP 混合用调度 v6（共享队列、请求只在一次组批内绑定 rank、每 rank 下限 = max_batch_tokens / dp）后，对同库 PP8 两个工作点都更高（PP2×DP4：2.457 对 2.058、3.247 对 2.608）。DP8 换成新调度（调度 v6，下限 1024）后，AgentX 饱和点 2.520 → 3.088，TraceLab v3.1 饱和点 3.785 → 5.524。TraceLab v3.1 的饱和点 PP2×DP4（v6）6.191，PP4×DP2（v6）5.747，PP8 4.946，ideal 6.311。decode 的成本拐点在 owner g8 c64。无论哪种部署，最大的可消除损失都在 MegaMoE 和 indexer 两类 kernel 上。</p>
+<section class="keybox" aria-label="关键结论">
+  <h2>结论</h2>
+  <ol>
+    <li><b>饱和点（AgentX，每卡 req/s）：PP8 2.569、DP8 2.520，ideal 3.240。</b>DP8 的代价是排队，TTFT p50 / p90 / p99 为 54 / 88 / 142 s。成本拆解（Analyzer，整次运行）：DP8 74.1、PP8 90.1、ideal 68.5 GPU·s/1M。<a href="#pf/cmp">→ 1a 部署对比</a></li>
+    <li><b>TTFT 1 s 点：PP8 最高，2.027 req/s；CP-TP 1.115–1.345，TP8 0.768，DP8 0.388，ideal 2.856。</b>成本拆解：PP8 111.1、CP-TP 164–202、TP8 264 GPU·s/1M。<a href="#pf/cmp">→ 1a 部署对比</a></li>
+    <li><b>PP × DP 混合（调度 v6，只和同库 PP8 的 2.058 / 2.608 req/s 比）：PP2×DP4 为 2.457 / 3.247（+19.4% / +24.5%），PP4×DP2 为 2.388 / 2.961（+16.0% / +13.6%）。</b>基础版（请求绑定在一个 rank）在 1 s 点只有 1.129 / 1.816，饱和点 2.788 / 2.725。Analyzer：1 s 点 R0 PP2×DP4 87.4、PP4×DP2 94.4、PP8 111.1，饱和点 71.8 / 78.5 对 90.1 GPU·s/1M。<a href="#pf/cmp">→ 1a 部署对比</a></li>
+    <li><b>DP8 + 新调度（同一个 pipeline-head worker，pp_size 1、dp 8，调度 v6、每 rank 下限 8192 / 8 = 1024）：TraceLab v3.1 的 1 s 点 2.888 → 5.215（+81%）、饱和点 3.785 → 5.524（+46%）；AgentX 饱和点 2.520 → 3.088（+22.5%）。</b>旧 DP8 在 AgentX 上 C128 的 TTFT 就已到 1.6 s，所以它的 1 s 点只有 0.388；新调度的 1 s 点为 2.005。<a href="#pf/cmp">→ 1a 部署对比</a></li>
+    <li><b>TraceLab v3.1（4 h 运行，2–4 h 窗口）：饱和点 ideal 6.311、PP2×DP4（v6）6.191、PP4×DP2（v6）5.747、PP8 4.946、owner g4 4.404、owner g8 3.851、DP8 3.785 req/s；1 s 点 ideal 5.612、PP2×DP4（v6）5.381、PP4×DP2（v6）5.222、PP8 4.434。</b>所有点半窗漂移都在 ±6% 以内；CP-TP g1 / g2 与 TP8 的忙碌率始终到不了 94%，取观测峰。<a href="#pf/cmp">→ 1a 部署对比</a></li>
+    <li><b>按 $8 / GPU·h 折算，自建 prefill + decode 约为 OpenRouter 账单的一成多（TraceLab，见下方成本表）。</b><a href="#ov-cost">→ 成本对比</a></li>
+    <li><b>MegaMoE 是多数部署里最大的一类 kernel；在访存受限部署上它只达到 sustained 上限的 62–74%，compute-bound 部署的饱和点则到 96%。</b><a href="#pf/bd">→ 1b Kernel breakdown</a></li>
+    <li><b>db8 的 indexer v4 行让 TP8 c141 的 indexer 从 42.0 降到 30.1 GPU·s/1M（−28%），但它仍只到 sustained 上限的 16–51%，TP8 上仍是 ideal 的约 9 倍。</b><a href="#pf/db8">→ 1b db7 / db8 对比</a></li>
+    <li><b>decode 成本拐点在 AgentX owner g8 c64：每用户 94.4 tok/s，每卡 733.8 输出 tok/s，1.633 美元/千请求。</b><a href="#dec/cmp">→ 2a 部署对比</a></li>
+    <li><b>宽 EP decode 被借用路由的不均衡拖慢：EP64 每用户 ≥100 tok/s 的最好点为 1,859 输出 tok/s/GPU。</b>每步 mega_moe 从 9.55 ms 涨到 27.43 ms；这个不均衡来自借来的分布，不是 M4 的实测路由。<a href="#meth/route">→ 4 路由与不均衡</a></li>
+    <li><b>H128 prefill attention 经 18 个版本从 354.1 µs 降到 177.4 µs，峰值占比从 30.9% 升到 63.2%。</b><a href="#ker/h128">→ 3 Kernel 优化</a></li>
+  </ol>
+</section>
+
+<figure>
+  <div class="fighead"><span class="q">prefill：每卡 req/s 与 TTFT p50（PP × DP 混合为调度 v6）</span>
+    <div class="ctrls"><span class="lab">工作点</span><div class="seg" data-for="ov_sc" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div>
+    <span class="lab">负载</span><div class="seg" data-for="ov_sc" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div></div></div>
+  <div id="ov_sc" class="chart" role="img" aria-label="TTFT 与 GPU 时间散点"></div>
+  <figcaption>每个点是一种部署；越靠左上越好（req/s 高、TTFT 低）。纵轴是工作点的每卡 req/s（AgentX 为 1–3 h 窗口，TraceLab 为 4 h 运行的 2–4 h 窗口；1 s 点插值），横轴是该工作点的 TTFT p50（对数轴）。“PP8（db7 step1）”与同库 PP8 是两条不同 lane；悬停可看半窗漂移和 R0 成本拆解（AgentX，Analyzer 整次运行窗口，与吞吐窗口不同）。来源：<code>step1/operating_points.csv</code>、<code>results_v6_floor/operating_points.csv</code>、<code>results_w300_{hybrid,base,v6}/operating_points.csv</code>。</figcaption>
+</figure>
+
+<figure>
+  <div class="fighead"><span class="q">decode：每卡输出 tok/s 与每用户 tok/s（k8，db7）</span>
+    <div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="ov_dec" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div>
+    <span class="lab">草稿</span><div class="seg" data-for="ov_dec" data-key="k"><button data-v="8">k8</button><button data-v="0">k0</button></div></div></div>
+  <div id="ov_dec" class="chart" role="img" aria-label="decode 前沿"></div>
+  <figcaption>实线为单节点 EP8 的四种布局，虚线为 EP64 <span class="st est">ESTIMATED</span>。往右是更快的单用户体验，往上是更高的每卡效率；虚竖线为 100 tok/s/user。来源：<code>wt-m4-pricing/logs/20261204_method/step2/points.csv</code>、<code>20261204_scale/points.csv</code>（db7，提交 0f75ec79）。</figcaption>
+</figure>
+
+<h3 id="ov-cost">成本：自建 prefill + decode 对 OpenRouter 账单（TraceLab v3.1，每千请求）</h3>
+<div class="tbl" id="t_cost"></div>
+<p class="src">口径：自建按 8 美元 / GPU·h 折算（B200 模拟，prefill 与 decode 各自一组 GPU，成本相加）。prefill = 8 / 3600 ÷ 每卡 req/s × 1000，取 TraceLab 4 h 运行（2–4 h 窗口）的工作点；decode 取页面已有的 db7 decode 结果（该页的美元数按 4 美元 / GPU·h 算，这里 ×2）。OpenRouter 的 MiniMax M4 价格由用户给出：输入 0.80、输出 3.10、缓存读 0.05 美元 / 百万 token。每请求账单 = 新算 token × 0.80 + 缓存 token × 0.05 + 输出 token（平均 601）× 3.10；新算 token = 部署的实际计算 prefill tok/s ÷ req/s（含 miss 重算），缓存 token = 平均 prompt 197,483 − 新算 token。ESTIMATED 为 GB300 NVL72 扩展研究的外推，不是单节点模拟。</p>
+
+<h3>待决定</h3>
+<ol>
+  <li><b>H16 推测式 softmax 要不要采用？</b>主点快 11.2%，但推测失败时慢 12–35%。<a href="#ker/h16">→ 3 H16</a></li>
+  <li><b>TP8 indexer 默认改成按行切分（rows）吗？</b>AgentX TTFT 1 s 点 +13.1%；专用 indexer rank 只做了评估。<a href="#pf/idx">→ 1e</a></li>
+  <li><b>宽 EP 的多对端 NVLink 开销要不要建模？</b>目前未计入，宽 EP 数字偏乐观；另一方面，借用路由没有 EPLB，又偏悲观。</li>
+  <li><b>Ergo 的共享专家下限变了，M4 要不要跟着改？</b>以及 diverse_100 的路由偏斜能否代表 AgentX。<a href="#todo">→ 5</a></li>
+</ol>
+</section>
+
+<!-- ======================= 1 Prefill ======================= -->
+<section class="tab" id="tab-pf">
+<nav class="subtabs" data-tab="pf"><button data-sub="cmp">1a 部署对比</button><button data-sub="bd">1b Kernel breakdown</button><button data-sub="db8">1b′ db7 → db8</button><button data-sub="lad">1c 效率阶梯</button><button data-sub="why">1d 原因</button><button data-sub="idx">1e TP8 indexer</button></nav>
+
+<div class="sub" id="pf-cmp">
+<p class="concl">AgentX 按每卡 req/s：TTFT 1 s 点 PP8 最高（2.027），CP-TP 1.115–1.345，TP8 0.768，DP8 0.388；饱和点 PP8 2.569、DP8 2.520（TTFT p50 54 s）、CP-TP 1.4–2.1，ideal 为 3.240；混合布局用调度 v6 后，在同库 PP8（2.058 / 2.608）上，PP2×DP4 为 2.457 / 3.247。TraceLab v3.1（4 h 运行，2–4 h 窗口）：饱和点 ideal 6.311、PP2×DP4（v6）6.191、PP4×DP2（v6）5.747、PP8 4.946、owner g4 4.404、owner g8 3.851、DP8 3.785、CP-TP g4 / g8 2.236 / 1.891；CP-TP g1 / g2（2.167 / 2.250）与 TP8（1.930）忙碌率始终低于 94%，取观测峰。1 s 点 ideal 5.612、PP2×DP4（v6）5.381、PP4×DP2（v6）5.222、PP8 4.434、DP8 2.888、owner g4 2.663、owner g8 2.117、CP-TP 1.686–1.867、TP8 1.699。 DP8 + 新调度：AgentX 1 s / 饱和 2.005 / 3.088（无 Analyzer，半透明柱），TraceLab 5.215 / 5.524，相对 DP8 TraceLab 1 s +81%、饱和 +46%，AgentX 饱和 +22.5%。TraceLab 上调度 v6 对基础版：PP2×DP4 4.083 → 5.381（+32%）、5.812 → 6.191（+6.5%），PP4×DP2 4.981 → 5.222（+4.8%）、5.431 → 5.747（+5.8%）。</p>
+<p>40 个点：两条 trace（AgentX、TraceLab v3.1）各 20 个，每个部署取平均 TTFT 刚到 1 s 的点和饱和点；PP × DP 混合（基础版与 v6）与 DP8 + 新调度另加 AgentX 12 个点、TraceLab 10 个点。成本单位是 <b>GPU·s / 1M prefill token</b>（R0，Analyzer 按整个 run 的卡时 ÷ 实际 prefill token 数算；AgentX 为 3 h，TraceLab v3.1 为 4 h）。吞吐列（每卡 req/s、每卡 prefill tok/s）和 TTFT 是 step1 工作点口径（AgentX 1–3 h 窗口，TraceLab 2–4 h 窗口，1 s 点插值），与 R0 的窗口不同，不能互相换算。ideal 是一台运行 TP1/EP1 kernel、时间除以 8 的虚拟八卡设备，没有通信、空闲和显存限制。</p>
+<figure>
+  <div class="fighead"><span class="q">各部署的吞吐、TTFT 与成本（PP × DP 混合为调度 v6）</span>
+    <div class="ctrls"><span class="lab">指标</span><div class="seg" data-for="pf_cmp" data-key="m"><button data-v="rps">每卡 req/s</button><button data-v="ttft">TTFT p50/p90/p99</button><button data-v="r0">GPU·s/1M</button><button data-v="tps">实际计算 tok/s</button></div>
+    <span class="lab">工作点</span><div class="seg" data-for="pf_cmp" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div>
+    <span class="lab">负载</span><div class="seg" data-for="pf_cmp" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div></div></div>
+  <div id="pf_cmp" class="chart" role="img" aria-label="prefill 部署对比"></div>
+  <figcaption>默认看每卡 req/s。TTFT 用对数轴，三根柱分别是 p50、p90、p99；“实际计算 tok/s”含 miss 重算，不用来比较部署。半透明的柱是没跑 Analyzer 的点（同库 PP8、PP × DP 基础版；AgentX 上的 DP8 + 新调度），只在 req/s、TTFT、tok/s 三个视图里出现；“PP8（db7 step1）”与“PP8（同库 db8all）”是两条不同 lane 的运行。横轴 c 是 Analyzer 点（TraceLab 为吞吐点）的并发；悬停可看半窗漂移。TraceLab 的 CP-TP g1 / g2 与 TP8 忙碌率始终到不了 94%，饱和点取观测峰（C1536、C1536、C512）。</figcaption>
+</figure>
+<div class="tbl" id="t_eff"></div>
+<p class="src">来源：AgentX 的 R0 – R6：<code>wt-m4-pricing/logs/20261205_0_m4_pricing/optimality_prefill/db8/rungs.csv</code>（db8/TABLE.md）；AgentX 的 TTFT：<code>headline_ttft_db7.csv</code>；TraceLab：吞吐与 TTFT 取 <code>wt-m4-pphybrid/logs/20261205_pphybrid/results_w300_{hybrid,base,v6}/{operating_points,curves}.csv</code> 与 <code>results_dp8sched_v6_v31w300</code>（4 h，trace <code>v31w300r10.csv</code>，2–4 h 窗口），R0 – R6 与 kernel 类别取 <code>opt_w300/{rungs,kinds,locations}.csv</code>（Analyzer unlocked；1 s 点取区间里离得更近的一端，饱和点取饱和 C，CP-TP g1 / g2 与 TP8 取观测峰）。AgentX 的 TTFT 来自 step-1 lane 选出的并发，与效率点不一定相同，表里两边的并发都列出。</p>
+
+<h3>PP × DP 混合（调度 v6）</h3>
+<p class="concl">PP × DP 混合只和同库 PP8（db8all，2.058 / 2.608 req/s）比：每个请求绑定在一个 rank 的基础版，1 s 点输给 PP8（PP4×DP2 1.816、PP2×DP4 1.129），饱和点 2.725 / 2.788 高于 PP8；调度 v6 下 PP2×DP4（每 rank 下限 2048）在 1 s 点为 2.457（+19.4%）、饱和点 3.247（+24.5%），PP4×DP2（下限 4096）为 2.388（+16.0%）和 2.961（+13.6%）。成本拆解（Analyzer，整次运行窗口）：PP2×DP4 在 1 s 点 87.4 GPU·s/1M（c448），PP4×DP2 94.4（c416），PP8 111.1；饱和点 71.8 / 78.5（PP2×DP4 基础版 71.0，PP8 90.1）。TraceLab（4 h，2–4 h 窗口，1 s / 饱和，req/s/GPU）上，PP2×DP4（v6）为 5.381 / 6.191、PP4×DP2（v6）为 5.222 / 5.747，ideal 为 5.612 / 6.311，PP8 为 4.434 / 4.946；基础版（旧的最空闲 rank 放置，无晚绑定）PP2×DP4 为 4.083 / 5.812、PP4×DP2 为 4.981 / 5.431，v6 对基础版 PP2×DP4 +32% / +6.5%，PP4×DP2 +4.8% / +5.8%。机制和饥饿检查见 <a href="#pf/why">1d</a>。</p>
+<p><b>DP8 + 新调度</b>：同一个 pipeline-head worker，pp_size 1、dp 8，用调度 v6（晚绑定、各 rank 均分且下限 8192 / 8 = 1024、tier 读预取、共享 host tier），布局 <code>pp1dp8_late_even_fl1024</code>。TraceLab v3.1（4 h，2–4 h 窗口）1 s 点 5.215（旧 DP8 2.888，+81%），饱和点 5.524（旧 DP8 3.785，+46%）；AgentX 饱和点 3.088（C768；旧 DP8 2.520，+22.5%；同一批运行里的 DP8 对照为 2.485，+24%），1 s 点 2.005。同一批运行里用旧调度跑的 pp_size 1、dp 8 对照，饱和点与页面 DP8 相差不到 1%（AgentX 2.515 对 2.520，TraceLab 3.793 对 3.785），所以提升来自调度器，不是 worker。AgentX 上没有这个布局的 Analyzer 数据（半透明柱），TraceLab 上有 R0 – R6 与 kernel breakdown（R0 1 s 点 82.7、饱和点 78.6 GPU·s/1M）。来源：<code>results_dp8sched_v6_agentx</code>、<code>results_dp8sched_v6_v31w300</code> 的 <code>operating_points.csv</code>、<code>curves.csv</code>。</p>
+<p class="src">来源：基础版与同库 PP8：<code>wt-m4-pphybrid/logs/20261205_pphybrid/snapshots/r5/results_hybrid_r5/</code>；调度 v6（<code>wt-m4-ppsched</code> 提交 6daf59dd，布局 <code>pp2dp4_late_even_fl2048</code>、<code>pp4dp2_late_even_fl4096</code>）：<code>results_v6_floor/{operating_points,curves}.csv</code>；DB 为 db8all（db8 加 EP2 / EP4 MegaMoE 补测行）；AgentX step1 协议，1–3 h 窗口统计，专家路由借用 DSV4.1-Flash。v6 的 R0 – R6 取自 <code>opt_v6/rungs.csv</code>（Analyzer unlocked；1 s 点的 C 取区间里离得更近的一端：PP2×DP4 c448、PP4×DP2 c416；饱和点 c640 / c576），kernel 类别取自同目录 <code>kinds.csv</code>；PP2×DP4 基础版饱和点取 <code>opt_r3</code>，与表里其它部署同一口径。</p>
+<figure>
+  <div class="fighead"><span class="q">每 rank 下限的取值（调度 v6，AgentX 每卡 req/s）</span></div>
+  <div class="tbl" id="t_floor"></div>
+  <figcaption>下限 = max_batch_tokens / dp 的几个取值；“无下限”是 v6 的其余机制照常、只去掉下限。选用 PP2×DP4 2048、PP4×DP2 4096，两者对应的 max_batch_tokens 都是 8192（2048 × 4、4096 × 2）；PP2×DP4 的饱和点对下限不敏感（3.245–3.248），1 s 点在 2048 最高（2.457）；PP4×DP2 的 1 s 点 4096 比 2048 高（2.388 对 2.353）。来源：<code>results_v6_floor/operating_points.csv</code>。</figcaption>
+</figure>
+</div>
+
+<div class="sub" id="pf-idx">
+<h3>TP8 indexer 去重复：replicated 与 rows <span class="st run">默认值待决定</span></h3>
+<p class="concl">TP8 原来让 8 个 rank 各自对全部行算一遍 indexer。改成按 query 行切分（rows）后，AgentX 的 indexer 观测值从 29.29 降到 7.84 GPU·s/1M，TTFT 1 s 点的每卡请求率 +13.1%，饱和 +8.2%（TP8 的 indexer 去重复只在 AgentX 上测过，TraceLab 的 6 h 循环 trace 未重跑）。</p>
+<p>rows 模式每个 rank 只为自己的连续 query 行打分、选 top-k，之后做一次 block-ID all-gather（每行 512 B）；压缩 key 的写入仍保持全量，因为每个 rank 的行都要看完整历史。gather 目前按 DB 里已有的 nccl all_gather 计价，新增 3.0–5.9 GPU·s/1M，这是上界，换成 lamport 预计约为 1/3。owner 和 CP-TP 布局本来就只在各自的行上跑 indexer，没有这个重复。设置：db8，借用 DSV4.1-Flash 路由，两种模式同一 runtime、同一 DB，step-1 协议共 122 个 run。</p>
+<figure>
+  <div class="fighead"><span class="q">TP8：replicated 与 rows 的每卡请求率</span>
+    <div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="pf_idx" data-key="trace"><button data-v="agentx">AgentX</button></div></div></div>
+  <div id="pf_idx" class="chart" role="img" aria-label="TP8 indexer 切分对比"></div>
+  <figcaption>悬停看并发区间、TTFT p50 / p90 / p99（ms，取 C 区间高端那个 run）和相对 replicated 的变化。AgentX 的饱和点按 summarize.select 选取。</figcaption>
+</figure>
+<div class="tbl compact"><table>
+<thead><tr><th class="l">Optimality（GPU·s / 1M prefill token）</th><th>R0</th><th>R4a</th><th>R6</th><th>indexer 观测</th><th>indexer R4a</th><th>indexer R5</th><th>indexer R6</th><th>block-ID gather</th></tr></thead>
+<tbody>
+<tr><td class="l">replicated AgentX c156（TTFT 1 s）</td><td>238.25</td><td>144.59</td><td>66.58</td><td>29.29</td><td>13.69</td><td>8.04</td><td>0.96</td><td>—</td></tr>
+<tr><td class="l"><b>rows</b> AgentX c172（TTFT 1 s）</td><td class="best">213.03</td><td>132.26</td><td>66.09</td><td class="best">7.84</td><td>1.83</td><td>1.10</td><td>0.96</td><td>5.04</td></tr>
+<tr><td class="l">replicated AgentX c256（饱和）</td><td>172.50</td><td>118.96</td><td>44.83</td><td>27.15</td><td>13.39</td><td>7.87</td><td>0.90</td><td>—</td></tr>
+<tr><td class="l"><b>rows</b> AgentX c272（饱和）</td><td class="best">157.47</td><td>109.00</td><td>45.43</td><td class="best">6.09</td><td>1.80</td><td>1.09</td><td>0.90</td><td>3.29</td></tr>
+<tr><td class="l">ideal（db8）AgentX c527 / c598</td><td>75.09 / 68.50</td><td>55.31 / 55.21</td><td>33.89 / 33.87</td><td>3.34 / 3.25</td><td>1.69 / 1.64</td><td>0.99 / 0.96</td><td>0.95 / 0.94</td><td>—</td></tr>
+</tbody></table></div>
+<p>rows 下 indexer 离 ideal 只差约 2 倍，indexer R5 已接近 R6，剩下的冗余很小；剩余部分主要是 prefill_fused（1/8 的行仍要读同样长的 context，小块效率低，只降到约 1/4.5）和保持全量的压缩 key 写入（约 1.5）。同 C 比较时 MegaMoE 观测和 R6 会上升（attention 侧变快后每步行数变少，权重读取摊薄变差），所以 R0 以操作点为准。还没做的两项：把 index 投影 W_IQ 从复制的 qkv_index_proj 里拆出来按行算，以及把 gather 换成 lamport；两项都做完后 rows 的收益估计约 −24 GPU·s/1M。</p>
+<p><b>专用 indexer rank（技术报告 §3.3.1 / §3.3.5）只做了评估。</b>TP8 里 1 张卡专跑 indexer，借 2 层前瞻藏到关键路径外，其余 7 张分担 128 个 q head（最重 rank 19 个 head）。乐观估计约 −21 GPU·s/1M，前提是 19-head 的 attention kernel 与 16-head 同样高效；若 pad 到 32 head，净收益为负。模拟器要支持约需 3–4 天（新的 worklet 模式、Analyzer 的异构并行语义、KV 布局，以及 19-head kernel 行）。对 prefill 来说，rows 不需要新 kernel，收益已与专用 rank 的乐观估计相当。</p>
+<p class="src">来源：<code>wt-m4-idxsplit/logs/20261205_0_m4_idxsplit/FINAL.md</code>（§2 设计、§5 TP8 重跑、§7 owner / CP 检查、§8 专用 rank 评估）、<code>operating_points.csv</code>、<code>optimality/{rungs,kinds,locations}.csv</code>；分支 m4-idxsplit，实现提交 30044ece。开关 <code>indexer_split: replicated | rows</code>，默认仍为 replicated。</p>
+</div>
+
+<div class="sub" id="pf-bd">
+<p class="concl">按 R4a（sustained 上限）÷ 实测，MegaMoE 在 compute-bound 部署的饱和点（ideal、DP8、owner、PP2×DP4）达到 96%（调度 v6 的 PP2×DP4 96%、PP4×DP2 86%），在访存受限部署（CP-TP、TP8、PP8）只有 62–74%；PP × DP（v6）在 1 s 点只有 72–81%；indexer 换成 db8 的 v4 行后仍只有 16–51%，是效率最低的一类之一。TTFT 1 s 档的 DP8 和 owner，idle 与不均衡合计占 R0 的 43–63%，比任何一类 kernel 都大。</p>
+<figure>
+  <div class="fighead"><span class="q">每 1M prefill token 的 GPU 时间，按 kernel 类别堆叠</span>
+    <div class="ctrls"><span class="lab">工作点</span><div class="seg" data-for="pf_bd" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div>
+    <span class="lab">负载</span><div class="seg" data-for="pf_bd" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div></div></div>
+  <div id="pf_bd" class="chart tall" role="img" aria-label="prefill kernel breakdown"></div>
+  <figcaption>横向堆叠条：每段是一个 kernel 类别的实测 GPU 时间（Analyzer 类别 R2），加 idle（R0−R1）与不均衡（R1−R2，含 MegaMoE 路由不均衡），柱总长 = R0；柱右端标总量和整柱平均 TFLOPS（总必要 FLOPs ÷ R0，含 idle 与不均衡）。段内数字是该类别达到的 TFLOPS（宽度够才显示）：FLOPs 取 Analyzer 的必要工作（model.work，每 1M prefill token），除以该类别实测 GPU 时间；“other”是访存类，给 TB/s（R5 反推）。百分比相对 Analyzer 使用的 B200 规格峰值（FP8 稠密 4500 TFLOPS，HBM 8 TB/s）。PP8 的 Analyzer 缺逐位置必要工作，只给出 GEMM（R5 反推），其余为 n/a。悬停看全部数字；点击某一段，下方显示该类别的 kernel 明细；点图例隐藏 / 显示类别。</figcaption>
+</figure>
+<h3>效率矩阵：R4a ÷ 实测</h3>
+<p>每格是该类别 sustained 上限下的时间除以实测时间，1.00 表示已到上限；颜色越深越接近上限，越浅越远。实测含路由不均衡。点击格子查看瓶颈类型、kernel_gap（R3 − R4a，DB 中最好的 kernel 比 sustained 上限慢多少）、EP 宽度和 kernel 明细。</p>
+<div class="tbl" id="pf_heat"></div>
+<div id="pf_detail" class="detail"><p class="ph">点击上图的一段或矩阵中的一格，查看该部署该类别的 kernel 明细。</p></div>
+<p class="src">来源：<code>optimality_prefill/db8/{kinds,rungs,locations}.csv</code>（unlocked 策略；与 db7_attnbest 的对比见 <a href="#pf/db8">db7 → db8</a>）；kernel 明细由 locations.csv 按（run，类别，kind）汇总。类别：MegaMoE 含 mega_gate；GEMM 含 fused_ag_gemm / cute_gemm_rs；indexer 含融合 indexer、top-k、压缩状态等；other 为 norm / rope / KV 写入 / 激活。</p>
+</div>
+
+<div class="sub" id="pf-db8">
+<p class="concl">db8 在 db7_attnbest 上换入 indexer v4（packed epilogue）和 FA4 ring attention 的新行。indexer 整类在 TP8 c141 从 41.97 降到 30.11 GPU·s/1M（−28%），其余部署降 10–37%；attention 的变化在 ±3% 以内，ring 在 DB 里测不出收益。TTFT 1 s 档的 R0 几乎不变，因为省下的 busy 时间变成了 idle。</p>
+<figure>
+  <div class="fighead"><span class="q">db7_attnbest 与 db8：按 kind 堆叠（GPU·s / 1M prefill token）</span>
+    <div class="ctrls"><span class="lab">类别</span><div class="seg" data-for="pf_db8" data-key="cat"><button data-v="idx">indexer</button><button data-v="attn">attention</button><button data-v="all">全部类别</button></div>
+    <span class="lab">工作点</span><div class="seg" data-for="pf_db8" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div>
+    <span class="lab">负载</span><div class="seg" data-for="pf_db8" data-key="trace"><button data-v="agentx">AgentX</button></div></div></div>
+  <div id="pf_db8" class="chart tall" role="img" aria-label="db7 与 db8 按 kind 对比"></div>
+  <figcaption>每个部署两根柱：左为 db7_attnbest（浅色），右为 db8（实色）。“indexer”“attention”按 kind 堆叠，“全部类别”按 kernel 类别堆叠（不含 idle 与不均衡）。点击图例可同时隐藏两根柱里的同一 kind。悬停看数值、部署、口径和柱内合计。</figcaption>
+</figure>
+<h3>读图要点</h3>
+<ol>
+<li><b>indexer 整类</b>：TP8 c141 41.97 → 30.11（−28%）；CP-TP g1 c208 9.40 → 7.89；各部署 AgentX 点降 16–34%（其中 block selection 降 19–37%，CP-TP 降得最少）。</li>
+<li><b>降幅比 DB 行本身小</b>，原因是形状组合：大形状（上下文 ≥ 32k）在 1024–8192 行时新旧比 0.65–0.68，行数越少收益越小（128 行约 0.78，64 行 0.84，1 行无变化）。CP-TP g1 c208 每 rank 行数小，128–512 行占 prefill_fused 时间的 66%，所以只降 1.5 而不是预期的 2.5。另外 8192 行的 DB 读数比冻结包慢 7–10%（1278 对 1170 µs），原因还没查清。</li>
+<li><b>不能只看 prefill_fused 这一叶</b>：新行变便宜后，模拟器在更多形状上从旧链切到 persistent 路径，所以这一叶在 CP-TP 饱和点反而上升（例如 AgentX CP-TP g4 c384 3.19 → 4.23），而旧链的 logits 等 kind 下降（1.56 → 0.26）。比较要看 indexer 整类或 block selection。</li>
+<li><b>TTFT 1 s 点的 R0 几乎不变</b>：这些点的到达过程固定，省下的 busy 时间变成 idle（TP8 c141 idle 42.52 → 48.31，R0 只降 1.65）；饱和点 R0 降得更多（TP8 c224 −6.85）。少数点的 R4a / R6 上升（TP8 c141 R6 +2.88），因为重跑是完整模拟，prefill 变快后批的组成跟着变，不是计价错误。</li>
+<li><b>attention ring 在 DB 里测不出收益</b>：ring 行相对 softmax 行的中位比为 1.001（p10–p90 0.985–1.023），冻结包报告的 1–2% 收益落在 profile DB 单次冷测的漂移范围内。</li>
+</ol>
+<div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="t_db8" data-key="trace"><button data-v="agentx">AgentX</button></div></div>
+<div class="tbl compact" id="t_db8"></div>
+<p class="src">来源：<code>wt-m4-pricing/logs/20261205_0_m4_pricing/optimality_prefill/db8/{TABLE.md,compare.csv,rungs.csv,kinds.csv,locations.csv}</code>；对照 <code>optimality_prefill/new_sustained/</code>（db7_attnbest）。db8 = db7_attnbest + indexer packed-epilogue prefill 行（wt-m4-indexer 5ae7aaeb，186 行）+ FA4 ring H128 prefill 行（wt-m4-attn 36acf72f，306 行），Slurm 26995。</p>
+</div>
+
+<div class="sub" id="pf-lad">
+<p class="concl">阶梯从实际时间 R0 出发，每级去掉一种损失。TTFT 1 s 档的 DP8 和 owner，idle 与不均衡合计占 R0 的 43–63%；CP-TP g8 和 TP8 则在 R5 → R6 之间有大段落差，那是通信和重复读 KV 等非必要工作。</p>
+<figure>
+  <div class="fighead"><span class="q">单个部署的 R0 → R6 瀑布（GPU·s / 1M prefill token）</span>
+    <div class="ctrls"><span class="lab">部署</span><div class="seg" data-for="pf_wf" data-key="lay"><button data-v="virtual">ideal</button><button data-v="dp8">DP8</button><button data-v="pp8">PP8</button><button data-v="owner_g4">owner g4</button><button data-v="owner_g8">owner g8</button><button data-v="cp1">CP g1</button><button data-v="cp2">CP g2</button><button data-v="cp4">CP g4</button><button data-v="cp8">CP g8</button><button data-v="tp8">TP8</button></div>
+    <span class="lab">工作点</span><div class="seg" data-for="pf_wf" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div>
+    <span class="lab">负载</span><div class="seg" data-for="pf_wf" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div></div></div>
+  <div id="pf_wf" class="chart" role="img" aria-label="效率阶梯瀑布"></div>
+  <figcaption>深色柱是 R0 和 R6，中间每段是相邻两级之差，即一种可消除的损失。R7（融合后的必要工作）与 R6 相差不到 0.1%，图中不画。</figcaption>
+</figure>
+<figure>
+  <div class="fighead"><span class="q">所有部署的阶梯叠在一起（log）</span>
+    <div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="f_eff" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div>
+    <span class="lab">工作点</span><div class="seg" data-for="f_eff" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div>
+    <span class="lab">纵轴</span><div class="seg" data-for="f_eff" data-key="y"><button data-v="abs">绝对值</button><button data-v="rel">÷ ideal 同级</button></div></div></div>
+  <div id="f_eff" class="chart" role="img" aria-label="各部署 prefill 效率阶梯"></div>
+  <figcaption>黑色虚线是 ideal。CP-TP 四档同色、用线型区分；owner g4 / g8 同色，g8 为虚线。线在哪一级陡降，说明哪种损失最大。</figcaption>
+</figure>
+<h3>阶梯的定义</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th>级</th><th class="l">含义</th><th class="l">与上一级的差</th></tr></thead>
+<tbody>
+<tr><td>R0</td><td class="l">实际：run 时长 × 卡数</td><td class="l">—</td></tr>
+<tr><td>R1</td><td class="l">去掉 GPU 空闲</td><td class="l">idle</td></tr>
+<tr><td>R2</td><td class="l">去掉 rank 间不均衡，包括 MegaMoE 内的路由不均衡（以强制均衡为基准）</td><td class="l">imbalance</td></tr>
+<tr><td>R3</td><td class="l">每个 kernel 换成同配置下 profile DB 里最快的实现</td><td class="l">config</td></tr>
+<tr><td>R4a</td><td class="l"><b>sustained 上限</b>：B200 在 1000 W 功耗上限下背靠背能持续的速率（fp8 2778 TF，copy 6986 GB/s，见 <a href="#meth/sus">4 Sustained</a>）</td><td class="l">kernel</td></tr>
+<tr><td>R4b</td><td class="l">DB 中实测到的最快速率（突发频率下）</td><td class="l">power</td></tr>
+<tr><td>R5</td><td class="l">规格峰值：fp8 4500 TF，HBM 8000 GB/s</td><td class="l">hardware</td></tr>
+<tr><td>R6</td><td class="l"><b>必要工作</b>：model.work 统计的必要 FLOP 和字节按 R5 速率换算；重复读取和通信都不计入</td><td class="l">redundant</td></tr>
+<tr><td>R7</td><td class="l">在 R6 上再允许跨 kernel 融合（scope-fused）</td><td class="l">fusion</td></tr>
+</tbody></table></div>
+<p>各级之间满足 R0 = idle + imbalance + Σ 类别 R2，本页的堆叠图逐点核对过这一等式。</p>
+<p class="src">来源：<code>optimality_prefill/db8/rungs.csv</code>；定义见 ServingStudioSim <code>doc/components/optimal_analyze.md</code>。</p>
+</div>
+
+<div class="sub" id="pf-why">
+<p class="concl">四个现象各有一个直接原因：DP8 要高并发才能填满 8 张卡；PP8 的必要工作偏高全部来自 MegaMoE 的小 M；访存受限部署的 MegaMoE 差距与卡数无关；TP8 的 attention 和 indexer 被每个 rank 重复计算。</p>
+
+<h3>DP8 为什么需要很高的并发</h3>
+<p>DP8 每个请求的整段 prefill 只在一张卡上做 attention。按 Little 定律，在途请求数 = 吞吐 × 停留时间；AgentX 平均 prompt 约 22 万 token，一个请求会占住一张卡很久，要让 8 张卡同时有活，每张卡都得排着几个请求。另外 MegaMoE 按 EP8 同步，每层都要等最慢的 rank。下表把这两种损失分开：并发从 c64 升到 c1536，idle 从 130.1 降到 0，不均衡从 176.6 降到 10.1。</p>
+<div class="tbl" id="t_dp8"></div>
+
+<h3>PP8 的必要工作为什么高于 ideal</h3>
+<p>PP8 是 EP1，每个专家按 microbatch 拿 token，M 小；ideal 单批最多 65,536 行，M 大。PP8 的集群级 R6 比 ideal 高出的量，正好等于两者 MegaMoE R5 之差。</p>
+<div class="tbl" id="t_pp8"></div>
+<p class="oldnote">† PP8 的按类别 R6 为 n/a：冻结的 runtime_pp 把中间 stage 第一个 MoE 层的位置记成了 layer_0，逐位置映射不一致，只有集群级 R6 可用。修复已在 m4-work 的 pp.rs 中完成，需要带修复的 runtime 重跑。来源：<code>optimality_prefill/TABLE.md</code>。</p>
+
+<h3>MegaMoE 的差距为什么与卡数无关</h3>
+<p>访存受限部署（CP-TP g1–g8、TP8、PP8）的 MegaMoE kernel_gap 在 AgentX 上都在 13–16 GPU·s/1M，compute-bound 部署（ideal、DP8、owner）只有 0.1–0.6。CP-TP g1 每卡只有 1/8 的 token，PP8 每个 stage 拿一个 microbatch 的全部 token，卡数和 EP 宽度都不同，kernel_gap 却几乎相同：决定它的是每个专家分到的行数（约 85 行，小于 BLOCK_M = 128），每个 k-block 有固定周期开销。机制和修复见 <a href="#ker/moe">3 MegaMoE</a>。</p>
+<div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="t_moe" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div>
+<span class="lab">工作点</span><div class="seg" data-for="t_moe" data-key="pt"><button data-v="ttft">TTFT 1 s</button><button data-v="sat">饱和</button></div></div>
+<div class="tbl" id="t_moe"></div>
+
+<h3>TP8 的 attention 和 indexer 为什么贵</h3>
+<p>TP8 用 H16 attention kernel（每 rank 16 个 head），每个 rank 都读完整的 KV，indexer 也在 8 个 rank 上重复计算。所以 TP8 的 attention 是 ideal 的 4.4 倍，indexer 是约 9 倍（db8：30.1 对 3.34），而它们的必要工作 R6 与 ideal 相当。技术报告的 Fast MegaEngine 用 1 张卡专跑 indexer（见 <a href="#meth/report">4 技术报告</a>），按行切分（rows）已实现并重跑，见 <a href="#pf/idx">1e</a>；专用 indexer rank 只做了评估。</p>
+<div class="tbl" id="t_tp8"></div>
+<p class="src">来源：<code>optimality_prefill/db8/{rungs,kinds}.csv</code>；机制说明沿用 <code>IDEAL.md</code>“读表要点”（db7_attnbest，结论在 db8 下不变）。</p>
+
+<h3>PP × DP 混合：调度 v6</h3>
+<p><b>为什么基础版在 1 s 点输给 PP8</b>：纯 PP 把同一个请求的相继 chunk 流水到全部 8 个 stage 上（vLLM 在调度时就推进已计算 token 数），一个请求能用上 8 张卡；PP × DP 里请求绑定在一个 rank，它的 attention 只能用到 PP 度数那么多张卡，每个 rank 还各有一份队列，低负载时队列被切碎。</p>
+<p><b>v6 的机制</b>：</p>
+<ul>
+<li>所有 rank 共用一个队列，按同一个全局顺序（超期请求在前，其余按 prefill 从短到长）；</li>
+<li>请求只在一次组批内绑定 rank；</li>
+<li>tier 读按全局顺序提前预取，受 tier 通道等待和 HBM 容量约束；</li>
+<li>已读到的请求保留队列位置，且不计入 rank 的待办工作；</li>
+<li>host tier 由同一 stage 的各 rank 共用（一台主机的 DRAM / SSD）；</li>
+<li>会话迁移零成本；</li>
+<li>各 rank 均匀切分，每 rank 下限 = max_batch_tokens / dp，使 EP 组里的 MoE batch 至少有一个预算。</li>
+</ul>
+<p>调度定为 v6 加这个下限。另试过按时间均衡的 rank 切分，只多 1–2%，而且部署时需要一个代价模型，没有采用。</p>
+<p>显存（B300 288 GB，最重 stage 每卡权重 / 每卡 KV 预算）：PP4×DP2 203.0 / 40.17 GB，PP2×DP4 212.3 / 30.92 GB，PP8 207.0 / 36.16 GB，三者都放得下；PP4×DP1 的最重 stage 393.9 GB，放不下。</p>
+<p><b>饥饿检查</b>（AgentX PP2×DP4 C1024，按请求类别看 TTFT）：v6 对基础版，声明命中 0 的请求 p99 为 96.6 s 对 92.7 s，没有被饿死；同并发下实际计算 prefill tok/s 与基础版相差不到 0.7%（C640 +0.34%、C1024 −0.65%），所以多出的 req/s 来自每请求算得更少，不是少算了某类请求。</p>
+<div class="tbl"><table><thead><tr><th class="l">类别（C1024）</th><th>基础版 n</th><th>p50 / p99（s）</th><th>v6 n</th><th>p50 / p99（s）</th></tr></thead><tbody>
+<tr><td class="l">读 tier</td><td>142,088</td><td>34.8 / 80.5</td><td>164,026</td><td>28.6 / 69.2</td></tr>
+<tr><td class="l">不读，声明命中 0</td><td>15,634</td><td>41.2 / 92.7</td><td>18,568</td><td>10.8 / 96.6</td></tr>
+<tr><td class="l">不读，HBM 命中</td><td>44</td><td>39.3 / 82.4</td><td>509</td><td>36.2 / 98.4</td></tr>
+<tr><td class="l">不读，其他</td><td>2,436</td><td>60.4 / 105.2</td><td>75</td><td>48.8 / 102.1</td></tr>
+</tbody></table></div>
+<p class="src">来源：<code>wt-m4-ppsched/logs/20261205_ppsched/results_v6/{classes.txt,cls_hybrid_r3_agentx_pp2dp4_c1024.txt,cls_ppsched_v6_agentx_pp2dp4_late_even_c1024.txt}</code>；同并发 tok/s：<code>results_v6_floor/curves.csv</code> 与 <code>snapshots/r5/results_hybrid_r5/curves.csv</code>。</p>
+</div>
+</section>
+
+<!-- ======================= 2 Decode ======================= -->
+<section class="tab" id="tab-dec">
+<nav class="subtabs" data-tab="dec"><button data-sub="cmp">2a 部署对比</button><button data-sub="bd">2b Kernel breakdown</button><button data-sub="lad">2c 效率阶梯</button></nav>
+
+<div class="sub" id="dec-cmp">
+<p class="concl">单节点的成本拐点在 AgentX owner g8 c64（每用户 94.4 tok/s、每卡 733.8 输出 tok/s、1.633 美元/千请求）；要每用户 150 tok/s 以上，TP8 c4 最省（210.9 tok/s、10.346 美元）。宽 EP 在 db7 下被借用路由的不均衡拖慢，EP64 的 ≥100 最好点为 1,859 输出 tok/s/GPU。</p>
+<p>D 端在固定并发下运行完整 trace，每个点给出每用户速度（1000 / TPOT p90）和每卡输出吞吐。EP8 来自单节点 step2（八卡 B200 模拟）；EP16/32/64 来自 GB300 NVL72 扩展研究，是 <span class="st est">ESTIMATED</span>：MegaMoE 用 EP8 测台测最忙 rank 再折算，跨多个 NVLink 对端的额外开销没有建模。</p>
+<figure>
+  <div class="fighead"><span class="q">每卡输出 tok/s 随每用户 tok/s（按 EP 宽度）</span>
+    <div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="f_dec" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div>
+    <span class="lab">布局</span><div class="seg" data-for="f_dec" data-key="layout"><button data-v="owner_g8">owner g8</button><button data-v="owner_g4">owner g4</button><button data-v="dp8">DP attention</button><button data-v="tp8">TP8 attention</button></div>
+    <span class="lab">草稿</span><div class="seg" data-for="f_dec" data-key="k"><button data-v="8">k8</button><button data-v="0">k0</button></div>
+    <span class="lab">纵轴</span><div class="seg" data-for="f_dec" data-key="y"><button data-v="out">输出 tok/s/GPU</button><button data-v="usd">美元/千请求</button></div></div></div>
+  <div id="f_dec" class="chart" role="img" aria-label="decode 前沿"></div>
+  <figcaption>点沿并发连线，悬停看并发、每卡请求率和平均 batch。虚竖线为 100 tok/s/user。成本按 4 美元/GPU·h 计，只含 D 端。</figcaption>
+</figure>
+<h3>每用户 100 tok/s 处的比较（k8）</h3>
+<p>取每个布局在 100 tok/s/user 处的插值交点；若整条前沿都快于 100，给出满足门槛的最高观测点；“未达到 100”表示前沿上没有一个点快于 100。DP attention 和 owner g4 的 EP32 都没有达到 100。</p>
+<div class="ctrls"><span class="lab">负载</span><div class="seg" data-for="t_at100" data-key="trace"><button data-v="agentx">AgentX</button><button data-v="v31">TraceLab v3.1</button></div></div>
+<div class="tbl" id="t_at100"></div>
+<h3>step2 的成本拐点</h3>
+<div class="tbl" id="t_knee"></div>
+<p class="src">来源：<code>wt-m4-pricing/logs/20261204_method/step2/points.csv</code>（EP8）、<code>wt-m4-pricing/logs/20261204_scale/{points,at100}.csv</code>（EP16/32/64），均为提交 0f75ec79 的 db7 重跑；拐点表取 <code>20261205_0_m4_pricing/headline_3col.csv</code> 的 step2 行（db7 列）。</p>
+</div>
+
+<div class="sub" id="dec-bd">
+<p class="concl">在单节点拐点（owner g8 k8 c64，R0 1359 GPU·s / 1M 输出 token）上，MegaMoE 占 67%，已到 sustained 上限的 78%；indexer 和 attention 只到 13–29%，是效率最低的两类。宽 EP（EP64）的 R0 降到 460–640，但不均衡（几乎全是借用路由的 MegaMoE 不均衡）占 R0 的 28–39%，MegaMoE 效率跌到 46–51%。</p>
+<p>27 个 db7 decode 点：EP8 k8 的 5 个点（各布局的拐点 c64 和每用户 ≥100 的最好点）、EP8 k0 的 3 个点（R6/R7 于 12-06 补齐）、宽 EP 的 19 个 best≥100 点（<span class="st est">ESTIMATED</span>）。单位 <b>GPU·s / 1M 输出 token</b>，分母为整个 run 的输出 token（含第 1 小时爬坡），所以与 2a 按 [1 h, 3 h) 窗口计的吞吐略有不同。decode 没有 ideal 参考，“÷ R0”视图把每段除以本柱的 R0。</p>
+<p class="oldnote"><b>跨部署比较请用 batch-locked（默认）。</b>unlocked 的 MegaMoE R3–R6 取决于 profiling 网格覆盖到多大 batch：owner g4 的网格到 2048 tokens/rank（算术强度 865，超过 fp8 ridge 约 562），Analyzer 按算力受限摊薄权重读取，unlocked R3 从 1003 降到 104；owner g8 和 TP8 的网格只到 1024（强度 426），unlocked 就等于 locked。所以 unlocked 下 owner g4 与 g8 的 R6 差约 6 倍，locked 下两者接近。</p>
+<figure>
+  <div class="fighead"><span class="q">每 1M 输出 token 的 GPU 时间，按 kernel 类别堆叠</span>
+    <div class="ctrls"><span class="lab">点集</span><div class="seg" data-for="dec_bd" data-key="grp"><button data-v="ep8k8">EP8 k8</button><button data-v="ep8k0">EP8 k0</button><button data-v="sc_agentx">宽 EP · AgentX</button><button data-v="sc_v31">宽 EP · v3.1</button></div>
+    <span class="lab">策略</span><div class="seg" data-for="dec_bd" data-key="pol"><button data-v="locked">batch-locked</button><button data-v="unlocked">unlocked</button></div>
+    <span class="lab">阶梯</span><div class="seg" data-for="dec_bd" data-key="rung"><button data-v="obs">实测</button><button data-v="R4a">R4a</button><button data-v="R5">R5</button><button data-v="R6">R6</button></div>
+    <span class="lab">纵轴</span><div class="seg" data-for="dec_bd" data-key="view"><button data-v="abs">绝对值</button><button data-v="rel">÷ R0</button></div></div></div>
+  <div id="dec_bd" class="chart tall" role="img" aria-label="decode kernel breakdown"></div>
+  <figcaption>堆叠方式与 1b 相同：实测 = 类别 R2 + idle + 不均衡，总高 = R0。EP8 的路由不均衡没有单列（冻结的 step2 runtime 不记录 slot_routing_imbalance），留在 MegaMoE 的实测里；宽 EP 单独列出。点击一段查看 kernel 明细。</figcaption>
+</figure>
+<h3>效率矩阵：R4a ÷ 实测</h3>
+<div class="tbl" id="dec_heat"></div>
+<div id="dec_detail" class="detail"><p class="ph">点击上图的一段或矩阵中的一格，查看该点该类别的 kernel 明细。</p></div>
+<p><b>EP8 k0 的 R6 / R7（2026-12-06 补齐）</b>：原 k0 run 的 log 只有 KV 总量，没有逐请求 KV 长度，MSA2 必要工作标签无法计算。在冻结 step2 runtime 的副本里打开 <code>logs_decode_kv_lens</code> 后重跑这 3 个 run：decode_tokens 与 R0 逐位相同（TP8 5,761,462 / 14994.7，owner g4 23,794,750 / 3630.4，owner g8 26,372,587 / 3275.3），只多了逐请求 KV 长度。batch-locked 的 R6 / R7：TP8 4982.1 / 4982.1，owner g4 1716.7 / 1716.7，owner g8 1555.2 / 1555.2（GPU·s / 1M 输出 token）。TP8 locked 下 indexer 的 R5 → R6 为 333.1 → 41.4、attention 为 36.3 → 4.4，即 TP8 的每个 rank 都重复计算 indexer 和 attention。</p>
+<p class="src">来源：<code>optimality_decode/README.md</code>（“k0 的 R6/R7 补齐”一节）、<code>analyze_k0_kvlens.log</code>；重跑 <code>/scratch/kanzhu/m4_optdecode_20261205/rerun_kvlens/</code>，补丁 <code>rt_kvlens/kvlens.patch</code>。</p>
+<h3>没有产出的点</h3>
+<ul>
+
+<li><b>EP8 DP attention（k8 c64、k0 c64）</b>：引擎在 t = 139 s（k8）和 338 s（k0）之后不再有迭代，[1 h, 3 h) 窗口内输出为 0；R0 只计到停下为止，不能当每 token 成本，所以没有列入。DP attention 的 EP8 也没有 best≥100 点。</li>
+<li><b>k0 的 best≥100</b>：不存在，k0 每用户最高只有 78.9 tok/s。</li>
+</ul>
+<p class="src">来源：<code>wt-m4-pricing/logs/20261205_0_m4_pricing/optimality_decode/{rungs,kinds,locations,points}.csv</code>、<code>README.md</code>（db7 快照，新 sustained 速率；decode location map 为 <code>wt-m4-optprefill-sus</code> 提交 ed76c423）。R0 与 2a 的 db7 数值逐点一致（owner g8 k8 c64：1359.2 对 1359.9）。</p>
+</div>
+
+<div class="sub" id="dec-lad">
+<p class="concl">EP8 k8 各点的 locked R6 约为 R0 的一半（owner g8 c64：686.7 对 1359.2）；宽 EP 最大的一级落差在 R1 → R2 的不均衡，其次是 R2 → R3 的 config。</p>
+<figure>
+  <div class="fighead"><span class="q">各点的 R0 → R6 阶梯（GPU·s / 1M 输出 token，log）</span>
+    <div class="ctrls"><span class="lab">点集</span><div class="seg" data-for="dec_lad" data-key="grp"><button data-v="ep8k8">EP8 k8</button><button data-v="ep8k0">EP8 k0</button><button data-v="sc_agentx">宽 EP · AgentX</button><button data-v="sc_v31">宽 EP · v3.1</button></div>
+    <span class="lab">策略</span><div class="seg" data-for="dec_lad" data-key="pol"><button data-v="locked">batch-locked</button><button data-v="unlocked">unlocked</button></div></div></div>
+  <div id="dec_lad" class="chart" role="img" aria-label="decode 效率阶梯"></div>
+  <figcaption>每条线是一个点；悬停看每级数值和与上一级的差。阶梯定义与 prefill 相同，见 <a href="#pf/lad">1c</a>。</figcaption>
+</figure>
+<div class="tbl compact" id="t_dec_lad"></div>
+<p class="src">来源：<code>optimality_decode/rungs.csv</code>。</p>
+</div>
+</section>
+
+<!-- ======================= 3 Kernel 优化 ======================= -->
+<section class="tab" id="tab-ker">
+<nav class="subtabs" data-tab="ker"><button data-sub="h128">H128 prefill attention</button><button data-sub="h16">H16 prefill attention</button><button data-sub="dec">decode attention</button><button data-sub="idx">indexer</button><button data-sub="moe">MegaMoE</button></nav>
+<p class="src" style="margin-top:0">所有 GPU 数字都在 B200（1000 W 功耗上限）上测得。功耗上限下时钟随负载变化，所以效率以周期为主、CUPTI 冷启动时间为辅；峰值占比按 FP8 每周期峰值 2.425 M FLOP（148 SM × 16384）计。版本演化来自同卡同测法的重测（<code>m4-explore/evolution/</code>）；H128 prefill、H16 prefill 和 decode 已完成，indexer 与 MegaMoE 标为“测量中”。</p>
+
+<div class="sub" id="ker-h128">
+<p class="concl">H128 稀疏 prefill attention 主点（R2048@133120）现为 177.4 µs、312.6k 周期，达到 FP8 每周期峰值的 63.2%；18 个版本累计快 2.00 倍。剩下的差距主要在 4 级 KV 环和 gather 延迟上，不在 softmax 吞吐上。</p>
+<div class="tbl"><table>
+<thead><tr><th class="l">主点 R2048@133120</th><th>µs（冷 CUPTI）</th><th>NCU 周期</th><th>平均 MHz</th><th>tensor %</th><th>有用 FLOP/周期占峰值</th></tr></thead>
+<tbody>
+<tr><td class="l">第一个独立候选 row128-p31</td><td>354.1</td><td>639.0k</td><td>1704</td><td>31.3</td><td>30.9%</td></tr>
+<tr><td class="l">注册版 b6c108bd（local_rescale）</td><td>260.4</td><td>465.4k</td><td>1622</td><td>50.0</td><td>42.5%</td></tr>
+<tr><td class="l"><b>当前 ring</b></td><td class="best">177.4</td><td class="best">312.6k</td><td>1548</td><td>68.3</td><td class="best">63.2%</td></tr>
+<tr><td class="l">峰值下界（有用 FLOP ÷ 2.425 M/周期）</td><td>—</td><td>197.6k</td><td>—</td><td>—</td><td>100%</td></tr>
+</tbody></table></div>
+<figure>
+  <div class="fighead"><span class="q">H128 MSA2 prefill 版本演化（7 个形状）</span>
+    <div class="ctrls"><span class="lab">纵轴</span><div class="seg" data-for="f_evo" data-key="y"><button data-v="us">µs（log）</button><button data-v="cyc">周期（log）</button><button data-v="peak">峰值占比</button><button data-v="rel">相对第 1 版</button></div></div></div>
+  <div id="f_evo" class="chart" role="img" aria-label="H128 MSA2 prefill 各版本演化"></div>
+  <figcaption>18 个版本 × 7 个形状，全部通过 FP32 oracle。每条线是一个形状：主点 R2048@131072 前缀，DP8 实际分布中耗时最多的三个桶（small_top 8192@90112、large_top 7373@92110、thrash_top 8165@90013），以及 small_R1536、无前缀的 thrash 2944@2944 和 R512@65536；点击图例可隐藏。悬停看版本、改动、来源提交 / 冻结包、时间、周期、时钟和 tensor 利用率。R≈8K 的三个桶批间抖动大（同一版本各批次最大 / 最小相差 8–37%），比较这三个桶请切到周期。第 8–11 版是注册方的中间提交，第 12 版等于注册版 b6c108bd。最大的一步是第 16 版 crossrow（−18.9%），其次是第 3 版的 FA4 结构（−8.4%）。后期 tensor 越忙，功耗上限把时钟从 1704 压到 1548 MHz，所以周期降幅比时间降幅大几个百分点。</figcaption>
+</figure>
+<h3>剩余差距账本</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th class="l">项</th><th class="l">测量</th><th class="l">结论</th></tr></thead>
+<tbody>
+<tr><td class="l">行内稳态节拍</td><td class="l">每 tile 约 1200 周期；数据常驻 L2 或数据量减到 1/8，TMA→QK 分布和 QK−PV(t−2) 都不变</td><td class="l">K 落地不在关键路径上；MMA 在 PV(t−2) 之后约 160 周期的开销属于 MMA warp 自身</td></tr>
+<tr><td class="l">SMEM 带宽</td><td class="l">每 stage 只取 1 页的探针少写 28 KiB/tile，周期 −2.7%</td><td class="l">这是数据搬运能带来的上限，这部分字节省不掉</td></tr>
+<tr><td class="l">行边界</td><td class="l">每行 21.57k 周期，比稳态 16 × 1200 多约 2.4k（11%）；ring 版修掉一部分（21.41k）</td><td class="l">剩下 softmax 做 epilogue 的约 900 周期，以及序号 2–4 tile 的 staging 写回与 Q 预取重叠</td></tr>
+<tr><td class="l">已否决</td><td class="l">第 5 级 ring 放不进 227 KiB（超约 1.4 KiB）；L2 预取使周期 +13–19%；两行交错（FA4 ping-pong）在 H128 下放不进 512 列 TMEM，慢 23%</td><td class="l">attention 只占 prefill kernel 时间的 5–7%，做完 ring 后停止</td></tr>
+</tbody></table></div>
+<p class="src">来源：<code>m4-explore/evolution/EVOLUTION.md</code> §1、<code>evolution/h128/{measure,versions}.csv</code>；账本 <code>m4-explore/x-fa4/routes/e_ring/FINAL.md</code>、<code>d_softmax/FINAL.md</code>、<code>a_crossrow/FINAL.md</code>、<code>b_interleave/FINAL.md</code>。</p>
+</div>
+
+<div class="sub" id="ker-h16">
+<p class="concl">TP8 用的 H16 prefill attention：12 个版本把主点从 210.0 µs 降到登记版 9d15ad2d 的 117.1 µs（−44.2%）；推测式 softmax 的 persistent 候选再降到 104.2 µs，但推测失败时慢 12–35%，没有 READY，等待决定。所有版本的有用 FLOP 只占峰值的 6–14%，因为每个 CTA 只有 16 个头，MMA 的 M 方向填不满。</p>
+<figure>
+  <div class="fighead"><span class="q">H16 prefill 版本演化（4 个形状）</span>
+    <div class="ctrls"><span class="lab">纵轴</span><div class="seg" data-for="f_evo_h16" data-key="y"><button data-v="us">µs（log）</button><button data-v="cyc">周期（log）</button><button data-v="peak">峰值占比</button><button data-v="rel">相对第 1 版</button></div></div></div>
+  <div id="f_evo_h16" class="chart" role="img" aria-label="H16 prefill 版本演化"></div>
+  <figcaption>main = 2048 行 @ 133120；small 8093@96240、large 6365@92668、thrash 8057@90801 为 TP8 各区间的代表桶。空心点为 oracle 未通过：4c9ed499 在四个形状上都不过，且比前一版慢 24%，6468dde4 改回固定工作量的打包 TMEM 校正。最大的两步是 1e8b830b（只改派发参数，−31.6%）和 1616eb29（归一化与流水线重叠，−14.2%）。persistent 候选只测了正常输入。主点（main）为不重叠时段的重测值（与原读数相差 ≤ 0.53%）；其余三个形状只有与同节点其他计时重叠时段的读数，误差 ≤ 约 4%。</figcaption>
+</figure>
+<h3>候选的剩余差距账本</h3>
+<div class="tbl"><table>
+<thead><tr><th class="l">账本层级（pers，µs）</th><th>主点</th><th>8K 桶</th></tr></thead>
+<tbody>
+<tr><td class="l">空 kernel</td><td>1.83</td><td>—</td></tr>
+<tr><td class="l">仅 ring（TMA gather + MMA 消费）</td><td>61.1</td><td>221.0</td></tr>
+<tr><td class="l">+ QK/PV 握手</td><td>78.6</td><td>281.4</td></tr>
+<tr><td class="l">+ S 读 / exp / P 写（结构下界）</td><td>84.7</td><td>303.4</td></tr>
+<tr><td class="l">候选 pers_final</td><td class="best">103.6</td><td class="best">376.5</td></tr>
+<tr><td class="l">生产版</td><td>116.7</td><td>435.6</td></tr>
+</tbody></table></div>
+<p>剩余差距约 19 µs（主点）和 73 µs（8K），几乎全部是 softmax warpgroup 内的跨 warp 归约（溢出检查约 7.7 / 31.6 µs、分母归约约 7 / 32 µs），它们在 S→P 的关键路径上。split issuer、额外 epilogue warpgroup、O 重缩放后移等结构都试过，没有一个在 stress 用例上追平生产。</p>
+<p class="src">来源：演化 <code>m4-explore/evolution/h16/{versions,measure}.csv</code>、<code>NOTES.md</code>；账本 <code>m4-explore/x-fa4/routes/c_h16/FINAL.md</code>。</p>
+</div>
+
+<div class="sub" id="ker-dec">
+<p class="concl">大 batch H128 decode 已贴近页 gather 对照：大桶只比它高 0–10%；相对 flat 唯一字节下限的 1.5 倍来自同一请求 9 行重复读页，是访问模式而不是流水线问题。小 batch（DP8 每 rank 1–2 请求）的必要下界 7.6–8.7 µs，已发布 kernel 11.2–12.7 µs。</p>
+<h3>大 batch：kernel 与各项下限（µs，release kernel）</h3>
+<div class="tbl"><table>
+<thead><tr><th class="l">桶</th><th>行数</th><th>kernel</th><th>flat</th><th>page gather</th><th>MMA</th><th>exp</th><th>kernel ÷ flat</th><th>kernel ÷ page</th></tr></thead>
+<tbody>
+<tr><td class="l">S4（128 req@128K）</td><td>1152</td><td>128.46</td><td>84.09</td><td>122.80</td><td>69.96</td><td>74.96</td><td>1.53</td><td>1.046</td></tr>
+<tr><td class="l">U32（32@256K）</td><td>288</td><td>38.57</td><td>23.42</td><td>34.50</td><td>17.49</td><td>18.74</td><td>1.65</td><td>1.118</td></tr>
+<tr><td class="l">U64（64@256K）</td><td>576</td><td>67.88</td><td>43.62</td><td>65.87</td><td>34.98</td><td>37.48</td><td>1.56</td><td>1.031</td></tr>
+<tr><td class="l">U128（128@256K）</td><td>1152</td><td>129.65</td><td>86.47</td><td>129.03</td><td>69.96</td><td>74.96</td><td>1.50</td><td class="best">1.005</td></tr>
+<tr><td class="l">B29（29@161K）</td><td>261</td><td>37.30</td><td>20.93</td><td>30.30</td><td>15.85</td><td>16.98</td><td>1.78</td><td>1.231</td></tr>
+<tr><td class="l">B34（34@150K）</td><td>306</td><td>47.90</td><td>23.91</td><td>34.90</td><td>18.58</td><td>19.91</td><td>2.00</td><td>1.373</td></tr>
+<tr><td class="l">B81（81@118K）</td><td>729</td><td>81.66</td><td>51.39</td><td>77.58</td><td>44.27</td><td>47.43</td><td>1.59</td><td>1.053</td></tr>
+<tr><td class="l">B99（99@147K）</td><td>891</td><td>105.64</td><td>63.66</td><td>95.95</td><td>54.11</td><td>57.98</td><td>1.66</td><td>1.101</td></tr>
+</tbody></table></div>
+<p>flat 是唯一字节的平坦读写下限；page 是 gather 对照（带 checksum，不是严格下限）；MMA 每 tile 896 周期、exp 约 960 周期，按 148 SM 均摊。B29（261 = 148 + 113 行）和 B34（306 = 2 × 148 + 10 行）偏离 page 最多，原因是 wave 量化。</p>
+<h3>S4 周期账本</h3>
+<p>稳态每 tile 1500 周期，而单项下限 MMA 896、XU 约 1016、DRAM 约 1048，每项都比周期低 30–40%。softmax 两组交替、已经饱和（每组 exp+pack 1544 周期），PV 有 1127 周期在等 P；NCU 上 tensor 51.6%、XU 57.7%、DRAM 62.3%，没有一个单元被用满。kernel 卡在 QK → softmax → PV 的 tile 内串行链上。行边界每行 3130 周期，占 S4 的 11%。</p>
+<h3>wave 边界惩罚</h3>
+<p>B34 比只跑前 296 行多 +9.4 µs（第二个 kernel 启动 0.93、ring 填充 1.6、2 tile 计算约 2、partial epilogue 1.75、merge kernel 3.0）；B99 多 +7.3 µs。新的 tailpipe 把尾巴放进持久 kernel 内跑并就地合并：B34 47.90 → 46.55 µs（加 emu8 为 46.12），B99 106.62 → 105.67 µs，oracle 通过，但还没跑全套资格测试和 SM103a 编译，<span class="st run">未冻结</span>。</p>
+<h3>失败的改动（都过了 oracle）</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th class="l">改动</th><th>S4</th><th>B81</th><th>B29</th><th class="l">原因</th></tr></thead>
+<tbody>
+<tr><td class="l">slots4（KV ring 5 → 4）</td><td>+8.1%</td><td>+9.3%</td><td>+7.6%</td><td class="l">ring 深度确实需要</td></tr>
+<tr><td class="l">q1s6（Q 单 bank，6 slot）</td><td>+8.9%</td><td>+9.5%</td><td>+9.4%</td><td class="l">行边界 3130 → 6264，下一行 Q 不能预取</td></tr>
+<tr><td class="l">prepfast（元数据先发后等）</td><td>+0.3%</td><td>+0.4%</td><td>+0.3%</td><td class="l">元数据本来不在关键路径上</td></tr>
+<tr><td class="l">emu4 / emu2（部分 exp 走 FMA）</td><td>—</td><td>+0.8% / +8.7%</td><td>+0.1% / +8.4%</td><td class="l">发射槽成为瓶颈</td></tr>
+<tr><td class="l">emu8</td><td>—</td><td>−0.1%</td><td>−0.8%</td><td class="l">噪声边缘</td></tr>
+<tr><td class="l">max3（三输入 max）</td><td>—</td><td>+0.2%</td><td>0</td><td class="l">max 段不在关键路径上</td></tr>
+<tr><td class="l">latecredit（P bank credit 推迟）</td><td>+1.4%</td><td>+3.7%</td><td>+3.6%</td><td class="l">credit 仍等约 335 周期，额外转换加长 softmax</td></tr>
+<tr><td class="l">fastdesc（tile 级描述符）</td><td>+0.1%</td><td>+0.5%</td><td>+0.8%</td><td class="l">描述符构造不在关键路径上</td></tr>
+<tr><td class="l">h2exp（F16x2 exp）</td><td>+7.6%</td><td>+9.4%</td><td>+10.1%</td><td class="l">多出的 cvt 抵消打包收益，exp+pack 1544 → 1959 周期</td></tr>
+</tbody></table></div>
+<p>下一步按账本大小：tailpipe 收尾并冻结；行边界 3130 周期（需要第二个 O 累加器，TMEM 不够，考虑行边界复用 S bank）；B29 按 tile 均分做行内 split；flat → page 的 1.5 倍需要一个 CTA 处理同一请求的多行、共享页，属于布局改动。</p>
+<h3>小 batch</h3>
+<p>下表逐级累加必要成本。把 split merge 并入主核（同核 merge）的版本已跑通、逐位一致，冷启动下每次省 0.4–0.5 µs，但 CUDA graph replay 下不赢，decode 走 graph，所以不冻结。下一项是 softmax，账本中占 1.05 µs。</p>
+<div class="tbl"><table>
+<thead><tr><th class="l">桶（请求@上下文）</th><th>空核</th><th>DRAM 往返</th><th>元数据链</th><th>+Q/KV</th><th>+partial</th><th>同核 merge（必要下界）</th><th>两核 merge</th><th>已发布</th></tr></thead>
+<tbody>
+<tr><td class="l">1@186K</td><td>1.42</td><td>2.46</td><td>2.97</td><td>4.49</td><td>5.26</td><td>7.91</td><td>8.48</td><td>11.63</td></tr>
+<tr><td class="l">1@96K</td><td>1.41</td><td>2.40</td><td>2.85</td><td>4.35</td><td>5.10</td><td>7.74</td><td>8.31</td><td>11.52</td></tr>
+<tr><td class="l">2@162K</td><td>1.42</td><td>2.37</td><td>2.87</td><td>5.15</td><td>5.89</td><td>8.73</td><td>9.23</td><td>12.67</td></tr>
+<tr><td class="l">1@50K</td><td>1.42</td><td>2.41</td><td>2.74</td><td>4.21</td><td>4.95</td><td>7.63</td><td>8.21</td><td>11.19</td></tr>
+<tr><td class="l">1@302K</td><td>1.40</td><td>2.39</td><td>3.00</td><td>4.43</td><td>5.20</td><td>7.93</td><td>8.44</td><td>11.60</td></tr>
+</tbody></table></div>
+<figure>
+  <div class="fighead"><span class="q">decode attention 版本演化</span>
+    <div class="ctrls"><span class="lab">家族</span><div class="seg" data-for="f_evo_dec" data-key="fam"><button data-v="decode_h128">H128（DP8 / owner）</button><button data-v="decode_h16">H16（TP8）</button></div>
+    <span class="lab">纵轴</span><div class="seg" data-for="f_evo_dec" data-key="y"><button data-v="us">µs（log）</button><button data-v="rel">相对第 1 版</button></div></div></div>
+  <div id="f_evo_dec" class="chart" role="img" aria-label="decode attention 版本演化"></div>
+  <figcaption>H128 与 H16 各 11 个版本，同卡同测法冷 CUPTI 重测。每条线是一个形状；空心点为该版本在该形状上未通过 oracle（1348d4d8 全部形状 ✗，af25244a 修正后正确）。主点 S4、1@186（H128）和 5@163、200@161（H16）为不重叠时段的重测值；其余形状是与同节点其他计时重叠的读数，误差 ≤ 约 4%（重叠批次系统性偏高 0–3.9%）。h16_small_verify 只测 ≤148 行，h128_parallel_split 只测 ≤18 行。</figcaption>
+</figure>
+<h3>演化要点</h3>
+<ul>
+<li><b>H128 大 batch 提升最大</b>：S4 从旧 2-CTA 的 230.9 µs 降到登记版 d351e4ad 的 127.3 µs（−45%，不重叠重测值），DRAM 吞吐从 33% 升到 61%。主要步骤：67e3faab 持久派发 −18%，ca92e9b8 单平面 PV −16~−19%，361ec483 QK/PV 独立发射 −6~−8%，fcd8238b 五槽 −6%。</li>
+<li><b>H128 小 batch（1–2 请求）</b>：1@186 上旧 2-CTA 为 15.21 µs，登记版 12.72 µs，专用的 h128_parallel_split 11.64 µs（重测值）；2@162 上 stream 系列从 17.9 降到 14.3 µs，parallel_split 12.94 µs，时间主要在启动、元数据链和 merge。</li>
+<li><b>H16 大 batch：当前登记的 CuTe 派发比 Gluon 慢约 50%。</b>200 请求点 Gluon 从 v1 的 209.0 µs 降到补偿系列 page_mask 的 152.97 µs，而登记的 CuTe 派发为 238.5 µs（重测值；S3 为 151.9 µs）。原因是登记路径改成了单遍在线 softmax（29141ff8），并按固定工作量决策退役了 replay。h16_small_verify 在 1 / 2 / 5 / 10 请求上最快（7.68 / 9.14 / 11.98 / 14.14 µs），但登记派发只在 ≤18 行时走它，5 / 10 请求退到 19.79 / 20.3 µs。</li>
+</ul>
+<p class="src">来源：大 batch <code>m4-explore/x-decode/routes/large/FINAL.md</code>；演化 <code>m4-explore/evolution/decode/{measure,versions}.csv</code>、<code>NOTES.md</code>（family decode_h128、decode_h16）；小 batch <code>m4-explore/x-decode/routes/small/FINAL.md</code>；版本清单 <code>m4-explore/evolution/decode/versions.csv</code>。</p>
+</div>
+
+<div class="sub" id="ker-idx">
+<p class="concl">prefill indexer 的 score kernel 卡在 epilogue 的 ALU 上；v4 epilogue 让主导形状快 1.55–1.59 倍（ALU 占用 85% → 67%，tensor 26% → 47%）。剩下最大的一块是 merge：radix select 用 259 µs，DRAM 读取下界 66 µs。</p>
+<div class="tbl"><table>
+<thead><tr><th class="l">行 × 上下文</th><th>基线 µs</th><th>v4 µs</th><th>加速</th><th>score 周期</th></tr></thead>
+<tbody>
+<tr><td class="l">8192 × 131072</td><td>517.0</td><td>326.2</td><td>1.58×</td><td>854K → 497K</td></tr>
+<tr><td class="l">2048 × 262144</td><td>284.0</td><td>181.7</td><td>1.56×</td><td>467K → 276K</td></tr>
+<tr><td class="l">4096 × 262144</td><td>545.8</td><td>342.6</td><td>1.59×</td><td>—</td></tr>
+<tr><td class="l">8192 × 448000</td><td>1830.7</td><td>1170.3</td><td>1.56×</td><td>2.92M → 1.66M</td></tr>
+<tr><td class="l">2048 × 1000000</td><td>1069.4</td><td>688.4</td><td>1.55×</td><td>1.69M → 0.96M</td></tr>
+<tr><td class="l">9 × 131072（decode tile）</td><td>11.62</td><td>11.54</td><td>1.00×</td><td>—</td></tr>
+</tbody></table></div>
+<h3>剩余差距账本</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th class="l">项</th><th class="l">现状</th><th class="l">下一步</th></tr></thead>
+<tbody>
+<tr><td class="l">score FP4 MMA</td><td class="l">效率 0.27 → 0.47</td><td class="l">epilogue 仍占 ALU 67%</td></tr>
+<tr><td class="l">merge（radix select）</td><td class="l">wm_i133 已冻结（warp 级 select，n ≥ 2048 且 groups > 512 时启用）：8192 × 448000 merge 257.9 → 171.4 µs，总 1158.1 → 1081.4 µs（burst 1.071×，持续 1.049×）；2048 × 1M merge 161.9 → 99.8 µs；其余形状 ±0.7%；76/76 逐位一致。DRAM 下界 66 µs</td><td class="l">登记进 profile DB 并重测（写共享 DB，待批准）</td></tr>
+<tr><td class="l">定价（db8 实测）</td><td class="l">TP8 c141 indexer 41.97 → 30.11 GPU·s/1M（预期约减 13–14，实减 11.86）；CP-TP g1 c208 9.40 → 7.89（预期约减 2.5，实减 1.52）。差距来自形状组合：行数少的形状收益小；8192 行 DB 读数比冻结包慢 7–10%（1278 对 1170 µs）：同一个二进制、两种计时方法。包表是 5 ms burst（1965 MHz），DB 的 profiler 是 2 s 持续采集，整卡顶在约 1000 W 功耗上限，score kernel 降到约 1690 MHz（895 → 1035 µs），merge 不变；2048 行不降频，两边一致。用 DB 的方法在同一张卡上复测得 1262–1270 µs（DB 行 1278）。定价用 DB 的持续计时，包表的 burst 只做变体间 A/B</td><td class="l">见 <a href="#pf/db8">1b′</a></td></tr>
+</tbody></table></div>
+<p>正确性：19 个形状 × 2 种 variant，新旧各跑一遍共 76 次，top-k ID 全部与参考一致，recall 0.99665–1.0，与基线相同。</p>
+<div id="evo_idx"></div>
+<p class="src">来源：<code>m4-explore/x-indexer/prefill/FINAL.md</code>；冻结包 <code>x-indexer/prefill/frozen/stream_packed_epilogue/</code> 和 <code>frozen/stream_warp_merge/</code>（READY）；版本报告 <code>versions/wm_i133/REPORT.md</code>、<code>versions/db8-gap-probe/REPORT.md</code>；版本清单 <code>m4-explore/evolution/indexer/versions.csv</code>。</p>
+</div>
+
+<div class="sub" id="ker-moe">
+<p class="concl">访存受限部署的 MegaMoE 差距来自每个 k-block 的固定周期：每个专家约 85 行时，每 k-block 实际约 300 周期，MMA 只需约 192，tensor pipe 只有 65% 在工作。实测模型为 116 + 1260 / ring 级数；ring8 省 6–7% 周期，已冻结。第二轮没有胜出版本：瓶颈是 TMA 生产者的往返延迟和请求数，既不是 MMA 发射，也不是搬运字节。第三轮的 smem 账表明第 9 个 stage 放不下，单卡 MegaMoE prefill 在当前 smem 预算下已到结构上限，只剩 ring8 的 EP8 验证。</p>
+<p>拟合中的 1260 是 TMA → full → MMA → commit → empty 一圈的往返周期，被 ring 级数均摊；常数 116 原先归为 MMA warp 的发射时间，但第二轮消融把 UTCCP 或 MMA 发射砍掉一半都不改变每 k-block 周期，所以它并不是可以单独拿掉的发射开销。宿主按 smem 算出的级数是 7。DRAM、L2 和 smem 数据通路都没有饱和。</p>
+<figure>
+  <div class="fighead"><span class="q">每 k-block 周期随 ring 级数</span>
+    <div class="ctrls"><span class="lab">纵轴</span><div class="seg" data-for="f_ring" data-key="y"><button data-v="cyc">周期 / k-block</button><button data-v="rel">相对 7 级</button></div></div></div>
+  <div id="f_ring" class="chart" role="img" aria-label="MegaMoE 每 k-block 周期随 ring 级数"></div>
+  <figcaption>PP8 balanced（EP1，T8192）与 CP 代理 T1024（rank 0 的 48 个专家，以 EP1 运行）。PP8 的 7 级为无插桩基线；T1024 的 5–7 级都来自带计时插桩的消融，8 级来自 ring8 的 trace。虚线为模型，8 级时预测约 274，PP8 实测 277。</figcaption>
+</figure>
+<div class="tbl"><table>
+<thead><tr><th class="l">形状</th><th>基线 µs</th><th>ring8 µs</th><th>时间</th><th>NCU 周期</th><th>FLOP/周期占峰值</th></tr></thead>
+<tbody>
+<tr><td class="l">PP8 balanced（EP1，T8192）</td><td>5265.2</td><td>5202.6</td><td>−1.2%</td><td>6.133M → 5.762M（−6.1%）</td><td>60.6% → 64.6%</td></tr>
+<tr><td class="l">PP8 skew</td><td>5945.8</td><td>5873.4</td><td>−1.2%</td><td>8.090M → 7.677M（−5.1%）</td><td>46.0% → 48.5%</td></tr>
+<tr><td class="l">CP 代理 T1024</td><td>633.5</td><td>613.0</td><td>−3.2%</td><td>0.907M → 0.846M（−6.7%）</td><td>52.4% → 56.2%</td></tr>
+<tr><td class="l">CP 代理 T256</td><td>498.7</td><td>493.8</td><td>−1.0%</td><td>0.884M → 0.875M（−1.0%）</td><td>13.7% → 13.9%</td></tr>
+</tbody></table></div>
+<h3>剩余差距账本</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th class="l">项</th><th class="l">现状</th><th class="l">下一步</th></tr></thead>
+<tbody>
+<tr><td class="l">TMA 往返 1260 / 级数</td><td class="l">ring8（同一块 smem 多放一级：dispatch pull 分 4 块、L2 epilogue store block 32 → 16 行，腾出 29.7 KB）周期 −6–7%；CUPTI 只省 1–3%，因为工作更密后时钟更低（PP8 1.151 → 1.096 GHz）</td><td class="l">已冻结（sm_100a / sm_103a）；EP8 跨 NVLink 的 pull 需 8 卡计时与正确性检查</td></tr>
+<tr><td class="l">MMA warp 发射（第二轮）</td><td class="l">每 k-block 分段：UTCCP / MMA 发射 / commit 在 PP8 为 29 / 36 / 45 周期（T1024 为 29 / 73 / 42）。消融 noUTCCP（280 → 281）和 halfMMA（280 → 298）都没有降低每 k-block 周期</td><td class="l">发射不是瓶颈，合并 UTCCP 和 BLOCK_K = 256 都放弃</td></tr>
+<tr><td class="l">TMA 生产者往返（第二轮）</td><td class="l">TMA 两个 warp 主要在等 empty，MMA 约 30% 时间在等 full，NCU 的 TMA 请求接口约 60% 忙</td><td class="l">瓶颈所在；见下表，减少字节的三个变体都更慢</td></tr>
+<tr><td class="l">第 9 个 stage（第三轮）</td><td class="l">在当前 stage 深度下，瓶颈是 TMA 往返延迟和请求数，不是字节数；复用 dispatch 区 smem 凑第 9 个 stage 放不下（见下方 smem 账）</td><td class="l">优化线关闭</td></tr>
+<tr><td class="l">权重 L2 预取</td><td class="l">慢 8–17%（与 TMA 争用同一请求接口）</td><td class="l">已否决</td></tr>
+<tr><td class="l">折算到阶梯</td><td class="l">1000 W 上限下 CP-TP g1 c1024 约省 1.2 GPU·s/1M，PP8 约 0.6；时钟不变时相当于约 2.5–3，约为 13–16 kernel_gap 的五分之一</td><td class="l">—</td></tr>
+</tbody></table></div>
+<h3>第二轮：减少搬运字节的变体都更慢（没有胜出版本）</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th class="l">形状</th><th>st8（ring8）µs</th><th>vrow（token 只加载有效行）</th><th>vrowhint</th><th>hint（权重 EVICT_FIRST、token EVICT_LAST）</th></tr></thead>
+<tbody>
+<tr><td class="l">PP8</td><td>4915.6</td><td>5094.5（+3.6%）</td><td>5188.3（+5.5%）</td><td>+2.6%</td></tr>
+<tr><td class="l">PP8 skew</td><td>5660.4</td><td>5695.3（+0.6%）</td><td>6107.9（+8.0%）</td><td>+8.9%</td></tr>
+<tr><td class="l">T1024</td><td>597.9</td><td>637.5（+6.6%）</td><td>648.4（+8.3%）</td><td>+2.1%</td></tr>
+<tr><td class="l">T256</td><td>493.2</td><td>498.4（+1.0%）</td><td>501.2（+1.5%）</td><td>+0.5%</td></tr>
+</tbody></table></div>
+<p>三个变体都通过 check、哈希与 st8 逐位一致，但都更慢，放弃、不冻结。vrow 与 vrowhint 来自 job12（与 st8 交替各两轮，节点上只有这一个计时作业）；hint 来自 job11 的干净 A/B，对照 st8 为 PP8 5208.0、skew 5872.0、T1024 616.4、T256 493.8 µs，与 job12 不是同一时段，所以这一列只给相对值。机制（vrow 的 PP8 trace）：搬运字节减少后时钟从 1109 升到 1356 MHz，但循环受访存往返的绝对时间限制，CTA 跨度周期随之从 5.82M 涨到 6.92M；每个 k-block 还多了一条 token TMA 指令，墙钟也变慢。目前待 EP8 验证的版本只有 ring8。</p>
+<h3>第三轮：smem 账——第 9 个 stage 放不下，这条优化线关闭</h3>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th class="l">项（BM128、E384，PP8 / T1024 配置）</th><th>字节</th><th class="l">说明</th></tr></thead>
+<tbody>
+<tr><td class="l">一个 stage</td><td>25,616</td><td class="l">A 8192 + B 16384 + SF 1024 + barrier 16；FP4 权重配 FP8 token 走混合精度 UMMA，smem 里的 FP4 必须解包成 8 bit</td></tr>
+<tr><td class="l">st8 合计（8 stage 204,928 + 固定区 18,724）</td><td>223,652</td><td class="l">宿主分配上限 227,732，剩 4,080</td></tr>
+<tr><td class="l">可腾出：dispatch 发送缓冲</td><td>7,168</td><td class="l">只能在 GEMM 后段动态复用（dispatch 拉取持续到约 1084k 周期，约占 PP8 kernel 的 19%）</td></tr>
+<tr><td class="l">可腾出：expert_token_count</td><td>2,048</td><td class="l">只在 dispatch 计数时使用，同样只能动态复用</td></tr>
+<tr><td class="l">可腾出：收窄 store block（L1 32 → 16，L2 16 → 8）</td><td>4,096</td><td class="l">—</td></tr>
+<tr><td class="l"><b>全部加上剩余</b></td><td class="best">约 17.4 KB</td><td class="l">比一个 stage 少约 8 KB，放不下第 9 个完整 stage</td></tr>
+</tbody></table></div>
+<p>把 A、B 拆成两个 ring 单独加深也不划算：A 多一级（8.7 KB）放得下，但不加载 A 每 k-block 只省约 42 ns，而不加载 B（从 DRAM 流进的权重）省约 72 ns，关键在 B ring 的往返，只加深 A 的预期收益不到 2%；B 多一级要 16.9 KB，只有所有可压缩项压到底才勉强放得下，拆 ring 还会让 MMA 循环多一次 barrier 等待。<b>结论：在当前 smem 预算下，单卡 MegaMoE prefill 已到结构上限，这条优化线关闭；剩下只需对已冻结的 ring8 做 EP8 验证。</b></p>
+<p class="oldnote"><b>计时纪律</b>：同一节点上不要并行计时。同节点并行时，st8 的 PP8 读数为 13177 µs（无干扰时 5208.0 µs），这样的读数作废。</p>
+<div id="evo_moe"></div>
+<p class="src">来源：<code>m4-explore/x-megamoe/prefill/FINAL.md</code>；冻结包 <code>x-megamoe/prefill/frozen/megamoe_ring8/</code>；版本清单 <code>m4-explore/evolution/megamoe/versions.csv</code>。</p>
+</div>
+</section>
+
+<!-- ======================= 4 方法与假设 ======================= -->
+<section class="tab" id="tab-meth">
+<nav class="subtabs" data-tab="meth"><button data-sub="model">模型</button><button data-sub="report">技术报告对照</button><button data-sub="route">路由与不均衡</button><button data-sub="cal">定价口径</button><button data-sub="sus">Sustained</button><button data-sub="hist">历史口径</button></nav>
+
+<div class="sub" id="meth-model">
+<p class="concl">模型结构来自技术报告和研究配置；没有 checkpoint，所以词表、dense FFN 宽度、草稿结构和精度沿用研究配置，路由借用另一个模型的真实采集。</p>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th>项目</th><th class="l">设定</th><th class="l">来源 / 备注</th></tr></thead>
+<tbody>
+<tr><td>MoE</td><td class="l">384 个路由专家，top-4，另有 1 个共享专家；64 层 MoE</td><td class="l">研究配置 <code>model/config/minimax_m4.json</code></td></tr>
+<tr><td>hidden size</td><td class="l">7168</td><td class="l">同上</td></tr>
+<tr><td>Attention</td><td class="l">MSA2（共享 K/V 的稀疏 attention），压缩块 indexer</td><td class="l">model.work spec <code>model/work/attention/msa2.py</code></td></tr>
+<tr><td>投机解码</td><td class="l">DSpark k8，每请求 verify 9 行；各位置接受概率 0.811808，平均接受长度约 4.5</td><td class="l">报告图 27 的 AL ≈ 4.5（step2 FINAL）</td></tr>
+<tr><td>参数量</td><td class="l">总参数 2,746,642,876,928；每 token 激活 66,131,085,824（仅层内）/ 68,999,203,328（含 embedding 和 head）</td><td class="l">model.work 独立标签</td></tr>
+<tr><td>硬件</td><td class="l">B200 kernel 计时，B300 显存预算；宽 EP 假设 GB300 NVL72 单一 NVLink 域</td><td class="l">B300 kernel 实测待用户分支</td></tr>
+<tr><td>路由</td><td class="l">借用 DeepSeek-V4.1-Flash（DSpark k5，diverse_100）路由；uniform 只作对照</td><td class="l">见“路由与不均衡”</td></tr>
+<tr><td>负载</td><td class="l">完整 AgentX（062126）与 TraceLab v3.1；TraceLab 的吞吐 / TTFT 用 4 h 运行、trace <code>v31w300r10.csv</code>、2–4 h 窗口</td><td class="l">平均 prompt / 输出：AgentX 218,922 / 1,077，TraceLab 197,483 / 601。<code>v31w300r10.csv</code> = v31 的每次工具等待截到 300 s（与 AgentX 的 <code>tree_idle_cap_s</code> 300 一致），再把 10 份拷贝洗牌合并（87,230 个 session、9,941,100 轮，生成器 <code>v31_for_sim.py --max-tool-wait-ms 300000 --repeat 10 --seed 0</code>）；会话持有并发槽位的时间因此有上限，并发在整个运行里保持稳定</td></tr>
+<tr><td>model.work</td><td class="l">PP8 与 8 个 EP8 部署（TP8、DP8、owner g8、owner g4 各含 k0、k8）逐迭代比对，FLOPs 和字节比值都是 1.000000000；PD 和 EP64 未核对</td><td class="l"><code>wt-m4-work/logs/20261205_1_m4_work_verify/verify_ep8.txt</code></td></tr>
+</tbody></table></div>
+<p class="src">来源：<code>wt-m4-work/logs/20261205_0_m4_work/HANDOFF.md</code>。</p>
+</div>
+
+<div class="sub" id="meth-report">
+<p class="concl">技术报告 §3.3.1 的超节点部署就是我们的 owner 布局：DP attention 加 TP 切分的投影。差别在于报告把投影与通信融合了，我们的交换没有融合，所以报告的版本是 owner 的上限。</p>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th>场景</th><th class="l">技术报告的做法</th><th class="l">本研究的对应部署与差别</th></tr></thead>
+<tbody>
+<tr><td>超节点推理（§3.3.1）</td><td class="l">DP attention，同时用 TP 切 QK GEMM（按输出维）和 O GEMM（按输入维）；O GEMM 与之后的 reduce-scatter 融合，QK GEMM 融合 RMSNorm、RoPE、FP8 量化和 KV 写入，端到端延迟约 −8%。2 层前瞻 indexer 放在独立设备组上与主模型并行，延迟约 −10%，吞吐损失不到 2%。另有推测式 online softmax，MSA2 kernel 约快 10%。</td><td class="l"><b>owner = 报告 §3.3.1 的 DP attention + TP 投影。</b>我们的 owner g4 / g8 用同样的切分，但 reduce-scatter / all-gather 是独立的通信 kernel（1b 里的“通信”一类，owner g8 饱和点 36.5 GPU·s/1M），没有与 GEMM 融合，所以报告的融合版本是 owner 的上限。我们没有独立的 indexer 设备组。我们的 H16 候选也试过推测式 per-head softmax，推测失败时慢 12–35%，尚未采用。</td></tr>
+<tr><td>非超节点 decode（§3.3.3）</td><td class="l">AFD：attention 与 FFN 分成两个 GPU 池，用 micro-batch 流水连接。FFN 按 EP16 分组；shared expert 留在 attention rank 上，跨 micro-batch 合并成一个 GEMM；combine 用 INT8。选 EP16 的理由：EP8 的 FFN 权重读取时间是 EP16 的两倍；EP32 每个专家能有效利用的 token 数并不比 EP16 多（combine 先成为瓶颈），attention micro-batch 还得更小。</td><td class="l">我们还没有 AFD 部署；宽 EP（EP16/32/64）是 attention 与 MoE 共置。报告“EP32 不比 EP16 多出有效 token”与我们 db7 下 EP32 前沿不如 EP16 / EP64 方向一致，但成因不同（我们的主要成因是借来路由的不均衡）。</td></tr>
+<tr><td>小 batch decode（§3.3.5）</td><td class="l">Fast MegaEngine：TP8，每层两个 persistent kernel，TP 通信在 kernel 内用写入对端内存的带 epoch 标签的记录完成，68 层一步共 136 个 kernel，以两个 CUDA graph 回放。8 卡中 1 卡专跑 indexer，利用 2 层前瞻提前算出下一层的 block 选择，其余 7 卡分担 128 个 query head。</td><td class="l">我们的 TP8 用普通 kernel 链；indexer 被 8 个 rank 重复计算，这是 TP8 prefill indexer 为 ideal 约 9 倍的原因之一。按行切分（rows）已实测：TP8 AgentX TTFT 1 s 点 +13.1%（见 1a）；专用 indexer rank 只做了评估。</td></tr>
+<tr><td>训练（§3.2）</td><td class="l">interleaved combined-1F1B 流水并行，加 EP 和 CP；UltraEP 按每个 micro-batch、每层的实际门控负载复制热点专家并重路由 token。</td><td class="l">本研究只做推理。我们的推理部署没有 EPLB 或热点复制，借来路由的不均衡全部计入宽 EP 的成本。</td></tr>
+<tr><td>功耗墙（§3.3.4）</td><td class="l">持续 prefill 先碰到功耗上限；QKV/O 投影从第一层起就降频，并把降低的频率状态传给后面的 MSA2 和 MoE kernel。报告因此按整段流水、ABBA 交替来评估 kernel。</td><td class="l">与我们的 sustained 测量一致：1000 W 上限下大 GEMM 的时钟只有 1.1–1.3 GHz，kernel 本身达到每周期峰值的 93–95%。我们还没有建模跨 kernel 的频率耦合。</td></tr>
+</tbody></table></div>
+<p class="src">来源：MiniMax-M4 技术报告 <code>wt-minimax-m4/tmp/m4.pdf</code> §3.2、§3.3.1、§3.3.3、§3.3.4、§3.3.5；owner 通信量见 1b。</p>
+</div>
+
+<div class="sub" id="meth-route">
+<p class="concl">M4 没有路由采集，研究借用 DeepSeek-V4.1-Flash 的真实路由。热点专家使大 batch 的 MegaMoE 明显慢于 uniform，宽 EP 上尤其严重；这部分不均衡来自借来的分布（无 EPLB、专家连续放置），不是 M4 的实测路由，所以宽 EP 的结果应看作偏悲观的一端。</p>
+<p>DeepSeek-V4.1-Flash 同样有 384 个路由专家和 1 个共享专家，也用 MegaMoE kernel；选它的 DSpark k5 采集是因为其中包含 verify 位置的路由。来源采集共 135,144 个 token、40 层、top-6；M4 第 j 层对应来源第 ⌊40j/64⌋ 层，专家编号一一对应，top-6 的选中份额保留用于 top-4。</p>
+<p class="src">来源：<code>wt-m4-routing/tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json.provenance.json</code>；采集 <code>deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106</code>（vLLM TP4 EP4，并发 64，B200）。</p>
+<figure>
+  <div class="fighead"><span class="q">MegaMoE 单次调用时间随每 rank token 数（ms，log）</span>
+    <div class="ctrls"><span class="lab">EP</span><div class="seg" data-for="f_mm" data-key="ep"><button data-v="ep1">EP1（PP8 / ideal）</button><button data-v="ep8">EP8（单节点）</button></div>
+    <span class="lab">纵轴</span><div class="seg" data-for="f_mm" data-key="y"><button data-v="ms">ms</button><button data-v="ratio">相对 uniform</button></div></div></div>
+  <div id="f_mm" class="chart" role="img" aria-label="MegaMoE 单次时间，三种路由"></div>
+  <figcaption>B200 实测行，h 7168，384 专家，top-4，mxfp8 激活 / mxfp4 权重。每 rank 8192 token 时，借用比 uniform 慢约 9%（EP1）和 24%（EP8）；强制均衡与 uniform 基本重合，说明差距来自不均衡本身。每 rank 几百个 token 以下借用反而更快，因为被触达的不同专家更少。</figcaption>
+</figure>
+<figure>
+  <div class="fighead"><span class="q">最忙 / 平均（EP8：rank 行数；EP1：专家行数）</span>
+    <div class="ctrls"><span class="lab">EP</span><div class="seg" data-for="f_rr" data-key="ep"><button data-v="8">EP8 rank</button><button data-v="1">EP1 专家</button></div></div></div>
+  <div id="f_rr" class="chart" role="img" aria-label="最忙与平均之比"></div>
+  <figcaption>EP8 上 uniform 随 batch 变大趋近 1.0，借用路由在 1,000 行以上升到 1.2–1.4；EP1 上借用路由的最热专家一直约为平均的 30 倍。来源：<code>wt-m4-routing/logs/20261205_0_m4_borrowed_routing/rank_ratio.csv</code>、<code>fill/*/db/mega_moe.db</code>。</figcaption>
+</figure>
+<h3>Analyzer 的不均衡指标</h3>
+<p>Analyzer 把 MegaMoE 时间拆成强制均衡参考（同样行数平均分配时的时间）和路由不均衡（观测 − 参考），基准同时包含跨 rank 不均衡和 rank 内专家倾斜。下表是 600 s 演示窗口（batch-locked，GPU·s）：DP8 · EP8 上路由不均衡占 MegaMoE 的 19.8%，uniform 对照只有 0.3%。</p>
+<div class="tbl" id="t_imb"></div>
+<div class="tbl" id="t_imb1"></div>
+<p class="src">来源：<code>wt-m4-imbalance/logs/20261205_0_m4_imbalance/demo/</code>。</p>
+<h3>db7 归因：宽 EP 的两处大变化都来自借来路由的不均衡</h3>
+<p>在同一坐标点逐 kernel、逐位置比较 ad-hoc（uniform）与 db5（借用）的 GPU 时间：除 mega_moe 外，所有 kernel 在同 shape 下的价格比都是 1.000。</p>
+<p><b>宽 EP decode。</b>AgentX DP attention（DP=EP）EP64（DP=64）k8 c1536：两边 batch 完全相同（每步约 1495 个 decode 请求，最忙 rank 226 token），每步 mega_moe 关键路径从 9.55 ms 涨到 27.43 ms，其余位置都是 24.61 ms，整步 34.17 → 52.04 ms。+17.87 ms 中路由不均衡占 +18.36 ms（每层 0.287 ms × 64 层），MoE 均衡价格反而便宜 0.49 ms。借来的分布在专家连续放置下，最忙 rank 的负载是平均的 5.6 倍（各层 2.1–9.9 倍）。c1536 的每用户速度因此跌到 100 以下，≥100 的最好点退到 c1024。</p>
+<div class="tbl"><table>
+<thead><tr><th class="l">scale DP attention（DP=EP）EP64 k8，每用户 ≥100 tok/s 的最好点</th><th>AgentX</th><th>TraceLab v3.1</th></tr></thead>
+<tbody>
+<tr><td class="l">ad-hoc（uniform）</td><td>c1536 · 3066（326 GPU·s/1M 输出）</td><td>c1536 · 3135（319）</td></tr>
+<tr><td class="l">db5（借用）</td><td>c1024 · 1784（560）</td><td>c768 · 1586（631）</td></tr>
+<tr><td class="l">db7（借用）</td><td>c1024 · 1859（538）</td><td>c1024 · 1872（534）</td></tr>
+</tbody></table></div>
+<p><b>宽 EP prefill。</b>TraceLab v3.1 DP attention（DP=EP）EP16（DP=16）c1920：TTFT p50 / p90 / p99 从 387 / 2367 / 12719 ms 变成 989 / 11343 / 20496 ms。每次迭代平均 151.9 → 234.9 ms（+83 ms）：路由不均衡 +45.2 ms（54%），MoE 均衡价格 +0.9 ms（1%），batch 变大 +36.9 ms（44%）；batch 变大本身是排队的结果。</p>
+<p class="src">来源：<code>wt-m4-pricing/logs/20261205_0_m4_pricing/RESULT_db7.md</code>“两处 db5 大变化的原因拆解”；逐位置数据 <code>attribution/{decode_agentx_dp8_ep64_k8_c1536,prefill_v31_dp8_ep16_c1920}_*.csv</code>、<code>*_summary.json</code>。</p>
+</div>
+
+<div class="sub" id="meth-cal">
+<p class="concl">同一批坐标点在 ad-hoc、db5、db7 三种定价下各跑了一遍：ad-hoc → db5 只有宽 EP 两处大变化，都来自借来路由；db5 → db7 让所有 lane 小幅变好（GPU·s 比值 0.96–0.99）；db8 已用于 prefill 效率阶梯。</p>
+<div class="tbl"><table class="wraptbl">
+<thead><tr><th>口径</th><th class="l">定价</th><th class="l">路由</th><th class="l">状态</th></tr></thead>
+<tbody>
+<tr><td>ad-hoc</td><td class="l">各 lane 自写定价脚本（例如 EP64 曲线桥只返回时间，FLOPs 和字节为零）</td><td class="l">uniform</td><td class="l">已弃用，只在下表作对照</td></tr>
+<tr><td>db5</td><td class="l">只走模拟器 profile DB + cache，网格外 off_grid 外推</td><td class="l">借用 DSV4.1-Flash</td><td class="l">已被 db7 取代</td></tr>
+<tr><td><b>db7</b></td><td class="l">db5 + 四份新 kernel 行（H128 prefill crossrow、H16 umma、decode release、indexer persistent_tiles），runtime 带 indexer round 2；db7_attnbest 再加 H128 softmax 行</td><td class="l">借用</td><td class="l"><span class="st new">decode / 宽 EP 口径</span>；db7_attnbest 为 prefill 对比列</td></tr>
+<tr><td><b>db8</b></td><td class="l">db7_attnbest + indexer v4 packed-epilogue prefill 行 + FA4 ring H128 行（Slurm 26995）</td><td class="l">借用</td><td class="l"><span class="st new">prefill 效率阶梯口径</span>（40/40 点，见 <a href="#pf/db8">1b′</a>）</td></tr>
+</tbody></table></div>
+<p>完整性检查：db7 上 8 个 lane、131 个 config 的 export-missing 为 0；step1 的 3067 个 run、step2 的 423 个 run 目录、scale 的 417 个 run 都没有 MissingEntry。统一定价在网格点上与实测逐位一致（7 个 slot、4 个网格点全部 0.0% 偏差）；网格外由 cache 外推，上限提到 16384 后 12000 行回到网格内，外推 7.186 ms 与网格值 7.176 ms 相差 0.13%。step1 ledger 有一处分类变化：融合 indexer 的 kind 现在归入 index logits。</p>
+<div class="tbl compact"><table>
+<thead><tr><th class="l">lane（各点中位数）</th><th>点数</th><th>TTFT p50/p90/p99 ms：ad-hoc</th><th>db5</th><th>db7</th><th>tok/s/GPU：ad-hoc / db5 / db7</th><th>GPU·s/1M：ad-hoc / db5 / db7</th><th>db7 ÷ db5</th></tr></thead>
+<tbody>
+<tr><td class="l">step1 prefill（总 token）</td><td>36</td><td>5776/7111/20138</td><td>5870/8703/24498</td><td>5817/7816/20600</td><td>6273 / 6193 / 6236</td><td>159.4 / 161.4 / 160.4</td><td>0.991</td></tr>
+<tr><td class="l">step1 ideal（总 token）</td><td>4</td><td>439/5585/11654</td><td>413/3546/11322</td><td>358/1522/9144</td><td>91638 / 92092 / 92850</td><td>11.1 / 11.0 / 10.9</td><td>0.991</td></tr>
+<tr><td class="l">step2 decode knee（输出）</td><td>4</td><td>143/3326/10729</td><td>140/3209/10291</td><td>138/3183/10098</td><td>855 / 885 / 898</td><td>1174.5 / 1135.2 / 1119.0</td><td>0.987</td></tr>
+<tr><td class="l">scale decode best≥100（输出）</td><td>19</td><td>76/77/80</td><td>93/94/113</td><td>90/90/109</td><td>1999 / 1533 / 1580</td><td>500.2 / 652.3 / 632.7</td><td>0.959</td></tr>
+<tr><td class="l">scale prefill（总 token）</td><td>34</td><td>369/1007/4012</td><td>647/2063/11481</td><td>600/1928/9543</td><td>4549 / 4175 / 4203</td><td>223.6 / 240.7 / 239.2</td><td>0.997</td></tr>
+</tbody></table></div>
+<p>这张表的吞吐按整个 3 h run 计：prefill 类 lane 用总 token（prefill 加输出），decode 类 lane 只用输出 token；TTFT 只统计首 token 落在 [1 h, 3 h) 的请求。step1 的吞吐含输出 token，与 1 Prefill 按 prefill token 计的口径不同。</p>
+<div class="ctrls"><span class="lab">lane</span><div class="seg" data-for="t_h3" data-key="lane"><button data-v="step1">step1</button><button data-v="step1_ideal">step1 ideal</button><button data-v="step2">step2</button><button data-v="scale_decode">scale decode</button><button data-v="scale_prefill">scale prefill</button></div></div>
+<div class="tbl compact" id="t_h3"></div>
+<p class="src">来源：<code>wt-m4-pricing/logs/20261205_0_m4_pricing/RESULT_db7.md</code>、<code>headline_3col.csv</code>（97 个点）、<code>validation.csv</code>。</p>
+</div>
+
+<div class="sub" id="meth-sus">
+<p class="concl">R4a 用的 sustained 速率原来偏低，PR #154（已合并 5fcb8faf）改了测法：fp8 从 2526 TF 升到 2778 TF。B200 大 GEMM 只有约 2.6 PF 是时钟造成的，kernel 本身达到每周期峰值的 93–95%。</p>
+<p>旧做法只把每种精度里突发最快的那一行 GEMM 拿去背靠背回放；这类约 100 µs 的短 kernel 靠 L2 flush 间隙保持约 1.7 GHz，背靠背时保持不住：fp8 的 3.52 PF 行持续只有 2.68 PF，而更大的 8192×16384×5120 行能持续 2.78 PF。PR #154 对每种精度、每个 backend 测三行（最快的行、≥1 ms 中最快的行、FLOP 最多的行），取 sustained 最高的一个；copy 对 ≥1 GiB 的行用同样规则。</p>
+<div class="tbl"><table>
+<thead><tr><th>精度</th><th>旧值</th><th>新值</th><th class="l">胜出的行</th></tr></thead>
+<tbody>
+<tr><td>fp8_e4m3</td><td>2526 TF</td><td class="best">2778 TF</td><td class="l">flashinfer_fp8_tensor 8192×16384×5120</td></tr>
+<tr><td>mxfp8_e4m3</td><td>—</td><td class="best">2495 TF</td><td class="l">deepgemm_mxfp8 20480×5120×15360</td></tr>
+<tr><td>bf16</td><td>1403 TF</td><td class="best">1440 TF</td><td class="l">torch_linear 9216×4096×20480</td></tr>
+<tr><td>nvfp4_e2m1</td><td>5395 TF</td><td class="best">5186 TF</td><td class="l">flashinfer_cutedsl 4608×4096×12288（同一形状）</td></tr>
+<tr><td>copy</td><td>6943 GB/s</td><td class="best">6986 GB/s</td><td class="l">triton 40 GiB copy</td></tr>
+</tbody></table></div>
+<p>Analyzer 按精度类取速率。mxfp8 与 fp8 同属 fp8 类，取该类最大值 2778，所以 MegaMoE（MXFP8 × MXFP4）实际按 2778 计价，2495 没有单独生效。换用新值后各点 R4a 只变动 −0.1 到 −0.5 GPU·s/1M。</p>
+<p>为什么规格 4.5 PF 而大 FP8 GEMM 只有约 2.6 PF？1000 W 上限下大 GEMM 的 SM 时钟只能到 1.1–1.3 GHz；操作数常驻的纯 MMA microbench 能到 1575 MHz，而 4.5 PF 对应 1856 MHz。按周期看，deepgemm 大形状达到每周期峰值的 93–95%。周期数基本不随频率变化，换到功耗余量不同的 GPU 上仍然适用，所以 kernel 一节以周期为主。</p>
+<div class="tbl"><table>
+<thead><tr><th class="l">GEMM（sustained，最后 1 s）</th><th>PF/s</th><th>时钟 MHz</th><th>FLOP/周期</th><th>占每周期峰值</th><th>差距中时钟占比</th></tr></thead>
+<tbody>
+<tr><td class="l">deepgemm 65536×24576×4096</td><td>2.562</td><td>1108</td><td>2.312 M</td><td>95.3%</td><td>92%</td></tr>
+<tr><td class="l">deepgemm 24576×24576×4096</td><td>2.580</td><td>1148</td><td>2.247 M</td><td>92.6%</td><td>86%</td></tr>
+<tr><td class="l">fp8_tensor 2048×16384×5120</td><td>2.681</td><td>1292</td><td>2.076 M</td><td>85.6%</td><td>70%</td></tr>
+<tr><td class="l">fp8_tensor 8192×16384×6144</td><td>2.764</td><td>1223</td><td>2.261 M</td><td>93.2%</td><td>86%</td></tr>
+<tr><td class="l">nvfp4 cutedsl 4608×4096×12288（规格 9 PF）</td><td>5.310</td><td>1417</td><td>3.748 M</td><td>77.3%（FP4 峰值 4.85 M）</td><td>51%</td></tr>
+</tbody></table></div>
+<p class="src">来源：<code>wt-sustained-select</code> 提交 04607cb3（PR #154）与 <code>doc/components/optimal_analyze.md</code>“R4a — Sustained limit”；<code>m4-explore/x-fa4/sustained_check/GEMM.md</code>、<code>RESULT.md</code>；mxfp8 按 fp8 类计价见 <code>optimality_prefill/IDEAL.md</code>。阶梯各级的定义见 <a href="#pf/lad">1c</a>。</p>
+</div>
+
+<div class="sub" id="meth-hist">
+<p class="concl">这里收着已被取代的旧口径结果，只作量级参考；正文不再引用。</p>
+<details class="hist">
+<summary>历史口径（uniform 路由 + 自写定价 / db5），点击展开</summary>
+<h3>借用路由对 4 个研究点的影响（旧定价）</h3>
+<p>用冻结的研究二进制在 4 个点上把 uniform 行换成借用行重跑，其余定价不变。decode 两个点变快（每步激活的不同专家更少），prefill 两个点变慢（大 batch 下最忙 rank 拖住整步）。</p>
+<div class="tbl" id="t_impact"></div>
+<p class="src">来源：<code>wt-m4-routing/logs/20261205_0_m4_borrowed_routing/impact_decode.csv</code>、<code>impact_prefill.csv</code>。</p>
+<h3>decode 对 ideal（db5，ideal lane 逐块对照）</h3>
+<p>AgentX、k8 的成本拐点上，实际成本是 ideal 的 1.55–2.13 倍（单位 GPU·s / 1M output token）。这组数是 db5 定价，不是 Analyzer 阶梯；db7 的 2b / 2c 取代它。</p>
+<div class="tbl"><table>
+<thead><tr><th class="l">布局（每用户 tok/s）</th><th>总计 实际 / ideal</th><th>MoE</th><th>dense GEMM</th><th>attention</th><th>indexer</th><th>draft</th><th>通信</th></tr></thead>
+<tbody>
+<tr><td class="l">TP8（153.9）</td><td>5431 / 2552（2.13×）</td><td>3438 / 2140</td><td>378 / 177</td><td>226 / 47</td><td>631 / 79</td><td>294 / 80</td><td>259 / 0</td></tr>
+<tr><td class="l">owner g4（93.1）</td><td>1503 / 940（1.60×）</td><td>1004 / 761</td><td>112 / 58</td><td>53 / 28</td><td>88 / 39</td><td>77 / 44</td><td>97 / 0</td></tr>
+<tr><td class="l">owner g8（93.1）</td><td>1380 / 890（1.55×）</td><td>906 / 716</td><td>95 / 55</td><td>50 / 28</td><td>83 / 37</td><td>88 / 44</td><td>116 / 0</td></tr>
+</tbody></table></div>
+<p class="src">来源：<code>wt-m4-pricing/logs/20261204_method/ideal/blocks.csv</code>（×1000），<code>optimality_prefill/IDEAL.md</code> 表 D。</p>
+<h3>v1 的理想参考与 EP64 阶梯（uniform + 自写定价）</h3>
+<p>AgentX k8 owner g8 拐点（88.9 tok/s/user）：实际 1.446 GPU·ms/输出 token，同批理想 1.051。EP64 owner g8 在 100 tok/s/user 处 0.4427 对理想 0.2270。prefill：AgentX DP8 饱和 75.5 GPU·s/百万执行 token，理想 63.1；TraceLab PP8 93.2，理想 62.4。</p>
+<div class="ctrls"><span class="lab">策略</span><div class="seg" data-for="t_rungs" data-key="pol"><button data-v="unlocked">batch-unlocked</button><button data-v="locked">batch-locked</button></div></div>
+<div class="tbl" id="t_rungs"></div>
+<p class="src">来源：<code>wt-m4-method/logs/20261204_method/ideal/FINAL.md</code>、<code>ideal64/FINAL.md</code>、<code>optimality/rungs.csv</code>。</p>
+</details>
+</div>
+</section>
+
+<!-- ======================= 5 进行中 ======================= -->
+<section class="tab" id="tab-todo">
+<p class="concl">截至 __UPDATED__：sustained 修正已合并；db8（indexer v4 + ring attention）已重跑 40 个 prefill 点并成为 prefill 主表；单卡 MegaMoE prefill 优化线已关闭；PP ×（DP + EP）混合部署换成调度 v6 并并入 1a / 1b：PP2×DP4 在 1 s 点和饱和点都高于同库 PP8（每卡 req/s 2.457 对 2.058、3.247 对 2.608），Analyzer 的 R0 – R6 和 kernel breakdown 也已补上；TraceLab v3.1 换用工具等待截到 300 s 的 trace，并补上了 Analyzer（R0 – R6、kernel breakdown）。</p>
+<div class="todo">
+  <div><b><span class="st new">已完成</span>PR #154（sustained 修正）</b>合并提交 5fcb8faf。新 sustained 值已用于本页的 R4a。</div>
+  <div><b><span class="st new">已完成</span>db8：indexer v4 + ring attention</b>40/40 点重跑完成，成为 prefill 效率阶梯的主表（db7_attnbest 作对比列）。indexer 在 TP8 c141 降 28%，attention ring 在 DB 里测不出收益。8192 行 DB 读数比冻结包慢 7–10% 已查明：DB 是持续计时，score kernel 在功耗上限下降频，不是 kernel 差异（见 indexer kernel 一节）。</div>
+  <div><b><span class="st run">待决定</span>TP8 indexer 去重复</b>rows（按行切分）已实现并重跑：AgentX TTFT 1 s 点 +13.1%、饱和 +8.2%（见 <a href="#pf/idx">1e</a>）；专用 indexer rank 只做了评估（乐观约 −21 GPU·s/1M，模拟器支持约 3–4 天）。默认值待你决定。</div>
+  <div><b><span class="st new">已完成</span>PP ×（DP + EP）混合部署（调度 v6）</b>req/s、TTFT 和 Analyzer（R0 – R6、kernel breakdown）都已并入 <a href="#pf/cmp">1a</a> 与 <a href="#pf/bd">1b</a>。有 Analyzer 的点：PP2×DP4 基础版（饱和）、PP2×DP4 与 PP4×DP2 的 v6（1 s 点和饱和点）；同库 PP8 与基础版只有 req/s 与 TTFT。</div>
+
+  <div><b><span class="st new">已关闭</span>MegaMoE 单卡优化</b>ring8 已冻结（周期 −6–7%），EP8 跨 NVLink 的 pull 需 8 卡验证；第二轮没有胜出版本（vrow、vrowhint、hint 都更慢），瓶颈是 TMA 往返延迟和请求数；第三轮 smem 账表明第 9 个 stage 放不下，单卡优化线关闭，只剩 ring8 的 EP8 验证。</div>
+  <div><b><span class="st run">测量中</span>kernel 版本演化</b>H128 prefill、H16 prefill、decode（H128 / H16）已完成；indexer 和 MegaMoE 还在测。</div>
+  <div><b><span class="st run">未冻结</span>decode 大 batch tailpipe</b>B34 47.90 → 46.55 µs、B99 106.62 → 105.67 µs，待全套资格测试和 SM103a 编译。</div>
+  <div><b><span class="st run">待重跑</span>PP8 按类别的 R6</b>需要带 pp.rs 修复的 runtime。</div>
+  <div><b><span class="st run">待定</span>H16 推测式 softmax</b>主点 −11.2%，推测失败时 +12–35%，冻结未采用。</div>
+</div>
+<h3>需要你决定的问题</h3>
+<ol>
+  <li><b>H16 推测式 softmax 要不要采用？</b>正常输入快 10–14%，推测失败（每个 tile 都要重缩放）时慢 12–35%。</li>
+  <li><b>TP8 indexer 默认用 rows 吗？</b>rows 已实测：AgentX TTFT 1 s 点每卡请求率 +13.1%，不需要新 kernel；专用 indexer rank 与技术报告一致，乐观约 −21 GPU·s/1M，但需要 19-head kernel，模拟器支持约 3–4 天。</li>
+  <li><b>Ergo 的共享专家下限变了，M4 要不要跟着改？</b>这会影响 MegaMoE 里共享专家部分的定价和 R5 回填范围。</li>
+  <li><b>宽 EP 的多对端 NVLink 开销要不要建模？</b>目前 EP16/32/64 没有计入，宽 EP 的 ESTIMATED 数字在这一项上偏乐观。</li>
+  <li><b>diverse_100 的路由偏斜能代表 AgentX 吗？</b>借用路由来自 diverse_100（enwik9）采集，AgentX 是代码代理负载，专家热点可能不同。</li>
+</ol>
+</section>
+
+<footer>
+<p><b>数据与更新方式。</b>页面源文件在 <code>/raid/kanzhu/ServingStudio/wt-m4-pricing/artifact/m4_study/</code>：运行 <code>python3 extract_v2.py &amp;&amp; python3 add_hybrid.py &amp;&amp; python3 build3.py</code> 重新抽取数据并生成 <code>index.html</code>；正文在 <code>v3/body.html</code>，图表代码在 <code>v3/app.js</code>。各 tab 的数据来源写在每段图表下方。</p>
+</footer>

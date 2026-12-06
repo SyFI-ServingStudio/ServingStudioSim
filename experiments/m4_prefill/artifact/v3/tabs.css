@@ -1,0 +1,26 @@
+/* v3: tabs, sub-tabs, conclusion lead, heatmap, drill-down panel */
+nav.tabs { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; gap: 2px; background: var(--bg); border-bottom: 2px solid var(--rule); margin: 1.6em 0 0; padding-top: 6px; }
+nav.tabs button { font: 600 0.95rem/1 var(--sans); color: var(--muted); background: transparent; border: 0; border-bottom: 3px solid transparent; margin-bottom: -2px; padding: 12px 16px; cursor: pointer; }
+nav.tabs button[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+nav.tabs button:hover { color: var(--fg); }
+nav.subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 1.2em 0 0.4em; }
+nav.subtabs button { font: 500 0.86rem/1 var(--sans); color: var(--muted); background: var(--surface); border: 1px solid var(--rule); border-radius: 999px; padding: 8px 14px; cursor: pointer; }
+nav.subtabs button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+section.tab { padding-top: 0.6em; }
+.concl { font-size: 1.06rem; font-weight: 500; border-left: 4px solid var(--accent); padding: 6px 0 6px 14px; margin: 1.2em 0; }
+.keybox ol li a { font-size: 0.86rem; margin-left: 6px; white-space: nowrap; }
+.chart.tall { height: 560px; }
+table.heat td.hc { cursor: pointer; font-weight: 600; text-align: center; }
+table.heat td.hc:hover { outline: 2px solid var(--fg); outline-offset: -2px; }
+table.heat td.na { color: var(--muted); text-align: center; }
+table.heat th { text-align: center; white-space: normal; min-width: 4.6rem; }
+table.heat th .sub { font-weight: 400; font-size: 0.72rem; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
+.detail { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 10px 16px; margin: 1em 0; overflow-x: auto; }
+.detail h4 { margin: 0.3em 0; }
+.detail .kv { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 0.88rem; }
+details.hist { border-left: 4px solid var(--warn); padding-left: 16px; }
+details.hist summary { cursor: pointer; font-weight: 600; color: var(--warn); padding: 8px 0; }
+.tbl.compact table, .detail table { font-size: 0.78rem; }
+.tbl.compact th, .tbl.compact td { padding: 6px 7px; }
+.tbl.compact th { white-space: normal; }
