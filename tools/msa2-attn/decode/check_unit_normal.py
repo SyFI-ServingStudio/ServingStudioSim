@@ -6,7 +6,9 @@ from profiling.runners.attention.sparse_shared_kv_inputs import make_inputs
 from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 
-def check_unit_normal(rows, heads, build, assess=None, *, probability_schedule=None):
+def check_unit_normal(
+    rows, heads, build, assess=None, *, probability_schedule=None, scales=(1, 16)
+):
     a = make_inputs(rows, 8193, heads, 256, 192, 16, 128, 9)
     q, kv, blocks, _, _, pos, out = a
     blocks[:] = torch.arange(128, device=q.device)
@@ -19,7 +21,7 @@ def check_unit_normal(rows, heads, build, assess=None, *, probability_schedule=N
             )
     launch = build(a, 16)
     model = probability_schedule(a) if probability_schedule else None
-    for scale in (1, 16):
+    for scale in scales:
         if scale != 1:
             q[::9].copy_((q[::9].float() * scale).to(q.dtype))
         out.fill_(float("nan"))

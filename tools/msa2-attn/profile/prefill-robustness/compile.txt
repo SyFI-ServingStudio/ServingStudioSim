@@ -1,0 +1,6 @@
+SM100 H16 perpage=True: 145008 cubin bytes, 114796 B shared memory, 64 TMEM columns
+SM103 H16 perpage=True: 145048 cubin bytes, 114796 B shared memory, 64 TMEM columns
+sm_100a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.8.0
+sm_103a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.8.0
+sm_100a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.9.0
+sm_103a production CuTe compile passed: long, budget-filling chunk, short, odd width and H16; CuTe 4.9.0

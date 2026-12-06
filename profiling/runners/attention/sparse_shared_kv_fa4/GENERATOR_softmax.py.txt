@@ -1,0 +1,260 @@
+"""Route D variant generator: text transforms of the frozen crossrow template (routes/a_crossrow/frozen/msa2_fa4_crossrow).
+
+make(name, **opts) copies the frozen package to variants/<name> and rewrites cross.ptx.in.
+Options
+  tw     : 'all' | comma list of wait labels -> mbarrier.try_wait instead of a test_wait spin
+  emu    : number of the 32 exp pairs per thread done by the FMA/ALU exp2 emulation (base 16)
+  stamp  : add per-tile clock64 stamps (softmax/correction/MMA), extra launcher buffer launch.stamps
+"""
+import re,shutil,sys
+from pathlib import Path
+HERE=Path(__file__).parent
+SRC=HERE.parent/'a_crossrow/frozen/msa2_fa4_crossrow'
+V=HERE/'variants'
+
+WAITS=re.compile(r'(W_[A-Z0-9]+): mbarrier\.test_wait\.parity\.shared::cta\.b64 ok,\[br\],phase; @!ok bra \1;')
+def try_wait(s,which):
+    labels=set(WAITS.findall(s)) if which=='all' else set(which.split(','))
+    def rep(m):
+        if m[1] not in labels:return m[0]
+        return f'{m[1]}: mbarrier.try_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra {m[1]};'
+    n=len(WAITS.findall(s));s=WAITS.sub(rep,s);return s,labels,n
+
+# ---- exp block regeneration -------------------------------------------------------------
+EXP_START='mov.b64 packed1,{x0,x1}; fma.rn.f32x2 packed2,packed1,eScale,eBias;'
+EXP_END='mov.b32 pk15,{pair0,pair1};\n'
+def emu_pair(a,b,out):
+    return (f'mov.b64 packed1,{{x{a},x{b}}}; fma.rn.f32x2 packed2,packed1,eScale,eBias; mov.b64 {{x{a},x{b}}},packed2;\n'
+            f'max.f32 aLo,x{a},0f4b000000; max.f32 aHi,x{b},0f4b000000; prmt.b32 enc,aLo,aHi,0x5410;\n'
+            f'add.u32 enc2,enc,0x02000200;\nfma.rn.f16x2 enc,enc,hcoef1,enc2;\ncvt.rn.satfinite.e4m3x2.f16x2 {out},enc;\n')
+def mufu_pair(a,b,out):
+    return (f'mov.b64 packed1,{{x{a},x{b}}}; fma.rn.f32x2 packed2,packed1,cpair1,packed0; mov.b64 {{x{a},x{b}}},packed2; ex2.approx.ftz.f32 x{a},x{a}; ex2.approx.ftz.f32 x{b},x{b};\n'
+            f'cvt.rn.satfinite.e4m3x2.f32 {out},x{b},x{a};\n')
+def emu_set(e):
+    """Which of the 32 pairs use emulation; spread evenly (base: even pairs)."""
+    if e==16:return {2*k for k in range(16)}
+    return {int(i*32/e) for i in range(e)} if e else set()
+def exp_block(e):
+    E=emu_set(e);assert len(E)==e
+    out=[]
+    for k in range(16):
+        for j,reg in ((0,'pair0'),(1,'pair1')):
+            p=2*k+j;a,b=2*p,2*p+1
+            out.append((emu_pair if p in E else mufu_pair)(a,b,reg))
+        out.append(f'mov.b32 pk{k},{{pair0,pair1}};\n')
+    return ''.join(out)
+def set_emu(s,e):
+    i=s.index(EXP_START);j=s.index(EXP_END,i)+len(EXP_END)
+    old=s[i:j]
+    assert exp_block(16).replace('\n','')==old.replace('\n',''), 'base exp block mismatch'
+    return s[:i]+exp_block(e)+s[j:]
+
+# ---- per-tile clock64 stamps --------------------------------------------------------------
+NT=64;T0=16;SLOTS=8   # tiles [T0,T0+NT) of each CTA's continuous tile counter; 8 u64 slots
+def stamp(s):
+    s=s.replace('.reg .pred cpred,','.reg .pred spp,cpred,',1)
+    s=s.replace('.reg .b64 packed<8>,','.reg .b64 stp,clk,sta,packed<8>,',1)
+    a='mov.u32 tid,%tid.x; mov.u32 bi,%ctaid.x;  shr.u32 warp,tid,5; and.b32 lane,tid,31; and.b32 head,tid,127;'
+    assert a in s
+    s=s.replace(a,a+f' mov.u64 stp,$8; mad.lo.u32 xx,bi,16,warp; mul.wide.u32 clk,xx,{NT*SLOTS*8}; add.u64 stp,stp,clk;',1)
+    def st(cnt,slot,extra='lane,0'):
+        # store clock64 for tile counter register cnt (only lane 0 / leader of the role)
+        return (f' mov.u64 clk,%clock64; sub.u32 xx,{cnt},{T0}; setp.lt.u32 spp,xx,{NT}; setp.eq.and.u32 spp,{extra},spp;'
+                f' mul.wide.u32 sta,xx,{SLOTS*8}; add.u64 sta,sta,stp; @spp st.global.u64 [sta+{slot*8}],clk;')
+    rep=[
+     # softmax
+     ('SOFT_LOOP: and.b32 side,c_g,1;','SOFT_LOOP:'+st('c_g',0)+' and.b32 side,c_g,1;'),
+     ('W_SOFT: mbarrier.try_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SOFT; tcgen05.fence::after_thread_sync;',None),
+     ('W_SOFT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SOFT; tcgen05.fence::after_thread_sync;',None),
+     ('ALL_VALID:\n','ALL_VALID:'+st('c_g',2)+'\n'),
+     ('mad.lo.u32 xx,side,2,group; mad.lo.u32 idx,xx,128,head;',st('c_g',3)+' mad.lo.u32 xx,side,2,group; mad.lo.u32 idx,xx,128,head;'),
+     ('cvt.rmi.f32.f32 tile_base,tile_base;\n','cvt.rmi.f32.f32 tile_base,tile_base;'+st('c_g',4)+'\n'),
+     ('    mad.lo.u32 pcol,group,16,scol; add.u32 pcol,pcol,64; tcgen05.st',st('c_g',5)+'\n    mad.lo.u32 pcol,group,16,scol; add.u32 pcol,pcol,64; tcgen05.st'),
+     ('    add.u32 br,side,8; bar.arrive br,416;\n    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP;',
+      '    add.u32 br,side,8; bar.arrive br,416;'+st('c_g',6)+'\n    add.u32 t,t,1; add.u32 c_g,c_g,1; setp.lt.u32 pred,t,c_n; @pred bra SOFT_LOOP;'),
+     # correction
+     ('CORR_LOOP: and.b32 side,c_g,1;','CORR_LOOP:'+st('c_g',0)+' and.b32 side,c_g,1;'),
+     ('    mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; ld.shared.f32 tile_base,[sp+178432];',st('c_g',1)+'\n    mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; ld.shared.f32 tile_base,[sp+178432];'),
+     ('CORR_SKIP: add.u32 br,side,8; bar.arrive br,416;','CORR_SKIP:'+st('c_g',2)+' add.u32 br,side,8; bar.arrive br,416;'+st('c_g',3)),
+    ]
+    if 'bar.arrive br,288;' in s:
+        rep=[(a.replace('416','288'),b.replace('416','288') if b else b) for a,b in rep if not a.startswith(('CORR_','    mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; ld.shared.f32 tile_base'))]
+    for a,b in rep:
+        if b is None:
+            if a in s:s=s.replace(a,a+st('c_g',1),1)
+            continue
+        assert a in s,a[:60];s=s.replace(a,b,1)
+    # MMA: PV issue (after P barrier) slot 0 ; QK issue (after K wait) slot 1 ; both use leader
+    for x in 'AB':
+        a=f'W_P{x}: bar.sync br,416; tcgen05.fence::after_thread_sync;'
+        if a not in s:a=a.replace('416','288')
+        assert a in s;s=s.replace(a,a+st('c_gp',0,'xx,xx'.replace('xx,xx','lane,0')),1)
+    a='mad.lo.u32 br,side,8,sm; add.u32 br,br,177344; @leader tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];'
+    assert s.count(a)==1;s=s.replace(a,a+st('c_gq',2),1)
+    a='mad.lo.u32 br,ks,8,sm; add.u32 br,br,177312; @leader tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];'
+    assert s.count(a)==2;s=s.replace(a,a+st('c_gp',3))
+    a='PROD_NEW: and.b32 side,t,1;'
+    assert a in s;s=s.replace(a,'PROD_NEW:'+st('c_g',0)+' and.b32 side,t,1;',1)
+    for lab in ('W_QK: mbarrier.test_wait','W_QK: mbarrier.try_wait'):
+        a=f'{lab}.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_QK; tcgen05.fence::after_thread_sync;'
+        if a in s:s=s.replace(a,a+st('c_gq',1),1)
+    return s
+
+def kernel_py(k):
+    k=k.replace("'l,l,l,l,l,l,l,r'","'l,l,l,l,l,l,l,r,l'")
+    k=k.replace('[p.toint().ir_value() for p in args]+[buf.toint().ir_value()]','[p.toint().ir_value() for p in args[:7]]+[buf.toint().ir_value(),args[7].toint().ir_value()]')
+    k=k.replace('out:cute.Pointer,stream:cuda.CUstream):','out:cute.Pointer,stp:cute.Pointer,stream:cuda.CUstream):')
+    k=k.replace('self.kernel(q,desc,blocks,table,req,pos,out).launch','self.kernel(q,desc,blocks,table,req,pos,out,stp).launch')
+    k=k.replace('pos:cute.Pointer,out:cute.Pointer):\n        buf','pos:cute.Pointer,out:cute.Pointer,stp:cute.Pointer):\n        buf')
+    k=k.replace('_body((q,desc,blocks,table,req,pos,out),buf,self.cfg)','_body((q,desc,blocks,table,req,pos,out,stp),buf,self.cfg)')
+    k=k.replace("for x in (q,desc,blocks,table,req,pos,out)]","for x in (q,desc,blocks,table,req,pos,out,stamps)]")
+    k=k.replace("c=Cfg(r,h,table.shape[1],blocks.shape[1]);desc=_descriptor(kv)",f"c=Cfg(r,h,table.shape[1],blocks.shape[1]);desc=_descriptor(kv);stamps=torch.zeros(grid_of(c)*16*{NT*SLOTS},dtype=torch.int64,device=q.device)")
+    k=k.replace("        kernel(*ptrs,stream());return out\n    return launch","        kernel(*ptrs,stream());return out\n    launch.stamps=stamps\n    return launch")
+    assert k.count('stamps')>=4 and 'stp' in k
+    return k
+
+def make(name,tw=None,emu=16,stamp_=False,extra=None):
+    d=V/name
+    if d.exists():shutil.rmtree(d)
+    shutil.copytree(SRC,d,ignore=shutil.ignore_patterns('evidence','__pycache__','READY','SHA256SUMS','GENERATOR*'))
+    p=d/'cross.ptx.in';s=p.read_text();info={}
+    if tw:s,labels,n=try_wait(s,tw);info['tw']=sorted(labels)
+    if emu!=16:s=set_emu(s,emu)
+    if extra:s=extra(s)
+    if stamp_:
+        s=stamp(s);k=d/'kernel.py';k.write_text(kernel_py(k.read_text()))
+    p.write_text(s);(d/'VARIANT').write_text(repr(dict(tw=tw,emu=emu,stamp=stamp_,extra=getattr(extra,'__name__',None)))+'\n')
+    return info
+
+if __name__=='__main__':
+    make('ds_base');make('ds_base_st',stamp_=True)
+    print(make('ds_tw',tw='all'))
+
+def statbar(s):
+    """Correction waits for group 0's tile_base with a per-side named barrier (IDs 10/11, 256 threads) instead of spinning on an mbarrier."""
+    a='bar.warp.sync 0xffffffff; mad.lo.u32 br,side,8,sm; add.u32 br,br,177376; setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];'
+    assert a in s;s=s.replace(a,'add.u32 br,side,10; bar.arrive br,256;',1)
+    a='mad.lo.u32 br,side,8,sm; add.u32 br,br,177376; W_STAT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_STAT;'
+    assert a in s;s=s.replace(a,'add.u32 br,side,10; bar.sync br,256;',1)
+    return s
+
+def variants1():
+    out={}
+    for e in (20,22,24):out[f'ds_e{e}']=make(f'ds_e{e}',emu=e);make(f'ds_e{e}_st',emu=e,stamp_=True)
+    make('ds_twpf',tw='W_STA,W_STB')
+    make('ds_sb',extra=statbar);make('ds_sb_st',extra=statbar,stamp_=True)
+    make('ds_sb_e22',extra=statbar,emu=22);make('ds_sb_e22_st',extra=statbar,emu=22,stamp_=True)
+    return out
+
+def own(s):
+    """Softmax warps do the per-tile scale bookkeeping themselves (anchor, UE8M0 scale, reset mask, ones column);
+    the correction warpgroup only does the row epilogue and leaves the 416-thread P barrier (now 288)."""
+    a=('setp.ne.u32 pred,group,0; @pred bra MAX_DONE;     mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; st.shared.f32 [sp+178432],tile_base;\n'
+       '    bar.warp.sync 0xffffffff; mad.lo.u32 br,side,8,sm; add.u32 br,br,177376; setp.eq.u32 pred,lane,0; @pred mbarrier.arrive.shared::cta.b64 _,[br];\n'
+       ' MAX_DONE:')
+    assert a in s
+    b=(' sub.f32 tmpf,tile_base,old; setp.gt.f32 changed,tmpf,0f42800000; add.f32 m,tile_base,0f42800000; selp.f32 m,m,old,changed; mov.f32 old,m;\n'
+       ' sub.f32 gain,tile_base,m; max.f32 gain,gain,0fc2fc0000; cvt.rni.s32.f32 delta_sf,gain; add.s32 sf,delta_sf,127; mul.lo.u32 sf,sf,0x01010101;\n'
+       ' setp.ne.u32 pred,group,1; @pred bra OWN1_DONE;\n'
+       '    and.b32 ks,c_g,3; mad.lo.u32 idx,ks,34816,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;\n'
+       '    and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx;\n'
+       '    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;\n'
+       '    vote.sync.ballot.b32 xx,!changed,0xffffffff; mad.lo.u32 sp,side,16,sm; and.b32 yy,warp,3; mad.lo.u32 sp,yy,4,sp;\n'
+       '    setp.eq.u32 pred,lane,0; @pred st.shared.u32 [sp+179712],xx;\n'
+       ' OWN1_DONE:\n MAX_DONE:')
+    s=s.replace(a,b,1)
+    a='    mad.lo.u32 pcol,group,16,scol; add.u32 pcol,pcol,64; tcgen05.st'
+    assert a in s
+    b=(' setp.ne.u32 pred,group,0; @pred bra OWN0_DONE;\n'
+       '    setp.ne.u32 p2,c_g,0; @p2 bra OWNC_DONE;\n'
+       '    add.u32 tmp,haddr,464; mov.b32 xx,0x7f7f7f7f; tcgen05.st.sync.aligned.32x32b.x8.b32 [tmp],{xx,xx,xx,xx,xx,xx,xx,xx};\n'
+       '    add.u32 tmp,haddr,472; mov.b32 xx,0; tcgen05.st.sync.aligned.32x32b.x8.b32 [tmp],{xx,xx,xx,xx,xx,xx,xx,xx};\n'
+       '    OWNC_DONE:\n'
+       '    and.b32 xx,warp,3; mad.lo.u32 tmp,side,128,tbase; add.u32 tmp,tmp,xx;\n'
+       '    tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{sf}; add.u32 yy,tmp,2097152; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf};\n'
+       '    add.u32 yy,tmp,4194304; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf}; add.u32 yy,tmp,6291456; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf};\n'
+       ' OWN0_DONE:\n'+a)
+    s=s.replace(a,b,1)
+    a='    mov.u32 t,0;\n    SOFT_LOOP:'
+    assert a in s;s=s.replace(a,'    mov.u32 t,0; mov.f32 old,0fcb800000;\n    SOFT_LOOP:',1)
+    i=s.index('    mov.u32 t,0; mov.f32 old,0fcb800000;\n    CORR_LOOP:');j=s.index('@pred bra CORR_LOOP;\n',i)+len('@pred bra CORR_LOOP;\n')
+    s=s[:i]+s[j:]
+    assert s.count('bar.arrive br,416;')==1 and s.count('bar.sync br,416;')==2
+    s=s.replace('bar.arrive br,416;','bar.arrive br,288;').replace('bar.sync br,416;','bar.sync br,288;')
+    return s
+def own_twepi(s):
+    s=own(s);a='W_EPI: mbarrier.test_wait.parity';assert a in s
+    return s.replace(a,'W_EPI: mbarrier.try_wait.parity',1)
+
+def variants2():
+    make('ds_own',extra=own);make('ds_own_st',extra=own,stamp_=True)
+    make('ds_ownt',extra=own_twepi)
+    for e in (20,22):make(f'ds_own_e{e}',extra=own,emu=e);make(f'ds_own_e{e}_st',extra=own,emu=e,stamp_=True)
+
+def own2(s,twepi=True):
+    """own(), plus: group 1 writes the ones column right after S is seen (hidden under the TMEM load latency);
+    the four UE8M0 scale stores are split 2/2 between the groups; correction's row-end wait is a try_wait."""
+    s=own(s)
+    a=('    and.b32 ks,c_g,3; mad.lo.u32 idx,ks,34816,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;\n'
+       '    and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx;\n'
+       '    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;\n')
+    assert a in s;s=s.replace(a,'',1)
+    w='W_SOFT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SOFT; tcgen05.fence::after_thread_sync;'
+    assert w in s
+    ones=(' setp.ne.u32 pred,group,1; @pred bra ONES_DONE; and.b32 ks,c_g,3; mad.lo.u32 idx,ks,34816,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;'
+          ' and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx;'
+          ' mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta; ONES_DONE:')
+    # place after the two TMEM loads are issued (before tcgen05.wait::ld) so it overlaps their latency
+    a='ld.shared.v4.u32 {vld0,vld1,vld2,vld3},[sp];\ntcgen05.wait::ld.sync.aligned;'
+    assert a in s;s=s.replace(a,'ld.shared.v4.u32 {vld0,vld1,vld2,vld3},[sp];'+ones+'\ntcgen05.wait::ld.sync.aligned;',1)
+    # split the scale stores: group0 lanes +0/+32, group1 lanes +64/+96 (same lane quadrant addressing as correction)
+    a=(' setp.ne.u32 pred,group,0; @pred bra OWN0_DONE;\n'
+       '    setp.ne.u32 p2,c_g,0; @p2 bra OWNC_DONE;\n')
+    assert a in s
+    s=s.replace(a,'    setp.ne.u32 p2,c_g,0; or.pred p2,p2,pred; @p2 bra OWNC_DONE;\n'.replace('or.pred p2,p2,pred;','setp.ne.or.u32 p2,group,0,p2;'),1)
+    a=('    tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{sf}; add.u32 yy,tmp,2097152; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf};\n'
+       '    add.u32 yy,tmp,4194304; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf}; add.u32 yy,tmp,6291456; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf};\n')
+    assert a in s
+    s=s.replace(a,'    mad.lo.u32 tmp,group,4194304,tmp; tcgen05.st.sync.aligned.32x32b.x1.b32 [tmp],{sf}; add.u32 yy,tmp,2097152; tcgen05.st.sync.aligned.32x32b.x1.b32 [yy],{sf};\n',1)
+    if twepi:
+        a='W_EPI: mbarrier.test_wait.parity';assert a in s;s=s.replace(a,'W_EPI: mbarrier.try_wait.parity',1)
+    return s
+
+def variants3():
+    make('ds_own2',extra=own2);make('ds_own2_st',extra=own2,stamp_=True)
+    make('ds_own2_e20',extra=own2,emu=20);make('ds_own2_e20_st',extra=own2,emu=20,stamp_=True)
+    make('ds_own2_e22',extra=own2,emu=22)
+
+def idiv(s):
+    """Power-of-two ring index math as and/shr (ptxas emitted a generic u32 divide: I2F/MUFU.RCP/F2I chain after the P barrier)."""
+    n0=s.count('rem.u32 ks,')+s.count('div.u32 phase,')
+    s=re.sub(r'rem\.u32 ks,(\w+),4;',r'and.b32 ks,\1,3;',s)
+    s=re.sub(r'div\.u32 phase,(\w+),4;',r'shr.u32 phase,\1,2;',s)
+    assert 'rem.u32 ks' not in s and 'div.u32 phase' not in s and n0>0
+    return s
+
+CORR_ONES=('    and.b32 ks,c_g,3; mad.lo.u32 idx,ks,34816,sm; shr.u32 yy,head,3; mad.lo.u32 idx,yy,2048,idx;\n'
+           '    and.b32 yy,head,7; mad.lo.u32 idx,yy,64,idx; shr.u32 yy,yy,1; mad.lo.u32 idx,yy,16,idx; mov.u32 yy,0x38;\n'
+           '    mov.u32 yy,0x38383838; st.shared.v4.u32 [idx+34816],{yy,yy,yy,yy}; fence.proxy.async.shared::cta;\n')
+def corr_early(s):
+    """Correction writes the ones column (+proxy fence) as soon as QK(t) has completed (S-full barrier),
+    before waiting for the tile max; only the scale/mask work stays after the softmax publish."""
+    assert CORR_ONES in s;s=s.replace(CORR_ONES,'',1)
+    a='mad.lo.u32 br,side,8,sm; add.u32 br,br,177376; W_STAT:'
+    assert a in s
+    b=('mad.lo.u32 br,side,8,sm; add.u32 br,br,177344; W_SQK: mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra W_SQK;\n'
+       +CORR_ONES+'    '+a)
+    return s.replace(a,b,1)
+def ce_id(s):return idiv(corr_early(s))
+
+def variants4():
+    make('ds_id',extra=idiv)
+    make('ds_ce',extra=corr_early);make('ds_ce_st',extra=corr_early,stamp_=True)
+    for e in (20,22):make(f'ds_ce_e{e}',extra=corr_early,emu=e);make(f'ds_ce_id_e{e}',extra=ce_id,emu=e)
+    make('ds_ce_e20_st',extra=corr_early,emu=20,stamp_=True);make('ds_ce_id_e20_st',extra=ce_id,emu=20,stamp_=True)
+
+def own2_id(s):return idiv(own2(s))
+def variants5():
+    for e in (18,21):make(f'ds_ce_id_e{e}',extra=ce_id,emu=e)
+    make('ds_id_e20',extra=idiv,emu=20)
+    make('ds_own2_id_e20',extra=own2_id,emu=20)

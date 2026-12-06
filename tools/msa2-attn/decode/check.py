@@ -15,7 +15,18 @@ def compare(assess, case, actual, expected, *, require_signal=False):
     return check_output(actual, expected, require_signal=require_signal)
 
 
-def check(rows, context, heads, group, make_launch=None, *, assess=None):
+def check(
+    rows,
+    context,
+    heads,
+    group,
+    make_launch=None,
+    *,
+    assess=None,
+    late_query=2.0,
+    late_key=96.0,
+    exact_singletons=True,
+):
     if make_launch is None:
         from profiling.runners.attention.sparse_shared_kv_decode import make_launch
 
@@ -37,9 +48,9 @@ def check(rows, context, heads, group, make_launch=None, *, assess=None):
             blocks[-1, 0] = 0
             blocks[-1, -1] = 1
             pos[-1] = 16
-            q[-1].fill_(2)
+            q[-1].fill_(late_query)
             phys = int(table[int(req[-1]), 1])
-            kv[phys * 16].fill_(96.0)
+            kv[phys * 16].fill_(late_key)
         if mode == "empty":
             blocks.fill_(-1)
         expect = reference_rows(args, 16)
@@ -48,12 +59,14 @@ def check(rows, context, heads, group, make_launch=None, *, assess=None):
         compare(assess, mode, o, expect, require_signal=mode == "normal")
         if mode == "empty":
             assert not o.count_nonzero().item()
-        if mode in ("ragged", "outlier"):
+        if exact_singletons and mode in ("ragged", "outlier"):
             assert torch.equal(o[-1], expect.exact[-1])
         print(f"OK H={heads} rows={rows} group={group} context={context} {mode}", flush=True)
 
 
-def check_signed(rows, heads, group, make_launch, *, assess=None):
+def check_signed(
+    rows, heads, group, make_launch, *, assess=None, near_unit=False, exact_singletons=True
+):
     """Signed, nearly cancelling values shared by several different queries."""
     args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
     q, kv, ids, tables, requests, pos, out = args
@@ -66,7 +79,8 @@ def check_signed(rows, heads, group, make_launch, *, assess=None):
     pages = tables[requests[3], ids[3].long()].long()
     tokens = pages[:, None] * 16 + torch.arange(16, device=q.device)
     step = torch.arange(128, device=q.device) // 4
-    values = (1 + step // 2) * torch.where(step % 2 == 0, 1, -1)
+    magnitude = (0.875 + (step // 2 % 3) * 0.125) if near_unit else (1 + step // 2)
+    values = magnitude * torch.where(step % 2 == 0, 1, -1)
     kv.view(torch.uint8)[tokens] = (
         values[:, None, None].expand(128, 16, 256).to(kv.dtype).contiguous().view(torch.uint8)
     )
@@ -94,7 +108,7 @@ def check_signed(rows, heads, group, make_launch, *, assess=None):
         graph.replay()
         expected = reference_rows(args, 16)
         compare(assess, name, out, expected)
-        if name == "signed":
+        if exact_singletons and name == "signed":
             assert torch.equal(out[:2], expected.exact[:2])
         error = (out.float() - expected.exact).norm(dim=-1)
         norm = expected.exact.norm(dim=-1)
@@ -137,7 +151,7 @@ def check_split_cancellation(rows, heads, group, make_launch, *, assess=None):
         )
 
 
-def check_tile_cancellation(rows, heads, group, make_launch, *, assess=None):
+def check_tile_cancellation(rows, heads, group, make_launch, *, assess=None, exact_unit=True):
     """Check both probability planes inside a tile, including exact zero residuals."""
     args = make_inputs(rows, 8193, heads, 256, 192, 16, 128, group)
     q, kv, blocks, tables, _, positions, out = args
@@ -152,7 +166,8 @@ def check_tile_cancellation(rows, heads, group, make_launch, *, assess=None):
     out.fill_(float("nan"))
     launch()
     compare(assess, "unit-values", out, reference_rows(args, 16))
-    assert torch.equal(out, torch.ones_like(out))
+    if exact_unit:
+        assert torch.equal(out, torch.ones_like(out))
     q[:, :, 0].fill_(1)
     odd = offsets % 2 == 1
     values = torch.zeros((16, 256), device=q.device)

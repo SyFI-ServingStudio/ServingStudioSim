@@ -33,7 +33,7 @@ if opts.ping:
     opts.per_page = True
 layout = NVMMASharedLayout(opts.swiz, 8)
 desc = f"tensordesc<fp8e4nv{[16, opts.width] if opts.per_page else [1, 256]},{layout!r}>"
-const = dict(H=opts.heads, K=128, P=16, B=opts.bn, ST=opts.stages, PP=opts.per_page, SPEC=True)
+const = dict(H=opts.heads, K=128, P=16, B=opts.bn, ST=opts.stages, PP=opts.per_page)
 const["LOOKUP"] = opts.lookup
 const["SOFT"] = opts.soft
 if opts.ping:
@@ -55,11 +55,11 @@ q_sig = (
 )
 if not (opts.ping or opts.fast):
     const["q_row_offset"] = 0
+    const["TRACED_PRODUCER"] = 0
 sig = dict(
     zip(
         _pipeline.arg_names,
         [q_sig, desc]
-        + ([] if opts.ping or opts.fast else ["*fp8e4nv", "*fp8e4nv"])
         + ["*i32", "*i32", "*i32", "*i32", "*bf16"]
         + (["*i32"] if opts.fast else [])
         + ["i32"]

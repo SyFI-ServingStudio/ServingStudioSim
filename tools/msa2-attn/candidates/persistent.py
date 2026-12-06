@@ -41,8 +41,6 @@ def _persistent(
             _pipeline(
                 Q,
                 DESC,
-                RAW_Q,
-                KV,
                 BLOCK + off * K,
                 TAB,
                 REQ + off,
@@ -54,7 +52,6 @@ def _persistent(
                 P,
                 B,
                 ST,
-                True,
                 True,
                 q_row_offset=off,
             )
