@@ -180,11 +180,7 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
 
 - #153 (merged): B300 (SM103) profiling fixes these captures and fills needed (CUDA 13 CUPTI, sm_103a MNNVL exchange, SM103 all-reduce fusion budget, B300 alias).
 
-- **req-frontend** submodule at `ebe41ac` (the dependency tag; parent `2cd7990c`). It is not
-  on `uw-syfi/request-factory`: checked 2026-12-04, no remote branch contains it and none
-  has the tag's `spawned_by` column. It exists only in the local branch `dependency-tag`
-  (also in wt-pd-cluster's submodule) and must be pushed before merge. Its parent
-  `2cd7990c` is on the remote branch `build/vendored-openssl`.
+- **req-frontend** submodule at `ebe41ac` (the `dependency` trace tag), on `uw-syfi/request-factory` branch `dependency-trace-tag`.
 - **Hugging Face.** The B300 vLLM diverse_100 capture is published as a replicate of
   `20261202`: `UW-SyFI/servingstudio-workload@7d68f431935093151b5f3dc3a870e2823c15b406`,
   `ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261201/` (manifest.json, routes.u16,
