@@ -3,6 +3,16 @@
 #include <cuda_fp16.h>
 #include "mainloop.cuh"
 #include "dense_select.cuh"
+#include "warp_select.cuh"
+#ifndef MERGE_WARP_MIN_ROWS
+#define MERGE_WARP_MIN_ROWS 2048
+#endif
+#ifndef MERGE_WARP_MIN_GROUPS
+#define MERGE_WARP_MIN_GROUPS 512
+#endif
+#ifndef MERGE_WARPS
+#define MERGE_WARPS 4
+#endif
 
 struct Shape {
     int batch, rows, groups, pages, chunk, sms;
@@ -89,6 +99,15 @@ __global__ void merge(const uint4 *p, const int *ends, int *out, int stride,
     constexpr bool Trace = false;
 #endif
     dense_indexer::select_planes<T, Items, Trace>(p, ends, out, stride, stamps, blockIdx.x);
+}
+
+template <int W>
+__global__ void __launch_bounds__(W * 32) merge_warps(const unsigned short *p, const int *ends, int *out, int stride,
+                                                     int rows) {
+    __shared__ warp_select::Warp ws[W];
+    int w = threadIdx.x >> 5, row = blockIdx.x * W + w;
+    if (row < rows)
+        warp_select::select_row(ws[w], p, ends, out, stride, row);
 }
 
 template <int R, int G, int Stages>
@@ -179,6 +198,18 @@ extern "C" int stream_launch(Shape *shape, int tile, int variant, const int *end
     auto stamps = s.merge_trace;
 #else
     unsigned long long *stamps = nullptr;
+#endif
+#if !defined(STREAM_TRACE) && !defined(MERGE_PLANES)
+    // One warp per row wins once rows are long and there are enough rows to fill the SMs with
+    // warps; short rows and decode keep the CTA-per-row bit-plane select.
+#ifndef MERGE_WARP_ALWAYS
+    if (n >= MERGE_WARP_MIN_ROWS && groups > MERGE_WARP_MIN_GROUPS)
+#endif
+    {
+    merge_warps<MERGE_WARPS><<<(n + MERGE_WARPS - 1) / MERGE_WARPS, MERGE_WARPS * 32, 0, st>>>(
+        reinterpret_cast<const unsigned short *>(ranks), ends, out, groups * 32, n);
+    return cudaGetLastError();
+    }
 #endif
     if (s.groups <= 256)
         merge<256, 1><<<grid, 256, 0, st>>>(p, ends, out, groups * 32, stamps);
