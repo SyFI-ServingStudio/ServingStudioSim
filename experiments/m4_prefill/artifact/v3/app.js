@@ -99,58 +99,64 @@ function line(name, color, pts, o) {
 const placeholder = txt => base({ legend: { show: false }, xAxis: { show: false }, yAxis: { show: false }, series: [],
   graphic: [{ type: "text", left: "center", top: "middle", style: { text: txt, fill: css("--muted"), font: `500 15px ${css("--sans")}` } }] });
 
-/* ---------- shared prefill vocabulary ---------- */
-const LAYS = ["virtual", "dp8", "pp8", "pp2dp4", "pp4dp2_late_even", "pp2dp4_late_even", "pp1dp8_late_even", "owner_g4", "owner_g8", "cp1", "cp2", "cp4", "cp8", "tp8"];
+/* ---------- shared prefill vocabulary (data: build_data.py from experiments/m4_prefill/results) ---------- */
+const LAYS = ["virtual", "pp2dp4_late_even", "pp4dp2_late_even", "pp1dp8_late_even", "pp8", "pp2dp4", "pp4dp2", "dp8", "owner_g4", "owner_g8", "cp1", "cp2", "cp4", "cp8", "tp8"];
 const PTN = { ttft: "TTFT 1 s", sat: "饱和" };
 const TRN = { agentx: "AgentX", v31: "TraceLab v3.1" };
+const WINN = { agentx: "1–3 h 窗口", v31: "2–4 h 窗口" };
 const STY = {
   virtual: ["--fg", { dash: [6, 4], width: 2.5, symbol: "diamond", size: 9 }],
-  dp8: ["--c-a", {}], pp8: ["--c-b", {}],
+  pp2dp4_late_even: ["--c-h", { symbol: "rect" }], pp4dp2_late_even: ["--c-e", { symbol: "rect" }], pp1dp8_late_even: ["--c-g", { symbol: "rect" }],
+  pp8: ["--c-b", {}], pp2dp4: ["--c-h", { dash: "dotted", symbol: "triangle" }], pp4dp2: ["--c-e", { dash: "dotted", symbol: "triangle" }],
+  dp8: ["--c-a", {}],
   owner_g4: ["--c-c", {}], owner_g8: ["--c-c", { dash: "dashed", symbol: "rect" }],
   cp1: ["--c-f", {}], cp2: ["--c-f", { dash: "dashed", symbol: "rect" }], cp4: ["--c-f", { dash: "dotted", symbol: "triangle" }], cp8: ["--c-f", { dash: [10, 3, 2, 3], symbol: "diamond" }],
   tp8: ["--c-d", {}],
-  pp2dp4: ["--c-h", { symbol: "triangle" }], pp1dp8_late_even: ["--c-g", { symbol: "rect" }], pp4dp2_late_even: ["--c-e", { dash: "dashed", symbol: "rect" }], pp2dp4_late_even: ["--c-h", { dash: "dashed", symbol: "rect" }],
 };
+const isBase = lay => lay === "pp2dp4" || lay === "pp4dp2";
+const NAMES = Object.fromEntries(D.eff_layouts);
+const nameOf = lay => NAMES[lay] || lay;
 const effPick = (trace, pt) => D.eff.filter(o => o.trace === trace && o.pt === pt).sort((a, b) => LAYS.indexOf(a.layout) - LAYS.indexOf(b.layout));
-const ttftOf = (trace, lay, pt) => D.ttft.find(t => t.trace === trace && t.layout === lay && t.pt === pt);
-const kindOf = (run, cat) => D.eff_kinds.find(x => x.run === run && x.cat === cat);
-const CATS = ["moe", "gemm", "attn", "idx", "other", "comm"];
-const CATN = { moe: "MegaMoE", gemm: "GEMM", attn: "attention", idx: "indexer", other: "other", comm: "通信", idle: "idle（R0−R1）", imb: "不均衡（R1−R2）", r6: "未分类 R6†" };
-const CATC = { moe: "--c-a", gemm: "--c-c", attn: "--c-f", idx: "--c-d", other: "--c-e", comm: "--c-b", idle: "--c-g", imb: "--c-h", r6: "--muted" };
-const BOUND = { compute: "算力", memory: "访存", "compute/memory": "算力/访存", network: "网络" };
-const xlab = o => `${o.layout === "virtual" ? "ideal" : o.name.replace(" late+even", "\nlate+even")}\nc${o.c}`;
-
-const PTK = { ttft: "TTFT 1 s", sat: "saturation" };
-const hybOf = (trace, lay, pt) => D.hyb.find(h => h.trace === trace && h.layout === lay && h.pt === pt);
-// work-point throughput (step1 protocol: 1-3 h window, 1 s point interpolated): hybrids from D.hyb, everything else from D.ops
-const opsOf = (trace, lay, pt) => { const h = lay !== "pp8" ? hybOf(trace, lay, pt) : null; return h || D.ops.find(x => x.trace === trace && x.layout === lay && x.pt === pt) || null; };
+const effOf = (trace, lay, pt) => D.eff.find(o => o.trace === trace && o.layout === lay && o.pt === pt);
+const opsOf = (trace, lay, pt) => D.ops.find(x => x.trace === trace && x.layout === lay && x.pt === pt) || null;
 const rpsOf = (trace, lay, pt) => { const o = opsOf(trace, lay, pt); return o ? o.rps : null; };
 const tpsOf = (trace, lay, pt) => { const o = opsOf(trace, lay, pt); return o ? o.tps : null; };
+const kindOf = (run, cat) => D.eff_kinds.find(x => x.run === run && x.cat === cat);
+const CATS = ["moe", "gemm", "attn", "idx", "other", "comm"];
+const CATN = { moe: "MegaMoE", gemm: "GEMM", attn: "attention", idx: "indexer", other: "other", comm: "通信", idle: "idle（R0−R1）", imb: "不均衡（R1−R2）" };
+const CATC = { moe: "--c-a", gemm: "--c-c", attn: "--c-f", idx: "--c-d", other: "--c-e", comm: "--c-b", idle: "--c-g", imb: "--c-h" };
+const BOUND = { compute: "算力", memory: "访存", "compute/memory": "算力/访存", network: "网络" };
+const RUNGN = { obs: "实测", R4a: "R4a（sustained 上限）", R5: "R5（规格峰值）", R6: "R6（必要工作）" };
 const TPSN = "实际计算 prefill tok/s（含 miss 重算）";
-const cmpName = o => o.layout === "pp8" && o.trace === "agentx" ? "PP8（db7 step1）" : o.name;
-const RULEN = { "observed peak": "观测峰：该部署的忙碌率始终低于 94%，取观测到的最高 req/s" };
-const driftTxt = d => d == null ? "" : `半窗漂移 ${fmt(d, 1)}%`;
-const HYB_COL = { pp8: "--c-b", pp4dp2: "--c-e", pp2dp4: "--c-h", pp1dp8: "--c-g" };
-const HYB_BASE = ["pp8", "pp4dp2", "pp2dp4", "pp1dp8"], HYB_VAR = ["", "_late_even"];
+const cspan = o => o.c_lo === o.c_hi ? `C${o.c_lo}` : `C${o.c_lo}–${o.c_hi}`;
+const driftTxt = d => d == null ? "" : `半窗漂移 ${d >= 0 ? "+" : ""}${fmt(d, 1)}%`;
+const ruleTxt = o => o.rule === "observed peak" ? `<span style="color:var(--warn)">观测峰</span>：忙碌率 ${fmt(o.busy, 1)}% < 94%，取稳定运行里 req/s 在最高值 2% 以内的最小 C`
+  : o.rule === "saturation" ? `饱和点：稳定运行里 req/s 在最高值 2% 以内的最小 C，忙碌率 ${fmt(o.busy, 1)}%` : `TTFT 均值 1 s，在 C${o.c_lo} 与 C${o.c_hi} 之间线性插值（权重 ${fmt(o.w, 2)}）`;
+const ptLab = (trace, pt) => `${TRN[trace]} ${PTN[pt]}`;
+// one tooltip body for any deployment at an operating point: throughput, TTFT, stability, cost
+function opTip(trace, lay, pt) {
+  const o = opsOf(trace, lay, pt), e = effOf(trace, lay, pt), iv = rpsOf(trace, "virtual", pt);
+  if (!o) return "";
+  return `每卡 <b>${fmt(o.rps, 3)}</b> req/s` + (lay !== "virtual" && iv ? `（ideal 的 ${fmt(o.rps / iv * 100, 1)}%）` : "") + ` · ${cspan(o)}` +
+    `<br>TTFT 均值 ${fmt(o.mean, 2)} s · p50 / p90 / p99 <b>${fmt(o.p50, 2)} / ${fmt(o.p90, 2)} / ${fmt(o.p99, 1)} s</b>` +
+    `<br>实际计算 ${fmt(o.tps, 0)} prefill tok/s（每请求 ${fmt(o.tps / o.rps, 0)} token）` +
+    `<br>忙碌率 ${fmt(o.busy, 1)}% · ${driftTxt(o.drift)} · 最老未完成 ${fmt(o.oldest, 0)} s<br>${ruleTxt(o)}` +
+    (e ? `<br>Analyzer（C${e.c}，整次运行）：R0 <b>${fmt(e.R0, 1)}</b> · R6 ${fmt(e.R6, 1)} GPU·s/1M` : "");
+}
+
 /* ================= 0 overview ================= */
 reg("ov_sc", { pt: "ttft", trace: "agentx" }, s => {
-  const ser = effPick(s.trace, s.pt).map(o => {
-    const t = ttftOf(s.trace, o.layout, s.pt), rp = rpsOf(s.trace, o.layout, s.pt), [c, st] = STY[o.layout];
-    if (!t || rp == null) return null;
-    const nm = o.layout === "virtual" ? "ideal" : cmpName(o);
-    return { name: nm, type: "scatter", symbol: st.symbol || "circle", symbolSize: o.layout === "virtual" ? 16 : 13,
-      itemStyle: { color: css(c), borderColor: css("--surface"), borderWidth: 1 },
-      label: { show: true, position: { pp2dp4_late_even: "left", pp4dp2_late_even: "bottom", pp1dp8_late_even: "bottom", pp2dp4: "top", virtual: "right" }[o.layout] || "right", formatter: nm, color: css("--fg"), fontSize: 11 },
-      data: [{ value: [t.p50, rp] }],
-      tooltip: { formatter: () => `<b>${nm}</b> · ${o.ep} · ${TRN[s.trace]} ${PTN[s.pt]}<br>每卡 <b>${fmt(rp, 3)}</b> req/s（工作点，1–3 h 窗口）<br>TTFT p50 / p90 / p99 <b>${fmt(t.p50, 2)} / ${fmt(t.p90, 2)} / ${fmt(t.p99, 1)} s</b>（c${t.c}）` + (t.drift != null ? `<br>${driftTxt(t.drift)}` : "") + (o.R0 != null ? `<br>成本拆解：R0 ${fmt(o.R0, 1)} GPU·s/1M（Analyzer 点 c${o.c}，整次运行窗口）` : "") } };
+  const ser = effPick(s.trace, s.pt).map(e => {
+    const o = opsOf(s.trace, e.layout, s.pt), [c, st] = STY[e.layout];
+    if (!o) return null;
+    const nm = nameOf(e.layout);
+    return { name: nm, type: "scatter", symbol: st.symbol || "circle", symbolSize: e.layout === "virtual" ? 16 : 13,
+      itemStyle: { color: css(c), opacity: isBase(e.layout) ? 0.6 : 1, borderColor: css("--surface"), borderWidth: 1 },
+      label: { show: true, position: "right", formatter: nm, color: css("--fg"), fontSize: 11 },
+      labelLayout: { moveOverlap: "shiftY", hideOverlap: false },
+      data: [{ value: [o.p50, o.rps] }],
+      tooltip: { formatter: () => `<b>${nm}</b> · ${e.ep} · ${ptLab(s.trace, s.pt)}（${WINN[s.trace]}）<br>${opTip(s.trace, e.layout, s.pt)}` } };
   }).filter(Boolean);
-  // hybrids without Analyzer (v6 schedulers, DP8 + 新调度): translucent markers, no breakdown
-  for (const h of D.hyb.filter(h => h.trace === s.trace && h.pt === s.pt && h.var === "_late_even" && !D.eff.some(o => o.trace === s.trace && o.layout === h.layout && o.pt === s.pt))) {
-    const col = css(HYB_COL[h.base]);
-    ser.push({ name: h.name, type: "scatter", symbol: "rect", symbolSize: 13, itemStyle: { color: col, opacity: 0.55, borderColor: col, borderWidth: 1.5 },
-      label: { show: true, position: "right", formatter: h.name, color: css("--fg"), fontSize: 11 }, data: [{ value: [h.p50, h.rps] }],
-      tooltip: { formatter: () => `<b>${h.name}</b> · ${TRN[s.trace]} ${PTN[s.pt]} · 无 Analyzer<br>每卡 <b>${fmt(h.rps, 3)}</b> req/s<br>TTFT p50 / p90 / p99 <b>${fmt(h.p50, 2)} / ${fmt(h.p90, 2)} / ${fmt(h.p99, 1)} s</b>（c${h.c_lo === h.c_hi ? h.c_lo : h.c_lo + "–" + h.c_hi}）<br>${driftTxt(h.drift)}` } });
-  }
   return base({ xAxis: ax("log", "TTFT p50（s，log）"), yAxis: yax("value", "每卡 req/s", { scale: true }), series: ser });
 });
 
@@ -171,10 +177,10 @@ reg("ov_dec", { trace: "agentx", k: "8" }, s => {
   return base({ xAxis: ax("value", "每用户 tok/s（1000 / TPOT p90）", { scale: true }), yAxis: yax("value", "输出 tok/s/GPU"), series: vline100(ser) });
 });
 
-/* ================= overview: cost table + v6 floor table ================= */
+/* ================= overview: cost table ================= */
 reg("t_cost", {}, () => {
   const GPUH = 8, PROMPT = 197483, OUT = 601, P_IN = 0.80, P_CACHE = 0.05, P_OUT = 3.10;
-  const pre = (lay, pt) => { const o = opsOf("v31", lay, pt), t = ttftOf("v31", lay, pt) || (D.hyb.find(h => h.trace === "v31" && h.layout === lay && h.pt === pt)); return { o, drift: o.drift != null ? o.drift : t && t.drift, usd: GPUH / 3600 / o.rps * 1000, comp: o.tps / o.rps }; };
+  const pre = (lay, pt) => { const o = opsOf("v31", lay, pt); return { o, usd: GPUH / 3600 / o.rps * 1000, comp: o.tps / o.rps }; };
   const dec = (lay, ep, c) => { const d = D.decode_db7.find(x => x.trace === "v31" && x.layout === lay && x.ep === ep && x.k === 8 && x.c === c); return { d, usd: d.usd * GPUH / 4 }; };
   const orIn = comp => (comp * P_IN + (PROMPT - comp) * P_CACHE) / 1e6 * 1000, orOut = OUT * P_OUT / 1e6 * 1000;
   const sc = [
@@ -182,112 +188,76 @@ reg("t_cost", {}, () => {
     ["饱和点", "PP2×DP4（v6）", pre("pp2dp4_late_even", "sat"), "owner g8 EP8 c64", dec("owner_g8", 8, 64)],
     ["饱和点 + 宽 EP <span class=\"st est\">ESTIMATED</span>", "PP2×DP4（v6）", pre("pp2dp4_late_even", "sat"), "DP=EP EP64 c2048", dec("dp8", 64, 2048)],
   ];
-  let h = `<table><thead><tr><th class="l">场景</th><th class="l">prefill 部署</th><th>新算 token<br>/请求</th><th>prefill<br>美元</th><th class="l">decode 部署</th><th>decode<br>美元</th><th>自建合计</th><th>OpenRouter<br>输入</th><th>OpenRouter<br>输出</th><th>OpenRouter<br>合计</th><th>自建 ÷<br>OpenRouter</th></tr></thead><tbody>`;
+  let h = `<table><thead><tr><th class="l">场景</th><th class="l">prefill 部署</th><th>每卡<br>req/s</th><th>新算 token<br>/请求</th><th>prefill<br>美元</th><th class="l">decode 部署</th><th>decode<br>美元</th><th>自建合计</th><th>OpenRouter<br>输入</th><th>OpenRouter<br>输出</th><th>OpenRouter<br>合计</th><th>自建 ÷<br>OpenRouter</th></tr></thead><tbody>`;
   for (const [name, pn, p, dn, d] of sc) {
     const tot = p.usd + d.usd, i = orIn(p.comp), or = i + orOut;
-    h += `<tr><td class="l">${name}</td><td class="l">${pn}</td><td>${fmt(p.comp, 0)}</td><td>${fmt(p.usd, 3)}</td><td class="l">${dn}</td><td>${fmt(d.usd, 3)}</td><td><b>${fmt(tot, 3)}</b></td><td>${fmt(i, 2)}</td><td>${fmt(orOut, 2)}</td><td>${fmt(or, 2)}</td><td><b>${fmt(tot / or * 100, 1)}%</b></td></tr>`;
+    h += `<tr><td class="l">${name}</td><td class="l">${pn}</td><td>${fmt(p.o.rps, 3)}</td><td>${fmt(p.comp, 0)}</td><td>${fmt(p.usd, 3)}</td><td class="l">${dn}</td><td>${fmt(d.usd, 3)}</td><td><b>${fmt(tot, 3)}</b></td><td>${fmt(i, 2)}</td><td>${fmt(orOut, 2)}</td><td>${fmt(or, 2)}</td><td><b>${fmt(tot / or * 100, 1)}%</b></td></tr>`;
   }
   return h + `</tbody></table>`;
 }, true);
-reg("t_floor", {}, () => {
-  const rows = [["PP2×DP4", "pp2dp4_late_even", "无下限"], ["PP2×DP4", "pp2dp4_late_even_fl1024", "1024"], ["PP2×DP4", "pp2dp4_late_even_fl2048", "2048"], ["PP2×DP4", "pp2dp4_late_even_fl3072", "3072"], ["PP2×DP4", "pp2dp4_late_even_fl4096", "4096"], ["PP4×DP2", "pp4dp2_late_even_fl2048", "2048"], ["PP4×DP2", "pp4dp2_late_even_fl4096", "4096"]];
-  const g = (l, pt) => D.hyb_floor.find(r => r.layout === l && r.pt === pt) || {};
-  const best = { "PP2×DP4": "pp2dp4_late_even_fl2048", "PP4×DP2": "pp4dp2_late_even_fl4096" };
-  return `<table><thead><tr><th class="l">布局</th><th>每 rank 下限（token）</th><th>1 s 点 req/s</th><th>1 s 点 TTFT p99（s）</th><th>饱和点 req/s</th><th>饱和点 TTFT p99（s）</th></tr></thead><tbody>` +
-    rows.map(([n, l, f]) => `<tr${best[n] === l ? ' style="background:var(--tag)"' : ""}><td class="l">${n}</td><td>${f}</td><td>${fmt(g(l, "ttft").rps, 3)}</td><td>${fmt(g(l, "ttft").p99, 1)}</td><td>${fmt(g(l, "sat").rps, 3)}</td><td>${fmt(g(l, "sat").p99, 1)}</td></tr>`).join("") + `</tbody></table>`;
-}, true);
 
 /* ================= 1a prefill comparison ================= */
-/* hybrids: PP x DP with late binding / even rank split (wt-m4-pphybrid, results_hybrid_r3 + opt_r3, db8all); AgentX only.
-   Hybrid points with Analyzer results are ordinary D.eff rows (hyb: true). The other variants come from D.hyb (req/s, TTFT only). */
-const HYB_SHOW = ["pp8", "pp4dp2", "pp2dp4", "pp4dp2_late_even", "pp2dp4_late_even", "pp1dp8_late_even"];           // extra bars (no Analyzer): PP8 same-DB reference, base layouts
-const hybSort = (a, b) => HYB_BASE.indexOf(a.base) - HYB_BASE.indexOf(b.base) || HYB_VAR.indexOf(a.var) - HYB_VAR.indexOf(b.var);
-const hasEff = (h, trace) => h.layout !== "pp8" && D.eff.some(o => o.trace === trace && o.layout === h.layout && o.pt === h.pt);
-// hybrid variants without Analyzer; all = every variant (table), otherwise only the bars shown in the chart
-const hybExtra = (s, all) => D.hyb.filter(h => h.trace === s.trace && h.pt === s.pt && !hasEff(h, s.trace) && (all || (HYB_SHOW.includes(h.layout) && h.layout !== "pp8")) ).concat(all ? [] : D.hyb.filter(h => h.trace === s.trace && h.pt === s.pt && h.layout === "pp8")).sort(hybSort);
-const cmpLab = o => { const t = ttftOf(o.trace, o.layout, o.pt); return `${o.layout === "virtual" ? "ideal" : cmpName(o).replace("（db7 step1）", "\n（db7 step1）")}\nc${o.c}`; };
-const cspan = h => h.c_lo === h.c_hi ? `${h.c_lo}` : `${h.c_lo}–${h.c_hi}`;
-const winNote = trace => "比较部署以每卡 req/s 为准。吞吐类数字（每卡 req/s、实际计算 prefill tok/s）和 TTFT 一律是 step1 工作点口径：" + (trace === "v31" ? "2–4 h 窗口（4 h 运行，trace v31w300r10）" : "1–3 h 窗口") + "，1 s 点是两个 C 之间按 TTFT 均值线性插值，饱和点是 summarize.select 选出的 C。实际计算 prefill tok/s 只数真正算了的 prefill token，前缀命中越差算得越多，这一列越高，所以它只反映命中率与重算量，不能用来判断哪个部署更好；“每请求实际计算 token”= tok/s ÷ req/s，直接给出命中差异。" + (trace === "v31" ? "TraceLab v3.1 的 R0 – R6 同样按整个 4 h 运行的窗口算；半窗漂移 = 后半窗相对前半窗的 req/s 变化，悬停可看。" : "R0 – R6 与 kernel breakdown 是 Analyzer 按整次运行窗口（含 0–1 h 预热和收尾）算的成本拆解，取效率点的 C（1 s 点取离得更近的那个 C），与吞吐列的窗口不同，二者不可互换。");
-const IDEAL_NOTE = "ideal：packed complete requests、65,536 rows、infinite HBM（<code>ideal_points.csv</code> 的 pricing 列）的虚拟八卡设备，吞吐列取该文件的闭环重放，没有通信、空闲和显存限制，是上界参照，不是可部署方案。";
-const HYB_NOTE = "PP × DP 混合布局是 db8all 的 AgentX step1 重跑：基础版（请求绑定在一个 rank）加调度 v6；同库 PP8（db8all，2.058 / 2.608 req/s）是它们的对照，主表里的 “PP8（db7 step1）”（2.027 / 2.569）是另一条 lane 的运行，两者不要混用：混合布局只和同库 PP8 比。";
+const winNote = trace => `吞吐与 TTFT 取 ${TRN[trace]} 的 ${WINN[trace]}（按首 token 时间统计）：1 s 点在 TTFT 均值跨过 1 s 的两个 C 之间线性插值，饱和点是稳定运行（|半窗漂移| ≤ 25%、最老未完成 < 600 s）里 req/s 在最高值 2% 以内的最小 C，忙碌率低于 94% 时标为观测峰。R0 – R6 是 Analyzer 按整次运行（含预热和收尾）算的成本，单位 GPU·s / 1M prefill token；1 s 点取插值区间两端里权重更大的那个 C（表中“Analyzer C”）。实际计算 prefill tok/s 只数真正算了的 token，前缀命中越差这一列越高，所以它不用来给部署排名。`;
+const IDEAL_NOTE = "ideal 是一台虚拟八卡设备：单个 stage、每批最多 65,536 行、GPU 时间按 1/8 计、HBM 不设上限，与所有部署用同一个 profile DB 和同一份借用路由；它没有通信、空闲和显存限制，是上界参照，不是可部署方案。";
 function effTable(s) {
-  const ideal = effPick(s.trace, s.pt).find(o => o.layout === "virtual");
-  const rows = effPick(s.trace, s.pt).slice().sort((a, b) => (a.layout === "virtual" ? -1 : b.layout === "virtual" ? 1 : (rpsOf(s.trace, b.layout, s.pt) || 0) - (rpsOf(s.trace, a.layout, s.pt) || 0)));
-  const ex = hybExtra(s, true);
-  const bestRps = Math.max(...rows.filter(o => o.layout !== "virtual").map(o => rpsOf(s.trace, o.layout, s.pt) || 0), ...ex.filter(x => x.layout !== "pp8").map(x => x.rps));
-  let h = `<table><thead><tr><th>部署</th><th class="l">EP</th><th>c（Analyzer / 吞吐）</th><th>每卡<br>req/s</th><th>TTFT（s）<br>p50 / p90 / p99</th><th>半窗<br>漂移 %</th><th>实际计算<br>prefill tok/s</th><th>每请求实际<br>计算 token</th><th>R0<br>GPU·s/1M</th><th>R2</th><th>R4a</th><th>R5</th><th>R6</th><th>R0<br>÷ ideal</th><th>R6<br>÷ ideal</th></tr></thead><tbody>`;
-  for (const o of rows) {
-    const t = ttftOf(s.trace, o.layout, s.pt), isI = o.layout === "virtual", rp = rpsOf(s.trace, o.layout, s.pt), tp = tpsOf(s.trace, o.layout, s.pt);
-    h += `<tr${isI ? ' style="background:var(--tag)"' : ""}><td>${isI ? "<b>ideal</b>" : cmpName(o)}</td><td class="l">${o.ep}</td><td>${o.c} / ${t ? t.c : "—"}</td>` +
-      `<td${rp != null && rp === bestRps && !isI ? ' class="best"' : ""}>${rp == null ? "—" : fmt(rp, 3)}</td><td>${t ? `${fmt(t.p50, 2)} / ${fmt(t.p90, 2)} / ${fmt(t.p99, 1)}` : "—"}</td><td>${t && t.drift != null ? fmt(t.drift, 1) + "" : "—"}</td>` +
-      `<td>${tp == null ? "—" : fmt(tp, 0)}</td><td>${tp == null || !rp ? "—" : fmt(tp / rp, 0)}</td>` +
-      `<td>${fmt(o.R0, 1)}</td>` + ["R2", "R4a", "R5", "R6"].map(k => `<td>${fmt(o[k], 1)}${k === "R6" && o.layout === "pp8" ? "†" : ""}</td>`).join("") +
-      `<td>${fmt(o.R0 / ideal.R0, 2)}×</td><td>${fmt(o.R6 / ideal.R6, 2)}×</td></tr>`;
+  const ideal = effOf(s.trace, "virtual", s.pt), iv = rpsOf(s.trace, "virtual", s.pt);
+  const rows = effPick(s.trace, s.pt).slice().sort((a, b) => a.layout === "virtual" ? -1 : b.layout === "virtual" ? 1 : rpsOf(s.trace, b.layout, s.pt) - rpsOf(s.trace, a.layout, s.pt));
+  const best = Math.max(...rows.filter(o => o.layout !== "virtual").map(o => rpsOf(s.trace, o.layout, s.pt)));
+  let h = `<table><thead><tr><th>部署</th><th class="l">EP</th><th>吞吐 C</th><th>Analyzer C</th><th>每卡<br>req/s</th><th>占 ideal</th><th>TTFT（s）<br>p50 / p90 / p99</th><th>忙碌率 %</th><th>半窗<br>漂移 %</th><th>实际计算<br>prefill tok/s</th><th>每请求实际<br>计算 token</th><th>R0<br>GPU·s/1M</th><th>R2</th><th>R4a</th><th>R5</th><th>R6</th><th>R0<br>÷ ideal</th><th>R6<br>÷ ideal</th></tr></thead><tbody>`;
+  for (const e of rows) {
+    const o = opsOf(s.trace, e.layout, s.pt), isI = e.layout === "virtual";
+    h += `<tr${isI ? ' style="background:var(--tag)"' : ""}><td>${isI ? "<b>ideal</b>" : nameOf(e.layout)}${o.rule === "observed peak" ? ' <span class="st old">观测峰</span>' : ""}</td><td class="l">${e.ep}</td><td>${cspan(o).slice(1)}</td><td>${e.c}</td>` +
+      `<td${o.rps === best ? ' class="best"' : ""}>${fmt(o.rps, 3)}</td><td>${isI ? "—" : fmt(o.rps / iv * 100, 1) + "%"}</td><td>${fmt(o.p50, 2)} / ${fmt(o.p90, 2)} / ${fmt(o.p99, 1)}</td><td>${fmt(o.busy, 1)}</td><td>${fmt(o.drift, 1)}</td>` +
+      `<td>${fmt(o.tps, 0)}</td><td>${fmt(o.tps / o.rps, 0)}</td><td>${fmt(e.R0, 1)}</td>` + ["R2", "R4a", "R5", "R6"].map(k => `<td>${fmt(e[k], 1)}</td>`).join("") +
+      `<td>${fmt(e.R0 / ideal.R0, 2)}×</td><td>${fmt(e.R6 / ideal.R6, 2)}×</td></tr>`;
   }
-  h += `</tbody></table><p class="src" style="padding:0 12px">表按每卡 req/s 降序（ideal 置顶，最高的真实部署加粗）。${IDEAL_NOTE}</p>`;
-  if (ex.length) {
-    h += `<p class="src" style="padding:0 12px"><b>${s.trace === "v31" ? "PP × DP 混合（基础版与调度 v6）" : "PP × DP 的其余点（同库 PP8、基础版）"}</b>只有 req/s 与 TTFT，Analyzer 没跑。基础版：请求在进入时绑定到一个 rank；v6：共享队列加晚绑定与每 rank 下限的 even 切分（见 1a 下方“PP × DP 混合”）。</p>` +
-      `<table><thead><tr><th>变体</th><th>c（TTFT 区间）</th><th>每卡 req/s</th><th>TTFT（s）<br>p50 / p90 / p99</th><th>实际计算<br>prefill tok/s</th><th>每请求实际<br>计算 token</th><th>busy %</th><th>半窗漂移 %</th></tr></thead><tbody>` +
-      ex.map(x => `<tr><td>${x.layout === "pp8" ? "PP8（同库 db8all）" : x.name}</td><td>${cspan(x)}</td><td${x.rps === bestRps ? ' class="best"' : ""}>${fmt(x.rps, 3)}</td><td>${fmt(x.p50, 2)} / ${fmt(x.p90, 2)} / ${fmt(x.p99, 1)}</td><td>${fmt(x.tps, 0)}</td><td>${fmt(x.tps / x.rps, 0)}</td><td>${fmt(x.busy, 1)}</td><td>${fmt(x.drift, 1)}</td></tr>`).join("") + `</tbody></table>`;
-  }
-  return h + `<p class="src" style="padding:0 12px">${winNote(s.trace)}</p>` + (s.trace === "agentx" ? `<p class="src" style="padding:0 12px">${HYB_NOTE}</p>` : "");
+  return h + `</tbody></table><p class="src" style="padding:0 12px">表按每卡 req/s 降序（ideal 置顶，最高的真实部署加粗）。${IDEAL_NOTE}</p><p class="src" style="padding:0 12px">${winNote(s.trace)}</p>`;
 }
 reg("pf_cmp", { m: "rps", pt: "ttft", trace: "agentx" }, s => {
   const rows = effPick(s.trace, s.pt), tb = document.getElementById("t_eff"); if (tb) tb.innerHTML = effTable(s);
-  // extra bars (no Analyzer) only for req/s and TTFT; they sit right after PP8
-  const ex = (s.m === "rps" || s.m === "ttft" || s.m === "tps") ? hybExtra(s, false) : [];
-  const items = [];
-  for (const o of rows) { items.push({ o }); if (o.layout === "pp8") ex.forEach(h => items.push({ h })); }
-  const nm2 = n => n.replace("（同 DB 对照）", "\n同 DB 对照");
-  const cats = items.map(it => it.o ? cmpLab(it.o) : `${it.h.layout === "pp8" ? "PP8\n（同库 db8all）" : nm2(it.h.name)}\nc${cspan(it.h)}`);
-  const ttftEff = it => it.o ? ttftOf(s.trace, it.o.layout, s.pt) : it.h;
-  const tipBase = it => { const o = it.o, h = it.h;
-    if (h) return `<b>${h.layout === "pp8" ? "PP8（同库 db8all）" : h.name}</b> · 无 Analyzer · c${cspan(h)}<br>每卡 <b>${fmt(h.rps, 3)}</b> req/s · 实际计算 ${fmt(h.tps, 0)} prefill tok/s（每请求 ${fmt(h.tps / h.rps, 0)} token）<br>TTFT 均值 ${fmt(h.mean, 2)} s · p50 / p90 / p99 ${fmt(h.p50, 2)} / ${fmt(h.p90, 2)} / ${fmt(h.p99, 1)} s · busy ${fmt(h.busy, 1)}%<br>${driftTxt(h.drift)}`;
-    const t = ttftOf(s.trace, o.layout, s.pt), rp = rpsOf(s.trace, o.layout, s.pt);
-    return `<b>${o.layout === "virtual" ? "ideal（packed、65,536 rows、infinite HBM）" : cmpName(o)}</b> · ${o.ep}<br>工作点：每卡 <b>${rp != null ? fmt(rp, 3) : "—"}</b> req/s` + (tpsOf(s.trace, o.layout, s.pt) != null ? ` · 实际计算 ${fmt(tpsOf(s.trace, o.layout, s.pt), 0)} prefill tok/s（每请求 ${rp ? fmt(tpsOf(s.trace, o.layout, s.pt) / rp, 0) : "—"} token）` : "") + `<br>Analyzer 点 c${o.c}（整次运行窗口）：R0 ${fmt(o.R0, 1)} GPU·s/1M` + (t ? `<br>TTFT p50 / p90 / p99 ${fmt(t.p50, 2)} / ${fmt(t.p90, 2)} / ${fmt(t.p99, 1)} s（c${t.c}）` + (t.drift != null ? `<br>${driftTxt(t.drift)}` : "") + (t.rule ? `<br>${RULEN[t.rule] || t.rule}` : "") : ""); };
-  const colOf = it => css(it.o ? STY[it.o.layout][0] : HYB_COL[it.h.base]);
-  const itemStyle = it => it.h ? { color: colOf(it), opacity: 0.5, borderColor: colOf(it), borderWidth: 1.5 } : { color: colOf(it) };
+  const cats = rows.map(e => `${nameOf(e.layout).replace("（v6）", "\n（v6）").replace(" 基础版", "\n基础版")}\n${cspan(opsOf(s.trace, e.layout, s.pt))}`);
+  const tip = e => `<b>${nameOf(e.layout)}</b> · ${e.ep} · ${ptLab(s.trace, s.pt)}<br>${opTip(s.trace, e.layout, s.pt)}`;
+  const istyle = e => ({ color: css(STY[e.layout][0]), opacity: isBase(e.layout) ? 0.55 : 1 });
   let series, yAxis;
   if (s.m === "ttft") {
     series = [["p50", "--c-a"], ["p90", "--c-d"], ["p99", "--c-b"]].map(([k, c]) => ({ name: `TTFT ${k}`, type: "bar", itemStyle: { color: css(c) },
-      data: items.map(it => { const t = ttftEff(it); return { value: t ? t[k] : null, tip: tipBase(it) }; }),
+      data: rows.map(e => ({ value: opsOf(s.trace, e.layout, s.pt)[k], tip: tip(e) })),
       tooltip: { formatter: p => `TTFT ${k} <b>${fmt(p.value, 2)} s</b><br>${p.data.tip}` } }));
     yAxis = yax("log", "TTFT（s，log）");
   } else {
-    const val = it => s.m === "r0" ? (it.o ? it.o.R0 : null) : s.m === "tps" ? (it.o ? tpsOf(s.trace, it.o.layout, s.pt) : it.h.tps) : (it.o ? rpsOf(s.trace, it.o.layout, s.pt) : it.h.rps);
+    const val = e => s.m === "r0" ? e.R0 : s.m === "tps" ? tpsOf(s.trace, e.layout, s.pt) : rpsOf(s.trace, e.layout, s.pt);
     const dg = s.m === "rps" ? 3 : s.m === "r0" ? 1 : 0;
-    const nm = { r0: "R0（GPU·s / 1M prefill token）", tps: TPSN, rps: "每卡 req/s" }[s.m];
     // one series per deployment so the legend can hide / show each bar
-    series = items.map((it, i) => ({ name: it.o ? (it.o.layout === "virtual" ? "ideal" : cmpName(it.o)) : (it.h.layout === "pp8" ? "PP8（同库 db8all）" : it.h.name + "（无 Analyzer）"),
-      type: "bar", stack: "a", barWidth: "55%",
-      data: items.map((_, j) => j === i && val(it) != null ? { value: val(it), tip: tipBase(it), itemStyle: itemStyle(it) } : { value: null }),
+    series = rows.map((e, i) => ({ name: nameOf(e.layout), type: "bar", stack: "a", barWidth: "55%",
+      data: rows.map((_, j) => j === i ? { value: val(e), tip: tip(e), itemStyle: istyle(e) } : { value: null }),
       label: { show: true, position: "top", color: css("--fg"), fontSize: 11, formatter: p => p.value == null ? "" : fmt(p.value, dg) },
-      tooltip: { formatter: p => p.data.tip }, itemStyle: itemStyle(it) })).filter((_, i) => val(items[i]) != null);
-    yAxis = yax("value", { r0: "GPU·s / 1M prefill token", tps: "实际计算 prefill tok/s/GPU", rps: "req/s/GPU" }[s.m]);
+      tooltip: { formatter: p => p.data.tip }, itemStyle: istyle(e) }));
+    yAxis = yax("value", { r0: "R0：GPU·s / 1M prefill token", tps: "实际计算 prefill tok/s/GPU", rps: "req/s/GPU" }[s.m]);
   }
-  return base({ xAxis: ax("category", "", { data: cats, axisLabel: { color: css("--muted"), fontSize: 11, interval: 0 } }), yAxis, series, grid: { left: 80, right: 28, top: 50, bottom: 70 } });
+  return base({ xAxis: ax("category", "", { data: cats, axisLabel: { color: css("--muted"), fontSize: 11, interval: 0 } }), yAxis, series, grid: { left: 80, right: 28, top: 50, bottom: 86 } });
 });
 
-/* ================= 1a TP8 indexer split (wt-m4-idxsplit FINAL.md §5.1) ================= */
-const IDXS = [ // trace, point, mode, C, req/s/GPU, p50, p90, p99 (ms)
-  ["agentx", "TTFT 1 s", "replicated", "152–156", 0.8505, 393, 1639, 11147], ["agentx", "TTFT 1 s", "rows", "168–172", 0.9622, 384, 1752, 11553],
-  ["agentx", "饱和", "replicated", "256", 1.1724, 10783, 23287, 38056], ["agentx", "饱和", "rows", "272", 1.2690, 10636, 19540, 31547],
-];
-reg("pf_idx", { trace: "agentx" }, s => {
-  const rows = IDXS.filter(r => r[0] === s.trace), pts = [...new Set(rows.map(r => r[1]))];
-  return base({ xAxis: ax("category", "", { data: pts }), yAxis: yax("value", "req/s/GPU"),
-    series: [["replicated", "--c-e"], ["rows", "--c-a"]].map(([m, c]) => ({ name: m, type: "bar", barGap: "10%", itemStyle: { color: css(c) },
-      label: { show: true, position: "top", color: css("--fg"), fontSize: 11, formatter: p => fmt(p.value, 4) },
-      data: pts.map(pt => { const r = rows.find(x => x[1] === pt && x[2] === m), b = rows.find(x => x[1] === pt && x[2] === "replicated");
-        return { value: r[4], tip: `<b>TP8 · ${m}</b> · ${TRN[s.trace]} ${pt} · C ${r[3]}<br>每卡 <b>${fmt(r[4], 4)}</b> req/s` + (m === "rows" ? `（相对 replicated ${r[4] >= b[4] ? "+" : ""}${fmt((r[4] / b[4] - 1) * 100, 1)}%）` : "") + `<br>TTFT p50 / p90 / p99 ${fmt(r[5], 0)} / ${fmt(r[6], 0)} / ${fmt(r[7], 0)} ms` }; }),
-      tooltip: { formatter: p => p.data.tip } })) });
+/* every run of the sweep: TTFT against req/s, one line per deployment */
+const stable = r => Math.abs(r.drift) <= 25 && r.oldest < 600;
+reg("pf_curve", { trace: "agentx", y: "p50" }, s => {
+  const ser = LAYS.map(lay => {
+    const pts = D.curves.filter(r => r.trace === s.trace && r.layout === lay && r.n > 0 && r[s.y] > 0).sort((a, b) => a.c - b.c);
+    if (!pts.length) return null;
+    const [c, st] = STY[lay];
+    return line(nameOf(lay), css(c), pts.map(r => ({ x: r.rps, y: r[s.y], symbol: stable(r) ? undefined : "emptyCircle",
+      tip: `${TRN[s.trace]}（${WINN[s.trace]}）· C${r.c} · ${fmt(r.n, 0)} 个请求<br>每卡 <b>${fmt(r.rps, 3)}</b> req/s · 实际计算 ${fmt(r.tps, 0)} prefill tok/s` +
+        `<br>TTFT 均值 ${fmt(r.mean, 2)} s · p50 / p90 / p99 <b>${fmt(r.p50, 2)} / ${fmt(r.p90, 2)} / ${fmt(r.p99, 1)} s</b>` +
+        `<br>忙碌率 ${fmt(r.busy, 1)}% · ${driftTxt(r.drift)} · 最老未完成 ${fmt(r.oldest, 0)} s` + (stable(r) ? "" : `<br><span style="color:var(--warn)">不稳定（漂移超过 ±25% 或最老未完成 ≥ 600 s），不参与选点</span>`) })),
+      Object.assign({ size: 6 }, st, { size: lay === "virtual" ? 8 : 6 }));
+  }).filter(Boolean);
+  const yn = { mean: "TTFT 均值", p50: "TTFT p50", p90: "TTFT p90", p99: "TTFT p99" }[s.y];
+  return base({ xAxis: ax("value", "每卡 req/s", { scale: true }), yAxis: yax("log", `${yn}（s，log）`), series: ser });
 });
 
 /* ================= 1b kernel breakdown ================= */
 function stackOf(o, rung) {
-  // returns {cat: value}; obs = category R2 + idle + imbalance (sums to R0)
+  // returns {cat: value}; obs = category R2 (without routing imbalance) + idle + imbalance (sums to R0)
   const out = {};
-  if (rung === "R6" && o.layout === "pp8") { out.r6 = o.R6; return out; }
   for (const c of CATS) {
     const k = kindOf(o.run, c); if (!k) continue;
     out[c] = rung === "obs" ? k.observed - k.routing_imbalance : k[rung];
@@ -295,23 +265,20 @@ function stackOf(o, rung) {
   if (rung === "obs") { out.idle = o.idle; out.imb = o.imbalance; }
   return out;
 }
-const RUNGN = { obs: "实测", R4a: "R4a（sustained 上限）", R5: "R5（规格峰值）", R6: "R6（必要工作）" };
-/* achieved throughput per category: FLOPs = Analyzer necessary work (model.work) per 1M prefill token; see AUDIT.md */
-const BD_LAY = ["pp8", "dp8", "pp1dp8_late_even", "pp2dp4_late_even", "pp4dp2_late_even", "virtual"];
+/* achieved throughput per category: FLOPs = necessary work per 1M prefill token (build_data.py) ÷ measured GPU time */
+const BD_SET = { main: ["virtual", "pp2dp4_late_even", "pp4dp2_late_even", "pp1dp8_late_even", "pp8", "dp8"], all: LAYS };
 const PK = D.peaks;
 function achieved(o, c, seg) {
-  // returns {kind:"tf"|"tb", v, peakPct, note} or null; seg = category GPU·s/1M (R2)
   const f = (D.flops[o.run] || {})[c], k = kindOf(o.run, c);
   if (!seg || !k) return null;
-  if (f && f.flops > 0) return { kind: "tf", v: f.flops / seg / 1e12, flops: f.flops, note: "必要 FLOPs ÷ 实测 GPU 时间" };
-  if (c === "gemm") return { kind: "tf", v: k.R5 * PK.fp8_tflops / seg, flops: k.R5 * PK.fp8_tflops * 1e12, note: "R5 反推（该部署无逐位置必要工作）：R5 × FP8 峰值 ÷ 实测" };
+  if (f && f.flops > 0) return { kind: "tf", v: f.flops / seg / 1e12, flops: f.flops, note: c === "moe" ? "必要 FLOPs（按模型配置：64 个 MoE 层 × top-4 + 1 个共享专家 + gate）÷ 实测 GPU 时间" : "必要 FLOPs（model.work）÷ 实测 GPU 时间" };
   if (c === "other") return { kind: "tb", v: k.R5 * PK.hbm_tbps / seg, note: "R5 反推：R5 × HBM 峰值 ÷ 实测（访存受限，近似）" };
   return null;
 }
 const achFmt = a => a ? (a.kind === "tf" ? `${fmt(a.v, 0)} TFLOPS` : `${fmt(a.v, 2)} TB/s`) : null;
 const achPct = a => a ? a.v / (a.kind === "tf" ? PK.fp8_tflops : PK.hbm_tbps) * 100 : null;
-reg("pf_bd", { pt: "ttft", trace: "agentx" }, s => {
-  const rows = effPick(s.trace, s.pt).filter(o => BD_LAY.includes(o.layout)).sort((a, b) => BD_LAY.indexOf(a.layout) - BD_LAY.indexOf(b.layout));
+reg("pf_bd", { pt: "ttft", trace: "agentx", set: "main" }, s => {
+  const rows = effPick(s.trace, s.pt).filter(o => BD_SET[s.set].includes(o.layout));
   renderHeat(s);
   const stacks = rows.map(o => stackOf(o, "obs"));
   const tots = stacks.map(st => Object.values(st).reduce((a, b) => a + b, 0));
@@ -319,24 +286,21 @@ reg("pf_bd", { pt: "ttft", trace: "agentx" }, s => {
   const flo = rows.map(o => { const f = D.flops[o.run] || {}; const cs = ["moe", "gemm", "attn", "idx"]; return cs.every(c => f[c] && f[c].flops > 0) ? cs.reduce((t, c) => t + f[c].flops, 0) : null; });
   const xmax = Math.ceil(Math.max(...tots) * 1.02 / 10) * 10, el = document.getElementById("pf_bd");
   const plotW = Math.max(200, (el ? el.clientWidth : 900) - 130 - 250);
-  const name = o => o.layout === "virtual" ? "ideal" : o.name;
-  const barSum = i => {
-    const o = rows[i];
-    return flo[i] != null
-      ? `<br>本柱 ${fmt(tots[i], 1)} GPU·s/1M（= R0）· 平均 <b>${fmt(flo[i] / tots[i] / 1e12, 0)} TFLOPS</b>（含 idle 与不均衡）· 仅 kernel 时间 ${fmt(flo[i] / kern[i] / 1e12, 0)} TFLOPS<br>总必要 FLOPs ${fmt(flo[i] / 1e15, 1)} PFLOP / 1M token`
-      : `<br>本柱 ${fmt(tots[i], 1)} GPU·s/1M（= R0）· 平均 TFLOPS：<b>n/a</b>（Analyzer 未给出该部署的逐位置必要 FLOPs）`;
-  };
+  const name = o => nameOf(o.layout);
+  const barSum = i => flo[i] != null
+    ? `<br>本柱 ${fmt(tots[i], 1)} GPU·s/1M（= R0）· 平均 <b>${fmt(flo[i] / tots[i] / 1e12, 0)} TFLOPS</b>（含 idle 与不均衡）· 仅 kernel 时间 ${fmt(flo[i] / kern[i] / 1e12, 0)} TFLOPS<br>总必要 FLOPs ${fmt(flo[i] / 1e15, 1)} PFLOP / 1M token`
+    : `<br>本柱 ${fmt(tots[i], 1)} GPU·s/1M（= R0）`;
   const order = [...CATS, "imb", "idle"];
   const series = order.filter(c => stacks.some(st => st[c] != null && st[c] > 0)).map(c => ({
     name: CATN[c], type: "bar", stack: "a", barWidth: "56%", itemStyle: { color: css(CATC[c]) },
     label: { show: true, position: "inside", color: "#fff", fontSize: 11, formatter: p => p.data.lab || "" },
     data: rows.map((o, i) => {
       const v = stacks[i][c]; if (v == null) return { value: null };
-      const k = kindOf(o.run, c), a = CATS.includes(c) ? achieved(o, c, v) : null;
-      let tip = `<b>${name(o)}</b> · ${o.ep} · c${o.c} · ${PTN[s.pt]}<br><b style="color:${css(CATC[c])}">${CATN[c]}</b> <b>${fmt(v, 2)}</b> GPU·s/1M · 占本柱 ${fmt(v / tots[i] * 100, 1)}%`;
+      const k = kindOf(o.run, c), a = CATS.includes(c) ? achieved(o, c, v) : null, op = opsOf(o.trace, o.layout, s.pt);
+      let tip = `<b>${name(o)}</b> · ${o.ep} · Analyzer C${o.c} · ${ptLab(s.trace, s.pt)}（吞吐 ${fmt(op.rps, 3)} req/s/GPU）<br><b style="color:${css(CATC[c])}">${CATN[c]}</b> <b>${fmt(v, 2)}</b> GPU·s/1M · 占本柱 ${fmt(v / tots[i] * 100, 1)}%`;
       if (a) tip += `<br>达到 <b>${achFmt(a)}</b>（${fmt(achPct(a), 0)}% 的 ${a.kind === "tf" ? `${PK.gpu} FP8 稠密峰值 ${fmt(PK.fp8_tflops, 0)} TFLOPS` : `HBM 峰值 ${PK.hbm_tbps} TB/s`}）<br><span style="color:${css("--muted")}">${a.note}</span>`;
-      else if (CATS.includes(c)) tip += `<br>达到：<b>n/a</b>（该部署缺该类别的必要 FLOPs）`;
       if (k) tip += `<br>R4a÷实测 ${fmt(k.R4a / k.observed, 2)} · 瓶颈 ${BOUND[k.bound] || k.bound || "—"}`;
+      if (c === "imb") tip += `<br>其中 MegaMoE 路由不均衡 ${fmt(o.imbalance_routing, 2)}`;
       if (c === "idle" || c === "imb") tip += `<br>可消除损失（不属于任何 kernel）`;
       tip += barSum(i) + (k ? `<br><i>点击查看 kernel 明细</i>` : "");
       const lab = a && v / xmax * plotW >= 78 ? achFmt(a).replace(" TFLOPS", " TF") : "";
@@ -347,11 +311,11 @@ reg("pf_bd", { pt: "ttft", trace: "agentx" }, s => {
   series.push({ name: "合计", type: "bar", stack: "a", silent: true, itemStyle: { color: "transparent" }, tooltip: { show: false },
     data: rows.map((o, i) => ({ value: 0, tot: i })),
     label: { show: true, position: "right", color: css("--fg"), fontSize: 12, lineHeight: 17, align: "left",
-      formatter: p => { const i = p.data.tot; return `{b|${fmt(tots[i], 1)} GPU·s/1M}\n` + (flo[i] != null ? `{b|平均 ${fmt(flo[i] / tots[i] / 1e12, 0)} TFLOPS}` : `{m|平均 TFLOPS n/a}`); },
-      rich: { b: { fontWeight: 600, color: css("--fg"), fontSize: 12 }, m: { color: css("--muted"), fontSize: 12 } } } });
+      formatter: p => { const i = p.data.tot; return `{b|${fmt(tots[i], 1)} GPU·s/1M}\n` + (flo[i] != null ? `{b|平均 ${fmt(flo[i] / tots[i] / 1e12, 0)} TFLOPS}` : ""); },
+      rich: { b: { fontWeight: 600, color: css("--fg"), fontSize: 12 } } } });
   return base({ grid: { left: 130, right: 250, top: 50, bottom: 50 },
     legend: { type: "scroll", top: 8, left: 8, right: 8, data: series.slice(0, -1).map(x => x.name), textStyle: { color: css("--fg"), fontSize: 12 }, itemWidth: 22, itemHeight: 10 },
-    yAxis: ax("category", "", { data: rows.map(o => `${name(o).replace(" late+even", "\nlate+even")}\nc${o.c}`), inverse: true, axisLabel: { color: css("--fg"), fontSize: 11, interval: 0, lineHeight: 15 } }),
+    yAxis: ax("category", "", { data: rows.map(o => `${name(o).replace("（v6）", "\n（v6）").replace(" 基础版", "\n基础版")}\nC${o.c}`), inverse: true, axisLabel: { color: css("--fg"), fontSize: 11, interval: 0, lineHeight: 15 } }),
     xAxis: ax("value", "GPU·s / 1M prefill token（柱总长 = R0）", { max: xmax }), series });
 });
 function heatColor(e) {
@@ -362,28 +326,28 @@ function heatColor(e) {
 function renderHeat(s) {
   const el = document.getElementById("pf_heat"); if (!el) return;
   const rows = effPick(s.trace, s.pt);
-  let h = `<table class="heat"><thead><tr><th class="l">类别 \\ 部署（${TRN[s.trace]} ${PTN[s.pt]}）</th>` + rows.map(o => `<th>${o.layout === "virtual" ? "ideal" : o.name}<br><span class="sub">${o.ep} · c${o.c}</span></th>`).join("") + `</tr></thead><tbody>`;
+  let h = `<table class="heat"><thead><tr><th class="l">类别 \\ 部署（${ptLab(s.trace, s.pt)}）</th>` + rows.map(o => `<th>${nameOf(o.layout)}<br><span class="sub">${o.ep} · C${o.c}</span></th>`).join("") + `</tr></thead><tbody>`;
   for (const c of CATS) {
     h += `<tr><td class="l"><span class="dot" style="background:${css(CATC[c])}"></span>${CATN[c]}</td>`;
     for (const o of rows) {
       const k = kindOf(o.run, c);
       if (!k || !k.observed) { h += `<td class="na">—</td>`; continue; }
       const e = k.R4a / k.observed;
-      h += `<td class="hc" data-run="${o.run}" data-cat="${c}" style="background:${heatColor(e)};color:${e > 0.6 ? "var(--surface)" : "var(--fg)"}" title="R4a ${fmt(k.R4a, 2)} ÷ 实测 ${fmt(k.observed, 2)}；kernel_gap ${fmt(k.kernel_gap, 2)}">${fmt(e, 2)}</td>`;
+      h += `<td class="hc" data-run="${o.run}" data-cat="${c}" style="background:${heatColor(e)};color:${e > 0.6 ? "var(--surface)" : "var(--fg)"}" title="${nameOf(o.layout)} · ${CATN[c]}：R4a ${fmt(k.R4a, 2)} ÷ 实测 ${fmt(k.observed, 2)}；kernel_gap ${fmt(k.kernel_gap, 2)}">${fmt(e, 2)}</td>`;
     }
     h += `</tr>`;
   }
   h += `<tr><td class="l"><b>整体</b> R4a ÷ R0</td>` + rows.map(o => `<td>${fmt(o.R4a / o.R0, 2)}</td>`).join("") + `</tr></tbody></table>`;
   el.innerHTML = h;
-  el.querySelectorAll("td.hc").forEach(td => td.addEventListener("click", () => showDetail(td.dataset.run, td.dataset.cat)));
+  el.querySelectorAll("td.hc").forEach(td => td.addEventListener("click", () => showDetail(td.dataset.run, td.dataset.cat, s.pt)));
 }
-function showDetail(run, cat) {
-  const el = document.getElementById("pf_detail"), o = D.eff.find(x => x.run === run), k = kindOf(run, cat);
+function showDetail(run, cat, pt) {
+  const el = document.getElementById("pf_detail"), o = D.eff.find(x => x.run === run && (!pt || x.pt === pt)) || D.eff.find(x => x.run === run), k = kindOf(run, cat);
   if (!el || !o || !k) return;
   const kl = D.eff_kindlv.filter(x => x.run === run && x.cat === cat).sort((a, b) => b.observed - a.observed);
-  let h = `<h4>${o.layout === "virtual" ? "ideal" : o.name} · ${CATN[cat]} · ${TRN[o.trace]} ${PTN[o.pt]} c${o.c}</h4>` +
+  let h = `<h4>${nameOf(o.layout)} · ${CATN[cat]} · ${ptLab(o.trace, o.pt)} · Analyzer C${o.c}</h4>` +
     `<p class="kv"><span>EP 宽度 <b>${o.ep}</b></span><span>瓶颈（抽样）<b>${BOUND[k.bound] || k.bound || "—"}</b></span><span>占 kernel 时间 <b>${fmt(k.share * 100, 1)}%</b></span>` +
-    `<span>实测 <b>${fmt(k.observed, 2)}</b>（路由不均衡 ${fmt(k.routing_imbalance, 2)}）</span><span>R3 ${fmt(k.R3, 2)} · R4a ${fmt(k.R4a, 2)} · R5 ${fmt(k.R5, 2)} · R6 ${k.R6 == null ? "n/a†" : fmt(k.R6, 2)}</span>` +
+    `<span>实测 <b>${fmt(k.observed, 2)}</b>（路由不均衡 ${fmt(k.routing_imbalance, 2)}）</span><span>R3 ${fmt(k.R3, 2)} · R4a ${fmt(k.R4a, 2)} · R5 ${fmt(k.R5, 2)} · R6 ${k.R6 == null ? "n/a" : fmt(k.R6, 2)}</span>` +
     `<span>kernel_gap（R3−R4a）<b>${fmt(k.kernel_gap, 2)}</b></span><span>R4a ÷ 实测 <b>${fmt(k.R4a / k.observed, 2)}</b></span></p>`;
   h += `<table><thead><tr><th class="l">kernel（kind）</th><th>实测</th><th>R4a</th><th>R5</th><th>R6</th><th>kernel_gap</th><th>R4a ÷ 实测</th><th>占本类</th></tr></thead><tbody>` +
     kl.map(x => `<tr><td class="l"><code>${x.kind}</code></td><td>${fmt(x.observed, 3)}</td><td>${fmt(x.R4a, 3)}</td><td>${fmt(x.R5, 3)}</td><td>${x.R6 == null ? "n/a" : fmt(x.R6, 3)}</td><td>${fmt(x.kernel_gap, 3)}</td><td>${x.observed ? fmt(x.R4a / x.observed, 2) : "—"}</td><td>${fmt(x.observed / k.observed * 100, 1)}%</td></tr>`).join("") +
@@ -392,61 +356,28 @@ function showDetail(run, cat) {
 }
 function bindBdClick() {
   const c = charts.pf_bd; if (!c || !c.inst || c.bound) return;
-  c.inst.on("click", p => { if (p.data && p.data.run && CATS.includes(p.data.cat)) { showDetail(p.data.run, p.data.cat); document.getElementById("pf_detail").scrollIntoView({ behavior: "smooth", block: "nearest" }); } });
+  c.inst.on("click", p => { if (p.data && p.data.run && CATS.includes(p.data.cat)) { showDetail(p.data.run, p.data.cat, state.pf_bd.pt); document.getElementById("pf_detail").scrollIntoView({ behavior: "smooth", block: "nearest" }); } });
   c.bound = true;
 }
-
-/* ================= 1b' db7 -> db8 ================= */
-const KCOL = ["--c-a", "--c-b", "--c-c", "--c-d", "--c-f", "--c-h", "--c-e", "--c-g", "--accent", "--warn", "--ok", "--bad"];
-reg("pf_db8", { cat: "idx", pt: "ttft", trace: "agentx" }, s => {
-  const rows = effPick(s.trace, s.pt).filter(o => !o.hyb);
-  const sets = [["db7_attnbest", D.eff_db7, D.eff_kinds_db7, D.eff_kindlv_db7, 0.42], ["db8", D.eff, D.eff_kinds, D.eff_kindlv, 1]];
-  const val = (kinds, kl, run, key) => s.cat === "all" ? ((kinds.find(k => k.run === run && k.cat === key) || {}).observed) : kl.filter(x => x.run === run && x.cat === s.cat && x.kind === key).reduce((a, x) => a + x.observed, 0) || null;
-  const keys = s.cat === "all" ? CATS : [...new Set(D.eff_kindlv.concat(D.eff_kindlv_db7).filter(x => x.cat === s.cat && rows.some(o => o.run === x.run)).map(x => x.kind))]
-    .sort((a, b) => D.eff_kindlv_db7.filter(x => x.kind === b && x.cat === s.cat).reduce((t, x) => t + x.observed, 0) - D.eff_kindlv_db7.filter(x => x.kind === a && x.cat === s.cat).reduce((t, x) => t + x.observed, 0));
-  const series = [];
-  keys.forEach((key, i) => {
-    const color = css(s.cat === "all" ? CATC[key] : KCOL[i % KCOL.length]), nm = s.cat === "all" ? CATN[key] : key;
-    for (const [db, E, K, KL, op] of sets) {
-      series.push({ name: nm, type: "bar", stack: db, barGap: "12%", barWidth: "32%", itemStyle: { color, opacity: op },
-        data: rows.map(o => { const run = o.run, v = val(K, KL, run, key);
-          if (!v) return { value: null };
-          const tot = keys.reduce((t, k2) => t + (val(K, KL, run, k2) || 0), 0), other = sets.find(x => x[0] !== db), ov = val(other[2], other[3], run, key);
-          return { value: v, tip: `<b>${o.layout === "virtual" ? "ideal" : o.name}</b> · ${o.ep} · c${o.c} · ${TRN[s.trace]} ${PTN[s.pt]}<br>口径 <b>${db}</b><br><span style="color:${color}">■</span> ${nm} <b>${fmt(v, 3)}</b> GPU·s/1M prefill token<br>另一口径 ${other[0]}：${fmt(ov, 3)}` + (ov ? `（${db === "db8" ? "db8 ÷ db7ab" : "db7ab ÷ db8"} ${fmt(v / ov, 3)}）` : "") + `<br>本柱合计 ${fmt(tot, 2)}` };
-        }), tooltip: { formatter: p => p.data.tip } });
-    }
-  });
-  const t = document.getElementById("t_db8");
-  return base({ grid: { left: 80, right: 28, top: 70, bottom: 50 },
-    xAxis: ax("category", "", { data: rows.map(xlab), axisLabel: { color: css("--muted"), fontSize: 11, interval: 0 } }),
-    yAxis: yax("value", "GPU·s / 1M prefill token（左柱 db7_attnbest，右柱 db8）"), series });
-});
-reg("t_db8", { trace: "agentx" }, s => {
-  const rows = D.db8_compare.filter(r => r.trace === s.trace);
-  const cell = (a, b, d) => `${fmt(a, d)} → <b>${fmt(b, d)}</b>`;
-  return `<table><thead><tr><th class="l">部署</th><th>c</th><th>R0</th><th>R4a</th><th>R6</th><th>indexer 整类</th><th>block selection</th><th>prefill_fused 叶</th><th>attention</th></tr></thead><tbody>` +
-    rows.map(r => `<tr><td class="l">${r.deployment}</td><td>${r.c}</td><td>${cell(r.R0_db7ab, r.R0_db8, 1)}</td><td>${cell(r.R4a_db7ab, r.R4a_db8, 1)}</td><td>${cell(r.R6_db7ab, r.R6_db8, 1)}</td><td>${cell(r.idx_db7ab, r.idx_db8, 1)} ${fmt((r.idx_db8 / r.idx_db7ab - 1) * 100, 1)}%</td><td>${cell(r.sel_db7ab, r.sel_db8, 1)}</td><td>${cell(r.pf_db7ab, r.pf_db8, 1)}</td><td>${cell(r.attn_db7ab, r.attn_db8, 1)}</td></tr>`).join("") +
-    `</tbody></table><p class="src" style="padding:0 12px">db7_attnbest → db8（左 → 右），单位 GPU·s / 1M prefill token；ideal 不在 compare.csv 中。</p>`;
-}, true);
 
 /* ================= 1c ladder ================= */
 const WF = [["idle", "R0", "R1"], ["imbalance", "R1", "R2"], ["config", "R2", "R3"], ["kernel", "R3", "R4a"], ["power", "R4a", "R4b"], ["hardware", "R4b", "R5"], ["redundant", "R5", "R6"]];
 const WFN = { idle: "idle", imbalance: "不均衡", config: "config", kernel: "kernel", power: "power", hardware: "hardware", redundant: "非必要工作" };
-reg("pf_wf", { lay: "dp8", pt: "ttft", trace: "agentx" }, s => {
-  const o = D.eff.find(x => x.trace === s.trace && x.pt === s.pt && x.layout === s.lay);
+reg("pf_wf", { lay: "pp2dp4_late_even", pt: "ttft", trace: "agentx" }, s => {
+  const o = effOf(s.trace, s.lay, s.pt);
   if (!o) return placeholder("无此点");
   const cats = ["R0 实际", ...WF.map(w => WFN[w[0]]), "R6 必要"];
-  const baseV = [0], val = [o.R0], tips = [`R0 实际 <b>${fmt(o.R0, 1)}</b>（Analyzer 整次运行窗口）`];
+  const baseV = [0], val = [o.R0], tips = [`R0 实际 <b>${fmt(o.R0, 1)}</b>（Analyzer 整次运行）`];
   for (const [g, a, b] of WF) { const d = o[a] - o[b]; baseV.push(o[b]); val.push(d);
     tips.push(`${a} → ${b}：<b>${WFN[g]}</b> ${fmt(d, 2)} GPU·s/1M<br>占 R0 ${fmt(d / o.R0 * 100, 1)}%<br>${a} ${fmt(o[a], 1)} → ${b} ${fmt(o[b], 1)}` + (g === "imbalance" ? `<br>其中路由不均衡 ${fmt(o.imbalance_routing, 2)}` : "")); }
-  baseV.push(0); val.push(o.R6); tips.push(`R6 必要工作 <b>${fmt(o.R6, 1)}</b>（R7 ${fmt(o.R7, 1)}）` + (o.layout === "pp8" ? "<br>PP8：集群级 R6" : ""));
-  const nm = `${o.layout === "virtual" ? "ideal" : o.name} · ${o.ep} · c${o.c}`;
+  baseV.push(0); val.push(o.R6); tips.push(`R6 必要工作 <b>${fmt(o.R6, 1)}</b>（R7 ${fmt(o.R7, 1)}）`);
+  const nm = `${nameOf(o.layout)} · ${o.ep} · Analyzer C${o.c}`;
   return base({ legend: { show: true, top: 8, left: 8, data: [nm], textStyle: { color: css("--fg"), fontSize: 12 } },
     xAxis: ax("category", "", { data: cats, axisLabel: { color: css("--muted"), fontSize: 11, interval: 0 } }),
     yAxis: yax("value", "GPU·s / 1M prefill token"),
     series: [{ type: "bar", stack: "w", itemStyle: { color: "transparent" }, silent: true, data: baseV, tooltip: { show: false } },
       { name: nm, type: "bar", stack: "w", barWidth: "55%", data: val.map((v, i) => ({ value: v, tip: tips[i], itemStyle: { color: css(i === 0 || i === val.length - 1 ? "--accent" : "--c-b"), opacity: i === 0 || i === val.length - 1 ? 1 : 0.75 } })),
-        label: { show: true, position: "top", color: css("--fg"), fontSize: 11, formatter: p => fmt(p.value, 1) }, tooltip: { formatter: p => `<b>${nm}</b><br>${p.data.tip}` } }] });
+        label: { show: true, position: "top", color: css("--fg"), fontSize: 11, formatter: p => fmt(p.value, 1) }, tooltip: { formatter: p => `<b>${nm}</b> · ${ptLab(s.trace, s.pt)}<br>${p.data.tip}<br>吞吐 ${fmt(rpsOf(s.trace, s.lay, s.pt), 3)} req/s/GPU` } }] });
 });
 const ERUNGS = ["R0", "R2", "R3", "R4a", "R4b", "R5", "R6"];
 const GAPNAME = { R2: "idle + imbalance", R3: "config", R4a: "kernel", R4b: "power", R5: "hardware", R6: "redundant" };
@@ -456,47 +387,48 @@ reg("f_eff", { trace: "agentx", pt: "sat", y: "abs" }, s => {
     const [c, st] = STY[o.layout];
     const pts = ERUNGS.map((k, i) => {
       const v = o[k], iv = ideal[k], prev = i ? o[ERUNGS[i - 1]] : null;
-      let tip = `${TRN[o.trace]} · ${PTN[o.pt]} · c${o.c} · ${o.ep}<br><b>${k} = ${fmt(v, 1)}</b> GPU·s/1M prefill token`;
+      let tip = `${ptLab(o.trace, o.pt)} · Analyzer C${o.c} · ${o.ep}<br><b>${k} = ${fmt(v, 1)}</b> GPU·s/1M prefill token`;
       if (prev != null) tip += `<br>比 ${ERUNGS[i - 1]} 少 ${fmt(prev - v, 1)}（${GAPNAME[k]}）`;
       tip += `<br>ideal 同级 ${fmt(iv, 1)}，比值 ${fmt(v / iv, 2)}×`;
       return { x: k, y: s.y === "abs" ? v : v / iv, tip };
     });
-    return line(o.layout === "virtual" ? "ideal" : o.name, css(c), pts, Object.assign({ size: 7 }, st));
+    return line(nameOf(o.layout), css(c), pts, Object.assign({ size: 7 }, st));
   });
   return base({ xAxis: ax("category", "阶梯（每级去掉一种损失）", { data: ERUNGS, boundaryGap: false }),
-    yAxis: s.y === "abs" ? yax("log", "GPU·s / 1M prefill token（log）", { min: 20, max: 600 }) : yax("log", "÷ ideal 同级（log）"), series: ser });
+    yAxis: s.y === "abs" ? yax("log", "GPU·s / 1M prefill token（log）") : yax("log", "÷ ideal 同级（log）"), series: ser });
 });
 
 /* ================= 1d explanations ================= */
 reg("t_dp8", {}, () => {
   const rows = D.eff.filter(o => o.layout === "dp8").sort((a, b) => a.trace.localeCompare(b.trace) || a.c - b.c);
-  return `<table><thead><tr><th class="l">DP8 点</th><th>c</th><th>R0</th><th>idle</th><th>不均衡</th><th>kernel（R2）</th><th>idle + 不均衡占 R0</th><th>TTFT p50 / p90 / p99（s，TTFT lane 的 c）</th></tr></thead><tbody>` +
-    rows.map(o => { const t = ttftOf(o.trace, "dp8", o.pt);
-      return `<tr><td class="l">${TRN[o.trace]} ${PTN[o.pt]}</td><td>${o.c}</td><td>${fmt(o.R0, 1)}</td><td>${fmt(o.idle, 1)}</td><td>${fmt(o.imbalance, 1)}</td><td>${fmt(o.R2, 1)}</td><td>${fmt((o.idle + o.imbalance) / o.R0 * 100, 0)}%</td><td>${t ? `${fmt(t.p50, 2)} / ${fmt(t.p90, 2)} / ${fmt(t.p99, 1)}（c${t.c}）` : "—"}</td></tr>`; }).join("") +
+  return `<table><thead><tr><th class="l">DP8 点</th><th>Analyzer C</th><th>R0</th><th>idle</th><th>不均衡</th><th>其中路由</th><th>kernel（Σ R2）</th><th>idle + 不均衡占 R0</th><th>TTFT p50 / p90 / p99（s）</th><th>每卡 req/s</th></tr></thead><tbody>` +
+    rows.map(o => { const t = opsOf(o.trace, "dp8", o.pt);
+      return `<tr><td class="l">${ptLab(o.trace, o.pt)}</td><td>${o.c}</td><td>${fmt(o.R0, 1)}</td><td>${fmt(o.idle, 1)}</td><td>${fmt(o.imbalance, 1)}</td><td>${fmt(o.imbalance_routing, 1)}</td><td>${fmt(o.R2, 1)}</td><td>${fmt((o.idle + o.imbalance) / o.R0 * 100, 0)}%</td><td>${fmt(t.p50, 2)} / ${fmt(t.p90, 2)} / ${fmt(t.p99, 1)}（${cspan(t)}）</td><td>${fmt(t.rps, 3)}</td></tr>`; }).join("") +
     `</tbody></table>`;
 }, true);
 reg("t_pp8", {}, () => {
-  const rows = D.eff.filter(o => o.layout === "pp8" && !o.noan).sort((a, b) => a.trace.localeCompare(b.trace) || a.c - b.c);
-  return `<table><thead><tr><th class="l">PP8 点</th><th>c</th><th>R6（集群）</th><th>ideal R6</th><th>差</th><th>PP8 MegaMoE R5</th><th>ideal MegaMoE R5</th><th>差</th></tr></thead><tbody>` +
-    rows.map(o => { const i = D.eff.find(x => x.trace === o.trace && x.pt === o.pt && x.layout === "virtual"), m = kindOf(o.run, "moe"), mi = kindOf(i.run, "moe");
-      return `<tr><td class="l">${TRN[o.trace]} ${PTN[o.pt]}</td><td>${o.c}</td><td>${fmt(o.R6, 1)}</td><td>${fmt(i.R6, 1)}</td><td class="best">${fmt(o.R6 - i.R6, 1)}</td><td>${fmt(m.R5, 1)}</td><td>${fmt(mi.R5, 1)}</td><td class="best">${fmt(m.R5 - mi.R5, 1)}</td></tr>`; }).join("") +
+  const rows = D.eff.filter(o => o.layout === "pp8").sort((a, b) => a.trace.localeCompare(b.trace) || a.c - b.c);
+  return `<table><thead><tr><th class="l">PP8 点</th><th>Analyzer C</th><th>R6</th><th>ideal R6</th><th>差</th><th>PP8 MegaMoE R6</th><th>ideal MegaMoE R6</th><th>差</th></tr></thead><tbody>` +
+    rows.map(o => { const i = effOf(o.trace, "virtual", o.pt), m = kindOf(o.run, "moe"), mi = kindOf(i.run, "moe");
+      return `<tr><td class="l">${ptLab(o.trace, o.pt)}</td><td>${o.c}</td><td>${fmt(o.R6, 1)}</td><td>${fmt(i.R6, 1)}</td><td class="best">${fmt(o.R6 - i.R6, 1)}</td><td>${fmt(m.R6, 1)}</td><td>${fmt(mi.R6, 1)}</td><td class="best">${fmt(m.R6 - mi.R6, 1)}</td></tr>`; }).join("") +
     `</tbody></table>`;
 }, true);
 reg("t_moe", { trace: "agentx", pt: "sat" }, s => {
   const rows = effPick(s.trace, s.pt);
-  return `<table><thead><tr><th>部署（MegaMoE）</th><th class="l">EP · c</th><th class="l">瓶颈（抽样）</th><th>占 kernel 时间</th><th>实测</th><th>R3</th><th>R4a</th><th>R5</th><th>kernel_gap<br>（R3−R4a）</th><th>R4a ÷ 实测</th></tr></thead><tbody>` +
+  return `<table><thead><tr><th>部署（MegaMoE）</th><th class="l">EP · C</th><th class="l">瓶颈（抽样）</th><th>占 kernel 时间</th><th>实测</th><th>R3</th><th>R4a</th><th>R5</th><th>kernel_gap<br>（R3−R4a）</th><th>R4a ÷ 实测</th></tr></thead><tbody>` +
     rows.map(o => { const k = kindOf(o.run, "moe");
-      return `<tr${o.layout === "virtual" ? ' style="background:var(--tag)"' : ""}><td>${o.layout === "virtual" ? "ideal" : o.name}</td><td class="l">${o.ep} · c${o.c}</td><td class="l">${BOUND[k.bound] || k.bound}</td><td>${fmt(k.share * 100, 1)}%</td><td>${fmt(k.observed, 2)}</td><td>${fmt(k.R3, 2)}</td><td>${fmt(k.R4a, 2)}</td><td>${fmt(k.R5, 2)}</td><td${k.kernel_gap > 5 ? ' class="best"' : ""}>${fmt(k.kernel_gap, 2)}</td><td>${fmt(k.R4a / k.observed, 2)}</td></tr>`; }).join("") + `</tbody></table>`;
+      return `<tr${o.layout === "virtual" ? ' style="background:var(--tag)"' : ""}><td>${nameOf(o.layout)}</td><td class="l">${o.ep} · C${o.c}</td><td class="l">${BOUND[k.bound] || k.bound}</td><td>${fmt(k.share * 100, 1)}%</td><td>${fmt(k.observed, 2)}</td><td>${fmt(k.R3, 2)}</td><td>${fmt(k.R4a, 2)}</td><td>${fmt(k.R5, 2)}</td><td${k.kernel_gap > 5 ? ' class="best"' : ""}>${fmt(k.kernel_gap, 2)}</td><td>${fmt(k.R4a / k.observed, 2)}</td></tr>`; }).join("") + `</tbody></table>`;
 }, true);
 reg("t_tp8", {}, () => {
-  let h = `<table><thead><tr><th class="l">AgentX 点</th><th class="l">类别</th><th>TP8 实测</th><th>ideal 实测</th><th>TP8 ÷ ideal</th><th>TP8 R5</th><th>TP8 R6</th><th>ideal R6</th></tr></thead><tbody>`;
-  for (const pt of ["ttft", "sat"]) {
-    const t = D.eff.find(o => o.trace === "agentx" && o.pt === pt && o.layout === "tp8"), i = D.eff.find(o => o.trace === "agentx" && o.pt === pt && o.layout === "virtual");
+  let h = `<table><thead><tr><th class="l">点</th><th class="l">类别</th><th>TP8 实测</th><th>ideal 实测</th><th>TP8 ÷ ideal</th><th>TP8 R5</th><th>TP8 R6</th><th>ideal R6</th></tr></thead><tbody>`;
+  for (const tr of ["agentx", "v31"]) for (const pt of ["ttft", "sat"]) {
+    const t = effOf(tr, "tp8", pt), i = effOf(tr, "virtual", pt);
     for (const c of ["attn", "idx"]) { const a = kindOf(t.run, c), b = kindOf(i.run, c);
-      h += `<tr><td class="l">${PTN[pt]}（TP8 c${t.c}）</td><td class="l">${CATN[c]}</td><td>${fmt(a.observed, 2)}</td><td>${fmt(b.observed, 2)}</td><td class="best">${fmt(a.observed / b.observed, 1)}×</td><td>${fmt(a.R5, 2)}</td><td>${fmt(a.R6, 2)}</td><td>${fmt(b.R6, 2)}</td></tr>`; }
+      h += `<tr><td class="l">${ptLab(tr, pt)}（TP8 C${t.c}）</td><td class="l">${CATN[c]}</td><td>${fmt(a.observed, 2)}</td><td>${fmt(b.observed, 2)}</td><td class="best">${fmt(a.observed / b.observed, 1)}×</td><td>${fmt(a.R5, 2)}</td><td>${fmt(a.R6, 2)}</td><td>${fmt(b.R6, 2)}</td></tr>`; }
   }
   return h + `</tbody></table>`;
 }, true);
+
 
 /* ================= 2 decode ================= */
 const EPC = { 8: "--c-e", 16: "--c-d", 32: "--c-b", 64: "--c-a" };
@@ -704,15 +636,6 @@ reg("t_h3", { lane: "step2" }, s => {
     rows.map(r => { const a = r.adhoc, b = r.db5, c = r.db7, big = a.gpu_s_per_1M && b.gpu_s_per_1M / a.gpu_s_per_1M > 1.1;
       return `<tr><td class="l">${r.coord}</td><td>${tt(a)}</td><td>${tt(b)}</td><td>${tt(c)}</td><td>${fmt(a.tok_s_gpu, 0)} / ${fmt(b.tok_s_gpu, 0)} / ${fmt(c.tok_s_gpu, 0)}</td><td>${fmt(a.gpu_s_per_1M, 1)} / ${fmt(b.gpu_s_per_1M, 1)} / ${fmt(c.gpu_s_per_1M, 1)}</td><td${big ? ' class="best"' : ""}>${rat(b.gpu_s_per_1M, a.gpu_s_per_1M)}</td><td>${rat(c.gpu_s_per_1M, b.gpu_s_per_1M)}</td></tr>`; }).join("") +
     `</tbody></table><p class="src" style="padding:0 12px">共 ${rows.length} 个点；db5÷ad-hoc 大于 1.1 的格加粗。</p>`;
-}, true);
-reg("t_impact", {}, () => {
-  let body = "";
-  const add = (rows, key, unit) => { const u = {}; rows.forEach(r => { if (r.routing === "uniform") u[r.point] = r[key]; });
-    rows.forEach(r => { const rel = u[r.point] ? (r[key] / u[r.point] - 1) * 100 : null;
-      body += `<tr><td>${r.point}<br><small style="color:var(--muted)">${unit}</small></td><td class="l">${r.routing === "borrowed" ? "<b>借用</b>" : r.routing}</td><td>${fmt(r.moe_ms, 2)}</td><td>${fmt(r.step_ms, 2)}</td><td>${fmt(r[key], 1)}</td><td>${r.routing === "uniform" ? "—" : (rel >= 0 ? "+" : "") + fmt(rel, 1) + "%"}</td><td>${fmt(r.ttft_p50_s, 3)} / ${fmt(r.ttft_p90_s, 3)} / ${fmt(r.ttft_p99_s, 3)}</td></tr>`; }); };
-  add(D.impact_decode, "out_tok_s_gpu", "decode · 输出 tok/s/GPU");
-  add(D.impact_prefill, "prefill_tok_s_gpu", "prefill · prefill tok/s/GPU");
-  return `<table><thead><tr><th>研究点</th><th class="l">路由</th><th>MoE ms/步</th><th>步长 ms</th><th>吞吐 tok/s/GPU</th><th>相对 uniform</th><th>TTFT p50 / p90 / p99（s）</th></tr></thead><tbody>` + body + "</tbody></table>";
 }, true);
 reg("t_rungs", { pol: "unlocked" }, s => {
   const rows = D.rungs.filter(r => r.policy === s.pol);
