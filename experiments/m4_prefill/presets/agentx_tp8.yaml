@@ -32,6 +32,7 @@ pools:
         model_config: model/config/minimax_m4.json
         fp8: true
         tp_size: 8
+        indexer_split: rows
         max_model_len: 1048576
         max_batch_tokens: 8192
         draft_tokens: 0
