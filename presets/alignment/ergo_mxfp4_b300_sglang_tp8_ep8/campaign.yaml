@@ -87,7 +87,7 @@ variants:
       # The MegaMoE rows are measured on the routes of the vLLM capture of the
       # same trace (SGLang's EPLB recorder does not support Ergo).
       routing: corpus
-      token_corpus_file: ../../../logs/20261202_2_ergo_b300_vllm_diverse100/profile_corpus/token_corpus/manifest.json
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@7d68f431935093151b5f3dc3a870e2823c15b406/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261201/manifest.json
     worker:
       type: speculative
       max_batch_tokens: 16384

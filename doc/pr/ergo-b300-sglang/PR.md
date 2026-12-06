@@ -185,11 +185,13 @@ Alignment Phase 2 is not run. This is review evidence, not an accepted baseline.
   has the tag's `spawned_by` column. It exists only in the local branch `dependency-tag`
   (also in wt-pd-cluster's submodule) and must be pushed before merge. Its parent
   `2cd7990c` is on the remote branch `build/vendored-openssl`.
-- **Hugging Face.** Nothing new is published. The B300 route corpus
-  (`logs/20261202_2_ergo_b300_vllm_diverse100/profile_corpus`) is not on
-  `UW-SyFI/servingstudio-workload`, so:
-  - the B300 packs reference it through a local `logs/` path;
-  - no SGLang public preset or public sim preset is added (no SGLang routing capture).
+- **Hugging Face.** The B300 vLLM diverse_100 capture is published as a replicate of
+  `20261202`: `UW-SyFI/servingstudio-workload@7d68f431935093151b5f3dc3a870e2823c15b406`,
+  `ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261201/` (manifest.json, routes.u16,
+  trace.csv with per-request acceptance, provenance.json; README row added). Its directory
+  date is the local capture date (2026-12-01 America/Los_Angeles; 2026-12-02 04:29 UTC,
+  the same UTC day as `20261202`). Both B300 packs pin it. No SGLang public preset or
+  public sim preset is added (no SGLang routing capture).
 - **profile_db:**
 
   | Kind | vLLM rows | SGLang rows |

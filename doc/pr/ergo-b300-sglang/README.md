@@ -161,8 +161,8 @@ checks back this:
 - **No SGLang public preset.** A public workload row needs a routing capture keyed by
   checkpoint + engine + proposer; the Ergo SGLang build cannot export expert routes, so
   there is no SGLang capture. The SGLang pack prices MegaMoE with the vLLM B300 diverse_100
-  routes (same checkpoint, prompts and draft), which it references through a local `logs/`
-  path, as does the vLLM B300 pack.
+  routes (same checkpoint, prompts and draft), pinned on the hub (capture `20261201`), as
+  does the vLLM B300 pack.
 - **vLLM drift vs `ergo-align@2d75ac3f`.** The three Ergo vLLM presets move by at most
   1.4% (table in `PR.md`). The SGLang additions are excluded as the cause (byte-identical
   vs 7adb5a02); main's move and the merged DB are the candidates, not bisected.
