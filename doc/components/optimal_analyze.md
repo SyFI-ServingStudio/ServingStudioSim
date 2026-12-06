@@ -372,21 +372,31 @@ flushes L2 and pays host dispatch between launches, so a short kernel runs on a
 partly idle board and keeps clocks that back-to-back work cannot hold under the
 board power limit. On a 1000 W B200 the best NVFP4 GEMM row reads 6.66 PF/s at
 1965 MHz; the same GEMM replayed back to back from a CUDA graph settles at
-5.40 PF/s at about 1420 MHz, with the software power cap as the throttle reason.
+5.19 PF/s at about 1425 MHz, with the software power cap as the throttle reason.
 
 The rates are the entry's `sustained` block in `gpu/spec.json`:
 
 ```json
-"sustained": {"tflops": {"bf16": 1403, "fp8_e4m3": 2526, "nvfp4_e2m1": 5395},
-              "copy_gbps": 6943}
+"sustained": {"tflops": {"bf16": 1440, "fp8_e4m3": 2778, "mxfp8_e4m3": 2495,
+                         "nvfp4_e2m1": 5186},
+              "copy_gbps": 6986}
 ```
 
-`gpu/measure_sustained.py` measures them on an idle GPU of that model: for each
-dtype it takes the shape and backend of the fastest `single_gemm` row, and for
-the copy the fastest ≥ 1 GiB `elementwise` copy row, and runs each through
-`python -m profiling measure --cuda-graph --no-clear-l2` for 10 s. The rate over
-the window's last second is the sustained one. A class takes its best dtype
-string. Each rate is capped at the R4b rate of the same class, so R4a ≥ R4b.
+`gpu/measure_sustained.py` measures them on an idle GPU of that model. The
+fastest row is the wrong kernel to replay: a short GEMM reads fast because it
+ran at boost clocks between flushes, not because it uses its cycles well. On
+the B200 the fastest FP8 row (2048×16384×5120, 3.52 PF/s) holds 2.68 PF/s back
+to back, while a larger 8192×16384×5120 GEMM of the same backend holds
+2.78 PF/s. So for each dtype the script measures a few candidate rows — per
+backend the fastest row, the fastest row lasting at least 1 ms (the power
+limiter acts within about a millisecond, so such a row already reads near its
+sustained rate), and the row with the most FLOPs — and keeps the highest
+sustained rate. The copy applies the same rule to `elementwise` copy rows of at
+least 1 GiB. Each candidate runs through
+`python -m profiling measure --cuda-graph --no-clear-l2` for 10 s, and its rate
+over the window's last second is its sustained rate; the script records every
+candidate and the winning backend and shape in its `sustained.json` artifact. A class
+takes its best dtype string. Each rate is capped at the R4b rate of the same class, so R4a ≥ R4b.
 Communication leaves use their R4b link rate.
 
 ```text
@@ -572,7 +582,7 @@ All values below are GPU·seconds.
 - **R1 — Busy:** `sum of all logged iteration durations × physical GPU count`.
 - **R2 — Balanced:** R1 after replacing each parallel group's slowest branch with its average branch time.
 - **R3 — Per-config best:** R2 with every fixed kernel configuration run at its best measured grid rate.
-- **R4a — Sustained limit:** R3 with compute work run at the rate the fastest GEMM of the same precision holds back to back, and memory work at the rate a large copy holds.
+- **R4a — Sustained limit:** R3 with compute work run at the best rate a GEMM of the same precision holds back to back, and memory work at the best rate a large copy holds back to back.
 - **R4b — Achievable peak:** R4a with compute work run at the fastest measured GEMM of the same precision, memory work at the fastest measured large copy, and each collective at the best bus bandwidth its kind reached.
 - **R5 — Hardware limit:** R4b with compute, memory and network work run at the GPU's theoretical hardware limits (the one-way interconnect for the network).
 - **R6 — Segmented necessary:** the minimum semantic compute and memory work, with each semantic segment paying its own roofline cost.
