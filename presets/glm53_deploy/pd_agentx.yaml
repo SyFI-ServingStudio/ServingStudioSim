@@ -1,0 +1,125 @@
+# GLM-5.3 (non-Flash) NVFP4 PD on 8x B200 nodes, AgentX closed loop (dependency + speculative tags), 3.5 h, report window 60-180 min.
+# P: glm52_vllm_nvfp4_pp_dsa_moe PP8 (DRAM 150 GB + SSD 8 TB per GPU, staged tier loading 0.1, sticky write-back, delta payload).
+# D: glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2 DP-attention + EP8 mega MoE, DFlash2 k7, HiSparse (host 150 GB/GPU, 64k warm
+#    buffer, replay miss table, measured widetile512 kernel cost model), DeepSelect/vLLM top-k priced from measured logits.
+# Variants: full_* on the uncapped AgentX corpus (InferenceX's GLM-5.3 corpus), 256k_* on the 256k-capped corpus.
+# Traces: the pd-cluster study traces (one file per corpus for every load; load = max_concurrency): agentx_full_turn0_150k (uncapped)
+# and agentx_turn0_150k (256k), trace/pd_cluster/make_all.sh or HF UW-SyFI/servingstudio-workload traces/agentx_pd. Results and how to read them: presets/glm53_deploy/README.md.
+deployment: pd
+workload:
+  trace_files: ["${trace}"]
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [dependency, speculative]
+  arrival_mode: saturated
+  max_concurrency: ${conc}
+  run_to_end: false
+  duration_ms: 12600000.0
+network:
+  inter_fabric: infiniband
+  inter_profile_gpu: NVIDIA H200
+pools:
+  prefill:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: ${prefill_replicas}
+      arch:
+        type: glm52_vllm_nvfp4_pp_dsa_moe
+        model_config: model/config/glm52_nvfp4.json
+        fp8: false
+        pp_size: ${prefill_pp}
+        max_model_len: 1048576
+        routing: popularity
+        routing_seed: null
+        expert_popularity_file: presets/glm53_deploy/expert_popularity_glm52_nvfp4_sglang_tp4.json
+      worker:
+        type: pipeline_chunked_prefill
+        pd_release: retain
+        gpu_time_multiplier: 1.0
+        attn_gpu_memory_gb: ${prefill_hbm_gb}
+        kv_block_tokens: 128
+        max_batch_tokens: 32768
+        microbatch_split: even
+        min_microbatch_tokens: 512
+        long_prefill_token_threshold: 0
+        pending_order: shortest-prefill-first
+        srpt: true
+        load_budget_low_tokens: 4096
+        load_budget_backlog_lo_tokens: 1000000
+        load_budget_backlog_hi_tokens: 3000000
+        force_schedule_after_ms: 60000.0
+        dram_tier_gb: 150.0
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        ssd_tier_gb: 8000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        prefix_tier_balanced_load: true
+        prefix_tier_loading_area: ${loading_area}
+        prefix_tier_max_read_wait_ms: ${read_wait_ms}
+        writeback_target: sticky-prefill
+        writeback_landing: dram
+        writeback_payload: ${payload}
+  decode:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: ${decode_replicas}
+      arch:
+        type: glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2
+        model_config: model/config/glm52_nvfp4.json
+        fp8: false
+        ep_size: ${ep_size}
+        nvl_num_gpu: ${ep_size}
+        max_model_len: 1048576
+        routing: corpus
+        token_corpus_file: "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_nvfp4/vllm_dflash2_k7/diverse_100/capture/20260922/manifest.json"
+        cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
+        expert_exchange: mega_moe
+        dsa_topk_decode: best_of_deep_select_measured
+        draft_tokens: 7
+        draft_sliding_window: 2048
+        draft_attention: fa4_fp8_nosplit_from16
+        draft_topk: threshold_small_rows
+        draft_context_kv_store: true
+        draft_qk_norm_rope_kv_write: true
+        draft_conv_residual_norm: true
+        hisparse_buffer_tokens: 65536
+        hisparse_miss_table: model/hisparse/glm53_swe_rebench_lru_warm.json
+        hisparse_kernel_model: model/hisparse/glm53_hisparse_widetile512_B200_costmodel.json
+        hisparse_top_k: 2048
+        hisparse_host_dram_gb_per_node: ${hs_host_gb}
+        hisparse_h2d_gb_per_s: 50.0
+        hisparse_exposed_io_fraction: 0.5
+        hisparse_intra_step_overlap: 0.5
+      worker:
+        type: speculative
+        max_batch_tokens: 8192
+        batch_policy: mix
+        draft_tokens: 7
+        gpu_time_multiplier: 1.0
+        attn_gpu_memory_gb: ${decode_hbm_gb}
+        dp_placement: vllm-least-loaded
+        pd_decode_rank_cap: ${cap}
+io:
+  cost_log_mode: stride
+  cost_log_stride_iterations: 64
+  log_dir: logs/glm53_deploy/pd/{var}
+compound:
+  var:
+    full_p24d32_c1024_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 3, decode_replicas: 4, conc: 1024, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    full_p16d24_c480_cap0: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 2, decode_replicas: 3, conc: 480, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: null}
+    full_p8d8_c256_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 1, decode_replicas: 1, conc: 256, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    full_p8d16_c384_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 1, decode_replicas: 2, conc: 384, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    full_p16d24_c640_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 2, decode_replicas: 3, conc: 640, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    full_p16d32_c768_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 2, decode_replicas: 4, conc: 768, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    full_p16d32_c1024_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 2, decode_replicas: 4, conc: 1024, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    full_p24d48_c1280_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 3, decode_replicas: 6, conc: 1280, trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv, cap: 16}
+    256k_p24d32_c1024_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 3, decode_replicas: 4, conc: 1024, trace: trace/pd_cluster/agentx_turn0_150k_xprefix.csv, cap: 16}
+    256k_p16d24_c480_cap0: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 2, decode_replicas: 3, conc: 480, trace: trace/pd_cluster/agentx_turn0_150k_xprefix.csv, cap: null}
+    256k_p8d8_c256_cap16: {prefill_pp: 8, prefill_hbm_gb: 100.08, loading_area: 0.1, read_wait_ms: 0.0, ep_size: 8, decode_hbm_gb: 83.881, hs_host_gb: 1200.0, prefill_replicas: 1, decode_replicas: 1, conc: 256, trace: trace/pd_cluster/agentx_turn0_150k_xprefix.csv, cap: 16}
+sweep:
+  payload: [delta]
+backends_file:
+  path: backends_pd.yaml
+  rename:
+    stage/pp.: prefill/pd.
+    stage/pp_activation_transfer: null

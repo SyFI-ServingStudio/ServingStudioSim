@@ -1,0 +1,207 @@
+{
+ "candidate": "astra-dual-widetile512 (/scratch/kanzhu/hs-astra/candidates/astra-dual-widetile512)",
+ "source": "B200 job 26175, eval v1.3 (576 B rows, CUDA graph, paired median of 11), stand-in GEMMs 80+320 us/layer; one pass, B200 repeats spread +-0.3 ms at R16 m150",
+ "units": "us per 78-layer decode step on one rank; R = decoding requests on the rank, m = misses per leader layer per request (replay table), 21 leader layers, 57 IndexShare followers, w = 8 rows/request",
+ "formula": "exposed_us = 21 * (anchor.const + anchor.per_request * R + anchor.per_miss_row * R * m) + follower.alpha * max(0, R*m - follower.knee_Rm)",
+ "notes": "anchor = leader resolve + leader-layer copy on the critical path (leaders alone); follower term = IndexShare follower copies not hidden behind compute (convex: hidden below the knee). per_miss_row is 576 B / leader-copy GB/s.",
+ "by_buffer": {
+  "32768": {
+   "anchor": {
+    "const": 6.4,
+    "per_request": 0.182,
+    "per_miss_row": 0.01438,
+    "leader_copy_GBps": 40.1
+   },
+   "follower": {
+    "alpha_us_per_Rm": 1.197,
+    "knee_Rm": 1725
+   },
+   "fit_rmse_us": 410.0,
+   "points": [
+    {
+     "R": 8,
+     "m": 0,
+     "exposed_us": 184,
+     "leaders_alone_us": 193,
+     "fit_us": 165
+    },
+    {
+     "R": 8,
+     "m": 50,
+     "exposed_us": 407,
+     "leaders_alone_us": 342,
+     "fit_us": 286
+    },
+    {
+     "R": 8,
+     "m": 150,
+     "exposed_us": 584,
+     "leaders_alone_us": 532,
+     "fit_us": 527
+    },
+    {
+     "R": 8,
+     "m": 300,
+     "exposed_us": 1464,
+     "leaders_alone_us": 824,
+     "fit_us": 1697
+    },
+    {
+     "R": 16,
+     "m": 0,
+     "exposed_us": 220,
+     "leaders_alone_us": 199,
+     "fit_us": 196
+    },
+    {
+     "R": 16,
+     "m": 50,
+     "exposed_us": 603,
+     "leaders_alone_us": 470,
+     "fit_us": 437
+    },
+    {
+     "R": 16,
+     "m": 150,
+     "exposed_us": 1623,
+     "leaders_alone_us": 836,
+     "fit_us": 1728
+    },
+    {
+     "R": 16,
+     "m": 300,
+     "exposed_us": 4453,
+     "leaders_alone_us": 1650,
+     "fit_us": 5324
+    },
+    {
+     "R": 24,
+     "m": 0,
+     "exposed_us": 211,
+     "leaders_alone_us": 210,
+     "fit_us": 226
+    },
+    {
+     "R": 24,
+     "m": 50,
+     "exposed_us": 1049,
+     "leaders_alone_us": 530,
+     "fit_us": 589
+    },
+    {
+     "R": 24,
+     "m": 150,
+     "exposed_us": 4497,
+     "leaders_alone_us": 1407,
+     "fit_us": 3557
+    },
+    {
+     "R": 24,
+     "m": 300,
+     "exposed_us": 9179,
+     "leaders_alone_us": 2402,
+     "fit_us": 8951
+    }
+   ]
+  },
+  "65536": {
+   "anchor": {
+    "const": 7.98,
+    "per_request": 0.182,
+    "per_miss_row": 0.01291,
+    "leader_copy_GBps": 44.6
+   },
+   "follower": {
+    "alpha_us_per_Rm": 1.094,
+    "knee_Rm": 1800
+   },
+   "fit_rmse_us": 482.0,
+   "points": [
+    {
+     "R": 8,
+     "m": 0,
+     "exposed_us": 125,
+     "leaders_alone_us": 190,
+     "fit_us": 198
+    },
+    {
+     "R": 8,
+     "m": 50,
+     "exposed_us": 290,
+     "leaders_alone_us": 336,
+     "fit_us": 307
+    },
+    {
+     "R": 8,
+     "m": 150,
+     "exposed_us": 635,
+     "leaders_alone_us": 528,
+     "fit_us": 524
+    },
+    {
+     "R": 8,
+     "m": 300,
+     "exposed_us": 1289,
+     "leaders_alone_us": 819,
+     "fit_us": 1506
+    },
+    {
+     "R": 16,
+     "m": 0,
+     "exposed_us": 224,
+     "leaders_alone_us": 231,
+     "fit_us": 229
+    },
+    {
+     "R": 16,
+     "m": 50,
+     "exposed_us": 491,
+     "leaders_alone_us": 490,
+     "fit_us": 446
+    },
+    {
+     "R": 16,
+     "m": 150,
+     "exposed_us": 1597,
+     "leaders_alone_us": 855,
+     "fit_us": 1536
+    },
+    {
+     "R": 16,
+     "m": 300,
+     "exposed_us": 3692,
+     "leaders_alone_us": 1518,
+     "fit_us": 4814
+    },
+    {
+     "R": 24,
+     "m": 0,
+     "exposed_us": 134,
+     "leaders_alone_us": 239,
+     "fit_us": 260
+    },
+    {
+     "R": 24,
+     "m": 50,
+     "exposed_us": 1287,
+     "leaders_alone_us": 542,
+     "fit_us": 585
+    },
+    {
+     "R": 24,
+     "m": 150,
+     "exposed_us": 4117,
+     "leaders_alone_us": 1301,
+     "fit_us": 3206
+    },
+    {
+     "R": 24,
+     "m": 300,
+     "exposed_us": 8461,
+     "leaders_alone_us": 2205,
+     "fit_us": 8122
+    }
+   ]
+  }
+ }
+}

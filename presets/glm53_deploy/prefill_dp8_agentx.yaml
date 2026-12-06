@@ -1,0 +1,94 @@
+# GLM-5.3 (non-Flash) NVFP4 prefill alone (the P side of PD) on one 8x B200 node as DP8 attention + EP8 mega MoE, chunked
+# prefill, external_decode (completes at the first token, outputs return as retained context), DRAM 150 GB + SSD 8 TB per GPU.
+# Policies: tok = baseline (per-rank load budgets, no indexer sharding, no CP); sh8k_lsh = sequence-sharded indexer for
+# contexts >= 8k (exact 2048 candidates, a what-if, not in vLLM) + one load budget shared by all ranks; sh8k_lsh_cp7 = that +
+# layer context parallelism only in steps where at most 7 ranks have prefill chunks (dsa_cp_max_busy_ranks).
+# AgentX cross-stream-prefix study traces (one per corpus, every load), 3 h, window 60-180 min. Pairs with prefill_pp8_agentx.yaml.
+deployment: unified
+
+workload:
+  trace_files:
+    - ${trace}
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [dependency, speculative]
+  arrival_mode: saturated
+  max_concurrency: ${lanes}
+  run_to_end: false
+  duration_ms: 10800000.0
+
+io:
+  log_dir: logs/glm53_deploy/prefill_dp8/{trace_set}/{policy}/c{lanes}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+
+pools:
+  main:
+    groups:
+      - gpu: NVIDIA B200
+        replicas: 1
+        arch:
+          type: glm52_vllm_nvfp4_dp_attn_dsa_moe
+          model_config: model/config/glm52_nvfp4.json
+          fp8: false
+          ep_size: 8
+          nvl_num_gpu: 8
+          expert_exchange: mega_moe
+          dsa_topk_decode: best_of_deep_select
+          dsa_context_parallel: true
+          layer_context_parallel: true
+          indexer_shard_min_context: ${shard_min}
+          indexer_shard_candidates: ${cand}
+          max_model_len: 1048576
+          routing: popularity
+          routing_seed: null
+          expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_nvfp4/vllm/c32_long/capture/20260824/popularity.json
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
+        worker:
+          type: chunked_prefill
+          max_batch_tokens: 32768
+          batch_policy: mix
+          dp_placement: ${place}
+          prefill_chunk_alignment: plain
+          gpu_time_multiplier: 1.0
+          attn_gpu_memory_gb: 70.55964288
+          kv_block_tokens: 128
+          external_decode: true
+          pending_order: shortest-prefill-first
+          force_schedule_after_ms: 60000.0
+          srpt: true
+          load_budget_low_tokens: 4096
+          load_budget_shared: ${lsh}
+          load_budget_backlog_lo_tokens: 1000000
+          load_budget_backlog_hi_tokens: 3000000
+          dram_tier_gb: 150.0
+          dram_tier_gb_per_s: 50.0
+          dram_tier_writes: hbm-evictions-exclusive
+          ssd_tier_gb: 8000.0
+          ssd_tier_gb_per_s: 10.0
+          ssd_tier_writes: dram-evictions
+          prefix_tier_max_read_wait_ms: 1000.0
+          prefix_tier_read_wait_policy: pass-over
+          cross_prefix_affinity_slack_tokens: 524288
+          dsa_cp: cp8_waterfill
+          dsa_cp_threshold_append: 1024
+          dsa_cp_small: immediate
+          dsa_cp_small_max_iterations: 1
+          dsa_cp_broadcast: per_request
+          dsa_cp_charge_copies: true
+          dsa_cp_scope: layer
+          dsa_cp_copy_reserve: 0.1
+          dsa_cp_max_busy_ranks: ${busy}
+
+backends_file: backends_prefill_dp8.yaml
+
+compound:
+  trace_set:
+    full: {trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv}
+    256k: {trace: trace/pd_cluster/agentx_turn0_150k_xprefix.csv}
+  policy:
+    tok:          {shard_min: 1048576, cand: 2048, lsh: false, place: vllm-least-loaded, busy: 0}
+    sh8k_lsh:     {shard_min: 8192, cand: 2048, lsh: true, place: vllm-least-loaded, busy: 0}
+    sh8k_lsh_cp7: {shard_min: 8192, cand: 2048, lsh: true, place: vllm-least-loaded, busy: 7}
+
+sweep:
+  lanes: [64, 128, 160, 192, 224, 256, 320, 384]

@@ -29,7 +29,10 @@ the corpus InferenceX replays for GLM-5.3 (its `infx/bench/agentic/traces.py` ca
 graph `agentx_graph_062126_full.json.gz`. Use it to compare with InferenceX; its 60-180 min steady state has not been
 re-checked (the 256k trace's was).
 
-Both study traces are generated with `--no-cross-stream-prefix` (no `prefix_from` columns). Without it the generator
+Cross-stream-prefix versions `agentx_turn0_150k_xprefix.csv` and `agentx_full_turn0_150k_xprefix.csv` (same rows and
+sidecars, plus `prefix_from/prefix_from_len`; HF commit 74ba9996) are what the GLM-5.3 non-Flash presets
+(`presets/glm53_deploy/`) use; `agentx_{,full_}decode_k7.csv` are their pure-decode folds (`fold_decode.py`, 300k sampled
+requests). Both study traces are generated with `--no-cross-stream-prefix` (no `prefix_from` columns). Without it the generator
 declares a stream head's prompt shared with earlier streams (cross-stream prefix, `prefix_from/prefix_from_len`), as
 the GLM-5.3 non-Flash study's per-load `agentx_long_xprefix_*` traces do.
 

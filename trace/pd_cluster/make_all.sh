@@ -33,6 +33,16 @@ uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_256k.
 uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_full.json.gz" "$WEKA_FULL" \
   "$OUT/agentx_full_turn0_150k.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT" \
   --no-cross-stream-prefix
+# Cross-stream-prefix versions of both study traces (the GLM-5.3 non-Flash presets, presets/glm53_deploy): a stream head
+# (subagent / flattened agent) declares the prompt it shares with an earlier stream (prefix_from / prefix_from_len), plus
+# prefix breaks on later rounds. Same rows, request ids and sidecar as the plain files; ~10 min each.
+uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_256k.json.gz" "$WEKA" \
+  "$OUT/agentx_turn0_150k_xprefix.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT"
+uv run python trace/agentx/agentx_to_sessions.py "$OUT/agentx_graph_062126_full.json.gz" "$WEKA_FULL" \
+  "$OUT/agentx_full_turn0_150k_xprefix.csv" --concurrency 0 --mode full --warmup-per-lane 0 --recycles 150000 --accept-rate "$ACCEPT"
+# Pure-decode folds for presets/glm53_deploy/decode_*.yaml: 300k requests sampled from each study trace.
+python3 trace/pd_cluster/fold_decode.py "$OUT/agentx_turn0_150k.csv" "$OUT/agentx_decode_k7.csv" --k 7 --sample 300000 --seed 0
+python3 trace/pd_cluster/fold_decode.py "$OUT/agentx_full_turn0_150k.csv" "$OUT/agentx_full_decode_k7.csv" --k 7 --sample 300000 --seed 0
 
 # TraceLab v3.1: the two user-verified files with the accept_rate column (and the prefill-only transform for d150).
 uv run python trace/pd_cluster/v31_for_sim.py "$V31/v31pd_preserving.csv" "$OUT/v31pd_preserving_spec.csv" \

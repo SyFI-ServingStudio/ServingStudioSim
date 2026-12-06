@@ -1,0 +1,70 @@
+# GLM-5.3 (non-Flash) NVFP4 prefill alone (the P side of PD), one 8x B200 node as an 8-stage pipeline (PP8, EP1 trtllm fused
+# MoE), DRAM 150 GB + SSD 8 TB per GPU, staged tier loading 0.1. external_decode: a request completes at its first token and its
+# outputs come back as retained context (as from a PD decode). AgentX cross-stream-prefix study traces (one per corpus, every
+# load; load = max_concurrency), 3 h, report window 60-180 min. Pairs with prefill_dp8_agentx.yaml (README).
+deployment: pp
+
+workload:
+  trace_files:
+    - ${trace}
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [dependency, speculative]
+  arrival_mode: saturated
+  max_concurrency: ${lanes}
+  run_to_end: false
+  duration_ms: 10800000.0
+
+io:
+  log_dir: logs/glm53_deploy/prefill_pp8/{trace_set}/c{lanes}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+
+pools:
+  stage:
+    groups:
+      - gpu: NVIDIA B200
+        replicas: 1
+        arch:
+          type: glm52_vllm_nvfp4_pp_dsa_moe
+          model_config: model/config/glm52_nvfp4.json
+          fp8: false
+          pp_size: 8
+          max_model_len: 1048576
+          # EP1 marginal from the SGLang TP4 capture (as 8zrj); the vLLM corpus lacks EP1 nvfp4_fused_moe rows.
+          routing: popularity
+          routing_seed: null
+          expert_popularity_file: presets/glm53_deploy/expert_popularity_glm52_nvfp4_sglang_tp4.json
+        worker:
+          type: pipeline_chunked_prefill
+          gpu_time_multiplier: 1.0
+          attn_gpu_memory_gb: 100.08
+          kv_block_tokens: 128
+          external_decode: true
+          max_batch_tokens: 32768
+          microbatch_split: even
+          min_microbatch_tokens: 512
+          long_prefill_token_threshold: 0
+          pending_order: shortest-prefill-first
+          srpt: true
+          load_budget_low_tokens: 4096
+          load_budget_backlog_lo_tokens: 1000000
+          load_budget_backlog_hi_tokens: 3000000
+          force_schedule_after_ms: 60000.0
+          dram_tier_gb: 150.0
+          dram_tier_gb_per_s: 50.0
+          dram_tier_writes: hbm-evictions-exclusive
+          ssd_tier_gb: 8000.0
+          ssd_tier_gb_per_s: 10.0
+          ssd_tier_writes: dram-evictions
+          prefix_tier_balanced_load: true
+          prefix_tier_loading_area: 0.1
+
+
+backends_file: backends_prefill_pp8.yaml
+compound:
+  trace_set:
+    full: {trace: trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv}
+    256k: {trace: trace/pd_cluster/agentx_turn0_150k_xprefix.csv}
+
+sweep:
+  lanes: [64, 128, 160, 192, 224, 256, 320, 384]

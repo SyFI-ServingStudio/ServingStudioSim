@@ -1,0 +1,16 @@
+{
+  "generator": "trace/pd_cluster/fold_decode.py",
+  "source": "agentx_full_turn0_150k.csv",
+  "source_sha256": "5759c05be0e1f6b3e2fbfd8aaf35adaf56a4c256b62dc034c1aa6c1418e8f9e6",
+  "params": {
+    "k": 7,
+    "sample": 300000,
+    "seed": 0
+  },
+  "source_requests": 37720188,
+  "requests": 300000,
+  "mean_context_tokens": 219563.45130666666,
+  "max_context_tokens": 989824,
+  "mean_output_tokens": 1077.07506,
+  "sha256": "6a20f404c5c7f160a26aabaee69909d9f32ddde64dd6c85612e8c55d22c1a1fc"
+}
