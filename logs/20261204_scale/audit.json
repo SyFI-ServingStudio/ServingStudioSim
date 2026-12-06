@@ -5,10 +5,10 @@
   "unreduced": [],
   "supply_failures": 1,
   "draft_failures": 15,
-  "samples": 491840,
-  "extrapolated_samples": 491840,
+  "samples": 494234,
+  "extrapolated_samples": 494234,
   "uncovered_samples": 0,
-  "max_cost_sum_error_ms": 1.1874129995703697e-05,
-  "max_output_counter_relative_discrepancy": 6.367657051471048e-06,
+  "max_cost_sum_error_ms": 1.2781238183379173e-05,
+  "max_output_counter_relative_discrepancy": 4.609274851249659e-06,
   "dram_ssd_reads": 0
 }

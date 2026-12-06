@@ -38,10 +38,10 @@ def main():
         key=cell['block'];ik=kinds[cell['trace'],low,key]
         names={z.split('|',1)[1] for z in measured[x].keys()|measured[y].keys() if z.startswith(key+'|')}
         rk={n:np.array(measured[x].get(key+'|'+n,[0]*3))*(1-w)+np.array(measured[y].get(key+'|'+n,[0]*3))*w for n in names}
-        a=sum(ik.values());b=sum(rk.values());assert abs(b[0]-cell['actual_gpu_s'])<max(.05,.001*b[0]),(cell,b)
+        a=sum(ik.values(),np.zeros(3));b=sum(rk.values(),np.zeros(3));assert abs(b[0]-cell['actual_gpu_s'])<max(.05,.001*b[0]),(cell,b)
         top=max(ik.keys()|rk.keys(),key=lambda k:ik.get(k,(0,))[0]-rk.get(k,(0,))[0])
         evidence.append(dict(**cell,top_kind=top,ideal_gflop_per_token=a[1],actual_gflop_per_token=b[1],
-                             ideal_MB_per_token=a[2],actual_MB_per_token=b[2],ideal_effective_tflops=a[1]*1000/a[0],actual_effective_tflops=b[1]*1000/b[0]))
+                             ideal_MB_per_token=a[2],actual_MB_per_token=b[2],ideal_effective_tflops=a[1]*1000/a[0] if a[0] else float('nan'),actual_effective_tflops=b[1]*1000/b[0] if b[0] else float('nan')))
     write('ideal_budget_sanity.csv',out);write('ideal_budget_exceptions.csv',evidence)
     print(len(out),'fixed-budget block checks;',len(evidence),'kernel-level exceptions quantified')
 if __name__=='__main__':main()
