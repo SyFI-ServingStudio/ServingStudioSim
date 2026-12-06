@@ -9,10 +9,10 @@ layout  tp8 dp8 cp1 cp2 cp4 cp8 owner_g4 owner_g8 pp8   step-1 deployments (pres
                                                         _late dp_placement late-binding, _even dp_even_rank_split,
                                                         _fl<N> min_microbatch_tokens (= even-split floor)
         virtual                                         ideal device: one 65,536-row stage at 1/8 GPU time,
-                                                        unbounded HBM, priced by inputs/ideal_analytic_db
+                                                        unbounded HBM, same routing and DB as every layout
 
 Simulator: this checkout's target/release/simulator (cwd = checkout). Profile DB: this checkout's
-profiling/profile_db, except `virtual` (its analytic DB is a hypothetical device, not measurements).
+profiling/profile_db for every layout.
 Only max_concurrency and io.log_dir vary between the runs of one layout.
 """
 import os, re, subprocess, sys, time, yaml
@@ -24,7 +24,6 @@ TREE = HERE.parents[1]
 OUT = Path(os.environ["OUT"])
 POOL = int(os.environ.get("POOL", "40"))
 DB = TREE / "profiling/profile_db"
-IDEAL_DB = HERE / "inputs/ideal_analytic_db"
 BASE = {"tp8", "dp8", "cp1", "cp2", "cp4", "cp8", "owner_g4", "owner_g8", "pp8"}
 sys.path.insert(0, str(TREE))
 sys.path.insert(0, str(HERE))
@@ -85,7 +84,7 @@ def one(task):
         return folder.name, "skip"
     folder.mkdir(parents=True, exist_ok=True)
     path = preset(trace, layout, c, folder)
-    db = IDEAL_DB if layout == "virtual" else DB
+    db = DB
     env = _build_subprocess_env()
     env["PYTHONPATH"] = str(TREE) + os.pathsep + env.get("PYTHONPATH", "")
     env.update(SERVINGSTUDIO_NO_GPU="1", OPENBLAS_NUM_THREADS="1", RAYON_NUM_THREADS="1",
