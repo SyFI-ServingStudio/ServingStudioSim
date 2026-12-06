@@ -1,0 +1,11 @@
+--- a/profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py
++++ b/profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py
+@@ -70,7 +70,7 @@
+         yield f"mov.b64 packed1,{pair};"
+         yield "fma.rn.f32x2 packed2,packed1,cpair1,packed0;"
+         yield f"mov.b64 {pair},packed2;"
+-        if lo % 32:
++        if True:
+             yield f"ex2.approx.ftz.f32 x{lo},x{lo}; ex2.approx.ftz.f32 x{hi},x{hi};"
+             continue
+         yield f"""

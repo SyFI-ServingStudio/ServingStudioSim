@@ -1,0 +1,23 @@
+--- a/profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in
++++ b/profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in
+@@ -271,6 +271,10 @@
+     @ok bra ALL_VALID;
+ @MASK@
+ ALL_VALID:
++    mad.lo.u32 xx,t,2,side;mad.lo.u32 xx,iter,16,xx;setp.eq.u32 pred,xx,0;@pred bra NO_SERIAL_WAIT;
++    sub.u32 xx,xx,1;rem.u32 yy,xx,5;div.u32 phase,xx,5;and.b32 phase,phase,1;mad.lo.u32 br,yy,8,sm;
++    W_SERIAL: mbarrier.test_wait.parity.shared::cta.b64 ok,[br+232376],phase;@!ok bra W_SERIAL;
++    NO_SERIAL_WAIT:
+ @MAX@
+     mov.f32 fa,0ff149f2ca;
+     mad.lo.u32 ev,t,2,side;
+--- a/tools/msa2-attn/decode/trace_stream.py
++++ b/tools/msa2-attn/decode/trace_stream.py
+@@ -30,6 +30,7 @@
+ from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
+ 
+ NAMES = {
++    "W_SERIAL": "Wait for preceding tile",
+     "W_P": "MMA wait for probabilities",
+     "W_QK": "MMA wait for paged TMA",
+     "W_LOAD": "Wait for free KV slot",

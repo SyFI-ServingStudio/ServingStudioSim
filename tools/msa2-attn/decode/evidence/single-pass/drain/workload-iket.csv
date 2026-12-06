@@ -1,0 +1,220 @@
+requests,rows,mean_K,warp,range,events,median_us,sum_us
+81,729,118,0,"Exponent, sum and publish P",40,0.992,40.544
+81,729,118,0,Read scores and reduce max,40,0.288,12.608
+81,729,118,0,Reserve TMEM,1,0.064,0.064
+81,729,118,0,Softmax wait for QK,40,0.08,8.736
+81,729,118,0,Softmax wait for prior max,35,0.032,1.6
+81,729,118,0,Wait for PV before state reuse,39,0.064,3.328
+81,729,118,1,"Exponent, sum and publish P",40,0.96,39.2
+81,729,118,1,Read scores and reduce max,40,0.272,11.584
+81,729,118,1,Reserve TMEM,1,0.064,0.064
+81,729,118,1,Softmax wait for QK,40,0.16,10.176
+81,729,118,1,Softmax wait for prior max,35,0.032,1.952
+81,729,118,1,Wait for PV before state reuse,39,0.064,3.808
+81,729,118,2,"Exponent, sum and publish P",40,0.976,39.36
+81,729,118,2,Read scores and reduce max,40,0.256,11.552
+81,729,118,2,Reserve TMEM,1,0.032,0.032
+81,729,118,2,Softmax wait for QK,40,0.064,10.304
+81,729,118,2,Softmax wait for prior max,35,0.064,1.856
+81,729,118,2,Wait for PV before state reuse,39,0.064,4.128
+81,729,118,3,"Exponent, sum and publish P",40,0.96,38.976
+81,729,118,3,Read scores and reduce max,40,0.288,11.808
+81,729,118,3,Reserve TMEM,1,0.064,0.064
+81,729,118,3,Softmax wait for QK,40,0.176,11.136
+81,729,118,3,Softmax wait for prior max,35,0.064,2.176
+81,729,118,3,Wait for PV before state reuse,39,0.032,3.744
+81,729,118,4,"Exponent, sum and publish P",40,0.992,40.512
+81,729,118,4,Read scores and reduce max,40,0.288,13.92
+81,729,118,4,Reserve TMEM,1,0.064,0.064
+81,729,118,4,Softmax wait for QK,40,0.064,8.608
+81,729,118,4,Softmax wait for prior max,40,0.064,2.048
+81,729,118,4,Wait for PV before state reuse,39,0.032,2.656
+81,729,118,5,"Exponent, sum and publish P",40,0.96,38.464
+81,729,118,5,Read scores and reduce max,40,0.272,13.088
+81,729,118,5,Reserve TMEM,1,0.032,0.032
+81,729,118,5,Softmax wait for QK,40,0.096,10.336
+81,729,118,5,Softmax wait for prior max,40,0.048,2.08
+81,729,118,5,Wait for PV before state reuse,39,0.064,3.968
+81,729,118,6,"Exponent, sum and publish P",40,0.96,38.88
+81,729,118,6,Read scores and reduce max,40,0.256,12.992
+81,729,118,6,Reserve TMEM,1,0.032,0.032
+81,729,118,6,Softmax wait for QK,40,0.112,9.568
+81,729,118,6,Softmax wait for prior max,40,0.032,2.08
+81,729,118,6,Wait for PV before state reuse,39,0.032,3.904
+81,729,118,7,"Exponent, sum and publish P",40,0.928,38.24
+81,729,118,7,Read scores and reduce max,40,0.288,13.184
+81,729,118,7,Reserve TMEM,1,0.032,0.032
+81,729,118,7,Softmax wait for QK,40,0.144,10.752
+81,729,118,7,Softmax wait for prior max,40,0.032,1.952
+81,729,118,7,Wait for PV before state reuse,39,0.032,3.968
+81,729,118,8,Correction wait for row maximum,76,0.704,54.176
+81,729,118,8,Epilogue wait for final PV,5,1.248,6.144
+81,729,118,8,Normalize and store BF16,5,2.208,10.112
+81,729,118,8,Reserve TMEM,1,0.032,0.032
+81,729,118,9,Correction wait for row maximum,76,0.736,54.624
+81,729,118,9,Epilogue wait for final PV,5,1.28,6.272
+81,729,118,9,Normalize and store BF16,5,1.472,6.592
+81,729,118,9,Reserve TMEM,1,0.032,0.032
+81,729,118,10,Correction wait for row maximum,76,0.736,54.976
+81,729,118,10,Epilogue wait for final PV,5,1.28,6.304
+81,729,118,10,Normalize and store BF16,5,1.44,6.528
+81,729,118,10,Reserve TMEM,1,0.064,0.064
+81,729,118,11,Correction wait for row maximum,76,0.736,54.816
+81,729,118,11,Epilogue wait for final PV,5,1.248,6.24
+81,729,118,11,Normalize and store BF16,5,1.44,6.56
+81,729,118,11,Reserve TMEM,1,0.064,0.064
+81,729,118,12,Issue QK,80,0.48,38.816
+81,729,118,12,MMA wait for paged TMA,80,0.16,17.824
+81,729,118,12,Reserve TMEM,1,0.192,0.192
+81,729,118,12,Wait for score bank,78,0.128,10.816
+81,729,118,13,Issue 4 KiB page loads,80,0.352,29.12
+81,729,118,13,Reserve TMEM,1,0.032,0.032
+81,729,118,13,Wait for free KV slot,75,0.512,39.552
+81,729,118,13,Wait for page map,5,0.064,0.32
+81,729,118,14,Reserve TMEM,1,0.064,0.064
+81,729,118,14,Stage next query and map,4,10.416,41.728
+81,729,118,14,Wait for free query bank,3,5.376,18.112
+81,729,118,15,Issue PV from the KV ring,80,0.256,19.872
+81,729,118,15,MMA wait for probabilities,80,0.656,53.344
+81,729,118,15,Reserve TMEM,1,0.032,0.032
+99,891,147,0,Process complete waves,1,98.144,98.144
+99,891,147,0,Process final context split,1,7.296,7.296
+99,891,147,1,Process complete waves,1,98.144,98.144
+99,891,147,1,Process final context split,1,7.296,7.296
+99,891,147,2,Process complete waves,1,98.144,98.144
+99,891,147,2,Process final context split,1,7.296,7.296
+99,891,147,3,Process complete waves,1,98.144,98.144
+99,891,147,3,Process final context split,1,7.296,7.296
+99,891,147,4,Process complete waves,1,98.144,98.144
+99,891,147,4,Process final context split,1,7.296,7.296
+99,891,147,5,Process complete waves,1,98.144,98.144
+99,891,147,5,Process final context split,1,7.296,7.296
+99,891,147,6,Process complete waves,1,98.144,98.144
+99,891,147,6,Process final context split,1,7.296,7.296
+99,891,147,7,Process complete waves,1,98.144,98.144
+99,891,147,7,Process final context split,1,7.296,7.296
+99,891,147,8,Process complete waves,1,98.144,98.144
+99,891,147,8,Process final context split,1,7.296,7.296
+99,891,147,9,Process complete waves,1,98.144,98.144
+99,891,147,9,Process final context split,1,7.296,7.296
+99,891,147,10,Process complete waves,1,98.144,98.144
+99,891,147,10,Process final context split,1,7.264,7.264
+99,891,147,11,Process complete waves,1,98.144,98.144
+99,891,147,11,Process final context split,1,7.264,7.264
+99,891,147,12,Process complete waves,1,98.176,98.176
+99,891,147,12,Process final context split,1,7.744,7.744
+99,891,147,13,Process complete waves,1,98.144,98.144
+99,891,147,13,Process final context split,1,7.296,7.296
+99,891,147,14,Process complete waves,1,98.144,98.144
+99,891,147,14,Process final context split,1,7.296,7.296
+99,891,147,15,Process complete waves,1,98.144,98.144
+99,891,147,15,Process final context split,1,7.296,7.296
+34,306,150,0,Process complete waves,1,37.312,37.312
+34,306,150,0,Process final context split,1,6.88,6.88
+34,306,150,1,Process complete waves,1,37.28,37.28
+34,306,150,1,Process final context split,1,6.88,6.88
+34,306,150,2,Process complete waves,1,37.312,37.312
+34,306,150,2,Process final context split,1,6.88,6.88
+34,306,150,3,Process complete waves,1,37.312,37.312
+34,306,150,3,Process final context split,1,6.88,6.88
+34,306,150,4,Process complete waves,1,37.28,37.28
+34,306,150,4,Process final context split,1,6.88,6.88
+34,306,150,5,Process complete waves,1,37.312,37.312
+34,306,150,5,Process final context split,1,6.88,6.88
+34,306,150,6,Process complete waves,1,37.312,37.312
+34,306,150,6,Process final context split,1,6.88,6.88
+34,306,150,7,Process complete waves,1,37.312,37.312
+34,306,150,7,Process final context split,1,6.88,6.88
+34,306,150,8,Process complete waves,1,37.312,37.312
+34,306,150,8,Process final context split,1,6.88,6.88
+34,306,150,9,Process complete waves,1,37.312,37.312
+34,306,150,9,Process final context split,1,6.88,6.88
+34,306,150,10,Process complete waves,1,37.312,37.312
+34,306,150,10,Process final context split,1,6.88,6.88
+34,306,150,11,Process complete waves,1,37.312,37.312
+34,306,150,11,Process final context split,1,6.88,6.88
+34,306,150,12,Process complete waves,1,37.312,37.312
+34,306,150,12,Process final context split,1,7.264,7.264
+34,306,150,13,Process complete waves,1,37.28,37.28
+34,306,150,13,Process final context split,1,6.88,6.88
+34,306,150,14,Process complete waves,1,37.312,37.312
+34,306,150,14,Process final context split,1,6.88,6.88
+34,306,150,15,Process complete waves,1,37.312,37.312
+34,306,150,15,Process final context split,1,6.88,6.88
+29,261,161,0,"Exponent, sum and publish P",16,0.944,15.552
+29,261,161,0,Read scores and reduce max,16,0.288,5.088
+29,261,161,0,Reserve TMEM,1,0.064,0.064
+29,261,161,0,Softmax wait for QK,16,0.064,3.776
+29,261,161,0,Softmax wait for prior max,14,0.032,0.608
+29,261,161,0,Wait for PV before state reuse,15,0.064,1.024
+29,261,161,1,"Exponent, sum and publish P",16,0.928,14.848
+29,261,161,1,Read scores and reduce max,16,0.256,4.736
+29,261,161,1,Reserve TMEM,1,0.032,0.032
+29,261,161,1,Softmax wait for QK,16,0.128,4.32
+29,261,161,1,Softmax wait for prior max,14,0.032,0.544
+29,261,161,1,Wait for PV before state reuse,15,0.064,1.088
+29,261,161,2,"Exponent, sum and publish P",16,0.832,14.304
+29,261,161,2,Read scores and reduce max,16,0.256,4.48
+29,261,161,2,Reserve TMEM,1,0.064,0.064
+29,261,161,2,Softmax wait for QK,16,0.192,4.8
+29,261,161,2,Softmax wait for prior max,14,0.032,0.512
+29,261,161,2,Wait for PV before state reuse,15,0.032,1.088
+29,261,161,3,"Exponent, sum and publish P",16,0.896,14.624
+29,261,161,3,Read scores and reduce max,16,0.288,4.992
+29,261,161,3,Reserve TMEM,1,0.064,0.064
+29,261,161,3,Softmax wait for QK,16,0.128,4.448
+29,261,161,3,Softmax wait for prior max,14,0.064,0.704
+29,261,161,3,Wait for PV before state reuse,15,0.032,1.152
+29,261,161,4,"Exponent, sum and publish P",16,0.928,15.424
+29,261,161,4,Read scores and reduce max,16,0.272,4.896
+29,261,161,4,Reserve TMEM,1,0.064,0.064
+29,261,161,4,Softmax wait for QK,16,0.064,4.256
+29,261,161,4,Softmax wait for prior max,16,0.032,0.8
+29,261,161,4,Wait for PV before state reuse,15,0.032,0.96
+29,261,161,5,"Exponent, sum and publish P",16,0.88,14.656
+29,261,161,5,Read scores and reduce max,16,0.256,4.544
+29,261,161,5,Reserve TMEM,1,0.032,0.032
+29,261,161,5,Softmax wait for QK,16,0.144,5.024
+29,261,161,5,Softmax wait for prior max,16,0.064,1.024
+29,261,161,5,Wait for PV before state reuse,15,0.032,1.152
+29,261,161,6,"Exponent, sum and publish P",16,0.832,14.336
+29,261,161,6,Read scores and reduce max,16,0.224,4.512
+29,261,161,6,Reserve TMEM,1,0.064,0.064
+29,261,161,6,Softmax wait for QK,16,0.128,5.216
+29,261,161,6,Softmax wait for prior max,16,0.064,0.928
+29,261,161,6,Wait for PV before state reuse,15,0.032,1.248
+29,261,161,7,"Exponent, sum and publish P",16,0.88,14.656
+29,261,161,7,Read scores and reduce max,16,0.272,4.736
+29,261,161,7,Reserve TMEM,1,0.064,0.064
+29,261,161,7,Softmax wait for QK,16,0.16,5.088
+29,261,161,7,Softmax wait for prior max,16,0.048,1.024
+29,261,161,7,Wait for PV before state reuse,15,0.064,1.184
+29,261,161,8,Correction wait for row maximum,31,0.736,23.008
+29,261,161,8,Epilogue wait for final PV,2,1.12,2.24
+29,261,161,8,Normalize and store BF16,2,1.456,2.912
+29,261,161,8,Reserve TMEM,1,0.064,0.064
+29,261,161,9,Correction wait for row maximum,31,0.736,23.136
+29,261,161,9,Epilogue wait for final PV,2,1.136,2.272
+29,261,161,9,Normalize and store BF16,2,0.992,1.984
+29,261,161,9,Reserve TMEM,1,0.064,0.064
+29,261,161,10,Correction wait for row maximum,31,0.736,23.424
+29,261,161,10,Epilogue wait for final PV,2,1.136,2.272
+29,261,161,10,Normalize and store BF16,2,1.008,2.016
+29,261,161,10,Reserve TMEM,1,0.064,0.064
+29,261,161,11,Correction wait for row maximum,31,0.736,23.296
+29,261,161,11,Epilogue wait for final PV,2,1.152,2.304
+29,261,161,11,Normalize and store BF16,2,1.008,2.016
+29,261,161,11,Reserve TMEM,1,0.064,0.064
+29,261,161,12,Issue QK,32,0.48,14.72
+29,261,161,12,MMA wait for paged TMA,32,0.16,6.816
+29,261,161,12,Reserve TMEM,1,0.192,0.192
+29,261,161,12,Wait for score bank,30,0.128,3.936
+29,261,161,13,Issue 4 KiB page loads,32,0.352,10.656
+29,261,161,13,Reserve TMEM,1,0.064,0.064
+29,261,161,13,Wait for free KV slot,27,0.48,14.784
+29,261,161,13,Wait for page map,2,0.048,0.096
+29,261,161,14,Reserve TMEM,1,0.064,0.064
+29,261,161,14,Stage next query and map,1,11.52,11.52
+29,261,161,15,Issue PV from the KV ring,32,0.24,7.712
+29,261,161,15,MMA wait for probabilities,32,0.512,20.896
+29,261,161,15,Reserve TMEM,1,0.064,0.064

@@ -124,12 +124,24 @@ def probability_model(name, build, args):
         plan = Schedule(tile, splits, threshold=4.0, head_group=group)
         if compensated:
             plan = replace(plan, fixed=True, shift=-1.0, encoding="gluon-pair")
+    elif name == "cute_paged_decode" and rows <= 18:
+        if heads == 128:
+            splits = 16 if rows <= 9 else 8
+        else:
+            splits = 8 if rows <= 9 else 16
+        # Every split covers the same number of virtual padded page slots.
+        plan = Schedule(tile=2048 // splits, splits=splits, shift=8.0)
+    elif name == "cute_paged_decode" and heads == 16:
+        if rows >= 32 and width >= 64:
+            plan = Schedule(threshold=4.0, shift=3.0)
+        else:
+            plan = Schedule(tile=32, splits=math.ceil(width / 2))
     elif name == "cute_paged_decode":
         from profiling.runners.attention.sparse_shared_kv_cute_stream import geometry, tail_geometry
 
         tail = tail_geometry(rows, tables.shape[1], sms)
         splits = 1 if tail else geometry(rows, tables.shape[1], sms).splits
-        plan = Schedule(splits=splits, threshold=2 * LOG2E, shift=5.0, encoding="cute-pair")
+        plan = Schedule(splits=splits, threshold=2 * LOG2E, shift=5.0)
     elif name == "flashmla_port":
         mode, span = module.selection(rows, heads, width)
         plan = Schedule(

@@ -6,7 +6,7 @@ from statistics import median
 import cutlass
 import cutlass.cute as cute
 import torch
-from batched import force_displacement, full_reference, physical_inputs
+from batched import force_displacement, physical_inputs
 from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_ptr
@@ -16,40 +16,120 @@ from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     PagedAttention,
     _descriptor,
+    _output_descriptor,
     generate,
     geometry,
     make_launch,
     merge_partials,
     tail_geometry,
 )
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output
+from profiling.runners.attention.sparse_shared_kv_cute_stream.ptx import (
+    CONTROL,
+    KV_BYTES,
+    KV_FREE,
+    KV_READY,
+    PERSISTENT_SLOTS,
+)
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
 
 STAGES = ("setup", "ring", "scaffold", "qk", "softmax", "pv", "main", "full")
 
 
 def body(c, stage):
+    if not c.prefetch or stage in ("main", "full"):
+        return _split_body(c, stage)
+    source = generate(c)
+    # The partial stages never store O in the query bank. The correction
+    # group therefore handles the next row's first tile in its usual loop.
+    end_wait = source.index("EPI_BANK_CLEAR:") + len("EPI_BANK_CLEAR:")
+    begin_wait = source.index("setp.lt.u32 pred,iter,2; @pred bra EPI_BANK_CLEAR;")
+    source = source[:begin_wait] + source[end_wait:]
+    source = source.replace("setp.eq.u32 pred,iter,0; selp.u32 t,0,1,pred;", "mov.u32 t,0;")
+    a = source.index("setp.lt.u32 pred,warp,8;")
+    end = source[source.index("\nEND:") :]
+    prep = source[source.index("    setp.eq.u32 pred,warp,13;") : source.index("PRODUCE:")]
+    if stage == "setup":
+        prep = prep[prep.index("setp.eq.u32 pred,lane,0;") :]
+        i = prep.index("setp.lt.u32 pred,iter,2;")
+        j = prep.index("PREP_FREE:", i)
+        return source[:a] + "setp.ne.u32 pred,warp,14; @pred bra END;\n" + prep[:i] + prep[j:] + end
+    if stage == "ring":
+        prod = source[source.index("PRODUCE:") : source.index("MMA:")]
+        consumer = f"""
+        setp.eq.u32 pred,warp,14; @pred bra PREP;
+        setp.eq.u32 pred,warp,13; @pred bra PRODUCE;
+        setp.ne.u32 pred,tid,384; @pred bra END;
+        R_ROW:
+        mov.u32 t,0; mov.u32 sums0,0;
+        R_TILE:
+        mad.lo.u32 xx,iter,16,t; rem.u32 ks,xx,{PERSISTENT_SLOTS};
+        div.u32 phase,xx,{PERSISTENT_SLOTS}; and.b32 phase,phase,1;
+        mad.lo.u32 br,ks,8,sm;
+        R_WAIT: mbarrier.test_wait.parity.shared::cta.b64 ok,[br+{KV_READY}],phase; @!ok bra R_WAIT;
+        mad.lo.u32 sp,ks,32768,sm; ld.shared.u32 tmp,[sp+{2 * KV_BYTES}]; xor.b32 sums0,sums0,tmp;
+        mbarrier.arrive.shared::cta.b64 _,[br+{KV_FREE}];
+        add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra R_TILE;
+        mul.wide.u32 gp,bi,49152;add.u64 gp,gp,optr;st.global.u32 [gp],sums0;
+        and.b32 tmp,iter,1;mad.lo.u32 br,tmp,8,sm;
+        mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 256}],8;
+        add.u32 bi,bi,{c.grid}; add.u32 iter,iter,1;
+        setp.lt.u32 pred,bi,{c.rows}; @pred bra R_ROW; bra END;
+        PREP:
+        """
+        return source[:a] + consumer + prep[prep.index("setp.eq.u32 pred,lane,0;") :] + prod + end
+
+    def cut(first, last, repl="", after=""):
+        nonlocal source
+        i = source.index(first, source.index(after))
+        j = source.index(last, i)
+        source = source[:i] + repl + "\n" + source[j:]
+
+    sync = "tcgen05.fence::after_thread_sync;"
+    cut(sync, "add.u32 iter,iter,1;", sync + " bar.sync 3,128;", after="W_EPI:")
+    if stage == "pv":
+        return source
+    slot = "mov.u32 ks,seqslot;"
+    cut(slot, "mad.lo.u32 br,ks,8,sm;", slot, after="W_P:")
+    cut(sync, "CORR_SKIP:", sync, after="W_PREV:")
+    if stage == "softmax":
+        return source
+    # Preserve the same credits as the full kernel. Each score bank has four
+    # readers. Its P and row maximum stay live until the previous PV retires.
+    soft = source.index("W_SOFT:")
+    previous = source.index("    mad.lo.u32 ev,t,2,side;", soft)
+    max_wait = source[previous : source.index("FIRST_MAX:", previous) + len("FIRST_MAX:")]
+    previous = source.rindex("setp.eq.u32 pred,t,0;", soft, source.index("W_P_BANK:", soft))
+    stop = source.index(sync, source.index("P_FREE:", previous)) + len(sync)
+    p_wait = source[previous:stop]
+    previous = source.index("mad.lo.u32 br,side,8,sm;", source.index("st.shared.f32 [sp],m;", soft))
+    stop = source.index("@pred mbarrier.arrive.shared::cta.b64 _,[br];", previous) + len(
+        "@pred mbarrier.arrive.shared::cta.b64 _,[br];"
+    )
+    max_ready = source[previous:stop]
+    signal = f"""
+        bar.warp.sync 0xffffffff; setp.eq.u32 pred,lane,0; mad.lo.u32 br,side,8,sm;
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 272}];
+        {max_wait}
+        {p_wait}
+        {max_ready}
+        mad.lo.u32 br,side,8,sm;
+        @pred mbarrier.arrive.shared::cta.b64 _,[br+{CONTROL + 80}];
+    """
+    cut(sync, "add.u32 t,t,1;", sync + signal, after="W_SOFT:")
+    cut("mad.lo.u32 idx,side,128,head;", "CORR_SKIP:", after="W_STAT:")
+    if stage == "scaffold":
+        cut("mov.u32 ap,qbase;", "mad.lo.u32 br,side,8,sm;", after="SCORE_CLEAR:")
+    return source
+
+
+def _split_body(c, stage):
     source = generate(c)
     if stage in ("main", "full"):
         return source
     start = source.index("setp.lt.u32 pred,warp,8;")
     end = source.index("\nEND:")
-    # Keep the real next-row Q and page-map traffic in the ring control.
-    prefetch = ""
-    if c.prefetch:
-        begin = source.index("    add.u32 nrow,bi,")
-        prefetch = source[begin : source.index("// Four 32 KiB slots", begin)]
     if stage == "setup":
-        if not prefetch:
-            return source[:start] + source[end:]
-        i = prefetch.index("    add.u32 br,sm,169328;")
-        j = prefetch.index("    sub.u32 tw,tid,448;", i)
-        return (
-            source[:start]
-            + "setp.lt.u32 pred,tid,448; @pred bra END;\n"
-            + prefetch[:i]
-            + prefetch[j:]
-            + source[end:]
-        )
+        return source[:start] + source[end:]
     if stage == "ring":
         # The consumer releases each SW64 slot after reading a word. The XOR
         # written for every row and split is checked against the page table.
@@ -70,13 +150,6 @@ def body(c, stage):
         mul.wide.u32 gp,idx,{128 * 192 * (4 if c.splits > 1 else 2)};
         add.u64 gp,gp,optr; st.global.u32 [gp],sums0; bra END;
         """
-        if prefetch:
-            consumer = (
-                "setp.ge.u32 pred,tid,448; @pred bra NEXT_QUERY;\n"
-                + consumer
-                + "NEXT_QUERY:\n"
-                + prefetch
-            )
         return source[:start] + consumer + prod + source[end:]
 
     def between(s, first, last, replacement="", *, after=""):
@@ -144,7 +217,7 @@ def run(rows, stages, repeats, ncu, rank_step=None):
         args = workload_inputs(rank_step["lengths"], 128, 3945)
         label = ("WORKLOAD_LEDGER", rank_step["regime"], rows, rank_step["target_mean"] // 1024)
     q, kv, ids, table, req, pos, out = args
-    expected = full_reference(args, 16)
+    expected = reference_rows(args, 16)
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     if tail_geometry(rows, table.shape[1], sms):
         from tail_ledger import measure
@@ -162,9 +235,10 @@ def run(rows, stages, repeats, ncu, rank_step=None):
     )
     stats = torch.empty((rows, splits, 128, 2), dtype=torch.float32, device=q.device)
     desc = _descriptor(kv)
+    output_map = _output_descriptor(part) if c.prefetch else stats
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        for t in (q, desc, ids, table, req, pos, part, stats)
+        for t in (q, desc, ids, table, req, pos, part, output_map)
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     calls = {}

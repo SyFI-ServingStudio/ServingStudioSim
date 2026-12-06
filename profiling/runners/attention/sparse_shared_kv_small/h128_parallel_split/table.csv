@@ -1,0 +1,31 @@
+deployment,requests,rows,target_mean_Ki,count_pct,trace,run,rank,step,lengths,seed,kv,flat_us,incumbent,incumbent_us,compared,candidate,kernel_us,saved_us
+dp8,1,9,186,40.9,agentx,dp8_c16,7,646132,190464,3945,bounded,3.285365,flash,13.130042,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.422562,1.707479
+dp8,1,9,186,40.9,agentx,dp8_c16,7,646132,190464,3945,unit-normal,3.285365,flash,13.22,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.384021,1.835979
+dp8,1,9,186,40.9,agentx,dp8_c16,7,646132,190464,1729,bounded,3.285365,flash,13.194083,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.507167,1.686917
+dp8,1,9,96,25.1,agentx,dp8_c16,3,796636,98304,3945,bounded,3.26299,cute,13.088667,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.525354,1.563313
+dp8,1,9,96,25.1,agentx,dp8_c16,3,796636,98304,3945,unit-normal,3.26299,flash,13.175937,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.539313,1.636625
+dp8,1,9,96,25.1,agentx,dp8_c16,3,796636,98304,1729,bounded,3.26299,flash,13.159229,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.507958,1.651271
+dp8,2,18,162,10.4,agentx,dp8_c16,7,599040,202315 129461,3945,bounded,4.037594,cute,14.793875,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.920063,1.873812
+dp8,2,18,162,10.4,agentx,dp8_c16,7,599040,202315 129461,3945,unit-normal,4.037594,cute,15.040563,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.857229,2.183333
+dp8,2,18,162,10.4,agentx,dp8_c16,7,599040,202315 129461,1729,bounded,4.037594,cute,14.971333,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.908604,2.062729
+dp8,1,9,50,9.1,v31,dp8_c10,6,372739,51200,3945,bounded,3.191625,cute,13.081958,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.319292,1.762667
+dp8,1,9,50,9.1,v31,dp8_c10,6,372739,51200,3945,unit-normal,3.191625,flash,13.054521,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.34675,1.707771
+dp8,1,9,50,9.1,v31,dp8_c10,6,372739,51200,1729,bounded,3.191625,flash,13.045313,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.414646,1.630667
+dp8,1,9,302,7.0,v31,dp8_c25,1,902985,309248,3945,bounded,3.339292,flash,13.189292,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.592021,1.597271
+dp8,1,9,302,7.0,v31,dp8_c25,1,902985,309248,3945,unit-normal,3.339292,flash,13.042625,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.497313,1.545312
+dp8,1,9,302,7.0,v31,dp8_c25,1,902985,309248,1729,bounded,3.339292,flash,13.255292,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.603333,1.651958
+dp8,2,18,106,4.8,agentx,dp8_c8,6,480940,129215 87874,3945,bounded,4.020354,cute,14.771437,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.942729,1.828708
+dp8,2,18,106,4.8,agentx,dp8_c8,6,480940,129215 87874,3945,unit-normal,4.020354,cute,14.986667,cute split triton flash v4 h128_parallel_split,h128_parallel_split,13.010667,1.976
+dp8,2,18,106,4.8,agentx,dp8_c8,6,480940,129215 87874,1729,bounded,4.020354,cute,14.925354,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.942,1.983354
+dp8,1,9,26,1.1,v31,dp8_c25,6,1044953,26624,3945,bounded,3.164948,flash,12.878542,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.369292,1.50925
+dp8,1,9,26,1.1,v31,dp8_c25,6,1044953,26624,3945,unit-normal,3.164948,flash,12.877937,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.356,1.521937
+dp8,1,9,26,1.1,v31,dp8_c25,6,1044953,26624,1729,bounded,3.164948,flash,12.973958,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.328646,1.645313
+dp8,2,18,56,0.6,agentx,dp8_c16,1,406947,71545 43143,3945,bounded,3.932958,cute,14.785896,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.810583,1.975312
+dp8,2,18,56,0.6,agentx,dp8_c16,1,406947,71545 43143,3945,unit-normal,3.932958,cute,14.952604,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.880667,2.071938
+dp8,2,18,56,0.6,agentx,dp8_c16,1,406947,71545 43143,1729,bounded,3.932958,cute,14.633896,cute split triton flash v4 h128_parallel_split,h128_parallel_split,12.673938,1.959958
+dp8,1,9,4,0.5,agentx,dp8_c16,1,378473,4096,3945,bounded,2.847396,cute,12.840083,cute split triton flash v4 h128_parallel_split,h128_parallel_split,10.830687,2.009396
+dp8,1,9,4,0.5,agentx,dp8_c16,1,378473,4096,3945,unit-normal,2.847396,flash,12.891375,cute split triton flash v4 h128_parallel_split,h128_parallel_split,10.962625,1.92875
+dp8,1,9,4,0.5,agentx,dp8_c16,1,378473,4096,1729,bounded,2.847396,cute,12.806646,cute split triton flash v4 h128_parallel_split,h128_parallel_split,10.770542,2.036104
+dp8,1,9,13,0.3,agentx,dp8_c16,6,465065,13312,3945,bounded,3.034,flash,12.989875,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.126125,1.86375
+dp8,1,9,13,0.3,agentx,dp8_c16,6,465065,13312,3945,unit-normal,3.034,flash,12.957771,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.21475,1.743021
+dp8,1,9,13,0.3,agentx,dp8_c16,6,465065,13312,1729,bounded,3.034,flash,12.913917,cute split triton flash v4 h128_parallel_split,h128_parallel_split,11.085417,1.8285

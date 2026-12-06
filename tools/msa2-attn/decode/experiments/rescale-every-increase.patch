@@ -1,0 +1,11 @@
+--- a/profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in
++++ b/profiling/runners/attention/sparse_shared_kv_cute_stream/body.ptx.in
+@@ -290,7 +290,7 @@
+     ld.shared.f32 fa,[sp+@MAX_BASE@];
+ FIRST_MAX:
+     sub.f32 tmpf,mx0,fa;
+-    setp.gt.f32 changed,tmpf,0f42000000;
++    setp.gt.f32 changed,tmpf,0f00000000;
+     selp.f32 m,mx0,fa,changed;
+     sub.f32 alpha,fa,m;
+     mul.f32 alpha,alpha,0f3db8aa3b;

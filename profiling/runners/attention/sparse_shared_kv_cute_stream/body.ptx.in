@@ -1,11 +1,11 @@
 // Derived from the elected FA4 SW64 kernel. See LICENSE.FA4.
 {
-    .reg .b32 tid,warp,lane,head,side,bi,row,sm,tbase,ap,bp,sp,tmp,xx,yy,zz,u,pp,phys,valid,lg,pos,req,idx,off,chunk,tok,byte,br,ks,t,xit,phase,scol,ocol,pcol,idesc,tw,ev,haddr,orig,sums<8>,pk<64>,vld<8>;
-    .reg .u32 split,qbase,mbase,nq,nm,nrow;
+    .reg .b32 tid,warp,lane,head,side,bi,row,sm,tbase,ap,bp,sp,tmp,xx,yy,zz,u,pp,phys,valid,lg,pos,req,idx,off,chunk,tok,byte,br,ks,t,xit,phase,scol,ocol,pcol,idesc,tw,ev,haddr,orig,sums<8>,pk<32>,vld<8>;
+    .reg .u32 iter,split,qbase,mbase,nq,nm,nrow;
     .reg .b64 stats;
     .reg .b64 packed<8>, gp,qptr,bptr,tableptr,reqptr,posptr,optr,desc,dsA,dsB;
     .reg .f32 x<128>,m,old,den,alpha,z,tmpf,mx<8>,sum<8>,nrm,bias,fa,fb,fc;
-    .reg .b16 pair<2>,residual<2>;
+    .reg .b16 pair<2>;
     .reg .pred pred,ok,p2,changed,anychange;
     mov.u64 qptr,$0;
     mov.u64 desc,$1;
@@ -25,7 +25,8 @@
     and.b32 head,tid,127;
 @ALLOCATE@
 ROW_LOOP:
-@SELECT_ROW@
+    mov.u32 iter,0;
+@CURSOR_INIT@
     // One 128-head query and the page IDs for this CTA's contiguous split.
     setp.ge.u32 pred,tid,@PAGES_PER_SPLIT@;
     @pred bra META_END;
@@ -34,7 +35,7 @@ META_END:
     setp.lt.u32 pred,tid,18;
     @!pred bra BAR_END;
     mad.lo.u32 br,tid,8,sm;
-    add.u32 br,br,169088;
+    add.u32 br,br,@PIPE_BARRIERS@;
     setp.ge.u32 p2,tid,10;
     setp.lt.and.u32 p2,tid,16,p2;
     selp.u32 tmp,4,1,p2;
@@ -50,7 +51,7 @@ BAR_END:
 QREADY:
     fence.proxy.async.shared::cta;
     bar.sync 0;
-    add.u32 sp,sm,163840;
+    add.u32 sp,sm,@TMEM_POINTER@;
     ld.shared.u32 tbase,[sp];
     setp.lt.u32 pred,warp,8;
     @pred bra SOFT;
@@ -63,18 +64,21 @@ QREADY:
     @pred bra PRODUCE;
 @PREFETCH_NEXT@
     bra END;
-// Four 32 KiB slots. Eight lanes each issue one 4 KiB TMA into the current slot.
+// Each KV slot holds eight 4 KiB pages. Eight lanes each issue one 4 KiB TMA into the current slot.
 PRODUCE:
+@ROW_BANKS@
+@MAP_READY@
     mov.u32 t,0;
 PROD_LOOP:
-    rem.u32 ks,t,4;
-    setp.lt.u32 pred,t,4;
+    @KV_SLOT@
+    setp.lt.u32 pred,t,@KV_SLOTS@;
+@FIRST_RING@
     @pred bra PROD_NEW;
-    div.u32 phase,t,4;
+    @KV_PHASE@
     sub.u32 phase,phase,1;
     and.b32 phase,phase,1;
     mad.lo.u32 br,ks,8,sm;
-    add.u32 br,br,169120;
+    add.u32 br,br,@KV_FREE@;
 W_LOAD:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_LOAD;
@@ -86,76 +90,75 @@ PROD_NEW:
     and.b32 pp,lane,7;
     add.u32 idx,idx,pp;
     mad.lo.u32 sp,idx,4,sm;
-    add.u32 sp,sp,163968;
+    add.u32 sp,sp,@PAGES_BASE@;
 @META_OFFSET@
     ld.shared.u32 phys,[sp];
+@UNPACK_PHYSICAL@
     shl.b32 phys,phys,1;
     mov.u32 zz,0;
     shl.b32 xx,chunk,6;
     mad.lo.u32 sp,ks,32768,sm;
-    add.u32 sp,sp,32768;
+    add.u32 sp,sp,@KV_BASE@;
     mad.lo.u32 sp,pp,4096,sp;
     mad.lo.u32 br,ks,8,sm;
-    add.u32 br,br,169088;
+    add.u32 br,br,@KV_READY@;
     setp.eq.u32 pred,lane,0;
     @pred mbarrier.arrive.expect_tx.shared::cta.b64 _,[br],32768;
     setp.lt.u32 pred,lane,8;
     @pred cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes [sp],[desc,{zz,zz,zz,phys}],[br];
+@ADVANCE_SLOT@
     add.u32 t,t,1;
     setp.lt.u32 pred,t,@NT@;
     @pred bra PROD_LOOP;
-@START_PREFETCH@
-    bra END;
-// Issue QK two tiles ahead. PV consumes the same SW64 pages with the V suffix offset.
+@PRODUCER_NEXT@
+// Split CTAs interleave QK and PV. Persistent CTAs give each operation its own issue warp.
 MMA:
     elect.sync _|pred,0xffffffff;
     @!pred bra END;
-    mov.u32 xit,0;
-MMA_LOOP:
-    setp.lt.u32 pred,xit,2;
-    @pred bra MMA_Q;
-    sub.u32 t,xit,2;
+MMA_ROW:
+@ROW_BANKS@
+@ISSUE_START@
+MMA_PV:
     and.b32 side,t,1;
     shr.u32 phase,t,1;
     and.b32 phase,phase,1;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169168;
+    add.u32 br,br,@P_READY@;
 W_P:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_P;
     tcgen05.fence::after_thread_sync;
-    rem.u32 ks,t,4;
+    @KV_SLOT@
     mad.lo.u32 bp,ks,32768,sm;
-    add.u32 bp,bp,33280;
+    add.u32 bp,bp,@V_BASE@;
     bfe.u32 bp,bp,4,14;
-    mad.lo.u32 pcol,side,128,tbase;
-    add.u32 pcol,pcol,64;
+@PV_OPERAND@
     mad.lo.u32 ocol,side,0,tbase;
     add.u32 ocol,ocol,256;
     mov.u32 idesc,137429008;
     setp.ge.u32 pred,t,1;
 @PV@
     mad.lo.u32 br,ks,8,sm;
-    add.u32 br,br,169120;
+    add.u32 br,br,@KV_FREE@;
     tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
+@PV_NEXT@
 MMA_Q:
-    setp.ge.u32 pred,xit,@NT@;
-    @pred bra MMA_NEXT;
-    mov.u32 t,xit;
-    rem.u32 ks,t,4;
-    div.u32 phase,t,4;
+@QK_TILE@
+    @KV_SLOT@
+    @KV_PHASE@
     and.b32 phase,phase,1;
     mad.lo.u32 br,ks,8,sm;
-    add.u32 br,br,169088;
+    add.u32 br,br,@KV_READY@;
 W_QK:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_QK;
     tcgen05.fence::after_thread_sync;
     and.b32 side,t,1;
+@WAIT_SCORE@
     mov.u32 ap,@Q_BASE@;
     add.u32 ap,ap,sm;
     mad.lo.u32 bp,ks,32768,sm;
-    add.u32 bp,bp,32768;
+    add.u32 bp,bp,@KV_BASE@;
     bfe.u32 ap,ap,4,14;
     bfe.u32 bp,bp,4,14;
     mad.lo.u32 scol,side,128,tbase;
@@ -217,16 +220,15 @@ W_QK:
     or.b64 dsB,dsB,9223442955354832896;
     tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169152;
+    add.u32 br,br,@SCORE_READY@;
     tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
-MMA_NEXT:
-    add.u32 xit,xit,1;
-    setp.lt.u32 pred,xit,@NEXIT@;
-    @pred bra MMA_LOOP;
-    bra END;
+@QK_NEXT@
+@PV_START@
 // Each softmax warpgroup handles alternate tiles. Each lane owns one query head.
 SOFT:
-    setmaxnreg.inc.sync.aligned.u32 192;
+    setmaxnreg.inc.sync.aligned.u32 @SOFT_REGS@;
+SOFT_ROW:
+@ROW_BANKS@
     shr.u32 side,warp,2;
     and.b32 xx,warp,3;
     shl.b32 haddr,xx,21;
@@ -238,7 +240,7 @@ SOFT:
 SOFT_LOOP:
     and.b32 phase,t,1;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169152;
+    add.u32 br,br,@SCORE_READY@;
 W_SOFT:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_SOFT;
@@ -254,27 +256,12 @@ W_SOFT:
     mad.lo.u32 idx,t,2,side;
     mul.lo.u32 idx,idx,8;
     mad.lo.u32 sp,idx,4,sm;
-    add.u32 sp,sp,164992;
+    add.u32 sp,sp,@MASK_BASE@;
 @META_OFFSET@
-    ld.shared.u32 vld0,[sp+0];
-    ld.shared.u32 vld1,[sp+4];
-    ld.shared.u32 vld2,[sp+8];
-    ld.shared.u32 vld3,[sp+12];
-    ld.shared.u32 vld4,[sp+16];
-    ld.shared.u32 vld5,[sp+20];
-    ld.shared.u32 vld6,[sp+24];
-    ld.shared.u32 vld7,[sp+28];
+@LOAD_VALID@
     tcgen05.wait::ld.sync.aligned;
-    mov.u32 tmp,vld0;
-    min.u32 tmp,tmp,vld1;
-    min.u32 tmp,tmp,vld2;
-    min.u32 tmp,tmp,vld3;
-    min.u32 tmp,tmp,vld4;
-    min.u32 tmp,tmp,vld5;
-    min.u32 tmp,tmp,vld6;
-    min.u32 tmp,tmp,vld7;
-    setp.eq.u32 ok,tmp,16;
-    @ok bra ALL_VALID;
+@SCORE_READ@
+@CHECK_VALID@
 @MASK@
 ALL_VALID:
 @MAX@
@@ -287,13 +274,13 @@ ALL_VALID:
     and.b32 phase,phase,1;
     xor.b32 yy,side,1;
     mad.lo.u32 br,yy,8,sm;
-    add.u32 br,br,169184;
+    add.u32 br,br,@MAX_READY@;
 W_MAX:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_MAX;
     mad.lo.u32 idx,yy,128,head;
     mad.lo.u32 sp,idx,4,sm;
-    ld.shared.f32 fa,[sp+168064];
+    ld.shared.f32 fa,[sp+@MAX_BASE@];
 FIRST_MAX:
     sub.f32 tmpf,mx0,fa;
     setp.gt.f32 changed,tmpf,0f42000000;
@@ -307,12 +294,12 @@ FIRST_MAX:
     mov.f32 old,m;
     mad.lo.u32 idx,side,128,head;
     mad.lo.u32 sp,idx,4,sm;
-    add.u32 sp,sp,166016;
-    st.shared.f32 [sp],alpha;
-    st.shared.f32 [sp+2048],m;
+    add.u32 sp,sp,@STATE_BASE@;
+@STAT_CREDIT@
+@PUBLISH_STATE@
     bar.warp.sync 0xffffffff;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169184;
+    add.u32 br,br,@MAX_READY@;
     setp.eq.u32 pred,lane,0;
     @pred mbarrier.arrive.shared::cta.b64 _,[br];
     fma.rn.f32 bias,m,0fbdb8aa3b,0f40a00000;
@@ -332,52 +319,44 @@ FIRST_MAX:
 @EXP@
 @PACK@
     fma.rn.f32 den,den,z,sum0;
-    st.shared.f32 [sp+1024],den;
-    add.u32 pcol,scol,64;
+@PUBLISH_DEN@
+@STORE_P@
     tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, pk8, pk9, pk10, pk11, pk12, pk13, pk14, pk15, pk16, pk17, pk18, pk19, pk20, pk21, pk22, pk23, pk24, pk25, pk26, pk27, pk28, pk29, pk30, pk31};
-    add.u32 pcol,pcol,32;
-    tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk32, pk33, pk34, pk35, pk36, pk37, pk38, pk39, pk40, pk41, pk42, pk43, pk44, pk45, pk46, pk47, pk48, pk49, pk50, pk51, pk52, pk53, pk54, pk55, pk56, pk57, pk58, pk59, pk60, pk61, pk62, pk63};
     tcgen05.wait::st.sync.aligned;
     tcgen05.fence::before_thread_sync;
     bar.warp.sync 0xffffffff;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169168;
+    add.u32 br,br,@P_READY@;
     setp.eq.u32 pred,lane,0;
     @pred mbarrier.arrive.shared::cta.b64 _,[br];
     add.u32 t,t,1;
     setp.lt.u32 pred,t,@NHALF@;
     @pred bra SOFT_LOOP;
-    bra END;
+@RELEASE_BANK@
+@SOFT_NEXT@
 // Wait for the preceding PV before scaling the accumulator on a max change.
 CORRECT:
-    setmaxnreg.dec.sync.aligned.u32 88;
+    setmaxnreg.dec.sync.aligned.u32 @CORR_REGS@;
+CORR_ROW:
+@ROW_BANKS@
     and.b32 xx,warp,3;
     shl.b32 haddr,xx,21;
     add.u32 haddr,haddr,tbase;
-    mov.u32 t,0;
+    @FIRST_CORRECTION@
 CORR_LOOP:
     and.b32 side,t,1;
     shr.u32 ev,t,1;
     and.b32 phase,ev,1;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169184;
+    add.u32 br,br,@MAX_READY@;
 W_STAT:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_STAT;
-    setp.lt.u32 pred,t,1;
-    @pred bra CORR_SKIP;
-    mad.lo.u32 idx,side,128,head;
-    mad.lo.u32 sp,idx,4,sm;
-    add.u32 sp,sp,166016;
-    ld.shared.f32 alpha,[sp];
-    setp.lt.f32 changed,alpha,0f3f800000;
-    vote.sync.any.pred anychange,changed,0xffffffff;
-    @!anychange bra CORR_SKIP;
-    sub.u32 tmp,t,1;
-    rem.u32 yy,tmp,4;
+@CORRECTION@
+@PREVIOUS_SLOT@
     mad.lo.u32 br,yy,8,sm;
-    add.u32 br,br,169120;
-    div.u32 tmp,tmp,4;
+    add.u32 br,br,@KV_FREE@;
+    div.u32 tmp,tmp,@KV_SLOTS@;
     and.b32 tmp,tmp,1;
 W_PREV:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],tmp;
@@ -391,7 +370,7 @@ W_PREV:
 CORR_SKIP:
     bar.warp.sync 0xffffffff;
     mad.lo.u32 br,side,8,sm;
-    add.u32 br,br,169168;
+    add.u32 br,br,@P_READY@;
     setp.eq.u32 pred,lane,0;
     @pred mbarrier.arrive.shared::cta.b64 _,[br];
     add.u32 t,t,1;
@@ -399,27 +378,20 @@ CORR_SKIP:
     @pred bra CORR_LOOP;
     mov.u32 side,0;
 EPI_LOOP:
-    add.u32 br,sm,@LASTBAR@;
-    mov.u32 phase,@LASTPHASE@;
+@LAST_PV@
 W_EPI:
     mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
     @!ok bra W_EPI;
     tcgen05.fence::after_thread_sync;
     mad.lo.u32 sp,head,4,sm;
-    ld.shared.f32 den,[sp+167040];
-    ld.shared.f32 z,[sp+167552];
-    ld.shared.f32 m,[sp+168064];
-    ld.shared.f32 old,[sp+168576];
-    sub.f32 fa,m,old;
-    mul.f32 fa,fa,0f3db8aa3b;
-    ex2.approx.ftz.f32 fa,fa;
-    fma.rn.f32 den,den,fa,z;
+@FINAL_DEN@
 @STORE_STATS@
 @OUTPUT@
+@CORR_NEXT@
 
 END:
     bar.sync 0;
-    @NEXT_ROW@ setp.eq.u32 pred,warp,12;
+    setp.eq.u32 pred,warp,12;
     @!pred bra EXIT;
 @KEEP_TMEM@
     tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;

@@ -1,0 +1,5 @@
+READY，供 decode 登记方校验并登记。
+SHA256(SHA256SUMS) = 8050dc9d548f93aa3a32d39c7a47be48c0d4d59e7a2a5ef989e879e97ae0fae6
+SHA256(kernel.py) = 1c322976900445a961b165a717caa3ffd982fd0ad38cdcf769edc9483fbe3572
+DP8/H128，1 请求使用 16 个 split，2 请求使用 8 个。主核以两个独立 warp 发起 Q 和 KV 的 TMA；在每个 split 内按头处理最大值，以单平面 E4M3 编码概率。主核写出 BF16 分子、FP32 分母与中心值，由独立 CUDA 核归并。
+实测表 table.csv；发布验证 qualification.jsonl；报告项 diagnostics.jsonl。

@@ -1,0 +1,1197 @@
+// Derived from the elected FA4 SW64 kernel. See LICENSE.FA4.
+{
+    .reg .b32 tid,warp,lane,head,side,bi,row,sm,tbase,ap,bp,sp,tmp,xx,yy,zz,u,pp,phys,valid,lg,pos,req,idx,off,chunk,tok,byte,br,ks,t,xit,phase,scol,ocol,pcol,idesc,tw,ev,haddr,orig,sums<8>,pk<64>,vld<8>;
+    .reg .u32 split,qbase,mbase,nq,nm,nrow;
+    .reg .b64 stats;
+    .reg .b64 packed<8>, gp,qptr,bptr,tableptr,reqptr,posptr,optr,desc,dsA,dsB;
+    .reg .f32 x<128>,m,old,den,alpha,z,tmpf,mx<8>,sum<8>,nrm,bias,fa,fb,fc;
+    .reg .b16 pair<2>,residual<2>;
+    .reg .pred pred,ok,p2,changed,anychange;
+    mov.u64 qptr,$0;
+    mov.u64 desc,$1;
+    mov.u64 bptr,$2;
+    mov.u64 tableptr,$3;
+    mov.u64 reqptr,$4;
+    mov.u64 posptr,$5;
+    mov.u64 optr,$6;
+    mov.u64 stats,$7;
+    mov.u32 sm,$8;
+    mov.u32 tid,%tid.x;
+    mov.u32 tmp,%ctaid.x;
+    div.u32 bi,tmp,16;
+    rem.u32 split,tmp,16;
+    shr.u32 warp,tid,5;
+    and.b32 lane,tid,31;
+    and.b32 head,tid,127;
+
+    
+    setp.lt.u32 pred,tid,18;
+    @!pred bra BAR_END;
+    mad.lo.u32 br,tid,8,sm; add.u32 br,br,103552;
+    setp.ge.u32 ok,tid,10; setp.lt.and.u32 ok,tid,12,ok;
+    selp.u32 tmp,4,1,ok;
+    mbarrier.init.shared::cta.b64 [br],tmp;
+BAR_END:
+    add.u32 br,sm,103792; setp.eq.u32 pred,tid,0;
+    @pred mbarrier.init.shared::cta.b64 [br],1;
+    fence.mbarrier_init.release.cluster;
+    bar.sync 0;
+    setp.ne.u32 pred,warp,8; @pred bra ALLOC_END;
+    add.u32 tmp,sm,98304;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmp],512;
+ALLOC_END:
+    setp.ne.u32 pred,tid,320; @pred bra QUERY_END;
+    add.u32 br,sm,103792; mov.u32 zz,0;
+    mbarrier.arrive.expect_tx.shared::cta.b64 _,[br],32768;
+    cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes [sm],[qptr,{zz,zz,zz,bi}],[br];
+QUERY_END:
+    setp.ne.u32 pred,warp,9; @pred bra PAGES_END;
+    setp.ge.u32 pred,lane,8; @pred bra PAGES_END;
+    mul.wide.u32 gp,bi,4; add.u64 dsA,gp,reqptr; add.u64 dsB,gp,posptr;
+    ld.global.u32 req,[dsA]; ld.global.s32 pos,[dsB];
+    mad.lo.u32 idx,split,8,lane; mad.lo.u32 idx,bi,128,idx;
+    mul.wide.u32 gp,idx,4; add.u64 gp,gp,bptr; ld.global.s32 lg,[gp];
+    setp.lt.u32 pred,lg,@TABLE_STRIDE@; mad.lo.u32 idx,req,@TABLE_STRIDE@,lg;
+    mul.wide.u32 gp,idx,4; add.u64 gp,gp,tableptr; mov.u32 phys,0;
+    @pred ld.global.u32 phys,[gp];
+    shl.b32 tmp,lg,4; sub.s32 valid,pos,tmp; add.s32 valid,valid,1;
+    min.s32 valid,valid,16; max.s32 valid,valid,0; @!pred mov.u32 valid,0;
+    mad.lo.u32 sp,lane,4,sm; st.shared.u32 [sp+99456],valid;
+    shr.u32 ks,lane,3; and.b32 pp,lane,7; shl.b32 phys,phys,1; mov.u32 zz,0;
+    mad.lo.u32 br,ks,8,sm; add.u32 br,br,103552;
+    setp.eq.u32 pred,pp,0; @pred mbarrier.arrive.expect_tx.shared::cta.b64 _,[br],32768;
+    mad.lo.u32 sp,lane,4096,sm; add.u32 sp,sp,32768;
+    cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes [sp],[desc,{zz,zz,zz,phys}],[br];
+PAGES_END:
+    bar.sync 0;
+    add.u32 sp,sm,98304; ld.shared.u32 tbase,[sp];
+    setp.lt.u32 pred,warp,4; @pred bra SOFT;
+    setmaxnreg.dec.sync.aligned.u32 40;
+    setp.ne.u32 pred,warp,8; @pred bra END;
+    add.u32 br,sm,103792;
+    W_QUERY: mbarrier.try_wait.parity.shared::cta.b64 ok,[br],0; @!ok bra W_QUERY;
+    bra MMA;
+
+MMA:
+    elect.sync _|pred,0xffffffff;
+    @!pred bra END;
+    mov.u32 xit,0;
+MMA_LOOP:
+    setp.lt.u32 pred,xit,2;
+    @pred bra MMA_Q;
+    sub.u32 t,xit,2;
+    and.b32 side,t,1;
+    shr.u32 phase,t,1;
+    and.b32 phase,phase,1;
+    mad.lo.u32 br,side,8,sm;
+    add.u32 br,br,103632;
+W_P:
+    mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
+    @!ok bra W_P;
+    tcgen05.fence::after_thread_sync;
+    rem.u32 ks,t,4;
+    mad.lo.u32 bp,ks,32768,sm;
+    add.u32 bp,bp,33280;
+    bfe.u32 bp,bp,4,14;
+    mad.lo.u32 pcol,side,128,tbase;
+    add.u32 pcol,pcol,64;
+    mad.lo.u32 ocol,side,0,tbase;
+    add.u32 ocol,ocol,256;
+    mov.u32 idesc,137429008;
+    setp.ge.u32 pred,t,1;
+
+            add.u32 tmp,bp,0;
+            cvt.u64.u32 dsB,tmp;
+            or.b64 dsB,dsB,9223442955356864512;
+        
+
+                add.u32 tmp,pcol,0;
+                tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[tmp],dsB,idesc,pred;
+            
+
+                
+            
+
+            add.u32 tmp,bp,512;
+            cvt.u64.u32 dsB,tmp;
+            or.b64 dsB,dsB,9223442955356864512;
+        
+
+                add.u32 tmp,pcol,8;
+                tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[tmp],dsB,idesc,1;
+            
+
+                
+            
+
+            add.u32 tmp,bp,1024;
+            cvt.u64.u32 dsB,tmp;
+            or.b64 dsB,dsB,9223442955356864512;
+        
+
+                add.u32 tmp,pcol,16;
+                tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[tmp],dsB,idesc,1;
+            
+
+                
+            
+
+            add.u32 tmp,bp,1536;
+            cvt.u64.u32 dsB,tmp;
+            or.b64 dsB,dsB,9223442955356864512;
+        
+
+                add.u32 tmp,pcol,24;
+                tcgen05.mma.cta_group::1.kind::f8f6f4 [ocol],[tmp],dsB,idesc,1;
+            
+
+                
+            
+    mad.lo.u32 br,ks,8,sm;
+    add.u32 br,br,103584;
+    tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
+MMA_Q:
+    setp.ge.u32 pred,xit,1;
+    @pred bra MMA_NEXT;
+    mov.u32 t,xit;
+    rem.u32 ks,t,4;
+    div.u32 phase,t,4;
+    and.b32 phase,phase,1;
+    mad.lo.u32 br,ks,8,sm;
+    add.u32 br,br,103552;
+W_QK:
+    mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
+    @!ok bra W_QK;
+    tcgen05.fence::after_thread_sync;
+    and.b32 side,t,1;
+    mov.u32 ap,0;
+    add.u32 ap,ap,sm;
+    mad.lo.u32 bp,ks,32768,sm;
+    add.u32 bp,bp,32768;
+    bfe.u32 ap,ap,4,14;
+    bfe.u32 bp,bp,4,14;
+    mad.lo.u32 scol,side,128,tbase;
+    mov.u32 idesc,136314896;
+    add.u32 tmp,ap,0;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,0;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,0;
+    add.u32 tmp,ap,2;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,2;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    add.u32 tmp,ap,512;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,32;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    add.u32 tmp,ap,514;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,34;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    add.u32 tmp,ap,1024;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,64;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    add.u32 tmp,ap,1026;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,66;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    add.u32 tmp,ap,1536;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,96;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    add.u32 tmp,ap,1538;
+    cvt.u64.u32 dsA,tmp;
+    or.b64 dsA,dsA,9223442543037972480;
+    add.u32 tmp,bp,98;
+    cvt.u64.u32 dsB,tmp;
+    or.b64 dsB,dsB,9223442955354832896;
+    tcgen05.mma.cta_group::1.kind::f8f6f4 [scol],dsA,dsB,idesc,1;
+    mad.lo.u32 br,side,8,sm;
+    add.u32 br,br,103616;
+    tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];
+MMA_NEXT:
+    add.u32 xit,xit,1;
+    setp.lt.u32 pred,xit,3;
+    @pred bra MMA_LOOP;
+    bra END;
+// Each softmax warpgroup handles alternate tiles. Each lane owns one query head.
+SOFT:
+    setmaxnreg.inc.sync.aligned.u32 192;
+    shr.u32 side,warp,2;
+    and.b32 xx,warp,3;
+    shl.b32 haddr,xx,21;
+    add.u32 haddr,haddr,tbase;
+    mad.lo.u32 scol,side,128,haddr;
+    mov.f32 old,0ff149f2ca;
+    mov.f32 den,0f00000000;
+    mov.u32 t,0;
+SOFT_LOOP:
+    and.b32 phase,t,1;
+    mad.lo.u32 br,side,8,sm;
+    add.u32 br,br,103616;
+W_SOFT:
+    mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
+    @!ok bra W_SOFT;
+    tcgen05.fence::after_thread_sync;
+    add.u32 tmp,scol,0;
+    tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31},[tmp];
+    add.u32 tmp,scol,32;
+    tcgen05.ld.sync.aligned.32x32b.x32.b32 {x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62, x63},[tmp];
+    add.u32 tmp,scol,64;
+    tcgen05.ld.sync.aligned.32x32b.x32.b32 {x64, x65, x66, x67, x68, x69, x70, x71, x72, x73, x74, x75, x76, x77, x78, x79, x80, x81, x82, x83, x84, x85, x86, x87, x88, x89, x90, x91, x92, x93, x94, x95},[tmp];
+    add.u32 tmp,scol,96;
+    tcgen05.ld.sync.aligned.32x32b.x32.b32 {x96, x97, x98, x99, x100, x101, x102, x103, x104, x105, x106, x107, x108, x109, x110, x111, x112, x113, x114, x115, x116, x117, x118, x119, x120, x121, x122, x123, x124, x125, x126, x127},[tmp];
+    mad.lo.u32 idx,t,2,side;
+    mul.lo.u32 idx,idx,8;
+    mad.lo.u32 sp,idx,4,sm;
+    add.u32 sp,sp,99456;
+
+    ld.shared.u32 vld0,[sp+0];
+    ld.shared.u32 vld1,[sp+4];
+    ld.shared.u32 vld2,[sp+8];
+    ld.shared.u32 vld3,[sp+12];
+    ld.shared.u32 vld4,[sp+16];
+    ld.shared.u32 vld5,[sp+20];
+    ld.shared.u32 vld6,[sp+24];
+    ld.shared.u32 vld7,[sp+28];
+    tcgen05.wait::ld.sync.aligned;
+    mov.u32 tmp,vld0;
+    min.u32 tmp,tmp,vld1;
+    min.u32 tmp,tmp,vld2;
+    min.u32 tmp,tmp,vld3;
+    min.u32 tmp,tmp,vld4;
+    min.u32 tmp,tmp,vld5;
+    min.u32 tmp,tmp,vld6;
+    min.u32 tmp,tmp,vld7;
+    setp.eq.u32 ok,tmp,16;
+    @ok bra ALL_VALID;
+setp.gt.u32 pred,vld0,0; @!pred mov.f32 x0,0fFF800000;
+setp.gt.u32 pred,vld0,1; @!pred mov.f32 x1,0fFF800000;
+setp.gt.u32 pred,vld0,2; @!pred mov.f32 x2,0fFF800000;
+setp.gt.u32 pred,vld0,3; @!pred mov.f32 x3,0fFF800000;
+setp.gt.u32 pred,vld0,4; @!pred mov.f32 x4,0fFF800000;
+setp.gt.u32 pred,vld0,5; @!pred mov.f32 x5,0fFF800000;
+setp.gt.u32 pred,vld0,6; @!pred mov.f32 x6,0fFF800000;
+setp.gt.u32 pred,vld0,7; @!pred mov.f32 x7,0fFF800000;
+setp.gt.u32 pred,vld0,8; @!pred mov.f32 x8,0fFF800000;
+setp.gt.u32 pred,vld0,9; @!pred mov.f32 x9,0fFF800000;
+setp.gt.u32 pred,vld0,10; @!pred mov.f32 x10,0fFF800000;
+setp.gt.u32 pred,vld0,11; @!pred mov.f32 x11,0fFF800000;
+setp.gt.u32 pred,vld0,12; @!pred mov.f32 x12,0fFF800000;
+setp.gt.u32 pred,vld0,13; @!pred mov.f32 x13,0fFF800000;
+setp.gt.u32 pred,vld0,14; @!pred mov.f32 x14,0fFF800000;
+setp.gt.u32 pred,vld0,15; @!pred mov.f32 x15,0fFF800000;
+setp.gt.u32 pred,vld1,0; @!pred mov.f32 x16,0fFF800000;
+setp.gt.u32 pred,vld1,1; @!pred mov.f32 x17,0fFF800000;
+setp.gt.u32 pred,vld1,2; @!pred mov.f32 x18,0fFF800000;
+setp.gt.u32 pred,vld1,3; @!pred mov.f32 x19,0fFF800000;
+setp.gt.u32 pred,vld1,4; @!pred mov.f32 x20,0fFF800000;
+setp.gt.u32 pred,vld1,5; @!pred mov.f32 x21,0fFF800000;
+setp.gt.u32 pred,vld1,6; @!pred mov.f32 x22,0fFF800000;
+setp.gt.u32 pred,vld1,7; @!pred mov.f32 x23,0fFF800000;
+setp.gt.u32 pred,vld1,8; @!pred mov.f32 x24,0fFF800000;
+setp.gt.u32 pred,vld1,9; @!pred mov.f32 x25,0fFF800000;
+setp.gt.u32 pred,vld1,10; @!pred mov.f32 x26,0fFF800000;
+setp.gt.u32 pred,vld1,11; @!pred mov.f32 x27,0fFF800000;
+setp.gt.u32 pred,vld1,12; @!pred mov.f32 x28,0fFF800000;
+setp.gt.u32 pred,vld1,13; @!pred mov.f32 x29,0fFF800000;
+setp.gt.u32 pred,vld1,14; @!pred mov.f32 x30,0fFF800000;
+setp.gt.u32 pred,vld1,15; @!pred mov.f32 x31,0fFF800000;
+setp.gt.u32 pred,vld2,0; @!pred mov.f32 x32,0fFF800000;
+setp.gt.u32 pred,vld2,1; @!pred mov.f32 x33,0fFF800000;
+setp.gt.u32 pred,vld2,2; @!pred mov.f32 x34,0fFF800000;
+setp.gt.u32 pred,vld2,3; @!pred mov.f32 x35,0fFF800000;
+setp.gt.u32 pred,vld2,4; @!pred mov.f32 x36,0fFF800000;
+setp.gt.u32 pred,vld2,5; @!pred mov.f32 x37,0fFF800000;
+setp.gt.u32 pred,vld2,6; @!pred mov.f32 x38,0fFF800000;
+setp.gt.u32 pred,vld2,7; @!pred mov.f32 x39,0fFF800000;
+setp.gt.u32 pred,vld2,8; @!pred mov.f32 x40,0fFF800000;
+setp.gt.u32 pred,vld2,9; @!pred mov.f32 x41,0fFF800000;
+setp.gt.u32 pred,vld2,10; @!pred mov.f32 x42,0fFF800000;
+setp.gt.u32 pred,vld2,11; @!pred mov.f32 x43,0fFF800000;
+setp.gt.u32 pred,vld2,12; @!pred mov.f32 x44,0fFF800000;
+setp.gt.u32 pred,vld2,13; @!pred mov.f32 x45,0fFF800000;
+setp.gt.u32 pred,vld2,14; @!pred mov.f32 x46,0fFF800000;
+setp.gt.u32 pred,vld2,15; @!pred mov.f32 x47,0fFF800000;
+setp.gt.u32 pred,vld3,0; @!pred mov.f32 x48,0fFF800000;
+setp.gt.u32 pred,vld3,1; @!pred mov.f32 x49,0fFF800000;
+setp.gt.u32 pred,vld3,2; @!pred mov.f32 x50,0fFF800000;
+setp.gt.u32 pred,vld3,3; @!pred mov.f32 x51,0fFF800000;
+setp.gt.u32 pred,vld3,4; @!pred mov.f32 x52,0fFF800000;
+setp.gt.u32 pred,vld3,5; @!pred mov.f32 x53,0fFF800000;
+setp.gt.u32 pred,vld3,6; @!pred mov.f32 x54,0fFF800000;
+setp.gt.u32 pred,vld3,7; @!pred mov.f32 x55,0fFF800000;
+setp.gt.u32 pred,vld3,8; @!pred mov.f32 x56,0fFF800000;
+setp.gt.u32 pred,vld3,9; @!pred mov.f32 x57,0fFF800000;
+setp.gt.u32 pred,vld3,10; @!pred mov.f32 x58,0fFF800000;
+setp.gt.u32 pred,vld3,11; @!pred mov.f32 x59,0fFF800000;
+setp.gt.u32 pred,vld3,12; @!pred mov.f32 x60,0fFF800000;
+setp.gt.u32 pred,vld3,13; @!pred mov.f32 x61,0fFF800000;
+setp.gt.u32 pred,vld3,14; @!pred mov.f32 x62,0fFF800000;
+setp.gt.u32 pred,vld3,15; @!pred mov.f32 x63,0fFF800000;
+setp.gt.u32 pred,vld4,0; @!pred mov.f32 x64,0fFF800000;
+setp.gt.u32 pred,vld4,1; @!pred mov.f32 x65,0fFF800000;
+setp.gt.u32 pred,vld4,2; @!pred mov.f32 x66,0fFF800000;
+setp.gt.u32 pred,vld4,3; @!pred mov.f32 x67,0fFF800000;
+setp.gt.u32 pred,vld4,4; @!pred mov.f32 x68,0fFF800000;
+setp.gt.u32 pred,vld4,5; @!pred mov.f32 x69,0fFF800000;
+setp.gt.u32 pred,vld4,6; @!pred mov.f32 x70,0fFF800000;
+setp.gt.u32 pred,vld4,7; @!pred mov.f32 x71,0fFF800000;
+setp.gt.u32 pred,vld4,8; @!pred mov.f32 x72,0fFF800000;
+setp.gt.u32 pred,vld4,9; @!pred mov.f32 x73,0fFF800000;
+setp.gt.u32 pred,vld4,10; @!pred mov.f32 x74,0fFF800000;
+setp.gt.u32 pred,vld4,11; @!pred mov.f32 x75,0fFF800000;
+setp.gt.u32 pred,vld4,12; @!pred mov.f32 x76,0fFF800000;
+setp.gt.u32 pred,vld4,13; @!pred mov.f32 x77,0fFF800000;
+setp.gt.u32 pred,vld4,14; @!pred mov.f32 x78,0fFF800000;
+setp.gt.u32 pred,vld4,15; @!pred mov.f32 x79,0fFF800000;
+setp.gt.u32 pred,vld5,0; @!pred mov.f32 x80,0fFF800000;
+setp.gt.u32 pred,vld5,1; @!pred mov.f32 x81,0fFF800000;
+setp.gt.u32 pred,vld5,2; @!pred mov.f32 x82,0fFF800000;
+setp.gt.u32 pred,vld5,3; @!pred mov.f32 x83,0fFF800000;
+setp.gt.u32 pred,vld5,4; @!pred mov.f32 x84,0fFF800000;
+setp.gt.u32 pred,vld5,5; @!pred mov.f32 x85,0fFF800000;
+setp.gt.u32 pred,vld5,6; @!pred mov.f32 x86,0fFF800000;
+setp.gt.u32 pred,vld5,7; @!pred mov.f32 x87,0fFF800000;
+setp.gt.u32 pred,vld5,8; @!pred mov.f32 x88,0fFF800000;
+setp.gt.u32 pred,vld5,9; @!pred mov.f32 x89,0fFF800000;
+setp.gt.u32 pred,vld5,10; @!pred mov.f32 x90,0fFF800000;
+setp.gt.u32 pred,vld5,11; @!pred mov.f32 x91,0fFF800000;
+setp.gt.u32 pred,vld5,12; @!pred mov.f32 x92,0fFF800000;
+setp.gt.u32 pred,vld5,13; @!pred mov.f32 x93,0fFF800000;
+setp.gt.u32 pred,vld5,14; @!pred mov.f32 x94,0fFF800000;
+setp.gt.u32 pred,vld5,15; @!pred mov.f32 x95,0fFF800000;
+setp.gt.u32 pred,vld6,0; @!pred mov.f32 x96,0fFF800000;
+setp.gt.u32 pred,vld6,1; @!pred mov.f32 x97,0fFF800000;
+setp.gt.u32 pred,vld6,2; @!pred mov.f32 x98,0fFF800000;
+setp.gt.u32 pred,vld6,3; @!pred mov.f32 x99,0fFF800000;
+setp.gt.u32 pred,vld6,4; @!pred mov.f32 x100,0fFF800000;
+setp.gt.u32 pred,vld6,5; @!pred mov.f32 x101,0fFF800000;
+setp.gt.u32 pred,vld6,6; @!pred mov.f32 x102,0fFF800000;
+setp.gt.u32 pred,vld6,7; @!pred mov.f32 x103,0fFF800000;
+setp.gt.u32 pred,vld6,8; @!pred mov.f32 x104,0fFF800000;
+setp.gt.u32 pred,vld6,9; @!pred mov.f32 x105,0fFF800000;
+setp.gt.u32 pred,vld6,10; @!pred mov.f32 x106,0fFF800000;
+setp.gt.u32 pred,vld6,11; @!pred mov.f32 x107,0fFF800000;
+setp.gt.u32 pred,vld6,12; @!pred mov.f32 x108,0fFF800000;
+setp.gt.u32 pred,vld6,13; @!pred mov.f32 x109,0fFF800000;
+setp.gt.u32 pred,vld6,14; @!pred mov.f32 x110,0fFF800000;
+setp.gt.u32 pred,vld6,15; @!pred mov.f32 x111,0fFF800000;
+setp.gt.u32 pred,vld7,0; @!pred mov.f32 x112,0fFF800000;
+setp.gt.u32 pred,vld7,1; @!pred mov.f32 x113,0fFF800000;
+setp.gt.u32 pred,vld7,2; @!pred mov.f32 x114,0fFF800000;
+setp.gt.u32 pred,vld7,3; @!pred mov.f32 x115,0fFF800000;
+setp.gt.u32 pred,vld7,4; @!pred mov.f32 x116,0fFF800000;
+setp.gt.u32 pred,vld7,5; @!pred mov.f32 x117,0fFF800000;
+setp.gt.u32 pred,vld7,6; @!pred mov.f32 x118,0fFF800000;
+setp.gt.u32 pred,vld7,7; @!pred mov.f32 x119,0fFF800000;
+setp.gt.u32 pred,vld7,8; @!pred mov.f32 x120,0fFF800000;
+setp.gt.u32 pred,vld7,9; @!pred mov.f32 x121,0fFF800000;
+setp.gt.u32 pred,vld7,10; @!pred mov.f32 x122,0fFF800000;
+setp.gt.u32 pred,vld7,11; @!pred mov.f32 x123,0fFF800000;
+setp.gt.u32 pred,vld7,12; @!pred mov.f32 x124,0fFF800000;
+setp.gt.u32 pred,vld7,13; @!pred mov.f32 x125,0fFF800000;
+setp.gt.u32 pred,vld7,14; @!pred mov.f32 x126,0fFF800000;
+setp.gt.u32 pred,vld7,15; @!pred mov.f32 x127,0fFF800000;
+ALL_VALID:
+mov.f32 mx0,x0;
+mov.f32 mx1,x1;
+mov.f32 mx2,x2;
+mov.f32 mx3,x3;
+mov.f32 mx4,x4;
+mov.f32 mx5,x5;
+mov.f32 mx6,x6;
+mov.f32 mx7,x7;
+max.f32 mx0,mx0,x8;
+max.f32 mx1,mx1,x9;
+max.f32 mx2,mx2,x10;
+max.f32 mx3,mx3,x11;
+max.f32 mx4,mx4,x12;
+max.f32 mx5,mx5,x13;
+max.f32 mx6,mx6,x14;
+max.f32 mx7,mx7,x15;
+max.f32 mx0,mx0,x16;
+max.f32 mx1,mx1,x17;
+max.f32 mx2,mx2,x18;
+max.f32 mx3,mx3,x19;
+max.f32 mx4,mx4,x20;
+max.f32 mx5,mx5,x21;
+max.f32 mx6,mx6,x22;
+max.f32 mx7,mx7,x23;
+max.f32 mx0,mx0,x24;
+max.f32 mx1,mx1,x25;
+max.f32 mx2,mx2,x26;
+max.f32 mx3,mx3,x27;
+max.f32 mx4,mx4,x28;
+max.f32 mx5,mx5,x29;
+max.f32 mx6,mx6,x30;
+max.f32 mx7,mx7,x31;
+max.f32 mx0,mx0,x32;
+max.f32 mx1,mx1,x33;
+max.f32 mx2,mx2,x34;
+max.f32 mx3,mx3,x35;
+max.f32 mx4,mx4,x36;
+max.f32 mx5,mx5,x37;
+max.f32 mx6,mx6,x38;
+max.f32 mx7,mx7,x39;
+max.f32 mx0,mx0,x40;
+max.f32 mx1,mx1,x41;
+max.f32 mx2,mx2,x42;
+max.f32 mx3,mx3,x43;
+max.f32 mx4,mx4,x44;
+max.f32 mx5,mx5,x45;
+max.f32 mx6,mx6,x46;
+max.f32 mx7,mx7,x47;
+max.f32 mx0,mx0,x48;
+max.f32 mx1,mx1,x49;
+max.f32 mx2,mx2,x50;
+max.f32 mx3,mx3,x51;
+max.f32 mx4,mx4,x52;
+max.f32 mx5,mx5,x53;
+max.f32 mx6,mx6,x54;
+max.f32 mx7,mx7,x55;
+max.f32 mx0,mx0,x56;
+max.f32 mx1,mx1,x57;
+max.f32 mx2,mx2,x58;
+max.f32 mx3,mx3,x59;
+max.f32 mx4,mx4,x60;
+max.f32 mx5,mx5,x61;
+max.f32 mx6,mx6,x62;
+max.f32 mx7,mx7,x63;
+max.f32 mx0,mx0,x64;
+max.f32 mx1,mx1,x65;
+max.f32 mx2,mx2,x66;
+max.f32 mx3,mx3,x67;
+max.f32 mx4,mx4,x68;
+max.f32 mx5,mx5,x69;
+max.f32 mx6,mx6,x70;
+max.f32 mx7,mx7,x71;
+max.f32 mx0,mx0,x72;
+max.f32 mx1,mx1,x73;
+max.f32 mx2,mx2,x74;
+max.f32 mx3,mx3,x75;
+max.f32 mx4,mx4,x76;
+max.f32 mx5,mx5,x77;
+max.f32 mx6,mx6,x78;
+max.f32 mx7,mx7,x79;
+max.f32 mx0,mx0,x80;
+max.f32 mx1,mx1,x81;
+max.f32 mx2,mx2,x82;
+max.f32 mx3,mx3,x83;
+max.f32 mx4,mx4,x84;
+max.f32 mx5,mx5,x85;
+max.f32 mx6,mx6,x86;
+max.f32 mx7,mx7,x87;
+max.f32 mx0,mx0,x88;
+max.f32 mx1,mx1,x89;
+max.f32 mx2,mx2,x90;
+max.f32 mx3,mx3,x91;
+max.f32 mx4,mx4,x92;
+max.f32 mx5,mx5,x93;
+max.f32 mx6,mx6,x94;
+max.f32 mx7,mx7,x95;
+max.f32 mx0,mx0,x96;
+max.f32 mx1,mx1,x97;
+max.f32 mx2,mx2,x98;
+max.f32 mx3,mx3,x99;
+max.f32 mx4,mx4,x100;
+max.f32 mx5,mx5,x101;
+max.f32 mx6,mx6,x102;
+max.f32 mx7,mx7,x103;
+max.f32 mx0,mx0,x104;
+max.f32 mx1,mx1,x105;
+max.f32 mx2,mx2,x106;
+max.f32 mx3,mx3,x107;
+max.f32 mx4,mx4,x108;
+max.f32 mx5,mx5,x109;
+max.f32 mx6,mx6,x110;
+max.f32 mx7,mx7,x111;
+max.f32 mx0,mx0,x112;
+max.f32 mx1,mx1,x113;
+max.f32 mx2,mx2,x114;
+max.f32 mx3,mx3,x115;
+max.f32 mx4,mx4,x116;
+max.f32 mx5,mx5,x117;
+max.f32 mx6,mx6,x118;
+max.f32 mx7,mx7,x119;
+max.f32 mx0,mx0,x120;
+max.f32 mx1,mx1,x121;
+max.f32 mx2,mx2,x122;
+max.f32 mx3,mx3,x123;
+max.f32 mx4,mx4,x124;
+max.f32 mx5,mx5,x125;
+max.f32 mx6,mx6,x126;
+max.f32 mx7,mx7,x127;
+max.f32 mx0,mx0,mx4;
+max.f32 mx1,mx1,mx5;
+max.f32 mx2,mx2,mx6;
+max.f32 mx3,mx3,mx7;
+max.f32 mx0,mx0,mx2;
+max.f32 mx1,mx1,mx3;
+max.f32 mx0,mx0,mx1;
+    mov.f32 m,mx0;
+        max.f32 m,m,0ff149f2ca; mov.f32 old,m; mov.f32 z,0f00000000;
+        mad.lo.u32 idx,side,128,head; mad.lo.u32 sp,idx,4,sm; add.u32 sp,sp,100480;
+        .reg .b64 xs,mm,coef,offset8;
+mov.b64 mm,{m,m}; mov.b64 coef,0x3db8aa3b3db8aa3b; mov.b64 offset8,0x4100000041000000;
+mov.b64 xs,{x0,x1}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x0,x1},xs; ex2.approx.f32 x0,x0; ex2.approx.f32 x1,x1;
+mov.b64 xs,{x2,x3}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x2,x3},xs; ex2.approx.f32 x2,x2; ex2.approx.f32 x3,x3;
+mov.b64 xs,{x4,x5}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x4,x5},xs; ex2.approx.f32 x4,x4; ex2.approx.f32 x5,x5;
+mov.b64 xs,{x6,x7}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x6,x7},xs; ex2.approx.f32 x6,x6; ex2.approx.f32 x7,x7;
+mov.b64 xs,{x8,x9}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x8,x9},xs; ex2.approx.f32 x8,x8; ex2.approx.f32 x9,x9;
+mov.b64 xs,{x10,x11}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x10,x11},xs; ex2.approx.f32 x10,x10; ex2.approx.f32 x11,x11;
+mov.b64 xs,{x12,x13}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x12,x13},xs; ex2.approx.f32 x12,x12; ex2.approx.f32 x13,x13;
+mov.b64 xs,{x14,x15}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x14,x15},xs; ex2.approx.f32 x14,x14; ex2.approx.f32 x15,x15;
+mov.b64 xs,{x16,x17}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x16,x17},xs; ex2.approx.f32 x16,x16; ex2.approx.f32 x17,x17;
+mov.b64 xs,{x18,x19}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x18,x19},xs; ex2.approx.f32 x18,x18; ex2.approx.f32 x19,x19;
+mov.b64 xs,{x20,x21}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x20,x21},xs; ex2.approx.f32 x20,x20; ex2.approx.f32 x21,x21;
+mov.b64 xs,{x22,x23}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x22,x23},xs; ex2.approx.f32 x22,x22; ex2.approx.f32 x23,x23;
+mov.b64 xs,{x24,x25}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x24,x25},xs; ex2.approx.f32 x24,x24; ex2.approx.f32 x25,x25;
+mov.b64 xs,{x26,x27}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x26,x27},xs; ex2.approx.f32 x26,x26; ex2.approx.f32 x27,x27;
+mov.b64 xs,{x28,x29}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x28,x29},xs; ex2.approx.f32 x28,x28; ex2.approx.f32 x29,x29;
+mov.b64 xs,{x30,x31}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x30,x31},xs; ex2.approx.f32 x30,x30; ex2.approx.f32 x31,x31;
+mov.b64 xs,{x32,x33}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x32,x33},xs; ex2.approx.f32 x32,x32; ex2.approx.f32 x33,x33;
+mov.b64 xs,{x34,x35}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x34,x35},xs; ex2.approx.f32 x34,x34; ex2.approx.f32 x35,x35;
+mov.b64 xs,{x36,x37}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x36,x37},xs; ex2.approx.f32 x36,x36; ex2.approx.f32 x37,x37;
+mov.b64 xs,{x38,x39}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x38,x39},xs; ex2.approx.f32 x38,x38; ex2.approx.f32 x39,x39;
+mov.b64 xs,{x40,x41}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x40,x41},xs; ex2.approx.f32 x40,x40; ex2.approx.f32 x41,x41;
+mov.b64 xs,{x42,x43}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x42,x43},xs; ex2.approx.f32 x42,x42; ex2.approx.f32 x43,x43;
+mov.b64 xs,{x44,x45}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x44,x45},xs; ex2.approx.f32 x44,x44; ex2.approx.f32 x45,x45;
+mov.b64 xs,{x46,x47}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x46,x47},xs; ex2.approx.f32 x46,x46; ex2.approx.f32 x47,x47;
+mov.b64 xs,{x48,x49}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x48,x49},xs; ex2.approx.f32 x48,x48; ex2.approx.f32 x49,x49;
+mov.b64 xs,{x50,x51}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x50,x51},xs; ex2.approx.f32 x50,x50; ex2.approx.f32 x51,x51;
+mov.b64 xs,{x52,x53}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x52,x53},xs; ex2.approx.f32 x52,x52; ex2.approx.f32 x53,x53;
+mov.b64 xs,{x54,x55}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x54,x55},xs; ex2.approx.f32 x54,x54; ex2.approx.f32 x55,x55;
+mov.b64 xs,{x56,x57}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x56,x57},xs; ex2.approx.f32 x56,x56; ex2.approx.f32 x57,x57;
+mov.b64 xs,{x58,x59}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x58,x59},xs; ex2.approx.f32 x58,x58; ex2.approx.f32 x59,x59;
+mov.b64 xs,{x60,x61}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x60,x61},xs; ex2.approx.f32 x60,x60; ex2.approx.f32 x61,x61;
+mov.b64 xs,{x62,x63}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x62,x63},xs; ex2.approx.f32 x62,x62; ex2.approx.f32 x63,x63;
+mov.b64 xs,{x64,x65}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x64,x65},xs; ex2.approx.f32 x64,x64; ex2.approx.f32 x65,x65;
+mov.b64 xs,{x66,x67}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x66,x67},xs; ex2.approx.f32 x66,x66; ex2.approx.f32 x67,x67;
+mov.b64 xs,{x68,x69}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x68,x69},xs; ex2.approx.f32 x68,x68; ex2.approx.f32 x69,x69;
+mov.b64 xs,{x70,x71}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x70,x71},xs; ex2.approx.f32 x70,x70; ex2.approx.f32 x71,x71;
+mov.b64 xs,{x72,x73}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x72,x73},xs; ex2.approx.f32 x72,x72; ex2.approx.f32 x73,x73;
+mov.b64 xs,{x74,x75}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x74,x75},xs; ex2.approx.f32 x74,x74; ex2.approx.f32 x75,x75;
+mov.b64 xs,{x76,x77}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x76,x77},xs; ex2.approx.f32 x76,x76; ex2.approx.f32 x77,x77;
+mov.b64 xs,{x78,x79}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x78,x79},xs; ex2.approx.f32 x78,x78; ex2.approx.f32 x79,x79;
+mov.b64 xs,{x80,x81}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x80,x81},xs; ex2.approx.f32 x80,x80; ex2.approx.f32 x81,x81;
+mov.b64 xs,{x82,x83}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x82,x83},xs; ex2.approx.f32 x82,x82; ex2.approx.f32 x83,x83;
+mov.b64 xs,{x84,x85}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x84,x85},xs; ex2.approx.f32 x84,x84; ex2.approx.f32 x85,x85;
+mov.b64 xs,{x86,x87}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x86,x87},xs; ex2.approx.f32 x86,x86; ex2.approx.f32 x87,x87;
+mov.b64 xs,{x88,x89}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x88,x89},xs; ex2.approx.f32 x88,x88; ex2.approx.f32 x89,x89;
+mov.b64 xs,{x90,x91}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x90,x91},xs; ex2.approx.f32 x90,x90; ex2.approx.f32 x91,x91;
+mov.b64 xs,{x92,x93}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x92,x93},xs; ex2.approx.f32 x92,x92; ex2.approx.f32 x93,x93;
+mov.b64 xs,{x94,x95}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x94,x95},xs; ex2.approx.f32 x94,x94; ex2.approx.f32 x95,x95;
+mov.b64 xs,{x96,x97}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x96,x97},xs; ex2.approx.f32 x96,x96; ex2.approx.f32 x97,x97;
+mov.b64 xs,{x98,x99}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x98,x99},xs; ex2.approx.f32 x98,x98; ex2.approx.f32 x99,x99;
+mov.b64 xs,{x100,x101}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x100,x101},xs; ex2.approx.f32 x100,x100; ex2.approx.f32 x101,x101;
+mov.b64 xs,{x102,x103}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x102,x103},xs; ex2.approx.f32 x102,x102; ex2.approx.f32 x103,x103;
+mov.b64 xs,{x104,x105}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x104,x105},xs; ex2.approx.f32 x104,x104; ex2.approx.f32 x105,x105;
+mov.b64 xs,{x106,x107}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x106,x107},xs; ex2.approx.f32 x106,x106; ex2.approx.f32 x107,x107;
+mov.b64 xs,{x108,x109}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x108,x109},xs; ex2.approx.f32 x108,x108; ex2.approx.f32 x109,x109;
+mov.b64 xs,{x110,x111}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x110,x111},xs; ex2.approx.f32 x110,x110; ex2.approx.f32 x111,x111;
+mov.b64 xs,{x112,x113}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x112,x113},xs; ex2.approx.f32 x112,x112; ex2.approx.f32 x113,x113;
+mov.b64 xs,{x114,x115}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x114,x115},xs; ex2.approx.f32 x114,x114; ex2.approx.f32 x115,x115;
+mov.b64 xs,{x116,x117}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x116,x117},xs; ex2.approx.f32 x116,x116; ex2.approx.f32 x117,x117;
+mov.b64 xs,{x118,x119}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x118,x119},xs; ex2.approx.f32 x118,x118; ex2.approx.f32 x119,x119;
+mov.b64 xs,{x120,x121}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x120,x121},xs; ex2.approx.f32 x120,x120; ex2.approx.f32 x121,x121;
+mov.b64 xs,{x122,x123}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x122,x123},xs; ex2.approx.f32 x122,x122; ex2.approx.f32 x123,x123;
+mov.b64 xs,{x124,x125}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x124,x125},xs; ex2.approx.f32 x124,x124; ex2.approx.f32 x125,x125;
+mov.b64 xs,{x126,x127}; sub.rn.f32x2 xs,xs,mm; fma.rn.f32x2 xs,xs,coef,offset8; mov.b64 {x126,x127},xs; ex2.approx.f32 x126,x126; ex2.approx.f32 x127,x127;
+mov.f32 sum0,x0; mov.f32 sum1,x1;
+cvt.rn.satfinite.e4m3x2.f32 pair0,x1,x0;
+mov.f32 sum2,x2; mov.f32 sum3,x3;
+cvt.rn.satfinite.e4m3x2.f32 pair1,x3,x2;
+mov.b32 pk0,{pair0,pair1};
+mov.f32 sum4,x4; mov.f32 sum5,x5;
+cvt.rn.satfinite.e4m3x2.f32 pair0,x5,x4;
+mov.f32 sum6,x6; mov.f32 sum7,x7;
+cvt.rn.satfinite.e4m3x2.f32 pair1,x7,x6;
+mov.b32 pk1,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x8,x9};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x9,x8;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x10,x11};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x11,x10;
+mov.b32 pk2,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x12,x13};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x13,x12;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x14,x15};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x15,x14;
+mov.b32 pk3,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x16,x17};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x17,x16;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x18,x19};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x19,x18;
+mov.b32 pk4,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x20,x21};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x21,x20;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x22,x23};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x23,x22;
+mov.b32 pk5,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x24,x25};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x25,x24;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x26,x27};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x27,x26;
+mov.b32 pk6,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x28,x29};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x29,x28;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x30,x31};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x31,x30;
+mov.b32 pk7,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x32,x33};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x33,x32;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x34,x35};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x35,x34;
+mov.b32 pk8,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x36,x37};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x37,x36;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x38,x39};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x39,x38;
+mov.b32 pk9,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x40,x41};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x41,x40;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x42,x43};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x43,x42;
+mov.b32 pk10,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x44,x45};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x45,x44;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x46,x47};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x47,x46;
+mov.b32 pk11,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x48,x49};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x49,x48;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x50,x51};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x51,x50;
+mov.b32 pk12,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x52,x53};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x53,x52;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x54,x55};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x55,x54;
+mov.b32 pk13,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x56,x57};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x57,x56;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x58,x59};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x59,x58;
+mov.b32 pk14,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x60,x61};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x61,x60;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x62,x63};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x63,x62;
+mov.b32 pk15,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x64,x65};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x65,x64;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x66,x67};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x67,x66;
+mov.b32 pk16,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x68,x69};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x69,x68;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x70,x71};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x71,x70;
+mov.b32 pk17,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x72,x73};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x73,x72;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x74,x75};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x75,x74;
+mov.b32 pk18,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x76,x77};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x77,x76;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x78,x79};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x79,x78;
+mov.b32 pk19,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x80,x81};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x81,x80;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x82,x83};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x83,x82;
+mov.b32 pk20,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x84,x85};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x85,x84;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x86,x87};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x87,x86;
+mov.b32 pk21,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x88,x89};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x89,x88;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x90,x91};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x91,x90;
+mov.b32 pk22,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x92,x93};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x93,x92;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x94,x95};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x95,x94;
+mov.b32 pk23,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x96,x97};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x97,x96;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x98,x99};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x99,x98;
+mov.b32 pk24,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x100,x101};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x101,x100;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x102,x103};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x103,x102;
+mov.b32 pk25,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x104,x105};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x105,x104;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x106,x107};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x107,x106;
+mov.b32 pk26,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x108,x109};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x109,x108;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x110,x111};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x111,x110;
+mov.b32 pk27,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x112,x113};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x113,x112;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x114,x115};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x115,x114;
+mov.b32 pk28,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x116,x117};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x117,x116;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x118,x119};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x119,x118;
+mov.b32 pk29,{pair0,pair1};
+
+                    mov.b64 packed0,{sum0,sum1};
+                    mov.b64 packed1,{x120,x121};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum0,sum1},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x121,x120;
+
+                    mov.b64 packed0,{sum2,sum3};
+                    mov.b64 packed1,{x122,x123};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum2,sum3},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x123,x122;
+mov.b32 pk30,{pair0,pair1};
+
+                    mov.b64 packed0,{sum4,sum5};
+                    mov.b64 packed1,{x124,x125};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum4,sum5},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair0,x125,x124;
+
+                    mov.b64 packed0,{sum6,sum7};
+                    mov.b64 packed1,{x126,x127};
+                    add.rn.f32x2 packed0,packed0,packed1;
+                    mov.b64 {sum6,sum7},packed0;
+                
+cvt.rn.satfinite.e4m3x2.f32 pair1,x127,x126;
+mov.b32 pk31,{pair0,pair1};
+add.f32 sum0,sum0,sum4;
+add.f32 sum1,sum1,sum5;
+add.f32 sum2,sum2,sum6;
+add.f32 sum3,sum3,sum7;
+add.f32 sum0,sum0,sum2;
+add.f32 sum1,sum1,sum3;
+add.f32 sum0,sum0,sum1;
+    fma.rn.f32 den,den,z,sum0;
+    st.shared.f32 [sp+1024],den;
+    add.u32 pcol,scol,64;
+    tcgen05.st.sync.aligned.32x32b.x32.b32 [pcol],{pk0, pk1, pk2, pk3, pk4, pk5, pk6, pk7, pk8, pk9, pk10, pk11, pk12, pk13, pk14, pk15, pk16, pk17, pk18, pk19, pk20, pk21, pk22, pk23, pk24, pk25, pk26, pk27, pk28, pk29, pk30, pk31};
+    tcgen05.wait::st.sync.aligned;
+    tcgen05.fence::before_thread_sync;
+    bar.warp.sync 0xffffffff;
+    mad.lo.u32 br,side,8,sm;
+    add.u32 br,br,103632;
+    setp.eq.u32 pred,lane,0;
+    @pred mbarrier.arrive.shared::cta.b64 _,[br];
+    EPI_LOOP:
+    add.u32 br,sm,103584;
+    mov.u32 phase,0;
+W_EPI:
+    mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase;
+    @!ok bra W_EPI;
+    tcgen05.fence::after_thread_sync;
+    mad.lo.u32 sp,head,4,sm;
+    ld.shared.f32 den,[sp+101504];
+mad.lo.u32 idx,bi,16,split;
+            mad.lo.u32 idx,idx,128,head;
+            mul.wide.u32 gp,idx,8;
+            add.u64 gp,gp,stats;
+            st.global.v2.f32 [gp],{den,old};
+        
+
+            add.u32 ocol,haddr,256;
+            mad.lo.u32 idx,bi,16,split;
+            mad.lo.u32 idx,idx,6144,head;
+            mul.wide.u32 gp,idx,8; add.u64 gp,gp,optr;
+        
+add.u32 tmp,ocol,0;
+tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31},[tmp];
+tcgen05.wait::ld.sync.aligned;
+cvt.rn.bf16x2.f32 xx,x1,x0; cvt.rn.bf16x2.f32 yy,x3,x2; st.global.v2.b32 [gp+0],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x5,x4; cvt.rn.bf16x2.f32 yy,x7,x6; st.global.v2.b32 [gp+1024],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x9,x8; cvt.rn.bf16x2.f32 yy,x11,x10; st.global.v2.b32 [gp+2048],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x13,x12; cvt.rn.bf16x2.f32 yy,x15,x14; st.global.v2.b32 [gp+3072],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x17,x16; cvt.rn.bf16x2.f32 yy,x19,x18; st.global.v2.b32 [gp+4096],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x21,x20; cvt.rn.bf16x2.f32 yy,x23,x22; st.global.v2.b32 [gp+5120],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x25,x24; cvt.rn.bf16x2.f32 yy,x27,x26; st.global.v2.b32 [gp+6144],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x29,x28; cvt.rn.bf16x2.f32 yy,x31,x30; st.global.v2.b32 [gp+7168],{xx,yy};
+add.u32 tmp,ocol,32;
+tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31},[tmp];
+tcgen05.wait::ld.sync.aligned;
+cvt.rn.bf16x2.f32 xx,x1,x0; cvt.rn.bf16x2.f32 yy,x3,x2; st.global.v2.b32 [gp+8192],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x5,x4; cvt.rn.bf16x2.f32 yy,x7,x6; st.global.v2.b32 [gp+9216],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x9,x8; cvt.rn.bf16x2.f32 yy,x11,x10; st.global.v2.b32 [gp+10240],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x13,x12; cvt.rn.bf16x2.f32 yy,x15,x14; st.global.v2.b32 [gp+11264],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x17,x16; cvt.rn.bf16x2.f32 yy,x19,x18; st.global.v2.b32 [gp+12288],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x21,x20; cvt.rn.bf16x2.f32 yy,x23,x22; st.global.v2.b32 [gp+13312],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x25,x24; cvt.rn.bf16x2.f32 yy,x27,x26; st.global.v2.b32 [gp+14336],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x29,x28; cvt.rn.bf16x2.f32 yy,x31,x30; st.global.v2.b32 [gp+15360],{xx,yy};
+add.u32 tmp,ocol,64;
+tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31},[tmp];
+tcgen05.wait::ld.sync.aligned;
+cvt.rn.bf16x2.f32 xx,x1,x0; cvt.rn.bf16x2.f32 yy,x3,x2; st.global.v2.b32 [gp+16384],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x5,x4; cvt.rn.bf16x2.f32 yy,x7,x6; st.global.v2.b32 [gp+17408],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x9,x8; cvt.rn.bf16x2.f32 yy,x11,x10; st.global.v2.b32 [gp+18432],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x13,x12; cvt.rn.bf16x2.f32 yy,x15,x14; st.global.v2.b32 [gp+19456],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x17,x16; cvt.rn.bf16x2.f32 yy,x19,x18; st.global.v2.b32 [gp+20480],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x21,x20; cvt.rn.bf16x2.f32 yy,x23,x22; st.global.v2.b32 [gp+21504],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x25,x24; cvt.rn.bf16x2.f32 yy,x27,x26; st.global.v2.b32 [gp+22528],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x29,x28; cvt.rn.bf16x2.f32 yy,x31,x30; st.global.v2.b32 [gp+23552],{xx,yy};
+add.u32 tmp,ocol,96;
+tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31},[tmp];
+tcgen05.wait::ld.sync.aligned;
+cvt.rn.bf16x2.f32 xx,x1,x0; cvt.rn.bf16x2.f32 yy,x3,x2; st.global.v2.b32 [gp+24576],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x5,x4; cvt.rn.bf16x2.f32 yy,x7,x6; st.global.v2.b32 [gp+25600],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x9,x8; cvt.rn.bf16x2.f32 yy,x11,x10; st.global.v2.b32 [gp+26624],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x13,x12; cvt.rn.bf16x2.f32 yy,x15,x14; st.global.v2.b32 [gp+27648],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x17,x16; cvt.rn.bf16x2.f32 yy,x19,x18; st.global.v2.b32 [gp+28672],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x21,x20; cvt.rn.bf16x2.f32 yy,x23,x22; st.global.v2.b32 [gp+29696],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x25,x24; cvt.rn.bf16x2.f32 yy,x27,x26; st.global.v2.b32 [gp+30720],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x29,x28; cvt.rn.bf16x2.f32 yy,x31,x30; st.global.v2.b32 [gp+31744],{xx,yy};
+add.u32 tmp,ocol,128;
+tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31},[tmp];
+tcgen05.wait::ld.sync.aligned;
+cvt.rn.bf16x2.f32 xx,x1,x0; cvt.rn.bf16x2.f32 yy,x3,x2; st.global.v2.b32 [gp+32768],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x5,x4; cvt.rn.bf16x2.f32 yy,x7,x6; st.global.v2.b32 [gp+33792],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x9,x8; cvt.rn.bf16x2.f32 yy,x11,x10; st.global.v2.b32 [gp+34816],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x13,x12; cvt.rn.bf16x2.f32 yy,x15,x14; st.global.v2.b32 [gp+35840],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x17,x16; cvt.rn.bf16x2.f32 yy,x19,x18; st.global.v2.b32 [gp+36864],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x21,x20; cvt.rn.bf16x2.f32 yy,x23,x22; st.global.v2.b32 [gp+37888],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x25,x24; cvt.rn.bf16x2.f32 yy,x27,x26; st.global.v2.b32 [gp+38912],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x29,x28; cvt.rn.bf16x2.f32 yy,x31,x30; st.global.v2.b32 [gp+39936],{xx,yy};
+add.u32 tmp,ocol,160;
+tcgen05.ld.sync.aligned.32x32b.x32.b32 {x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30,x31},[tmp];
+tcgen05.wait::ld.sync.aligned;
+cvt.rn.bf16x2.f32 xx,x1,x0; cvt.rn.bf16x2.f32 yy,x3,x2; st.global.v2.b32 [gp+40960],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x5,x4; cvt.rn.bf16x2.f32 yy,x7,x6; st.global.v2.b32 [gp+41984],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x9,x8; cvt.rn.bf16x2.f32 yy,x11,x10; st.global.v2.b32 [gp+43008],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x13,x12; cvt.rn.bf16x2.f32 yy,x15,x14; st.global.v2.b32 [gp+44032],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x17,x16; cvt.rn.bf16x2.f32 yy,x19,x18; st.global.v2.b32 [gp+45056],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x21,x20; cvt.rn.bf16x2.f32 yy,x23,x22; st.global.v2.b32 [gp+46080],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x25,x24; cvt.rn.bf16x2.f32 yy,x27,x26; st.global.v2.b32 [gp+47104],{xx,yy};
+cvt.rn.bf16x2.f32 xx,x29,x28; cvt.rn.bf16x2.f32 yy,x31,x30; st.global.v2.b32 [gp+48128],{xx,yy};
+
+END:
+    bar.sync 0;
+     setp.eq.u32 pred,warp,8;
+    @!pred bra EXIT;
+
+    tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+    tcgen05.dealloc.cta_group::1.sync.aligned.b32 tbase,512;
+EXIT:
+}

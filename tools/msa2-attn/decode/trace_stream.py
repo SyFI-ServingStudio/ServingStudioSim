@@ -1,11 +1,11 @@
 """IKET per-warp trace of the persistent single-stream decode kernel.
 
-Fragments come from the production PTX. The trace repeats completed waits to
-separate waits from work. Two live softmax scalars spill into 2 KiB of unused
-shared memory between scopes. Measure wall time on the uninstrumented dispatch.
+IKET timestamps delimit the original PTX instructions and preserve registers
+between ranges. Cold latency comes from the uninstrumented dispatch.
 """
 
 import argparse
+import re
 
 import cutlass
 import cutlass.cute as cute
@@ -22,176 +22,136 @@ from profiling.runners.attention.sparse_shared_kv_cute_stream import (
     TailAttention,
     _descriptor,
     _mainloop,
+    _output_descriptor,
     generate,
     geometry,
     merge_partials,
     tail_geometry,
 )
-from profiling.runners.attention.sparse_shared_kv_inputs import check_output, reference
+from profiling.runners.attention.sparse_shared_kv_cute_stream.ptx import OUTPUT_BANK_FREE
+from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
+
+NAMES = {
+    "W_P": "MMA wait for probabilities",
+    "W_QK": "MMA wait for paged TMA",
+    "W_LOAD": "Wait for free KV slot",
+    "W_SOFT": "Softmax wait for QK",
+    "W_MAX": "Softmax wait for prior max",
+    "W_STAT": "Correction wait for row maximum",
+    "W_PREV": "Correction wait for preceding PV",
+    "W_EPI": "Epilogue wait for final PV",
+    "PREP_WAIT": "Wait for free query bank",
+    "PROD_ROW_WAIT": "Wait for page map",
+    "W_QUERY": "MMA wait for query TMA",
+    "W_DEN": "Wait for even denominator",
+    "W_S": "Wait for score bank",
+    "W_SCORE": "Wait for score bank",
+    "W_SCORE_BANK": "Wait for score bank",
+    "W_O_FREE": "Wait for output bank",
+    "W_P_BANK": "Wait for PV before state reuse",
+}
 
 
-def piece(c, name):
+def segments(c):
     s = generate(c)
+    ranges = []
+    for lab, label in NAMES.items():
+        p = re.search(r"\b" + lab + r":\s*mbarrier\.[^;]+;\s*@!ok bra " + lab + r";", s)
+        if p:
+            ranges.append((*p.span(), label))
 
-    def select(start, end, source=s):
-        i = source.index(start) + len(start)
-        return source[i : source.index(end, i)]
+    def span(start, end, label, after="", endinc=True):
+        b = s.find(start, s.find(after) if after else 0)
+        if b < 0:
+            return
+        j = s.find(end, b)
+        if j < 0:
+            return
+        ranges.append((b, j + (len(end) if endinc else 0), label))
 
-    first = s.index("setp.eq.u32 pred,warp,12;")
-    base = s[:first] + "mov.u32 bi,$9; mov.u32 t,$10;\n"
-    if c.prefetch:
-        base += (
-            f"div.u32 tmp,bi,{c.grid}; and.b32 tmp,tmp,1; setp.eq.u32 pred,tmp,1; "
-            "selp.u32 qbase,172032,0,pred; selp.u32 mbase,40832,0,pred;\n"
-        )
-    tmem = "add.u32 sp,sm,163840; ld.shared.u32 tbase,[sp];\n"
-
-    def fragment(body):
-        return base + body + "\nROLE_DONE:\n}"
-
-    if name == "alloc":
-        return fragment(select("and.b32 head,tid,127;", "ROW_LOOP:"))
-    if name == "stage":
-        return fragment(select("ROW_LOOP:", "setp.lt.u32 pred,warp,8;"))
-    if name == "prefetch":
-        begin = s.index("    add.u32 nrow,bi,")
-        end = s.index("// Four 32 KiB slots", begin)
-        return fragment(s[begin:end].replace("bra END;", "bra ROLE_DONE;"))
-    if name == "join":
-        return fragment("bar.sync 0;")
-    if name == "free":
-        return fragment(
-            tmem
-            + "setp.eq.u32 pred,warp,12;"
-            + select("setp.eq.u32 pred,warp,12;", "EXIT:", s[s.index("\nEND:") :])
-            + "EXIT:"
-        )
-
-    def wait(body, label):
-        end = "@!ok bra " + label + ";"
-        return body[: body.index(end) + len(end)]
-
-    if name in ("load", "load_wait"):
-        b = select("PROD_LOOP:", "add.u32 t,t,1;")
-        if name == "load_wait":
-            b = wait(b.replace("bra PROD_NEW;", "bra ROLE_DONE;"), "W_LOAD")
-        elif c.prefetch:
-            b += (
-                f"setp.eq.u32 pred,t,{16 // c.splits - 1}; setp.eq.and.u32 pred,lane,0,pred; "
-                "add.u32 br,sm,169328; @pred mbarrier.arrive.shared::cta.b64 _,[br];"
-            )
-        return fragment(b)
-    if name in ("qk", "qk_wait", "pv", "pv_wait"):
-        qk = name.startswith("qk")
-        b = select("mov.u32 t,xit;", "MMA_NEXT:") if qk else select("sub.u32 t,xit,2;", "MMA_Q:")
-        return fragment(tmem + (wait(b, "W_QK" if qk else "W_P") if name.endswith("wait") else b))
-    if name in ("soft", "soft_wait"):
-        pre = select("setmaxnreg.inc.sync.aligned.u32 192;", "mov.f32 old,")
-        b = select("SOFT_LOOP:", "add.u32 t,t,1;")
-        if name == "soft_wait":
-            return fragment(tmem + pre + wait(b, "W_SOFT"))
-        spill = "mad.lo.u32 xx,side,128,head; mad.lo.u32 xx,xx,4,sm; add.u32 xx,xx,169344; "
-        init = (
-            spill + "mov.f32 old,0ff149f2ca; mov.f32 den,0f00000000; setp.ne.u32 pred,t,0; "
-            "@pred ld.shared.f32 old,[xx]; @pred ld.shared.f32 den,[xx+1024]; "
-        )
-        return fragment(
-            tmem + pre + init + b + spill + "st.shared.f32 [xx],old; st.shared.f32 [xx+1024],den;"
-        )
-    pre = select("setmaxnreg.dec.sync.aligned.u32 88;", "mov.u32 t,0;")
-    if name == "epi":
-        return fragment(tmem + pre + select("@pred bra CORR_LOOP;", "\nEND:"))
-    b = select("CORR_LOOP:", "@pred bra CORR_LOOP;").rsplit("add.u32 t,t,1;", 1)[0]
-    if name == "rescale":
-        return fragment(tmem + pre + b)
-    if name == "rescale_wait":
-        return fragment(tmem + pre + wait(b, "W_STAT"))
-    raise ValueError(name)
+    span("    setp.eq.u32 pred,warp,12;", "ALLOC_END:", "Reserve TMEM")
+    span(
+        "    and.b32 side,t,1;",
+        "@pred cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes "
+        "[sp],[desc,{zz,zz,zz,phys}],[br];",
+        "Issue 4 KiB page loads",
+        after="PROD_NEW:",
+    )
+    commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [br];"
+    span("mov.u32 ap,", commit, "Issue QK", after="W_QK:")
+    span(
+        "mov.u32 ks,seqslot;" if c.prefetch else "rem.u32 ks,t,4;",
+        commit,
+        "Issue PV from the KV ring",
+        after="W_P:",
+    )
+    span(
+        "    add.u32 tmp,scol,0;",
+        "    mov.f32 fa,0ff149f2ca;",
+        "Read scores and reduce max",
+        after="W_SOFT:",
+        endinc=False,
+    )
+    span(
+        "    fma.rn.f32 bias,m,",
+        "@pred mbarrier.arrive.shared::cta.b64 _,[br];",
+        "Exponent, sum and publish P",
+        after="W_SOFT:",
+    )
+    span(
+        "    sub.u32 tw,tid,448;",
+        "fence.proxy.async.shared::cta;",
+        "Stage next query and map",
+        after="PREP_FREE:" if "PREP_FREE:" in s else "",
+    )
+    span(
+        "    mad.lo.u32 sp,head,4,sm;",
+        f"mbarrier.arrive.shared::cta.b64 _,[br+{OUTPUT_BANK_FREE}];"
+        if c.prefetch
+        else "bar.sync 3,128;",
+        "Normalize and store BF16",
+        after="W_EPI:",
+    )
+    # Crossing two inline asm ops retains the lexical register scope of the
+    # kernel. Each polling loop branches to a label after the IKET push.
+    items = []
+    begin = 0
+    for lo, hi, n in sorted(ranges):
+        if lo < begin:
+            continue
+        items.extend([("", s[begin:lo]), (n, s[lo:hi])])
+        begin = hi
+    items.append(("", s[begin:]))
+    return tuple(items)
 
 
 @dsl_user_op
-def step(ptrs, smem, c, row, tile, name, *, loc=None, ip=None):
-    args = [p.toint().ir_value() for p in ptrs] + [
-        smem.toint().ir_value(),
-        cutlass.Int32(row).ir_value(),
-        cutlass.Int32(tile).ir_value(),
-    ]
+def segment(ptrs, sm, code, *, loc=None, ip=None):
     llvm.inline_asm(
-        None, args, piece(c, name), "l,l,l,l,l,l,l,l,r,r,r", has_side_effects=True, loc=loc, ip=ip
+        None,
+        [p.toint().ir_value() for p in ptrs] + [sm.toint().ir_value()],
+        code,
+        "l,l,l,l,l,l,l,l,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
     )
 
 
 class Traced(PagedAttention):
+    def __init__(self, c):
+        super().__init__(c)
+        self.parts = segments(c)
+
     @cute.kernel
     def kernel(self, ptrs: tuple):
-        c = self.config
         sm = cute.arch.get_dyn_smem(cutlass.Uint8, alignment=1024)
-        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        first = cute.arch.block_idx()[0] // c.splits
-        nt = 16 // c.splits
-        iket.range_push("Reserve TMEM")
-        step(ptrs, sm, c, first, 0, "alloc")
-        iket.range_pop()
-        for row in range(first, c.rows, c.grid if c.splits == 1 else c.rows):
-            iket.range_push("Load query and map pages", row)
-            step(ptrs, sm, c, row, 0, "stage")
-            iket.range_pop()
-            if warp < 8:
-                cute.arch.setmaxregister_increase(192)
-                for t in range(nt // 2):
-                    iket.range_push("Softmax wait for QK", t)
-                    step(ptrs, sm, c, row, t, "soft_wait")
-                    iket.range_pop()
-                    iket.range_push("Max, exp, sum and publish P", t)
-                    step(ptrs, sm, c, row, t, "soft")
-                    iket.range_pop()
-            elif warp < 12:
-                cute.arch.setmaxregister_decrease(88)
-                for t in range(nt):
-                    iket.range_push("Wait for row maximum", t)
-                    step(ptrs, sm, c, row, t, "rescale_wait")
-                    iket.range_pop()
-                    iket.range_push("Rescale output accumulator", t)
-                    step(ptrs, sm, c, row, t, "rescale")
-                    iket.range_pop()
-                iket.range_push("Normalize and store BF16")
-                step(ptrs, sm, c, row, 0, "epi")
+        for i in cutlass.range_constexpr(len(self.parts)):
+            if cutlass.const_expr(self.parts[i][0] != ""):
+                iket.range_push(self.parts[i][0])
+            segment(ptrs, sm, self.parts[i][1])
+            if cutlass.const_expr(self.parts[i][0] != ""):
                 iket.range_pop()
-            else:
-                cute.arch.setmaxregister_decrease(40)
-                if warp == 12:
-                    if cute.arch.lane_idx() == 0:
-                        for t in range(nt + 2):
-                            if t >= 2:
-                                iket.range_push("MMA wait for probabilities", t - 2)
-                                step(ptrs, sm, c, row, t - 2, "pv_wait")
-                                iket.range_pop()
-                                iket.range_push("Issue PV from the KV ring", t - 2)
-                                step(ptrs, sm, c, row, t - 2, "pv")
-                                iket.range_pop()
-                            if t < nt:
-                                iket.range_push("MMA wait for paged TMA", t)
-                                step(ptrs, sm, c, row, t, "qk_wait")
-                                iket.range_pop()
-                                iket.range_push("Issue QK", t)
-                                step(ptrs, sm, c, row, t, "qk")
-                                iket.range_pop()
-                elif warp == 13:
-                    for t in range(nt):
-                        iket.range_push("Wait for free KV slot", t)
-                        step(ptrs, sm, c, row, t, "load_wait")
-                        iket.range_pop()
-                        iket.range_push("Issue 4 KiB page loads", t)
-                        step(ptrs, sm, c, row, t, "load")
-                        iket.range_pop()
-                elif cutlass.const_expr(c.prefetch):
-                    iket.range_push("Stage next query and page map", row)
-                    step(ptrs, sm, c, row, 0, "prefetch")
-                    iket.range_pop()
-            iket.range_push("Join persistent row")
-            step(ptrs, sm, c, row, 0, "join")
-            iket.range_pop()
-        step(ptrs, sm, c, first, 0, "free")
 
 
 class TracedTail(TailAttention):
@@ -217,6 +177,7 @@ if __name__ == "__main__":
         help="Replay the DP8 workload bucket with this mean context in Ki tokens",
     )
     a = p.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
     if a.target_k is None:
         args = physical_inputs(a.rows, 131072, 128, 9)
     else:
@@ -230,7 +191,7 @@ if __name__ == "__main__":
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     tail = tail_geometry(a.rows, table.shape[1], sms)
     c = tail[1] if tail else geometry(a.rows, table.shape[1], sms)
-    expected = torch.stack([reference(args, 16, i) for i in range(a.rows)])
+    expected = reference_rows(args, 16)
     start = tail[0].rows if tail else 0
     desc = _descriptor(kv)
     part = torch.empty(
@@ -239,9 +200,11 @@ if __name__ == "__main__":
         device=q.device,
     )
     stats = torch.empty((c.rows, c.splits, 128, 2), dtype=torch.float32, device=q.device)
-    tensors = q[start:], desc, ids[start:], table, req[start:], pos[start:], part, stats
+    output_map = _output_descriptor(part) if c.prefetch else stats
+    tensors = q[start:], desc, ids[start:], table, req[start:], pos[start:], part, output_map
     if tail:
-        tensors = (q, desc, ids, table, req, pos, out, out, *tensors)
+        prefix_map = _output_descriptor(out) if tail[0].prefetch else out
+        tensors = (q, desc, ids, table, req, pos, out, prefix_map, *tensors)
     ptrs = tuple(
         make_ptr(cutlass.Uint8, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
         for t in tensors

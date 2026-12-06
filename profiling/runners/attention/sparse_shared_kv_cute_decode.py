@@ -2,7 +2,7 @@
 
 The selected full pages of each row, followed by its single partial causal
 page if present, form a virtual dense paged sequence. Compaction, attention
-and the optional guarded merge are all in the measured launch boundary.
+and the optional split merge are all in the measured launch boundary.
 """
 
 from functools import lru_cache
@@ -118,31 +118,53 @@ def make_launch(args, page, *, splits=None):
     width = b.shape[1]
     if h not in (16, 128) or d != 256 or page != 16 or o.shape[-1] != 192:
         raise ValueError("expected H16/128, QK256 V192, page16")
-    if h == 128 and width == 128 and splits is None and all(t.is_contiguous() for t in args):
-        from .sparse_shared_kv_cute_stream import make_launch as stream_launch
+    if not 1 <= width <= 128:
+        raise ValueError("expected 1..128 selected pages")
+    if splits is None:
+        small_h128 = h == 128 and r <= 18
+        if small_h128:
+            from .sparse_shared_kv_small.h128_parallel_split.kernel import make_launch as native
+        elif h == 16 and r <= 18:
+            from .sparse_shared_kv_small.h16_small_verify.kernel import make_launch as native
+        elif h == 128:
+            from .sparse_shared_kv_cute_stream import make_launch as native
+        elif r >= 32 and width >= 64:
+            from .sparse_shared_kv_cute_batched import make_launch as native
+        else:
+            from .sparse_shared_kv_cute_warp import make_launch as native
+        # Prepare any contiguous staging buffers once. Refresh their inputs on
+        # each launch so captured graphs see changes to the selections and KV.
+        alignment = (16, 16, 4, 4, 4, 4, 32)
+        prepared = tuple(
+            tensor
+            if tensor.is_contiguous() and tensor.data_ptr() % align == 0
+            else torch.empty_like(tensor, memory_format=torch.contiguous_format)
+            for tensor, align in zip(args, alignment, strict=True)
+        )
+        if h == 128 and not small_h128 and width < 128:
+            selected = torch.full((r, 128), -1, device=b.device, dtype=b.dtype)
+            prepared = (*prepared[:2], selected, *prepared[3:])
+        launch = native(prepared, page)
+        copies = [
+            (dst[:, :width] if i == 2 else dst, src)
+            for i, (src, dst) in enumerate(zip(args[:-1], prepared[:-1]))
+            if src is not dst
+        ]
+        if not copies and prepared[-1] is o:
+            return launch
 
-        return stream_launch(args, page)
-    if h == 16 and r <= 4 and width <= 128:
-        from .sparse_shared_kv_cute_warp import make_launch as warp_launch
+        def staged():
+            for dst, src in copies:
+                dst.copy_(src)
+            launch()
+            if prepared[-1] is not o:
+                o.copy_(prepared[-1])
+            return o
 
-        return warp_launch(args, page)
-    if h == 16 and r >= 32 and 64 <= width <= 128:
-        from .sparse_shared_kv_cute_batched import make_launch as swap_launch
-
-        return swap_launch(args, page)
+        return staged
     if h == 16:
         # The partially populated 2-CTA tile supports H<128 only without split KV.
         splits = 1
-    # Two-CTA clusters divide a small global grid along the selected tokens.
-    # One 128-token tile is the smallest real split; four is the measured
-    # saturation point at batch=1, while large batches already fill the grid.
-    if splits is None:
-        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        splits = min(
-            4,
-            triton.next_power_of_2(triton.cdiv(width * 16, 128)),
-            triton.next_power_of_2(triton.cdiv(sms, 4 * r)),
-        )
     k = width
     bk = max(8, triton.next_power_of_2(k))
     obj = _compiled(q.device, splits)

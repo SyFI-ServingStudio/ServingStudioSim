@@ -1,0 +1,31 @@
+deployment,requests,rows,target_mean_Ki,count_pct,trace,run,rank,step,lengths,seed,kv,flat_us,incumbent,incumbent_us,compared,candidate,kernel_us,saved_us
+tp8,5,45,163,20.2,v31,tp8_c25,0,234901,74063 249247 253916 200013 55541,3945,bounded,5.821031,adaptive,13.114708,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,12.122,0.992708
+tp8,5,45,163,20.2,v31,tp8_c25,0,234901,74063 249247 253916 200013 55541,3945,unit-normal,5.821031,adaptive,13.034833,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,12.047396,0.987438
+tp8,5,45,163,20.2,v31,tp8_c25,0,234901,74063 249247 253916 200013 55541,1729,bounded,5.821031,adaptive,12.878687,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,12.158042,0.720646
+tp8,2,18,168,22.2,agentx,tp8_c16,0,106694,227719 116157,3945,bounded,3.980375,flash,10.218146,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,9.181438,1.036708
+tp8,2,18,168,22.2,agentx,tp8_c16,0,106694,227719 116157,3945,unit-normal,3.980375,flash,9.979521,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,9.125417,0.854104
+tp8,2,18,168,22.2,agentx,tp8_c16,0,106694,227719 116157,1729,bounded,3.980375,flash,10.084187,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,9.128813,0.955375
+tp8,10,90,154,7.2,agentx,tp8_c16,0,114819,119359 102537 251009 149325 248446 224971 88836 177435 90249 125513,3945,bounded,8.718365,adaptive,15.442042,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,14.106833,1.335208
+tp8,10,90,154,7.2,agentx,tp8_c16,0,114819,119359 102537 251009 149325 248446 224971 88836 177435 90249 125513,3945,unit-normal,8.718365,adaptive,15.406104,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,14.141313,1.264792
+tp8,10,90,154,7.2,agentx,tp8_c16,0,114819,119359 102537 251009 149325 248446 224971 88836 177435 90249 125513,1729,bounded,8.718365,adaptive,15.456104,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,14.148771,1.307333
+tp8,2,18,104,11.0,v31,tp8_c25,0,93560,73794 139703,3945,bounded,3.902979,flash,9.991979,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,9.052792,0.939187
+tp8,2,18,104,11.0,v31,tp8_c25,0,93560,73794 139703,3945,unit-normal,3.902979,flash,9.994729,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,9.062583,0.932146
+tp8,2,18,104,11.0,v31,tp8_c25,0,93560,73794 139703,1729,bounded,3.902979,flash,9.964542,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,9.1055,0.859042
+tp8,1,9,185,13.5,v31,tp8_c25,0,164202,189440,3945,bounded,3.242396,flash,8.875417,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.621438,1.253979
+tp8,1,9,185,13.5,v31,tp8_c25,0,164202,189440,3945,unit-normal,3.242396,flash,8.776667,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.684792,1.091875
+tp8,1,9,185,13.5,v31,tp8_c25,0,164202,189440,1729,bounded,3.242396,flash,8.90525,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.659396,1.245854
+tp8,5,45,112,6.1,agentx,tp8_c16,0,160182,209477 94245 164447 62629 43529,3945,bounded,5.746042,adaptive,12.822813,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,12.154021,0.668792
+tp8,5,45,112,6.1,agentx,tp8_c16,0,160182,209477 94245 164447 62629 43529,3945,unit-normal,5.746042,adaptive,12.933229,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,12.058042,0.875187
+tp8,5,45,112,6.1,agentx,tp8_c16,0,160182,209477 94245 164447 62629 43529,1729,bounded,5.746042,adaptive,12.937562,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,11.988771,0.948792
+tp8,1,9,100,9.8,agentx,tp8_c8,0,164632,102400,3945,bounded,3.203375,flash,8.862729,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.628042,1.234687
+tp8,1,9,100,9.8,agentx,tp8_c8,0,164632,102400,3945,unit-normal,3.203375,flash,8.938083,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.743292,1.194792
+tp8,1,9,100,9.8,agentx,tp8_c8,0,164632,102400,1729,bounded,3.203375,flash,8.928792,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.746,1.182792
+tp8,9,81,117,1.8,agentx,tp8_c16,0,123054,120168 85623 127303 189622 218551 13837 112477 74889 137417,3945,bounded,7.897365,adaptive,14.913333,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,14.058146,0.855187
+tp8,9,81,117,1.8,agentx,tp8_c16,0,123054,120168 85623 127303 189622 218551 13837 112477 74889 137417,3945,unit-normal,7.897365,adaptive,14.919312,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,13.943438,0.975875
+tp8,9,81,117,1.8,agentx,tp8_c16,0,123054,120168 85623 127303 189622 218551 13837 112477 74889 137417,1729,bounded,7.897365,adaptive,15.02275,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,14.125958,0.896792
+tp8,1,9,49,3.1,v31,tp8_c10,0,156806,50176,3945,bounded,3.178,flash,8.693958,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.657396,1.036562
+tp8,1,9,49,3.1,v31,tp8_c10,0,156806,50176,3945,unit-normal,3.178,flash,8.737396,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.536021,1.201375
+tp8,1,9,49,3.1,v31,tp8_c10,0,156806,50176,1729,bounded,3.178,flash,8.788625,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.693417,1.095208
+tp8,1,9,293,2.4,v31,tp8_c10,0,202430,300031,3945,bounded,3.276948,flash,8.867417,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.676167,1.19125
+tp8,1,9,293,2.4,v31,tp8_c10,0,202430,300031,3945,unit-normal,3.276948,flash,9.012104,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.667354,1.34475
+tp8,1,9,293,2.4,v31,tp8_c10,0,202430,300031,1729,bounded,3.276948,flash,8.824646,cute split triton flash v4 adaptive replay h16_small_verify,h16_small_verify,7.669437,1.155208

@@ -1,0 +1,59 @@
+--- a/profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py
++++ b/profiling/runners/attention/sparse_shared_kv_cute_stream/ptx.py
+@@ -332,6 +332,7 @@
+         ISSUE_START="mov.u32 t,0; bra MMA_Q;",
+         QK_TILE="",
+         PV_NEXT=f"""
++            setp.eq.u32 pred,t,15;@pred tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [sm+{CONTROL+320}];
+             add.u32 t,t,1; setp.lt.u32 pred,t,16; @pred bra MMA_PV;
+             {_advance(c, "PV_ROW")}
+         """,
+@@ -385,6 +386,7 @@
+             setp.lt.u32 p2,tid,2; selp.u32 tmp,1,8,p2;
+             mbarrier.init.shared::cta.b64 [br+{CONTROL + 240}],tmp;
+         CREDIT_END:
++            setp.eq.u32 pred,tid,0;@pred mbarrier.init.shared::cta.b64 [sm+{CONTROL+320}],1;
+             setp.lt.u32 p2,tid,{PERSISTENT_SLOTS}; mad.lo.u32 br,tid,8,sm;
+             @p2 mbarrier.init.shared::cta.b64 [br+{KV_READY}],1;
+             @p2 mbarrier.init.shared::cta.b64 [br+{KV_FREE}],1;
+@@ -405,6 +407,8 @@
+         PREP_WAIT:
+             mbarrier.test_wait.parity.shared::cta.b64 ok,[br],phase; @!ok bra PREP_WAIT;
+         PREP_FREE:
++            sub.u32 phase,iter,1;and.b32 phase,phase,1;
++        W_LATE: mbarrier.test_wait.parity.shared::cta.b64 ok,[sm+{CONTROL+320}],phase;@!ok bra W_LATE;
+             sub.u32 tw,tid,448;
+         NEXT_META:
+             {_metadata(c, "bi", "tw", "mbase")}
+--- a/tools/msa2-attn/decode/stream_ledger.py
++++ b/tools/msa2-attn/decode/stream_ledger.py
+@@ -42,6 +42,10 @@
+     end = source[source.index("\nEND:") :]
+     prep = source[source.index("    setp.eq.u32 pred,warp,13;") : source.index("PRODUCE:")]
+     if stage == "setup":
++        if "W_LATE:" in prep:
++            i=prep.index("sub.u32 phase,iter,1;",prep.index("PREP_FREE:"))
++            j=prep.index("sub.u32 tw,tid,448;",i)
++            prep=prep[:i]+prep[j:]
+         prep = prep[prep.index("setp.eq.u32 pred,lane,0;") :]
+         i = prep.index("setp.lt.u32 pred,iter,2;")
+         j = prep.index("PREP_FREE:", i)
+@@ -69,6 +73,8 @@
+         setp.lt.u32 pred,bi,{c.rows}; @pred bra R_ROW; bra END;
+         PREP:
+         """
++        if "W_LATE:" in prep:
++            consumer=consumer.replace("mul.wide.u32 gp,bi,49152;",f"mbarrier.arrive.shared::cta.b64 _,[sm+{CONTROL+320}];mul.wide.u32 gp,bi,49152;")
+         return source[:a] + consumer + prep[prep.index("setp.eq.u32 pred,lane,0;") :] + prod + end
+ 
+     def cut(first, last, repl="", after=""):
+--- a/tools/msa2-attn/decode/trace_stream.py
++++ b/tools/msa2-attn/decode/trace_stream.py
+@@ -30,6 +30,7 @@
+ from profiling.runners.attention.sparse_shared_kv_oracle import check_output, reference_rows
+ 
+ NAMES = {
++    "W_LATE": "Wait to stage following row",
+     "W_P": "MMA wait for probabilities",
+     "W_QK": "MMA wait for paged TMA",
+     "W_LOAD": "Wait for free KV slot",
