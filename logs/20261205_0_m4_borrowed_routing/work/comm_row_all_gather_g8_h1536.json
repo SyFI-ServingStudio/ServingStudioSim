@@ -1,0 +1,60 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "row_all_gather",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096,
+      4096
+     ],
+     "hidden_size": 1536,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      3511,
+      3511,
+      3511,
+      3511,
+      3511,
+      3511,
+      3510
+     ],
+     "hidden_size": 1536,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 8,
+     "per_rank_tokens": [
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192,
+      8192
+     ],
+     "hidden_size": 1536,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  }
+ ]
+}

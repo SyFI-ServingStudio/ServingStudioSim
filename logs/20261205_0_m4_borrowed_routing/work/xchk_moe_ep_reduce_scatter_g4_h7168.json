@@ -1,0 +1,36 @@
+{
+ "schema_version": 1,
+ "units": [
+  {
+   "kernel_kind": "moe_ep_reduce_scatter",
+   "backend": "mnnvl_lamport",
+   "gpu_name": "NVIDIA B200",
+   "specs": [
+    {
+     "num_gpus": 4,
+     "per_rank_tokens": [
+      4096,
+      1366,
+      1365,
+      1365
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    },
+    {
+     "num_gpus": 4,
+     "per_rank_tokens": [
+      1024,
+      0,
+      0,
+      0
+     ],
+     "hidden_size": 7168,
+     "dtype": "bf16",
+     "fabric": "nvlink"
+    }
+   ]
+  }
+ ]
+}

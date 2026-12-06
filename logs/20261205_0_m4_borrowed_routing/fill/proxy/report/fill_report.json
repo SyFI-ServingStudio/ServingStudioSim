@@ -1,0 +1,21 @@
+{
+  "work": "/raid/kanzhu/ServingStudio/wt-m4-routing/logs/20261205_0_m4_borrowed_routing/work/proxy.json",
+  "specs": 193,
+  "gpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "units": 9,
+  "pieces": 9,
+  "failures": [
+    "row_all_gather:mnnvl_lamport: RuntimeError('4 of 4 spec(s) were not measured; see the batch failure summary above for the reasons')",
+    "row_all_gather:mnnvl_lamport: RuntimeError('4 of 4 spec(s) were not measured; see the batch failure summary above for the reasons')",
+    "moe_ep_reduce_scatter:mnnvl_lamport: RuntimeError('3 of 3 spec(s) were not measured; see the batch failure summary above for the reasons')"
+  ]
+}

@@ -104,6 +104,7 @@ POINTS = [
     ("step2 owner_g8 k8 c64", decode_point, M / "step2/runs/agentx/owner_g8_full_k8_c64", E / "runs/step2/agentx/owner_g8_full_k8_c64"),
     ("step2 tp8 k8 c4", decode_point, M / "step2/runs/agentx/tp8_full_k8_c4", E / "runs/step2/agentx/tp8_full_k8_c4"),
     ("step1 dp8 c1152 (sat)", prefill_point, M / "step1/runs_verified/production/agentx_dp8_c1152", E / "runs/step1/borrowed/agentx_dp8_c1152"),
+    ("step1 ideal EP1 c585 (sat)", prefill_point, M / "step1/runs_verified/ideal/agentx_virtual_c585", E / "runs/step1/borrowed/agentx_virtual_c585"),
     ("step1 pp8 c512 (sat)", prefill_point, M / "step1/runs_verified/production/agentx_pp8_c512", E / "runs/step1/borrowed/agentx_pp8_c512"),
 ]
 rows = []
@@ -113,6 +114,10 @@ for label, fn, uni, bor in [p for p in POINTS if (p[1] is decode_point) == (MODE
     if "pp8" in uni.name and fix.exists():
         # control: uniform EP1 8192 row replaced by its 3-repeat remeasure (5.345 -> 5.042 ms)
         variants.insert(1, ("uniform_fix8192", fix))
+    meas = E / "runs/step1/uniform_measured" / uni.name
+    if meas.exists():
+        # control: uniform rows above 16K re-priced by wt-m4-pp's measured EP1 rows instead of analytic anchors
+        variants.insert(1, ("uniform_measured", meas))
     for routing, run in variants:
         if not (run / "summary.json").exists():
             print("missing", run); continue
