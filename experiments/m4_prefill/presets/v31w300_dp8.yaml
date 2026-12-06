@@ -1,0 +1,64 @@
+deployment: unified
+workload:
+  trace_files:
+  - trace/m4/v31w300r10.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: []
+  arrival_mode: saturated
+  max_concurrency: null
+  request_rate: 1.0
+  tick_dt_us: 100
+  run_to_end: false
+  duration_ms: 14400000
+  tree_idle_cap_s: 300.0
+  system_idle_cap_s: 10.0
+io:
+  log_dir: null
+  cost_log_mode: full
+  kv_log_stride: 256
+  log_level: warn
+  quiet: false
+  force_cache_build: false
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  main:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 1
+      arch:
+        type: minimax_m4_dp_attn_ep_moe_dspark
+        model_config: model/config/minimax_m4.json
+        fp8: true
+        dp_size: 8
+        max_model_len: 1048576
+        max_batch_tokens: 8192
+        draft_tokens: 0
+        routing: popularity
+        moe_path: mega_moe
+        expert_popularity_file: tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+      worker:
+        type: chunked_prefill
+        max_batch_tokens: 8192
+        batch_policy: mix
+        attn_gpu_memory_gb: 19.659325439999975
+        dp_placement: vllm-least-loaded
+        gpu_time_multiplier: 1.0
+        kv_overhead: vllm
+        kv_admission_policy: full-footprint
+        dram_tier_gb: 600
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        ssd_tier_gb: 2000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        external_decode: true
+        pending_order: shortest-prefill-first
+        srpt: true
+        force_schedule_after_ms: 10000.0
+        load_budget_low_tokens: 2048
+        load_budget_backlog_lo_tokens: 16384
+        load_budget_backlog_hi_tokens: 131072
+    placement: least-queued

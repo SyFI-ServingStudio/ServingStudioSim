@@ -61,3 +61,5 @@ model/work/examples/
 # Reference-engine source trees: `just ref materialize <engine>` rebuilds them
 # from the engine's BASE and patches/ (reference_engines/README.md).
 reference_engines/*/src/
+# MiniMax-M4 study traces (AgentX long 210 MB, TraceLab v3.1 waits clipped at 300 s x10 745 MB): provisioned, not tracked; SHA256SUMS and manifests are
+trace/m4/*.csv
