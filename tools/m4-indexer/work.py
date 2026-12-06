@@ -62,6 +62,17 @@ DECODE_TARGETS = (
     (270, 160000),
 )
 
+STREAM_DECODE_TARGETS = (
+    (4, 160000), (10, 154000), (16, 131072), (31, 150000), (64, 131072),
+    (100, 120000), (128, 131072), (200, 150000), (270, 160000),
+    (512, 131072), (1024, 131072), (2000, 131072),
+)
+STREAM_PREFILL_TARGETS = tuple(
+    (rows, context)
+    for rows in (2048, 8192)
+    for context in (64000, 94000, 166000, 262144, 448000)
+)
+
 
 def configs(gpu: str) -> list[tuple[str, dict]]:
     """(kind, KernelConfig JSON) of every leaf the op and the glue build."""
@@ -93,12 +104,17 @@ def configs(gpu: str) -> list[tuple[str, dict]]:
             max_row_len=MAX_MODEL_LEN // 16,
         )),
     ]
+    out.append(("fused_block_indexer_prefill", dict(
+        backends=["persistent_tiles"], gpu_name=gpu, num_heads=16, head_dim=128, compress_ratio=4,
+        block_size=16, page_size=64, top_k=128, dtype="mxfp4_e2m1", max_context_len=MAX_MODEL_LEN,
+    )))
     for next_n in NEXT_NS:
-        for backend in ("split_context", "cooperative_grid"):
+        for backend in ("split_context", "cooperative_grid", "persistent_tiles"):
             out.append(("fused_block_indexer_decode", dict(
                 backends=[backend], gpu_name=gpu, next_n=next_n, num_heads=16, head_dim=128,
                 compress_ratio=4, block_size=16, page_size=64, top_k=128, dtype="mxfp4_e2m1",
                 max_context_len=MAX_MODEL_LEN,
+                max_batch_size=2048 if backend=="persistent_tiles" else 512,
             )))
         out.append(("paged_mqa_logits_metadata", dict(
             backends=["deepgemm_sm100"], gpu_name=gpu, next_n=next_n, block_size=64,
@@ -141,17 +157,25 @@ def main() -> int:
     parser.add_argument("--gpu-name", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--fused-only", action="store_true")
+    parser.add_argument("--stream-only", action="store_true", help="Only the persistent decode and prefill implementation")
     parser.add_argument("--binary", type=Path, default=Path("target/debug/simulator"))
     args = parser.parse_args()
     units: dict[tuple[str, str], list[dict]] = {}
     for kind, config in configs(args.gpu_name):
+        if args.stream_only and config["backends"] != ["persistent_tiles"]:
+            continue
         if args.fused_only and kind != "fused_block_indexer_decode":
             continue
         backend, specs = rows(args.binary, kind, config)
         if kind == "fused_block_indexer_decode" and config["next_n"] == 9:
+            targets = DECODE_TARGETS + (STREAM_DECODE_TARGETS if backend == "persistent_tiles" else ())
             have = {(row["batch_size"], row["context_len"]) for row in specs}
             specs.extend({**specs[0], "batch_size": b, "context_len": c}
-                         for b, c in DECODE_TARGETS if (b, c) not in have)
+                         for b, c in dict.fromkeys(targets) if (b, c) not in have)
+        if kind == "fused_block_indexer_prefill":
+            have = {(row["num_queries"], row["context_len"]) for row in specs}
+            specs.extend({**specs[0], "num_queries": r, "context_len": c}
+                         for r,c in STREAM_PREFILL_TARGETS if (r,c) not in have)
         bucket = units.setdefault((kind, backend), [])
         bucket.extend(s for s in specs if s not in bucket)
     document = {

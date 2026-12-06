@@ -1,0 +1,26 @@
+# stream_packed_epilogue: prefill score epilogue for the persistent paged block indexer
+
+Base: `wt-m4-indexer` HEAD `6114f04b`, frozen `persistent_tiles` (its stream.cu, dense_select.cuh, mma.cuh and __init__.py are byte-identical here). Only `block_indexer_stream/mainloop.cuh` changes (`mainloop.diff`), and only the `BLOCK_Q == 8, INDEXER_STAGE == 4` epilogue. The decode tile (BLOCK_Q 9), the merge kernel, the chunk policy and the launcher API (`stream_maps`, `stream_launch`, `PreparedStreamIndexer`) are unchanged. To adopt it, copy `profiling/runners/attention/block_indexer_stream/mainloop.cuh` over the runner's copy. Verify with `sha256sum -c SHA256SUMS` from this directory.
+
+The libraries were built with nvcc 13.3.73 from image `vibesim-profiler-deepinfer:2c7a71d2b5a109a7`, using the runner's exact flags and `-DINDEXER_STAGE=4` (SHA256):
+- sm_100a `ee2aea16b4663d5a4c8d216274ca40edb450934224b9a7e3056f7e2bd1cfd2fd`
+- sm_103a `9b599856b11cdea764e97c5fd01af0863ee3658b7ccc89be98d9793d86bb8f2b`
+
+Measured on B200 with the same compiler for both sides, driven through the frozen `PreparedStreamIndexer`. Times are CUPTI cold medians (3 alternating rounds, 256 MiB L2 flush). Cycles are NCU `sm__cycles_elapsed.max`. Host load average was 12–16.
+
+| rows × ctx | base total µs | new total µs | speedup | score cycles base → new | merge µs |
+|---|---:|---:|---:|---:|---:|
+| 2048 × 64000 | 89.8 | 63.2 | 1.42× | | 17.2 |
+| 2048 × 131072 | 159.8 | 102.8 | 1.55× | | 18.1 |
+| 8192 × 131072 | 517.0 | 326.2 | 1.58× | 854K → 497K | 58.8 |
+| 2048 × 262144 | 284.0 | 181.7 | 1.56× | 467K → 276K | 33.9 |
+| 4096 × 262144 | 545.8 | 342.6 | 1.59× | | 61.3 |
+| 8192 × 262144 | 1033.1 | 645.1 | 1.60× | | 115.5 |
+| 2048 × 448000 | 484.9 | 311.1 | 1.56× | | 68.5 |
+| 8192 × 448000 | 1830.7 | 1170.3 | 1.56× | 2.92M → 1.66M | 259 |
+| 2048 × 1000000 | 1069.4 | 688.4 | 1.55× | 1.69M → 0.96M | 161.7 |
+| 9 × 131072 (decode tile) | 11.62 | 11.54 | 1.00× | | |
+
+Correctness, through the launcher API (`evidence/f1-stress.jsonl`): 19 shapes × variants 1 and 2 × {new, base}, covering rows 1–8192, ctx 2049–1048576, b up to 4, decode tile 9 and prefill tile 8. All 76 runs matched the FP32→FP16 reference top-k IDs exactly. Recall was 0.99665–1.0, the same as base.
+
+Profiling DB: the `fused_block_indexer_prefill` / `persistent_tiles` rows must be re-measured with this build (the decode rows are unaffected). No DB, runner or other repository was modified.

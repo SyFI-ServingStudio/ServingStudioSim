@@ -1,0 +1,7 @@
+Copied from the workspace package m4-explore/x-indexer/prefill/frozen/stream_packed_epilogue/
+(SHA256 of its SHA256SUMS: acfeb3e38e91ad06bf27a401a0d73d5f92f74f21f8739e790e70ab4a6cb0cd68).
+Only READY, SHA256SUMS and mainloop.diff are kept here; evidence/ and the offline lib/ builds stay in
+the workspace. The adopted file is profiling/runners/attention/block_indexer_stream/mainloop.cuh
+(58f3c6f4925810e99e0884e4f406ff1040f6955a3414dbdd45a4150f6d92badb, the package's
+./profiling/runners/attention/block_indexer_stream/mainloop.cuh). The profiler worker JIT-builds
+stream.so with the nvcc of the deepinfer_env image (build_library in block_indexer_stream/__init__.py).

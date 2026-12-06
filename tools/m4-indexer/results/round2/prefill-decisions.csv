@@ -1,0 +1,11 @@
+batch,rows,context,persistent_tiles_predicted_us,chain_predicted_us,persistent_tiles_measured_us,chain_measured_us,direct_persistent_us,cache_error_percent,sim_winner,measured_winner,selected_us,routing_penalty_us
+1,2048,64000,89.7326,113.9322,94.06967,111.99393,89.65482,0.08675,persistent_tiles,persistent_tiles,94.06967,0.0
+1,2048,94000,120.2297,146.874,126.6198,162.91607,120.41671,-0.15531,persistent_tiles,persistent_tiles,126.6198,0.0
+1,2048,166000,189.2054,224.4301,208.0386,247.20027,198.03877,-4.46043,persistent_tiles,persistent_tiles,208.0386,0.0
+1,2048,262144,285.3029,328.6931,300.2456,354.70947,285.30291,-0.0,persistent_tiles,persistent_tiles,300.2456,0.0
+1,2048,448000,485.006,531.3526,510.86347,579.22433,486.8725,-0.38337,persistent_tiles,persistent_tiles,510.86347,0.0
+1,8192,64000,281.5315,352.3954,297.33793,380.23067,281.49032,0.01463,persistent_tiles,persistent_tiles,297.33793,0.0
+1,8192,94000,386.5197,471.8248,407.51187,535.2154,387.00311,-0.12491,persistent_tiles,persistent_tiles,407.51187,0.0
+1,8192,166000,666.5603,783.1125,716.7474,805.1334,687.28048,-3.01481,persistent_tiles,persistent_tiles,716.7474,0.0
+1,8192,262144,1035.9943,1197.3449,1062.9172,1181.46193,1035.99426,0.0,persistent_tiles,persistent_tiles,1062.9172,0.0
+1,8192,448000,1830.2789,1994.791,1877.11127,1964.9876,1834.81911,-0.24745,persistent_tiles,persistent_tiles,1877.11127,0.0

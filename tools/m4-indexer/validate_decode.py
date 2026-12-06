@@ -11,7 +11,9 @@ from profiling.runners.attention.block_indexer_native import PreparedIndexer
 from profiling.runners.attention.fused_block_indexer_decode import check, operands
 
 
-def validate(batch: int, context: int, rows: int, pattern: str, mode: str, graph: bool):
+def validate(
+    batch: int, context: int, rows: int, pattern: str, mode: str, graph: bool, factory=None
+):
     data = operands(batch, context, rows)
     q, qs, cache, table, ends, out = data
     if pattern == "ragged":
@@ -39,7 +41,7 @@ def validate(batch: int, context: int, rows: int, pattern: str, mode: str, graph
         cache[:, :4096].fill_(0xAA)
         cache[:, 4096:].fill_(127)
         cache[table[:, -8:].long().flatten(), :4096] = 0x77
-    run = PreparedIndexer(q, qs, cache, table, ends, out, context, mode=mode)
+    run = (factory or PreparedIndexer)(q, qs, cache, table, ends, out, context, mode=mode)
     run()
     recall = check(data, range(batch))
     if graph:
@@ -56,17 +58,14 @@ def validate(batch: int, context: int, rows: int, pattern: str, mode: str, graph
         rows=rows,
         pattern=pattern,
         mode=mode,
-        launches=1 if run.plan.mode == 1 or context <= 2048 else 2,
+        launches=1 if context <= 2048 or (factory is None and run.plan.mode == 1) else 2,
         fp32_score_recall=recall,
         graph=graph,
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compact", action="store_true")
-    args = parser.parse_args()
-    cases = [
+def reference_cases():
+    return [
         (2, 1, 9, "ties"),
         (3, 2048, 9, "ragged"),
         (3, 2049, 9, "ragged"),
@@ -80,6 +79,13 @@ def main():
         (1, 1048575, 9, "random"),
         *((2, 65531 + n, n, "random") for n in range(1, 10)),
     ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compact", action="store_true")
+    args = parser.parse_args()
+    cases = reference_cases()
     if args.compact:
         cases = cases[:4] + [cases[-1]]
     for b, c, n, pattern in cases:
