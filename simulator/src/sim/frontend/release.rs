@@ -96,6 +96,109 @@ impl CapacityLimit {
     }
 }
 
+/// The serving engine's own front end: the API-server work a request waits for
+/// after it is sent and before the engine can schedule it (chat template, then
+/// tokenizing the whole prompt, cached prefix included).
+///
+/// It is modelled as `workers` FIFO servers, each request taking
+/// `fixed + per_prompt_token * (input_len + prefix_len)`. One worker is an API
+/// server that renders and tokenizes one request at a time, so a short request
+/// sent behind a 400K-token prompt waits for that prompt; more workers let it
+/// pass. The work depends only on the arrivals, never on the engine, which is
+/// why it sits before the capacity gate: a measured request is tokenized first
+/// and only then waits for an engine slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ServerFrontEnd {
+    workers: usize,
+    fixed: Time,
+    per_prompt_token_ns: f64,
+}
+
+impl ServerFrontEnd {
+    /// `None` when `workers` is unset (no front end: a request reaches the
+    /// engine at its arrival, as before). Costs without a worker count are
+    /// refused rather than silently ignored.
+    pub fn parse(
+        workers: Option<u32>,
+        fixed_ms: f64,
+        us_per_prompt_token: f64,
+    ) -> Result<Option<Self>> {
+        for (name, value) in [
+            ("frontend_fixed_ms", fixed_ms),
+            ("frontend_us_per_prompt_token", us_per_prompt_token),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                bail!("workload.{name} must be finite and >= 0 (got {value})");
+            }
+        }
+        match workers {
+            None if fixed_ms != 0.0 || us_per_prompt_token != 0.0 => bail!(
+                "workload.frontend_fixed_ms / frontend_us_per_prompt_token are set \
+                 but workload.frontend_workers is not"
+            ),
+            None => Ok(None),
+            Some(0) => bail!("workload.frontend_workers must be greater than 0"),
+            Some(workers) => Ok(Some(Self {
+                workers: workers as usize,
+                fixed: Time::from_ms(fixed_ms),
+                per_prompt_token_ns: us_per_prompt_token * 1_000.0,
+            })),
+        }
+    }
+
+    /// Front-end time of one request whose whole prompt is `prompt_tokens`.
+    pub fn service(&self, prompt_tokens: u64) -> Time {
+        self.fixed + Time::from_ns((self.per_prompt_token_ns * prompt_tokens as f64).round() as u64)
+    }
+}
+
+/// Requests inside the front end: who is being served and when each finishes.
+#[derive(Debug)]
+struct FrontEndQueue {
+    /// Per-release service time, indexed like `releases`.
+    service: Vec<Time>,
+    /// When each worker is next free.
+    free_at: BinaryHeap<Reverse<Time>>,
+    /// Requests in the front end, by the time they leave it (ties in row order).
+    leaving: BinaryHeap<Reverse<(Time, u32)>>,
+    /// When each release was sent, indexed like `releases`: the client's clock
+    /// starts here, not when the request leaves the front end.
+    sent: Vec<Time>,
+}
+
+impl FrontEndQueue {
+    fn new(spec: ServerFrontEnd, service: Vec<Time>) -> Self {
+        Self {
+            sent: vec![Time::ZERO; service.len()],
+            service,
+            free_at: (0..spec.workers).map(|_| Reverse(Time::ZERO)).collect(),
+            leaving: BinaryHeap::new(),
+        }
+    }
+
+    /// `index` was sent at `sent`: it starts on the first free worker.
+    fn enter(&mut self, index: usize, sent: Time) {
+        self.sent[index] = sent;
+        let Reverse(free) = self
+            .free_at
+            .pop()
+            .expect("front end has at least one worker");
+        let done = sent.max(free) + self.service[index];
+        self.free_at.push(Reverse(done));
+        self.leaving.push(Reverse((done, index as u32)));
+    }
+
+    /// The request that has left the front end by `now`, earliest first.
+    fn peek_done(&self, now: Time) -> Option<(usize, Time)> {
+        let &Reverse((done, index)) = self.leaving.peek()?;
+        (done <= now).then_some((index as usize, done))
+    }
+
+    fn pop(&mut self) {
+        self.leaving.pop();
+    }
+}
+
 /// Whether requests are causally independent or chained within each session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionDependency {
@@ -140,6 +243,8 @@ pub(super) struct ReplayScheduler {
     /// request with the permit time and incorrectly charge its deferred peers
     /// from their original trace arrival.
     capacity_backlogged: bool,
+    /// The serving engine's front end, when the workload models one.
+    front_end: Option<FrontEndQueue>,
 }
 
 /// Which top-level units currently hold a capacity slot.
@@ -285,7 +390,26 @@ impl ReplayScheduler {
             dependency,
             active,
             capacity_backlogged: false,
+            front_end: None,
         }
+    }
+
+    /// Put a front end between arrival and the capacity gate. `service` is each
+    /// release's front-end time, indexed like `releases`.
+    ///
+    /// Only independent requests are supported: a chained round's send time
+    /// depends on its predecessor's completion, which this queue does not see.
+    /// Refused rather than approximated.
+    pub(super) fn install_front_end(
+        &mut self,
+        spec: ServerFrontEnd,
+        service: Vec<Time>,
+    ) -> Result<()> {
+        if matches!(self.dependency, SessionDependencyState::Chained { .. }) {
+            bail!("workload.frontend_workers is supported only for traces without sessions");
+        }
+        self.front_end = Some(FrontEndQueue::new(spec, service));
+        Ok(())
     }
 
     /// The next arrival that may enter right now: its index into `arrivals` plus
@@ -301,10 +425,31 @@ impl ReplayScheduler {
         releases: &[ReleaseMetadata],
         in_flight: u64,
         now: Time,
-    ) -> Option<(usize, Time)> {
+    ) -> Option<(usize, Time, Option<Time>)> {
         let admits_new_unit = self.capacity.admits(self.active.count(in_flight));
 
         let (index, mut release_time) = match &mut self.dependency {
+            SessionDependencyState::Independent { cursor } if self.front_end.is_some() => {
+                let front_end = self.front_end.as_mut().expect("checked by the guard");
+                // Every request sent by now enters the front end, in send order.
+                while let Some(release) = releases.get(*cursor) {
+                    let Some(sent) = release_time(self.arrival, release, now) else {
+                        break;
+                    };
+                    front_end.enter(take(cursor), sent);
+                }
+                // The earliest one out of it goes on to the capacity gate.
+                let Some((index, done)) = front_end.peek_done(now) else {
+                    self.capacity_backlogged = false;
+                    return None;
+                };
+                if !admits_new_unit {
+                    self.capacity_backlogged = true;
+                    return None;
+                }
+                front_end.pop();
+                (index, done)
+            }
             SessionDependencyState::Independent { cursor } => {
                 let release = releases.get(*cursor)?;
                 let Some(release_time) = release_time(self.arrival, release, now) else {
@@ -337,7 +482,10 @@ impl ReplayScheduler {
                 if let Some(&Reverse((due, index))) = ready.peek() {
                     if due <= now {
                         ready.pop();
-                        return self.admit(releases, index as usize, now);
+                        // Chained rounds never sit behind a front end.
+                        return self
+                            .admit(releases, index as usize, now)
+                            .map(|(index, release_time)| (index, release_time, None));
                     }
                 }
                 // Otherwise the next session head due by its own arrival. Rows
@@ -368,7 +516,13 @@ impl ReplayScheduler {
         if self.capacity_backlogged {
             release_time = release_time.max(now);
         }
+        // Behind a front end the request was sent before it was released.
+        let sent = self
+            .front_end
+            .as_ref()
+            .map(|front_end| front_end.sent[index]);
         self.admit(releases, index, release_time)
+            .map(|(index, release_time)| (index, release_time, sent))
     }
 
     /// Book a release into the ledger and hand it back to the drain loop.
