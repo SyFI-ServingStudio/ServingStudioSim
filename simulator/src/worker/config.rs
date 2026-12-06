@@ -1030,6 +1030,11 @@ const PENDING_ORDER_CHOICES: [&str; 5] = [
     "longest-prefix-match",
 ];
 
+/// serde fallback for `prefill_schedule_interval`: prefill on every step (vLLM's default).
+const fn default_prefill_schedule_interval() -> u32 {
+    1
+}
+
 /// serde fallback for the chunked selectors' `pending_order`: vLLM's FCFS.
 const fn default_fifo_pending_order() -> PendingOrderKind {
     PendingOrderKind::Fifo
@@ -1167,6 +1172,14 @@ pub enum IterWorkerSel {
         /// compatibility but kept as one typed selector component.
         #[serde(flatten)]
         kv_admission: KvAdmissionSpec,
+        /// Run prefill only on every Nth executed step, leaving the steps in
+        /// between to decode alone (vLLM `--prefill-schedule-interval`). 1 runs
+        /// prefill on every step. A throttled step schedules no prefill at all,
+        /// chunks of a started prompt included, while a decode is running and
+        /// the last prefill-bearing step left nothing waiting.
+        #[serde(default = "default_prefill_schedule_interval")]
+        #[param(default = 1)]
+        prefill_schedule_interval: u32,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]
@@ -1297,6 +1310,14 @@ pub enum IterWorkerSel {
         /// next-step headroom at the verify width.
         #[serde(flatten)]
         kv_admission: KvAdmissionSpec,
+        /// Run prefill only on every Nth executed step, leaving the steps in
+        /// between to decode alone (vLLM `--prefill-schedule-interval`). 1 runs
+        /// prefill on every step. A throttled step schedules no prefill at all,
+        /// chunks of a started prompt included, while a decode is running and
+        /// the last prefill-bearing step left nothing waiting.
+        #[serde(default = "default_prefill_schedule_interval")]
+        #[param(default = 1)]
+        prefill_schedule_interval: u32,
         /// GPU wall/kernel time multiplier (≥ 1.0); models inter-kernel overhead
         /// (see [`default_gpu_time_multiplier`]). cost_log stays pre-scale.
         #[serde(default = "default_gpu_time_multiplier")]
