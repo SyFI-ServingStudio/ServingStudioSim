@@ -1,0 +1,17 @@
+{
+  "work": "/raid/kanzhu/ServingStudio/wt-m4-parallel/logs/20261204_cp_prefill/collective/b200-work.json",
+  "specs": 267,
+  "gpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "units": 5,
+  "pieces": 5,
+  "failures": []
+}

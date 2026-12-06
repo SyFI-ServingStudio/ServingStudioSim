@@ -349,8 +349,7 @@ impl Pipeline {
         );
         ensure!(
             target.parallel.tp_size == 1
-                && !target.parallel.owner_attention
-                && !target.parallel.cp_prefill,
+                && target.parallel.attention_layout == AttentionLayout::HeadParallel,
             "a MiniMax-M4 PP stage runs DP attention (tp_size 1)"
         );
         let target = Arc::new(MinimaxM4TargetModel(target));

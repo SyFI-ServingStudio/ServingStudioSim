@@ -1,0 +1,10 @@
+{
+  "independent_prompts": 2180,
+  "concurrency": 64,
+  "rows_per_request": 4096,
+  "microbatches": 1090,
+  "warmup_microbatches": 16,
+  "measured_microbatches": 1024,
+  "stage7_completions_node_tokens_per_s": 95535.24566004441,
+  "timing_predict_node_tokens_per_s": 95535.24010371255
+}

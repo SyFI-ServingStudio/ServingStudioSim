@@ -1,0 +1,21 @@
+{
+  "source": "trace/m4_full_trace/agentx_uncapped_m4al45.csv",
+  "selection": "header and first 30 records, session 0_root, original lengths and waits",
+  "selected_sha256": "50a18c58ad6cee0e72dd207b536e43beb8ae961d87f5e8252ec7d7a645d5712a",
+  "caps": {
+    "4096": {
+      "completed": 30,
+      "fresh_prompt_tokens": 164608,
+      "declared_prefix_tokens": 3028864,
+      "prefix_cache_hit_tokens": 3028863,
+      "num_output_tokens": 30
+    },
+    "8192": {
+      "completed": 30,
+      "fresh_prompt_tokens": 164608,
+      "declared_prefix_tokens": 3028864,
+      "prefix_cache_hit_tokens": 3028863,
+      "num_output_tokens": 30
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "work": "tmp/pp/ep1-work.json",
+  "specs": 55,
+  "gpus": [
+    0
+  ],
+  "units": 1,
+  "pieces": 1,
+  "failures": []
+}

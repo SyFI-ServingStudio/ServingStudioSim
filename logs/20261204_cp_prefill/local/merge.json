@@ -1,0 +1,76 @@
+{
+  "conflicts": [],
+  "left": {
+    "files": {
+      "compress_state_prefill": "71be31dce847c8fa85ca54a0254cb135e7ce1f5d07bc589f206163b5d16549c2",
+      "elementwise": "719273bf0ef9c7b5fa305174c1b33a53ce0809901b35b0e94438cd3d5fe78b6d",
+      "silu_and_mul": "084a766aff12218fc467e79a620d7b82c2f79dfd0ee828c908e05b025bab58e6",
+      "single_gemm": "75fdaba9e0c316ba8d836be81da2408597a711e7ed93305c409fd752d5c0771a"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/tmp/cp-prefill/merge-local/base"
+  },
+  "output": {
+    "files": {
+      "compress_state_prefill": "8bb89d7ab068bdc2ffb2e39638e4daead8d11a53842e6bc7b222ace75a61067e",
+      "elementwise": "47c051768dcb5d733e475ebc040f56f36fd47985bb3486e332c881ac021f6fbd",
+      "silu_and_mul": "cde00647504a718ef3b7eb130e7523eeb95b4f4b7b5f500e231b3289f731f2be",
+      "single_gemm": "e0260eb9a534ff4327dbaea204e28aa7fdcc1ecd3ce1d922ff8a9355d7c504d9"
+    },
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/tmp/cp-prefill/merge-local/merged",
+    "published": true
+  },
+  "report_schema_version": 2,
+  "right": {
+    "files": {
+      "compress_state_prefill": "9601bf5fe7807d71f82982052755ff4042b1a259386e53a6444f42d7691f5751",
+      "elementwise": "5fcd02ff9c113ae923b2bdb4e5ea6ec93209257e5e4d8147059965c61548b799",
+      "silu_and_mul": "dd41c1ea5124150236c756ec7920b382d3c741d1d32b844a856326fc8085de62",
+      "single_gemm": "886674d3cc6d5738334e6e9509139ec8d190f345683718e1e79320e933ec352e"
+    },
+    "legacy_file": false,
+    "path": "/raid/kanzhu/ServingStudio/wt-m4-parallel/logs/20261204_cp_prefill/local/db"
+  },
+  "summary": {
+    "conflict_rows": 0,
+    "duplicate_rows": 0,
+    "inserted_rows": 436,
+    "left_rows": 42021,
+    "right_rows": 436,
+    "table_count": 4
+  },
+  "tables": [
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 12,
+      "left_rows": 192,
+      "right_rows": 12,
+      "table": "compress_state_prefill"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 16,
+      "left_rows": 15631,
+      "right_rows": 16,
+      "table": "elementwise"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 68,
+      "left_rows": 1224,
+      "right_rows": 68,
+      "table": "silu_and_mul"
+    },
+    {
+      "conflict_rows": 0,
+      "duplicate_rows": 0,
+      "inserted_rows": 340,
+      "left_rows": 24974,
+      "right_rows": 340,
+      "table": "single_gemm"
+    }
+  ]
+}

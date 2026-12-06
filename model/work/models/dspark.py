@@ -42,8 +42,10 @@ from dataclasses import dataclass
 
 from ..attention.base import AttentionSemantic
 from ..attention.deepseek_v41 import INDEX_NONE
+from ..attention.dflash2 import BlockWindowAttention, ContextKvProjection
 from ..attention.dspark import DSparkBlockAttention, DSparkContextKv
-from ..core import AttnInteraction, LayerStack, LearnedWeightGroup, MatmulGroup, Workload
+from ..core import AttnInteraction, LayerStack, LearnedWeightGroup, MatmulGroup, Model, Workload
+from ..ffn.dense import DenseSwiGLU
 from ..ffn.moe import MoE
 
 CONTEXT_STAGE = "dspark_context"
@@ -296,3 +298,83 @@ def stage_workloads(
         ),
         MARKOV_STAGE: Workload(matmul_tokens=rows, head_positions=0, attention_step_count=requests),
     }
+
+
+@dataclass
+class _WindowContextKV(ContextKvProjection):
+    window: int = 0
+
+    def cache_write_bytes(self, wl: Workload) -> float:
+        # Only the tail that can reach a future block must persist after fusion.
+        rows = sum(min(i.num_query, self.window - 1) * i.multiplicity for i in wl.attn)
+        return 2 * self.num_kv_heads * self.head_dim * self.kv_dtype_bytes * rows
+
+
+def dense_stacks(config: dict, target: Model) -> tuple[list[LayerStack], list[LearnedWeightGroup]]:
+    """Dense GQA DSpark as configured for M4 (scaled Amazon-FMR/Ergo-dspark).
+
+    The reference header has fc, hidden_norm, ordinary Qwen3 decoder weights,
+    final norm and two Markov tables. Context K/V and their norm share the
+    block layer's parameters. Only the context pass persists cache entries.
+    """
+
+    h = config["hidden_size"]
+    vocab = config["vocab_size"]
+    if (h, vocab) != (target.hidden, target.vocab):
+        raise ValueError("DSpark must share the target's hidden size and vocabulary")
+    d = config["head_dim"]
+    kv = config["num_key_value_heads"]
+    layers = config["num_hidden_layers"]
+    prefix = "dspark"
+    fc = MatmulGroup(
+        "fc",
+        h,
+        h * len(config["dflash_config"]["target_layer_ids"]),
+        bucket="attn_proj",
+        module=f"{prefix}.fc",
+    )
+    stacks = [
+        LayerStack(
+            _NoAttention(), _NoFFN(), 1, tag=CONTEXT_STAGE, stage=CONTEXT_STAGE, extra_matmuls=[fc]
+        ),
+        LayerStack(
+            _WindowContextKV(h, kv, d, 2, prefix, config["sliding_window"]),
+            _NoFFN(),
+            layers,
+            tag="dspark_context_kv",
+            stage=CONTEXT_STAGE,
+            param_count=0,
+        ),
+        LayerStack(
+            BlockWindowAttention(
+                h,
+                config["num_attention_heads"],
+                kv,
+                d,
+                config["sliding_window"],
+                2,
+                module_prefix=prefix,
+            ),
+            DenseSwiGLU(h, config["intermediate_size"], prefix),
+            layers,
+            tag=DRAFT_STAGE,
+            stage=DRAFT_STAGE,
+        ),
+        LayerStack(
+            MarkovHead(vocab, config["markov_rank"]),
+            _NoFFN(),
+            1,
+            tag=MARKOV_STAGE,
+            stage=MARKOV_STAGE,
+        ),
+    ]
+    weights = [
+        LearnedWeightGroup(f"{stage}.{name}", h, count, stage=stage)
+        for stage, name, count in (
+            (CONTEXT_STAGE, "hidden_norm", 1),
+            (DRAFT_STAGE, "input_norm", layers),
+            (DRAFT_STAGE, "post_norm", layers),
+            (DRAFT_STAGE, "final_norm", 1),
+        )
+    ]
+    return stacks, weights

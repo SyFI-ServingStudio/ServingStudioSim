@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn both_pp_archs_root_labels_parse() {
+    fn pp_arch_root_labels_parse() {
         let flash = stage_label(2, 8, 10, 16);
         assert_eq!(
             parse_stage_label(&flash).unwrap(),
@@ -196,6 +196,16 @@ mod tests {
         assert_eq!(
             parse_stage_label(glm52).unwrap().map(|stage| stage.layers),
             Some((60, 78))
+        );
+        let minimax_m4 = "minimax_m4 pipeline stage 1 of 8 (MinimaxM4PpStage) \
+                          [layers 9..18: 0 dense + 9 MoE]";
+        assert_eq!(
+            parse_stage_label(minimax_m4).unwrap(),
+            Some(PipelineStage {
+                index: 1,
+                num_stages: 8,
+                layers: (9, 18)
+            })
         );
         assert_eq!(
             parse_stage_label("m [dense local, 32 layers]").unwrap(),

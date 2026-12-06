@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from profiling.runners.comm._batch import all_error, run_comm_batch
 from profiling.runners.comm._launcher import TorchMpLauncher
 
@@ -26,25 +28,25 @@ def _block(torch, count, source, destination):
     return torch.randint(0, 256, (count,), device="cuda", dtype=torch.uint8, generator=generator)
 
 
-def _measure(torch, dist, rank, world, spec, flush):
+def _measure(torch, dist, rank, world, spec, flush, first_rank=0):
     count = int(spec["bytes_per_peer"])
     operation = spec["operation"]
     if operation == "all_to_all":
-        inputs = torch.cat([_block(torch, count, rank, peer) for peer in range(world)])
+        inputs = torch.cat([_block(torch, count, first_rank + rank, peer) for peer in range(world)])
         output = torch.empty_like(inputs)
         run = lambda: dist.all_to_all_single(output, inputs)
     elif operation == "all_gather":
-        inputs = _block(torch, count, rank, 0)
+        inputs = _block(torch, count, first_rank + rank, 0)
         output = torch.empty(count * world, dtype=torch.uint8, device="cuda")
         run = lambda: dist.all_gather_into_tensor(output, inputs)
     else:
-        output = _block(torch, count, rank, 0)
+        output = _block(torch, count, first_rank + rank, 0)
         run = lambda: dist.broadcast(output, src=0)
 
     run()
     for peer, received in enumerate(output.split(count)):
         destination = rank if operation == "all_to_all" else 0
-        if not torch.equal(received, _block(torch, count, peer, destination)):
+        if not torch.equal(received, _block(torch, count, first_rank + peer, destination)):
             raise ValueError(f"rank {rank} received a wrong block from {peer}: {spec}")
 
     ms = cold_collective_ms(torch, dist, run, flush)
@@ -62,21 +64,30 @@ def cold_collective_ms(torch, dist, run, flush):
     start = torch.cuda.Event(enable_timing=True, external=True)
     end = torch.cuda.Event(enable_timing=True, external=True)
     graph = torch.cuda.CUDAGraph()
-    fence = torch.zeros(1, device="cuda", dtype=torch.int32)
+    fence = torch.ones(1, device="cuda", dtype=torch.int32)
+    dist.all_reduce(fence)  # Initialize the NCCL stream before capture.
+    world = dist.get_world_size()
+    if fence.item() != world:
+        raise ValueError("CUDA rank fence did not see the whole group")
+    joined = torch.zeros_like(fence)
     dist.barrier()
     with torch.cuda.graph(graph):
         flush.add_(1)
         # Align the ranks after eviction so its cross-rank skew is outside timing.
+        fence.fill_(1)
         dist.all_reduce(fence)
         start.record()
         run()
         end.record()
+        joined.add_(fence)
 
     samples = []
     for _ in range(13):
         graph.replay()
         torch.cuda.current_stream().synchronize()
         samples.append(start.elapsed_time(end))
+    if joined.item() != world * len(samples) or not all(math.isfinite(s) and s > 0 for s in samples):
+        raise ValueError(f"invalid captured rank fence or local CUDA event interval: {samples}")
     times = torch.tensor(samples[2:], device="cuda", dtype=torch.float64)
     dist.all_reduce(times, op=dist.ReduceOp.MAX)
     return times.median().item()
@@ -86,7 +97,9 @@ def _per_rank(*, rank, world_size, specs, warmup, rep):
     import torch
     import torch.distributed as dist
 
-    size = max(256 << 20, 2 * torch.cuda.get_device_properties(rank).L2_cache_size)
+    from profiling.profilers.cupti_kernel_profiler import default_l2_flush_bytes
+
+    size = max(256 << 20, default_l2_flush_bytes(rank))
     flush = torch.randint(0, 256, (size,), device="cuda", dtype=torch.uint8)
     results = [_measure(torch, dist, rank, world_size, spec, flush) for spec in specs]
     return results if rank == 0 else None
