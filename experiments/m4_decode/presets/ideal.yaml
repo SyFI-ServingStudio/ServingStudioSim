@@ -1,0 +1,52 @@
+# Ideal decode reference: one virtual device runs the whole MiniMax-M4 (TP1 / EP1) with
+# every kernel's time divided by 64 (gpu_time_multiplier 1/64) and unbounded HBM; it is
+# charged 64 GPUs. Independent requests with their prefix resident in the target KV
+# (step-2 folding: trace/m4/decode/prepare_step2.py), one input token each.
+deployment: unified
+workload:
+  trace_files: [trace/m4/decode/agentx_full_k8.csv]
+  input_file_format: text-generation-independent
+  input_file_tags: [speculative]
+  arrival_mode: saturated
+  request_rate: 10.0
+  max_concurrency: null
+  run_to_end: false
+  duration_ms: 1200000
+  tick_dt_us: 100
+io:
+  log_dir: null
+  cost_log_mode: stride
+  cost_log_stride_iterations: 71
+  log_output_token_times: true
+  kv_log_stride: 1024
+  log_stage_transitions: false
+  log_level: info
+  quiet: false
+  force_cache_build: false
+pools:
+  main:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 1
+      arch:
+        type: minimax_m4_tp_attn_ep_moe_dspark
+        model_config: model/config/minimax_m4.json
+        fp8: true
+        tp_size: 1
+        max_model_len: 1048576
+        max_batch_tokens: 65536
+        draft_tokens: 8
+        routing: popularity
+        moe_path: mega_moe
+        expert_popularity_file: tools/m4-routing/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+      worker:
+        type: speculative
+        max_batch_tokens: 65536
+        batch_policy: mix
+        draft_tokens: 8
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 20000000
+        gpu_time_multiplier: 0.015625
+        kv_admission_policy: full-footprint
+        kv_overhead: vllm
+    placement: least-queued

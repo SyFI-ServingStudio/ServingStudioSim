@@ -1,7 +1,7 @@
 <p class="kicker">ServingStudio · MiniMax-M4 · living report</p>
 <h1>MiniMax-M4 部署研究</h1>
 <p class="byline">更新于 __UPDATED__（新加坡时间）· 结果来自 ServingStudio CPU 事件模拟，kernel 计时取自 B200，显存预算取自 B300 · 页面随重跑持续更新</p>
-<p class="lede">MiniMax-M4 没有公开权重，所以这是一项推测性研究：模型结构按技术报告和研究配置搭建，专家路由借用最接近的真实模型（DeepSeek-V4.1-Flash）。prefill 的所有部署和 ideal 参照都在分支 minimax-m4 上，用同一个 profile DB 和同一个模拟器二进制运行。decode 与宽 EP 的数字来自更早的 step2 / scale 定价（db7），还没有在这个 DB 上重跑。</p>
+<p class="lede">MiniMax-M4 没有公开权重，所以这是一项推测性研究：模型结构按技术报告和研究配置搭建，专家路由借用最接近的真实模型（DeepSeek-V4.1-Flash）。prefill 的所有部署和 ideal 参照都在分支 minimax-m4 上，用同一个 profile DB 和同一个模拟器二进制运行。2d 最优 decode 参照也在这个分支上运行；2a–2c 的 decode 与宽 EP 数字来自更早的 step2 / scale 定价（db7），还没有在这个 DB 上重跑。</p>
 
 <nav class="tabs" role="tablist" aria-label="章节">
   <button data-tab="ov">0 概览</button><button data-tab="pf">1 Prefill</button><button data-tab="dec">2 Decode</button><button data-tab="ker">3 Kernel 优化</button><button data-tab="meth">4 方法与假设</button><button data-tab="todo">5 进行中 / 待决定</button>
@@ -22,6 +22,7 @@
     <li><b>MegaMoE 是多数部署里最大的一类 kernel。</b>在 compute-bound 部署的饱和点它已接近 sustained 上限（R4a ÷ 实测：ideal 0.98，DP8 与 owner 0.96），在访存受限部署（CP-TP、TP8）和 PP8 上只到 0.62–0.75。indexer 在所有部署上都只到 0.15–0.51。<a href="#pf/bd">→ 1b Kernel breakdown</a></li>
     <li><b>TP8 的 indexer 按 query 行切分到 8 个 rank 上，实测为 ideal 的 1.9–3.1 倍；attention 仍是 ideal 的 4.3–4.5 倍，因为每个 rank 都读完整的 KV。</b><a href="#pf/why">→ 1d 原因</a></li>
     <li><b>decode 成本拐点在 AgentX owner g8 c64：每用户 94.4 tok/s，每卡 733.8 输出 tok/s，1.633 美元/千请求。</b><a href="#dec/cmp">→ 2a 部署对比</a></li>
+    <li><b>decode 上界（ideal64，主树）：k8 每卡输出止于约 5,074 tok/s（AgentX），k0 到 11,333；每用户低于约 150 tok/s 时不带草稿更好，100 tok/s 处 k0 比 k8 高约 60%。</b>最佳草稿深度随负载从 k8 降到 k3（c7168 时 k3 比 k8 高 13.8%）；c2048 起约 40% 的步时间仍访存受限（主要是 attention 家族），indexer 只到 batch-locked 上限的 0.46。<a href="#dec/opt">→ 2d 最优 decode</a></li>
     <li><b>宽 EP decode 被借用路由的不均衡拖慢：EP64 每用户 ≥100 tok/s 的最好点为 1,859 输出 tok/s/GPU。</b>每步 mega_moe 从 9.55 ms 涨到 27.43 ms；这个不均衡来自借来的分布，不是 M4 的实测路由。<a href="#meth/route">→ 4 路由与不均衡</a></li>
     <li><b>H128 prefill attention 经 18 个版本从 354.1 µs 降到 177.4 µs，峰值占比从 30.9% 升到 63.2%。</b><a href="#ker/h128">→ 3 Kernel 优化</a></li>
   </ol>
@@ -179,10 +180,10 @@
 
 <!-- ======================= 2 Decode ======================= -->
 <section class="tab" id="tab-dec">
-<nav class="subtabs" data-tab="dec"><button data-sub="cmp">2a 部署对比</button><button data-sub="bd">2b Kernel breakdown</button><button data-sub="lad">2c 效率阶梯</button></nav>
+<nav class="subtabs" data-tab="dec"><button data-sub="cmp">2a 部署对比</button><button data-sub="bd">2b Kernel breakdown</button><button data-sub="lad">2c 效率阶梯</button><button data-sub="opt">2d 最优 decode</button></nav>
 
 <div class="sub" id="dec-cmp">
-<p class="oldnote">本 tab 的数字来自更早的 step2 / scale 定价（db7），还没有在主树（分支 minimax-m4）的 profile DB 上重跑；1 Prefill 已全部换成主树结果。</p>
+<p class="oldnote">2a–2c 的数字来自更早的 step2 / scale 定价（db7），还没有在主树（分支 minimax-m4）的 profile DB 上重跑；1 Prefill 与 <a href="#dec/opt">2d 最优 decode</a> 是主树结果。</p>
 <p class="concl">单节点的成本拐点在 AgentX owner g8 c64（每用户 94.4 tok/s、每卡 733.8 输出 tok/s、1.633 美元/千请求）；要每用户 150 tok/s 以上，TP8 c4 最省（210.9 tok/s、10.346 美元）。宽 EP 在 db7 下被借用路由的不均衡拖慢，EP64 的 ≥100 最好点为 1,859 输出 tok/s/GPU。</p>
 <p>D 端在固定并发下运行完整 trace，每个点给出每用户速度（1000 / TPOT p90）和每卡输出吞吐。EP8 来自单节点 step2（八卡 B200 模拟）；EP16/32/64 来自 GB300 NVL72 扩展研究，是 <span class="st est">ESTIMATED</span>：MegaMoE 用 EP8 测台测最忙 rank 再折算，跨多个 NVLink 对端的额外开销没有建模。</p>
 <figure>
@@ -241,6 +242,40 @@
 </figure>
 <div class="tbl compact" id="t_dec_lad"></div>
 <p class="src">来源：<code>optimality_decode/rungs.csv</code>。</p>
+</div>
+
+<div class="sub" id="dec-opt">
+<p class="concl">ideal64 是 decode 的上界：一个虚拟设备代表 64 张 B200（TP1 / EP1，每个 kernel 时间 ÷ 64，无通信，HBM 不设上限，按 64 卡计费，路由借用 DeepSeek-V4.1-Flash）。k8（DSpark，接受率 0.811808，平均接受长度 4.5）的每卡输出止于约 5,074 tok/s（AgentX c7168），k0 在 c32768 到 11,333。每用户 100 tok/s 处 k0 更高（AgentX 7,883 对 4,958），200 tok/s 处 k8 更高（4,560 对 3,859）。</p>
+<figure>
+  <div class="fighead"><span class="q">每卡输出 tok/s 随每用户 tok/s（1000 / TPOT p90）</span></div>
+  <div id="dopt_front" class="chart" role="img" aria-label="ideal64 decode 前沿"></div>
+  <figcaption>每条线是一种负载 × 草稿深度，点沿并发连线。虚竖线为 100 tok/s/user。点图例隐藏或显示一条线。</figcaption>
+</figure>
+
+<h3>每步时间按模块拆分</h3>
+<p class="concl">k8 下 batch 小时 MegaMoE 占满一步（AgentX c16 为 86%）；c7168 时一步 98.3 ms，GEMM 28%、MegaMoE 27%、草稿 20%、indexer 12%、主 attention 10%。段上标注的是该模块的瓶颈资源、实际速率对 sustained 上限，以及 R4a ÷ 实测：indexer 只到 3.2 / 7.0 TB/s（0.46）。</p>
+<figure>
+  <div class="fighead"><span class="q">每步 wall ms，按模块堆叠</span>
+    <div class="ctrls"><span class="lab">点集</span><div class="seg" data-for="dopt_bd" data-key="set"><button data-v="agentx|8">AgentX k8</button><button data-v="agentx|0">AgentX k0</button><button data-v="v31|8">v3.1 k8</button><button data-v="v31|0">v3.1 k0</button></div>
+    <span class="lab">横轴</span><div class="seg" data-for="dopt_bd" data-key="view"><button data-v="share">占比</button><button data-v="abs">ms</button></div></div></div>
+  <div id="dopt_bd" class="chart" style="height:640px" role="img" aria-label="每步时间拆分"></div>
+  <figcaption>每行一个并发 c，行名后为整步 ms。草稿含 DSpark proposer 的 attention。“占比”视图的段标注为该模块瓶颈资源的实际速率（TB/s 为访存受限，上限 7.0 TB/s；TF 为算力受限 TFLOPS，上限 bf16 1,440 / fp8 2,778）和 R4a ÷ 实测，只在有 Analyzer 快照的 AgentX k8 c128 / 1024 / 2048 / 4096 / 7168 上、占比 ≥ 9% 的段给出；悬停看上限。堆叠条用线性轴，对数轴会让段长失真；小 c 请看“占比”。</figcaption>
+</figure>
+
+<h3>效率矩阵：瓶颈速率与 R4a ÷ 实测（AgentX k8）</h3>
+<p class="concl">MegaMoE 在 c128–1024 访存受限，只到 0.53–0.80；c2048 起转为算力受限，c4096 起到 0.91–0.96。indexer 在所有 c 都是 3.2 TB/s（0.46），MSA2 decode attention 约 4.3 TB/s（0.62），草稿 attention 5.5 TB/s（0.78），c≥1024 时占一步 12–14%。c2048 起约 60% 的时间算力受限（GEMM、MoE），约 40% 仍访存受限：attention 家族的 FLOPs/byte 不随 batch 增长。</p>
+<div class="tbl" id="t_dopt_bound"></div>
+
+<h3>草稿深度：每个负载的最佳 k（AgentX）</h3>
+<p class="concl">最佳深度随负载下降：c≤512 是 k8，c1024 是 k6，c2048 是 k4，c4096 起是 k3；c7168 时 k3 比 k8 高 13.8%（5,776 对 5,074）。每用户低于约 150 tok/s 时前沿全是 k0：100 tok/s 处比 k8 高 61%（7,883 对 4,909），50 tok/s 处高 102%（10,212 对 5,056），因为那里 GEMM 与 MoE 已算力受限，草稿的验证行直接占用算力。</p>
+<p><b>假设：</b>每个位置的接受率链取 Ergo DSpark 的 AgentX 链，按 M4 的平均接受长度 4.5 缩放，k&lt;8 截断这条链；草稿结构（5 层、SWA 32768、BF16 KV）是 <span class="st est">ASSUMED</span>（<code>model/config/minimax_m4_dspark.json</code>）。k1–k3 测到 c16384，k4–k6 到 c8192，k8 到 c7168（每步 65,536 token）。</p>
+<figure>
+  <div class="fighead"><span class="q">各草稿深度的前沿（AgentX）</span></div>
+  <div id="dopt_spec" class="chart" role="img" aria-label="草稿深度前沿"></div>
+  <figcaption>每条线一个深度 k，点沿并发连线。点图例隐藏或显示深度。</figcaption>
+</figure>
+<div class="tbl" id="t_dopt_spec"></div>
+<p class="src">来源：分支 minimax-m4 的 <code>experiments/m4_decode/results/</code>：<code>curves.csv</code>（<code>points.py</code>）、<code>breakdown.csv</code>（<code>breakdown.py</code>）、<code>bound_by_batch.csv</code> / <code>bound_by_block.csv</code>（<code>bound_by_batch.py</code>，Analyzer 快照 <code>/scratch/kanzhu/20261206_m4_decode/snap</code>，上限取 <code>gpu/spec.json</code> 的 B200 sustained：copy 6,986 GB/s，bf16 1,440 / fp8 2,778 TFLOPS）、<code>specdepth_curves.csv</code>（分支 wt-m4-specdepth，profile DB <code>specdepth_fill/combined</code>）；预设 <code>presets/ideal.yaml</code>。统计窗口为 20 分钟运行的后 2/3，半窗漂移均在 ±7.4% 以内。</p>
 </div>
 </section>
 

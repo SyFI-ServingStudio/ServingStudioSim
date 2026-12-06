@@ -147,3 +147,17 @@ Base PP2xDP4 / PP4xDP2 on v31w300 (`results_w300_hybrid`): 1 s 4.083 / 4.981, sa
 TraceLab Analyzer from `opt_w300/{rungs,kinds,locations}.csv` (34 runs, snap_w300), 26 runs used at the page's 1 s / saturation points (same selection rule as AgentX); flops_extract.py run on snap_w300. v3.1 buttons restored on pf_bd, pf_wf, f_eff, t_moe (+ pf_cmp r0, t_eff, heat, ov_sc). DP8 + new scheduler has a v3.1 breakdown; on AgentX it stays translucent.
 Checks: pf_bd v31 bar totals equal opt_w300 R0 (sat: PP8 91.8, DP8 93.7, DP8+sched 78.6, PP2xDP4 v6 71.8, PP4xDP2 v6 77.7, ideal 71.2); headless render main 1280 px, errors []; shots `shots/fill_*.png`.
 Not verified / gaps: dp8 c1536 MegaMoE FLOPs (R5 20.8 vs 15.8 ideal) are Analyzer-derived and unexplained; PP8/TP8/CP MegaMoE TFLOPS n/a (memory-bound necessary work). 1b' (pf_db8, t_db8: no db7 side on w300) and 1e (pf_idx: rows-vs-replicated lane) have no v3.1 button. Backup `snapshots/artifact_m4_study_pre_w300fill.tgz`.
+
+## 2d 最优 decode (ideal64, branch minimax-m4)
+
+Data: `build_decode_opt.py` reads `experiments/m4_decode/results/` and writes `dopt_*` keys into `data.json`.
+
+| Text | Value | Source / check |
+| --- | --- | --- |
+| k8 plateau AgentX / v3.1 | 5,074 (c7168) / 5,193 | `curves.csv` out_tok_s_gpu |
+| k0 max | 11,333 at c32768, user 22.1 | `curves.csv` |
+| at user 100 / 200 (AgentX, scalar k8) | k0 7,883 vs k8 4,958; k8 4,560 vs k0 3,859 | log-linear interpolation of `curves.csv` (same rule as specdepth.py `at_user`) |
+| breakdown shares | c16 MegaMoE 86%; c7168 step 98.3 ms: GEMM 28, MoE 27, draft 20, indexer 12, attn 10 | `breakdown.csv` |
+| matrix rates / R4a÷obs | per cell | `bound_by_batch.csv` (`achieved`, `limit`, `r4a_over_obs`); limits = gpu/spec.json B200 sustained (copy 6,986 GB/s; bf16 1,440, fp8 2,778 TFLOPS). Cross-check: no displayed row's achieved exceeds its limit; leaves above the limit are flagged (GEMM 1.5–4.3% of its time) |
+| compute-bound share | 13 / 27 / 62 / 60 / 60% at c128 / 1024 / 2048 / 4096 / 7168 | `bound_by_batch.csv` |
+| spec depth best k, +13.8% at c7168, +61% @100, +102% @50 | `specdepth_curves.csv` + k0 rows of `curves.csv`, `specdepth.py` output `results/specdepth.txt` (k8 chain 4,909 @100) |

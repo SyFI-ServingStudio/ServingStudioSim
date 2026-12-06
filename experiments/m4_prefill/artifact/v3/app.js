@@ -660,6 +660,108 @@ reg("t_rungs", { pol: "unlocked" }, s => {
     rows.map(r => `<tr><td>${nm(r)}</td>` + cols.map(c => `<td>${fmt(r[c], 4)}</td>`).join("") + `</tr>`).join("") + `</tbody></table>`;
 }, true);
 
+/* ================= 2d optimal decode (ideal64, main tree; data: build_decode_opt.py) ================= */
+const DOPT_SER = [["agentx", 8, "--c-a", "solid"], ["agentx", 0, "--c-b", "solid"], ["v31", 8, "--c-a", "dashed"], ["v31", 0, "--c-b", "dashed"]];
+// label one point on a line series (the key number of the chart)
+function tag(ser, x, txt, pos) {
+  const d = ser.data.find(p => p.value[0] === x);
+  if (d) d.label = { show: true, position: pos || "top", formatter: txt, color: css("--fg"), fontSize: 12, fontWeight: 600 };
+}
+reg("dopt_front", {}, () => {
+  const ser = [];
+  for (const [t, k, col, dash] of DOPT_SER) {
+    const pts = D.dopt_curves.filter(o => o.trace === t && o.k === k).sort((a, b) => a.c - b.c);
+    if (!pts.length) continue;
+    const s = line(`${TRN[t]} · k${k}`, css(col), pts.map(o => ({ x: o.user, y: o.out,
+      tip: `c${o.c}（平均 batch ${fmt(o.batch, 0)}）<br>每用户 <b>${fmt(o.user, 1)}</b> tok/s · 每卡输出 <b>${fmt(o.out, 0)}</b> tok/s` })), { dash, symbol: k === 0 ? "circle" : "rect" });
+    if (t === "agentx") { const last = pts[pts.length - 1]; tag(s, last.user, `k${k} ${fmt(last.out, 0)}`, k === 0 ? "top" : "bottom"); }
+    ser.push(s);
+  }
+  return base({ xAxis: ax("log", "每用户 tok/s（1000 / TPOT p90，log）"), yAxis: yax("value", "输出 tok/s/GPU"), series: vline100(ser) });
+});
+
+const DBL = ["moe", "gemm", "attn", "indexer", "draft", "comm", "other"];
+const DBLN = { moe: "MegaMoE", gemm: "GEMM", attn: "attention", indexer: "indexer", draft: "草稿", comm: "通信", other: "其他" };
+const DBLC = { moe: "--c-a", gemm: "--c-c", attn: "--c-f", indexer: "--c-d", draft: "--c-g", comm: "--c-b", other: "--c-e" };
+// bottleneck rate vs sustained limit: "mem 3.2/7.0 TB/s" or "cmp 2,666/2,778 TFLOPS"
+const rateTxt = r => r.bound === "memory" ? `mem ${fmt(r.ach / 1000, 1)} / ${fmt(r.lim / 1000, 1)} TB/s` : `cmp ${fmt(r.ach, 0)} / ${fmt(r.lim, 0)} TFLOPS`;
+// compact segment label: the rate and efficiency (limits are in the caption)
+const rateShort = r => r.bound === "memory" ? `${fmt(r.ach / 1000, 1)} TB/s · ${fmt(r.ratio, 2)}` : `${fmt(r.ach, 0)} TF · ${fmt(r.ratio, 2)}`;
+const rateCell = r => r.bound === "memory" ? `mem ${fmt(r.ach / 1000, 1)}/${fmt(r.lim / 1000, 1)}` : `cmp ${fmt(r.ach, 0)}/${fmt(r.lim, 0)}`;
+const blkMain = (b, c) => D.dopt_blk.filter(r => r.block === b && r.c === c).sort((x, y) => y.share - x.share)[0];
+reg("dopt_bd", { set: "agentx|8", view: "share" }, s => {
+  const [t, k] = s.set.split("|");
+  const rows = D.dopt_bd.filter(o => o.trace === t && o.k === +k).sort((a, b) => a.c - b.c);
+  const abs = s.view === "abs", lab = t === "agentx" && k === "8";
+  const blocks = DBL.filter(b => rows.some(o => o[b] > 0));
+  const series = blocks.map(b => ({
+    name: DBLN[b], type: "bar", stack: "a", barWidth: "70%", itemStyle: { color: css(DBLC[b]) },
+    data: rows.map(o => {
+      const sh = o[b] / o.step * 100, r = lab ? blkMain(b, o.c) : null;
+      return { value: abs ? o[b] : sh,
+        label: r && !abs && sh >= 9 ? { show: true, position: "inside", fontSize: 10, color: "#fff", formatter: rateShort(r) } : undefined,
+        tip: `<b>${DBLN[b]}</b> · c${o.c}<br>${fmt(o[b], 2)} ms · 占一步 ${fmt(sh, 1)}%` + (r ? `<br>${rateTxt(r)} · R4a ÷ 实测 <b>${fmt(r.ratio, 2)}</b>` : "") };
+    }),
+    tooltip: { formatter: p => p.data.tip } }));
+  const stepTxt = v => fmt(v, v < 10 ? 2 : 1);
+  return base({ grid: { left: 110, right: 28, top: 50, bottom: 50 },
+    legend: { type: "scroll", top: 8, left: 8, right: 8, data: blocks.map(b => DBLN[b]), textStyle: { color: css("--fg"), fontSize: 12 }, itemWidth: 22, itemHeight: 10 },
+    yAxis: ax("category", "并发 c · 整步 ms", { data: rows.map(o => `c${o.c} · ${stepTxt(o.step)}`), inverse: true, nameGap: 92, axisLabel: { color: css("--muted"), fontSize: 11, interval: 0 } }),
+    xAxis: abs ? ax("value", "每步 wall ms") : ax("value", "占一步 %", { max: 100 }), series });
+});
+
+const BKN = { mega_moe: "MegaMoE", single_gemm: "GEMM", flashinfer_attn_rect: "草稿 attention", fused_block_indexer_decode: "indexer",
+  sparse_shared_kv_mqa_attention: "MSA2 decode attention", qk_norm_rope_fp8_kv_write: "qk norm + rope + KV 写入", residual_rms_norm: "residual RMSNorm" };
+reg("t_dopt_bound", {}, () => {
+  const loads = [...new Set(D.dopt_bound.map(r => r.c))].sort((a, b) => a - b);
+  // rows that matter: kind × bound with >= 1% of the step at some load (smaller rows are left out)
+  const keys = [...new Set(D.dopt_bound.filter(r => r.share >= 1).map(r => r.kind))];
+  const tot = k => D.dopt_bound.filter(r => r.kind === k).reduce((a, r) => a + r.share, 0);
+  keys.sort((a, b) => tot(b) - tot(a));
+  const comp = c => D.dopt_bound.filter(r => r.c === c && r.bound === "compute").reduce((a, r) => a + r.share, 0);
+  const cell = r => {
+    if (!r) return "<td>—</td>";
+    const e = r.ratio, col = e >= 0.9 ? "var(--c-c)" : e < 0.6 ? "var(--c-b)" : "var(--fg)";
+    return `<td title="占一步 ${fmt(r.share, 1)}% · FLOPs/byte ${fmt(r.fpb, 0)}${r.over > 0 ? ` · ${fmt(r.over, 1)}% 的时间在快于上限的叶子里` : ""}">` +
+      `${rateCell(r)}${r.over > 0 ? " ⚑" : ""} · <b style="color:${col}">${fmt(e, 2)}</b><br><span style="color:var(--muted)">${fmt(r.share, 1)}%</span></td>`;
+  };
+  let h = `<table><thead><tr><th class="l">kernel</th>` + loads.map(c => `<th>c${c}</th>`).join("") + `</tr></thead><tbody>`;
+  for (const k of keys) {
+    const at = c => D.dopt_bound.filter(r => r.kind === k && r.c === c).sort((x, y) => y.share - x.share)[0];
+    h += `<tr><td class="l">${BKN[k] || k}</td>` + loads.map(c => cell(at(c))).join("") + `</tr>`;
+  }
+  h += `<tr style="background:var(--tag)"><td class="l">算力受限合计</td>` + loads.map(c => `<td><b>${fmt(comp(c), 0)}%</b></td>`).join("") + `</tr>`;
+  return h + `</tbody></table><p class="src" style="padding:0 12px">每格：瓶颈资源的实际速率 / sustained 上限（mem = 访存受限，TB/s；cmp = 算力受限，TFLOPS）· <b>R4a ÷ 实测</b>，下行为占一步的比例；悬停看 FLOPs/byte。速率 = 叶子 FLOPs 或 HBM bytes × 层数 ÷ B200 kernel 时间。⚑：部分叶子快于 sustained 上限（GEMM 有 1.5–4.3% 的时间，按行汇总后仍低于上限），R4a 在这些叶子上封顶为实测。只列在某个 c 占一步 ≥ 1% 的 kernel。</p>`;
+}, true);
+
+const SPK = [0, 1, 2, 3, 4, 5, 6, 8];
+const SPC = { 0: "--c-b", 1: "--c-e", 2: "--c-g", 3: "--c-c", 4: "--c-d", 5: "--c-f", 6: "--c-h", 8: "--c-a" };
+reg("dopt_spec", {}, () => {
+  const ser = [];
+  for (const k of SPK) {
+    const pts = D.dopt_spec.filter(o => o.k === k).sort((a, b) => a.c - b.c);
+    const s = line(k === 8 ? "k8" : `k${k}`, css(SPC[k]), pts.map(o => ({ x: o.user, y: o.out,
+      tip: `c${o.c}<br>每用户 <b>${fmt(o.user, 1)}</b> tok/s · 每卡输出 <b>${fmt(o.out, 0)}</b> tok/s` })),
+      { width: k === 8 || k === 3 || k === 0 ? 2.6 : 1.5, dash: k === 0 ? "dashed" : "solid" });
+    const p7 = pts.find(o => o.c === 7168);
+    if (p7 && (k === 3 || k === 8)) tag(s, p7.user, `k${k} c7168 ${fmt(p7.out, 0)}`, k === 3 ? "top" : "bottom");
+    ser.push(s);
+  }
+  return base({ xAxis: ax("log", "每用户 tok/s（1000 / TPOT p90，log）"), yAxis: yax("value", "输出 tok/s/GPU"), series: vline100(ser) });
+});
+reg("t_dopt_spec", {}, () => {
+  const ks = SPK.filter(k => k > 0), loads = [...new Set(D.dopt_spec.filter(o => o.k > 0).map(o => o.c))].sort((a, b) => a - b);
+  const at = (k, c) => D.dopt_spec.find(o => o.k === k && o.c === c);
+  let h = `<table><thead><tr><th>并发</th>` + ks.map(k => `<th>k${k}</th>`).join("") + `<th>最佳 k</th><th>最佳 ÷ k8</th></tr></thead><tbody>`;
+  for (const c of loads) {
+    const v = ks.map(k => at(k, c)), best = Math.max(...v.filter(Boolean).map(o => o.out)), bk = ks[v.findIndex(o => o && o.out === best)], r8 = at(8, c);
+    h += `<tr><td>c${c}</td>` + v.map(o => o ? `<td${o.out === best ? ' class="best"' : ""}>${fmt(o.out, 0)}</td>` : "<td>—</td>").join("") +
+      `<td>k${bk}</td><td>${r8 ? (best >= r8.out ? "+" : "") + fmt((best / r8.out - 1) * 100, 1) + "%" : "—"}</td></tr>`;
+  }
+  return h + `</tbody></table><p class="src" style="padding:0 12px">每卡输出 tok/s，每行最高的加粗；“—”为未运行。</p>`;
+}, true);
+
+
 showRoute();
 bindBdClick();
 const _r = render; render = function (id) { _r(id); if (id === "pf_bd") bindBdClick(); if (id === "dec_bd") bindDecClick(); };
