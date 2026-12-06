@@ -19,6 +19,9 @@
 //!                                                                 triton_shared_kv)
 //! indexer            index q/k norm+rope+FP4, 4:1 key compression, logits, block
 //!                    max, top-128 blocks                         (CompressedBlockIndexerOp)
+//! indexer_select_ag  [tp>1, indexer_split = rows] all-gather of every row's
+//!                    top-128 block ids (int32), 512 B per row, the busiest
+//!                    rank's rows per peer                         (fixed_collective, nccl)
 //! attn_decode        MQA over the 128 selected blocks, decode/verify rows (fastest registered decode backend per shape)
 //!                    (`decode_q_len` rows per request)           (sparse_shared_kv_mqa_attention)
 //! attn_prefill       the same kind per prefill chunk (fastest registered prefill backend per shape)
@@ -30,9 +33,27 @@
 //! ```
 //!
 //! The KV vector has one head, so under TP every rank projects and caches it
-//! whole (the arch replicates the KV part); the indexer is replicated too
-//! (design.md: no cross-rank max), so the index projections, the glue's KV
-//! write and `indexer_select` run every row on every rank.
+//! whole (the arch replicates the KV part), and so is the compressed index
+//! cache. The indexer's block score is a max over all 16 index heads, so it is
+//! never split by heads (that would need a cross-rank max of every score row).
+//! `indexer_split` chooses how its work lands on the TP ranks:
+//!
+//! - `replicated`: every rank runs the whole indexer on every row (q quant,
+//!   key compression and store, scoring and top-k).
+//! - `rows`: each rank scores and selects only a contiguous 1/tp slice of
+//!   each request piece's query rows, then the ranks all-gather the selected
+//!   block ids (every rank's attention heads need every row's selection).
+//!   The slices are cut from the end, so the last rank holds
+//!   `ceil(rows / tp)` rows at the piece's full context: the heaviest slice,
+//!   and the one priced (decode requests go round-robin by descending
+//!   context, the longest to that same rank). Key compression and the
+//!   index-cache store stay on every row of every rank: each rank's rows
+//!   attend the request's whole history, so every rank needs every new key,
+//!   and recomputing them locally (memory-bound, ~3% of the indexer) avoids a
+//!   second collective serialized before scoring.
+//!
+//! The index projections (W_IQ, W_IK) stay in the replicated `qkv_index_proj`
+//! GEMM under both modes.
 //!
 //! Under TP each projection has two paths, both built, one charged per step
 //! (as Ergo's B300 path): the unfused FP8 path (gather, then FP8 GEMM; FP8
@@ -66,6 +87,11 @@ use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
+    FixedCollectiveKernel, FixedCollectiveKernelConfig, FixedCollectiveKernelInput,
+    FixedCollectiveOp,
+};
+use crate::worklet::minimax_m4_attn_cp_tp::collective;
+use crate::timing::kernels::{
     CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, FusedAgGemmKernel,
     FusedAgGemmKernelConfig, FusedAgGemmKernelInput, MoeEpReduceScatterKernel,
     MoeEpReduceScatterKernelConfig, ResidualRmsNormKernel, ResidualRmsNormKernelConfig,
@@ -78,6 +104,29 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, SlotInput,
 };
+
+/// How the block indexer's work is placed on the TP ranks (module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexerSplit {
+    /// Every rank runs the whole indexer on every row.
+    #[default]
+    Replicated,
+    /// Each rank scores a 1/tp slice of the query rows; block ids all-gathered.
+    Rows,
+}
+
+impl IndexerSplit {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "replicated" => Ok(Self::Replicated),
+            "rows" => Ok(Self::Rows),
+            other => anyhow::bail!("indexer_split must be replicated or rows, got {other:?}"),
+        }
+    }
+}
+
+/// Bytes of one row's selection as the attention reads it: `top_k` int32 block ids.
+const SELECTED_BLOCK_ID_BYTES: u32 = 4;
 
 #[derive(Clone, Debug)]
 pub struct MinimaxM4AttnTpWorkletConfig {
@@ -133,6 +182,8 @@ pub struct MinimaxM4AttnTpWorkletConfig {
     pub attn_decode_backends: Vec<&'static str>,
     /// Backend of the per-chunk prefill launch (`rows_per_request` = 0).
     pub attn_prefill_backends: Vec<&'static str>,
+    /// Placement of the indexer's work on the TP ranks.
+    pub indexer_split: IndexerSplit,
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +198,9 @@ pub struct MinimaxM4AttnTpWorkletResolved {
     pub fused_ag: Option<FusedAgGemmKernelConfig>,
     pub qk_glue: QkNormRopeFp8KvWriteKernelConfig,
     pub indexer: CompressedBlockIndexerOpConfig,
+    /// Present when the indexer is split by rows across `tp > 1` ranks: the
+    /// all-gather of the selected block ids.
+    pub indexer_select_ag: Option<FixedCollectiveKernelConfig>,
     pub attn_decode: SparseSharedKvMqaAttentionKernelConfig,
     pub attn_prefill: SparseSharedKvMqaAttentionKernelConfig,
     pub o_proj: SingleGemmKernelConfig,
@@ -176,6 +230,7 @@ pub struct MinimaxM4AttnTpWorklet {
     fused_ag: Option<Op<FusedAgGemmKernel>>,
     qk_glue: Op<QkNormRopeFp8KvWriteKernel>,
     indexer: CompressedBlockIndexerOp,
+    indexer_select_ag: Option<Op<FixedCollectiveKernel>>,
     attn_decode: Op<SparseSharedKvMqaAttentionKernel>,
     attn_prefill: Op<SparseSharedKvMqaAttentionKernel>,
     o_proj: Op<SingleGemmKernel>,
@@ -205,6 +260,16 @@ impl MinimaxM4AttnTpWorklet {
         );
         let heads = cfg.num_q_heads / cfg.tp_size;
         let has_tp = cfg.tp_size > 1;
+        let row_gather = |hidden: u32| RowAllGatherKernelConfig {
+            backends: cfg.sp_collective_backends.clone(),
+            gpu_name: cfg.gpu_name.clone(),
+            num_gpus: cfg.tp_size,
+            hidden_size: hidden.into(),
+            dtype: DType::Bf16,
+            fabric: Fabric::Nvlink.as_str().to_string(),
+            max_total_tokens: cfg.max_total_tokens,
+            extra_total_tokens: Vec::new(),
+        };
         let gpu = cfg.gpu_name.clone();
         let fp8_gemm = |n: u32, k: u32| SingleGemmKernelConfig {
             backends: cfg.gemm_backends.clone(),
@@ -239,16 +304,7 @@ impl MinimaxM4AttnTpWorklet {
             heads_per_rank: heads,
             selected_tokens: cfg.select_block * cfg.select_top_k,
             in_norm: res_norm(),
-            ag: has_tp.then(|| RowAllGatherKernelConfig {
-                backends: cfg.sp_collective_backends.clone(),
-                gpu_name: gpu.clone(),
-                num_gpus: cfg.tp_size,
-                hidden_size: cfg.hidden_size.into(),
-                dtype: DType::Bf16,
-                fabric: Fabric::Nvlink.as_str().to_string(),
-                max_total_tokens: cfg.max_total_tokens,
-                extra_total_tokens: Vec::new(),
-            }),
+            ag: has_tp.then(|| row_gather(cfg.hidden_size)),
             // q heads of this rank, the one shared KV vector and the indexer's
             // W_IQ (16 x 128) + W_IK (128), the last three replicated.
             qkv_index_proj: fp8_gemm(proj_n, cfg.hidden_size),
@@ -270,7 +326,7 @@ impl MinimaxM4AttnTpWorklet {
                 cfg.rope_dim,
                 cfg.select_block,
             ),
-            // Replicated on every TP rank: all 16 index heads, every row.
+            // All 16 index heads on every rank; `indexer_split` picks the rows.
             indexer: CompressedBlockIndexerOpConfig {
                 gpu_name: gpu.clone(),
                 num_heads: cfg.index_heads,
@@ -291,6 +347,8 @@ impl MinimaxM4AttnTpWorklet {
                 topk_backends: cfg.indexer_topk_backends.clone(),
                 elementwise_backends: cfg.indexer_elementwise_backends.clone(),
             },
+            indexer_select_ag: (has_tp && cfg.indexer_split == IndexerSplit::Rows)
+                .then(|| collective(&gpu, cfg.tp_size as usize, FixedCollectiveOp::AllGather)),
             attn_decode: attn(cfg.decode_q_len, &cfg.attn_decode_backends),
             attn_prefill: attn(0, &cfg.attn_prefill_backends),
             o_proj: fp8_gemm(cfg.hidden_size, o_k),
@@ -336,6 +394,13 @@ impl MinimaxM4AttnTpWorklet {
             Some(cfg) => Some(Op::new(
                 mk("rs"),
                 Arc::new(MoeEpReduceScatterKernel::build(mk("rs"), cfg.clone(), bridge)?),
+            )),
+            None => None,
+        };
+        let indexer_select_ag = match &r.indexer_select_ag {
+            Some(cfg) => Some(Op::new(
+                mk("indexer_select_ag"),
+                Arc::new(FixedCollectiveKernel::build(mk("indexer_select_ag"), cfg.clone(), bridge)?),
             )),
             None => None,
         };
@@ -389,6 +454,7 @@ impl MinimaxM4AttnTpWorklet {
                 CompressedBlockIndexerOp::resolve(&r.indexer),
                 bridge,
             )?,
+            indexer_select_ag,
             attn_decode: attn("attn_decode", &r.attn_decode)?,
             attn_prefill: attn("attn_prefill", &r.attn_prefill)?,
             o_proj: gemm("o_proj", &r.o_proj)?,
@@ -409,9 +475,11 @@ impl MinimaxM4AttnTpWorklet {
         if let Some(op) = &self.fused_ag {
             ch.push(op.compile(b));
         }
+        ch.extend([self.qk_glue.compile(b), self.indexer.compile(b)]);
+        if let Some(op) = &self.indexer_select_ag {
+            ch.push(op.compile(b));
+        }
         ch.extend([
-            self.qk_glue.compile(b),
-            self.indexer.compile(b),
             self.attn_decode.compile(b),
             self.attn_prefill.compile(b),
             self.o_proj.compile(b),
@@ -427,7 +495,7 @@ impl MinimaxM4AttnTpWorklet {
         CostNode::Labeled {
             label: format!(
                 "{} (MinimaxM4AttnTpWorklet) [tp={}; MSA2 {} q heads/rank, 1 shared {}-d FP8 KV, \
-                 top-{} x {}-token blocks, indexer {}x{} c{}]",
+                 top-{} x {}-token blocks, indexer {}x{} c{}{}]",
                 self.name,
                 c.tp_size,
                 self.r.heads_per_rank,
@@ -436,7 +504,8 @@ impl MinimaxM4AttnTpWorklet {
                 c.select_block,
                 c.index_heads,
                 c.index_head_dim,
-                c.index_compress_ratio
+                c.index_compress_ratio,
+                if self.indexer_select_ag.is_some() { ", rows split over tp" } else { "" }
             ),
             child: Box::new(CostNode::Sum(ch)),
         }
@@ -523,7 +592,20 @@ impl MinimaxM4AttnTpWorklet {
             zero,
             ev,
         );
-        self.indexer.eval(&self.indexer_input(input), ev);
+        let all_rows = self.indexer_input(input);
+        if let Some(op) = &self.indexer_select_ag {
+            let split = split_indexer_rows(c.tp_size, c.decode_q_len, &input.decode_kv_lens, &input.prefill_chunks);
+            self.indexer.eval_split(&split.heaviest, &all_rows, ev);
+            // Every rank contributes a block padded to the busiest rank's rows.
+            let rows = split.rank_rows.iter().copied().max().unwrap_or(0);
+            let gathered = FixedCollectiveKernelInput {
+                bytes_per_peer: u64::from(rows)
+                    * u64::from(c.select_top_k * SELECTED_BLOCK_ID_BYTES),
+            };
+            push(op, gathered, rows == 0, ev);
+        } else {
+            self.indexer.eval(&all_rows, ev);
+        }
         self.eval_attention(input, ev);
         push(&self.o_proj, SingleGemmKernelInput { m: t }, zero || use_rs, ev);
         if let Some(op) = &self.rs {
@@ -533,6 +615,59 @@ impl MinimaxM4AttnTpWorklet {
             push(op, CuteGemmRsKernelInput { m: t_pad }, !use_rs, ev);
         }
         push(&self.post_norm, shard, input.shard_tokens == 0, ev);
+    }
+}
+
+/// One step's indexer rows under `indexer_split = rows`.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexerRowSplit {
+    /// The last rank's indexer input: of each prefill piece the final
+    /// `ceil(append / tp)` query rows at its full context, and every tp-th
+    /// decode request by descending context starting with the longest.
+    pub heaviest: CompressedBlockIndexerOpInput,
+    /// Query rows (prefill + decode) each rank selects for.
+    pub rank_rows: Vec<u32>,
+}
+
+/// Splits each prefill piece's query rows into `tp` contiguous slices cut
+/// from the end (the last rank takes the final `ceil(append / tp)` rows, so
+/// it holds the most rows at the longest context) and deals decode requests
+/// round-robin by descending context from the last rank.
+pub(crate) fn split_indexer_rows(
+    tp: u32,
+    q_len: u32,
+    decode_kv_lens: &[u32],
+    prefill_chunks: &[(u32, u32)],
+) -> IndexerRowSplit {
+    let tp = tp.max(1);
+    let last = tp as usize - 1;
+    let mut rank_rows = vec![0u32; tp as usize];
+    let mut heaviest_chunks = Vec::with_capacity(prefill_chunks.len());
+    for &(prefix, append) in prefill_chunks {
+        let slice = append.div_ceil(tp);
+        let mut left = append;
+        for rows in rank_rows.iter_mut().rev() {
+            let take = slice.min(left);
+            *rows += take;
+            left -= take;
+        }
+        if slice > 0 {
+            heaviest_chunks.push((prefix + append - slice, slice));
+        }
+    }
+    let mut decode: Vec<u32> = decode_kv_lens.to_vec();
+    decode.sort_unstable_by(|a, b| b.cmp(a));
+    let mut heaviest_decode = Vec::new();
+    for (i, &kv) in decode.iter().enumerate() {
+        let rank = last - i % tp as usize;
+        rank_rows[rank] += q_len;
+        if rank == last {
+            heaviest_decode.push(kv);
+        }
+    }
+    IndexerRowSplit {
+        heaviest: sparse_indexer_input(q_len, &heaviest_decode, &heaviest_chunks),
+        rank_rows,
     }
 }
 
@@ -670,6 +805,7 @@ mod tests {
             indexer_elementwise_backends: vec!["triton"],
             attn_decode_backends: vec!["split_decode"],
             attn_prefill_backends: vec!["trtllm_selected_pages"],
+            indexer_split: IndexerSplit::Replicated,
         }
     }
 
@@ -699,6 +835,37 @@ mod tests {
     #[should_panic(expected = "must divide")]
     fn heads_must_divide_by_tp() {
         MinimaxM4AttnTpWorklet::resolve_config(&cfg(3));
+    }
+
+    #[test]
+    fn rows_split_adds_the_block_id_gather_only_under_tp() {
+        let replicated = MinimaxM4AttnTpWorklet::resolve_config(&cfg(8));
+        assert!(replicated.indexer_select_ag.is_none());
+        let rows = |tp| MinimaxM4AttnTpWorkletConfig {
+            indexer_split: IndexerSplit::Rows,
+            ..cfg(tp)
+        };
+        let r = MinimaxM4AttnTpWorklet::resolve_config(&rows(8));
+        let ag = r.indexer_select_ag.expect("rows under tp 8 gathers block ids");
+        assert_eq!((ag.num_gpus, ag.operation), (8, FixedCollectiveOp::AllGather));
+        assert!(MinimaxM4AttnTpWorklet::resolve_config(&rows(1)).indexer_select_ag.is_none());
+    }
+
+    #[test]
+    fn rows_split_prices_the_last_slice_at_full_context() {
+        // 100 rows over 8 ranks: slices of 13 cut from the end, 9 left for rank 0.
+        let s = split_indexer_rows(8, 9, &[], &[(1000, 100), (0, 5)]);
+        assert_eq!(s.rank_rows, vec![9, 13, 13, 14, 14, 14, 14, 14]);
+        assert_eq!(s.heaviest.prefill_query_context_pairs, vec![(13, 1100), (1, 5)]);
+        assert_eq!(s.rank_rows.iter().sum::<u32>(), 105);
+        // Decode requests: descending context, round-robin from the last rank.
+        let d = split_indexer_rows(4, 2, &[10, 50, 30, 20, 40], &[]);
+        assert_eq!(d.rank_rows, vec![2, 2, 2, 4]);
+        assert_eq!(d.heaviest.decode_kv_lens, vec![48, 49, 8, 9]);
+        // One rank: the whole step.
+        let one = split_indexer_rows(1, 9, &[], &[(7, 64)]);
+        assert_eq!(one.heaviest.prefill_query_context_pairs, vec![(64, 71)]);
+        assert_eq!(one.rank_rows, vec![64]);
     }
 
     #[test]

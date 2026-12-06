@@ -464,33 +464,47 @@ impl CompressedBlockIndexerOp {
 
     /// Fills the leaves in [`Self::compile`] order; a leaf with no rows is zero.
     pub(crate) fn eval_write(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+        self.eval_write_split(input, input, ev);
+    }
+
+    /// The write leaves when the caller splits query rows across ranks: the
+    /// index q is quantized for this rank's `query` rows only, while the
+    /// compressor and the index-cache store run over every new token of
+    /// `keys` (each rank keeps the whole compressed index cache).
+    pub(crate) fn eval_write_split(
+        &self,
+        query: &CompressedBlockIndexerOpInput,
+        keys: &CompressedBlockIndexerOpInput,
+        ev: &mut Evaluator,
+    ) {
         let r = &self.resolved;
-        let pairs = &input.prefill_query_context_pairs;
-        let prefill_rows: u32 = pairs.iter().map(|&(q, _)| q).sum();
-        let decode = decode_work(input, r);
-        let decode_rows = decode.map_or(0, |w| w.rows);
+        let rows = |input: &CompressedBlockIndexerOpInput| {
+            let prefill: u32 = input.prefill_query_context_pairs.iter().map(|&(q, _)| q).sum();
+            (prefill, decode_work(input, r).map_or(0, |w| w.rows))
+        };
+        let (query_prefill, query_decode) = rows(query);
+        let (key_prefill, key_decode) = rows(keys);
         let tokens = |num_tokens| FusedNormRopeCastKernelInput { num_tokens };
-        push_or_zero(ev, &*self.q_quant, tokens(prefill_rows + decode_rows));
+        push_or_zero(ev, &*self.q_quant, tokens(query_prefill + query_decode));
         push_or_zero(
             ev,
             &*self.k_compress,
             CompressStatePrefillKernelInput {
-                num_tokens: prefill_rows,
+                num_tokens: key_prefill,
             },
         );
         push_or_zero(
             ev,
             &*self.k_compress_decode,
             ElementwiseKernelInput {
-                num_tokens: decode_rows,
+                num_tokens: key_decode,
             },
         );
         push_or_zero(
             ev,
             &*self.k_store,
-            tokens(stored_keys(input, r.compress_ratio)),
+            tokens(stored_keys(keys, r.compress_ratio)),
         );
-
     }
 
     pub(crate) fn eval_prefill_search(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
@@ -680,7 +694,20 @@ impl CompressedBlockIndexerOp {
     }
 
     pub fn eval(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
-        self.eval_write(input, ev);
+        self.eval_split(input, input, ev);
+    }
+
+    /// [`Self::eval`] when the caller splits query rows across ranks: `query`
+    /// is this rank's rows (q quant, scoring, top-k), `keys` every new token
+    /// (compressor and index-cache store stay full on each rank).
+    pub fn eval_split(
+        &self,
+        query: &CompressedBlockIndexerOpInput,
+        keys: &CompressedBlockIndexerOpInput,
+        ev: &mut Evaluator,
+    ) {
+        let input = query;
+        self.eval_write_split(query, keys, ev);
         self.eval_prefill_search(input, ev);
         let DecodeChoice {
             w,

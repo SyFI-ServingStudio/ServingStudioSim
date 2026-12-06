@@ -77,7 +77,7 @@ use crate::worklet::minimax_m4_attn_owner_tp::{
     MinimaxM4AttnOwnerTpWorklet, MinimaxM4AttnOwnerTpWorkletInput, OwnerAttnInput,
 };
 use crate::worklet::minimax_m4_attn_tp::{
-    index_key_bytes, MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig,
+    index_key_bytes, IndexerSplit, MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig,
     MinimaxM4AttnTpWorkletInput,
 };
 use crate::worklet::minimax_m4_dense_mlp_tp::{
@@ -354,6 +354,9 @@ pub struct MinimaxM4Parallel {
     pub moe_path: MoePath,
     pub attention_layout: AttentionLayout,
     pub draft_nccl_all_reduce: bool,
+    /// Placement of the block indexer on the TP attention ranks (TP arch
+    /// only; owner and CP attention run it on each rank's own rows).
+    pub indexer_split: IndexerSplit,
     pub backends: MinimaxM4Backends,
 }
 
@@ -717,6 +720,15 @@ pub fn build(
     if cp_prefill && (ep != CP_RANKS as u32 || parallel.draft_tokens != 0) {
         return Err(fit_failed("context-parallel prefill needs eight target-only ranks".to_string()));
     }
+    if parallel.indexer_split != IndexerSplit::Replicated
+        && parallel.attention_layout != AttentionLayout::HeadParallel
+    {
+        return Err(fit_failed(
+            "indexer_split applies to TP attention; owner and CP attention already run the \
+             indexer on each rank's own rows"
+                .to_string(),
+        ));
+    }
     for (what, v) in [
         ("num_attention_heads", model.num_attention_heads),
         ("intermediate_size", model.intermediate_size),
@@ -814,6 +826,7 @@ pub fn build(
         indexer_elementwise_backends: b.indexer_elementwise.clone(),
         attn_decode_backends: b.sparse_attn_decode.clone(),
         attn_prefill_backends: b.sparse_attn_prefill.clone(),
+        indexer_split: parallel.indexer_split,
     };
     // Layer 0 also builds the step's DeepGEMM paged-logits schedule, which
     // every layer's decode logits then reuse (same compressed-key counts).
@@ -1539,6 +1552,7 @@ mod tests {
             moe_path: MoePath::AgRs,
             attention_layout: AttentionLayout::HeadParallel,
             draft_nccl_all_reduce: false,
+            indexer_split: IndexerSplit::Replicated,
             backends: MinimaxM4Backends::default(),
         }
     }
@@ -1928,6 +1942,59 @@ mod tests {
                 assert_eq!(inputs.len(), model.n_slots);
             }
         }
+    }
+
+    /// `indexer_split = rows`: the indexer's q quant and scoring see the last
+    /// rank's slice (ceil(rows / 8) at full context, plus its decode requests),
+    /// the key write keeps every row, and the block ids are all-gathered.
+    #[test]
+    fn tp8_rows_indexer_split_scores_a_slice_and_gathers_block_ids() {
+        let input = spec_input(1, 4, 8192, Some((4096, 4096)));
+        let slots_of = |split| {
+            let model = build_with(MinimaxM4Parallel {
+                indexer_split: split,
+                moe_path: MoePath::MegaMoe,
+                ..parallel(8, 1)
+            });
+            let manifest = model.cost_tree().manifest();
+            let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+            model.eval_speculative_iter_with_inputs(&input, &mut slots, &mut scratch, &mut inputs);
+            assert_eq!(inputs.len(), manifest.slots.len());
+            manifest
+                .slots
+                .into_iter()
+                .zip(inputs)
+                .map(|(slot, inp)| (slot.name, serde_json::to_value(&inp).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let input_of = |slots: &[(String, serde_json::Value)], suffix: &str| {
+            slots
+                .iter()
+                .find(|(name, _)| name.ends_with(&format!("moe_layers.attn.{suffix}")))
+                .map(|(_, v)| v.clone())
+        };
+        let replicated = slots_of(IndexerSplit::Replicated);
+        let rows = slots_of(IndexerSplit::Rows);
+        // Three attention sublayers (layer 0, dense, MoE) gain one gather each.
+        assert_eq!(rows.len(), replicated.len() + 3);
+        assert!(input_of(&replicated, "indexer_select_ag").is_none());
+
+        let decode_rows = 4 * 9;
+        assert_eq!(input_of(&replicated, "indexer.q_quant").unwrap()["num_tokens"], 4096 + decode_rows);
+        // Rank 7: 512 prefill rows and the first (longest) of the 4 decode requests.
+        assert_eq!(input_of(&rows, "indexer.q_quant").unwrap()["num_tokens"], 512 + 9);
+        for split in [&replicated, &rows] {
+            assert_eq!(input_of(split, "indexer.k_compress").unwrap()["num_tokens"], 4096);
+        }
+        // Structure-only kernels tie, so the packed chain carries the search.
+        let logits = |split| input_of(split, "indexer.logits").unwrap();
+        assert_eq!(logits(&replicated), serde_json::json!({"num_queries": 4096, "context_len": 8192}));
+        assert_eq!(logits(&rows), serde_json::json!({"num_queries": 512, "context_len": 8192}));
+        // Rank 7 is the busiest: 521 rows x 128 int32 ids per peer block.
+        assert_eq!(
+            input_of(&rows, "indexer_select_ag").unwrap()["bytes_per_peer"],
+            (512 + 9) * 128 * 4
+        );
     }
 
     #[test]
