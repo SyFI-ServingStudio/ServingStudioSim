@@ -121,6 +121,33 @@ register(
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
+        backend="sglang_tp",
+        supports=BackendSupport(compute=frozenset({DType.BF16, DType.FP32})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.sglang_tp",
+            function_name="profile_row_all_gather_batch",
+        ),
+        table_name=KIND,
+        args_schema=RowAllGatherArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "SGLang's TP all-gather (LM-head and DSpark draft logits): one NCCL "
+                "all_gather_into_tensor of equal shards, captured in a CUDA graph."
+            ),
+            url="https://github.com/sgl-project/sglang",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
         backend="vllm_pynccl",
         supports=BackendSupport(compute=frozenset({DType.BF16})),
         runner_ref=RunnerRef(

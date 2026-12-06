@@ -141,6 +141,7 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "torch_linear_vllm",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
+        "sglang_torch_linear",
         "deepgemm",
         "flashinfer_fp8_tensor",
         "flashinfer_cutedsl",
@@ -1615,7 +1616,9 @@ def test_documented_profile_env_registry_complete():
         "flashinfer_pip_env",
         "flashinfer_kda_env",
         "sglang_env",
+        "sglang_ergo_env",
         "vllm_env",
+        "vllm_ergo_env",
     }
     assert set(ENV_REGISTRY) == expected_envs
     assert (

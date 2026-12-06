@@ -572,6 +572,9 @@ pub struct WorkerConfig {
     /// Only `ChunkedPrefillAdmission` reads this; other lifecycles state their
     /// fixed composition directly in the per-iteration batch plan.
     pub batch_policy: crate::worker::config::BatchPolicy,
+    /// SGLang `--prefill-decode-interval` (opt-in, speculative recipe only):
+    /// `None` keeps prefill eligible every step.
+    pub prefill_decode_interval: Option<crate::worker::admission::PrefillDecodeInterval>,
     /// KV admission/retraction mechanics for chunked prefill. Other worker
     /// recipes retain the full-footprint default.
     pub kv_admission: crate::worker::config::KvAdmissionConfig,
@@ -666,6 +669,9 @@ pub struct WorkerConfig {
     /// draw must be reproducible run-to-run like every other modeled quantity,
     /// so this selects *which* deterministic stream, never whether there is one.
     pub speculative_acceptance_seed: Option<u64>,
+    /// vLLM `max_num_seqs` (from the speculative selector): running requests
+    /// per attention partition. `None`: only `max_batch_tokens` bounds them.
+    pub max_num_seqs: Option<u32>,
     /// Attention-DP partition placement (from the chunked-prefill selector).
     /// Only multi-partition chunked-prefill workers read it.
     pub dp_placement: crate::worker::config::DpPlacement,
@@ -685,6 +691,7 @@ impl Default for WorkerConfig {
             max_batch_tokens: None,
             pending_order: crate::worker::admission::PendingOrderKind::default(),
             batch_policy: crate::worker::config::BatchPolicy::Mix,
+            prefill_decode_interval: None,
             kv_admission: crate::worker::config::KvAdmissionConfig::FullFootprint,
             balance_decode_microbatches: false,
             balanced_retention: None,
@@ -716,6 +723,7 @@ impl Default for WorkerConfig {
             prefill_chunk_alignment: None,
             speculative_draft_tokens: 0,
             speculative_acceptance_seed: None,
+            max_num_seqs: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
         }
     }

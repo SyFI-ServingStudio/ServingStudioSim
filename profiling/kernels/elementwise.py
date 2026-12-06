@@ -139,10 +139,15 @@ for _backend, _runner_module, _function, _env in (
     *((b, m, f, None) for b, m, f in _EAGER),
     *((f"{b}_vllm", m, f, "vllm_env") for b, m, f in _EAGER),
     *((f"{b}_deepinfer", m, f, "deepinfer_env") for b, m, f in _DEEPINFER),
+    *((f"{b}_sglang", m, f, "sglang_env") for b, m, f in _EAGER),
 ):
-    _summary = _SUMMARIES[_backend.removesuffix("_vllm").removesuffix("_deepinfer")]
+    _summary = _SUMMARIES[
+        _backend.removesuffix("_vllm").removesuffix("_deepinfer").removesuffix("_sglang")
+    ]
     if _env == "vllm_env":
         _summary += " Run in vLLM's pinned environment."
+    elif _env == "sglang_env":
+        _summary += " Run in SGLang's environment."
     elif _env is not None:
         _summary += " Run in DeepInfer's environment."
     register(

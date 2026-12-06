@@ -119,6 +119,11 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
     let admission = match chunk_end_alignment {
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
+    }
+    .with_max_num_seqs(config.max_num_seqs);
+    let admission = match config.prefill_decode_interval {
+        Some(pdi) => admission.with_prefill_decode_interval(pdi),
+        None => admission,
     };
 
     IterBatchWorker::from_components(
@@ -409,6 +414,77 @@ mod tests {
     }
 
     #[test]
+    fn max_num_seqs_caps_the_running_requests() {
+        // The defect this catches: vLLM `--max-num-seqs 64` with no cap in the
+        // sim. A session trace with 112 sessions in flight then decoded ~88
+        // requests per step where vLLM ran at most 64.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct CountingModel {
+            most_decodes: AtomicU32,
+        }
+        impl SpeculativeUnifiedModel for CountingModel {
+            fn eval_speculative_iter(
+                &self,
+                batch: &SpeculativeArchInput,
+                slots: &mut Vec<LeafMetrics>,
+                scratch: &mut Vec<LeafMetrics>,
+            ) -> LeafMetrics {
+                for group in &batch.groups {
+                    self.most_decodes
+                        .fetch_max(group.decode_requests.len() as u32, Ordering::Relaxed);
+                }
+                FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
+            }
+            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+                FakeSpeculativeModel.kv_cache_layout()
+            }
+            fn max_model_len(&self) -> u32 {
+                8192
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                1
+            }
+        }
+        for (cap, expected) in [(None, 6), (Some(2), 2)] {
+            let rows: Vec<_> = (0..6).map(|id| (id, PROMPT_TOKENS, 40)).collect();
+            let requests = shared_with(&rows);
+            for id in 0..6 {
+                requests.borrow_mut()[RequestId(id)]
+                    .request
+                    .definition
+                    .decoding = DecodingStrategy::Speculative {
+                    accept_rate: AcceptanceProfile::Uniform(0.5),
+                };
+            }
+            let model = Arc::new(CountingModel {
+                most_decodes: AtomicU32::new(0),
+            });
+            let mut config = config(KvAdmissionConfig::FullFootprint);
+            config.max_num_seqs = cap;
+            let mut worker = build_speculative_worker(
+                WorkerId(0),
+                "test",
+                model.clone(),
+                requests.clone(),
+                config,
+                None,
+                PoolId(0),
+                "test-gpu",
+                test_cluster(),
+            );
+            for id in 0..6 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            }
+            for tick in 0..2000 {
+                worker.tick(Time::from_ms(tick as f64), &mut Vec::new());
+            }
+            let requests = requests.borrow();
+            assert!((0..6).all(|id| requests[RequestId(id)].lifecycle.completed));
+            assert_eq!(model.most_decodes.load(Ordering::Relaxed), expected, "{cap:?}");
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "speculative_draft_tokens > 0")]
     fn a_worker_that_drafts_nothing_is_not_a_speculative_worker() {
         let mut config = config(KvAdmissionConfig::FullFootprint);
@@ -691,5 +767,99 @@ mod tests {
                 "alignment={alignment:?} prunes={prunes}"
             );
         }
+    }
+
+    #[test]
+    fn prefill_decode_interval_runs_n_decode_steps_between_prefills_above_min_bs() {
+        // SGLang `--prefill-decode-interval 2 --prefill-decode-interval-min-bs 1`:
+        // after a prefill step the engine owes two decode-only steps while
+        // something decodes. Off (0) is the plain separate-prefill schedule.
+        use crate::worker::admission::PrefillDecodeInterval;
+        use std::sync::Mutex;
+        struct StepLog(Mutex<Vec<(bool, usize)>>);
+        impl SpeculativeUnifiedModel for StepLog {
+            fn eval_speculative_iter(
+                &self,
+                batch: &SpeculativeArchInput,
+                slots: &mut Vec<LeafMetrics>,
+                _scratch: &mut Vec<LeafMetrics>,
+            ) -> LeafMetrics {
+                slots.clear();
+                let g = &batch.groups[0];
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((!g.prefill_chunk_pairs.is_empty(), g.decode_requests.len()));
+                lm(1.0)
+            }
+            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+                crate::arch::kv_layout::KvCacheLayout::new()
+                    .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1024, crate::arch::kv_layout::KvPrecision::FP8_E4M3))
+            }
+            fn max_model_len(&self) -> u32 {
+                8192
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                1
+            }
+        }
+        let run = |pdi: Option<PrefillDecodeInterval>| {
+            // Four 30-token prompts under a 16-token cap: two chunks each.
+            let rows: Vec<_> = (0..4).map(|id| (id, 30, 40)).collect();
+            let requests = shared_with(&rows);
+            for id in 0..4 {
+                requests.borrow_mut()[RequestId(id)].request.definition.decoding =
+                    DecodingStrategy::Speculative {
+                        accept_rate: AcceptanceProfile::Uniform(0.0),
+                    };
+            }
+            let model = Arc::new(StepLog(Mutex::new(Vec::new())));
+            let mut config = config(KvAdmissionConfig::FullFootprint);
+            config.max_batch_tokens = Some(16);
+            config.batch_policy = crate::worker::config::BatchPolicy::SeparatePrefillPriority;
+            config.prefill_decode_interval = pdi;
+            let mut worker = build_speculative_worker(
+                WorkerId(0),
+                "test",
+                model.clone(),
+                requests.clone(),
+                config,
+                None,
+                PoolId(0),
+                "test-gpu",
+                test_cluster(),
+            );
+            for id in 0..4 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            }
+            for tick in 0..400 {
+                worker.tick(Time::from_ms(tick as f64), &mut Vec::new());
+            }
+            for id in 0..4 {
+                assert!(requests.borrow()[RequestId(id)].lifecycle.completed);
+            }
+            let steps = model.0.lock().unwrap().clone();
+            steps
+        };
+        let off = run(None);
+        let on = run(Some(PrefillDecodeInterval { interval: 2, min_bs: 1 }));
+        // Off: once the first request decodes, prefill still runs back to back.
+        assert!(off.windows(2).any(|w| w[0].0 && w[1].0 && w[0].1 == 0 && w[1].1 == 0));
+        let prefill_steps = |s: &[(bool, usize)]| s.iter().filter(|x| x.0).count();
+        assert_eq!(prefill_steps(&off), prefill_steps(&on), "same chunks either way");
+        // On: after a prefill step taken while something decodes, the next two
+        // steps are decode-only.
+        let mut decoding = false;
+        for (i, &(prefill, _)) in on.iter().enumerate() {
+            if prefill && decoding {
+                assert!(
+                    on[i + 1..].iter().take(2).all(|s| !s.0 && s.1 > 0),
+                    "steps after {i}: {:?}",
+                    &on[i..(i + 3).min(on.len())]
+                );
+            }
+            decoding = on[i].1 > 0 || decoding;
+        }
+        assert!(on.len() > off.len(), "deferral costs steps: {} vs {}", on.len(), off.len());
     }
 }

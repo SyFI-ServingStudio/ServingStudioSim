@@ -179,9 +179,19 @@ IMAGES = {
             inputs=("pyproject.toml", "uv.lock", ".python-version"),
         ),
         _engine_image("vllm", ("vllm_env",), "/usr/bin/python3"),
+        # The Ergo image (reference_engines/vllm-ergo): vllm.models.ergo exists only there.
+        _engine_image("vllm-ergo", ("vllm_ergo_env",), "/usr/bin/python3"),
         _engine_image(
             "sglang",
             ("sglang_env",),
+            "/opt/sglang/bin/python",
+            inputs=("reference_engines/complete_flashinfer_aot.py",),
+        ),
+        # The Ergo image (reference_engines/sglang-ergo): SGLang's Ergo MegaMoE
+        # (deep_gemm.mega) exists only there.
+        _engine_image(
+            "sglang-ergo",
+            ("sglang_ergo_env",),
             "/opt/sglang/bin/python",
             inputs=("reference_engines/complete_flashinfer_aot.py",),
         ),

@@ -173,7 +173,9 @@ _FP4_ARCHS = frozenset(
 #: Arch types that run an MXFP4 checkpoint's routed experts as FP8 activations x
 #: FP4 weights (``quant_method: mxfp4``, whose compute dtype is fp8); their model
 #: config must declare that scheme (:func:`_check_precision`).
-_MXFP4_FP8_COMPUTE_ARCHS = frozenset({"ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"})
+_MXFP4_FP8_COMPUTE_ARCHS = frozenset(
+    {"ergo_vllm_mxfp4_tp_attn_ep_moe_dspark", "ergo_sglang_mxfp4_tp_attn_ep_moe_dspark"}
+)
 
 #: Speculative arch types: their cost log carries per-stage request geometry.
 _SPECULATIVE_ARCHS = frozenset(
@@ -186,6 +188,7 @@ _SPECULATIVE_ARCHS = frozenset(
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
         "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
         "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
+        "ergo_sglang_mxfp4_tp_attn_ep_moe_dspark",
         "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative",
     }
 )
@@ -202,6 +205,7 @@ _DEFAULT_DRAFT_TOKENS = {
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": 7,
     "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark": 7,
     "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark": 8,
+    "ergo_sglang_mxfp4_tp_attn_ep_moe_dspark": 8,
     "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative": 3,
 }
 

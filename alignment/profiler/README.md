@@ -409,6 +409,49 @@ segments while all requests still finish and emit EngineCore TTFT/TPOT. This
 also avoids letting graph-node tracing perturb multi-rank collectives for the
 entire benchmark.
 
+To sample several phases of one long replay (ramp, steady state, drain), set
+`nsys.capture_windows` instead (exclusive with `capture_duration_seconds`):
+
+```yaml
+nsys:
+  capture_mode: cuda_profiler_api
+  capture_windows:            # seconds after measurement begins; sorted, disjoint
+    - {start_seconds: 0, duration_seconds: 20}     # ramp
+    - {start_seconds: 300, duration_seconds: 30}   # steady state
+    - {start_seconds: 900, duration_seconds: 20}   # drain
+```
+
+Nsight runs with `--capture-range-end=repeat:N` and writes one report per
+window, `nsys/<name>.<k>.nsys-rep` (k from 1). A scheduler thread calls the
+engine's start/stop-profile at each window's offsets; a window at 0 opens
+before the first request, an open window closes at replay end, and a window
+not reached by then is skipped. Start and stop block the engine (measured
+0.4–0.7 s and 1.5–1.7 s on a toy B200 process; longer with large buffers), so
+leave a few seconds between windows; a window delayed by the previous stop
+opens late. Planned and actual offsets go to the drive summary under
+`nsys_capture_windows`.
+
+After the run each window report is exported and the exports are merged into
+`nsys/<name>.sqlite`: later windows move onto window 0's timeline by the
+difference of their `TARGET_INFO_SESSION_START_TIME` stamps (the processes,
+pids and CUDA correlation ids are the same across windows, so nothing else is
+renumbered), and a `VIBESIM_CAPTURE_WINDOWS` table records each window's span.
+The per-window exports are deleted once merged; the reports stay.
+The parse then runs once, unchanged. `parsed.json` gains `capture_windows`
+(span, iteration count, first/last iteration per window) and each
+`iteration_details` entry a `capture_window` index; `profile_result.json`
+repeats the summary as `nsys_capture_windows`. Without `capture_windows`
+nothing of this runs and the outputs are as before.
+
+`--resume` of a windowed capture uses `nsys/<name>.sqlite` if it carries the
+window table, else merges `nsys/<name>.<k>.sqlite`, else exports the
+`.nsys-rep` reports with the Nsight named by `NSYS_BIN`. So a GPU host can
+capture and another host parse: copy `<log_dir>/` (at least
+`<engine>/<name>_server.log`, `<engine>/<name>_drive_summary.json`,
+`<engine>/<name>_launch.json`, `load_generator/replay.jsonl`, and either the
+merged/per-window `.sqlite` or the window `.nsys-rep` files), and make the
+config's `workload.frontend.path` and `workload.text_file` resolve there.
+
 NSYS exports the CUPTI runtime and kernel tables without lookup indexes. Before
 attribution, the parser adds persistent `vibesim_` indexes on
 `runtime(globalTid, start)` and `kernel(globalPid, correlationId, start)` to the

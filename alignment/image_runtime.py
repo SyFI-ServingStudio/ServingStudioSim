@@ -85,7 +85,9 @@ def _engine_image(name: str) -> EngineImage:
     return EngineImage(name, PurePosixPath(image.python), PurePosixPath(image.capture_python))
 
 
-ENGINE_IMAGES = {engine: _engine_image(engine) for engine in ("vllm", "sglang")}
+ENGINE_IMAGES = {
+    engine: _engine_image(engine) for engine in ("vllm", "vllm-ergo", "sglang", "sglang-ergo")
+}
 
 
 def in_image() -> bool:
@@ -216,9 +218,9 @@ def container_config(config_path: Path, log_dir: Path) -> tuple[dict[str, Any], 
 
     config_path = config_path.resolve()
     cfg = load_profile_config(config_path)
-    engine = ENGINE_IMAGES.get(cfg.engine)
+    engine = ENGINE_IMAGES.get(cfg.image_engine)
     if engine is None:
-        raise ImageRunError(f"no alignment image runs engine {cfg.engine!r}")
+        raise ImageRunError(f"no alignment image runs engine {cfg.image_engine!r}")
     if cfg.driver_compat_lib_dir:
         raise ImageRunError(
             "driver_compat_lib_dir names a host library; the image carries its own CUDA "
@@ -440,10 +442,10 @@ def run_profile_in_image(
     document, mounts, path_info = container_config(config_path, log_dir)
     if startup_timeout is not None:
         document["server"]["startup_timeout"] = float(startup_timeout)
-    tag = image or image_tag(cfg.engine)
+    tag = image or image_tag(cfg.image_engine)
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
         raise ImageRunError(
-            f"image {tag} is not on this host; build it with `just ref build-image {cfg.engine}`"
+            f"image {tag} is not on this host; build it with `just ref build-image {cfg.image_engine}`"
         )
     host_devices = path_info["host_devices"]
     uuids = gpu_uuids_for_indices([int(token) for token in host_devices])
@@ -470,7 +472,7 @@ def run_profile_in_image(
     argv = docker_argv(
         tag,
         mounts,
-        capture_python=ENGINE_IMAGES[cfg.engine].capture_python,
+        capture_python=ENGINE_IMAGES[cfg.image_engine].capture_python,
         gpu_uuids=uuids,
         cache_dir=cache_dir,
         name=name,
@@ -589,13 +591,13 @@ def run_profile_unhosted(config_path: Path, *, allow_autotune: bool = False) -> 
     from .runner import run_profile
 
     cfg = load_profile_config(config_path)
-    engine = ENGINE_IMAGES.get(cfg.engine)
+    engine = ENGINE_IMAGES.get(cfg.image_engine)
     if engine is None:
-        raise ImageRunError(f"no alignment image runs engine {cfg.engine!r}")
+        raise ImageRunError(f"no alignment image runs engine {cfg.image_engine!r}")
     manifest = _own_manifest()
     if manifest.get("image") != engine.image:
         raise ImageRunError(
-            f"a {cfg.engine} capture needs the {engine.image} image; "
+            f"a {cfg.image_engine} capture needs the {engine.image} image; "
             f"this is {manifest.get('image')}"
         )
     if allow_autotune:

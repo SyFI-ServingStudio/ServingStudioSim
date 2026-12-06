@@ -594,6 +594,9 @@ def _run_profile(args: argparse.Namespace) -> int:
         print(f"[alignment] engine reached ready and was stopped: {config.log_dir}")
         return 0
     result = run_profile(config, resume=args.resume)
+    if result.get("capture_only"):
+        print(f"[alignment] capture only: {config.log_dir} (parse later with --resume)")
+        return 0
     if result.get("profile_kind", "nsys") == "nsys":
         print(
             f"[alignment] profiling complete: {result['parsed_nsys']}\n"

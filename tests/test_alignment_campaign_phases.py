@@ -65,7 +65,12 @@ EXPECTED_KV_GB = 86.178519
 
 
 def _progress(position: int, accepted: int) -> dict:
-    return {"output_tokens_before": position, "accepted_draft_tokens": accepted}
+    # One request: a pass's per-request acceptance (speculative_acceptance_per_request) reads it.
+    return {
+        "output_tokens_before": position,
+        "accepted_draft_tokens": accepted,
+        "request_id": "independent_0",
+    }
 
 
 #: Verify rounds by output position, one metrics JSONL line per engine step:
@@ -342,6 +347,52 @@ def test_buckets_from_metrics_bins_by_output_position(tmp_path):
     buckets = calibration.buckets_from_metrics(path, 5)
     assert [{"from": lo, "p": p} for lo, _hi, p in buckets] == EXPECTED_BUCKETS
     assert [hi for _lo, hi, _p in buckets] == [128, None]
+
+
+def test_counters_from_metrics_count_drafts_that_accept_past_each_position(tmp_path):
+    lines = [
+        {"decode_request_progress": [{"accepted_draft_tokens": 0}, {"accepted_draft_tokens": 3}]},
+        {"decode_request_progress": [{"accepted_draft_tokens": 9}, {"request_id": "no count"}]},
+    ]
+    path = tmp_path / "metrics.jsonl"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    counters = calibration.counters_from_metrics(path, 4)
+    # drafts accepting 0, 3 and 9 (capped at 4): more than k for k = 0..3 -> 2, 2, 2, 1
+    assert counters == {"num_drafts": 3, "accepted_tokens_per_position": {"0": 2, "1": 2, "2": 2, "3": 1}}
+    assert calibration.acceptance_chain(counters) == [0.666667, 1.0, 1.0, 0.5]
+
+
+def test_per_request_chains_reproduce_each_requests_own_acceptance(tmp_path):
+    def step(request, accepted):
+        return {"request_id": request, "accepted_draft_tokens": accepted, "output_tokens_before": 1}
+
+    path = tmp_path / "metrics.jsonl"
+    lines = [
+        {"decode_request_progress": [step("independent_0", 5), step("independent_1", 0)]},
+        {"decode_request_progress": [step("independent_0", 1), step("independent_1", 9)]},
+        {"decode_request_progress": [step("session_7_round_000002", 2), {"request_id": "x"}]},
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    chains, rounds = calibration.per_request_chains(path, 5)
+    assert rounds == {"0": 2, "1": 2, "session_7_round_000002": 1}
+    # request 0: a in {1, 5}: P(a>=1)=1, P(a>=2..5)=1/2
+    assert chains["0"] == [1.0, 0.5, 1.0, 1.0, 1.0]
+    # request 1: a in {0, 5 (9 capped)}
+    assert chains["1"] == [0.5, 1.0, 1.0, 1.0, 1.0]
+    assert chains["session_7_round_000002"] == [1.0, 1.0, 0.0, 0.0, 0.0]
+
+
+def test_per_request_acceptance_overrides_only_the_requests_it_measured():
+    from launcher.alignment_campaign.render import acceptance_chain
+
+    case = SimpleNamespace(
+        speculative_acceptance=SimpleNamespace(value=[0.5, 0.5]),
+        speculative_acceptance_by_output_position=None,
+        speculative_acceptance_per_request=SimpleNamespace(value={"3": [0.9, 0.1]}),
+    )
+    assert acceptance_chain(case, 100, "3") == [0.9, 0.1]
+    assert acceptance_chain(case, 100, "4") == [0.5, 0.5]
+    assert acceptance_chain(case, 100) == [0.5, 0.5]
 
 
 def test_by_position_from_capture_needs_the_chain(tmp_path):

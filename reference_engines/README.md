@@ -14,12 +14,43 @@ kept as an official base plus our patches. One directory per engine:
 | Engine | Upstream base | Official image |
 | --- | --- | --- |
 | `vllm` | main `c5db9bd` (2026-11-19) | `public.ecr.aws/q9t5s3a7/vllm-ci-postmerge-repo:c5db9bd…` (vLLM's post-merge CI image); arm64: `…:c5db9bd…-arm64` |
+| `vllm-ergo` | main `bafe5cc` + the image's source (patch 0001, private `7fd7b0f`) | `vllm/vllm-openai:amazon-fmr-ergo` |
 | `sglang` | main `9d547e19` (2026-11-08) | `lmsysorg/sglang:nightly-dev-cu13-20261108-9d547e19` |
+| `sglang-ergo` | `f27c133c` (2026-12-01, Amazon Ergo day-0) | `lmsysorg/sglang:ergo` (amd64 only) |
 | `deepinfer` | main `a679bb8` | none; built from source on `nvidia/cuda:13.3.1-devel-ubuntu24.04` |
 
 vLLM's CI publishes an arm64 image of `c5db9bd` under the `-arm64` tag
 (BASE.yaml: `platforms.linux/arm64` has its own `image`). SGLang's tag is a
 multi-platform index; BASE.yaml pins both platforms' manifests. The vLLM arm64 image is run on GB200; the SGLang arm64 image is build-verified only.
+
+`vllm-ergo` is likewise a second vLLM engine: Amazon Ergo's vLLM support
+(`vllm.models.ergo`) is in Inferact's private build only. BASE.yaml names the
+nearest public main commit; patch 0001 (`image:`) is the image's own `vllm/`
+source over it and is checked by reverse-apply, not applied; 0002 is the
+alignment patch line on that source. The Ergo packs select it with
+`reference_engine: vllm-ergo`.
+
+`sglang-ergo` is a second SGLang engine, not a new `sglang` base: Ergo's
+SGLang support (and its MegaMoE path, `sglang_ergo_env`) exists only in the Ergo
+image, while every other SGLang pack and kernel fill runs `sglang`'s nightly
+`9d547e19` with patches 0001-0008. Its one patch is the alignment
+instrumentation ported to `f27c133c` (the v3 patch the Ergo B300 captures ran).
+A pack selects its image with `reference_engine: sglang-ergo` on the variant;
+`engine` stays `sglang`, so launch and log parsing are unchanged. Its Dockerfile
+mirrors `sglang/Dockerfile`; on 2026-12-04 it built on cayenne
+(the patch applies, the
+`sglang_ergo_env` selfcheck loads its runner). The 2026-12-02 captures ran the
+base image with the same patch applied in place. The image's own checkout is a
+private build (64f2f82a2c plus uncommitted edits); BASE.yaml names the public
+Ergo day-0 commit, whose tree is closer to it, as for vLLM's Ergo base.
+
+Serving Ergo on it: SGLang keeps the 48 sliding-window layers' KV in its own
+pool sized by `--swa-full-tokens-ratio`. The cookbook's 0.03-0.05 is too small
+under multi-turn, long-session load: idle sessions lose their windows, the
+prefix hit rate drops and TTFT grows (B300 AgentX c64, 2026-12-03: ratio 0.2
+instead of 0.05 took fresh/ideal prefill from 1.38 to 1.18 and mean TTFT from
+7.2 s to 4.6 s). Use 0.2. The simulator does not model that pool: it predicts
+the result with the pool large enough.
 
 DeepInfer publishes no image (its README builds from source with
 `scripts/build.sh`), so its BASE.yaml pins the CUDA devel image its Dockerfile

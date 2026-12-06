@@ -354,7 +354,12 @@ def _parse_spec_decode_metrics(text: str) -> dict:
             else:
                 name = names[sample.name]
                 totals[name] = totals.get(name, 0) + int(value)
-    if set(totals) != set(names.values()) or not positions:
+    if set(totals) != set(names.values()):
+        raise ValueError("missing required spec-decode Prometheus counters")
+    # The Rust frontend (vllm-rs) registers the labelled per-position counter lazily:
+    # before the first speculative step it exports the family with no samples, where
+    # the Python frontend exports zeros. Before any draft that is an all-zero row.
+    if not positions and totals["num_drafts"] != 0:
         raise ValueError("missing required spec-decode Prometheus counters")
     return {**totals, "accepted_per_position": positions}
 

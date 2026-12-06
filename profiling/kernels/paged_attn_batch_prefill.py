@@ -128,4 +128,26 @@ register(
     )
 )
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_trtllm_gen",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_paged_attn_batch_prefill",
+        ),
+        table_name=KIND,
+        args_schema=PagedAttnBatchPrefillArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=_SUPPORT,
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's trtllm_batch_context_with_kv_cache in SGLang's environment, the kernel SGLang's trtllm_mha backend runs for extend (prefill) rows."
+            ),
+        ),
+    )
+)
+
 __all__ = ["KIND", "PagedAttnBatchPrefillArgs"]

@@ -3270,7 +3270,8 @@ pub fn build_iter_model(
         | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
         | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
+        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+        | IterArchSel::ErgoSglangMxfp4TpAttnEpMoeDspark { .. } => {
             bail!("timing-predict: use arch.speculative_iter for a speculative model")
         }
     })
@@ -3476,6 +3477,10 @@ pub fn build_speculative_iter_model(
             Box::new(kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
                 selector, gpu, name, bridge,
             )?),
+            *draft_tokens,
+        )),
+        IterArchSel::ErgoSglangMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => Ok((
+            Box::new(ergo_sglang_mxfp4_tp_attn_ep_moe_dspark(selector, gpu, name, bridge)?),
             *draft_tokens,
         )),
         IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => Ok((
@@ -3765,7 +3770,8 @@ fn build_arch(
                     | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
                     | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
                     | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-                    | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
+                    | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+                    | IterArchSel::ErgoSglangMxfp4TpAttnEpMoeDspark { .. } => {
                         let (model, draft_tokens) = build_speculative_iter_model(
                             selector,
                             gpu,
@@ -5244,6 +5250,71 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
     ergo::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
         "building Ergo MXFP4 TP-attention/EP-MegaMoE + DSpark (often a missing profile.db row)",
     )
+}
+
+/// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under SGLang (MegaMoE, TP all-reduce,
+/// FP8 KV) with the DSpark proposer (`arch::ergo_sglang_mxfp4_tp_attn_ep_moe_dspark`).
+pub fn ergo_sglang_mxfp4_tp_attn_ep_moe_dspark(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::ergo_sglang_mxfp4_tp_attn_ep_moe_dspark::ErgoSglangModel> {
+    use crate::arch::ergo_sglang_mxfp4_tp_attn_ep_moe_dspark as sg;
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
+    let IterArchSel::ErgoSglangMxfp4TpAttnEpMoeDspark {
+        model: model_spec,
+        draft_config,
+        tp_size,
+        max_model_len,
+        chunked_prefill_size,
+        draft_tokens,
+        mega_moe_tokens_per_rank,
+        cuda_graph_bs,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not ergo_sglang_mxfp4_tp_attn_ep_moe_dspark");
+    };
+    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
+        bail!("Ergo rejects num_layers/sim_num_layers overrides: the hybrid schedule is fixed");
+    }
+    let model = ergo::ErgoModelCfg::from_json(Path::new(&model_spec.model_config))?;
+    let mut draft = ergo::ErgoDsparkCfg::from_json(Path::new(
+        draft_config
+            .as_deref()
+            .unwrap_or("model/config/ergo_dspark.json"),
+    ))?;
+    // SGLang `--speculative-dspark-block-size` drafts a shorter block than the
+    // checkpoint's: the draft block is `draft_tokens`.
+    draft.block_size = *draft_tokens;
+    let routed_layers = model.num_moe_layers();
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.num_experts_per_tok,
+        ep_size: *tp_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: routed_layers,
+    };
+    let demand = source.demand(0..routed_layers as usize, draft_tokens + 1)?;
+    let parallel = sg::ErgoSglangParallel {
+        tp_size: *tp_size,
+        gpu_name: gpu.to_string(),
+        max_model_len: *max_model_len,
+        chunked_prefill_size: *chunked_prefill_size,
+        draft_tokens: *draft_tokens,
+        mega_moe_tokens_per_rank: *mega_moe_tokens_per_rank,
+        cuda_graph_bs: cuda_graph_bs.clone(),
+        backends: Default::default(),
+    };
+    sg::build(name.to_string(), &model, &draft, parallel, &demand, bridge)
+        .context("building Ergo MXFP4 SGLang TP/MegaMoE + DSpark (often a missing profile.db row)")
 }
 
 /// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under vLLM WITHOUT speculative

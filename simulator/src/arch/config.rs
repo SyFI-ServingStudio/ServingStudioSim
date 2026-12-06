@@ -2090,6 +2090,56 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
+    /// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under SGLang (`--tp 8 --ep 8
+    /// --moe-a2a-backend megamoe --moe-runner-backend deep_gemm
+    /// --attention-backend trtllm_mha --kv-cache-dtype fp8_e4m3`,
+    /// `SGLANG_ERGO_MEGAMOE_IMPL=deepgemm`) verifying the DSpark block proposer
+    /// (`arch::ergo_sglang_mxfp4_tp_attn_ep_moe_dspark`): attention TP over every
+    /// token with TP all-reduces, FP8 KV on every layer, TP shared expert,
+    /// MegaMoE EP = TP on each rank's `ceil(T / tp)` slice with `broadcast_y`.
+    ErgoSglangMxfp4TpAttnEpMoeDspark {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// The DSpark checkpoint config (default `model/config/ergo_dspark.json`).
+        #[serde(default, alias = "draft_model_config")]
+        #[param(cache_key)]
+        draft_config: Option<String>,
+        #[serde(default = "default_ergo_tp_size")]
+        #[param(default = 8, cache_key)]
+        tp_size: u16,
+        #[serde(default = "default_ergo_max_model_len")]
+        #[param(default = 131072, cache_key)]
+        max_model_len: u32,
+        /// `--chunked-prefill-size` (largest prefill rows of one step).
+        #[serde(default = "default_ergo_sglang_chunked_prefill_size")]
+        #[param(default = 16384, cache_key)]
+        chunked_prefill_size: u32,
+        /// Drafted tokens per verify = SGLang `--speculative-dspark-block-size`
+        /// (the draft block; the checkpoint's own block is the default 8).
+        #[serde(default = "default_ergo_draft_tokens")]
+        #[param(default = 8, cache_key)]
+        draft_tokens: u32,
+        /// `SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`: rows per MegaMoE launch per rank.
+        #[serde(default = "default_ergo_sglang_mega_moe_tokens_per_rank")]
+        #[param(default = 1920, cache_key)]
+        mega_moe_tokens_per_rank: u32,
+        /// Decode CUDA-graph batch sizes (`--cuda-graph-bs`); a decode step pads
+        /// its request count to the next one. Empty: no padding.
+        #[serde(default)]
+        cuda_graph_bs: Vec<u32>,
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        #[serde(default)]
+        #[param(cache_key)]
+        token_corpus_file: Option<String>,
+    },
     /// Kimi-K3.1-Pro NVFP4 (`KimiK31ForConditionalGeneration`) under the
     /// vLLM Kimi-K3 fork verifying the DSpark proposer's drafts
     /// (`arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark`): TP attention and
@@ -2237,7 +2287,8 @@ impl IterArchSel {
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
             | Self::ErgoVllmMxfp4Pp { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. } => model,
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
+            | Self::ErgoSglangMxfp4TpAttnEpMoeDspark { model, .. } => model,
         }
     }
 
@@ -2268,7 +2319,8 @@ impl IterArchSel {
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
+            | Self::ErgoSglangMxfp4TpAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,
@@ -2973,6 +3025,14 @@ fn default_ergo_max_batch_tokens() -> u32 {
 
 const fn default_ergo_draft_tokens() -> u32 {
     8
+}
+
+const fn default_ergo_sglang_chunked_prefill_size() -> u32 {
+    16384
+}
+
+const fn default_ergo_sglang_mega_moe_tokens_per_rank() -> u32 {
+    crate::arch::ergo_sglang_mxfp4_tp_attn_ep_moe_dspark::DEFAULT_MEGA_MOE_TOKENS_PER_RANK
 }
 
 const fn default_ergo_fused_ag_min_rows() -> u32 {

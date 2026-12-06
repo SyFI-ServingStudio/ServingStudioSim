@@ -3,6 +3,9 @@
 # with deep_gemm_mega_moe (presets/alignment/ergo_mxfp4_b200_tp8_ep8). The MoE
 # rows are measured for this capture's routes on this deployment. max_model_len
 # 131072 is the capture's --max-model-len.
+# The B300 NVL8 TP8/EP8 deployment is only an alignment pack
+# (presets/alignment/ergo_mxfp4_b300_tp8_ep8): a checkpoint has one public
+# preset per arch type, on one GPU.
 checkpoint: Amazon-FMR/Ergo
 gpu: NVIDIA B200
 arch:

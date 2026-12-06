@@ -163,6 +163,12 @@ class NsysConfig:
     # Long graph-node captures can perturb or deadlock multi-rank collectives;
     # request TTFT/TPOT logging remains active after capture stops.
     capture_duration_seconds: float | None = None
+    # Several bounded windows of one replay instead of one window from its
+    # start: ``[{start_seconds: S, duration_seconds: D}, ...]``, seconds after
+    # measurement begins, sorted and non-overlapping. Nsight writes one report
+    # per window (``--capture-range-end=repeat:N``); the runner exports and merges
+    # them into one SQLite before parsing. Excludes ``capture_duration_seconds``.
+    capture_windows: list[dict] | None = None
     sample: str = "none"
     cpuctxsw: str = "none"
     cuda_graph_trace: str = "node"
@@ -185,6 +191,15 @@ class NsysConfig:
                 )
             if self.capture_duration_seconds <= 0:
                 raise ValueError("nsys.capture_duration_seconds must be positive")
+        if self.capture_windows is not None:
+            if self.capture_mode != "cuda_profiler_api":
+                raise ValueError("nsys.capture_windows requires capture_mode=cuda_profiler_api")
+            if self.capture_duration_seconds is not None:
+                raise ValueError(
+                    "nsys.capture_windows and nsys.capture_duration_seconds are exclusive; "
+                    "a single window is capture_windows: [{start_seconds: 0, duration_seconds: D}]"
+                )
+            self.capture_window_spans()
         if self.cuda_flush_interval_ms is not None and self.cuda_flush_interval_ms <= 0:
             raise ValueError("nsys.cuda_flush_interval_ms must be positive")
         if (
@@ -196,6 +211,38 @@ class NsysConfig:
                 "nsys.analyze_iteration_start must not exceed analyze_iteration_end; "
                 "omit both to analyze the whole capture"
             )
+
+    def capture_window_spans(self) -> list[tuple[float, float]] | None:
+        """``capture_windows`` as checked ``(start_seconds, duration_seconds)`` pairs."""
+        if self.capture_windows is None:
+            return None
+        if not isinstance(self.capture_windows, list | tuple) or not self.capture_windows:
+            raise ValueError("nsys.capture_windows must be a non-empty list")
+        spans: list[tuple[float, float]] = []
+        for index, window in enumerate(self.capture_windows):
+            where = f"nsys.capture_windows[{index}]"
+            if not isinstance(window, dict) or set(window) != {"start_seconds", "duration_seconds"}:
+                raise ValueError(
+                    f"{where} must be a mapping of exactly start_seconds and duration_seconds"
+                )
+            values = []
+            for key in ("start_seconds", "duration_seconds"):
+                value = window[key]
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    raise ValueError(f"{where}.{key} must be a number, got {value!r}")
+                values.append(float(value))
+            start, duration = values
+            if start < 0:
+                raise ValueError(f"{where}.start_seconds must not be negative")
+            if duration <= 0:
+                raise ValueError(f"{where}.duration_seconds must be positive")
+            if spans and start < spans[-1][0] + spans[-1][1]:
+                raise ValueError(
+                    f"{where} starts at {start} s, before the previous window ends at "
+                    f"{spans[-1][0] + spans[-1][1]} s; windows must be sorted and non-overlapping"
+                )
+            spans.append((start, duration))
+        return spans
 
 
 #: Every `profile_kind` a profile config may name.
@@ -317,6 +364,11 @@ class ProfileConfig:
     # emit the identical alignment records, so this selects the launch driver
     # and the log dialect, not the analysis that follows.
     engine: str = "vllm"
+    # The reference_engines/ variant whose image runs the capture, when it is
+    # not the engine's own (e.g. ``sglang-ergo``: SGLang on the Ergo image).
+    # Empty means ``engine``. It selects the image only; ``engine`` still picks
+    # the launch driver and log dialect.
+    reference_engine: str = ""
     fork_python: str = ""  # abs path to the instrumented-fork venv python
     # Directory holding a forward-compatible `libcuda.so.1` (an unpacked
     # `cuda-compat-<major>-<minor>` package), prepended to the child's library
@@ -337,6 +389,12 @@ class ProfileConfig:
 
     # --- workload: req-frontend consumes the same source trace as the simulator ---
     workload: LoadGeneratorConfig = None  # type: ignore[assignment]
+
+    @property
+    def image_engine(self) -> str:
+        """The reference engine whose image runs this capture."""
+
+        return self.reference_engine or self.engine
 
     @property
     def replica_ranks(self) -> int:

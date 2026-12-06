@@ -197,3 +197,37 @@ register(
         ),
     )
 )
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_deepgemm",
+        # sglang/srt/layers/moe/ergo_mega_moe.py: SGLANG_ERGO_MEGAMOE_IMPL=deepgemm,
+        # gather_output buffer + broadcast_y (attention TP holds every token).
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.mega_moe_relu2_postnorm_sglang",
+            function_name="profile_mega_moe_relu2_postnorm_sglang_batch",
+        ),
+        table_name=KIND,
+        args_schema=MegaMoeRelu2PostnormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_ergo_env",
+        gpu_count_fn=lambda spec: int(spec["ep_size"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "SGLang's DeepGEMM MegaMoE for Ergo: fp8_fp4_mega_moe with relu2, "
+                "post_expert_norm and broadcast_y=True on a gather_output SymmBuffer "
+                "(each rank routes its ceil(T/tp) slice and receives every rank's rows); "
+                "no fused shared expert."
+            ),
+            url="https://github.com/sgl-project/sglang",
+        ),
+    )
+)

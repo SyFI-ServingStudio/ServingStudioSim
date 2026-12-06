@@ -19,6 +19,7 @@ copy of; configs are built as dicts and dumped, so a malformed nesting is a
 | `server.gpu_memory_utilization`      | case (it decides KV capacity)           |
 | `server.extra_args`                  | variant + `--max-model-len` from case   |
 | `--speculative-config` `model`       | host `checkpoints[variant.draft_checkpoint]` |
+| SGLang `--speculative-draft-model-path` | the same, appended                    |
 | `arch.max_model_len`                 | case                                    |
 | `worker.attn_gpu_memory_gb`          | case (calibrated; a `from_capture` one  |
 |                                      | is read from the case's workload pass,  |
@@ -150,8 +151,11 @@ def config_stem(variant: Variant, phase: str) -> str:
 
 # ── traces ───────────────────────────────────────────────────────────────────
 
-def acceptance_chain(case: Case, output_len: int) -> list[float]:
+def acceptance_chain(case: Case, output_len: int, request_id: str | None = None) -> list[float]:
     """The conditional acceptance chain one request of `output_len` tokens gets.
+
+    With `speculative_acceptance_per_request`, a request the capture decoded
+    gets its own measured chain; every other request falls through to below.
 
     Without output-position buckets every request gets the case chain. With
     them, bucket b covers decode positions [from_b, from_b+1) of the request's
@@ -161,6 +165,9 @@ def acceptance_chain(case: Case, output_len: int) -> list[float]:
     P(a >= k + 1) / P(a >= k) under q.
     """
     assert case.speculative_acceptance is not None
+    per_request = getattr(case, "speculative_acceptance_per_request", None)
+    if per_request is not None and request_id is not None and request_id in per_request.value:
+        return list(per_request.value[request_id])
     if case.speculative_acceptance_by_output_position is None:
         return list(case.speculative_acceptance.value)
     buckets = case.speculative_acceptance_by_output_position.value
@@ -185,14 +192,17 @@ def acceptance_chain(case: Case, output_len: int) -> list[float]:
 
 
 def trace_text(
-    case: Case, spec: TraceSpec, *, speculative_acceptance: Callable[[int], list[float]] | None = None
+    case: Case,
+    spec: TraceSpec,
+    *,
+    speculative_acceptance: Callable[[int, str], list[float]] | None = None,
 ) -> str:
     """Regenerate one trace from its shapes.
 
     Request ids carry the case slug so two cases replayed into one server are
     never confused, and arrival times are a deterministic 1 req/s baseline that
     `saturated` discards and `trace-timed` rescales by `rate`.
-    `speculative_acceptance` maps a request's output length to its chain.
+    `speculative_acceptance` maps a request's output length and id to its chain.
     A tracked trace (`spec.path`) is returned byte for byte, ids and recorded
     arrival times included; only the `accept_rate` column is ever added.
     """
@@ -214,7 +224,9 @@ def trace_text(
             )
         row = [f"{prefix}-{index:04d}", input_len, output_len, float(index * 1000)]
         if speculative_acceptance is not None:
-            row.append(json.dumps(speculative_acceptance(output_len), separators=(",", ":")))
+            row.append(
+                json.dumps(speculative_acceptance(output_len, row[0]), separators=(",", ":"))
+            )
         writer.writerow(row)
     return buffer.getvalue()
 
@@ -223,7 +235,7 @@ TRACE_COLUMNS = ["id", "input_len", "output_len", "arrival_time"]
 
 
 def _tracked_trace_text(
-    case: Case, spec: TraceSpec, speculative_acceptance: Callable[[int], list[float]] | None
+    case: Case, spec: TraceSpec, speculative_acceptance: Callable[[int, str], list[float]] | None
 ) -> str:
     text = spec.source.read_text(encoding="utf-8")
     rows = list(csv.reader(io.StringIO(text)))
@@ -244,7 +256,7 @@ def _tracked_trace_text(
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(TRACE_COLUMNS + ["accept_rate"])
     for row in rows[1:]:
-        chain = speculative_acceptance(int(row[2]))
+        chain = speculative_acceptance(int(row[2]), row[0])
         writer.writerow(row + [json.dumps(chain, separators=(",", ":"))])
     return buffer.getvalue()
 
@@ -252,10 +264,12 @@ def _tracked_trace_text(
 # ── config bodies ────────────────────────────────────────────────────────────
 
 SPECULATIVE_CONFIG_FLAG = "--speculative-config"
+SGLANG_DRAFT_MODEL_FLAG = "--speculative-draft-model-path"
 
 
 def _with_draft_checkpoint(variant: Variant, host: HostProfile, args: list[str]) -> list[str]:
-    """Point the variant's `--speculative-config` at its proposer checkpoint.
+    """Point the variant's `--speculative-config` (SGLang: `--speculative-draft-model-path`)
+    at its proposer checkpoint.
 
     The pack names the proposer by host checkpoint key, never by path, and the
     config it writes must leave `model` to this function -- a path there would
@@ -264,6 +278,19 @@ def _with_draft_checkpoint(variant: Variant, host: HostProfile, args: list[str])
     if variant.draft_checkpoint is None:
         return args
     where = f"variants.{variant.name}"
+    if variant.engine == "sglang":
+        # SGLang names the proposer with its own flag, which rendering appends.
+        if any(
+            argument.partition("=")[0].replace("_", "-") == SGLANG_DRAFT_MODEL_FLAG
+            for argument in args
+        ):
+            raise PackError(
+                f"{where}.server.extra_args must not set {SGLANG_DRAFT_MODEL_FLAG} when "
+                f"draft_checkpoint is set; rendering supplies the path"
+            )
+        # Before the context limit, which stays the last pair (`check`).
+        draft = [SGLANG_DRAFT_MODEL_FLAG, host.checkpoint_path(variant.draft_checkpoint)]
+        return [*args[:-2], *draft, *args[-2:]]
     positions = [
         index
         for index, argument in enumerate(args)
@@ -391,6 +418,8 @@ def profile_document(
         "profile_kind": profile_pass.kind,
         "engine": variant.engine,
     }
+    if variant.reference_engine:
+        document["reference_engine"] = variant.reference_engine
     if host.fork_python:
         document["fork_python"] = _absolute(host.fork_python, repo_root)
     if variant.python_runtime is not None:
@@ -488,6 +517,13 @@ def simulation_document(
                 and any(
                     len(bucket["p"]) != depth + 1
                     for bucket in case.speculative_acceptance_by_output_position.value
+                )
+            )
+            or (
+                case.speculative_acceptance_per_request is not None
+                and any(
+                    len(chain) != depth
+                    for chain in case.speculative_acceptance_per_request.value.values()
                 )
             )
         ):
@@ -638,7 +674,9 @@ def case_traces(pack: Pack, case: Case) -> dict[str, str]:
         traces[SPECULATIVE_TRACE_NAME] = trace_text(
             case,
             case.workload_trace,
-            speculative_acceptance=lambda output_len: acceptance_chain(case, output_len),
+            speculative_acceptance=lambda output_len, request_id: acceptance_chain(
+                case, output_len, request_id
+            ),
         )
     if case.kernel_trace is not None:
         traces[KERNEL_TRACE_NAME] = trace_text(case, case.kernel_trace)

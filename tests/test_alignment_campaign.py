@@ -87,6 +87,36 @@ CAPTURED_SPEC_METRICS = {
             "7": 9045,
         },
     },
+    # SGLang records no counters; these are counters_from_metrics of its workload pass.
+    "ergo_mxfp4_b300_sglang_tp8_ep8": {
+        "num_drafts": 28989,
+        "accepted_tokens_per_position": {
+            "0": 21937,
+            "1": 17277,
+            "2": 14476,
+            "3": 12631,
+            "4": 11382,
+            "5": 10302,
+            "6": 9653,
+            "7": 9133,
+        },
+    },
+    "ergo_mxfp4_b300_tp8_ep8": {
+        "schema_version": 1,
+        "num_drafts": 29027,
+        "draft_tokens": 232216,
+        "accepted_tokens": 106345,
+        "accepted_tokens_per_position": {
+            "0": 21778,
+            "1": 17129,
+            "2": 14175,
+            "3": 12399,
+            "4": 11244,
+            "5": 10404,
+            "6": 9863,
+            "7": 9353,
+        },
+    },
     "kimi_k31_pro_nvfp4_b200x2_tp8dp2_ep16": {
         "schema_version": 1,
         "num_drafts": 30990,
@@ -450,6 +480,32 @@ def test_render_rejects_a_variant_that_sets_a_per_case_field(resolved_pack, tmp_
         case_documents(patched, case, host, tmp_path, REPO_ROOT)
 
 
+def test_render_names_a_reference_engine_variant_only_when_the_variant_does(
+    resolved_pack, tmp_path
+):
+    import dataclasses
+
+    from launcher.alignment_campaign.render import case_documents
+
+    pack = resolved_pack
+    case = pack.cases[0]
+    variant = pack.variant_of(case)
+    host = check_module.host_for(pack, None)
+    unset = dataclasses.replace(variant, reference_engine="")
+    plain = case_documents(
+        dataclasses.replace(pack, variants={**pack.variants, variant.name: unset}),
+        case, host, tmp_path / "plain", REPO_ROOT,
+    )
+    assert all("reference_engine" not in doc for doc in plain.values())
+    ergo = dataclasses.replace(variant, reference_engine=f"{variant.engine}-ergo")
+    patched = dataclasses.replace(pack, variants={**pack.variants, variant.name: ergo})
+    documents = case_documents(patched, case, host, tmp_path / "ergo", REPO_ROOT)
+    profiles = [doc for doc in documents.values() if "profile_kind" in doc]
+    assert profiles
+    assert all(doc["reference_engine"] == f"{variant.engine}-ergo" for doc in profiles)
+    assert all(doc["engine"] == variant.engine for doc in profiles)
+
+
 def _simulated_worker(pack, case, tmp_path):
     from launcher.alignment_campaign.render import case_documents
 
@@ -740,8 +796,10 @@ def test_acceptance_by_output_position_rejects_malformed_buckets(buckets, messag
 def _with_speculative_args(pack, extra_args, draft_checkpoint="dflash2_draft"):
     case = pack.cases[0]
     original = pack.variant_of(case)
+    # vLLM's spelling: SGLang names the proposer with its own flag (below).
     variant = dataclasses.replace(
         original,
+        engine="vllm",
         server={**original.server, "extra_args": extra_args},
         draft_checkpoint=draft_checkpoint,
     )
@@ -779,6 +837,34 @@ def test_a_draft_checkpoint_rejects_a_config_it_cannot_own(pack, tmp_path, extra
     patched, case, _ = _with_speculative_args(pack, extra_args)
     with pytest.raises(PackError, match=message):
         case_documents(patched, case, check_module.host_for(patched, None), tmp_path, REPO_ROOT)
+
+
+def test_an_sglang_draft_checkpoint_is_appended_before_the_context_limit(pack, tmp_path):
+    case = pack.cases[0]
+    original = pack.variant_of(case)
+    variant = dataclasses.replace(
+        original,
+        engine="sglang",
+        server={**original.server, "extra_args": ["--speculative-algorithm", "DSPARK"]},
+        draft_checkpoint="dflash2_draft",
+    )
+    patched = dataclasses.replace(pack, variants={**pack.variants, variant.name: variant})
+    host = check_module.host_for(patched, None)
+    documents = case_documents(patched, case, host, tmp_path, REPO_ROOT)
+    args = documents[f"{variant.profile_passes[0].name}.yaml"]["server"]["extra_args"]
+    assert args == [
+        "--speculative-algorithm", "DSPARK",
+        "--speculative-draft-model-path", host.checkpoint_path("dflash2_draft"),
+        "--context-length", str(case.max_model_len),
+    ]
+    owned = dataclasses.replace(
+        variant, server={**variant.server, "extra_args": ["--speculative-draft-model-path", "/x"]}
+    )
+    with pytest.raises(PackError, match="rendering supplies the path"):
+        case_documents(
+            dataclasses.replace(pack, variants={**pack.variants, variant.name: owned}),
+            case, host, tmp_path / "owned", REPO_ROOT,
+        )
 
 
 # ── readiness and planning (pure; no subprocess) ─────────────────────────────

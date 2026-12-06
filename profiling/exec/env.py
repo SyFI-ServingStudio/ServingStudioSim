@@ -124,11 +124,17 @@ _VLLM_FORK_CHECKOUT = Path(
     os.environ.get("VIBESIM_VLLM_FORK_ROOT", _PROJECT_ROOT / "reference_engines" / "vllm" / "src")
 )
 _VLLM_FORK_PYTHON = _VLLM_FORK_CHECKOUT / ".venv" / "bin" / "python"
+# The Ergo variant (reference_engines/vllm-ergo), materialized the same way.
+_VLLM_ERGO_CHECKOUT = _PROJECT_ROOT / "reference_engines" / "vllm-ergo" / "src"
+_VLLM_ERGO_PYTHON = _VLLM_ERGO_CHECKOUT / ".venv" / "bin" / "python"
 _VLLM_FORK_TORCH_LIB = (
     _VLLM_FORK_CHECKOUT / ".venv" / "lib" / "python3.12" / "site-packages" / "torch" / "lib"
 )
 _SGLANG_PYTHON_ROOT = _SGLANG_CHECKOUT / "python"
 _SGLANG_PYTHON = _SGLANG_PYTHON_ROOT / ".venv-sglang" / "bin" / "python"
+# The Ergo variant (reference_engines/sglang-ergo), materialized the same way.
+_SGLANG_ERGO_PYTHON_ROOT = _PROJECT_ROOT / "reference_engines" / "sglang-ergo" / "src" / "python"
+_SGLANG_ERGO_PYTHON = _SGLANG_ERGO_PYTHON_ROOT / ".venv-sglang" / "bin" / "python"
 
 
 def _profile_env_python(name: str) -> Path:
@@ -173,6 +179,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _SGLANG_PYTHON,
         additional_python_paths=(_SGLANG_PYTHON_ROOT,),
     ),
+    # The SGLang of Amazon Ergo's image (reference_engines/sglang-ergo): only
+    # it has Ergo's MegaMoE path (sglang/srt/layers/moe/ergo_mega_moe.py with
+    # deep_gemm.mega). In its image the interpreter is the image's own.
+    "sglang_ergo_env": ProfileEnv(
+        "sglang_ergo_env",
+        _SGLANG_ERGO_PYTHON,
+        additional_python_paths=(_SGLANG_ERGO_PYTHON_ROOT,),
+    ),
     # Dao-AILab causal-conv1d's prebuilt wheel, installed with `--no-deps
     # --target` into one directory and imported on the project interpreter.
     # The wheel is built against the project's Torch (2.10, cu12, cxx11 ABI),
@@ -196,6 +210,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _VLLM_FORK_PYTHON,
         additional_python_paths=(_VLLM_FORK_CHECKOUT,),
         additional_library_paths=(_VLLM_FORK_TORCH_LIB,),
+        isolated_site_packages=True,
+    ),
+    # The vLLM of Amazon Ergo's image (reference_engines/vllm-ergo): only it has
+    # `vllm.models.ergo`. In its image the interpreter is the image's own.
+    "vllm_ergo_env": ProfileEnv(
+        "vllm_ergo_env",
+        _VLLM_ERGO_PYTHON,
+        additional_python_paths=(_VLLM_ERGO_CHECKOUT,),
         isolated_site_packages=True,
     ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the

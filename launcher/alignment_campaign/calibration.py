@@ -45,6 +45,7 @@ from typing import Any
 from .pack import (
     ACCEPTANCE_RULE,
     BY_POSITION_RULE,
+    PER_REQUEST_RULE,
     KV_POOL_RULE,
     Calibrated,
     Case,
@@ -86,6 +87,32 @@ def acceptance_chain(metrics: dict[str, Any]) -> list[float]:
     for previous, current in zip(counts, counts[1:]):
         chain.append(current / previous if previous else 0.0)
     return [round(value, 6) for value in chain]
+
+
+def counters_from_metrics(path: Path, K: int) -> dict[str, Any]:
+    """vLLM-style spec-decode counters from one metrics JSONL's verify rounds.
+
+    Every `decode_request_progress` row with `accepted_draft_tokens` is one
+    draft; position `k` counts the drafts that accepted more than `k` tokens
+    (accepted counts above `K` count as `K`), as vLLM's
+    `accepted_tokens_per_position` does.
+    """
+    drafts = 0
+    accepted = [0] * K
+    for line in open(path):
+        for p in json.loads(line).get("decode_request_progress") or ():
+            a = p.get("accepted_draft_tokens")
+            if a is None:
+                continue
+            drafts += 1
+            for position in range(min(int(a), K)):
+                accepted[position] += 1
+    if not drafts:
+        raise CalibrationError(f"{path.name} has no decode_request_progress rows with accepted_draft_tokens")
+    return {
+        "num_drafts": drafts,
+        "accepted_tokens_per_position": {str(k): n for k, n in enumerate(accepted)},
+    }
 
 
 #: Lower bounds of the `output_tokens_before` buckets, and the fewest verify
@@ -205,6 +232,41 @@ def _artifact(directory: Path, result: dict[str, Any], key: str) -> Path:
     return candidate
 
 
+def trace_request_id(capture_request_id: str) -> str:
+    """The trace row id a capture's request id replays: req-frontend prefixes an
+    independent trace's ids with `independent_`; session round ids are kept."""
+    prefix = "independent_"
+    return capture_request_id[len(prefix):] if capture_request_id.startswith(prefix) else capture_request_id
+
+
+def chain_from_counts(counts: Counter, K: int) -> list[float]:
+    """Conditional chain P(a >= k+1) / P(a >= k) of a 0..K accepted-draft histogram."""
+    total = sum(counts.values())
+    tail = [sum(counts[a] for a in range(k, K + 1)) / total for k in range(K + 2)]
+    return [round(tail[k + 1] / tail[k], 6) if tail[k] > 0 else 0.0 for k in range(K)]
+
+
+def per_request_chains(path: Path, K: int) -> tuple[dict[str, list[float]], dict[str, int]]:
+    """Each request's own acceptance, from one metrics JSONL.
+
+    Every `decode_request_progress` row with `accepted_draft_tokens` is one of
+    the request's verify rounds (accepted counts above `K` count as `K`). The
+    chain reproduces the request's per-round distribution of accepted drafts;
+    the second map is its round count.
+    """
+    counts: dict[str, Counter] = {}
+    for line in open(path):
+        for p in json.loads(line)["decode_request_progress"]:
+            request, accepted = p.get("request_id"), p.get("accepted_draft_tokens")
+            if request is None or accepted is None:
+                continue
+            counts.setdefault(trace_request_id(request), Counter())[min(accepted, K)] += 1
+    return (
+        {request: chain_from_counts(c, K) for request, c in counts.items()},
+        {request: sum(c.values()) for request, c in counts.items()},
+    )
+
+
 def resolve(pack: Pack, case: Case, case_dir: Path) -> dict[str, dict[str, Any]]:
     """Every `from_capture` field of `case`, read from its workload pass.
 
@@ -230,8 +292,20 @@ def resolve(pack: Pack, case: Case, case_dir: Path) -> dict[str, dict[str, Any]]
 
     resolved: dict[str, dict[str, Any]] = {}
     if "speculative_acceptance" in fields:
-        source = _artifact(directory, result, "spec_decode_metrics_json")
-        metrics = json.loads(source.read_text())
+        if result.get("spec_decode_metrics_json") is None and engine == "sglang":
+            # SGLang's DSpark exposes no spec-decode counters to snapshot; its
+            # per-round records give the same counts.
+            depth = pack.variant_of(case).arch.get("draft_tokens")
+            if not isinstance(depth, int) or depth < 1:
+                raise CalibrationError(
+                    f"speculative_acceptance: from_capture needs the variant's "
+                    f"arch.draft_tokens (got {depth!r})"
+                )
+            source = _artifact(directory, result, "metrics_jsonl")
+            metrics = counters_from_metrics(source, depth)
+        else:
+            source = _artifact(directory, result, "spec_decode_metrics_json")
+            metrics = json.loads(source.read_text())
         resolved["speculative_acceptance"] = {
             "value": acceptance_chain(metrics),
             "source": str(source.relative_to(case_dir)),
@@ -258,6 +332,26 @@ def resolve(pack: Pack, case: Case, case_dir: Path) -> dict[str, dict[str, Any]]
             "source": str(source.relative_to(case_dir)),
             "rule": BY_POSITION_RULE,
             "tokens_per_round": {str(lo): round(tokens_per_round(p), 6) for lo, _hi, p in buckets},
+        }
+    if "speculative_acceptance_per_request" in fields:
+        depth = pack.variant_of(case).arch.get("draft_tokens")
+        if not isinstance(depth, int) or depth < 1:
+            raise CalibrationError(
+                "speculative_acceptance_per_request: from_capture needs the variant's "
+                f"arch.draft_tokens (got {depth!r})"
+            )
+        source = _artifact(directory, result, "metrics_jsonl")
+        chains, rounds = per_request_chains(source, depth)
+        if not chains:
+            raise CalibrationError(
+                f"{source.name} has no decode_request_progress rows with request_id and "
+                "accepted_draft_tokens"
+            )
+        resolved["speculative_acceptance_per_request"] = {
+            "value": chains,
+            "source": str(source.relative_to(case_dir)),
+            "rule": PER_REQUEST_RULE,
+            "verify_rounds": rounds,
         }
     if "attn_gpu_memory_gb" in fields:
         if engine != "vllm":

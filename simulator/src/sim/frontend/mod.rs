@@ -7,6 +7,7 @@
 //! families cannot leak into the current text-only L5 workers.
 
 mod arrival;
+mod dependency;
 mod pinned_prefix;
 mod release;
 mod schema;
@@ -25,9 +26,10 @@ use release::{ReplayScheduler, SessionDependency};
 use schema::TraceDefinition;
 
 pub use arrival::{
-    ReleaseMetadata, ScheduledRequest, SchedulingDeclaration, SessionReleaseMetadata,
+    DeclaredDependency, ReleaseMetadata, ScheduledRequest, SchedulingDeclaration,
+    SessionReleaseMetadata,
 };
-pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit};
+pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit, IdleCaps};
 pub use schema::{InputFileFormat, InputFileSchema, RequestFamily, SourceIdentities, TraceTag};
 
 /// Typed immutable requests plus a definition-blind replay scheduler.
@@ -330,11 +332,21 @@ fn load_typed<Definition: TraceDefinition>(
         .iter()
         .map(|request| request.release)
         .collect::<Vec<_>>();
+    let declared_dependencies = scheduled_requests
+        .iter()
+        .map(|request| request.dependency.clone())
+        .collect::<Vec<_>>();
+    let dependencies = dependency::ReleaseDependencies::resolve(
+        &releases,
+        &declared_dependencies,
+        source_identities.request_source_ids(),
+    )?;
     let replay_scheduler = ReplayScheduler::new(
         arrival,
         capacity,
         SessionDependency::of(input_file_schema),
         &releases,
+        dependencies,
     );
     Ok(TraceFrontend {
         scheduled_requests,
@@ -934,6 +946,227 @@ mod tests {
         frontend.record_completion(RequestId(1), Time::from_ms(25.0));
         assert_eq!(drain_pairs(&mut frontend, 25.0), vec![(RequestId(4), 25.0)]);
         assert!(frontend.exhausted());
+    }
+
+    /// The `dependency` tag: a spawned child session starts its wait after its
+    /// spawner completes, a join round waits for its own tool wait *and* the
+    /// child's last round, a cross-stream `depends_on` holds a round that is
+    /// otherwise due, and the session tree (root + child) holds one capacity
+    /// slot until both have finished.
+    #[test]
+    fn dependency_edges_spawn_join_and_hold_the_tree_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tree.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_c_round_000001\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,4.0,\n\
+             session_c_round_000001,c,1,0.000000,10,8,2,0.000000,,,\n\
+             session_d_round_000000,d,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_d_round_000001,d,1,0.000000,10,8,2,0.000000,,,session_c_round_000000\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            capped(1),
+        )
+        .unwrap();
+        // Rows: r0=0 r1=1 c0=2 c1=3 d0=4 d1=5 x0=6. Only the root enters; x
+        // waits for the whole tree.
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        // r0 completes at 10: d (no wait) starts now, c after 4 ms; r1 is due
+        // at 11 (tool wait 1) but joins on c1.
+        frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+        assert_eq!(drain_pairs(&mut frontend, 10.0), vec![(RequestId(4), 10.0)]);
+        // d1 waits for c0 (cross-stream depends_on), not just for d0.
+        frontend.record_completion(RequestId(4), Time::from_ms(12.0));
+        assert_eq!(drain_pairs(&mut frontend, 12.0), vec![]);
+        assert_eq!(drain_pairs(&mut frontend, 14.0), vec![(RequestId(2), 14.0)]);
+        frontend.record_completion(RequestId(2), Time::from_ms(16.0));
+        assert_eq!(
+            drain_pairs(&mut frontend, 16.0),
+            vec![(RequestId(3), 16.0), (RequestId(5), 16.0)]
+        );
+        // r1 is past its tool wait but still waits for c1, the last round of c.
+        frontend.record_completion(RequestId(5), Time::from_ms(17.0));
+        assert_eq!(drain_pairs(&mut frontend, 17.0), vec![]);
+        frontend.record_completion(RequestId(3), Time::from_ms(20.0));
+        assert_eq!(drain_pairs(&mut frontend, 20.0), vec![(RequestId(1), 20.0)]);
+        // The root's last round completes; c and d are done, so the tree's
+        // slot frees and x enters.
+        frontend.record_completion(RequestId(1), Time::from_ms(30.0));
+        assert_eq!(drain_pairs(&mut frontend, 30.0), vec![(RequestId(6), 30.0)]);
+        assert!(frontend.exhausted());
+    }
+
+    /// A background child (never joined) keeps its tree's slot after the root
+    /// finishes: the lane recycles only when the whole tree has drained.
+    #[test]
+    fn a_background_child_keeps_the_tree_slot_after_the_root_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("background.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,0.000000,,,\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            capped(1),
+        )
+        .unwrap();
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        frontend.record_completion(RequestId(0), Time::from_ms(5.0));
+        assert_eq!(drain_pairs(&mut frontend, 5.0), vec![(RequestId(1), 5.0)]);
+        frontend.record_completion(RequestId(1), Time::from_ms(9.0));
+        assert_eq!(drain_pairs(&mut frontend, 9.0), vec![(RequestId(2), 9.0)]);
+    }
+
+    /// AIPerf's tree idle cap: a tree with nothing in flight idles at most the
+    /// cap, but a long wait taken while another session of the same tree is
+    /// still running is replayed as recorded.
+    #[test]
+    fn the_tree_idle_cap_shortens_only_waits_the_whole_tree_spends_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1000.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,1000.000000,,,\n\
+             session_r_round_000002,r,2,0.000000,10,8,2,0.000000,,,\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000001,0.0,\n",
+        )
+        .unwrap();
+        let caps = IdleCaps {
+            tree: Some(Time::from_ms(5.0)),
+            system: None,
+        };
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated().with_idle_caps(caps),
+            uncapped(),
+        )
+        .unwrap();
+        // Rows: r0=0 r1=1 r2=2 c0=3.
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        // r0 done at 10; the tree is idle, so r1 (1000 ms wait) fires at 15.
+        frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+        assert_eq!(drain_pairs(&mut frontend, 14.0), vec![]);
+        assert_eq!(drain_pairs(&mut frontend, 15.0), vec![(RequestId(1), 15.0)]);
+        // r1 done at 20 spawns c (no wait); r2's 1000 ms wait runs while c is
+        // in flight, so it is not capped.
+        frontend.record_completion(RequestId(1), Time::from_ms(20.0));
+        assert_eq!(drain_pairs(&mut frontend, 20.0), vec![(RequestId(3), 20.0)]);
+        // c finishes at 600: now the tree is idle with r2 due at 1020, so it
+        // moves to 605.
+        frontend.record_completion(RequestId(3), Time::from_ms(600.0));
+        assert_eq!(drain_pairs(&mut frontend, 604.0), vec![]);
+        assert_eq!(
+            drain_pairs(&mut frontend, 605.0),
+            vec![(RequestId(2), 605.0)]
+        );
+    }
+
+    /// AIPerf's system idle cap moves every pending wait only when nothing at
+    /// all is in flight; without caps the same trace replays recorded waits.
+    #[test]
+    fn the_system_idle_cap_applies_only_when_nothing_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_a_round_000000,a,0,0.000000,0,8,2,100.000000,,,\n\
+             session_a_round_000001,a,1,0.000000,10,8,2,0.000000,,,\n\
+             session_b_round_000000,b,0,0.000000,0,8,2,200.000000,,,\n\
+             session_b_round_000001,b,1,0.000000,10,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let load = |caps: IdleCaps| {
+            TraceFrontend::load(
+                &[path.clone()],
+                &declare_execution_v2_with(&["dependency"]),
+                ArrivalSchedule::saturated().with_idle_caps(caps),
+                uncapped(),
+            )
+            .unwrap()
+        };
+        let run = |mut frontend: TraceFrontend| {
+            assert_eq!(
+                drain_pairs(&mut frontend, 0.0),
+                vec![(RequestId(0), 0.0), (RequestId(2), 0.0)]
+            );
+            // a idles from 10 while b is still in flight: no shift yet.
+            frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+            assert_eq!(drain_pairs(&mut frontend, 20.0), vec![]);
+            // b done at 20: nothing in flight; a1 due 110, b1 due 220.
+            frontend.record_completion(RequestId(2), Time::from_ms(20.0));
+            let mut released = Vec::new();
+            for t in (20..=230).map(f64::from) {
+                released.extend(drain_pairs(&mut frontend, t));
+            }
+            released
+        };
+        // Uncapped: recorded waits.
+        assert_eq!(
+            run(load(IdleCaps::default())),
+            vec![(RequestId(1), 110.0), (RequestId(3), 220.0)]
+        );
+        // System cap 3 ms: earliest (110) moves to 23, the rest by the same 87.
+        let caps = IdleCaps {
+            tree: None,
+            system: Some(Time::from_ms(3.0)),
+        };
+        let released = run(load(caps));
+        assert_eq!(released[0], (RequestId(1), 23.0));
+        // a1 is in flight from 23, so b1 keeps its shifted due of 133.
+        assert_eq!(released[1], (RequestId(3), 133.0));
+    }
+
+    #[test]
+    fn dependency_tag_rejects_an_edge_to_an_unknown_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,0.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_q_round_000000\n",
+        )
+        .unwrap();
+        let error = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            uncapped(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a request of this trace"),
+            "{error}"
+        );
+    }
+
+    fn declare_execution_v2_with(tags: &[&str]) -> InputFileSchema {
+        InputFileSchema::new(
+            InputFileFormat::TextGenerationSessionExecutionV2,
+            tags.iter()
+                .map(|tag| TraceTag::parse(tag).unwrap())
+                .collect(),
+        )
+        .unwrap()
     }
 
     /// The exit evidence named in the alignment plan: with a cap of two,
@@ -1854,7 +2087,7 @@ mod tests {
         // A session-execution file declares its own sessions: no `session` tag.
         assert_eq!(
             formats[1]["tags"],
-            serde_json::json!(["slo", "priority", "speculative"])
+            serde_json::json!(["slo", "priority", "speculative", "dependency"])
         );
         let speculative = described["tags"]
             .as_array()

@@ -1,0 +1,1513 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ServingStudio <reference-engines@servingstudio.invalid>
+Date: Thu, 3 Dec 2026 00:00:00 +0000
+Subject: [PATCH] feat(alignment): VibeSim alignment records on the Ergo
+ image's SGLang (f27c133c)
+
+Ports the reference alignment instrumentation onto lmsysorg/sglang@sha256:0fc59d2f (SGLang
+0.0.0.dev1+gf27c133cb): request timing, per-iteration records with speculative geometry and the
+delivered-token count, atomic TP0 large-record writes, and the logging config kept in each
+tokenizer worker. Captures of 2026-12-02/03 (Ergo B300 diverse_100, AgentX) ran with it (v3).
+---
+ python/sglang/srt/entrypoints/http_server.py  |  11 +
+ .../sglang/srt/entrypoints/openai/protocol.py |   1 +
+ .../entrypoints/openai/serving_completions.py |   8 +-
+ python/sglang/srt/environ.py                  |  12 +
+ python/sglang/srt/eplb/eplb_manager.py        |  31 +
+ python/sglang/srt/managers/schedule_batch.py  |   9 +
+ python/sglang/srt/managers/scheduler.py       |  69 ++
+ .../batch_result_processor.py                 |  75 ++
+ .../sglang/srt/managers/tokenizer_manager.py  |  73 +-
+ .../srt/observability/vibesim_alignment.py    | 892 ++++++++++++++++++
+ 10 files changed, 1174 insertions(+), 7 deletions(-)
+ create mode 100644 python/sglang/srt/observability/vibesim_alignment.py
+
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 4537806b7d5860c10c8a438806fe114a3f26a1bb..f70abd9d24149e28ef09c347369e2d2769f5470e 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -3192,6 +3192,17 @@ def _setup_and_run_http_server(
+                 "level": "INFO",
+                 "propagate": False,
+             }
++            # Uvicorn replaces the parent process's logging configuration in
++            # each tokenizer worker. Keep alignment records visible there too;
++            # otherwise scheduler-side records survive but every API timing row
++            # silently disappears when --tokenizer-worker-num is greater than 1.
++            LOGGING_CONFIG["loggers"][
++                "sglang.srt.observability.vibesim_alignment"
++            ] = {
++                "handlers": ["default"],
++                "level": "INFO",
++                "propagate": False,
++            }
+ 
+             if get_serving().enable_ssl_refresh:
+                 logger.warning(
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index da80a3ab20bb0c61f021faa45f6ae27e557efaac..ca8a6ca48e6dfda240cc232e67f69baab97dc9eb 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -415,6 +415,7 @@ class CompletionRequest(PDRoutingFields):
+     routed_experts_start_len: int = 0
+     return_cached_tokens_details: bool = False
+     return_spec_tokens_details: bool = False
++    return_prompt_token_ids: bool = False
+     return_token_ids: bool = False
+ 
+     # Extra parameters for SRT backend only and will be ignored by OpenAI models.
+diff --git a/python/sglang/srt/entrypoints/openai/serving_completions.py b/python/sglang/srt/entrypoints/openai/serving_completions.py
+index 6283bcb700dbaa5913cd713580e5f18a3163d798..fe56f4d3a0ec96356be66ffac5b828a77b4e6518 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_completions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_completions.py
+@@ -130,7 +130,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             return_hidden_states=request.return_hidden_states,
+             return_routed_experts=request.return_routed_experts,
+             routed_experts_start_len=request.routed_experts_start_len,
+-            return_prompt_token_ids=request.return_token_ids,
++            return_prompt_token_ids=request.return_prompt_token_ids,
+             rid=request.rid,
+             session_id=request.session_id,
+             extra_key=request.extra_key,
+@@ -343,8 +343,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
+                         n_prev_token_ids[index] = len(output_ids)
+                     else:
+                         chunk_token_ids = output_ids
+-                    if is_first_chunk:
+-                        chunk_prompt_token_ids = content.get("prompt_token_ids")
++                if request.return_prompt_token_ids and is_first_chunk:
++                    chunk_prompt_token_ids = content.get("prompt_token_ids")
+ 
+                 # Generate delta
+                 if get_serving().incremental_streaming_output:
+@@ -624,7 +624,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+                 ),
+                 prompt_token_ids=(
+                     ret_item.get("prompt_token_ids")
+-                    if request.return_token_ids
++                    if request.return_prompt_token_ids
+                     else None
+                 ),
+             )
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 347e0204722cd471980155ab7933be006e6f2343..5acdc3a5b76f00936ace653e7e7579208fd860d2 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -433,6 +433,18 @@ class Envs:
+     SGLANG_JIT_LOG_LEVEL = EnvStr("WARNING")
+     SGLANG_ENABLE_RANK_CONSENSUS_CHECKER = EnvBool(False)
+ 
++    # VibeSim alignment records. Off in production: the iteration record is one
++    # log line per forward pass, which is only wanted while a run is being
++    # compared against a simulation of the same workload.
++    SGLANG_ENABLE_VIBESIM_ALIGNMENT = EnvBool(False)
++    # Bulk dumps, each to its own JSONL file. Separate from the flag above
++    # because a single iteration's token IDs or per-layer expert histograms are
++    # far too large for the log. Unset = off.
++    SGLANG_VIBESIM_TOKEN_TRACE_PATH = EnvStr(None)
++    SGLANG_VIBESIM_TOKEN_TRACE_ITERS = EnvStr("")
++    SGLANG_VIBESIM_ROUTING_TRACE_PATH = EnvStr(None)
++    SGLANG_VIBESIM_ROUTING_TRACE_ITERS = EnvStr("")
++
+     # ===================================================================
+     # IPC, broadcasters, and ports
+     # ===================================================================
+diff --git a/python/sglang/srt/eplb/eplb_manager.py b/python/sglang/srt/eplb/eplb_manager.py
+index f23251ba5ac80b9d809450d3c7d39f03b8e363c4..be0b622367e9650c9db3c1aebb1b83b3864fc0ff 100644
+--- a/python/sglang/srt/eplb/eplb_manager.py
++++ b/python/sglang/srt/eplb/eplb_manager.py
+@@ -20,6 +20,7 @@ from sglang.srt.eplb.expert_location import (
+     get_global_expert_location_metadata,
+ )
+ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
++from sglang.srt.observability import vibesim_alignment
+ from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+ 
+ if TYPE_CHECKING:
+@@ -57,6 +58,10 @@ class EPLBManager:
+         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
+         self._rebalance_disabled_reason = None
+         self._rebalance_disabled_logged = False
++        # Counts rebalances, so an alignment ExpertLoad row can say which one it
++        # came from. `_rebalance_num_iterations` is the interval between them,
++        # not a step number.
++        self._vibesim_rebalance_ct = 0
+ 
+         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
+         assert (
+@@ -134,6 +139,7 @@ class EPLBManager:
+             output_mode="object"
+         )
+         logical_count = dump_record_output["logical_count"]
++        self._maybe_emit_vibesim_expert_load(logical_count)
+         average_utilization_rate_over_window = dump_record_output[
+             "average_utilization_rate_over_window"
+         ]
+@@ -406,6 +412,31 @@ class EPLBManager:
+             moe_ep_rank=self._elastic_global_rank(),
+         )
+ 
++    def _maybe_emit_vibesim_expert_load(self, logical_count) -> None:
++        """Report the routed load this rebalance is about to act on.
++
++        Emitted before `_check_rebalance_needed` can bail out: the load is
++        evidence about the workload either way, and dropping the rounds where
++        EPLB decided not to move anything would bias the record toward the
++        skewed ones.
++
++        SGLang's recorder already folds physical experts back to logical, so
++        unlike the vLLM fork there is no mapping to undo here.
++        """
++        if not vibesim_alignment.is_enabled():
++            return
++        counts = logical_count
++        if isinstance(counts, torch.Tensor):
++            counts = counts.detach().cpu().tolist()
++        self._vibesim_rebalance_ct += 1
++        vibesim_alignment.emit_expert_load_record(
++            model=self._model_config.model_path,
++            eplb_step=self._vibesim_rebalance_ct,
++            expert_parallel_size=get_parallel().moe_ep_size,
++            experts_per_token=self._model_config.hf_text_config.num_experts_per_tok,
++            logical_expert_counts=counts,
++        )
++
+     def _elastic_global_rank(self) -> int:
+         return get_parallel().tp_rank + get_parallel().ep_join_rank_offset
+ 
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 189c4b149c6c7b26661b671e3dc27808838bddb4..ca12951bbaf73ecd0b041147888b41b440cd35b0 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -90,6 +90,7 @@ from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
+ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+ from sglang.srt.multimodal.modality import Modality
+ from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
++from sglang.srt.observability.vibesim_alignment import IterationGeometry
+ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+ from sglang.srt.sampling.sampling_params_pool import SamplingRows
+ 
+@@ -448,6 +449,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+     forward_iter: Optional[int] = None
+     launch_ts: Optional[float] = None
+     after_idle_gap: bool = False
++    # Batch shape snapshotted at dispatch for the VibeSim alignment iteration
++    # record; None whenever that instrumentation is off. Held on the batch
++    # rather than the scheduler because overlap mode dispatches the next batch
++    # before the previous one's result is processed.
++    vibesim_geometry: Optional[IterationGeometry] = None
+ 
+     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
+     # Batched arguments to model runner
+@@ -1990,6 +1996,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+             launch_ts=self.launch_ts,
+             after_idle_gap=self.after_idle_gap,
+             extend_num_tokens=self.extend_num_tokens,
++            # Snapshotted at dispatch and read back in process_batch_result,
++            # which under overlap scheduling only ever sees this copy.
++            vibesim_geometry=self.vibesim_geometry,
+         )
+ 
+     def _window_eviction_trigger(self, eviction_interval: int):
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 421f9aa27b12332badc932456a1b48a2e54096be..75511379016318f48181668568844a83f2198e43 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -382,6 +382,7 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
+     register_token_space_models,
+ )
+ from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
++from sglang.srt.observability import vibesim_alignment
+ from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+ from sglang.srt.observability.req_time_stats import (
+     flush_trace_batch,
+@@ -5558,6 +5559,31 @@ class Scheduler(
+         """Run a batch."""
+         launch = self._on_step_launch(batch)
+ 
++        if vibesim_alignment.is_enabled():
++            # Before the forward: the decode path advances seq_lens in place.
++            batch.vibesim_geometry = vibesim_alignment.capture_iteration_geometry(
++                launch_monotonic_ns=time.monotonic_ns(),
++                is_extend=batch.forward_mode.is_extend(),
++                prefix_lens=batch.prefix_lens,
++                extend_lens=batch.extend_lens,
++                seq_lens=batch.seq_lens,
++                # Speculative runs emit the schema-4 shape; the verify widths
++                # and accepted counts are filled in from the verify result.
++                speculative=not batch.spec_algorithm.is_none(),
++            )
++        if vibesim_alignment.should_trace_token_iteration(batch.forward_iter):
++            # One scheduled token per request on the decode path; the extend
++            # path already carries its own per-request counts.
++            vibesim_alignment.dump_token_inputs(
++                iteration_index=batch.forward_iter,
++                input_ids=batch.input_ids,
++                request_ids=[req.rid for req in batch.reqs],
++                num_scheduled_tokens=(
++                    batch.extend_lens
++                    if batch.forward_mode.is_extend() and batch.extend_lens is not None
++                    else [1] * len(batch.reqs)
++                ),
++            )
+         if self.forward_sleep_time is not None:
+             logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
+             time.sleep(self.forward_sleep_time)
+@@ -5571,6 +5597,15 @@ class Scheduler(
+                 ret.forward_launch = launch
+             return ret
+ 
++        if batch.vibesim_geometry is not None:
++            # Opened below the prebuilt early return so the range exists only on
++            # the path that reaches the single `return ret` that closes it. A
++            # prebuilt batch is a PD-disagg placeholder that runs no forward, so
++            # it has no forward range to open rather than one to clean up.
++            batch.vibesim_geometry.nvtx_range_id = (
++                vibesim_alignment.open_iteration_forward_range(batch.forward_iter)
++            )
++
+         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
+         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+             # A load-back submitted in this build may still be writing pages that a
+@@ -5885,6 +5920,19 @@ class Scheduler(
+         self._maybe_report_active_ranks()
+ 
+         ret.forward_launch = launch
++        if batch.vibesim_geometry is not None:
++            # Closed here, not after the result is processed. The range's job is
++            # to bracket this forward's *launches* -- kernels are attributed by
++            # the correlation id of the runtime call that issued them, never by
++            # when they ran -- and every launch has been issued by now. Holding
++            # it open until process_batch_result would make it span the next
++            # batch's dispatch under overlap scheduling, and hand this iteration
++            # the next one's kernels as well.
++            vibesim_alignment.close_iteration_forward_range(
++                batch.vibesim_geometry.nvtx_range_id
++            )
++            batch.vibesim_geometry.nvtx_range_id = None
++
+         return ret
+ 
+     def _maybe_report_active_ranks(self) -> None:
+@@ -6049,6 +6097,7 @@ class Scheduler(
+             batch_result.logits_output.next_token_logits = None
+ 
+     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
++    @vibesim_alignment.iteration_profile_method("process_batch_result")
+     def process_batch_result(
+         self,
+         batch: ScheduleBatch,
+@@ -6110,6 +6159,13 @@ class Scheduler(
+         if self.enable_fpm:
+             self.metrics_reporter._emit_forward_pass_metrics(batch, result)
+ 
++        if batch.vibesim_geometry is not None:
++            vibesim_alignment.emit_iteration_from_geometry(
++                iteration_index=batch.forward_iter,
++                geometry=batch.vibesim_geometry,
++                observed_end_monotonic_ns=time.monotonic_ns(),
++            )
++
+         self._maybe_clear_mm_inputs(batch)
+         self.maybe_send_health_check_signal()
+         self.metrics_reporter.update_device_timer()
+@@ -7550,6 +7606,19 @@ def run_scheduler_process(
+         display_dp_rank=display_dp_rank,
+         display_moe_ep_rank=display_moe_ep_rank,
+     )
++    if vibesim_alignment.is_enabled():
++        # Before anything can fail: this is the only statement of which device
++        # ran which rank, and a capture without it cannot be attributed.
++        vibesim_alignment.emit_worker_record(
++            pid=os.getpid(),
++            device_id=gpu_id,
++            visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
++            tp_rank=tp_rank,
++            dp_rank=dp_rank,
++            pp_rank=pp_rank,
++            tp_size=server_args.tp_size,
++            dp_size=server_args.dp_size,
++        )
+     parent_process = psutil.Process().parent()
+ 
+     # Set up tracing
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 3615c07ffb98416e21f3cfb082184c5129148f76..aa4f062700d764a7e2896a510c2b34bb8c05b6be 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -37,6 +37,7 @@ from sglang.srt.model_executor.forward_batch_info import (
+     get_server_return_hidden_states_mode,
+ )
+ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
++from sglang.srt.observability import vibesim_alignment
+ from sglang.srt.runtime_context import (
+     get_disagg,
+     get_exec,
+@@ -163,6 +164,68 @@ def _rows_to_lists(rows: List[Union[torch.Tensor, list]]) -> List[list]:
+     return lists
+ 
+ 
++def _record_vibesim_spec_progress(
++    batch: ScheduleBatch,
++    result: GenerationBatchResult,
++    accept_lens: List[int],
++    cap_lens: Optional[List[int]],
++    still_in_batch_rows: List[bool],
++) -> None:
++    """Attach this verify step's per-request progress to its iteration record.
++
++    Query width: the static verify width (`speculative_num_draft_tokens`, the
++    root plus drafts) unless ragged verify runs compacted, in which case each
++    row computes only its own `verify_lens` (carried on the result as
++    `cap_lens`). In cap-accept mode the target still computes the padded width
++    and `cap_lens` only bounds acceptance, so the static width is reported.
++    Context: `kv_committed_len` before this step's commit -- the KV the verify
++    attends over, excluding the pending bonus token that is the verify's root.
++    """
++    from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
++
++    reqs = batch.reqs
++    width = result.speculative_num_draft_tokens or _get_speculative_output_stride(
++        result
++    )
++    if cap_lens is not None and ragged_verify_compact_enabled():
++        query_lens = [int(length) for length in cap_lens[: len(reqs)]]
++    else:
++        query_lens = [int(width)] * len(reqs)
++    finished_before = [not row for row in still_in_batch_rows]
++    vibesim_alignment.record_spec_decode_progress(
++        batch.vibesim_geometry,
++        vibesim_alignment.build_spec_decode_progress(
++            request_ids=[req.rid for req in reqs],
++            kv_lens=[req.kv.kv_committed_len for req in reqs],
++            query_lens=query_lens,
++            output_tokens_before=[len(req.output_ids) for req in reqs],
++            finished_before=finished_before,
++            emitted_tokens=accept_lens[: len(reqs)],
++            num_non_draft_tokens=result.num_non_draft_tokens_per_req,
++        ),
++    )
++
++
++def _emit_vibesim_request_timing(req: Req) -> None:
++    """Report one finished request's scheduler-side latency split.
++
++    Called beside every `set_completion_time()` rather than from inside it: the
++    stats object holds the timestamps but not the request id, and the id is what
++    joins this row to the API server's own record for the same request.
++    """
++    if not vibesim_alignment.is_enabled():
++        return
++    stats = req.time_stats
++    vibesim_alignment.emit_request_timing_record(
++        request_id=req.rid,
++        queued_monotonic=stats.wait_queue_entry_time,
++        scheduled_monotonic=stats.forward_entry_time,
++        first_token_monotonic=stats.prefill_finished_time,
++        last_token_monotonic=stats.completion_time,
++        num_output_tokens=len(req.output_ids_through_stop),
++    )
++
++
+ @dataclass(kw_only=True, slots=True, frozen=True)
+ class SchedulerBatchResultProcessor:
+     is_generation: bool
+@@ -549,6 +612,7 @@ class SchedulerBatchResultProcessor:
+                             )
+                         )
+                         req.time_stats.set_completion_time()
++                        _emit_vibesim_request_timing(req)
+                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
+                         kv_ops.append(
+                             partial(checkpoint_kv_cache, req, self.tree_cache)
+@@ -636,6 +700,7 @@ class SchedulerBatchResultProcessor:
+                     req.update_finish_state(0)
+                     self.request_retirer.release(req, checkpoint=False)
+                     req.time_stats.set_completion_time()
++                    _emit_vibesim_request_timing(req)
+                     continue
+ 
+                 req.embedding = self._convert_embedding_for_response(
+@@ -654,6 +719,7 @@ class SchedulerBatchResultProcessor:
+                     if req.finished():
+                         self.request_retirer.release(req, checkpoint=True)
+                         req.time_stats.set_completion_time()
++                        _emit_vibesim_request_timing(req)
+                     else:
+                         checkpoint_kv_cache(req, self.tree_cache)
+                 else:
+@@ -1000,6 +1066,13 @@ class SchedulerBatchResultProcessor:
+         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
+         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
+ 
++        if batch.vibesim_geometry is not None and batch.vibesim_geometry.speculative:
++            # Before the loop below commits this step: kv_committed_len and
++            # output_ids must still describe the request as the verify saw it.
++            _record_vibesim_spec_progress(
++                batch, result, accept_lens, cap_lens, still_in_batch_rows
++            )
++
+         # Feed the adaptive controller now that accept_lens is on CPU,
+         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
+         # BaseSpecWorker provides a no-op default for non-adaptive workers.
+@@ -1573,6 +1646,7 @@ class SchedulerBatchResultProcessor:
+             self._prepare_kv_cache_release(req)
+             self.request_retirer.release(req, checkpoint=False)
+         req.time_stats.set_completion_time()
++        _emit_vibesim_request_timing(req)
+ 
+     def _handle_finish_state_updated_req(
+         self,
+@@ -1661,6 +1735,7 @@ class SchedulerBatchResultProcessor:
+                 self.request_retirer.release(req, checkpoint=checkpoint)
+ 
+             req.time_stats.set_completion_time()
++            _emit_vibesim_request_timing(req)
+ 
+         self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
+ 
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 5c244f4a7317b3e012a05d3ef73d6932073ff871..2878d1dd9980832cc1dc78396962625e0c6cc633 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -165,6 +165,7 @@ from sglang.srt.multimodal.transport import determine_tensor_transport_mode
+ from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+ from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
+ from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
++from sglang.srt.observability import vibesim_alignment
+ from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
+ from sglang.srt.observability.metrics_collector import (
+     STAT_LOGGER_ROLE_TOKENIZER,
+@@ -312,6 +313,10 @@ class ReqState:
+     # The latest stats the scheduler sent; see RequestOutputStats for when.
+     request_stats: Optional[RequestOutputStats] = None
+     ttft_observed: bool = False
++    # Alignment timing must not depend on Prometheus metrics being enabled.
++    # APIServerReqTimeStats.last_time is advanced only by collect_metrics, while
++    # workload_metrics deliberately launches with enable_metrics=False.
++    vibesim_last_token_time: float = 0.0
+ 
+     dispatched: bool = False
+     abort_sent: bool = False
+@@ -354,6 +359,24 @@ class ReqState:
+             self.request_stats = new_request_stats
+         return self.request_stats
+ 
++    def mark_vibesim_token_output(
++        self, token_count: int, observed_monotonic: Optional[float] = None
++    ) -> None:
++        """Advance alignment API timing for one token-bearing output.
++
++        This is deliberately separate from ``collect_metrics``: workload-only
++        alignment disables Prometheus metrics, but still requires an exact
++        first-to-last token span. A terminal/usage-only output has zero tokens
++        and must preserve the preceding token boundary.
++        """
++        if token_count <= 0:
++            return
++        if observed_monotonic is None:
++            observed_monotonic = time.perf_counter()
++        if self.time_stats.first_token_time == 0.0:
++            self.time_stats.set_first_token_time(observed_monotonic)
++        self.vibesim_last_token_time = observed_monotonic
++
+     def get_crash_dump_output(self) -> Dict[Any, Any]:
+         out = {}
+         if self.text or self.text_chunks:
+@@ -3319,6 +3342,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
+ 
+             state.finished = recv_obj.finished_reasons[i] is not None
++            # Output ids carried by a token stream row. A terminal/usage-only
++            # row carries neither ids nor text and must not move a token
++            # boundary; other outputs (embeddings, beam search) always do.
++            received_token_count = 0
++            carries_output = True
+ 
+             # Must run after meta_info is fully populated.
+             beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
+@@ -3331,6 +3359,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 incremental = is_stream and self.incremental_streaming_output
+                 delta_text = recv_obj.output_strs[i]
+                 delta_output_ids = list(row_output_ids(recv_obj, i))
++                received_token_count = len(delta_output_ids)
++                carries_output = received_token_count > 0 or bool(delta_text)
+                 output_offset = state.last_output_offset
+                 state.append_text(delta_text)
+                 state.output_ids.extend(delta_output_ids)
+@@ -3378,6 +3408,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 is_stream = getattr(state.obj, "stream", False)
+                 incremental = is_stream and self.incremental_streaming_output
+                 delta_output_ids = list(row_output_ids(recv_obj, i))
++                received_token_count = len(delta_output_ids)
++                carries_output = received_token_count > 0
+                 output_offset = state.last_output_offset
+                 state.output_ids.extend(delta_output_ids)
+ 
+@@ -3436,16 +3468,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     if pooled_hidden_states[i] is not None:
+                         out_dict["pooled_hidden_state"] = pooled_hidden_states[i]
+ 
+-            # Set first_token_time on the first output batch.
+-            # This is the single write point for first_token_time.
++            # Stamp the first token on the first output batch that carries one.
+             first_output_time = None
+-            if state.time_stats.first_token_time == 0.0:
++            if state.time_stats.first_token_time == 0.0 and carries_output:
+                 first_output_time = time.perf_counter()
+                 state.time_stats.set_first_token_time(
+                     ts=self._get_scheduler_first_token_time(state, request_stats)
+                     or first_output_time
+                 )
+                 state.time_stats.set_last_time(ts=first_output_time)
++            # Keep the alignment-specific last boundary independent of
++            # collect_metrics: workload-only captures intentionally leave
++            # Prometheus disabled.
++            state.mark_vibesim_token_output(received_token_count, first_output_time)
+ 
+             if state.finished:
+                 span_attrs = (
+@@ -3492,6 +3527,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+ 
+             if self.enable_metrics and state.obj.log_metrics:
+                 self.collect_metrics(state, recv_obj, i, request_stats)
++            if state.finished:
++                self._maybe_emit_vibesim_api_timing(rid, state, recv_obj, i)
+             dumpable = (
+                 state.finished and state.obj.log_metrics and not state.prompt_released
+             )
+@@ -3868,6 +3905,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 ret.append(None)
+         return ret
+ 
++    def _maybe_emit_vibesim_api_timing(
++        self, rid: str, state, recv_obj, index: int
++    ) -> None:
++        """Report the API-server span for one finished request.
++
++        The scheduler emits its own record for the same rid. Keeping the two
++        separate is the point: they are stamped in different processes, so this
++        one never subtracts a scheduler timestamp, and the report stacks them by
++        rid instead of by clock.
++        """
++        if not vibesim_alignment.is_enabled():
++            return
++        stats = state.time_stats
++        completion_tokens = (
++            recv_obj.completion_tokens[index]
++            if not isinstance(recv_obj, BatchEmbeddingOutput)
++            else 0
++        )
++        vibesim_alignment.emit_api_request_timing_record(
++            request_id=rid,
++            created_monotonic=stats.created_time,
++            tokenize_finish_monotonic=stats.tokenize_finish_time,
++            dispatch_monotonic=stats.api_server_dispatch_time,
++            dispatch_finish_monotonic=stats.api_server_dispatch_finish_time,
++            first_token_monotonic=stats.first_token_time,
++            last_token_monotonic=state.vibesim_last_token_time,
++            finished_monotonic=stats.finished_time,
++            output_tokens=completion_tokens,
++        )
++
+     def _calculate_spec_decoding_metrics(
+         self,
+         meta_info: Dict[str, Any],
+diff --git a/python/sglang/srt/observability/vibesim_alignment.py b/python/sglang/srt/observability/vibesim_alignment.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3a999d6791a9820f7d67cfd4f04e6c800792bd7
+--- /dev/null
++++ b/python/sglang/srt/observability/vibesim_alignment.py
+@@ -0,0 +1,892 @@
++# Copyright 2023-2024 SGLang Team
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ==============================================================================
++"""VibeSim alignment records, emitted in the same schema the vLLM fork emits.
++
++The alignment report compares a measured serving run against a VibeSim
++simulation of the same workload. It reads four record kinds, each one JSON
++object on a `VibeSimAlignment<Kind> {...}` log line:
++
++* `Iteration` (v2) -- per forward pass: the batch geometry the simulator has to
++  reproduce, plus a scheduler-side cadence that does not depend on any profiler
++  being attached.
++* `RequestTiming` (v2) -- per finished request, scheduler-side: TTFT split into
++  queue wait and first-schedule-to-first-token, decode span, and TPOT.
++* `ApiRequestTiming` (v3) -- per finished request, API-server-side: the frontend
++  span the client actually waits on, which the scheduler never sees.
++* `ExpertLoad` (v2) -- per EPLB rebalance: routed load per logical expert.
++
++**The schema is vLLM's**, deliberately, down to the field names: one analyzer
++reads both engines, and a field that means something slightly different under
++one of them would be worse than a field that is absent. Where SGLang has no
++equivalent the field is omitted rather than filled with a lookalike, and
++`input_adapter` says which engine produced the row.
++
++Two structural differences from the vLLM fork are worth knowing:
++
++* SGLang already carries `ScheduleBatch.forward_iter`, so there is no need to
++  add a dispatch-order index -- that field *is* vLLM's
++  `alignment_iteration_index`, and the NVTX ranges key off the same value.
++* SGLang's `ReqTimeStats` is already split by process (`APIServerReqTimeStats`
++  vs `SchedulerReqTimeStats`) and calibrates the two clocks against each other.
++  The vLLM fork instead refuses to subtract across domains. Both records here
++  stay within one domain anyway, so the two engines' numbers stay comparable
++  without relying on that calibration being exact.
++
++Every builder below is a pure function over plain numbers so the arithmetic is
++testable without a GPU, a scheduler, or a server.
++"""
++
++from __future__ import annotations
++
++import fcntl
++import json
++import sys
++import logging
++import math
++import os
++import time
++from functools import wraps
++from pathlib import Path
++from typing import Any, Optional, Sequence
++
++import msgspec
++
++from sglang.srt.environ import envs
++from sglang.srt.utils.nvtx_utils import (
++    NVTX_SCHEDULER_ENABLED,
++    _nvtx_module,
++    profile_range,
++)
++
++logger = logging.getLogger(__name__)
++
++
++def is_enabled() -> bool:
++    return envs.SGLANG_ENABLE_VIBESIM_ALIGNMENT.get()
++
++
++class IterationGeometry(msgspec.Struct, omit_defaults=True):
++    """A batch's shape, snapshotted before the forward pass mutates it.
++
++    Taken at dispatch rather than at result-processing time because the decode
++    path advances `seq_lens` during the forward: read afterwards, every context
++    length would be one token too long, and in overlap mode the next batch may
++    already be in flight.
++
++    Not frozen only because `nvtx_range_id` is a handle to a range that is
++    opened at dispatch and closed once the result is processed; the measured
++    fields are written once at capture and never touched again.
++    """
++
++    launch_monotonic_ns: int = 0
++    prefill_chunk_pairs: list[list[int]] = []
++    decode_kv_lens: list[int] = []
++    nvtx_range_id: Optional[tuple] = None
++    # Speculative runs only. `speculative` switches the record to the schema-4
++    # shape (per-request query lengths and decode progress, as the vLLM fork
++    # emits); `decode_request_progress` is filled once the verify result is on
++    # the host (`record_spec_decode_progress`), because the verify width and the
++    # accepted counts are only known then.
++    speculative: bool = False
++    decode_request_progress: Optional[list[dict[str, Any]]] = None
++
++
++def capture_iteration_geometry(
++    *,
++    launch_monotonic_ns: int,
++    is_extend: bool,
++    prefix_lens: Optional[Sequence[int]],
++    extend_lens: Optional[Sequence[int]],
++    seq_lens: Optional[Sequence[int]],
++    speculative: bool = False,
++) -> IterationGeometry:
++    """Snapshot the axes attention cost depends on, for one batch.
++
++    An extend batch contributes `(prefix, extend)` pairs and no decode lengths;
++    a decode batch contributes context lengths and no pairs. SGLang keeps the
++    two modes in separate batches, so a batch is one or the other -- unlike
++    vLLM, where a single step can carry both and the record has to hold both
++    lists at once. The record shape is vLLM's either way, so a reader does not
++    need to know which engine produced it.
++    """
++    if is_extend:
++        if prefix_lens is None or extend_lens is None:
++            return IterationGeometry(
++                launch_monotonic_ns=launch_monotonic_ns, speculative=speculative
++            )
++        pairs = [
++            [int(prefix), int(extend)]
++            for prefix, extend in zip(prefix_lens, extend_lens)
++            if int(extend) > 0
++        ]
++        return IterationGeometry(
++            launch_monotonic_ns=launch_monotonic_ns,
++            prefill_chunk_pairs=pairs,
++            speculative=speculative,
++        )
++
++    if seq_lens is None:
++        return IterationGeometry(
++            launch_monotonic_ns=launch_monotonic_ns, speculative=speculative
++        )
++    return IterationGeometry(
++        launch_monotonic_ns=launch_monotonic_ns,
++        decode_kv_lens=[int(length) for length in seq_lens],
++        speculative=speculative,
++    )
++
++
++#: Names the engine that produced a row. The analyzer keys per-engine quirks off
++#: this rather than guessing from which fields happen to be present.
++INPUT_ADAPTER = "sglang_text"
++
++WORKER_SCHEMA_VERSION = 1
++ITERATION_SCHEMA_VERSION = 2
++#: Iteration records of a speculative run: schema 2 plus `decode_query_lens`
++#: (v3) and `decode_request_progress` (v4), the vLLM fork's shape. Schema 5 is
++#: vLLM's per-forward/DP-dummy accounting, which this scheduler does not emit.
++SPEC_ITERATION_SCHEMA_VERSION = 4
++REQUEST_TIMING_SCHEMA_VERSION = 2
++EXPERT_LOAD_SCHEMA_VERSION = 2
++API_REQUEST_TIMING_SCHEMA_VERSION = 3
++
++_WORKER_RECORD_NAME = "VibeSimAlignmentWorker"
++_ITERATION_RECORD_NAME = "VibeSimAlignmentIteration"
++_REQUEST_TIMING_RECORD_NAME = "VibeSimAlignmentRequestTiming"
++_API_REQUEST_TIMING_RECORD_NAME = "VibeSimAlignmentApiRequestTiming"
++_EXPERT_LOAD_RECORD_NAME = "VibeSimAlignmentExpertLoad"
++
++
++def _emit(record_name: str, record: dict[str, Any]) -> None:
++    line = f"{record_name} {json.dumps(record, separators=(',', ':'))}"
++    if len(line) < 3500:
++        logger.info("%s", line)
++        return
++    # Large records (schema-4 spec rows at high batch) exceed the stream buffer: the
++    # logger's write is split and the TP ranks' copies interleave inside one log
++    # line. Every TP rank repeats the same record and the extractor keeps TP0's
++    # copy, so TP0 writes it whole with a single os.write and the others skip it.
++    try:
++        from sglang.srt.runtime_context import get_parallel
++
++        tp_rank = int(get_parallel().tp_rank)
++    except Exception:
++        logger.info("%s", line)
++        return
++    if tp_rank != 0:
++        return
++    try:
++        sys.stderr.flush()
++    except Exception:
++        pass
++    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
++    os.write(2, f"[{stamp} TP0] {line}\n".encode())
++
++
++def open_iteration_forward_range(iteration_index: Optional[int]) -> Optional[tuple]:
++    """Open `sglang_iteration(N): forward`, to be closed after the result.
++
++    A start/end pair rather than a `with` block because the span has to survive
++    the return from `run_batch`: the forward it covers is only complete once the
++    result is processed, and in overlap mode the next batch is dispatched before
++    that happens. Overlapping spans are exactly what `start_range`/`end_range`
++    are for -- a push/pop `annotate` would mis-nest them.
++    """
++    if not NVTX_SCHEDULER_ENABLED:
++        return None
++    return _nvtx_module.start_range(
++        message=f"sglang_iteration({iteration_index}): forward", color="green"
++    )
++
++
++def close_iteration_forward_range(range_id: Optional[tuple]) -> None:
++    if range_id is not None:
++        _nvtx_module.end_range(range_id)
++
++
++def iteration_profile_method(stage: str):
++    """Name a span `sglang_iteration(N): <stage>`, mirroring the vLLM fork.
++
++    The point of putting the index in the name is that an nsys range then joins
++    to that iteration's records with no timestamp matching, which is what makes
++    a measured GPU timeline comparable to a simulated one span by span.
++
++    Only usable where `batch.forward_iter` is already assigned -- so not on
++    entry to `run_batch`, which is the method that assigns it. The forward span
++    is opened explicitly there instead, by `open_iteration_forward_range`.
++    """
++
++    def decorator(func):
++        @wraps(func)
++        def wrapper(self, batch, *args: Any, **kwargs: Any):
++            if not is_enabled():
++                return func(self, batch, *args, **kwargs)
++            with profile_range(
++                f"sglang_iteration({batch.forward_iter}): {stage}",
++                nvtx_enabled=NVTX_SCHEDULER_ENABLED,
++            ):
++                return func(self, batch, *args, **kwargs)
++
++        return wrapper
++
++    return decorator
++
++
++# ── iteration ────────────────────────────────────────────────────────────────
++
++
++def build_iteration_record(
++    *,
++    iteration_index: Optional[int],
++    observed_start_monotonic_ns: int,
++    observed_end_monotonic_ns: int,
++    prefill_chunk_pairs: Sequence[Sequence[int]],
++    decode_kv_lens: Sequence[int],
++    speculative: bool = False,
++    decode_request_progress: Optional[Sequence[dict[str, Any]]] = None,
++) -> dict[str, Any]:
++    """Describe one forward pass by the geometry a simulator has to reproduce.
++
++    `prefill_chunk_pairs` is `[already_computed, appended_this_step]` per
++    prefill-carrying request -- SGLang's `(prefix_lens[i], extend_lens[i])`, and
++    vLLM's `(num_computed_tokens, num_scheduled_tokens)`. The pair matters
++    rather than the sum because attention cost depends on both the query length
++    and the context it attends over.
++
++    `decode_kv_lens` is the context length of each single-token request, which
++    is the other axis of that same attention cost.
++    """
++    prefill_pairs = [
++        [int(prefix), int(extend)] for prefix, extend in prefill_chunk_pairs
++    ]
++    decode_lens = [int(length) for length in decode_kv_lens]
++    if speculative and (decode_request_progress is not None or not decode_lens):
++        return _build_spec_iteration_record(
++            iteration_index=iteration_index,
++            observed_start_monotonic_ns=observed_start_monotonic_ns,
++            observed_end_monotonic_ns=observed_end_monotonic_ns,
++            prefill_pairs=prefill_pairs,
++            progress=list(decode_request_progress or []),
++        )
++    # A speculative decode batch whose verify result never reported progress
++    # falls through to the schema-2 shape: it cannot state its query lengths,
++    # and a consumer that needs them must see the row as unsupported rather
++    # than read one token per request.
++    elapsed_ms = (observed_end_monotonic_ns - observed_start_monotonic_ns) / 1e6
++    return {
++        "schema_version": ITERATION_SCHEMA_VERSION,
++        "input_adapter": INPUT_ADAPTER,
++        "iteration_index": iteration_index,
++        "observed_start_monotonic_ns": int(observed_start_monotonic_ns),
++        "observed_end_monotonic_ns": int(observed_end_monotonic_ns),
++        "observed_elapsed_ms": elapsed_ms,
++        "prefill_tokens": sum(pair[1] for pair in prefill_pairs),
++        "decode_requests": len(decode_lens),
++        # One scheduled token per decode request; speculative drafts are counted
++        # by the verify step that admits them, not here.
++        "decode_tokens_scheduled": len(decode_lens),
++        "prefill_chunk_pairs": prefill_pairs,
++        "decode_kv_lens": decode_lens,
++    }
++
++
++def _build_spec_iteration_record(
++    *,
++    iteration_index: Optional[int],
++    observed_start_monotonic_ns: int,
++    observed_end_monotonic_ns: int,
++    prefill_pairs: list[list[int]],
++    progress: list[dict[str, Any]],
++) -> dict[str, Any]:
++    """Schema-4 iteration record: the batch's verify geometry, per request.
++
++    `decode_kv_lens` is the context each verify attends over *before* its
++    query (vLLM's `num_computed_tokens`), and `decode_query_lens` the verify
++    width computed for it (bonus/root token plus drafts), so the attention
++    shape is `(kv_len + query_len, query_len)` exactly as for the vLLM fork.
++    """
++    query_lens = [int(row["query_len"]) for row in progress]
++    return {
++        "schema_version": SPEC_ITERATION_SCHEMA_VERSION,
++        "input_adapter": INPUT_ADAPTER,
++        "iteration_index": iteration_index,
++        "observed_start_monotonic_ns": int(observed_start_monotonic_ns),
++        "observed_end_monotonic_ns": int(observed_end_monotonic_ns),
++        "observed_elapsed_ms": (
++            observed_end_monotonic_ns - observed_start_monotonic_ns
++        )
++        / 1e6,
++        "prefill_tokens": sum(pair[1] for pair in prefill_pairs),
++        "decode_requests": len(progress),
++        "decode_tokens_scheduled": sum(query_lens),
++        "prefill_chunk_pairs": prefill_pairs,
++        "decode_kv_lens": [int(row["kv_len"]) for row in progress],
++        "decode_query_lens": query_lens,
++        "decode_request_progress": progress,
++    }
++
++
++def build_spec_decode_progress(
++    *,
++    request_ids: Sequence[str],
++    kv_lens: Sequence[int],
++    query_lens: Sequence[int],
++    output_tokens_before: Sequence[Optional[int]],
++    finished_before: Sequence[bool],
++    emitted_tokens: Sequence[int],
++    num_non_draft_tokens: int = 1,
++) -> list[dict[str, Any]]:
++    """One vLLM-schema `decode_request_progress` entry per verified request.
++
++    `query_len` is the verify width computed for the request; of it,
++    `num_non_draft_tokens` (the root/bonus position) is not a draft, so
++    `drafted_tokens = query_len - num_non_draft_tokens`. `emitted_tokens` is the
++    engine's committed run for the step (accepted drafts plus the bonus), and
++    `accepted_draft_tokens` follows from it the way the vLLM fork derives it.
++    A request that had already finished when the step was processed (overlap
++    scheduling keeps it in the launched batch) is still reported -- its verify
++    ran -- with `request_finished_before` set and no `output_tokens_before`.
++    """
++    progress = []
++    for rid, kv_len, query_len, before, finished, emitted in zip(
++        request_ids,
++        kv_lens,
++        query_lens,
++        output_tokens_before,
++        finished_before,
++        emitted_tokens,
++        strict=True,
++    ):
++        query_len = int(query_len)
++        emitted = max(int(emitted), 0)
++        drafted = max(query_len - num_non_draft_tokens, 0)
++        accepted = min(max(emitted - num_non_draft_tokens, 0), drafted) if drafted else 0
++        progress.append(
++            {
++                "engine_request_id": str(rid),
++                "external_request_id": str(rid),
++                "kv_len": int(kv_len),
++                "query_len": query_len,
++                "output_tokens_before": None if finished else int(before),
++                "request_finished_before": bool(finished),
++                "drafted_tokens": drafted,
++                "accepted_draft_tokens": accepted,
++                "emitted_tokens": emitted,
++            }
++        )
++    return progress
++
++
++def record_spec_decode_progress(
++    geometry: Optional[IterationGeometry], progress: list[dict[str, Any]]
++) -> None:
++    if geometry is not None and geometry.speculative:
++        geometry.decode_request_progress = progress
++
++
++# ── worker identity ──────────────────────────────────────────────────────────
++
++
++def build_worker_record(
++    *,
++    pid: int,
++    device_id: int,
++    visible_devices: Optional[str],
++    tp_rank: int,
++    dp_rank: Optional[int],
++    pp_rank: int,
++    tp_size: int,
++    dp_size: int,
++) -> dict[str, Any]:
++    """State which device this scheduler owns and which rank it holds.
++
++    A multi-rank capture is a set of per-device kernel streams, and turning it
++    back into per-rank evidence needs someone to say which device ran which
++    rank. The vLLM fork leaves that to be recovered indirectly -- its banner
++    states pid <-> rank, and the profiler separately knows pid <-> device -- but
++    a scheduler process here is handed its `gpu_id` outright, so it can state
++    the thing the analyzer actually wants and skip the join.
++
++    `visible_devices` is recorded because that directness has one precondition:
++    `gpu_id` is an index into the process's visible set, and it only equals the
++    device ordinal the profiler reports while every rank shares one visible set.
++    Under `SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS` each rank sees a single device
++    and calls it 0, so every rank would claim device 0. Recording what each rank
++    could see lets the reader detect that and refuse, instead of silently
++    folding the whole run onto one device.
++    """
++    return {
++        "schema_version": WORKER_SCHEMA_VERSION,
++        "input_adapter": INPUT_ADAPTER,
++        "pid": int(pid),
++        "device_id": int(device_id),
++        "visible_devices": visible_devices,
++        "tp_rank": int(tp_rank),
++        "dp_rank": int(dp_rank or 0),
++        "pp_rank": int(pp_rank),
++        "tp_size": int(tp_size),
++        "dp_size": int(dp_size),
++    }
++
++
++def emit_worker_record(**kwargs: Any) -> None:
++    _emit(_WORKER_RECORD_NAME, build_worker_record(**kwargs))
++
++
++# ── iteration ────────────────────────────────────────────────────────────────
++
++
++def emit_iteration_record(**kwargs: Any) -> None:
++    _emit(_ITERATION_RECORD_NAME, build_iteration_record(**kwargs))
++
++
++def emit_iteration_from_geometry(
++    *,
++    iteration_index: Optional[int],
++    geometry: Optional[IterationGeometry],
++    observed_end_monotonic_ns: int,
++) -> None:
++    """Close the record opened by `capture_iteration_geometry` at dispatch.
++
++    A batch with no geometry was dispatched while the flag was off, so it has no
++    start timestamp either and is skipped rather than reported with a zero one.
++    """
++    if geometry is None:
++        return
++    emit_iteration_record(
++        iteration_index=iteration_index,
++        observed_start_monotonic_ns=geometry.launch_monotonic_ns,
++        observed_end_monotonic_ns=observed_end_monotonic_ns,
++        prefill_chunk_pairs=geometry.prefill_chunk_pairs,
++        decode_kv_lens=geometry.decode_kv_lens,
++        speculative=geometry.speculative,
++        decode_request_progress=geometry.decode_request_progress,
++    )
++
++
++# ── request timing, scheduler side ───────────────────────────────────────────
++
++
++def build_request_timing_record(
++    *,
++    request_id: str,
++    queued_monotonic: float,
++    scheduled_monotonic: float,
++    first_token_monotonic: float,
++    last_token_monotonic: float,
++    num_output_tokens: int,
++) -> Optional[dict[str, Any]]:
++    """Split a finished request's scheduler-side latency.
++
++    Returns `None` -- rather than a record full of negative or zero durations --
++    when a timestamp is missing or the four are out of order. A request that was
++    aborted, or finished during a phase that never stamped its boundary, has no
++    meaningful split, and a partial row would quietly skew the aggregate.
++    """
++    boundaries = (
++        queued_monotonic,
++        scheduled_monotonic,
++        first_token_monotonic,
++        last_token_monotonic,
++    )
++    if any(boundary <= 0.0 for boundary in boundaries) or num_output_tokens <= 0:
++        return None
++    if (
++        not queued_monotonic
++        <= scheduled_monotonic
++        <= first_token_monotonic
++        <= (last_token_monotonic)
++    ):
++        return None
++
++    decode_ms = (last_token_monotonic - first_token_monotonic) * 1000.0
++    return {
++        "schema_version": REQUEST_TIMING_SCHEMA_VERSION,
++        "input_adapter": INPUT_ADAPTER,
++        "engine_request_id": request_id,
++        "engine_core_ttft_ms": (first_token_monotonic - queued_monotonic) * 1000.0,
++        "engine_queue_wait_ms": (scheduled_monotonic - queued_monotonic) * 1000.0,
++        "engine_first_schedule_to_first_token_ms": (
++            first_token_monotonic - scheduled_monotonic
++        )
++        * 1000.0,
++        "engine_core_decode_ms": decode_ms,
++        "num_output_tokens": int(num_output_tokens),
++        # A one-token request has no inter-token interval, so it contributes no
++        # TPOT sample. JSON null keeps that distinct from a measured zero.
++        "engine_core_tpot_ms": (
++            decode_ms / (num_output_tokens - 1) if num_output_tokens > 1 else None
++        ),
++    }
++
++
++def emit_request_timing_record(**kwargs: Any) -> None:
++    record = build_request_timing_record(**kwargs)
++    if record is not None:
++        _emit(_REQUEST_TIMING_RECORD_NAME, record)
++
++
++# ── request timing, API server side ──────────────────────────────────────────
++
++
++def build_api_request_timing_record(
++    *,
++    request_id: str,
++    created_monotonic: float,
++    tokenize_finish_monotonic: float,
++    dispatch_monotonic: float,
++    dispatch_finish_monotonic: float,
++    first_token_monotonic: float,
++    last_token_monotonic: float,
++    finished_monotonic: float,
++    output_tokens: int,
++) -> Optional[dict[str, Any]]:
++    """Split the API-server span the client waits on, ahead of the scheduler.
++
++    Every subtraction here is between two API-process timestamps. SGLang does
++    calibrate its API and scheduler clocks against each other, but this record
++    does not lean on that: it reports one domain, and the scheduler-side
++    `RequestTiming` record reports the other, exactly as the vLLM fork does.
++
++    The field set is a subset of the vLLM fork's, and deliberately so: vLLM
++    splits the wait for the first output across its output collector and its
++    per-request generator, handoffs SGLang does not have -- it moves outputs over
++    its own IPC and the phases are not separable from outside. Reporting the
++    parent span and the two dispatch segments states what is true here rather
++    than inventing a split to fill the schema.
++    """
++    boundaries = (
++        created_monotonic,
++        tokenize_finish_monotonic,
++        dispatch_monotonic,
++        dispatch_finish_monotonic,
++        first_token_monotonic,
++        last_token_monotonic,
++        finished_monotonic,
++    )
++    if any(boundary <= 0.0 for boundary in boundaries):
++        return None
++    if not created_monotonic <= first_token_monotonic <= last_token_monotonic:
++        return None
++
++    record = {
++        "schema_version": API_REQUEST_TIMING_SCHEMA_VERSION,
++        "input_adapter": INPUT_ADAPTER,
++        "api_request_id": request_id,
++        "output_tokens": int(output_tokens),
++        # Tokenization is the frontend work vLLM calls "prepare"; naming it the
++        # same keeps the two engines' waterfalls stackable.
++        "api_frontend_prepare_ms": (tokenize_finish_monotonic - created_monotonic)
++        * 1000.0,
++        # The whole wait for the first output, prepare excluded -- the parent of
++        # the two dispatch segments below, not the residual left after them.
++        # That nesting is the vLLM fork's, and the report checks it: the parts
++        # an engine reports must fit inside this span.
++        "api_first_output_wait_ms": (first_token_monotonic - tokenize_finish_monotonic)
++        * 1000.0,
++        "api_stream_activation_ms": (dispatch_monotonic - tokenize_finish_monotonic)
++        * 1000.0,
++        "api_add_request_ms": (dispatch_finish_monotonic - dispatch_monotonic) * 1000.0,
++        "api_token_output_receive_span_ms": (
++            last_token_monotonic - first_token_monotonic
++        )
++        * 1000.0,
++        "api_terminal_tail_ms": (finished_monotonic - last_token_monotonic) * 1000.0,
++    }
++    return record
++
++
++def emit_api_request_timing_record(**kwargs: Any) -> None:
++    record = build_api_request_timing_record(**kwargs)
++    if record is not None:
++        _emit(_API_REQUEST_TIMING_RECORD_NAME, record)
++
++
++# ── expert load ──────────────────────────────────────────────────────────────
++
++
++def build_expert_load_record(
++    *,
++    model: str,
++    eplb_step: int,
++    expert_parallel_size: int,
++    experts_per_token: int,
++    logical_expert_counts: Sequence[Sequence[int]],
++) -> dict[str, Any]:
++    """Routed load per *logical* expert, per layer.
++
++    Logical rather than physical: the physical placement is what EPLB is about
++    to change, so a physical histogram is only meaningful next to the mapping
++    that produced it. The simulator reasons about logical experts.
++    """
++    return {
++        "schema_version": EXPERT_LOAD_SCHEMA_VERSION,
++        "input_adapter": INPUT_ADAPTER,
++        "model": model,
++        "eplb_step": int(eplb_step),
++        "expert_parallel_size": int(expert_parallel_size),
++        "experts_per_token": int(experts_per_token),
++        "logical_expert_counts": [
++            [int(count) for count in layer_counts]
++            for layer_counts in logical_expert_counts
++        ],
++    }
++
++
++def emit_expert_load_record(**kwargs: Any) -> None:
++    _emit(_EXPERT_LOAD_RECORD_NAME, build_expert_load_record(**kwargs))
++
++
++# ── bulk dumps ───────────────────────────────────────────────────────────────
++#
++# The records above are one small JSON object each, on the log. These two are a
++# different kind of thing: a single iteration's token IDs or per-layer expert
++# histograms are far too large for a log line, and are only wanted for a handful
++# of hand-picked iterations. So each writes JSONL to its own path, is off unless
++# that path is set, and takes an iteration selector (`3`, `10-20`, `0,5,100-110`)
++# that defaults to every iteration.
++#
++# Rows are appended under an exclusive lock so TP ranks sharing one path
++# interleave whole rows rather than half-lines.
++
++
++def parse_iterations(raw: str) -> Optional[set[int]]:
++    """Parse an iteration selector. `None` means "every iteration"."""
++    raw = raw.strip()
++    if not raw:
++        return None
++
++    selected: set[int] = set()
++    for part in raw.split(","):
++        part = part.strip()
++        if not part:
++            continue
++        if "-" in part:
++            start_text, end_text = part.split("-", 1)
++            selected.update(range(int(start_text), int(end_text) + 1))
++        else:
++            selected.add(int(part))
++    return selected
++
++
++def _iteration_selected(iteration_index: Optional[int], raw_selector: str) -> bool:
++    selected = parse_iterations(raw_selector)
++    if selected is None:
++        return True
++    return iteration_index in selected
++
++
++def should_trace_token_iteration(iteration_index: Optional[int]) -> bool:
++    if not envs.SGLANG_VIBESIM_TOKEN_TRACE_PATH.get():
++        return False
++    return _iteration_selected(
++        iteration_index, envs.SGLANG_VIBESIM_TOKEN_TRACE_ITERS.get()
++    )
++
++
++def should_trace_routing_iteration(iteration_index: Optional[int]) -> bool:
++    if not envs.SGLANG_VIBESIM_ROUTING_TRACE_PATH.get():
++        return False
++    return _iteration_selected(
++        iteration_index, envs.SGLANG_VIBESIM_ROUTING_TRACE_ITERS.get()
++    )
++
++
++def _append_jsonl(path_text: str, row: dict[str, Any]) -> None:
++    path = Path(path_text)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    line = json.dumps(row, sort_keys=True) + "\n"
++    with path.open("a", encoding="utf-8") as handle:
++        fcntl.flock(handle, fcntl.LOCK_EX)
++        try:
++            handle.write(line)
++            handle.flush()
++        finally:
++            fcntl.flock(handle, fcntl.LOCK_UN)
++
++
++def _sequence_int_list(values: Any) -> list[int]:
++    if hasattr(values, "tolist"):
++        values = values.tolist()
++    return [int(value) for value in values]
++
++
++def _device_provenance() -> dict[str, Any]:
++    import torch
++
++    return {
++        "timestamp_unix": time.time(),
++        "pid": os.getpid(),
++        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
++        "local_cuda_device": (
++            torch.cuda.current_device() if torch.cuda.is_available() else None
++        ),
++    }
++
++
++def build_token_input_row(
++    *,
++    iteration_index: Optional[int],
++    token_ids: list[int],
++    request_ids: list[str],
++    num_scheduled_tokens: list[int],
++) -> dict[str, Any]:
++    """Split a flat token buffer back into per-request spans.
++
++    Kept free of torch and of the environment: the span arithmetic is the only
++    part that can silently attribute tokens to the wrong request, so it is the
++    part worth testing directly.
++    """
++    requests: list[dict[str, Any]] = []
++    offset = 0
++    for request_id, count in zip(request_ids, num_scheduled_tokens):
++        end = offset + count
++        requests.append(
++            {
++                "req_id": request_id,
++                "start": offset,
++                "end": end,
++                "num_scheduled_tokens": count,
++                "token_ids": token_ids[offset:end],
++            }
++        )
++        offset = end
++
++    return {
++        "schema_version": 1,
++        "input_adapter": INPUT_ADAPTER,
++        "iteration": iteration_index,
++        "tokens": len(token_ids),
++        "num_reqs": len(request_ids),
++        "req_ids": request_ids,
++        "num_scheduled_tokens": num_scheduled_tokens,
++        "token_ids_flat": token_ids,
++        "requests": requests,
++    }
++
++
++def dump_token_inputs(
++    *,
++    iteration_index: Optional[int],
++    input_ids: Any,
++    request_ids: list[str],
++    num_scheduled_tokens: Sequence[int],
++) -> None:
++    """Dump the scheduled input token IDs for alignment-only reruns.
++
++    Nothing else recovers the exact token stream the engine saw; a replay would
++    otherwise have to re-tokenize prompt text and hope it matches.
++    """
++    if not should_trace_token_iteration(iteration_index):
++        return
++    trace_path = envs.SGLANG_VIBESIM_TOKEN_TRACE_PATH.get()
++    if input_ids is None or not trace_path:
++        return
++
++    counts = [int(count) for count in num_scheduled_tokens]
++    token_ids = _sequence_int_list(input_ids)[: sum(counts)]
++    row = build_token_input_row(
++        iteration_index=iteration_index,
++        token_ids=token_ids,
++        request_ids=list(request_ids),
++        num_scheduled_tokens=counts,
++    )
++    row.update(_device_provenance())
++    _append_jsonl(trace_path, row)
++
++
++def grouped_gemm_block_stats(
++    *,
++    local_counts: list[int],
++    total_assignments: int,
++    global_num_experts: int,
++    block_m: int,
++) -> dict[str, Any]:
++    """Padding cost of one grouped GEMM launch, given a per-expert load vector.
++
++    The kernel sizes its launch for the worst case -- `total_assignments` plus
++    one short block per expert -- while only `local_padded` rows carry work, so
++    the ratio between them is how much of the launch is spent on padding. Pure
++    arithmetic, so the simulator's grouped-GEMM cost model can be checked
++    against it directly.
++    """
++    nonzero_counts = [count for count in local_counts if count > 0]
++    local_padded = sum(
++        int(math.ceil(count / block_m) * block_m) for count in nonzero_counts
++    )
++    sorted_token_ids_len = total_assignments + global_num_experts * (block_m - 1)
++    launch_m_blocks = int(math.ceil(sorted_token_ids_len / block_m))
++    effective_m_blocks = int(math.ceil(local_padded / block_m)) if local_padded else 0
++    return {
++        "block_m_assumed": block_m,
++        "local_padded": local_padded,
++        "sorted_token_ids_len": sorted_token_ids_len,
++        "launch_m_blocks": launch_m_blocks,
++        "effective_m_blocks": effective_m_blocks,
++        "m_block_overlaunch": (
++            launch_m_blocks / effective_m_blocks if effective_m_blocks else None
++        ),
++    }
++
++
++def dump_routing_summary(
++    *,
++    iteration_index: Optional[int],
++    per_layer_counts: Sequence[Sequence[int]],
++    global_num_experts: int,
++    top_k: int,
++    tokens: int,
++    block_m: int = 64,
++) -> None:
++    """Dump per-layer routed expert histograms for one nominated iteration.
++
++    Complements the `ExpertLoad` record, which reads EPLB's accumulated load and
++    therefore needs EPLB enabled and only fires on its rebalance steps. This one
++    is per-iteration and carries the grouped-GEMM padding arithmetic with it.
++    """
++    if not should_trace_routing_iteration(iteration_index):
++        return
++    trace_path = envs.SGLANG_VIBESIM_ROUTING_TRACE_PATH.get()
++    if not trace_path:
++        return
++
++    provenance = _device_provenance()
++    for layer_id, layer_counts in enumerate(per_layer_counts):
++        counts = [int(count) for count in layer_counts]
++        total_assignments = sum(counts)
++        row: dict[str, Any] = {
++            "schema_version": 1,
++            "input_adapter": INPUT_ADAPTER,
++            "iteration": iteration_index,
++            "layer_id": layer_id,
++            "tokens": int(tokens),
++            "top_k": int(top_k),
++            "total_assignments": total_assignments,
++            "global_num_experts": int(global_num_experts),
++            "local_counts": counts,
++            "local_assignments": total_assignments,
++            "local_count_min": min(counts) if counts else 0,
++            "local_count_max": max(counts) if counts else 0,
++            "local_nonzero_experts": len([count for count in counts if count > 0]),
++        }
++        row.update(
++            grouped_gemm_block_stats(
++                local_counts=counts,
++                total_assignments=total_assignments,
++                global_num_experts=int(global_num_experts),
++                block_m=block_m,
++            )
++        )
++        row.update(provenance)
++        _append_jsonl(trace_path, row)

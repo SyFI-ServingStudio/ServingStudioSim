@@ -1,0 +1,162 @@
+schema_version: 1
+pack: ergo_mxfp4_b300_tp8_ep8
+description: >-
+  Amazon Ergo MXFP4 (64 layers: 1 dense + 63 MoE, 256 experts top-8, hybrid
+  global/512-window GQA 64Q/8KV) on one HGX B300 NVL8 node (8xB300 SXM6 AC, SM103,
+  lor compute nebius uk-south1). TP8 attention
+  with EP8 MoE (deep_gemm_mega_moe), FlashInfer + TRT-LLM attention, FP8 KV cache on global
+  layers (BF16 on sliding-window layers), DSpark proposer (k=8, FLASH_ATTN, draft KV pool),
+  vLLM amazon-fmr-ergo (7fd7b0f938), Rust frontend. Alignment phase 1 on tracked diverse_100 trace;
+  captures taken by hand on 2026-12-02 (logs/20261202_2_ergo_b300_vllm_diverse100, progress.md).
+recorded_on:
+  host: lor_compute_b300_nvl8
+  gpu: NVIDIA B300
+  checkpoint_snapshots:
+    ergo_mxfp4: models--Amazon-FMR--Ergo/snapshots/5700ec7df58ec686f71aff5705e640c03aa530f9
+    ergo_dspark: models--Amazon-FMR--Ergo-dspark/snapshots/dd6ea892381880c614a3b6167efb37ebd6dc781f
+  nsys_version: 2025.5.2
+  device_roles:
+    primary: 0,1,2,3,4,5,6,7
+gpu_time_multiplier:
+  value: 1.0119
+  status: measured
+  derived_from: decode-stage measured_gpu_cycle_ms / measured_ms (93315.4 / 92218.2 ms, n=5347 FULL-graph decode iterations, 2 outliers excluded as by the analyzer) from the B300 diverse_100 kernel-align (overall recommended_gpu_time_multiplier=1.0224); paired with worker.prefill_gpu_time_multiplier=1.0544 measured on mixed/prefill iterations (32060.2 / 30406.8 ms, n=301)
+  evidence: logs/20261203_ergo_b300_align/01_tp8_ep8_diverse_100/analysis_kernel/reports/alignment_iteration_report.json
+variants:
+  tp8_ep8_c8192_s64:
+    deployment: unified
+    gpu: NVIDIA B300
+    replicas: 1
+    checkpoint: ergo_mxfp4
+    draft_checkpoint: ergo_dspark
+    engine: vllm
+    # Ergo's vLLM exists only in the Ergo image (reference_engines/vllm-ergo).
+    reference_engine: vllm-ergo
+    backend: openai
+    run_name_prefix: ergo_mxfp4_b300_tp8_ep8
+    python_runtime:
+      packages:
+      - name: nvtx
+        version: 0.2.15
+        index_url: https://pypi.org/simple
+      environment:
+        HF_HUB_OFFLINE: '1'
+        VLLM_USE_RUST_FRONTEND: '1'
+        OMP_NUM_THREADS: '8'
+        VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+        VLLM_RPC_TIMEOUT: '600000'
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+        VLLM_WORKER_MULTIPROC_METHOD: spawn
+        VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: '2048'
+        VLLM_ENABLE_GEMM_RS: '1'
+        PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True'
+    server:
+      tp_size: 8
+      dp_size: 1
+      expert_parallel_size: 8
+      expert_count_reduction_group_size: 8
+      chunk_size: 8192
+      enable_server_load_tracking: true
+      api_server_count: 1
+      served_model_name: ergo-mxfp4
+      extra_args:
+      - --enable-prefix-caching
+      - --async-scheduling
+      - --enable-expert-parallel
+      - --moe-backend
+      - deep_gemm_mega_moe
+      - --attention-backend
+      - FLASHINFER
+      - --kv-cache-dtype
+      - fp8
+      - --kv-cache-dtype-skip-layers
+      - sliding_window
+      - --enable-batch-sharded-sampling
+      - --max-num-seqs
+      - '64'
+      - --draft-kv-pool
+      - --seed
+      - '0'
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":8192,"max_decode_cudagraph_capture_requests":64}'
+      - --attention-config
+      - '{"disable_flashinfer_q_quantization":true,"use_trtllm_attention":true,"flashinfer_balanced_decode":true,"flash_attn_balanced_decode":true}'
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+    arch:
+      type: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
+      model_config: model/config/ergo_mxfp4.json
+      draft_config: model/config/ergo_dspark.json
+      draft_tokens: 8
+      tp_size: 8
+      dp_size: 1
+      ep_fabric: nvlink
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@7d68f431935093151b5f3dc3a870e2823c15b406/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261201/manifest.json
+    worker:
+      type: speculative
+      max_batch_tokens: 8192
+      batch_policy: mix
+      draft_tokens: 8
+      acceptance_seed: 73
+      max_num_seqs: 64  # server --max-num-seqs
+      # vLLM 7fd7b0f938 prefix_cache_retention_interval=0 keeps sliding-window checkpoints at the
+      # latest replay boundary (a response end) and at prompt junctions (vllm/config/cache.py)
+      prefix_resume_points: prompt_and_response_end
+      prefill_gpu_time_multiplier: 1.0544
+    profile_passes:
+    - kind: workload_metrics
+      name: profile_workload
+      trace: workload
+    - kind: nsys
+      name: profile_nsys
+      trace: workload
+    - kind: token_corpus
+      name: profile_corpus
+      trace: workload
+    input_builder:
+      type: speculative_engine_text
+      draft_tokens: 8
+      measured_phase: forward
+    label_rules: label_rules/manifest.json
+cases:
+- index: 1
+  name: tp8_ep8_diverse_100
+  variant: tp8_ep8_c8192_s64
+  phase: 1
+  purpose: 'alignment Phase 1: the tracked diverse_100 trace at its recorded arrival times.'
+  coverage: [diverse_100]
+  max_model_len: 131072
+  max_concurrency: 64
+  chunk_size: 8192
+  speculative_acceptance: &from_capture
+    status: from_capture
+  speculative_acceptance_by_output_position: *from_capture
+  profile_arrival_mode: trace-timed
+  simulation_arrival_mode: trace_timed
+  gpu_memory_utilization: 0.90
+  capture_seconds: 60.0
+  device_role: primary
+  workload_trace:
+    path: trace/diverse_100.csv
+  attn_gpu_memory_gb: *from_capture
+- index: 2
+  name: tp8_ep8_diverse_100_per_request_acceptance
+  variant: tp8_ep8_c8192_s64
+  phase: 2
+  purpose: 'case 01 replayed with each request''s own measured acceptance (speculative_acceptance_per_request): separates the acceptance spread from the step-time model. Shares case 01''s captures.'
+  coverage: [diverse_100]
+  max_model_len: 131072
+  max_concurrency: 64
+  chunk_size: 8192
+  speculative_acceptance: {status: from_capture}
+  speculative_acceptance_by_output_position: *from_capture
+  speculative_acceptance_per_request: *from_capture
+  profile_arrival_mode: trace-timed
+  simulation_arrival_mode: trace_timed
+  gpu_memory_utilization: 0.90
+  capture_seconds: 60.0
+  device_role: primary
+  workload_trace:
+    path: trace/diverse_100.csv
+  attn_gpu_memory_gb: *from_capture

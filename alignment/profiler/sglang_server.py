@@ -296,11 +296,18 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
     if timeout is None:
         timeout = 120.0 if active else 600.0
     payload = json.dumps({"activities": ["CUDA_PROFILER"]}).encode() if active else b"{}"
+    headers = {"Content-Type": "application/json"}
+    # Newer SGLang (e.g. the Ergo image) marks /start_profile and /stop_profile
+    # `admin_force`: they answer 403 unless the server was started with
+    # --admin-api-key and the request carries it as a bearer token.
+    admin_api_key = os.environ.get("SGLANG_ADMIN_API_KEY")
+    if admin_api_key:
+        headers["Authorization"] = f"Bearer {admin_api_key}"
     request = urllib.request.Request(
         f"{base_url}/{action}",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

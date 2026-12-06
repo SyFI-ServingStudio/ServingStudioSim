@@ -1,0 +1,139 @@
+schema_version: 1
+pack: ergo_mxfp4_b300_sglang_tp8_ep8
+description: >-
+  Amazon Ergo MXFP4 (64 layers: 1 dense + 63 MoE, 256 experts top-8, hybrid
+  global/512-window GQA 64Q/8KV) on one HGX B300 NVL8 node (8xB300 SXM6 AC, SM103,
+  lor compute nebius uk-south1) under SGLang's Ergo image (reference_engines/sglang-ergo:
+  lmsysorg/sglang:ergo sha256:0fc59d2f, upstream f27c133c, alignment patch v3).
+  TP8 attention (trtllm_mha, FP8 KV on every layer), MegaMoE EP8
+  (SGLANG_ERGO_MEGAMOE_IMPL=deepgemm, broadcast_y on each rank's ceil(T/8) slice),
+  DSpark block 8. Alignment phase 1 on the tracked diverse_100 trace; captures taken by
+  hand on 2026-12-02 (logs/20261202_0_ergo_b300_sglang_diverse100: profile_workload_v2,
+  profile_nsys_v2), routes from the vLLM capture of the same trace and model.
+recorded_on:
+  host: lor_compute_b300_nvl8
+  gpu: NVIDIA B300
+  checkpoint_snapshots:
+    ergo_mxfp4: models--Amazon-FMR--Ergo/snapshots/5700ec7df58ec686f71aff5705e640c03aa530f9
+    ergo_dspark: models--Amazon-FMR--Ergo-dspark/snapshots/dd6ea892381880c614a3b6167efb37ebd6dc781f
+  nsys_version: 2025.5.2
+  device_roles:
+    primary: 0,1,2,3,4,5,6,7
+variants:
+  tp8_ep8_c16384_s64_sglang:
+    deployment: unified
+    gpu: NVIDIA B300
+    replicas: 1
+    checkpoint: ergo_mxfp4
+    draft_checkpoint: ergo_dspark
+    engine: sglang
+    # SGLang's Ergo support and MegaMoE exist only in the Ergo image.
+    reference_engine: sglang-ergo
+    # `openai`: the SGLang driver has no tokens-only backend.
+    backend: openai
+    run_name_prefix: ergo_b300_tp8_sglang
+    python_runtime:
+      lock_timeout_seconds: 3600.0
+      install_timeout_seconds: 1800.0
+      packages:
+      - name: nvtx
+        version: 0.2.16
+        index_url: https://pypi.org/simple
+      environment:
+        HF_HUB_OFFLINE: '1'
+        SGLANG_ERGO_MEGAMOE_IMPL: deepgemm
+    server:
+      tp_size: 8
+      dp_size: 1
+      expert_parallel_size: 8
+      expert_count_reduction_group_size: 8
+      chunk_size: 16384
+      extra_args:
+      - --ep-size
+      - '8'
+      - --moe-a2a-backend
+      - megamoe
+      - --moe-runner-backend
+      - deep_gemm
+      - --attention-backend
+      - trtllm_mha
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --speculative-algorithm
+      - DSPARK
+      # --speculative-draft-model-path is rendered from draft_checkpoint.
+      - --enable-shared-experts-attn-tp
+      - --enable-fp32-lm-head
+      # The diverse_100 requests share no prefix, so the SWA pool ratio does not
+      # bind here; under multi-turn load use 0.2 (presets/public/Ergo notes).
+      - --swa-full-tokens-ratio
+      - '0.03'
+      - --max-running-requests
+      - '64'
+      - --random-seed
+      - '0'
+      - --tokenizer-worker-num
+      - '4'
+      # /start_profile is admin-only in this SGLang.
+      - --admin-api-key
+      - vibesim-local-capture
+    arch:
+      type: ergo_sglang_mxfp4_tp_attn_ep_moe_dspark
+      model_config: model/config/ergo_mxfp4.json
+      draft_config: model/config/ergo_dspark.json
+      draft_tokens: 8
+      tp_size: 8
+      chunked_prefill_size: 16384
+      # The MegaMoE rows are measured on the routes of the vLLM capture of the
+      # same trace (SGLang's EPLB recorder does not support Ergo).
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@7d68f431935093151b5f3dc3a870e2823c15b406/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261201/manifest.json
+    worker:
+      type: speculative
+      max_batch_tokens: 16384
+      # SGLang runs an extend batch or a decode batch, never both
+      # (enable_mixed_chunk=False in the server's argument dump).
+      batch_policy: separate-prefill-priority
+      draft_tokens: 8
+      acceptance_seed: 73
+      max_num_seqs: 64  # server --max-running-requests
+    profile_passes:
+    - kind: workload_metrics
+      name: profile_workload
+      trace: workload
+    - kind: nsys
+      name: profile_nsys
+      trace: workload
+    input_builder:
+      type: speculative_engine_text
+      draft_tokens: 8
+      measured_phase: forward
+    label_rules: label_rules/manifest.json
+cases:
+- index: 1
+  name: tp8_ep8_diverse_100
+  variant: tp8_ep8_c16384_s64_sglang
+  phase: 1
+  purpose: 'alignment Phase 1: the tracked diverse_100 trace at its recorded arrival times.'
+  coverage: [diverse_100]
+  max_model_len: 262144
+  max_concurrency: 64
+  chunk_size: 16384
+  speculative_acceptance: &from_capture
+    status: from_capture
+  speculative_acceptance_by_output_position: *from_capture
+  profile_arrival_mode: trace-timed
+  simulation_arrival_mode: trace_timed
+  gpu_memory_utilization: 0.85
+  capture_seconds: 60.0
+  device_role: primary
+  workload_trace:
+    path: trace/diverse_100.csv
+  # SGLang has no KV-pool extractor, so the value is the server log's.
+  attn_gpu_memory_gb:
+    value: 92.0
+    status: measured
+    derived_from: >-
+      profile_workload server log (logs/20261202_0_ergo_b300_sglang_diverse100/profile_workload_v2):
+      max_total_num_tokens=22450816 FP8 tokens on the 16 global layers = 4096 B/token/GPU -> 91.96 GB/GPU
+    evidence: logs/20261202_0_ergo_b300_sglang_diverse100/profile_workload_v2/sglang/ (server log, line 379)

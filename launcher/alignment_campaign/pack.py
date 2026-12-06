@@ -79,6 +79,7 @@ CAPTURE_FIELDS = (
     "attn_gpu_memory_gb",
     "speculative_acceptance",
     "speculative_acceptance_by_output_position",
+    "speculative_acceptance_per_request",
 )
 KV_POOL_RULE = (
     "the workload pass's server log: the smallest rank's vLLM `Extended KV cache to N blocks "
@@ -92,6 +93,12 @@ BY_POSITION_RULE = (
     "the workload pass's metrics_jsonl decode_request_progress: per bucket of "
     "output_tokens_before, the distribution of accepted drafts 0..K per verify round "
     "(calibration.buckets_from_metrics)"
+)
+
+PER_REQUEST_RULE = (
+    "the workload pass's metrics_jsonl decode_request_progress: per request, the distribution "
+    "of accepted drafts 0..K over its own verify rounds, as a conditional chain "
+    "(calibration.per_request_chains); keyed by trace request id"
 )
 
 #: `phase` values a case may declare: alignment Phase 1 (the per-deployment
@@ -208,6 +215,9 @@ class Variant:
     label_rules: str
     python_runtime: dict[str, Any] | None = None
     replicas: int = 1
+    #: The reference_engines/ variant whose image runs the captures (e.g.
+    #: `sglang-ergo`); empty means `engine`'s own image.
+    reference_engine: str = ""
     #: Stem of each rendered profile config's `name:`. Purely an identity label,
     #: but pinning it lets a migrated pack reproduce an accepted config byte-wise.
     run_name_prefix: str = ""
@@ -263,6 +273,12 @@ class Case:
     #: request's declared output length crosses into that request's chain, so
     #: short and long requests stop sharing one token-weighted chain.
     speculative_acceptance_by_output_position: Calibrated | None = None
+    #: Opt-in, `{status: from_capture}` only: each request's own realized
+    #: acceptance from the capture (`value` maps a trace request id to its
+    #: conditional chain). Requests the capture did not decode keep the chain
+    #: the two fields above give. This replays the measured run's per-request
+    #: spread, so it explains a capture rather than predicting a new workload.
+    speculative_acceptance_per_request: Calibrated | None = None
     #: 1 for an alignment Phase 1 case (the per-deployment diverse_100 merge
     #: check), 2 otherwise. Alignment Phase 2 is the full matrix, Phase 1 cases
     #: included.
@@ -285,6 +301,8 @@ class Case:
             found["speculative_acceptance_by_output_position"] = (
                 self.speculative_acceptance_by_output_position
             )
+        if self.speculative_acceptance_per_request is not None:
+            found["speculative_acceptance_per_request"] = self.speculative_acceptance_per_request
         return found
 
     @property
@@ -594,6 +612,9 @@ def _variant(name: str, raw: Any) -> Variant:
             else dict(_typed(python_runtime, dict, f"{where}.python_runtime"))
         ),
         replicas=_typed(body.pop("replicas", 1), int, f"{where}.replicas"),
+        reference_engine=_typed(
+            body.pop("reference_engine", ""), str, f"{where}.reference_engine"
+        ),
         run_name_prefix=_typed(body.pop("run_name_prefix", ""), str, f"{where}.run_name_prefix"),
         raw_overrides=dict(body.pop("raw_overrides", {}) or {}),
         draft_checkpoint=(
@@ -626,6 +647,7 @@ def _case(raw: Any, index_hint: int) -> Case:
     chunk_size_raw = body.pop("chunk_size", None)
     acceptance_raw = body.pop("speculative_acceptance", None)
     by_position_raw = body.pop("speculative_acceptance_by_output_position", None)
+    per_request_raw = body.pop("speculative_acceptance_per_request", None)
     rate_raw = body.pop("rate", None)
     kernel_raw = body.pop("kernel_trace", None)
     window_raw = body.pop("analyze_iterations", None)
@@ -706,6 +728,11 @@ def _case(raw: Any, index_hint: int) -> Case:
             f"{where}.speculative_acceptance_by_output_position",
             capture_rule=BY_POSITION_RULE,
         ),
+        speculative_acceptance_per_request=None if per_request_raw is None else _calibrated(
+            per_request_raw,
+            f"{where}.speculative_acceptance_per_request",
+            capture_rule=PER_REQUEST_RULE,
+        ),
         phase=phase,
     )
     _reject_extra(body, where)
@@ -717,6 +744,18 @@ def _case(raw: Any, index_hint: int) -> Case:
             type(value) not in (int, float) or not 0 <= value <= 1 for value in probabilities
         ):
             raise PackError(f"{where}.speculative_acceptance.value must be a non-empty probability list")
+    per_request = case.speculative_acceptance_per_request
+    if per_request is not None and case.speculative_acceptance is None:
+        raise PackError(
+            f"{where}: speculative_acceptance_per_request refines speculative_acceptance and needs it"
+        )
+    if per_request is not None and not per_request.from_capture and not (
+        isinstance(per_request.value, dict)
+        and all(isinstance(chain, list) for chain in per_request.value.values())
+    ):
+        raise PackError(
+            f"{where}.speculative_acceptance_per_request.value must map request ids to chains"
+        )
     by_position = case.speculative_acceptance_by_output_position
     if by_position is not None and case.speculative_acceptance is None:
         raise PackError(
