@@ -253,6 +253,28 @@ pub fn build_configs(
             draft_graph_sizes,
         });
     }
+    if let Some(mega) = &parallel.vllm_mega_moe {
+        // The draft's MoE layers are `DeepseekV4MoE` too, on the same backend.
+        let slots = dspark.num_experts + mega.draft_num_redundant_experts;
+        if slots % DP_SIZE != 0 {
+            return Err(BuildError::FitFailed {
+                kind: "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
+                reason: format!("{slots} draft expert slots must split over {DP_SIZE} EP ranks"),
+            });
+        }
+        for layer in [&mut draft_first, &mut draft_rest] {
+            // Every draft layer routes from the draft's one demand row.
+            let rows = vec![0; layer.layers.len()];
+            layer.mega = Some(dp_arch::vllm_mega_ffn_config(
+                &layer.ffn,
+                &rows,
+                mega.draft_num_redundant_experts,
+                // The draft MoE routes uniformly (no capture), so no runs.
+                None,
+                max_rank_tokens,
+            )?);
+        }
+    }
     Ok(DeepseekV41DpDsparkConfigs {
         draft_tokens,
         num_draft_layers: dspark.num_draft_layers,
@@ -921,6 +943,7 @@ mod tests {
             cudagraph_capture_sizes: vllm_default_cudagraph_capture_sizes(2048),
             deepinfer: None,
             dp_size: DP_SIZE,
+            vllm_mega_moe: None,
         }
     }
 
