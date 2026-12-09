@@ -116,6 +116,7 @@ sweep.py       Top-level flow: `run_single` / `run_sweep`. Resume markers,
                resource-scheduled parallel launch, sweep-axis aggregation contract.
 cache_build.py Prebuild profile.db per unique cache key, sequentially (INV-3),
                so parallel runs don't race the GPU / SQLite. `--cache-report`.
+               Then one trace cache per distinct trace (`build-trace-cache`).
 kv_report.py   `--kv-report[-json]`: the binary's structure-only `kv-cache` report
                per distinct candidate.
 metadata.py    Repro metadata written BEFORE spawn (INV-2): preset.json,
@@ -217,7 +218,21 @@ Two concurrency mechanisms have different ownership:
 | `profiling/profile_db/` | exclusive for cache/predict, shared for simulation | no JIT/SQLite writer races; warm simulations may overlap |
 | concrete `log_dir` | exclusive | two launcher instances never write one run concurrently |
 | simulation slot | in-process semaphore | bounds active simulator roots |
+| host memory | in-process memory gate | a run starts only if the host keeps a reserve after it (below) |
 | analysis slot | independent in-process semaphore | renderer/trace load does not consume simulation capacity |
+
+**Memory gate** (`workflow/memory.py`). `--parallelism` counts runs, not
+bytes: on 2026-12-03, 240 AgentX runs at ~7 GB private memory each hung a
+1.5 TB swapless host. A sweep's run therefore also waits, after its slot, until
+`MemAvailable - (what running runs may still grow to) - its estimate >= reserve`.
+A run's estimate is 1.1x the largest private (`RssAnon`) peak of a finished
+successful run with the same deployment and trace files, sampled every 2 s;
+before one finishes, `VIBESIM_RUN_MEM_GB` (default 8) or a running peak if
+larger. The reserve is `VIBESIM_MEM_RESERVE_GB` (default max(16 GB, 5% of
+MemTotal)). The first run always starts; `VIBESIM_MEM_GATE=off` disables the
+gate. It runs wherever the sweep runs, so a `--remote` sweep is gated by the
+remote host's memory. A held sweep prints `[memory] holding runs: ...` at most
+once a minute.
 
 Cross-launcher leases use `fcntl.flock`; lock-file presence is never treated as
 ownership, so kernel cleanup after a crash is authoritative. Per-holder JSON is
@@ -592,6 +607,16 @@ and collects every leaf whose ParamDef is tagged `affects_cache`. Runs differing
 only in non-kernel params (request rate, replicas, `log_dir`, …) collapse to one
 prebuild. `--cache-report` runs the binary's `dry-run` per key to show coverage
 without building anything.
+
+After the kernel caches, `prebuild_trace_caches` runs `simulator
+build-trace-cache` once per distinct trace (trace files + input format + tags),
+up to 4 at once, so a sweep's runs map the parsed trace
+(`simulator/src/sim/frontend/cache.rs`) instead of each parsing it. A trace
+already cached costs one mapping; a build that fails is only reported (each run
+then parses the trace itself). `--rebuild-trace-cache` rewrites every trace's
+cache; `VIBESIM_TRACE_CACHE=off` turns the cache and this step off. A `--remote`
+job sets `VIBESIM_TRACE_CACHE_DIR` to `<workdir>/trace-cache`, shared by every
+code version on that host, and `.trace_cache/` is never shipped.
 
 ### `energy:` — measure NVML energy, or refuse rows that lack it
 

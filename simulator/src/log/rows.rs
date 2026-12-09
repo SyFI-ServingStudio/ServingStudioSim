@@ -276,6 +276,18 @@ impl CostLogChunk {
         }
     }
 
+    /// Empty every buffer, keeping its capacity, so the chunk can be filled again.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.group_logs.clear();
+        self.slot_times.clear();
+        self.slot_covs.clear();
+        self.slot_flops.clear();
+        self.slot_bytes.clear();
+        self.slot_backends.clear();
+        self.slot_inputs.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

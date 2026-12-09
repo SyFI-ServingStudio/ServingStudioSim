@@ -172,7 +172,8 @@ speculative execution 仍只是被保真存储，在真实 consumer 与 capabili
 `RequestStore<Definition>` 把直接寻址和集合迭代拆成两种结构：
 
 - `Vec<Option<ActiveRequest<Definition>>>` 保留 O(1) dense id lookup；
-- startup 用 `reserve_slots(count)` 只预留 dense id slot；
+- 不在 startup 按 trace 行数预留 slot：`insert` 按需扩到已 release 的最大 id，
+  store 随 run 实际 release 的请求增长，而不是随 trace 行数增长；
 - `None` 表示 request 尚未 release；
 - Flow 收到 typed request 后以 owned `insert(request)` 填入 slot；
 - `arrived_ids` 按 release 顺序只记录 present slot，使 `len` 为 O(1)、

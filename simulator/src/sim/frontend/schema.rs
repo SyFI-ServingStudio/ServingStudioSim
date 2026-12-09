@@ -605,6 +605,8 @@ pub struct SourceIdentities {
     sessions: HashMap<String, u32>,
     session_order: Vec<String>,
     requests: Vec<String>,
+    /// A trace loaded from its cache reads ids from the mapped file instead.
+    cached: Option<std::sync::Arc<super::cache::CachedTrace>>,
 }
 
 impl SourceIdentities {
@@ -636,22 +638,44 @@ impl SourceIdentities {
         dense
     }
 
+    /// Ids read from a trace cache, materialized only on demand.
+    pub(super) fn from_cache(cached: std::sync::Arc<super::cache::CachedTrace>) -> Self {
+        Self {
+            cached: Some(cached),
+            ..Self::default()
+        }
+    }
+
+    /// Every session id in dense order. Loaded (not cached) traces only.
     pub fn session_source_ids(&self) -> &[String] {
         &self.session_order
     }
 
+    /// Every request id in dense order. Loaded (not cached) traces only.
     pub fn request_source_ids(&self) -> &[String] {
         &self.requests
     }
 
     /// Dense request `id` in the trace's own name (its ordinal if unnamed).
     pub fn request_source_id(&self, id: RequestId) -> String {
-        source_or_ordinal(&self.requests, id.0)
+        match &self.cached {
+            Some(cached) if (id.0 as usize) < cached.len() => {
+                cached.request_source_id(id.0 as usize).to_string()
+            }
+            Some(_) => id.0.to_string(),
+            None => source_or_ordinal(&self.requests, id.0),
+        }
     }
 
     /// Dense session `id` in the trace's own name (its ordinal if unnamed).
     pub fn session_source_id(&self, id: u32) -> String {
-        source_or_ordinal(&self.session_order, id)
+        match &self.cached {
+            Some(cached) if (id as usize) < cached.session_count() => {
+                cached.session_source_id(id as usize).to_string()
+            }
+            Some(_) => id.to_string(),
+            None => source_or_ordinal(&self.session_order, id),
+        }
     }
 }
 

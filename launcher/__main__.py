@@ -33,6 +33,7 @@ Sweep expansion belongs to `launcher.schema`. No `--web` / `--tui` / `--gui`
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,8 +140,17 @@ def _build_argparse():
         type=_positive_int,
         default=None,
         metavar="N",
-        help="Most runs of a sweep in flight at once (default: 200). Lower it when "
-        "each run needs a lot of memory.",
+        help="Most runs of a sweep in flight at once (default: 200). Runs also wait "
+        "for memory: one starts only if the host keeps a reserve after it "
+        "(VIBESIM_MEM_GATE=off disables; launcher/README.md 'Memory gate').",
+    )
+    parser.add_argument(
+        "--rebuild-trace-cache",
+        action="store_true",
+        help="Rewrite each trace's parsed-trace cache before the runs, even when "
+        "a matching one exists (simulator build-trace-cache --rebuild). Delete a "
+        "config's caches with `simulator clear-trace-cache <config>`; turn the "
+        "cache off with VIBESIM_TRACE_CACHE=off.",
     )
     parser.add_argument(
         "--build-type",
@@ -582,6 +592,10 @@ def _built_schema(args) -> Registry:
     # which still validates/expands against the schema).
     from .exec import cargo_build
 
+    if args.rebuild_trace_cache:
+        from .cache_build import TRACE_CACHE_REBUILD_ENV
+
+        os.environ[TRACE_CACHE_REBUILD_ENV] = "1"
     if not cargo_build(args.build_type, build_analyzer=not args.no_analyze):
         sys.exit("launcher preparation failed (see stage-specific error above)")
 
