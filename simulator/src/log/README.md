@@ -30,6 +30,14 @@ sends the buffer tails, closes the channel, and joins the writer, propagating it
 first error. Files are created **lazily** on the first non-empty write, so a
 stream that never produces a row leaves no file behind.
 
+`cost_log` chunks are recycled instead of swapped for fresh ones: after converting
+a chunk, the writer clears it (capacity kept) and hands it back on a second bounded
+channel (`RECYCLE_CAP` = 1), and the sim thread refills a returned chunk before it
+allocates. A chunk's buffers are up to `CHUNK_BYTE_BUDGET` (64 MB); freshly
+allocated, they can come back as untouched pages, and filling them page-faulted
+~2M times in a 3 h GLM-5.3-Flash DP8 run, which slowed the sim thread whenever the
+allocator had no freed memory to reuse.
+
 `cost_log` chunks are cut by rows, but their `slot_input` JSON is not bounded by
 rows. Readers decode by row count too, so a `slot_input` column must stay small
 per row, not just per write: inputs that carry one value per query row (the

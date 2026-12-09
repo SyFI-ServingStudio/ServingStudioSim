@@ -66,8 +66,10 @@ For the layer overview see `doc/detailed_design/L7.md`.
   that later runs memory-map: rows, source ids and accept-rate profiles, plus
   the release topology (`frontend/graph.rs`: each row's session successor and
   whether it enters through a predecessor). A row is decoded only when replay
-  releases it, so a cached load holds no per-row state of its own. The key is
-  the format version, a hash of the parsing and encoding sources, the declared
+  releases it, so a cached load holds no per-row state of its own; the
+  scheduler keeps the release facts of the head it is waiting on, so a head
+  held back by arrival or capacity is decoded once, not on every tick. The key
+  is the format version, a hash of the parsing and encoding sources, the declared
   format and tags, and each file's name, size and mtime; a stale or corrupt file
   is rebuilt, never fatal. `VIBESIM_TRACE_CACHE=off` disables it, `=rebuild`
   rewrites it, `VIBESIM_TRACE_CACHE_DIR` moves it; `simulator build-trace-cache`

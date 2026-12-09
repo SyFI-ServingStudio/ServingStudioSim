@@ -141,6 +141,12 @@ pub(super) struct ReplayScheduler {
     /// request with the permit time and incorrectly charge its deferred peers
     /// from their original trace arrival.
     capacity_backlogged: bool,
+    /// The head candidate the cursor rests on and its release facts, kept while
+    /// arrival or capacity holds it back. `next_ready` runs every tick, and a
+    /// held head would otherwise be re-read each time: its graph flag and, from
+    /// a cached trace, its record decoded from the mapping. Rows never change,
+    /// so the entry stays valid until the cursor moves past it.
+    head: Option<(usize, ReleaseMetadata)>,
 }
 
 /// Which top-level units currently hold a capacity slot.
@@ -282,6 +288,7 @@ impl ReplayScheduler {
             dependency,
             active,
             capacity_backlogged: false,
+            head: None,
         }
     }
 
@@ -306,7 +313,14 @@ impl ReplayScheduler {
                 if *cursor >= releases.len() {
                     return None;
                 }
-                let release = releases.get(*cursor);
+                let release = match self.head {
+                    Some((index, release)) if index == *cursor => release,
+                    _ => {
+                        let release = releases.get(*cursor);
+                        self.head = Some((*cursor, release));
+                        release
+                    }
+                };
                 let Some(release_time) = release_time(self.arrival, &release, now) else {
                     self.capacity_backlogged = false;
                     return None;
@@ -344,11 +358,18 @@ impl ReplayScheduler {
                 // through `ready` and must not be released twice.
                 let mut head = None;
                 while *cursor < releases.len() {
-                    if graph.has_predecessor(*cursor) {
-                        *cursor += 1;
-                        continue;
-                    }
-                    let release = releases.get(*cursor);
+                    let release = match self.head {
+                        Some((index, release)) if index == *cursor => release,
+                        _ => {
+                            if graph.has_predecessor(*cursor) {
+                                *cursor += 1;
+                                continue;
+                            }
+                            let release = releases.get(*cursor);
+                            self.head = Some((*cursor, release));
+                            release
+                        }
+                    };
                     // Arrival is checked before capacity so that a unit that has
                     // not arrived yet is never recorded as capacity-deferred.
                     let Some(release_time) = release_time(self.arrival, &release, now) else {
