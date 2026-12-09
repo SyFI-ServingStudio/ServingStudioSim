@@ -407,8 +407,8 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
         workload.tick_dt_us,
     );
     let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
-    // Reserve empty id slots; no fake request exists before replay releases it.
-    store.borrow_mut().reserve_slots(frontend.expected_count());
+    // No slots are reserved up front: the store opens them as replay releases
+    // ids, so it grows with what the run admits rather than with the trace.
 
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
     let mut flow = build_flow(&cfg, &bridge, Rc::clone(&store))?;

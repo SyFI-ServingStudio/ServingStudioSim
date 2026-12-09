@@ -72,10 +72,11 @@ For the layer overview see `doc/detailed_design/L7.md`.
   is rebuilt, never fatal. `VIBESIM_TRACE_CACHE=off` disables it, `=rebuild`
   rewrites it, `VIBESIM_TRACE_CACHE_DIR` moves it; `simulator build-trace-cache`
   / `clear-trace-cache <config>` build or delete a config's cache, and the
-  launcher builds one per distinct trace before a sweep. `RequestStore::reserve_slots` creates empty
-  `Option` slots; requests are inserted only when the scheduler releases them.
-  Compact arrived/admitted id indexes keep lifecycle scans proportional to the
-  relevant live set rather than the full reserved trace.
+  launcher builds one per distinct trace before a sweep. `RequestStore` opens
+  empty `Option` slots on demand up to the largest released id; requests are
+  inserted only when the scheduler releases them. Compact arrived/admitted id
+  indexes keep lifecycle scans proportional to the relevant live set rather
+  than every slot.
 - **`run.rs` (L7-β) — `run_sim`.** The single tick loop. Returns
   `anyhow::Result<RunSummary>`.
 
