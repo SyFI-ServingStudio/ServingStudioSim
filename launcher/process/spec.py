@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +28,9 @@ class ProcessSpec:
     input_bytes: bytes | None = None
     timeout_seconds: float | None = None
     name: str = "process"
+    #: Called with the root PID right after spawn (async `run` only), e.g. so
+    #: the memory gate can sample the run's memory.
+    on_start: Callable[[int], None] | None = None
 
     def __post_init__(self) -> None:
         if not self.argv:

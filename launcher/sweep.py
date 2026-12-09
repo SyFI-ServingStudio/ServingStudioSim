@@ -46,6 +46,7 @@ from .process.markers import COMPLETE_MARKER, has_marker, mark_complete
 from .schema import build_cli_command, log_dir_of, validate_unique_log_dirs
 from .schema.loader import Registry
 from .workflow import ResourceScheduler, StageKind, simulation_workflow
+from .workflow.memory import MemoryGate
 
 # Resume marker (INV-5) — `COMPLETE_MARKER` / `has_marker` / `mark_complete` now
 # live in `process/markers.py` so `alignment-campaign run` skips completed phases
@@ -181,7 +182,7 @@ async def _launch_one(
             spec=simulate_spec,
             resources=["simulation-slot", "profile-db:shared"],
         )
-        async with scheduler.simulation_slot():
+        async with scheduler.simulation_slot(memory_key(params)) as memory_ticket:
             async with _LAUNCHER_LEASES.profile_database(write=False):
                 journal.update(
                     StageKind.SIMULATE.value,
@@ -195,7 +196,10 @@ async def _launch_one(
                         log_dir,
                         env=env,
                         name=StageKind.SIMULATE.value,
+                        on_start=memory_ticket.started if memory_ticket else None,
                     )
+                    if memory_ticket is not None:
+                        memory_ticket.succeeded = result.succeeded
                 except asyncio.CancelledError:
                     journal.update(
                         StageKind.SIMULATE.value,
@@ -463,7 +467,9 @@ async def _run_sweep_async(
                 print("[error] cache prebuild failed; aborting sweep")
                 return 1
 
-            scheduler = ResourceScheduler(parallelism)
+            # Memory-aware admission (`workflow.memory`): --parallelism bounds
+            # the runs in flight, the gate keeps them within the host's RAM.
+            scheduler = ResourceScheduler(parallelism, memory=MemoryGate.from_env())
             for params in pending:
                 RunJournal(Path(log_dir_of(params))).update(
                     StageKind.ENSURE_CACHE.value,
@@ -500,6 +506,14 @@ async def _run_sweep_async(
         return 0 if succeeded else 1
     finally:
         experiment_directory_lease.release()
+
+
+def memory_key(params: dict) -> tuple:
+    """Runs whose memory the gate estimates together: same deployment over the
+    same trace files (the trace's size drives a run's private memory)."""
+    workload = params.get("workload") or {}
+    traces = tuple(str(path) for path in workload.get("trace_files") or ())
+    return (params.get("deployment"), traces)
 
 
 def _experiment_root(param_sets: list[dict]) -> Path:

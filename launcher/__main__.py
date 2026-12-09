@@ -140,8 +140,9 @@ def _build_argparse():
         type=_positive_int,
         default=None,
         metavar="N",
-        help="Most runs of a sweep in flight at once (default: 200). Lower it when "
-        "each run needs a lot of memory.",
+        help="Most runs of a sweep in flight at once (default: 200). Runs also wait "
+        "for memory: one starts only if the host keeps a reserve after it "
+        "(VIBESIM_MEM_GATE=off disables; launcher/README.md 'Memory gate').",
     )
     parser.add_argument(
         "--rebuild-trace-cache",
