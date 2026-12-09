@@ -287,8 +287,8 @@ Optional: export a flamegraph SVG from an existing `perf.data` with the
   Past win: `final_phase` per-row `String` → `#[repr(u8)]` enum killed ~30M allocs.
 - `_PyEval_EvalFrameDefault` / `python_build` — the one-time L4 build. Should be
   small at 20000s; if large, you ran too short.
-- `slice::sort` — the per-batch-formation `projected_peak_kv` decode sort
-  (`admission_helpers.rs`). The TPOT per-token-gap sort was moved OFF the sim
+- `slice::sort` — the projected-peak decode sort
+  (`ResidentPartitionState::settle_peak`, once per step after item 11). The TPOT per-token-gap sort was moved OFF the sim
   thread to the writer thread (`log::rows::tpot_stats_ms`); if you see TPOT
   sorting on `simulator`, that regressed. Check `--comm` to see which thread.
 
@@ -330,6 +330,16 @@ real-time** after the watchdog fix below):
    `stride` (`cost_log_stride_iterations: 16`) or `"off"` removes it without
    changing any simulated number. Before profiling sim speed, check which mode
    the run used — a `full` run's writer thread and slot capture dominate.
+11. **Projected peak once per step, not once per request**: a resident
+   partition recomputed its projected KV peak (sort the batch by remaining
+   decode, ~16 probes each summing growth over the survivors) on every decode
+   entry and exit, so a step with k exits and entries cost O(k·n log n) and wall
+   per step grew ~quadratically with one worker's batch (MiniMax-M4 decode,
+   batch 4,096: `held_while_running` + sort + `recompute_peak` ≈ 77% of the sim
+   thread). Entry and exit now only invalidate it; the next read or advance
+   computes it, with identical outputs. If `held_while_running`, `slice::sort`
+   or `settle_peak` climb with batch size again, check that something between
+   entries and exits is not reading the peak per request.
 
 After 6–8 the top sim-thread cost is `SimpleDpFlow::tick` (~29%, the 200M-tick
 orchestration) and per-iteration allocation (~14%, see dhat Step 4). The next

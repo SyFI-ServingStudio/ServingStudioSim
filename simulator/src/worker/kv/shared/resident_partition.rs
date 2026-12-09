@@ -18,6 +18,8 @@
 //! `decode_kv_lens` and drives the attention cost model. Charge is derived where
 //! capacity is being decided and never written back into `current_kv`.
 
+use std::cell::Cell;
+
 use crate::common::{IdMap, RequestId};
 use crate::worker::kv::shared::kv_accounting::{KvAccounting, SharedKvAccounting};
 
@@ -72,8 +74,11 @@ pub(crate) struct ResidentPartitionState {
     decode_index: IdMap<RequestId, usize>,
     /// Requests realized as prefill for the current iteration.
     prefill_admits: Vec<RequestId>,
-    /// Cached projected peak. Decode entry may raise it; decode exit may lower it.
-    cached_peak: u64,
+    /// Projected peak as of the last decode entry or exit; `None` until read.
+    /// Entry and exit only invalidate it, so a step that admits and finishes
+    /// many decodes sorts the batch once instead of once per request. An
+    /// advance settles it first, so the value never sees an advanced state.
+    cached_peak: Cell<Option<u64>>,
 }
 
 impl ResidentPartitionState {
@@ -85,7 +90,7 @@ impl ResidentPartitionState {
             decodes: Vec::new(),
             decode_index: IdMap::default(),
             prefill_admits: Vec::new(),
-            cached_peak: 0,
+            cached_peak: Cell::new(Some(0)),
         }
     }
 
@@ -236,6 +241,7 @@ impl ResidentPartitionState {
     /// Advance every live decode by `steps` tokens (each capped at its decode
     /// budget).
     pub(crate) fn advance_decodes(&mut self, steps: u32) {
+        self.settle_peak();
         for (_, state) in &mut self.decodes {
             if state.remaining_decode > 0 {
                 let (added, added_checkpoint) = state.advance(&self.accounting, steps);
@@ -250,6 +256,7 @@ impl ResidentPartitionState {
     /// The by-id index preserves the original insertion order while avoiding
     /// the old O(decodes × requests) scan.
     pub(crate) fn advance_subset(&mut self, requests: &[RequestId], steps: u32) {
+        self.settle_peak();
         for &request in requests {
             if let Some(&position) = self.decode_index.get(&request) {
                 let state = &mut self.decodes[position].1;
@@ -300,7 +307,7 @@ impl ResidentPartitionState {
                 checkpoint,
             },
         ));
-        self.recompute_peak();
+        self.cached_peak.set(None);
     }
 
     /// Remove one resident decode while preserving the order of all survivors.
@@ -312,20 +319,28 @@ impl ResidentPartitionState {
             }
             self.resident_units -= state.charge;
             self.checkpoint_units -= state.checkpoint;
-            self.recompute_peak();
+            self.cached_peak.set(None);
         }
     }
 
-    fn recompute_peak(&mut self) {
-        self.cached_peak = projected_peak(
+    /// Compute the projected peak of the current state if entry or exit
+    /// invalidated it. Before an advance this pins the value to the
+    /// pre-advance state, as computing it at every entry and exit did.
+    fn settle_peak(&self) -> u64 {
+        if let Some(peak) = self.cached_peak.get() {
+            return peak;
+        }
+        let peak = projected_peak(
             &self.accounting,
             self.resident_units,
             self.decodes.iter().map(|(_, state)| state),
         );
+        self.cached_peak.set(Some(peak));
+        peak
     }
 
     pub(crate) fn projected_peak_units(&self) -> u64 {
-        self.cached_peak
+        self.settle_peak()
     }
 }
 
@@ -597,6 +612,34 @@ mod tests {
             projected_peak(&accounting, 106, decodes.iter()),
             106 + (10 + 3) + 10
         );
+    }
+
+    /// Entry and exit defer the peak to the next read, but an advance must
+    /// not leak into it: the value stays the one of the last entry or exit.
+    #[test]
+    fn projected_peak_is_the_state_at_the_last_entry_or_exit() {
+        let mut partition = tokens(1000);
+        partition.begin_decode(request_id(1), 10, 1, 10);
+        partition.begin_decode(request_id(2), 0, 10, 0);
+        partition.begin_decode(request_id(3), 50, 4, 50);
+        partition.release_decode(request_id(3));
+        // Both grow one token before request 1 leaves: 10 + 2. Read on a
+        // copy, so the partition itself reaches the advance unsettled.
+        assert_eq!(partition.clone().projected_peak_units(), 12);
+
+        // Request 1 grows one token, request 2 three. Computed afresh the
+        // advanced state would project 14 (it already holds 14).
+        partition.advance_decodes(3);
+        assert_eq!(partition.resident_units(), 14);
+        assert_eq!(
+            projected_peak(
+                &partition.accounting,
+                partition.resident_units(),
+                partition.decodes.iter().map(|(_, state)| state),
+            ),
+            14
+        );
+        assert_eq!(partition.projected_peak_units(), 12);
     }
 
     #[test]
