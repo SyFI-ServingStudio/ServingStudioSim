@@ -116,6 +116,7 @@ sweep.py       Top-level flow: `run_single` / `run_sweep`. Resume markers,
                resource-scheduled parallel launch, sweep-axis aggregation contract.
 cache_build.py Prebuild profile.db per unique cache key, sequentially (INV-3),
                so parallel runs don't race the GPU / SQLite. `--cache-report`.
+               Then one trace cache per distinct trace (`build-trace-cache`).
 kv_report.py   `--kv-report[-json]`: the binary's structure-only `kv-cache` report
                per distinct candidate.
 metadata.py    Repro metadata written BEFORE spawn (INV-2): preset.json,
@@ -592,6 +593,16 @@ and collects every leaf whose ParamDef is tagged `affects_cache`. Runs differing
 only in non-kernel params (request rate, replicas, `log_dir`, …) collapse to one
 prebuild. `--cache-report` runs the binary's `dry-run` per key to show coverage
 without building anything.
+
+After the kernel caches, `prebuild_trace_caches` runs `simulator
+build-trace-cache` once per distinct trace (trace files + input format + tags),
+up to 4 at once, so a sweep's runs map the parsed trace
+(`simulator/src/sim/frontend/cache.rs`) instead of each parsing it. A trace
+already cached costs one mapping; a build that fails is only reported (each run
+then parses the trace itself). `--rebuild-trace-cache` rewrites every trace's
+cache; `VIBESIM_TRACE_CACHE=off` turns the cache and this step off. A `--remote`
+job sets `VIBESIM_TRACE_CACHE_DIR` to `<workdir>/trace-cache`, shared by every
+code version on that host, and `.trace_cache/` is never shipped.
 
 ### `energy:` — measure NVML energy, or refuse rows that lack it
 
