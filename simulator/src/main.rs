@@ -67,6 +67,14 @@ enum Cmd {
     Run(RunArgs),
     /// Prebuild the profile.db kernel cache, then exit without simulating.
     BuildCacheOnly(RunArgs),
+    /// Parse the config's trace and write its trace cache (skipped when a
+    /// matching one exists, unless `--rebuild`), then exit. The launcher runs
+    /// it once per trace before a sweep, so its runs map the cache instead of
+    /// parsing (`sim/frontend/cache.rs`).
+    BuildTraceCache(TraceCacheArgs),
+    /// Delete every trace cache of the config's trace (all layouts and
+    /// versions), then exit.
+    ClearTraceCache(RunArgs),
     /// Report how many kernel specs are missing from profile.db (the JIT work a
     /// cache build would do), per kernel, then exit without building or running.
     DryRun(DryRunArgs),
@@ -189,6 +197,15 @@ struct RunArgs {
     config: PathBuf,
 }
 
+#[derive(Args)]
+struct TraceCacheArgs {
+    /// Path to the structured run config (`.yaml` / `.yml` / `.json`).
+    config: PathBuf,
+    /// Parse and write the cache even when a matching one exists.
+    #[arg(long)]
+    rebuild: bool,
+}
+
 /// Parse a structured config file. YAML is a JSON superset, so `.json` uses the
 /// JSON parser (clearer errors) and everything else uses the YAML parser.
 fn load_config(path: &Path) -> Result<RunConfig> {
@@ -212,17 +229,25 @@ fn parse_file<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result
 /// the declared format and tags, the replay settings, then every row. Shared by
 /// `run` and `workload-plan`, so a plan is the requests a run would release.
 fn load_frontend(workload: &WorkloadSpec) -> Result<TraceFrontend> {
+    let (_, input_file_schema) = workload_schema(workload)?;
+    let arrival = ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?;
+    let capacity = CapacityLimit::parse(workload.max_concurrency.map(|n| n as usize))?;
+    LoadedTrace::load(&workload.trace_files, &input_file_schema, arrival, capacity)?
+        .into_current_text_frontend()
+}
+
+/// A workload's trace files and declared input schema.
+fn workload_schema(workload: &WorkloadSpec) -> Result<(Vec<PathBuf>, InputFileSchema)> {
     let input_file_format = InputFileFormat::parse(&workload.input_file_format)?;
     let input_file_tags = workload
         .input_file_tags
         .iter()
         .map(|tag| TraceTag::parse(tag))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let input_file_schema = InputFileSchema::new(input_file_format, input_file_tags)?;
-    let arrival = ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?;
-    let capacity = CapacityLimit::parse(workload.max_concurrency.map(|n| n as usize))?;
-    LoadedTrace::load(&workload.trace_files, &input_file_schema, arrival, capacity)?
-        .into_current_text_frontend()
+    Ok((
+        workload.trace_files.clone(),
+        InputFileSchema::new(input_file_format, input_file_tags)?,
+    ))
 }
 
 /// Compact wall-clock log timestamp: `[MM:SS.mmm]` (UTC minute-of-hour). Drops
@@ -293,6 +318,19 @@ fn dispatch(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Run(args) => cmd_run(&args.config),
         Cmd::BuildCacheOnly(args) => cmd_build_cache(&args.config),
+        Cmd::BuildTraceCache(args) => {
+            let (files, schema) = workload_schema(load_config(&args.config)?.workload())?;
+            let path = simulator::sim::frontend::build_trace_cache(&files, &schema, args.rebuild)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        Cmd::ClearTraceCache(args) => {
+            let (files, schema) = workload_schema(load_config(&args.config)?.workload())?;
+            for path in simulator::sim::frontend::clear_trace_cache(&files, &schema)? {
+                println!("removed {}", path.display());
+            }
+            Ok(())
+        }
         Cmd::DryRun(args) => cmd_dry_run(&args.run.config, args.report_json.as_deref()),
         Cmd::EmitBackends(args) => cmd_emit_backends(&args.config),
         Cmd::KvCache(args) => cmd_kv_cache(&args.run.config, args.json),

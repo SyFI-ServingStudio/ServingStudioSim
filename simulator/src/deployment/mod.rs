@@ -22,7 +22,7 @@ pub use config::{
 use anyhow::{bail, ensure, Context};
 
 use crate::arch::IterArchSel;
-use crate::common::{AcceptanceProfile, DecodingStrategy, SharedRequests, TooLong};
+use crate::common::{SharedRequests, TooLong};
 use crate::orchestrator::{Flow, PoolSpec};
 use crate::sim::TraceFrontend;
 use crate::timing::PerfApiBridge;
@@ -140,31 +140,23 @@ pub fn check_trace(cfg: &RunConfig, trace: &TraceFrontend) -> anyhow::Result<()>
         );
         let (mut long, mut long_ids) = (0usize, Vec::new());
         let (mut misfit, mut misfit_ids) = (0usize, Vec::new());
-        for (id, request) in trace.source_requests() {
-            let context = u64::from(request.session.declared_prefix_tokens())
-                + u64::from(request.prompt_tokens)
-                + u64::from(request.target_output_tokens.max(1));
+        trace.for_each_shape(|id, prefix, prompt, output, by_position| {
+            let context = u64::from(prefix) + u64::from(prompt) + u64::from(output.max(1));
             if context > u64::from(pool.max_model_len) {
                 long += 1;
                 if long_ids.len() < SHOWN {
-                    long_ids.push(id.clone());
+                    long_ids.push(trace.source_identities().request_source_id(id));
                 }
             }
-            if let (
-                Some(draft_tokens),
-                DecodingStrategy::Speculative {
-                    accept_rate: AcceptanceProfile::ByPosition(rates),
-                },
-            ) = (pool.draft_tokens, &request.decoding)
-            {
-                if rates.len() != draft_tokens as usize {
+            if let (Some(draft_tokens), Some(rates)) = (pool.draft_tokens, by_position) {
+                if rates != draft_tokens as usize {
                     misfit += 1;
                     if misfit_ids.len() < SHOWN {
-                        misfit_ids.push(id);
+                        misfit_ids.push(trace.source_identities().request_source_id(id));
                     }
                 }
             }
-        }
+        });
         if long > 0 {
             return Err(TooLong {
                 max_model_len: pool.max_model_len,

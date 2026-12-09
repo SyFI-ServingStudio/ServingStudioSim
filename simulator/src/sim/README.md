@@ -59,7 +59,20 @@ For the layer overview see `doc/detailed_design/L7.md`.
   `input_file_format: text-generation-independent`. An optional `prefix_len`
   column pins a resident prefix (`SessionInput::PinnedPrefix`); req-frontend
   does not declare it yet, so `frontend/pinned_prefix.rs` reads that format
-  itself when the column is present and defers to req-frontend otherwise. `RequestStore::reserve_slots` creates empty
+  itself when the column is present and defers to req-frontend otherwise.
+
+  A text-generation trace is parsed once into a binary **trace cache**
+  (`frontend/cache.rs`, default `.trace_cache/` next to the first trace file)
+  that later runs memory-map: rows, source ids and accept-rate profiles, plus
+  the release topology (`frontend/graph.rs`: each row's session successor and
+  whether it enters through a predecessor). A row is decoded only when replay
+  releases it, so a cached load holds no per-row state of its own. The key is
+  the format version, a hash of the parsing and encoding sources, the declared
+  format and tags, and each file's name, size and mtime; a stale or corrupt file
+  is rebuilt, never fatal. `VIBESIM_TRACE_CACHE=off` disables it, `=rebuild`
+  rewrites it, `VIBESIM_TRACE_CACHE_DIR` moves it; `simulator build-trace-cache`
+  / `clear-trace-cache <config>` build or delete a config's cache, and the
+  launcher builds one per distinct trace before a sweep. `RequestStore::reserve_slots` creates empty
   `Option` slots; requests are inserted only when the scheduler releases them.
   Compact arrived/admitted id indexes keep lifecycle scans proportional to the
   relevant live set rather than the full reserved trace.
