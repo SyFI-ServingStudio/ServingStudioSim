@@ -47,7 +47,9 @@
 //!   linear where that is faster at the shape.
 //! * **Fused conv + verify, commit v4.** The RecoverSSM conv + verify and the
 //!   commit on the persistent CUDA kernels (`cuda_persistent_wy_mma`;
-//!   `cuda_persistent_ws` or its 3xTF32 fold, the faster at the shape).
+//!   `cuda_persistent_ws` or its 3xTF32 fold, the faster at the shape). The
+//!   conv + verify is built for verify windows 4 and 8 (draft depths 3 and 7);
+//!   other depths run the fork's CuTe verify ([`design_kernels`]).
 //! * **DSA fused chain.** The hidden GEMM writes the fp32 split state in its
 //!   epilogue, the q-LoRA GEMM concatenates and Hadamard-quantizes in its
 //!   epilogue, `q_absorb` quantizes to fp8 in its epilogue, and the decode
@@ -140,6 +142,25 @@ pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
     // and (uncapped) shared expert; residual -0.7 / -1.6 / +0.4 / +1.2 us.
     moe_shared_overlap: 0.9557,
 };
+
+/// Verify windows (`1 + draft_tokens`) the vendored `cuda_persistent_wy_mma`
+/// conv + verify is compiled for (`-DSQ`, a compile-time parameter).
+pub const WY_MMA_CONV_VERIFY_WINDOWS: [u32; 2] = [4, 8];
+
+/// [`DESIGN_KERNELS`] at draft depth `draft_tokens`: at a verify window the
+/// vendored conv + verify has no build for, the fork's CuTe RecoverSSM verify
+/// (the only other kernel for the default conv pages).
+pub fn design_kernels(draft_tokens: u32) -> Glm53FlashDflash2Kernels {
+    let kda_conv_verify = if WY_MMA_CONV_VERIFY_WINDOWS.contains(&(draft_tokens + 1)) {
+        DESIGN_KERNELS.kda_conv_verify
+    } else {
+        crate::worklet::RECOVERSSM_CUTE_BACKENDS
+    };
+    Glm53FlashDflash2Kernels {
+        kda_conv_verify,
+        ..DESIGN_KERNELS
+    }
+}
 
 /// `sel` (this tag) as the `glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2`
 /// selector it fixes (module doc).
@@ -286,6 +307,29 @@ mod tests {
             assert!(
                 seen.insert(ours.0),
                 "kda_tp_gpus {b} built another b's tree"
+            );
+        }
+    }
+
+    /// Catches a draft depth priced on the vendored conv + verify at a
+    /// window it has no build for.
+    #[test]
+    fn depths_without_a_wy_mma_build_verify_on_the_fork_kernel() {
+        for k in 1..=7 {
+            let kernels = design_kernels(k);
+            let expected = if k == 3 || k == 7 {
+                DESIGN_KERNELS.kda_conv_verify
+            } else {
+                crate::worklet::RECOVERSSM_CUTE_BACKENDS
+            };
+            assert_eq!(kernels.kda_conv_verify, expected, "k {k}");
+            assert_eq!(
+                Glm53FlashDflash2Kernels {
+                    kda_conv_verify: DESIGN_KERNELS.kda_conv_verify,
+                    ..kernels
+                },
+                DESIGN_KERNELS,
+                "k {k}"
             );
         }
     }

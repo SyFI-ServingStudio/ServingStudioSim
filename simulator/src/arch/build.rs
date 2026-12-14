@@ -2306,9 +2306,13 @@ pub fn glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashDflash2Model> {
     use crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2::{
-        target_selector, DESIGN_KERNELS,
+        design_kernels, target_selector,
     };
-    glm53_flash_nvfp4_dflash2_on(&target_selector(sel)?, &DESIGN_KERNELS, gpu, name, bridge)
+    let target = target_selector(sel)?;
+    let IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } = &target else {
+        unreachable!("target_selector returns the DP DFlash2 selector")
+    };
+    glm53_flash_nvfp4_dflash2_on(&target, &design_kernels(*draft_tokens), gpu, name, bridge)
 }
 
 /// Build the GLM target graph driven by a DFlash2 block-parallel proposer.
