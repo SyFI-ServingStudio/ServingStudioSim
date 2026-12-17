@@ -28,7 +28,8 @@ target's rows and every later one-row pass each run the full QSA indexer.
 Precision is the checkpoint's ModelOpt ``MIXED_PRECISION`` list: NVFP4 body experts
 (per-16 FP8 scales), FP8 per-tensor PLE table, and FP8 128x128-block MTP experts with
 dynamic per-group FP8 activations (``FP8_PB_WO``; block scales stored at the master
-dtype). Everything else stays BF16.
+dtype) when the list names them; Qwen4-35B-A3B leaves its MTP layer out, so its MTP
+experts stay BF16. Everything else stays BF16.
 """
 
 from __future__ import annotations

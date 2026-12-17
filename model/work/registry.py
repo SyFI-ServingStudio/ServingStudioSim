@@ -47,6 +47,8 @@ REGISTRY: dict[str, Callable[[dict], Model]] = {
     # Qwen3.8-Flash-Next: GDN/QSA hybrid over gated hyper-connections, per-layer
     # n-gram embedding, MoE with a gated shared expert, one MTP layer; text only.
     "Qwen4ExpForConditionalGeneration": qwen4_exp.build,
+    # Qwen4 MoE (Qwen4-35B-A3B): the same decoder at other sizes, BF16 MTP experts.
+    "Qwen4MoeForConditionalGeneration": qwen4_exp.build,
 }
 
 

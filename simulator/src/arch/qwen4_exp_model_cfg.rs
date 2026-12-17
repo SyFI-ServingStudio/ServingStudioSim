@@ -1,7 +1,11 @@
 //! The Qwen4Exp text decoder (`Qwen4ExpForConditionalGeneration`, model_type
-//! `qwen4_exp`) as its checkpoint describes it. The config.json is kept
-//! verbatim (`model/config/qwen3_8_flash_next_nvfp4.json` is
-//! `nvidia/Qwen3.8-Flash-Next-NVFP4` fc694b54).
+//! `qwen4_exp`) as its checkpoint describes it. Qwen4 MoE
+//! (`Qwen4MoeForConditionalGeneration`, model_type `qwen4_moe`) is the same
+//! decoder at other sizes; vLLM serves it with the same model class. The
+//! config.json files are kept verbatim (`model/config/qwen3_8_flash_next_nvfp4.json`
+//! is `nvidia/Qwen3.8-Flash-Next-NVFP4` fc694b54,
+//! `model/config/qwen4_35b_a3b_nvfp4.json` is `nvidia/Qwen4-35B-A3B-NVFP4`
+//! 3f0746aa).
 //!
 //! Read the way the vLLM fork's `models/qwen4_exp/nvidia/` reads it:
 //!
@@ -26,9 +30,12 @@
 //!   `mtp_use_dedicated_embeddings = false` the drafter reuses the target's
 //!   embedding and lm_head.
 //! - `quantization_config` (ModelOpt `MIXED_PRECISION`): the modeled mix is
-//!   NVFP4 (group 16) body experts, W8A8 FP8 block-128 MTP experts, an FP8
+//!   NVFP4 (group 16) body experts, MTP experts that are W8A8 FP8 block-128
+//!   (Flash-Next) or BF16 when the map leaves them out (Qwen4-35B-A3B), an FP8
 //!   per-tensor PLE table (BF16 when the map leaves it out) and BF16
 //!   everywhere else. Any other mix is refused.
+//! - `norm_topk_prob` defaults to true when absent, as in Transformers'
+//!   `Qwen4ExpTextConfig` and vLLM's `Qwen3NextSparseMoeBlock`.
 //!
 //! The vision tower is not modeled (`--language-model-only`, which also strips
 //! the multimodal RoPE sections).
@@ -91,6 +98,15 @@ impl PleTableResidency {
     }
 }
 
+/// The MTP layer's routed-expert weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4ExpMtpExperts {
+    /// W8A8 FP8 with this block width (`FP8_PB_WO` plus dynamic block activations).
+    Fp8Block(u32),
+    /// Unquantized: the MTP experts are not in the quantized-layer map.
+    Bf16,
+}
+
 /// The checkpoint's text-model dimensions, read strictly from its config.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4ExpModelCfg {
@@ -136,8 +152,7 @@ pub struct Qwen4ExpModelCfg {
     pub shared_expert_intermediate: u32,
     // MTP.
     pub mtp_layers: u32,
-    /// The MTP experts' FP8 weight/activation block width.
-    pub mtp_expert_block: u32,
+    pub mtp_experts: Qwen4ExpMtpExperts,
 }
 
 impl Qwen4ExpModelCfg {
@@ -163,8 +178,9 @@ impl Qwen4ExpModelCfg {
         let text = |key: &str| cfg.get(key).and_then(Value::as_str).unwrap_or("");
         let flag = |key: &str| cfg.get(key).and_then(Value::as_bool);
         ensure!(
-            text("model_type") == "qwen4_exp_text",
-            "Qwen4Exp arches require a qwen4_exp_text config, got model_type {:?}",
+            matches!(text("model_type"), "qwen4_exp_text" | "qwen4_moe_text"),
+            "Qwen4Exp arches require a qwen4_exp_text or qwen4_moe_text config, got \
+             model_type {:?}",
             text("model_type")
         );
         ensure!(
@@ -176,7 +192,7 @@ impl Qwen4ExpModelCfg {
             "Qwen4Exp arches model SiLU experts"
         );
         ensure!(
-            flag("norm_topk_prob") == Some(true),
+            flag("norm_topk_prob").unwrap_or(true),
             "Qwen4Exp arches model renormalized top-k routing"
         );
         ensure!(
@@ -276,7 +292,7 @@ impl Qwen4ExpModelCfg {
         let quant = root
             .get("quantization_config")
             .context("Qwen4Exp arches model the ModelOpt mixed-precision checkpoint")?;
-        let (mtp_expert_block, ple_table_dtype) =
+        let (mtp_experts, ple_table_dtype) =
             check_quantization(quant, num_layers, &ple_layers)?;
 
         Ok(Self {
@@ -312,7 +328,7 @@ impl Qwen4ExpModelCfg {
             moe_intermediate: u("moe_intermediate_size")?,
             shared_expert_intermediate: u("shared_expert_intermediate_size")?,
             mtp_layers,
-            mtp_expert_block,
+            mtp_experts,
             mixers,
         })
     }
@@ -363,10 +379,14 @@ fn ngram_table_rows(base: u64, heads: u32, divisor: u64) -> u64 {
     total.div_ceil(divisor.max(1)) * divisor.max(1)
 }
 
-/// Check the ModelOpt mix this arch models and return the MTP experts' block
-/// width and the PLE table dtype: FP8 when every PLE table is in the map,
+/// Check the ModelOpt mix this arch models and return the MTP experts'
+/// precision and the PLE table dtype: FP8 when every PLE table is in the map,
 /// BF16 (unquantized) when none is.
-fn check_quantization(quant: &Value, num_layers: u32, ple_layers: &[u32]) -> Result<(u32, DType)> {
+fn check_quantization(
+    quant: &Value,
+    num_layers: u32,
+    ple_layers: &[u32],
+) -> Result<(Qwen4ExpMtpExperts, DType)> {
     ensure!(
         quant.get("quant_method").and_then(Value::as_str) == Some("modelopt"),
         "Qwen4Exp config: unmodeled quant_method"
@@ -411,7 +431,9 @@ fn check_quantization(quant: &Value, num_layers: u32, ple_layers: &[u32]) -> Res
         body_experts == num_layers as usize,
         "Qwen4Exp config: {body_experts} of {num_layers} layers have NVFP4 experts"
     );
-    let block = mtp_block.context("Qwen4Exp config: MTP experts must be FP8 block-scaled")?;
+    let Some(block) = mtp_block else {
+        return Ok((Qwen4ExpMtpExperts::Bf16, ple_dtype(fp8_ple_tables, ple_layers)?));
+    };
     // `FP8_PB_WO` names the weights; the experts run W8A8 only when the MTP
     // group also quantizes its activations dynamically per block.
     let w8a8 = quant
@@ -439,15 +461,21 @@ fn check_quantization(quant: &Value, num_layers: u32, ple_layers: &[u32]) -> Res
         w8a8,
         "Qwen4Exp config: MTP experts must quantize activations per {block}-block"
     );
-    let ple_table_dtype = match fp8_ple_tables {
+    Ok((
+        Qwen4ExpMtpExperts::Fp8Block(block),
+        ple_dtype(fp8_ple_tables, ple_layers)?,
+    ))
+}
+
+fn ple_dtype(fp8_ple_tables: usize, ple_layers: &[u32]) -> Result<DType> {
+    Ok(match fp8_ple_tables {
         0 => DType::Bf16,
         n if n == ple_layers.len() => DType::Fp8E4m3,
         n => bail!(
             "Qwen4Exp config: {n} of {} PLE tables are FP8; a mixed set is not modeled",
             ple_layers.len()
         ),
-    };
-    Ok((block, ple_table_dtype))
+    })
 }
 
 #[cfg(test)]
@@ -500,7 +528,38 @@ mod tests {
             (cfg.moe_intermediate, cfg.shared_expert_intermediate),
             (640, 640)
         );
-        assert_eq!((cfg.mtp_layers, cfg.mtp_expert_block), (1, 128));
+        assert_eq!(
+            (cfg.mtp_layers, cfg.mtp_experts),
+            (1, Qwen4ExpMtpExperts::Fp8Block(128))
+        );
+    }
+
+    #[test]
+    fn qwen4_35b_reads_its_shape() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/qwen4_35b_a3b_nvfp4.json");
+        let cfg = Qwen4ExpModelCfg::from_json(&path).unwrap();
+        assert_eq!((cfg.hidden, cfg.num_layers()), (2048, 40));
+        assert_eq!(cfg.layer_count(Qwen4ExpMixer::Gdn), 30);
+        assert_eq!(
+            (cfg.qsa_heads, cfg.qsa_kv_heads, cfg.qsa_head_dim, cfg.rotary_dim),
+            (16, 2, 256, 64)
+        );
+        assert_eq!(cfg.gdn_conv_channels(), 8192);
+        assert_eq!((cfg.hc_count, cfg.hc_lowrank), (4, 256));
+        assert_eq!(cfg.ple_layers, [1]);
+        // 16 primes after 9,999,999, summed and padded to 512.
+        assert_eq!(cfg.ple_table_rows, 160_003_584);
+        assert_eq!(cfg.ple_table_dtype, DType::Fp8E4m3);
+        assert_eq!((cfg.num_experts, cfg.experts_per_token), (256, 8));
+        assert_eq!(
+            (cfg.moe_intermediate, cfg.shared_expert_intermediate),
+            (512, 512)
+        );
+        assert_eq!(
+            (cfg.mtp_layers, cfg.mtp_experts),
+            (1, Qwen4ExpMtpExperts::Bf16)
+        );
     }
 
     fn flash_next_json() -> Value {

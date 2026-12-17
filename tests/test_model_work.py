@@ -2180,8 +2180,11 @@ def test_every_public_arch_on_an_fp4_checkpoint_is_labeled_fp4():
         # Only the compute dtype matters here, so per-layer ModelOpt exclusions
         # (GLM-5.3-Flash NVFP4) need no layer resolution. Qwen3.8-Flash-Next's
         # per-layer list (PLE table, MTP experts) only its own builder reads, so
-        # it reports the scheme that builder resolved.
-        if raw["architectures"][0] == "Qwen4ExpForConditionalGeneration":
+        # it reports the scheme that builder resolved; Qwen4-35B-A3B shares it.
+        if raw["architectures"][0] in (
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+        ):
             quant = build_model(raw).quant
         else:
             quant = parse_quantization_config(raw, layer_qualified_exclusions=True)
@@ -4968,3 +4971,44 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
     assert semantics["unified.mtp.step_0.head.lm_head"] == ["mtp_first.lm_head"]
     assert semantics["unified.head.lm_head"] == ["lm_head"]
     assert semantics["unified.sample.rejection_resample"] == []
+
+
+# Qwen4-35B-A3B (qwen4_moe): the Qwen4Exp decoder at 2048 hidden, 40 layers, 256
+# experts top-8, with a BF16 MTP layer (the ModelOpt list leaves `mtp*` out).
+Q4_CONFIG = Path(__file__).resolve().parents[1] / "model/config/qwen4_35b_a3b_nvfp4.json"
+Q4_SNAPSHOT = Path(
+    "/scratch/hf/hub/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/"
+    "3f0746aa3aadf3faeb526d415e8c502c485ea3b7"
+)
+# Counted from the checkpoint's safetensors headers by the same rule as Flash-Next's
+# reconciliation test (packed E2M1 as two elements; no scales or I64 buffers).
+Q4_BODY_PARAMS = 55_518_065_792
+Q4_MTP_PARAMS = 858_624_768
+
+
+@pytest.fixture(scope="module")
+def q4():
+    return load_model(Q4_CONFIG)
+
+
+def test_q4_registry_params_and_bf16_mtp_experts(q4):
+    from model.work.models import qwen4_exp
+    from model.work.speculative import DRAFT_FIRST_STAGE, DRAFT_RECURRENT_STAGE
+
+    assert REGISTRY["Qwen4MoeForConditionalGeneration"] is qwen4_exp.build
+    assert q4.name == "Qwen4MoeForConditionalGeneration" and q4.num_layers == 40
+    params = q4.label(Workload(matmul_tokens=0, head_positions=0)).params
+    assert params["total"] == Q4_BODY_PARAMS
+    draft = Workload(
+        0, 0, stages={DRAFT_FIRST_STAGE: Workload(0, 0), DRAFT_RECURRENT_STAGE: Workload(0, 0)}
+    )
+    assert q4.label(draft).params["total"] == Q4_BODY_PARAMS + Q4_MTP_PARAMS
+    # Routed-expert bytes: NVFP4 body (half a byte plus one FP8 scale per 16), BF16 MTP.
+    expected = {"gdn": (40, 18_119_393_280), "mtp_first": (1, 256 * 3 * 512 * 2048 * 2)}
+    for tag, (layers, total) in expected.items():
+        stack = next(stack for stack in q4.layers if stack.tag == tag)
+        groups = [group for group in stack.ffn.matmul_groups() if group.routed]
+        per_layer = sum(group.total_count * q4.weight_bytes_per_instance(group) for group in groups)
+        assert per_layer * layers == total
+    assert not q4.quant.is_converted("mtp.mlp.experts.down_proj")
+    assert q4.quant.is_converted("mlp.experts.gate_up_proj")

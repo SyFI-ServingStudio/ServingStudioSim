@@ -75,6 +75,7 @@ pub mod vllm_bf16_gdn_spec_local;
 pub mod vllm_fp8_attn_block_tp;
 pub mod vllm_fp8_moe_expert_compute_local;
 pub mod vllm_fp8_moe_router_local;
+pub mod vllm_bf16_moe_shared_stream_local;
 pub mod vllm_fp8_moe_shared_stream_local;
 pub mod vllm_glm52_dense_ffn_local;
 pub mod vllm_glm52_dsa_attn_local;

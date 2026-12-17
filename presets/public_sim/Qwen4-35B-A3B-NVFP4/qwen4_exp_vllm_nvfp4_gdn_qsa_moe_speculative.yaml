@@ -1,0 +1,32 @@
+# vLLM nvidia/Qwen4-35B-A3B-NVFP4 on one B200, MTP drafting 3 tokens, chunked prefill at
+# 2048 tokens, as the baseline server ran (upstream vLLM d38892d99d, --max-model-len 131072,
+# --max-num-batched-tokens 2048, --max-num-seqs 256, --gpu-memory-utilization 0.9, prefix
+# caching on, PLE table on the host). The worker follows Flash-Next's (vLLM's KV discipline).
+# attn_gpu_memory_gb is the KV pool, measured from `Available KV cache memory: 133.5 GiB` in
+# the baseline server log (x 1.073741824). gpu_time_multiplier is 1.0: no kernel-alignment
+# pack exists for this checkpoint yet.
+deployment: unified
+pools:
+  main:
+    groups:
+      - replicas: ${replicas}
+        arch:
+          preset: qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
+        worker:
+          type: speculative
+          max_batch_tokens: 2048
+          batch_policy: mix
+          draft_tokens: 3
+          acceptance_seed: 73
+          kv_admission_policy: bounded-future
+          kv_page_size: 1
+          kv_max_future_tokens: 4
+          kv_initial_new_token_ratio: 0.0
+          kv_minimum_new_token_ratio: 0.0
+          kv_new_token_ratio_decay_steps: 1
+          kv_retract_decode_steps: 1
+          decode_retraction_policy: fcfs
+          attn_gpu_memory_gb: 143.3445
+          gpu_time_multiplier: 1.0
+sweep:
+  replicas: [1, 2]

@@ -44,7 +44,7 @@ use crate::arch::kv_layout::{
     KvCachePart,
 };
 pub use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
-use crate::arch::qwen4_exp_model_cfg::{Qwen4ExpMixer, Qwen4ExpModelCfg};
+use crate::arch::qwen4_exp_model_cfg::{Qwen4ExpMixer, Qwen4ExpModelCfg, Qwen4ExpMtpExperts};
 use crate::op::attention::ring_tokens;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -87,6 +87,11 @@ use crate::worklet::spec_sample_local::{
 use crate::worklet::vllm_bf16_gdn_spec_local::{
     VllmBf16GdnSpecLocalWorklet, VllmBf16GdnSpecLocalWorkletConfig,
     VllmBf16GdnSpecLocalWorkletInput, VllmBf16GdnSpecLocalWorkletResolved,
+};
+use crate::worklet::bf16_moe_local::Bf16MoeLocalWorkletConfig;
+use crate::worklet::vllm_bf16_moe_shared_stream_local::{
+    VllmBf16MoeSharedStreamLocalWorklet, VllmBf16MoeSharedStreamLocalWorkletConfig,
+    VllmBf16MoeSharedStreamLocalWorkletResolved,
 };
 use crate::worklet::vllm_fp8_moe_shared_stream_local::{
     VllmFp8MoeSharedStreamLocalWorklet, VllmFp8MoeSharedStreamLocalWorkletConfig,
@@ -142,6 +147,9 @@ const QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
 const SILU_AND_MUL_BACKENDS: &[&str] = &["vllm_cuda"];
 const NVFP4_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_sm100"];
 const FP8_BLOCK_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_fp8_block_sm100"];
+/// `trtllm_bf16_moe`: vLLM's unquantized MoE oracle tries FlashInfer TRT-LLM
+/// first on SM100.
+const BF16_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_sm100"];
 /// The body experts' NVFP4 scale group.
 const NVFP4_GROUP_SIZE: u32 = 16;
 /// `RoutingMethodType.Renormalize` with `norm_topk_prob`.
@@ -258,9 +266,73 @@ pub struct Qwen4ExpVllmConfigs {
     pub draft_head: SpecHeadLocalWorkletConfig,
     pub sample: SpecSampleLocalWorkletConfig,
     pub mtp_prelude: MtpFcPreludeLocalWorkletConfig,
-    pub mtp_moe: VllmFp8MoeSharedStreamLocalWorkletConfig,
-    pub mtp_moe_recurrent: VllmFp8MoeSharedStreamLocalWorkletConfig,
+    pub mtp_moe: MtpMoeConfig,
+    pub mtp_moe_recurrent: MtpMoeConfig,
     pub prep: EnginePrepLocalWorkletConfig,
+}
+
+/// The MTP layer's MoE block, by the checkpoint's MTP expert precision.
+#[derive(Clone, Debug)]
+pub enum MtpMoeConfig {
+    Fp8Block(VllmFp8MoeSharedStreamLocalWorkletConfig),
+    Bf16(VllmBf16MoeSharedStreamLocalWorkletConfig),
+}
+
+#[derive(Clone, Debug)]
+pub enum MtpMoeResolved {
+    Fp8Block(VllmFp8MoeSharedStreamLocalWorkletResolved),
+    Bf16(VllmBf16MoeSharedStreamLocalWorkletResolved),
+}
+
+impl MtpMoeConfig {
+    fn resolve(&self) -> MtpMoeResolved {
+        match self {
+            Self::Fp8Block(c) => {
+                MtpMoeResolved::Fp8Block(VllmFp8MoeSharedStreamLocalWorklet::resolve_config(c))
+            }
+            Self::Bf16(c) => {
+                MtpMoeResolved::Bf16(VllmBf16MoeSharedStreamLocalWorklet::resolve_config(c))
+            }
+        }
+    }
+}
+
+enum MtpMoe {
+    Fp8Block(VllmFp8MoeSharedStreamLocalWorklet),
+    Bf16(VllmBf16MoeSharedStreamLocalWorklet),
+}
+
+impl MtpMoe {
+    fn build(
+        name: String,
+        r: &MtpMoeResolved,
+        bridge: &PerfApiBridge,
+    ) -> std::result::Result<Self, BuildError> {
+        Ok(match r {
+            MtpMoeResolved::Fp8Block(r) => {
+                Self::Fp8Block(VllmFp8MoeSharedStreamLocalWorklet::build(name, r.clone(), bridge)?)
+            }
+            MtpMoeResolved::Bf16(r) => {
+                Self::Bf16(VllmBf16MoeSharedStreamLocalWorklet::build(name, r.clone(), bridge)?)
+            }
+        })
+    }
+
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        match self {
+            Self::Fp8Block(w) => w.compile(builder),
+            Self::Bf16(w) => w.compile(builder),
+        }
+    }
+
+    fn eval(&self, num_tokens: u32, ev: &mut Evaluator) {
+        match self {
+            Self::Fp8Block(w) => {
+                w.eval(&VllmFp8MoeSharedStreamLocalWorkletInput { num_tokens }, ev)
+            }
+            Self::Bf16(w) => w.eval(num_tokens, ev),
+        }
+    }
 }
 
 /// Routed demand per MoE callable: the body at the verify width, the MTP
@@ -369,7 +441,7 @@ pub fn build_configs(
         sigmoid_backends: TORCH_BACKENDS.to_vec(),
         gate_mul_backends: STRIDED_COPY_BACKENDS.to_vec(),
     };
-    let mtp_moe = |expert_demand| VllmFp8MoeSharedStreamLocalWorkletConfig {
+    let mtp_moe_fp8 = |expert_demand| VllmFp8MoeSharedStreamLocalWorkletConfig {
         hidden: model.hidden.into(),
         num_experts: model.num_experts.into(),
         activation_dtype: ACTIVATION_DTYPE,
@@ -397,6 +469,41 @@ pub fn build_configs(
             expert_demand,
             folded_rank_position: 0,
         },
+    };
+    let mtp_moe_bf16 = |expert_demand| VllmBf16MoeSharedStreamLocalWorkletConfig {
+        hidden: model.hidden.into(),
+        num_experts: model.num_experts.into(),
+        activation_dtype: ACTIVATION_DTYPE,
+        gpu_name: gpu.clone(),
+        router_backends: GEMM_BACKENDS.to_vec(),
+        add_backends: TORCH_BACKENDS.to_vec(),
+        shared: shared.clone(),
+        routed: Bf16MoeLocalWorkletConfig {
+            hidden: model.hidden.into(),
+            moe_intermediate: model.moe_intermediate.into(),
+            num_experts: model.num_experts.into(),
+            ep_size: 1,
+            tp_size: 1,
+            top_k: model.experts_per_token,
+            dtype: ACTIVATION_DTYPE,
+            gpu_name: gpu.clone(),
+            moe_backends: BF16_MOE_BACKENDS.to_vec(),
+            routing_method: ROUTING_METHOD.into(),
+            n_group: 0,
+            topk_group: 0,
+            routed_scaling_numerator: 1,
+            routed_scaling_denominator: 1,
+            expert_demand,
+            folded_rank_position: 0,
+        },
+    };
+    let mtp_moe = |expert_demand| match model.mtp_experts {
+        Qwen4ExpMtpExperts::Fp8Block(block) => {
+            // The reused FP8 block callable quantizes activations per 128.
+            assert_eq!(block, 128, "FP8 block MTP experts are modeled at block 128");
+            MtpMoeConfig::Fp8Block(mtp_moe_fp8(expert_demand))
+        }
+        Qwen4ExpMtpExperts::Bf16 => MtpMoeConfig::Bf16(mtp_moe_bf16(expert_demand)),
     };
     let blocks_per_request = parallel.max_model_len.div_ceil(kv_block_size);
     let head = |greedy_argmax| SpecHeadLocalWorkletConfig {
@@ -658,8 +765,8 @@ pub struct Qwen4ExpVllmResolved {
     pub draft_head: SpecHeadLocalWorkletResolved,
     pub sample: SpecSampleLocalWorkletResolved,
     pub mtp_prelude: MtpFcPreludeLocalWorkletResolved,
-    pub mtp_moe: VllmFp8MoeSharedStreamLocalWorkletResolved,
-    pub mtp_moe_recurrent: VllmFp8MoeSharedStreamLocalWorkletResolved,
+    pub mtp_moe: MtpMoeResolved,
+    pub mtp_moe_recurrent: MtpMoeResolved,
     pub prep: EnginePrepLocalWorkletResolved,
 }
 
@@ -678,10 +785,8 @@ pub fn resolve_configs(cfgs: &Qwen4ExpVllmConfigs) -> Qwen4ExpVllmResolved {
         draft_head: SpecHeadLocalWorklet::resolve_config(&cfgs.draft_head),
         sample: SpecSampleLocalWorklet::resolve_config(&cfgs.sample),
         mtp_prelude: MtpFcPreludeLocalWorklet::resolve_config(&cfgs.mtp_prelude),
-        mtp_moe: VllmFp8MoeSharedStreamLocalWorklet::resolve_config(&cfgs.mtp_moe),
-        mtp_moe_recurrent: VllmFp8MoeSharedStreamLocalWorklet::resolve_config(
-            &cfgs.mtp_moe_recurrent,
-        ),
+        mtp_moe: cfgs.mtp_moe.resolve(),
+        mtp_moe_recurrent: cfgs.mtp_moe_recurrent.resolve(),
         prep: EnginePrepLocalWorklet::resolve_config(&cfgs.prep),
         raw_cfg: cfgs.clone(),
     }
@@ -1040,7 +1145,7 @@ impl Qwen4ExpTargetForward {
 }
 
 /// One MTP forward pass: prelude, the QSA decoder layer with its own indexer
-/// and FP8-block experts, the final mixer and the greedy head (the target's
+/// and FP8-block or BF16 experts, the final mixer and the greedy head (the target's
 /// lm_head) on the request endpoints.
 struct MtpPass {
     prelude: MtpFcPreludeLocalWorklet,
@@ -1048,7 +1153,7 @@ struct MtpPass {
     attn_mix: HcMixLocalWorklet,
     qsa: VllmQsaAttnLocalWorklet,
     mlp_mix: HcMixLocalWorklet,
-    moe: VllmFp8MoeSharedStreamLocalWorklet,
+    moe: MtpMoe,
     final_mixer: HcMixLocalWorklet,
     head: SpecHeadLocalWorklet,
 }
@@ -1058,7 +1163,7 @@ impl MtpPass {
         p: &str,
         r: &Qwen4ExpVllmResolved,
         qsa: &VllmQsaAttnLocalWorkletResolved,
-        moe: &VllmFp8MoeSharedStreamLocalWorkletResolved,
+        moe: &MtpMoeResolved,
         bridge: &PerfApiBridge,
     ) -> std::result::Result<Self, BuildError> {
         Ok(Self {
@@ -1074,11 +1179,7 @@ impl MtpPass {
             )?,
             qsa: VllmQsaAttnLocalWorklet::build(format!("{p}.qsa"), qsa.clone(), bridge)?,
             mlp_mix: HcMixLocalWorklet::build(format!("{p}.mlp_hc"), r.hc_combine.clone(), bridge)?,
-            moe: VllmFp8MoeSharedStreamLocalWorklet::build(
-                format!("{p}.moe"),
-                moe.clone(),
-                bridge,
-            )?,
+            moe: MtpMoe::build(format!("{p}.moe"), moe, bridge)?,
             final_mixer: HcMixLocalWorklet::build(
                 format!("{p}.final_mixer"),
                 r.final_mixer.clone(),
@@ -1108,10 +1209,7 @@ impl MtpPass {
         self.attn_mix.eval(&mix, ev);
         self.qsa.eval(&pass.qsa_input(), ev);
         self.mlp_mix.eval(&mix, ev);
-        self.moe.eval(
-            &VllmFp8MoeSharedStreamLocalWorkletInput { num_tokens: rows },
-            ev,
-        );
+        self.moe.eval(rows, ev);
         self.final_mixer.eval(&mix, ev);
         self.head
             .eval(&SpecHeadLocalWorkletInput { rows: endpoints }, ev);

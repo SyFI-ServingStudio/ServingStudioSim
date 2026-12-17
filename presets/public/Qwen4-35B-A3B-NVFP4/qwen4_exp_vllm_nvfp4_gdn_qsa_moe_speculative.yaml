@@ -1,0 +1,23 @@
+# vLLM nvidia/Qwen4-35B-A3B-NVFP4 (3f0746aa) on one B200 (qwen4_moe, the Qwen4Exp
+# decoder at 2048 hidden, 40 layers, 256 experts top-8): Gated DeltaNet and QSA layers
+# joined by hyper-connections, the PLE n-gram table in pinned host memory over UVA
+# (--engram-config cpu_offload), NVFP4 routed experts with a BF16 shared expert, and
+# the checkpoint's BF16 MTP layer (its MoE on FlashInfer TRT-LLM BF16) drafting 3
+# tokens, as the baseline server ran (vLLM d38892d99d: --max-model-len 131072,
+# --max-num-batched-tokens 2048, --kv-cache-dtype fp8, indexer_kv_dtype fp8, prefix
+# caching on, FULL_AND_PIECEWISE). cudagraph_capture_sizes is the list upstream vLLM printed for
+# this server (up to 2048, which is also the chunk). No routing capture exists yet, so routing is uniform.
+checkpoint: nvidia/Qwen4-35B-A3B-NVFP4
+gpu: NVIDIA B200
+arch:
+  type: qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
+  fp8: false
+  max_model_len: 131072
+  draft_tokens: 3
+  kv_cache_dtype: fp8
+  indexer_kv_dtype: fp8
+  ple_table_residency: host_uva
+  routing: uniform
+  cudagraph_capture_sizes: [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
+                            128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576,
+                            640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048]
