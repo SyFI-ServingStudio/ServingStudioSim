@@ -62,7 +62,7 @@ def profile_ple_ngram_ids_vllm_triton(
     try:
         import torch
         from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpNGramEmbedding as Emb
-        from vllm.models.qwen4_exp.nvidia.ops.ple import ple_ngram_ids
+        from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{KIND}:vllm_triton requires the vLLM fork") from exc
     try:

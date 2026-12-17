@@ -121,7 +121,7 @@ def profile_ple_short_conv_vllm_triton(
     validate_args(batch_size, query_len, channels, kernel_size, dilation, mode, dtype)
     try:
         import torch
-        from vllm.models.qwen4_exp.nvidia.ops.ple import ple_conv
+        from vllm.models.qwen4_exp.common.ops.ple import ple_conv
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{KIND}:vllm_triton requires the vLLM fork") from exc
     try:

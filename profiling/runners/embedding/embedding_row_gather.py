@@ -32,6 +32,7 @@ must produce zero rows (the kernel's ownership mask).
 from __future__ import annotations
 
 import atexit
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -159,16 +160,23 @@ def _get_table(
 
 def _pinned_lookup(torch: Any, table: dict, head_dim: int):
     """``Qwen4ExpPLEPinnedHostEmbedding._lookup`` bound to a TP1 stand-in."""
-    from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpPLEPinnedHostEmbedding
-    from vllm.triton_utils import triton
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLEEmbeddingMethod,
+        Qwen4ExpPLEPinnedHostEmbedding,
+    )
 
     rows = table["table"].shape[0]
     module = SimpleNamespace(
         embedding_dim=head_dim,
         weight=table["table"],
         _uva_weight=table["view"],
-        _block_d=triton.next_power_of_2(head_dim),
         shard_indices=SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=rows),
+        # Every table dtype (FP8 included) reads rows through the base method's
+        # pinned-host kernel; neither call touches the method's own state.
+        embedding_method=SimpleNamespace(
+            lookup_dtype=lambda layer: layer.weight.dtype,
+            lookup_from_pinned=partial(Qwen4ExpPLEEmbeddingMethod.lookup_from_pinned, None),
+        ),
     )
 
     def lookup(ids: Any, out: Any) -> None:
