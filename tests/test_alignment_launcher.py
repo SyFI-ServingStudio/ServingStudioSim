@@ -1579,7 +1579,7 @@ def test_an_authored_eplb_config_keeps_its_settings_and_gains_the_log(tmp_path, 
 
     [config] = [arg for arg in argv if arg.startswith("--eplb-config")]
     merged = json.loads(config.split("=", 1)[1])
-    assert merged == {"window_size": 1000, "log_balancedness": True, "rearrange": False}
+    assert merged == {"window_size": 1000, "log_balancedness": True, "rebalance": False}
 
 
 def test_a_routing_pass_asks_for_the_expert_load_stream_only_where_it_exists(tmp_path):
@@ -1597,7 +1597,7 @@ def test_a_routing_pass_asks_for_the_expert_load_stream_only_where_it_exists(tmp
     )
     assert json.loads(argv[argv.index("--eplb-config") + 1]) == {
         "log_balancedness": True,
-        "rearrange": False,
+        "rebalance": False,
     }
     assert "--enable-return-routed-experts" in argv
 
