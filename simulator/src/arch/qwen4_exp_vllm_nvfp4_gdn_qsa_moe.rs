@@ -106,6 +106,9 @@ const ACTIVATION_DTYPE: DType = DType::Bf16;
 /// The attention kernel block the hybrid block is a multiple of
 /// (`MultipleOf(16)`, `qsa.py:434-442`).
 const KERNEL_BLOCK_TOKENS: u64 = 16;
+/// Upstream main's per-mamba-group prefill-checkpoint block under prefix
+/// caching (`abstract.py` `num_prefill_checkpoint_blocks`, #61452 era).
+const PREFILL_CHECKPOINT_BLOCKS: u32 = 1;
 /// `VocabParallelEmbedding` keeps the vocabulary in HBM.
 const DEVICE: &str = "device";
 
@@ -158,6 +161,8 @@ pub struct Qwen4ExpVllmParallel {
     pub kv_cache_dtype: Qwen4ExpCacheDtype,
     pub indexer_kv_dtype: Qwen4ExpCacheDtype,
     pub ple_table_residency: PleTableResidency,
+    /// `Some(B)` under vLLM `--use-replayssm` with `replayssm_buffer_len` B.
+    pub replayssm_buffer_len: Option<u32>,
 }
 
 /// A run of layers with one identical shape, folded by `Scale{n}`.
@@ -564,10 +569,23 @@ fn kv_cache_layout(
     // FP8 index keys carry no scales (`indexer_qsa.py:147-175`).
     let index_entry = u64::from(model.indexer_kv_heads * model.indexer_head_dim)
         * u64::from(parallel.indexer_kv_dtype.dtype().size_bytes());
-    let gdn_state =
+    let ssm = u64::from(model.gdn_state_dtype.size_bytes());
+    let mut gdn_state =
         u64::from(model.gdn_conv_channels()) * (u64::from(model.gdn_conv_kernel - 1) + k) * act
             + u64::from(model.gdn_value_heads * model.gdn_key_head_dim * model.gdn_value_head_dim)
-                * u64::from(model.gdn_state_dtype.size_bytes());
+                * ssm;
+    // ReplaySSM appends the `(d, k, g)` input rings of `B + 1 + k` rows (the
+    // live and current verify windows) and two int32 ring trackers; `d` and
+    // `k` take the SSM state dtype, `g` is fp32
+    // (`mamba_utils.py` `gated_delta_net_state_shape` / `_dtype`).
+    if let Some(buffer_len) = parallel.replayssm_buffer_len {
+        let rows = u64::from(buffer_len) + 1 + k;
+        let v_heads = u64::from(model.gdn_value_heads);
+        gdn_state += v_heads * rows * u64::from(model.gdn_value_head_dim) * ssm
+            + u64::from(model.gdn_key_heads) * rows * u64::from(model.gdn_key_head_dim) * ssm
+            + v_heads * rows * 4
+            + 2 * u64::from(INT32_BYTES);
+    }
     let ple_state = u64::from(model.hc_count * model.hidden)
         * (u64::from(model.ple_conv_state_len()) + k)
         * act;
@@ -581,7 +599,16 @@ fn kv_cache_layout(
         parallel.draft_tokens,
     )) * u64::from(model.indexer_head_dim)
         * act;
-    let copies = 1 + parallel.draft_tokens;
+    // vLLM keeps a state block per draft token (`num_speculative_blocks`)
+    // unless ReplaySSM verifies the whole window off one checkpoint
+    // (`abstract.py` `get_mamba_num_speculative_blocks`). With prefix caching
+    // every mamba group also reserves a prefill-checkpoint block in the
+    // estimate (`num_prefill_checkpoint_blocks`).
+    let copies = if parallel.replayssm_buffer_len.is_some() {
+        1
+    } else {
+        1 + parallel.draft_tokens
+    };
     let mut layout = KvCacheLayout::new()
         .with_part(KvCachePart::per_token("qsa_kv", attn_layers * kv_page))
         .with_part(KvCachePart::compressed(
@@ -597,13 +624,15 @@ fn kv_cache_layout(
         .with_part(
             KvCachePart::per_request("gdn_state", gdn_layers * gdn_state)
                 .padded_to(gdn_layers.div_ceil(attn_layers) * stride)
-                .with_copies(copies),
+                .with_copies(copies)
+                .with_prefill_checkpoint_copies(PREFILL_CHECKPOINT_BLOCKS),
         );
     if ple_layers > 0 {
         layout = layout.with_part(
             KvCachePart::per_request("ple_conv", ple_layers * ple_state)
                 .padded_to(ple_layers.div_ceil(attn_layers) * stride)
-                .with_copies(copies),
+                .with_copies(copies)
+                .with_prefill_checkpoint_copies(PREFILL_CHECKPOINT_BLOCKS),
         );
     }
     let layout = layout.with_engine(EngineOverhead {
@@ -1479,6 +1508,7 @@ mod tests {
             kv_cache_dtype: Qwen4ExpCacheDtype::Fp8,
             indexer_kv_dtype: Qwen4ExpCacheDtype::Fp8,
             ple_table_residency: PleTableResidency::HostUva,
+            replayssm_buffer_len: None,
         }
     }
 
@@ -1801,42 +1831,44 @@ mod tests {
         assert!((padding - 0.25).abs() < 0.005, "{padding}");
     }
 
-    /// vLLM's logged pools at chunk 2048, prefix caching on: 79.80 GiB gives
-    /// 1950 blocks and "31.45x" (4,122,425 tokens) at 131,072 tokens; the
-    /// smoke's 78.57 GiB gives 30.97x. The estimate charges one request 41 KV
-    /// blocks, 3 x 5 GDN, 5 PLE and 1 ring block (62); a running request holds
-    /// 3 x 4 GDN and 4 PLE, so a short one holds 18 of the 1950.
+    /// Upstream main d38892d99d's logged pools at chunk 2048, prefix caching
+    /// on (baseline runs 29732 / 29743). Off: "Extended KV cache to 1945
+    /// blocks" of 3,200 tokens, "29.47x" (3,862,652 tokens). The estimate
+    /// charges one request 41 KV blocks, 3 x 6 GDN, 6 PLE (held + align +
+    /// prefill checkpoint) and 1 ring block (66); a running request holds
+    /// 3 x 4 GDN and 4 PLE, so a short one holds 18: 108 at once, the measured
+    /// peak. ReplaySSM: 1619 blocks of 3,840 tokens, "33.73x" (4,420,949
+    /// tokens); 35 KV + 3 x 3 + 3 + 1 = 48 in the estimate, and a short
+    /// request holds 6 (256 running hold 1536 blocks: the logged 94.9%).
     #[test]
     fn kv_cache_layout_reproduces_vllms_logged_concurrency() {
         use crate::worker::kv::{KvAccounting, KvAccountingOptions};
-        let (layout, _) = kv_cache_layout(&model_cfg(), &parallel());
-        for (gib, logged) in [(79.80, 4_122_425.0 / 131_072.0), (78.57, 30.97)] {
-            let options = KvAccountingOptions {
-                max_in_flight_tokens: Some(2 * 2048),
-                prefix_caching: true,
-                ..Default::default()
-            };
-            let budget = (gib * f64::from(1u32 << 30)) as u64;
-            let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
-            let concurrency = accounting.concurrency_at(131072);
-            assert!(
-                (concurrency / logged - 1.0).abs() < 0.005,
-                "{gib} GiB: {concurrency} vs {logged}"
-            );
-        }
-        // At 79.80 GiB the pool is 1950 strides, and a running request under
-        // one block holds 18 of them: 108 at once, the captures' peak.
-        let stride = 43_929_600;
-        let budget = (79.80 * f64::from(1u32 << 30)) as u64;
         let options = KvAccountingOptions {
             max_in_flight_tokens: Some(2 * 2048),
             prefix_caching: true,
             ..Default::default()
         };
-        let accounting = KvAccounting::resolve(&layout, options, budget).unwrap();
-        let unit = accounting.bytes_per_unit();
-        assert_eq!(accounting.capacity_units() * unit / stride, 1950);
-        assert_eq!(accounting.held_while_running(256, 1) * unit, 18 * stride);
-        assert_eq!(accounting.needed_to_admit(256) * unit, 18 * stride);
+        let replay = Qwen4ExpVllmParallel {
+            replayssm_buffer_len: Some(16),
+            ..parallel()
+        };
+        for (parallel, stride, blocks, logged_tokens, held) in [
+            (parallel(), 43_929_600u64, 1945u64, 3_862_652.0, 18u64),
+            (replay, 52_715_520, 1619, 4_420_949.0, 6),
+        ] {
+            let (layout, block_tokens) = kv_cache_layout(&model_cfg(), &parallel);
+            assert_eq!(u64::from(block_tokens) * 13_312 + u64::from(block_tokens) / 4 * 1_664, stride);
+            let accounting = KvAccounting::resolve(&layout, options, blocks * stride).unwrap();
+            let unit = accounting.bytes_per_unit();
+            assert_eq!(accounting.capacity_units() * unit / stride, blocks);
+            let concurrency = accounting.concurrency_at(131072);
+            let logged = logged_tokens / 131_072.0;
+            assert!(
+                (concurrency / logged - 1.0).abs() < 0.001,
+                "{block_tokens}: {concurrency} vs {logged}"
+            );
+            assert_eq!(accounting.held_while_running(256, 1) * unit, held * stride);
+            assert_eq!(accounting.needed_to_admit(256) * unit, held * stride);
+        }
     }
 }

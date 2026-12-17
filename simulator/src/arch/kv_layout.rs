@@ -75,6 +75,18 @@ pub struct PartOverhead {
     /// mode: one plus vLLM's speculative blocks. `None` means one. L5 adds
     /// align mode's previous-step copy to vLLM's concurrency estimate only.
     pub copies: Option<u32>,
+    /// Prefill-checkpoint blocks vLLM's concurrency estimate adds beside align
+    /// mode's previous-step copy (`MambaManager.max_allocated_blocks_per_request`
+    /// charges `2 + num_speculative_blocks + num_prefill_checkpoint_blocks` with
+    /// prefix caching on). Counted only where the align copy is, and like it
+    /// left out of what a running request holds: the block carries a prefill's
+    /// block-boundary checkpoint, not a decode state.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub prefill_checkpoint_copies: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What the serving engine adds to the whole pool.
@@ -238,6 +250,13 @@ impl KvCachePart {
 
     pub fn with_copies(mut self, copies: u32) -> Self {
         self.overhead.copies = Some(copies);
+        self
+    }
+
+    /// Estimate-only prefill-checkpoint blocks: see
+    /// [`PartOverhead::prefill_checkpoint_copies`].
+    pub fn with_prefill_checkpoint_copies(mut self, copies: u32) -> Self {
+        self.overhead.prefill_checkpoint_copies = copies;
         self
     }
 

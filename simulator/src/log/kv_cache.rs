@@ -284,7 +284,14 @@ fn write_report(out: &mut String, report: &KvCacheReport, partitions: usize) {
             (_, Some(tokens)) => format!("{} tokens", grouped(tokens)),
             (_, None) => {
                 let copies = charge.held_copies;
-                if charge.align_copy == Some(true) {
+                if charge.align_copy == Some(true) && charge.checkpoint_copies > 0 {
+                    format!(
+                        "{} ({} held + align + {} checkpoint)",
+                        plural(u64::from(copies) + 1 + u64::from(charge.checkpoint_copies), "copy"),
+                        copies,
+                        charge.checkpoint_copies
+                    )
+                } else if charge.align_copy == Some(true) {
                     format!(
                         "{} ({} held + align)",
                         plural(u64::from(copies) + 1, "copy"),

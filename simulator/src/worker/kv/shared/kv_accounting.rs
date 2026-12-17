@@ -225,9 +225,10 @@ impl KvAccounting {
                     prefix_reusable: part.prefix_reusable,
                 }),
                 KvGrowth::PerRequest => {
-                    let (copies, aligns) = state_copies(part, layout, options);
+                    let (copies, _) = state_copies(part, layout, options);
                     state_units += units * u64::from(copies);
-                    align_estimate_units += units * u64::from(aligns);
+                    align_estimate_units +=
+                        units * u64::from(estimate_only_copies(part, layout, options));
                     if part.prefix_reusable {
                         reusable_state_units += units;
                     }
@@ -468,8 +469,9 @@ impl KvAccounting {
                         (Some(tokens), tokens)
                     }
                     KvGrowth::PerRequest => {
-                        let (copies, aligns) = state_copies(part, &self.layout, self.options);
-                        (None, u64::from(copies + u32::from(aligns)))
+                        let (copies, _) = state_copies(part, &self.layout, self.options);
+                        let extra = estimate_only_copies(part, &self.layout, self.options);
+                        (None, u64::from(copies + extra))
                     }
                 };
                 PartInEstimate {
@@ -752,6 +754,22 @@ pub(super) fn state_copies(
     let aligns =
         options.prefix_caching && part.prefix_reusable && layout.engine.block_tokens.is_some();
     (part.overhead.copies.unwrap_or(1), aligns)
+}
+
+/// Copies of a per-request `part` vLLM's concurrency estimate charges on top
+/// of what a running request holds: align mode's previous-step copy and, with
+/// it, the part's prefill-checkpoint blocks.
+pub(super) fn estimate_only_copies(
+    part: &KvCachePart,
+    layout: &KvCacheLayout,
+    options: KvAccountingOptions,
+) -> u32 {
+    let (_, aligns) = state_copies(part, layout, options);
+    if aligns {
+        1 + part.overhead.prefill_checkpoint_copies
+    } else {
+        0
+    }
 }
 
 fn gcd(a: u64, b: u64) -> u64 {

@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
 use crate::worker::kv::shared::kv_accounting::{
-    charged_bytes_per_entry, state_copies, KvAccounting, KvAccountingOptions, KvOverhead,
+    charged_bytes_per_entry, estimate_only_copies, state_copies, KvAccounting, KvAccountingOptions, KvOverhead,
     PrefixResumePoints,
 };
 
@@ -66,6 +66,14 @@ pub struct KvPartChargeReport {
     /// For a per-request part, whether vLLM's concurrency estimate adds align
     /// mode's previous-step copy to `held_copies`; null for any other part.
     pub align_copy: Option<bool>,
+    /// Prefill-checkpoint blocks the estimate adds with the align copy; 0
+    /// where none (or no align copy).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub checkpoint_copies: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What the pool holds, at the worker's `max_model_len`.
@@ -121,12 +129,13 @@ impl KvAccounting {
             .iter()
             .map(|part| {
                 let charged_bytes_per_entry = charged_bytes_per_entry(part, overhead);
-                let (held_copies, align_copy) = match part.growth {
+                let (held_copies, align_copy, checkpoint_copies) = match part.growth {
                     KvGrowth::PerRequest => {
                         let (copies, aligns) = state_copies(part, layout, options);
-                        (copies, Some(aligns))
+                        let extra = estimate_only_copies(part, layout, options);
+                        (copies, Some(aligns), extra.saturating_sub(1))
                     }
-                    KvGrowth::PerToken { .. } | KvGrowth::SlidingWindow { .. } => (1, None),
+                    KvGrowth::PerToken { .. } | KvGrowth::SlidingWindow { .. } => (1, None, 0),
                 };
                 KvPartChargeReport {
                     name: part.name,
@@ -134,6 +143,7 @@ impl KvAccounting {
                     units_per_entry: charged_bytes_per_entry / self.bytes_per_unit(),
                     held_copies,
                     align_copy,
+                    checkpoint_copies,
                 }
             })
             .collect();

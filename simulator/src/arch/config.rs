@@ -135,6 +135,11 @@ const fn default_qwen4_exp_draft_tokens() -> u32 {
     3
 }
 
+/// vLLM `CacheConfig.replayssm_buffer_len` default.
+const fn default_qwen4_exp_replayssm_buffer_len() -> u32 {
+    16
+}
+
 /// [`Qwen4ExpCacheDtype`]'s serde representation.
 const QWEN4_EXP_CACHE_DTYPES: [&str; 2] = Qwen4ExpCacheDtype::CHOICES;
 /// [`PleTableResidency`]'s serde representation.
@@ -1166,6 +1171,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "host_uva", choices = PLE_TABLE_RESIDENCIES, cache_key)]
         ple_table_residency: PleTableResidency,
+        /// vLLM `--use-replayssm` (upstream main, off by default): the GDN
+        /// speculative verify replays the window off one checkpoint from
+        /// `(d, k, g)` input rings instead of writing a state per draft token,
+        /// so a request keeps one GDN/PLE state block instead of
+        /// `1 + draft_tokens`.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        use_replayssm: bool,
+        /// vLLM `replayssm_buffer_len` B: ring rows `B + 1 + draft_tokens`.
+        #[serde(default = "default_qwen4_exp_replayssm_buffer_len")]
+        #[param(default = 16, cache_key)]
+        replayssm_buffer_len: u32,
         #[serde(default)]
         #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
         routing: RoutingKind,

@@ -1614,6 +1614,7 @@ pub fn qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
     kv_cache_dtype: Qwen4ExpCacheDtype,
     indexer_kv_dtype: Qwen4ExpCacheDtype,
     ple_table_residency: PleTableResidency,
+    replayssm: Option<u32>,
     routing_kind: RoutingKind,
     routing_seed: Option<u64>,
     expert_popularity_file: Option<&str>,
@@ -1661,6 +1662,7 @@ pub fn qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
         kv_cache_dtype,
         indexer_kv_dtype,
         ple_table_residency,
+        replayssm_buffer_len: replayssm,
     };
     let configs = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build_configs(&model_cfg, &parallel, demand)
         .context("expanding Qwen4Exp architecture configs")?;
@@ -2649,6 +2651,8 @@ pub fn build_speculative_iter_model(
             kv_cache_dtype,
             indexer_kv_dtype,
             ple_table_residency,
+            use_replayssm,
+            replayssm_buffer_len,
             routing,
             routing_seed,
             expert_popularity_file,
@@ -2662,6 +2666,7 @@ pub fn build_speculative_iter_model(
                 *kv_cache_dtype,
                 *indexer_kv_dtype,
                 *ple_table_residency,
+                use_replayssm.then_some(*replayssm_buffer_len),
                 *routing,
                 *routing_seed,
                 expert_popularity_file.as_deref(),
