@@ -16,18 +16,26 @@ from profiling.runners.exceptions import (
 )
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.moe.exact_topk import exact_topk_ids
+from profiling.runners.moe.fp8_block_fused_moe_reference import renormalize_naive_routing
+from profiling.runners.moe.routing_methods import (
+    UNBIASED_ROUTING_METHODS,
+    forced_routing_logits,
+    validate_routing_groups,
+)
 
 _BACKEND = "flashinfer_trtllm_sm100"
-_ROUTING_METHODS = {"minimax2": 7}
+# RenormalizeNaive (softmax -> top-k -> renormalize, no bias or groups) is
+# what vLLM picks for the Qwen4Exp BF16 MTP experts.
+_ROUTING_METHODS = {"minimax2": 7, "renormalize_naive": 4}
 _BLOCK = 128
-# TRT-LLM's MiniMax2 routing kernel caps. Exceeding either is a launch
+# TRT-LLM's routing kernel caps. Exceeding either is a launch
 # failure inside FlashInfer, so reject it here where the shape is named.
 _MAX_EXPERTS = 1024
 _MAX_TOP_K = 32
 _CORRECTNESS_ATOL = 0.025
 _CORRECTNESS_RTOL = 0.05
 _PREPARED_WEIGHT_CACHE: dict[tuple[int, int, int, int], tuple[Any, Any]] = {}
-_CORRECTNESS_VERIFIED_DEVICES: set[int] = set()
+_CORRECTNESS_VERIFIED: set[tuple[int, str]] = set()
 
 
 @dataclass(frozen=True)
@@ -91,8 +99,6 @@ def _validate_args(
         "num_experts": num_experts,
         "num_local_experts": num_local_experts,
         "top_k": top_k,
-        "n_group": n_group,
-        "topk_group": topk_group,
         "routed_scaling_numerator": routed_scaling_numerator,
         "routed_scaling_denominator": routed_scaling_denominator,
     }
@@ -104,14 +110,16 @@ def _validate_args(
         raise ValueError("BF16 fused MoE requires dtype=bf16")
     if routing_method not in _ROUTING_METHODS:
         raise ValueError(f"unsupported routing method: {routing_method}")
-    if normalized["n_group"] != 1 or normalized["topk_group"] != 1:
+    n_group, topk_group = int(n_group), int(topk_group)
+    validate_routing_groups(routing_method, n_group, topk_group)
+    if routing_method == "minimax2" and (n_group != 1 or topk_group != 1):
         raise ValueError("minimax2 profiling supports n_group=topk_group=1")
     if normalized["hidden_size"] % _BLOCK or normalized["intermediate_size"] % _BLOCK:
         raise ValueError("TRT-LLM BF16 dimensions must be divisible by 128")
     if normalized["num_experts"] > _MAX_EXPERTS:
-        raise ValueError(f"TRT-LLM MiniMax2 supports at most {_MAX_EXPERTS} experts")
+        raise ValueError(f"TRT-LLM BF16 MoE supports at most {_MAX_EXPERTS} experts")
     if normalized["top_k"] > min(_MAX_TOP_K, normalized["num_experts"]):
-        raise ValueError(f"TRT-LLM MiniMax2 supports top_k <= {_MAX_TOP_K}")
+        raise ValueError(f"TRT-LLM BF16 MoE supports top_k <= {_MAX_TOP_K}")
     if normalized["num_experts"] % normalized["num_local_experts"]:
         raise ValueError("num_local_experts must divide num_experts")
     batches = tuple(int(value) for value in per_expert_batches)
@@ -124,6 +132,8 @@ def _validate_args(
     )
     return _ValidatedArgs(
         **normalized,
+        n_group=n_group,
+        topk_group=topk_group,
         routing_method=routing_method,
         per_expert_batches=batches,
     )
@@ -235,6 +245,9 @@ def _routing_inputs(torch: Any, args: _ValidatedArgs) -> tuple[Any, Any]:
         per_expert_batches=args.per_expert_batches,
     )
     device = torch.device("cuda", torch.cuda.current_device())
+    if args.routing_method in UNBIASED_ROUTING_METHODS:
+        # vLLM passes BF16 router logits and no correction bias.
+        return forced_routing_logits(torch, ids, args.num_experts, device, torch.bfloat16), None
     routing_logits = torch.full(
         (args.num_tokens, args.num_experts),
         -12.0,
@@ -316,10 +329,13 @@ def _torch_reference(
     import torch.nn.functional as functional
 
     logits = operands.routing_logits.float()
-    unbiased = torch.sigmoid(logits)
-    selected = torch.topk(unbiased + operands.routing_bias.float(), args.top_k, dim=-1).indices
-    selected_weights = torch.gather(unbiased, 1, selected)
-    selected_weights = selected_weights / (selected_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    if args.routing_method == "renormalize_naive":
+        selected, selected_weights = renormalize_naive_routing(torch, logits, top_k=args.top_k)
+    else:
+        unbiased = torch.sigmoid(logits)
+        selected = torch.topk(unbiased + operands.routing_bias.float(), args.top_k, dim=-1).indices
+        selected_weights = torch.gather(unbiased, 1, selected)
+        selected_weights = selected_weights / (selected_weights.sum(dim=-1, keepdim=True) + 1e-20)
     result = torch.zeros(
         (args.num_tokens, args.hidden_size), dtype=torch.float32, device=logits.device
     )
@@ -339,10 +355,12 @@ def _check_small_correctness(
     torch: Any,
     callable_: Any,
     prepare_weights: Callable[[Any, Any], tuple[Any, Any]],
+    routing_method: str,
 ) -> None:
-    device_index = torch.cuda.current_device()
-    if device_index in _CORRECTNESS_VERIFIED_DEVICES:
+    key = (torch.cuda.current_device(), routing_method)
+    if key in _CORRECTNESS_VERIFIED:
         return
+    groups = 0 if routing_method in UNBIASED_ROUTING_METHODS else 1
     args = _validate_args(
         num_tokens=4,
         hidden_size=128,
@@ -351,9 +369,9 @@ def _check_small_correctness(
         num_local_experts=8,
         top_k=2,
         dtype=DType.BF16,
-        routing_method="minimax2",
-        n_group=1,
-        topk_group=1,
+        routing_method=routing_method,
+        n_group=groups,
+        topk_group=groups,
         routed_scaling_numerator=1,
         routed_scaling_denominator=1,
         per_expert_batches=(1,) * 8,
@@ -391,7 +409,7 @@ def _check_small_correctness(
         atol=_CORRECTNESS_ATOL,
         rtol=_CORRECTNESS_RTOL,
     )
-    _CORRECTNESS_VERIFIED_DEVICES.add(device_index)
+    _CORRECTNESS_VERIFIED.add(key)
 
 
 def profile_bf16_fused_moe_sm100(
@@ -412,7 +430,7 @@ def profile_bf16_fused_moe_sm100(
     args = _validate_args(**locals())
     try:
         torch, callable_, prepare_weights = _load_runtime()
-        _check_small_correctness(torch, callable_, prepare_weights)
+        _check_small_correctness(torch, callable_, prepare_weights, args.routing_method)
         launch = _prepare_launch(torch, callable_, prepare_weights, args)
 
         # Materialize FlashInfer tactics and validate the production output before

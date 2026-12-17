@@ -36,6 +36,7 @@ def _args(**overrides):
         ({"top_k": 33}, "top_k"),
         ({"n_group": 2}, "n_group=topk_group=1"),
         ({"routed_scaling_denominator": 0}, "must be positive"),
+        ({"routing_method": "renormalize_naive"}, "ungrouped renormalize_naive"),
     ],
 )
 def test_invalid_shape_fails_before_loading_cuda(monkeypatch, overrides, message):
@@ -130,3 +131,11 @@ def test_public_runner_times_only_the_production_callable(monkeypatch):
 def test_no_local_assignments_charge_only_router_and_output():
     args = runner._validate_args(**_args(per_expert_batches=(0, 0, 0, 0, 2, 2, 2, 2)))
     assert runner._logical_bytes(args) == 80 + 1024
+
+
+def test_renormalize_naive_takes_no_groups():
+    args = runner._validate_args(
+        **_args(routing_method="renormalize_naive", n_group=0, topk_group=0)
+    )
+    assert (args.n_group, args.topk_group) == (0, 0)
+    assert runner._ROUTING_METHODS[args.routing_method] == 4
