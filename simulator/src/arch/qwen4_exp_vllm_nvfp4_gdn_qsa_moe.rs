@@ -21,7 +21,9 @@
 //! so every norm is the hyper-connection module's own entry norm
 //! (`hc_combine_norm`, or `grouped_rms_norm` where no combine is pending: layer
 //! 0 and the module right after a PLE block, whose `hc_combine` runs inside the
-//! PLE worklet). The final mixer is the last norm.
+//! PLE worklet). The final mixer is the last norm. At decode widths a block
+//! module's down GEMM, SiLU, up GEMM and gate mix collapse into the two fused
+//! CuTe-DSL launches `hc_down_silu` and `hc_up_gate_mix` (3 launches per module).
 //!
 //! A step of at most the largest capture size replays a CUDA graph: the graph
 //! pieces run on the token count padded to the next captured size. A uniform
@@ -53,6 +55,7 @@ use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, EmbeddingRowGatherKernel,
     EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
 };
+use crate::timing::kernels::{HC_DOWN_SILU_MAX_M, HC_UP_GATE_MIX_MAX_M};
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
@@ -121,6 +124,8 @@ const DEVICE: &str = "device";
 const GEMM_BACKENDS: &[&str] = &["torch_linear_vllm"];
 /// The fork's Triton kernels (HC, PLE, QSA, GDN conv / post-conv / norm).
 const VLLM_TRITON_BACKENDS: &[&str] = &["vllm_triton"];
+/// `GatedResidual`'s fused small-M launches (`hc_down_silu`, `hc_up_gate_mix`).
+const HC_FUSED_BACKENDS: &[&str] = &["vllm_cute_dsl"];
 /// Eager torch launches, measured in the serving fork's venv.
 const TORCH_BACKENDS: &[&str] = &["torch_vllm"];
 /// `F.embedding` row gather of a device-resident PLE table.
@@ -376,6 +381,17 @@ pub fn build_configs(
         gpu_name: gpu.clone(),
         hc_backends: VLLM_TRITON_BACKENDS.to_vec(),
         gemm_backends: GEMM_BACKENDS.to_vec(),
+        // `hc_up_gate_mix_small_m_supported`: four streams, rank % 32, width % 64.
+        fused_backends: if model.hc_count == 4
+            && model.hc_lowrank % 32 == 0
+            && streams % 64 == 0
+        {
+            HC_FUSED_BACKENDS.to_vec()
+        } else {
+            Vec::new()
+        },
+        fused_down_max_m: HC_DOWN_SILU_MAX_M,
+        fused_up_max_m: HC_UP_GATE_MIX_MAX_M,
     };
     let qsa = |decode_query_len| VllmQsaAttnLocalWorkletConfig {
         hidden: model.hidden,
@@ -630,6 +646,8 @@ pub fn build_configs(
             fc_dtype: ACTIVATION_DTYPE,
             embedding_backends: EMBEDDING_BACKENDS.to_vec(),
             rms_norm_backends: GEMMA_NORM_BACKENDS.to_vec(),
+            // vLLM d38892d99d: `fused_pre_fc_norms_split` runs both norms in one launch.
+            fused_norm_backends: VLLM_TRITON_BACKENDS.to_vec(),
             gemm_backends: GEMM_BACKENDS.to_vec(),
         },
         mtp_moe: mtp_moe(demand.mtp),
@@ -833,6 +851,9 @@ struct Pass {
     padded: u32,
     /// A FULL-graph replay: the eager breaks run at `padded` too.
     full_graph: bool,
+    /// The compiled pieces replay a captured graph: the step fits the largest
+    /// capture size, FULL or PIECEWISE.
+    graph_replay: bool,
     /// `(cached prefix, new tokens)` of each prefill request.
     prefills: Vec<(u32, u32)>,
     /// Final context of each full-width verify (or recurrent decode) request.
@@ -863,9 +884,11 @@ impl Pass {
             && clipped.is_empty()
             && sizes.last().is_some_and(|&largest| padded <= largest)
             && padded.is_multiple_of(query_len);
+        let graph_replay = sizes.last().is_some_and(|&largest| padded <= largest);
         Self {
             padded,
             full_graph,
+            graph_replay,
             prefills,
             decode_kv_lens,
             query_len,
@@ -936,6 +959,7 @@ impl Pass {
             spec_decodes,
             spec_tokens,
             non_spec_decodes,
+            graph_replay: self.graph_replay,
         }
     }
 
@@ -1911,14 +1935,14 @@ mod tests {
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified.json"
                 ),
-                322,
+                347,
             ),
             (
                 1,
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json"
                 ),
-                274,
+                295,
             ),
         ] {
             let mut layout = parallel();

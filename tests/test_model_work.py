@@ -4941,7 +4941,7 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
     assert location_map["arch_types"] == [QF_ARCH]
     locations = [row["location"] for row in location_map["locations"]]
     # A one-token draft compiles no recurrent MTP pass.
-    assert len(locations) == len(set(locations)) == (274 if depth == 1 else 322)
+    assert len(locations) == len(set(locations)) == (295 if depth == 1 else 347)
     mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
     for prefill, decode in (
         ([[0, 2048]], [[4100, depth + 1]]),
@@ -4961,8 +4961,12 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
         "qsa.hc.attn.combine",
         "qsa.hc.attn.norm",
     ]
-    # The merged down GEMM also emits the next combine's injection weights.
-    assert semantics["unified.gdn.mlp_hc.down"] == ["gdn.hc.mlp.down", "gdn.hc.mlp.inject"]
+    # The merged down GEMM also emits the next combine's injection weights. At
+    # decode widths it is the fused `hc_down_silu` launch, which carries the
+    # semantics; the unfused GEMM, SiLU, up GEMM and gate mix price larger rows.
+    assert semantics["unified.gdn.mlp_hc.fused_down"] == ["gdn.hc.mlp.down", "gdn.hc.mlp.inject"]
+    assert semantics["unified.gdn.mlp_hc.fused_up"] == ["gdn.hc.mlp.up", "gdn.hc.mlp.mix"]
+    assert semantics["unified.gdn.mlp_hc.down"] == []
     # A pure verify step takes the fused GDN verify kernels.
     assert semantics["unified.gdn.gdn.verify_recurrent_norm"][0] == "gdn.attn.decode"
     # One fused launch prepares the indexer and the main attention, and one GEMM

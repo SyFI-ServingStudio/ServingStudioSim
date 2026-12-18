@@ -6,7 +6,9 @@
 //! output. Every projection is a plain BF16 GEMM; nothing is quantized.
 //!
 //! ```text
-//! compiled piece   qkvz GEMM, ba GEMM, core_attn_out zeros
+//! compiled piece   qkvz GEMM beside the ba GEMM (aux stream under a graph, up to
+//!                  256 rows), else the two in sequence; core_attn_out is
+//!                  `torch.empty` (no fill launch)
 //! core (eager)     pure verify, fused: spec causal_conv1d_update, then
 //!                  fused_gdn_decode_post_conv_mtp (recurrence + gated norm)
 //!                  otherwise: b / a contiguous, then
@@ -111,7 +113,6 @@ pub struct VllmBf16GdnSpecLocalWorkletResolved {
     pub fused_verify: bool,
     pub qkvz: SingleGemmKernelConfig,
     pub ba: SingleGemmKernelConfig,
-    pub core_output_zero: ElementwiseKernelConfig,
     pub verify_conv: GdnCausalConvDecodeKernelConfig,
     pub verify_recurrent_norm: GdnRecurrentDecodeGatedNormKernelConfig,
     /// `b.contiguous()` and `a.contiguous()`, one leaf folded twice.
@@ -155,13 +156,27 @@ pub struct VllmBf16GdnSpecLocalWorkletInput {
     /// one-token prefills; without spec decodes they take the plain decode path,
     /// which this worklet does not model.
     pub non_spec_decodes: u32,
+    /// The compiled pieces replay a captured CUDA graph (the step fits the
+    /// largest capture size); the `ba` overlap exists only under capture.
+    pub graph_replay: bool,
+}
+
+/// `_BA_PROJ_OVERLAP_MAX_TOKENS` (`qwen_gdn_linear_attn.py`): at most this many
+/// rows overlap `in_proj_ba` with `in_proj_qkvz`.
+const BA_PROJ_OVERLAP_MAX_TOKENS: u32 = 256;
+
+/// Whether `in_proj_ba` runs on the aux stream beside `in_proj_qkvz`:
+/// `execute_in_parallel(enable=num_tokens <= 256 and is_current_stream_capturing())`.
+pub fn ba_on_aux_stream(graph_replay: bool, padded_tokens: u32) -> bool {
+    graph_replay && padded_tokens > 0 && padded_tokens <= BA_PROJ_OVERLAP_MAX_TOKENS
 }
 
 pub struct VllmBf16GdnSpecLocalWorklet {
     pub name: String,
     qkvz: Op<SingleGemmKernel>,
     ba: Op<SingleGemmKernel>,
-    core_output_zero: Op<ElementwiseKernel>,
+    /// The same GEMM on the aux stream beside `qkvz`; exactly one `ba` copy runs.
+    ba_aux: Op<SingleGemmKernel>,
     verify_conv: Op<GdnCausalConvDecodeKernel>,
     verify_recurrent_norm: Op<GdnRecurrentDecodeGatedNormKernel>,
     ba_contiguous: Op<ElementwiseKernel>,
@@ -252,7 +267,6 @@ impl VllmBf16GdnSpecLocalWorklet {
             fused_verify,
             qkvz: gemm(conv_channels + value_width, cfg.hidden),
             ba: gemm(2 * cfg.num_value_heads, cfg.hidden),
-            core_output_zero: torch(0, value_row),
             verify_conv: spec_conv.clone(),
             verify_recurrent_norm: GdnRecurrentDecodeGatedNormKernelConfig {
                 backends: cfg.fused_verify_backends.clone(),
@@ -373,8 +387,8 @@ impl VllmBf16GdnSpecLocalWorklet {
         };
         Ok(Self {
             qkvz: gemm("qkvz", r.qkvz)?,
-            ba: gemm("ba", r.ba)?,
-            core_output_zero: ew("core_output_zero", r.core_output_zero)?,
+            ba: gemm("ba", r.ba.clone())?,
+            ba_aux: gemm("ba_aux", r.ba)?,
             verify_conv: atomic(
                 n,
                 "verify_conv",
@@ -424,9 +438,14 @@ impl VllmBf16GdnSpecLocalWorklet {
     pub fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let cfg = &self.resolved.raw_cfg;
         let children = vec![
-            self.qkvz.compile(builder),
+            CostNode::Labeled {
+                label: format!("{}.ba_overlap [aux stream beside qkvz]", self.name),
+                child: Box::new(CostNode::Parallel {
+                    overlap: 1.0,
+                    children: vec![self.qkvz.compile(builder), self.ba_aux.compile(builder)],
+                }),
+            },
             self.ba.compile(builder),
-            self.core_output_zero.compile(builder),
             self.verify_conv.compile(builder),
             self.verify_recurrent_norm.compile(builder),
             repeated(&self.ba_contiguous, 2, builder),
@@ -477,9 +496,20 @@ impl VllmBf16GdnSpecLocalWorklet {
         let prefill = matches!(w.path, Path::Mixed | Path::Prefill);
         let gemm = |m: u32| SingleGemmKernelInput { m };
 
+        let ba_overlapped = ba_on_aux_stream(input.graph_replay, w.padded);
         push_or_zero(&self.qkvz, gemm(w.padded), w.padded == 0, ev);
-        push_or_zero(&self.ba, gemm(w.padded), w.padded == 0, ev);
-        push_or_zero(&self.core_output_zero, tokens(w.padded), w.padded == 0, ev);
+        push_or_zero(
+            &self.ba_aux,
+            gemm(w.padded),
+            w.padded == 0 || !ba_overlapped,
+            ev,
+        );
+        push_or_zero(
+            &self.ba,
+            gemm(w.padded),
+            w.padded == 0 || ba_overlapped,
+            ev,
+        );
         push_or_zero(
             &self.verify_conv,
             GdnCausalConvDecodeKernelInput {
@@ -669,6 +699,7 @@ mod tests {
             spec_decodes: spec,
             spec_tokens: 4 * spec,
             non_spec_decodes: non_spec,
+            graph_replay: false,
         }
     }
 
@@ -774,7 +805,17 @@ mod tests {
         let mut builder = CostTreeBuilder::new();
         let root = worklet.compile(&mut builder);
         let tree = builder.finish(root);
-        // 24 atomic leaves plus the spec decode (2) and prefill (3) ops.
+        // 24 atomic leaves (qkvz, both `ba` copies, no core fill) plus the spec
+        // decode (2) and prefill (3) ops.
         assert_eq!(tree.n_slots(), 29);
+    }
+
+    #[test]
+    fn ba_overlaps_qkvz_only_under_a_graph_up_to_256_rows() {
+        assert!(ba_on_aux_stream(true, 24));
+        assert!(ba_on_aux_stream(true, 256));
+        assert!(!ba_on_aux_stream(true, 257));
+        assert!(!ba_on_aux_stream(false, 24));
+        assert!(!ba_on_aux_stream(true, 0));
     }
 }

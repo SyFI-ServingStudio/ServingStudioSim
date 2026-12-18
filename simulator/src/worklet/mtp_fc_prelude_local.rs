@@ -15,6 +15,11 @@
 //! 5. `fc_hidden`: one weight shared by every stream, applied to
 //!    `[T, hc_count, hidden]`, so `M = hc_count * T`.
 //!
+//! vLLM d38892d99d hoists both norms into one launch, `fused_pre_fc_norms_split`
+//! (they are independent), which runs before `fc_embedding`; with
+//! `fused_norm_backends` set the worklet prices that one launch in place of steps
+//! 2 and 4.
+//!
 //! The views/flatten between steps launch nothing. The embedding is added as a
 //! residual inside the following decoder layer, not here. TP1: no collective.
 //! Every dimension comes from the checkpoint config; backends are the arch's.
@@ -23,8 +28,8 @@ use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     EmbeddingRowGatherKernel, EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
-    RmsNormKernel, RmsNormKernelConfig, RmsNormKernelInput, SingleGemmKernel,
-    SingleGemmKernelConfig, SingleGemmKernelInput,
+    FusedPreFcNormsKernel, FusedPreFcNormsKernelConfig, RmsNormKernel, RmsNormKernelConfig,
+    RmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
 use crate::worklet::glm53_common::{atomic, push_or_zero};
@@ -46,6 +51,8 @@ pub struct MtpFcPreludeLocalWorkletConfig {
     pub fc_dtype: DType,
     pub embedding_backends: Vec<&'static str>,
     pub rms_norm_backends: Vec<&'static str>,
+    /// `fused_pre_fc_norms_split`; when non-empty it replaces the two norms.
+    pub fused_norm_backends: Vec<&'static str>,
     pub gemm_backends: Vec<&'static str>,
 }
 
@@ -53,10 +60,13 @@ pub struct MtpFcPreludeLocalWorkletConfig {
 pub struct MtpFcPreludeLocalWorkletResolved {
     pub raw_cfg: MtpFcPreludeLocalWorkletConfig,
     pub token_embedding: EmbeddingRowGatherKernelConfig,
-    pub embedding_norm: RmsNormKernelConfig,
+    /// The two separate norms; `None` under the fused launch.
+    pub embedding_norm: Option<RmsNormKernelConfig>,
     pub fc_embedding: SingleGemmKernelConfig,
-    pub hidden_norm: RmsNormKernelConfig,
+    pub hidden_norm: Option<RmsNormKernelConfig>,
     pub fc_hidden: SingleGemmKernelConfig,
+    /// Both norms in one launch; `None` prices them separately.
+    pub fused_norms: Option<FusedPreFcNormsKernelConfig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -68,10 +78,11 @@ pub struct MtpFcPreludeLocalWorkletInput {
 pub struct MtpFcPreludeLocalWorklet {
     pub name: String,
     pub token_embedding: Op<EmbeddingRowGatherKernel>,
-    pub embedding_norm: Op<RmsNormKernel>,
+    pub embedding_norm: Option<Op<RmsNormKernel>>,
     pub fc_embedding: Op<SingleGemmKernel>,
-    pub hidden_norm: Op<RmsNormKernel>,
+    pub hidden_norm: Option<Op<RmsNormKernel>>,
     pub fc_hidden: Op<SingleGemmKernel>,
+    pub fused_norms: Option<Op<FusedPreFcNormsKernel>>,
     resolved: MtpFcPreludeLocalWorkletResolved,
 }
 
@@ -88,6 +99,7 @@ impl MtpFcPreludeLocalWorklet {
             .checked_mul(cfg.hc_count)
             .expect("hc_count * hidden overflows u32");
 
+        let fused = !cfg.fused_norm_backends.is_empty();
         let norm = |hidden: Dim| RmsNormKernelConfig {
             backends: cfg.rms_norm_backends.clone(),
             gpu_name: cfg.gpu_name.clone(),
@@ -111,10 +123,17 @@ impl MtpFcPreludeLocalWorklet {
                 residency: EMBEDDING_RESIDENCY.to_string(),
                 weight_dtype: cfg.activation_dtype,
             },
-            embedding_norm: norm(cfg.hidden.clone()),
+            embedding_norm: (!fused).then(|| norm(cfg.hidden.clone())),
             fc_embedding: fc(),
-            hidden_norm: norm(Dim::param("hc_streams_width", streams_width)),
+            hidden_norm: (!fused).then(|| norm(Dim::param("hc_streams_width", streams_width))),
             fc_hidden: fc(),
+            fused_norms: fused.then(|| FusedPreFcNormsKernelConfig {
+                backends: cfg.fused_norm_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                embedding_size: cfg.hidden.clone(),
+                hidden_size: Dim::param("hc_streams_width", streams_width),
+                hidden_dtype: cfg.activation_dtype,
+            }),
             raw_cfg: cfg.clone(),
         }
     }
@@ -133,13 +152,11 @@ impl MtpFcPreludeLocalWorklet {
                 EmbeddingRowGatherKernel::build,
                 bridge,
             )?,
-            embedding_norm: atomic(
-                &name,
-                "embedding_norm",
-                r.embedding_norm.clone(),
-                RmsNormKernel::build,
-                bridge,
-            )?,
+            embedding_norm: r
+                .embedding_norm
+                .clone()
+                .map(|c| atomic(&name, "embedding_norm", c, RmsNormKernel::build, bridge))
+                .transpose()?,
             fc_embedding: atomic(
                 &name,
                 "fc_embedding",
@@ -147,13 +164,16 @@ impl MtpFcPreludeLocalWorklet {
                 SingleGemmKernel::build,
                 bridge,
             )?,
-            hidden_norm: atomic(
-                &name,
-                "hidden_norm",
-                r.hidden_norm.clone(),
-                RmsNormKernel::build,
-                bridge,
-            )?,
+            hidden_norm: r
+                .hidden_norm
+                .clone()
+                .map(|c| atomic(&name, "hidden_norm", c, RmsNormKernel::build, bridge))
+                .transpose()?,
+            fused_norms: r
+                .fused_norms
+                .clone()
+                .map(|c| atomic(&name, "fused_norms", c, FusedPreFcNormsKernel::build, bridge))
+                .transpose()?,
             fc_hidden: atomic(
                 &name,
                 "fc_hidden",
@@ -176,13 +196,21 @@ impl MtpFcPreludeLocalWorklet {
                 cfg.hc_count,
                 cfg.vocab_size.get()
             ),
-            child: Box::new(CostNode::Sum(vec![
-                self.token_embedding.compile(builder),
-                self.embedding_norm.compile(builder),
-                self.fc_embedding.compile(builder),
-                self.hidden_norm.compile(builder),
-                self.fc_hidden.compile(builder),
-            ])),
+            child: Box::new(CostNode::Sum({
+                let mut children = vec![self.token_embedding.compile(builder)];
+                if let Some(op) = &self.fused_norms {
+                    children.push(op.compile(builder));
+                }
+                if let Some(op) = &self.embedding_norm {
+                    children.push(op.compile(builder));
+                }
+                children.push(self.fc_embedding.compile(builder));
+                if let Some(op) = &self.hidden_norm {
+                    children.push(op.compile(builder));
+                }
+                children.push(self.fc_hidden.compile(builder));
+                children
+            })),
         }
     }
 
@@ -190,9 +218,16 @@ impl MtpFcPreludeLocalWorklet {
         let work = derive_work(input, self.resolved.raw_cfg.hc_count);
         let zero = input.batch_tokens == 0;
         push_or_zero(&self.token_embedding, work.token_embedding, zero, ev);
-        push_or_zero(&self.embedding_norm, work.embedding_norm, zero, ev);
+        if let Some(op) = &self.fused_norms {
+            push_or_zero(op, work.embedding_norm.clone(), zero, ev);
+        }
+        if let Some(op) = &self.embedding_norm {
+            push_or_zero(op, work.embedding_norm, zero, ev);
+        }
         push_or_zero(&self.fc_embedding, work.fc_embedding, zero, ev);
-        push_or_zero(&self.hidden_norm, work.hidden_norm, zero, ev);
+        if let Some(op) = &self.hidden_norm {
+            push_or_zero(op, work.hidden_norm, zero, ev);
+        }
         push_or_zero(&self.fc_hidden, work.fc_hidden, zero, ev);
     }
 }
@@ -238,6 +273,7 @@ mod tests {
             fc_dtype: DType::Bf16,
             embedding_backends: vec!["torch"],
             rms_norm_backends: vec!["vllm_gemma_native"],
+            fused_norm_backends: Vec::new(),
             gemm_backends: vec!["torch_linear_vllm"],
         }
     }
@@ -247,8 +283,9 @@ mod tests {
     #[test]
     fn resolve_derives_stream_widths_and_embedding_table_from_config() {
         let r = MtpFcPreludeLocalWorklet::resolve_config(&cfg());
-        assert_eq!(r.embedding_norm.hidden.get(), 2560);
-        assert_eq!(r.hidden_norm.hidden.get(), 4 * 2560);
+        assert_eq!(r.embedding_norm.as_ref().unwrap().hidden.get(), 2560);
+        assert_eq!(r.hidden_norm.as_ref().unwrap().hidden.get(), 4 * 2560);
+        assert!(r.fused_norms.is_none());
         for fc in [&r.fc_embedding, &r.fc_hidden] {
             assert_eq!((fc.n.get(), fc.k.get()), (2560, 2560));
         }
@@ -276,5 +313,23 @@ mod tests {
         let mut c = cfg();
         c.hc_count = 0;
         MtpFcPreludeLocalWorklet::resolve_config(&c);
+    }
+
+    /// The fused launch replaces both norms: one leaf, widths from the two norms.
+    #[test]
+    fn fused_norms_replace_the_two_norm_leaves() {
+        let mut c = cfg();
+        c.fused_norm_backends = vec!["vllm_triton"];
+        let r = MtpFcPreludeLocalWorklet::resolve_config(&c);
+        assert!(r.embedding_norm.is_none() && r.hidden_norm.is_none());
+        let f = r.fused_norms.as_ref().unwrap();
+        assert_eq!((f.embedding_size.get(), f.hidden_size.get()), (2560, 4 * 2560));
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let w = MtpFcPreludeLocalWorklet::build("prelude".into(), r, &bridge).unwrap();
+        let mut b = CostTreeBuilder::new();
+        let root = w.compile(&mut b);
+        // token_embedding, fused norms, fc_embedding, fc_hidden.
+        assert_eq!(b.finish(root).n_slots(), 4);
     }
 }
