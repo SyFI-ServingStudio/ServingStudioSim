@@ -4,8 +4,54 @@
 # caching on, PLE table on the host). The worker follows Flash-Next's (vLLM's KV discipline).
 # attn_gpu_memory_gb is the KV pool the server ends with: `Extended KV cache to 5580 blocks
 # (131.36 GiB)` ReplaySSM off, 4516 blocks (131.32 GiB) on, i.e. the 133.5 GiB `Available KV
-# cache memory` less the 2.08 GiB the CUDA graphs take (x 1.073741824). gpu_time_multiplier is 1.0: no kernel-alignment
-# pack exists for this checkpoint yet.
+# cache memory` less the 2.08 GiB the CUDA graphs take (x 1.073741824).
+#
+# Calibration track: one preset per machine (see `launcher/calibration.py`). The block
+# below names the machine this file is fitted to; `worker.gpu_time_multiplier` comes from
+# it, so the worker sets none. The multiplier is tied to the sim commit in `fitted`:
+# after cost code changes, refit with
+#   uv run python /home/garv901/inco/analysis/ss/fit_q4_35b_calibration.py --track lor-b200-vm --log-dir logs/<new dir>
+# and update `value`, `fitted` and `derived_from` together. No kernel-alignment pack exists
+# for this checkpoint, so the multiplier is fitted to the end-to-end sweep, not to kernels.
+calibration:
+  recorded_on: {host: lor-b200-vm, gpu: NVIDIA B200, driver: 620.70.10}
+  fitted: {sim_commit: 09a3cf9e, date: 2026-12-18}
+  gpu_time_multiplier:
+    value: 1.0
+    status: measured
+    derived_from: 'fit_q4_35b_calibration.py --track lor-b200-vm at 09a3cf9e: least-squares multiplier on log throughput over 31 points (T7 chat, T8 ctx8k) is 0.997, which lowers the median abs error from 3.08 to 2.85 points, under the 0.5-point rule, so 1.0 is kept; errors change sign with concurrency'
+    evidence: logs/20261218_11_q4_35b_track_lor
+  shapes:
+    chat:
+      status: calibrated
+      reference:
+        id: T7
+        path: lor-b200-handoff/results/T7
+        runs:
+          replayssm_off: [chat_off_1, chat_off_2, chat_off_3]
+          replayssm_on: [chat_replay_1]
+        notes: off is the mean of the three starts; points with CuTe-DSL JIT in the window are excluded (chat_off_1 c8, chat_replay_1 c4); the Lor VM ran no chat c2 or c128
+      tolerance:
+        replayssm_off:
+          - {concurrency: [1, 32], pct: 4.5, basis: same_machine}
+          - {concurrency: [64, null], pct: 2.5, basis: same_machine}
+        replayssm_on:
+          - {concurrency: [1, null], pct: null, basis: not_measured}
+    ctx8k:
+      status: calibrated
+      reference:
+        id: T8
+        path: lor-b200-handoff/results/T8
+        runs:
+          replayssm_off: [ctx8k_c1, ctx8k_c4, ctx8k_c8, ctx8k_c16, ctx8k_c64, ctx8k_c128_try2, ctx8k_c256, ctx8k_c512]
+          replayssm_on: [ctx8k_c1_try4, ctx8k_c4, ctx8k_c8, ctx8k_c16, ctx8k_c64, ctx8k_c128_try2, ctx8k_c256, ctx8k_c512_try2]
+        notes: prefix-hit-free (the used attempt of each point; c512 keeps 1 request of 1024 with a hit); T8 has one run per point, so the tolerance is T7's ctx8k noise band, whose runs still had prefix hits
+      tolerance:
+        replayssm_off:
+          - {concurrency: [1, 64], pct: 3.5, basis: same_machine}
+          - {concurrency: [128, null], pct: 1.0, basis: same_machine}
+        replayssm_on:
+          - {concurrency: [1, null], pct: null, basis: not_measured}
 deployment: unified
 pools:
   main:
@@ -29,6 +75,5 @@ pools:
           kv_retract_decode_steps: 1
           decode_retraction_policy: fcfs
           attn_gpu_memory_gb: 141.03
-          gpu_time_multiplier: 1.0
 sweep:
   replicas: [1, 2]

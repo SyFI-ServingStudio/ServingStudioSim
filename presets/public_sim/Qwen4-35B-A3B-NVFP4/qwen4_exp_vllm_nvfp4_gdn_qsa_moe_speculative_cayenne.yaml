@@ -1,0 +1,68 @@
+# vLLM nvidia/Qwen4-35B-A3B-NVFP4 on one B200, MTP drafting 3 tokens, chunked prefill at
+# 2048 tokens, as the baseline server ran (upstream vLLM d38892d99d, --max-model-len 131072,
+# --max-num-batched-tokens 2048, --max-num-seqs 256, --gpu-memory-utilization 0.9, prefix
+# caching on, PLE table on the host). The worker follows Flash-Next's (vLLM's KV discipline).
+# attn_gpu_memory_gb is the KV pool the server ends with: `Extended KV cache to 5580 blocks
+# (131.36 GiB)` ReplaySSM off, 4516 blocks (131.32 GiB) on, i.e. the 133.5 GiB `Available KV
+# cache memory` less the 2.08 GiB the CUDA graphs take (x 1.073741824).
+#
+# Calibration track: one preset per machine (see `launcher/calibration.py`). The block
+# below names the machine this file is fitted to; `worker.gpu_time_multiplier` comes from
+# it, so the worker sets none. The multiplier is tied to the sim commit in `fitted`:
+# after cost code changes, refit with
+#   uv run python /home/garv901/inco/analysis/ss/fit_q4_35b_calibration.py --track cayenne --log-dir logs/<new dir>
+# and update `value`, `fitted` and `derived_from` together. No kernel-alignment pack exists
+# for this checkpoint, so the multiplier is fitted to the end-to-end sweep, not to kernels.
+calibration:
+  recorded_on: {host: cayenne, gpu: NVIDIA B200, driver: 620.70.06}
+  fitted: {sim_commit: 09a3cf9e, date: 2026-12-18}
+  gpu_time_multiplier:
+    value: 1.026
+    status: measured
+    derived_from: 'fit_q4_35b_calibration.py --track cayenne at 09a3cf9e: least-squares multiplier on log throughput over 20 chat points (29777, 29780) is 1.026; sweep at 1.026 gives median abs error 4.10 and max 6.30 (at 1.0: 2.96 and 9.93); the errors change sign with concurrency, so one multiplier trades median for max'
+    evidence: logs/20261218_12_q4_35b_track_cayenne
+  shapes:
+    chat:
+      status: calibrated
+      reference:
+        id: "29777/29780"
+        path: baseline/runs_q4
+        runs:
+          replayssm_off: [29777_sweep_off_chat_seqs256]
+          replayssm_on: [29780_sweep_replay_chat_seqs256]
+        notes: one start per mode, so cayenne's own run-to-run noise is not measured; the tolerance is T7 section 6's pooled band (cayenne and Lor VM), which includes the machine offset
+      tolerance:
+        replayssm_off:
+          - {concurrency: [1, 32], pct: 6.5, basis: pooled}
+          - {concurrency: [64, null], pct: 5.5, basis: pooled}
+        replayssm_on:
+          - {concurrency: [1, 32], pct: 3.5, basis: pooled}
+          - {concurrency: [64, null], pct: 4.0, basis: pooled}
+    ctx8k:
+      status: uncalibrated
+      reason: no prefix-hit-free ctx8k run exists on cayenne (29778/29781 carry prefix hits; T8 ran on the Lor VM)
+deployment: unified
+pools:
+  main:
+    groups:
+      - replicas: ${replicas}
+        arch:
+          preset: qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
+        worker:
+          type: speculative
+          max_batch_tokens: 2048
+          batch_policy: mix
+          draft_tokens: 3
+          acceptance_seed: 73
+          max_num_seqs: 256
+          kv_admission_policy: bounded-future
+          kv_page_size: 1
+          kv_max_future_tokens: 4
+          kv_initial_new_token_ratio: 0.0
+          kv_minimum_new_token_ratio: 0.0
+          kv_new_token_ratio_decay_steps: 1
+          kv_retract_decode_steps: 1
+          decode_retraction_policy: fcfs
+          attn_gpu_memory_gb: 141.03
+sweep:
+  replicas: [1, 2]
