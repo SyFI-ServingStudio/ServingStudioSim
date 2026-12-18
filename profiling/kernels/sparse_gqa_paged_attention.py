@@ -125,4 +125,35 @@ register(
     )
 )
 
+# FlashInfer's block-sparse TS prefill, which vLLM runs for prefill rows on SM100
+# with a BF16 or FP8 cache (upstream models/qwen4_exp/nvidia/ops/qsa_flashinfer.py).
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_ts",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            kv=frozenset({DType.BF16, DType.FP8_E4M3}),
+            min_compute_capability=(10, 0),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.sparse_gqa_paged_attention_flashinfer_ts",
+            function_name="profile_sparse_gqa_paged_attention_flashinfer_ts",
+        ),
+        table_name=KIND,
+        args_schema=SparseGqaPagedAttentionArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's qsa_sparse_paged_prefill: open-group tail zeroing, FlashInfer "
+                "QTokenKvBlockSparsePagedTSWrapper, then the sigmoid-gate multiply. "
+                "Prefill rows only; the host plan() is not timed."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/d38892d99d/vllm/models/qwen4_exp/nvidia/ops/qsa_flashinfer.py",
+        ),
+    )
+)
+
 __all__ = ["KIND", "SparseGqaPagedAttentionArgs"]

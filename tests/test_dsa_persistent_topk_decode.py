@@ -83,13 +83,23 @@ def test_registration_support_policy_and_facades() -> None:
 
     assert KIND == "dsa_persistent_topk_decode"
     # The fork build is its own backend; tests/test_dsa_persistent_topk_decode_fork.py
-    # covers its registration. The cooperative backend is the small-batch dispatch.
+    # covers its registration. The cooperative backend is the small-batch dispatch;
+    # FlashInfer's gvr_2 is the SM100 path, as a decode and a prefill backend.
     assert known_backends(KIND) == [
         _TORCH_BACKEND,
         _NATIVE_BACKEND,
         _FORK_BACKEND,
         _COOPERATIVE_BACKEND,
+        "flashinfer_gvr2",
+        "flashinfer_gvr2_prefill",
     ]
+    for backend in ("flashinfer_gvr2", "flashinfer_gvr2_prefill"):
+        spec = find_kernel_profiler_spec(KIND, backend)
+        assert spec.args_schema is DsaPersistentTopkDecodeArgs
+        assert spec.subprocess_env == "vllm_env"
+        assert spec.supports.allows(DType.FP32, gpu="NVIDIA B200")
+        assert not spec.supports.allows(DType.FP32, gpu="NVIDIA H100")
+        assert spec.runner_ref.function_name == f"profile_dsa_persistent_topk_decode_{backend}"
     for spec in (torch_spec, native_spec):
         assert spec.kernel_kind == spec.table_name == KIND
         assert spec.args_schema is DsaPersistentTopkDecodeArgs

@@ -193,3 +193,38 @@ register(
         ),
     )
 )
+
+# FlashInfer gvr_2 varlen top-k: vLLM's Qwen4Exp QSA indexer selection on SM100
+# for k in (512, 1024, 2048) (models/qwen4_exp/nvidia/ops/qsa_indexer.py
+# `_gvr2_topk`). Decode and prefill calls run different engines, so each is
+# its own backend; the op names the one its call runs.
+for _backend, _summary in (
+    ("flashinfer_gvr2", "the decode call: hint-free in-kernel varlen engine"),
+    (
+        "flashinfer_gvr2_prefill",
+        "the prefill call: zero row_starts, windowed prefill engines, row width rounded up to 64",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=_backend,
+            supports=BackendSupport(
+                compute=frozenset({DType.FP32}),
+                min_compute_capability=(10, 0),
+            ),
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.attention.dsa_persistent_topk_decode_gvr2",
+                function_name=f"profile_dsa_persistent_topk_decode_{_backend}",
+            ),
+            table_name=KIND,
+            args_schema=DsaPersistentTopkDecodeArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env="vllm_env",
+            doc=BackendDoc(
+                summary=f"FlashInfer gvr2_topk_host.run_varlen, {_summary}.",
+                url="https://github.com/flashinfer-ai/flashinfer/blob/v0.7.7/flashinfer/topk_varlen/kernels/gvr2_topk_host.py",
+            ),
+        )
+    )
