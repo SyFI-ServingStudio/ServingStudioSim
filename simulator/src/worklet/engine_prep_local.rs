@@ -12,7 +12,8 @@
 //! state only when its request crosses a state block).
 //!
 //! This worklet prices it as one placeholder group of three elementwise
-//! leaves: `input_prep` (per request), `qsa_metadata` (per token) and
+//! leaves plus a launch floor for the eager launches those leaves do not stand for
+//! (`eager_launch`, below): `input_prep` (per request), `qsa_metadata` (per token) and
 //! `mamba_align_precopy` (per request). Their byte rates are geometry the arch
 //! derives from the config and the KV layout; this worklet only carries them.
 //! `mamba_align_precopy` assumes prefix caching is on: vLLM runs the pre-copy
@@ -28,6 +29,13 @@ use crate::op::Op;
 use crate::timing::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero};
+
+/// Eager launches of one step that no leaf stands for, each priced as one minimal
+/// elementwise launch (`eager_launch`, one 16-byte row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EagerLaunches {
+    pub count: u32,
+}
 
 /// Bytes one unit (a request or a token) reads and writes in a placeholder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +54,13 @@ pub struct EnginePrepLocalWorkletConfig {
     /// Per request: the align-mode state pre-copy.
     pub mamba_align_precopy_bytes_per_request: UnitBytes,
     pub elementwise_backends: Vec<&'static str>,
+    /// The step's remaining eager launches (index, copy, fill and scan launches of
+    /// the input build, the rejection sampler's small kernels and the
+    /// accepted-count bookkeeping), each a launch-bound elementwise floor.
+    pub eager_launches: EagerLaunches,
+    /// Backends of the launch-floor leaf; a torch elementwise backend when the
+    /// launches are eager torch ops.
+    pub eager_launch_backends: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +69,7 @@ pub struct EnginePrepLocalWorkletResolved {
     pub input_prep: ElementwiseKernelConfig,
     pub qsa_metadata: ElementwiseKernelConfig,
     pub mamba_align_precopy: ElementwiseKernelConfig,
+    pub eager_launch: ElementwiseKernelConfig,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -69,6 +85,7 @@ pub struct EnginePrepLocalWorklet {
     pub input_prep: Op<ElementwiseKernel>,
     pub qsa_metadata: Op<ElementwiseKernel>,
     pub mamba_align_precopy: Op<ElementwiseKernel>,
+    pub eager_launch: Op<ElementwiseKernel>,
     resolved: EnginePrepLocalWorkletResolved,
 }
 
@@ -93,6 +110,7 @@ impl EnginePrepLocalWorklet {
                 "mamba_align_precopy",
                 cfg.mamba_align_precopy_bytes_per_request,
             ),
+            eager_launch: elementwise(&cfg.eager_launch_backends, &cfg.gpu_name, 16, 16),
             raw_cfg: cfg.clone(),
         }
     }
@@ -125,6 +143,13 @@ impl EnginePrepLocalWorklet {
                 ElementwiseKernel::build,
                 bridge,
             )?,
+            eager_launch: atomic(
+                &name,
+                "eager_launch",
+                r.eager_launch.clone(),
+                ElementwiseKernel::build,
+                bridge,
+            )?,
             name,
             resolved,
         })
@@ -147,6 +172,10 @@ impl EnginePrepLocalWorklet {
                 self.input_prep.compile(builder),
                 self.qsa_metadata.compile(builder),
                 self.mamba_align_precopy.compile(builder),
+                CostNode::Scale {
+                    n: cfg.eager_launches.count,
+                    child: Box::new(self.eager_launch.compile(builder)),
+                },
             ])),
         }
     }
@@ -157,6 +186,12 @@ impl EnginePrepLocalWorklet {
         push_or_zero(&self.input_prep, prep, idle, ev);
         push_or_zero(&self.qsa_metadata, meta, idle, ev);
         push_or_zero(&self.mamba_align_precopy, precopy, idle, ev);
+        push_or_zero(
+            &self.eager_launch,
+            ElementwiseKernelInput { num_tokens: 1 },
+            idle,
+            ev,
+        );
     }
 }
 
@@ -200,6 +235,8 @@ mod tests {
                 output: 4,
             },
             elementwise_backends: vec!["triton"],
+            eager_launches: EagerLaunches { count: 4 },
+            eager_launch_backends: vec!["torch_vllm"],
         }
     }
 

@@ -61,8 +61,8 @@ use crate::timing::{
 };
 use crate::worklet::bf16_gated_shared_expert_local::Bf16GatedSharedExpertLocalWorkletConfig;
 use crate::worklet::engine_prep_local::{
-    EnginePrepLocalWorklet, EnginePrepLocalWorkletConfig, EnginePrepLocalWorkletInput,
-    EnginePrepLocalWorkletResolved, UnitBytes,
+    EagerLaunches, EnginePrepLocalWorklet, EnginePrepLocalWorkletConfig,
+    EnginePrepLocalWorkletInput, EnginePrepLocalWorkletResolved, UnitBytes,
 };
 use crate::worklet::glm53_common::{atomic, elementwise, push_or_zero, Glm53WeightPrecision};
 use crate::worklet::glm53_moe_local::Glm53RoutedMoeLocalWorkletConfig;
@@ -112,6 +112,8 @@ const ARCH_KIND: &str = "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative";
 const ACTIVATION_DTYPE: DType = DType::Bf16;
 /// The attention kernel block the hybrid block is a multiple of
 /// (`MultipleOf(16)`, `qsa.py:434-442`).
+/// Eager launches per speculative step beyond the leaves `prep` and `sample` price.
+const EAGER_STEP_LAUNCHES: u32 = 52;
 const KERNEL_BLOCK_TOKENS: u64 = 16;
 /// Upstream main's per-mamba-group prefill-checkpoint block under prefix
 /// caching (`abstract.py` `num_prefill_checkpoint_blocks`, #61452 era).
@@ -675,6 +677,14 @@ pub fn build_configs(
                 output: 2 * INT32_BYTES,
             },
             elementwise_backends: TRITON_ELEMENTWISE_BACKENDS.to_vec(),
+            // The c1 trace (job 29969) runs 57 eager kernels per step outside the
+            // graphs besides the target LM head: ~28 torch index / elementwise /
+            // reduce launches and ~29 small Triton kernels (rejection sampler, input
+            // build, Mamba align). The five leaves above stand for about five of them.
+            eager_launches: EagerLaunches {
+                count: EAGER_STEP_LAUNCHES,
+            },
+            eager_launch_backends: TORCH_BACKENDS.to_vec(),
         },
         kv_cache_layout,
         model: model.clone(),
@@ -1955,14 +1965,14 @@ mod tests {
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified.json"
                 ),
-                347,
+                348,
             ),
             (
                 1,
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json"
                 ),
-                295,
+                296,
             ),
         ] {
             let mut layout = parallel();

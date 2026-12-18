@@ -158,7 +158,7 @@ pub use dflash2_selector_local::{
     Dflash2SelectorLocalWorkletInput, Dflash2SelectorLocalWorkletResolved,
 };
 pub use engine_prep_local::{
-    EnginePrepLocalWorklet, EnginePrepLocalWorkletConfig, EnginePrepLocalWorkletInput,
+    EagerLaunches, EnginePrepLocalWorklet, EnginePrepLocalWorkletConfig, EnginePrepLocalWorkletInput,
     EnginePrepLocalWorkletResolved,
 };
 pub use fp8_attn_block_tp::{

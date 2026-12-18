@@ -351,6 +351,7 @@
     {"location": "unified.mtp.recurrent.head.logits_reduce", "semantics": []},
     {"location": "unified.prep.input_prep", "semantics": []},
     {"location": "unified.prep.qsa_metadata", "semantics": []},
-    {"location": "unified.prep.mamba_align_precopy", "semantics": []}
+    {"location": "unified.prep.mamba_align_precopy", "semantics": []},
+    {"location": "unified.prep.eager_launch", "semantics": []}
   ]
 }

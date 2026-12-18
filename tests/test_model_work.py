@@ -4941,7 +4941,7 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
     assert location_map["arch_types"] == [QF_ARCH]
     locations = [row["location"] for row in location_map["locations"]]
     # A one-token draft compiles no recurrent MTP pass.
-    assert len(locations) == len(set(locations)) == (295 if depth == 1 else 347)
+    assert len(locations) == len(set(locations)) == (296 if depth == 1 else 348)
     mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
     for prefill, decode in (
         ([[0, 2048]], [[4100, depth + 1]]),
