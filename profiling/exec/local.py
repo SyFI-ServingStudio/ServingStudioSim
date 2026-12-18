@@ -238,16 +238,7 @@ def _container_worker_command(
 ) -> tuple[list[str], dict[str, str]]:
     cache_dir = _image_cache_dir(profiler_env.image)
     # Address the cards by UUID, never by index. See gpu_uuids_for_indices.
-    gpu_uuids = gpu_uuids_for_indices(gpus)
-    gpu_request = f'"device={",".join(gpu_uuids)}"'
-    # Rootless Podman behind the cayenne docker wrapper ignores --gpus and hands every
-    # container all of the job's cards, so every worker lands on cuda:0. Pin by UUID
-    # through CUDA_VISIBLE_DEVICES as well, which CUDA honours inside the container.
-    rootless_gpu_args = (
-        ["--env", f"CUDA_VISIBLE_DEVICES={','.join(gpu_uuids)}"]
-        if os.environ.get("VIBESIM_CONTAINER_ROOTLESS") == "1"
-        else []
-    )
+    gpu_request = f'"device={",".join(gpu_uuids_for_indices(gpus))}"'
     # A container does not inherit this process's environment, so measurement
     # policy has to be handed over explicitly; the host worker gets it for free
     # through os.environ.copy(). Anything here that changes what a number MEANS
@@ -314,14 +305,8 @@ def _container_worker_command(
             gpu_request,
             # Only backends that allocate fabric memory ask for the channel.
             *(["--device", IMEX_CHANNEL_CDI_DEVICE] if imex_channel else []),
-            # Under rootless Podman (Slurm jobs on cayenne) the caller is already root in
-            # the container's user namespace; --user <uid> maps to a subuid that cannot
-            # read the 0600 exchange files. VIBESIM_CONTAINER_ROOTLESS=1 drops it.
-            *(
-                []
-                if os.environ.get("VIBESIM_CONTAINER_ROOTLESS") == "1"
-                else ["--user", f"{os.getuid()}:{os.getgid()}"]
-            ),
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
             "--env",
             "HOME=/cache/home",
             "--env",
@@ -339,7 +324,6 @@ def _container_worker_command(
             # Triton and FlashInfer need no equivalent: both derive their cache
             # from HOME, which is already inside /cache.
             *inductor_args,
-            *rootless_gpu_args,
             *policy_args,
             "--volume",
             f"{exchange_dir.resolve()}:/io",
