@@ -46,6 +46,7 @@ from typing import Any
 
 import yaml
 
+from launcher import calibration
 from launcher.corpus import ROUTING_FILES, resolve_reference
 from public_api import preset as public_preset
 from public_api.deployments import (
@@ -75,7 +76,9 @@ def load(path: Path) -> dict:
     preset = yaml.safe_load(path.read_text())
     if not isinstance(preset, dict):
         raise SimPresetError(f"{path}: not a mapping")
-    unknown = sorted(set(preset) - {"deployment", "pools", *public_preset.CONTROL})
+    unknown = sorted(
+        set(preset) - {"deployment", "pools", calibration.BLOCK, *public_preset.CONTROL}
+    )
     if unknown:
         raise SimPresetError(f"{path}: unknown keys {unknown}; a sim preset has no workload")
     if not isinstance(preset.get("deployment"), str):
@@ -109,6 +112,15 @@ def load(path: Path) -> dict:
         worker = group["worker"]
         if not isinstance(worker, dict) or not isinstance(worker.get("type"), str):
             raise SimPresetError(f"{path}: pool {role}'s worker needs a literal type")
+    # The machine track: its multiplier is every worker's `gpu_time_multiplier`
+    # (`launcher.calibration`). The parsed block stays on the preset.
+    try:
+        applied, parsed = calibration.split(preset)
+    except calibration.CalibrationError as error:
+        raise SimPresetError(f"{path}: {error}") from error
+    if parsed is not None:
+        applied[calibration.BLOCK] = parsed
+        return applied
     return preset
 
 
@@ -380,6 +392,9 @@ class SimPreset:
     axes: list[dict]
     captures: list[Capture]
     members: list[SimMember]
+    # The machine track it is fitted to (`launcher.calibration`); None when the
+    # model has none.
+    calibration: dict | None = None
 
 
 class SimIndex:
@@ -435,6 +450,7 @@ class SimIndex:
                 axes=_axes(preset),
                 captures=captures,
                 members=sim_members,
+                calibration=preset.get(calibration.BLOCK),
             )
         return sims
 
@@ -550,6 +566,7 @@ class SimIndex:
                 "axes": preset.axes,
                 "captures": [capture.document() for capture in preset.captures],
                 "members": [member.summary(self.index) for member in preset.members],
+                "calibration": calibration.record(preset.calibration),
             }
             for preset in self.presets.values()
         ]

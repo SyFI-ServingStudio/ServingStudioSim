@@ -38,6 +38,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cli import UsageError, apply_dotted, dispatch, modes_help
+from .calibration import CANDIDATE_KEY as CALIBRATION_KEY
+from .calibration import CalibrationError, banner as calibration_banner
+from .calibration import split as calibration_split
 from .corpus import CorpusError, resolve_hf_references
 from .schema import (
     _format_log_dir,
@@ -335,6 +338,14 @@ def expand_preset(
         preset = _merge_backends_file(preset, source)
     except PresetError as exc:
         raise InvalidPreset([str(exc)]) from exc
+    # The `calibration:` block says which machine the preset is fitted to and
+    # owns the workers' gpu_time_multiplier (see `launcher.calibration`). It is
+    # taken off before validation and rides each candidate as `_calibration`,
+    # which the simulator's config never sees.
+    try:
+        preset, calibration = calibration_split(preset)
+    except CalibrationError as exc:
+        raise InvalidPreset([f"calibration: {exc}"]) from exc
     errors = validate_params(preset, schema)
     if errors:
         raise InvalidPreset(errors)
@@ -369,6 +380,7 @@ def expand_preset(
             raise InvalidPreset([str(exc)]) from exc
         if axis is not None:
             cand["io"]["log_dir"] = f"{label}/{cand['io']['log_dir']}"
+        cand[CALIBRATION_KEY] = calibration
         candidates.append(cand)
     return candidates
 
@@ -658,6 +670,13 @@ def plan_simulation(args) -> SimulationPlan | int:
         f"[plan] {len(all_candidates)} run(s) across {len(args.presets)} preset(s)",
         file=plan_stream,
     )
+    # Every run says which machine it is calibrated for, or that it is not.
+    announced: set[str] = set()
+    for candidate in all_candidates:
+        lines = calibration_banner(candidate.get(CALIBRATION_KEY))
+        if (key := "\n".join(lines)) not in announced:
+            announced.add(key)
+            print("\n".join(lines), file=plan_stream)
     if not all_candidates:
         sys.exit(
             "no runs after expansion — an empty sweep dim or constraints that reject "

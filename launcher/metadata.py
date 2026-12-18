@@ -17,6 +17,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .calibration import CANDIDATE_KEY as CALIBRATION_KEY
+from .calibration import BLOCK as CALIBRATION_BLOCK
+from .calibration import parse as parse_calibration, record as calibration_record
 from .process import ProcessSpec, ProcessSupervisor
 from .source_stamp import has_git_metadata, read_source_stamp
 
@@ -63,6 +66,24 @@ def save_params_json(log_dir: Path, params: dict, start_ts: datetime) -> None:
 
 def save_preset_json(log_dir: Path, preset: dict) -> None:
     (log_dir / "preset.json").write_text(json.dumps(preset, indent=2, default=str))
+
+
+def save_calibration_json(log_dir: Path, calibration: dict | None) -> None:
+    """`calibration.json`: the machine track the run is fitted to (the full
+    block), or that the model has none."""
+    (log_dir / "calibration.json").write_text(
+        json.dumps(calibration_record(calibration), indent=2, default=str)
+    )
+
+
+def _calibration_of(source: dict) -> dict | None:
+    """The parsed block of a candidate (`_calibration`) or of a preset as
+    loaded (`calibration`)."""
+    if source.get(CALIBRATION_KEY) is not None:
+        return source[CALIBRATION_KEY]
+    if source.get(CALIBRATION_BLOCK) is not None:
+        return parse_calibration(source[CALIBRATION_BLOCK])
+    return None
 
 
 def save_command_log(log_dir: Path, cmd: list[str]) -> None:
@@ -191,6 +212,7 @@ def write_shared_metadata(root_dir: Path, preset: dict) -> None:
     root_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC)
     save_preset_json(root_dir, preset)
+    save_calibration_json(root_dir, _calibration_of(preset))
     save_git_snapshot(root_dir, now)
 
 
@@ -202,3 +224,7 @@ def write_run_metadata(log_dir: Path, params: dict, cmd: list[str]) -> None:
     save_params_json(log_dir, params, now)
     save_command_log(log_dir, cmd)
     save_manifest_json(log_dir)
+    # A sweep's run dir carries the track too, so no log dir is anonymous.
+    manifest = json.loads((log_dir / "manifest.json").read_text())
+    manifest["calibration"] = calibration_record(_calibration_of(params))
+    (log_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str))

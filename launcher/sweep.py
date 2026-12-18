@@ -22,6 +22,8 @@ from pathlib import Path
 from . import metadata
 from .artifact_kind import ArtifactKind, write_artifact_kind
 from .cache_build import prebuild_caches
+from .calibration import CANDIDATE_KEY as CALIBRATION_KEY
+from .calibration import banner as calibration_banner
 from .exec import (
     DEFAULT_PARALLELISM,
     ERROR_JSON,
@@ -492,6 +494,9 @@ async def _run_sweep_async(
             _aggregate(base_dir, build_type, plot=plot)
 
         succeeded = all(results)
+        # The sweep's one-line summary: which machine its runs are fitted to.
+        for line in sorted({"\n".join(calibration_banner(p.get(CALIBRATION_KEY))) for p in param_sets}):
+            print(f"[summary] {len(param_sets)} run(s) in {base_dir}\n{line}")
         if managed_run is not None:
             managed_run.report("ready" if succeeded else "failed")
         return 0 if succeeded else 1
