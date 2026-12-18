@@ -56,7 +56,7 @@ use crate::timing::kernels::{
     EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
 };
 use crate::timing::{
-    BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
+    BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode, GraphOverlap,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
 use crate::worklet::bf16_gated_shared_expert_local::Bf16GatedSharedExpertLocalWorkletConfig;
@@ -126,6 +126,21 @@ const EAGER_STEP_LAUNCHES: u32 = 52;
 /// it, so this is a fitted term (least squares through the origin on the three
 /// residuals), zero at one request so the c1 step is unchanged.
 const SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST: f32 = 5.75;
+
+/// Same-stream PDL overlap inside the replayed FULL graphs. The nsys traces
+/// at c1/c8/c32/c128 show 836/1129/864/1134 us of it per step, nearly
+/// independent of M (it counts launches, not bytes), over about 1000 graph
+/// kernels: about 1 us each. Leaves are profiled in isolation, so each
+/// graph leaf gives back this much, capped at a share of its own time.
+const GRAPH_PDL_CREDIT_US: f32 = 0.7;
+const GRAPH_PDL_MAX_SHARE: f32 = 0.35;
+
+fn graph_overlap() -> Option<GraphOverlap> {
+    Some(GraphOverlap {
+        credit_ms: GRAPH_PDL_CREDIT_US * 1e-3,
+        max_share: GRAPH_PDL_MAX_SHARE,
+    })
+}
 
 /// Host time of a step that carries prefill rows, in ms.
 ///
@@ -1161,6 +1176,12 @@ impl LayerGroup {
     }
 
     fn eval(&self, pass: &Pass, ev: &mut Evaluator) {
+        let prev = ev.set_graph_overlap(graph_overlap());
+        self.eval_in_graph(pass, ev);
+        ev.set_graph_overlap(prev);
+    }
+
+    fn eval_in_graph(&self, pass: &Pass, ev: &mut Evaluator) {
         let rows = HcMixLocalWorkletInput {
             num_tokens: pass.padded,
         };
@@ -1273,8 +1294,10 @@ impl Qwen4ExpTargetForward {
         for group in &self.groups {
             group.eval(pass, ev);
         }
+        let prev = ev.set_graph_overlap(graph_overlap());
         self.final_mixer
             .eval(&HcMixLocalWorkletInput { num_tokens: rows }, ev);
+        ev.set_graph_overlap(prev);
         push_or_zero(
             &self.mtp_hidden_copy,
             ElementwiseKernelInput { num_tokens: rows },
@@ -1356,6 +1379,12 @@ impl MtpPass {
     }
 
     fn eval(&self, pass: &Pass, endpoints: u32, ev: &mut Evaluator) {
+        let prev = ev.set_graph_overlap(graph_overlap());
+        self.eval_in_graph(pass, endpoints, ev);
+        ev.set_graph_overlap(prev);
+    }
+
+    fn eval_in_graph(&self, pass: &Pass, endpoints: u32, ev: &mut Evaluator) {
         let rows = pass.padded;
         self.prelude
             .eval(&MtpFcPreludeLocalWorkletInput { batch_tokens: rows }, ev);

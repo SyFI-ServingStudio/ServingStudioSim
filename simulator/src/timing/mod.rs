@@ -19,7 +19,7 @@ pub use cache::interp::{CoverageFlags, LeafMetrics, Metrics4};
 pub use cache::PeakRates;
 pub use cost_tree::{
     CostManifest, CostManifestDoc, CostManifestSection, CostNode, CostTree, CostTreeBuilder,
-    Evaluator, FlatCostNode, LeafDesc,
+    Evaluator, GraphOverlap, FlatCostNode, LeafDesc,
 };
 pub use dims::Dim;
 pub use expert_demand::ExpertDemand;

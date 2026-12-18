@@ -235,6 +235,20 @@ pub struct Evaluator<'a> {
     /// input is pushed here in slot/visit order. `None` on the no-logger path, so
     /// [`Self::push`] never invokes its closure → no clone.
     inputs: Option<&'a mut Vec<SlotInput>>,
+    /// In-graph launch-overlap credit applied to every pushed leaf while set
+    /// (see [`Self::set_graph_overlap`]).
+    graph_overlap: Option<GraphOverlap>,
+}
+
+/// Programmatic-dependent-launch overlap between consecutive kernels of one
+/// CUDA graph: a kernel's prologue runs under its predecessor's tail, so a
+/// leaf profiled in isolation costs less inside a replayed graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphOverlap {
+    /// Time one launch hides, in ms.
+    pub credit_ms: f32,
+    /// A leaf never gives back more than this share of its own time.
+    pub max_share: f32,
 }
 
 impl<'a> Evaluator<'a> {
@@ -243,6 +257,7 @@ impl<'a> Evaluator<'a> {
             buf,
             cursor: 0,
             inputs: None,
+            graph_overlap: None,
         }
     }
 
@@ -255,14 +270,27 @@ impl<'a> Evaluator<'a> {
             buf,
             cursor: 0,
             inputs: Some(inputs),
+            graph_overlap: None,
         }
+    }
+
+    /// Credit every following leaf with the in-graph overlap until reset;
+    /// returns the previous setting to restore.
+    pub fn set_graph_overlap(&mut self, overlap: Option<GraphOverlap>) -> Option<GraphOverlap> {
+        std::mem::replace(&mut self.graph_overlap, overlap)
     }
 
     /// Write the next leaf's metrics into its slot and advance. Slot index =
     /// visit order, so `eval` must push in the order `compile` minted slots.
     /// Every leaf supplies its typed input here; `make_input` is invoked **only**
     /// when recording, so the no-logger path (`inputs: None`) does not clone.
-    pub fn push(&mut self, metrics: LeafMetrics, make_input: impl FnOnce() -> SlotInput) {
+    pub fn push(&mut self, mut metrics: LeafMetrics, make_input: impl FnOnce() -> SlotInput) {
+        if let Some(g) = self.graph_overlap {
+            let t = metrics.m.time_ms;
+            if t > 0.0 {
+                metrics.m.time_ms = t - g.credit_ms.min(g.max_share * t);
+            }
+        }
         self.buf[self.cursor] = metrics;
         if let Some(inputs) = self.inputs.as_deref_mut() {
             inputs.push(make_input());
