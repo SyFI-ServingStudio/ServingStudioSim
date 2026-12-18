@@ -213,7 +213,7 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
             device=device,
             generator=generator,
         )
-        out = torch.empty_like(q)
+        out = torch.empty_like(q, dtype=torch.bfloat16)
 
         def launch() -> Any:
             return qsa_sparse_paged_attention(
