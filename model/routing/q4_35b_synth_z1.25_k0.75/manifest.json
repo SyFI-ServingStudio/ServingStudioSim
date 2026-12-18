@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "data_file": "routes.u16",
+  "num_tokens": 16384,
+  "num_layers": 41,
+  "num_experts": 256,
+  "top_k": 8,
+  "checksum_fnv1a64": 8833818047035129539
+}

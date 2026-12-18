@@ -1,0 +1,7 @@
+{
+  "synthetic": true,
+  "zipf": 1.25,
+  "keep": 0.75,
+  "group": 4,
+  "seed": 7
+}
