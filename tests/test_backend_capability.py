@@ -90,6 +90,7 @@ def test_supported_backends_filters_options_by_dtype():
     assert supported_backends("single_gemm", DType.BF16) == [
         "torch",
         "torch_linear_vllm",
+        "vllm_skinny_linear",
         "torch_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",

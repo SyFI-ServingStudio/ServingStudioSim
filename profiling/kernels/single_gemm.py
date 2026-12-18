@@ -9,10 +9,12 @@ Wire string: ``"single_gemm"`` — matches Rust ``KernelSpec::KIND`` in
 by ``profiling.facade`` to generate ``get_single_gemm_times`` /
 ``count_missing_single_gemm``.
 
-Nine backends share this kind/table/schema: ``torch`` (contiguous-RHS
+Ten backends share this kind/table/schema: ``torch`` (contiguous-RHS
 ``torch.mm``), ``torch_linear`` (model-weight-layout ``F.linear`` in the main
 environment), ``torch_linear_vllm`` (the same expression in vLLM's pinned
-environment), ``sglang_bf16_auto`` and ``sglang_fused_a_auto`` (SGLang's
+environment), ``vllm_skinny_linear`` (vLLM's BF16 skinny-GEMM dispatch: CuTe-DSL
+kernel at the plan's exact token counts, ``F.linear`` elsewhere), ``sglang_bf16_auto``
+and ``sglang_fused_a_auto`` (SGLang's
 production BF16 dispatches, SM100 only), ``deepgemm`` (FP8 dense GEMM,
 ``dtype = fp8_e4m3``), ``flashinfer_fp8_tensor`` (vLLM's static per-tensor FP8
 linear on SM10x, ``dtype = fp8_e4m3``), ``flashinfer_cutedsl`` (vLLM's default NVFP4 W4A4
@@ -139,6 +141,34 @@ register(
         doc=BackendDoc(
             summary="The same F.linear call, run in vLLM's pinned environment.",
             url="https://github.com/vllm-project/vllm",
+        ),
+        subprocess_env="vllm_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_skinny_linear",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.vllm_skinny",
+            function_name="profile_single_gemm_vllm_skinny",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "vLLM's cuda_skinny_unquantized_gemm op: the CuTe-DSL skinny GEMM when "
+                "the (n, k) weight shape has a plan for exactly this m, F.linear "
+                "otherwise. SM10x plans only."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm_plans.py",
         ),
         subprocess_env="vllm_env",
     )

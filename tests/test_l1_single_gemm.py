@@ -136,6 +136,7 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "torch",
         "torch_linear",
         "torch_linear_vllm",
+        "vllm_skinny_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
         "deepgemm",
@@ -1649,3 +1650,15 @@ def _first_visible_gpu_index() -> int:
     if not first_visible_device.isdecimal():
         pytest.skip("perf_api GEMM profiling example needs a numeric CUDA_VISIBLE_DEVICES mask")
     return int(first_visible_device)
+
+
+def test_vllm_skinny_linear_backend_is_bf16_sm10x_in_vllm_env():
+    # The runner calls vLLM's own exact-M plan lookup, so it must run in the pinned
+    # vLLM environment and only for BF16 on the SM10x family the plans were measured on.
+    spec = find_kernel_profiler_spec("single_gemm", "vllm_skinny_linear")
+    assert spec.table_name == "single_gemm"
+    assert spec.args_schema is SingleGemmArgs
+    assert spec.subprocess_env == "vllm_env"
+    assert spec.supports.compute == frozenset({DType.BF16})
+    assert spec.supports.sm_targets == frozenset({"sm_100f"})
+    assert spec.runner_ref.module_name == "profiling.runners.gemm.vllm_skinny"

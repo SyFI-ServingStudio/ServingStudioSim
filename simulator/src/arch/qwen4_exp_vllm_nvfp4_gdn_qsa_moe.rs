@@ -121,6 +121,12 @@ const DEVICE: &str = "device";
 
 /// BF16 `F.linear` in the serving fork's torch.
 const GEMM_BACKENDS: &[&str] = &["torch_linear_vllm"];
+/// BF16 linears that vLLM routes through `cuda_skinny_unquantized_gemm`: the CuTe-DSL
+/// skinny GEMM at the exact token counts its `(n, k)` plan lists, `F.linear` at any
+/// other count. Only layers built with `maybe_use_skinny_gemm` use it (GDN projections,
+/// QSA qkv/o, the router, the shared expert, the LM heads); the HC and PLE
+/// projections stay on `GEMM_BACKENDS`.
+const SKINNY_GEMM_BACKENDS: &[&str] = &["vllm_skinny_linear"];
 /// The fork's Triton kernels (HC, PLE, QSA, GDN conv / post-conv / norm).
 const VLLM_TRITON_BACKENDS: &[&str] = &["vllm_triton"];
 /// `GatedResidual`'s fused launches on SM100 (`hc_down_silu`, `hc_up_gate_mix`):
@@ -419,7 +425,7 @@ pub fn build_configs(
         // replaces the q/k norm, the indexer prepare and the K/V append
         // (`use_fused_qsa_prepare`).
         fuse_indexer_projection: true,
-        proj_gemm_backends: GEMM_BACKENDS.to_vec(),
+        proj_gemm_backends: SKINNY_GEMM_BACKENDS.to_vec(),
         qsa_prepare_backends: VLLM_TRITON_BACKENDS.to_vec(),
         qk_norm_rope_backends: Vec::new(),
         indexer_prepare_backends: Vec::new(),
@@ -468,7 +474,7 @@ pub fn build_configs(
         intermediate: model.shared_expert_intermediate.into(),
         activation_dtype: ACTIVATION_DTYPE,
         gpu_name: gpu.clone(),
-        gemm_backends: GEMM_BACKENDS.to_vec(),
+        gemm_backends: SKINNY_GEMM_BACKENDS.to_vec(),
         act_backends: SILU_AND_MUL_BACKENDS.to_vec(),
         sigmoid_backends: TORCH_BACKENDS.to_vec(),
         gate_mul_backends: STRIDED_COPY_BACKENDS.to_vec(),
@@ -478,7 +484,7 @@ pub fn build_configs(
         num_experts: model.num_experts.into(),
         activation_dtype: ACTIVATION_DTYPE,
         gpu_name: gpu.clone(),
-        router_backends: GEMM_BACKENDS.to_vec(),
+        router_backends: SKINNY_GEMM_BACKENDS.to_vec(),
         scale_transpose_backends: STRIDED_COPY_BACKENDS.to_vec(),
         add_backends: TORCH_BACKENDS.to_vec(),
         shared: shared.clone(),
@@ -507,7 +513,7 @@ pub fn build_configs(
         num_experts: model.num_experts.into(),
         activation_dtype: ACTIVATION_DTYPE,
         gpu_name: gpu.clone(),
-        router_backends: GEMM_BACKENDS.to_vec(),
+        router_backends: SKINNY_GEMM_BACKENDS.to_vec(),
         add_backends: TORCH_BACKENDS.to_vec(),
         shared: shared.clone(),
         routed: Bf16MoeLocalWorkletConfig {
@@ -548,7 +554,7 @@ pub fn build_configs(
         logits_dtype: ACTIVATION_DTYPE,
         greedy_argmax,
         elementwise_backends: TORCH_BACKENDS.to_vec(),
-        gemm_backends: GEMM_BACKENDS.to_vec(),
+        gemm_backends: SKINNY_GEMM_BACKENDS.to_vec(),
     };
     Ok(Qwen4ExpVllmConfigs {
         groups: layer_groups(model),
@@ -578,7 +584,7 @@ pub fn build_configs(
             conv_state_dtype: ACTIVATION_DTYPE,
             ssm_state_dtype: model.gdn_state_dtype,
             gpu_name: gpu.clone(),
-            gemm_backends: GEMM_BACKENDS.to_vec(),
+            gemm_backends: SKINNY_GEMM_BACKENDS.to_vec(),
             torch_elementwise_backends: TORCH_BACKENDS.to_vec(),
             strided_copy_backends: STRIDED_COPY_BACKENDS.to_vec(),
             cat_backends: CAT_BACKENDS.to_vec(),
@@ -600,7 +606,7 @@ pub fn build_configs(
             num_experts: model.num_experts.into(),
             activation_dtype: ACTIVATION_DTYPE,
             gpu_name: gpu.clone(),
-            router_backends: GEMM_BACKENDS.to_vec(),
+            router_backends: SKINNY_GEMM_BACKENDS.to_vec(),
             add_backends: TORCH_BACKENDS.to_vec(),
             shared: shared.clone(),
             routed: Nvfp4MoeLocalWorkletConfig {
@@ -1752,6 +1758,22 @@ mod tests {
         assert_eq!(r.head.lm_head.n.get(), 248320);
         assert_eq!(r.moe.routed.fused_moe.routing_method, "renormalize_naive");
         assert_eq!(c.hidden_repeat.output_bytes_per_token.get(), 20480);
+    }
+
+    /// The layers vLLM builds with `maybe_use_skinny_gemm` take its exact-M skinny
+    /// dispatch; the HC and PLE projections do not.
+    #[test]
+    fn skinny_gemm_backend_covers_exactly_the_skinny_layers() {
+        let c = build_configs(&model_cfg(), &parallel(), demand()).unwrap();
+        let skinny = ["vllm_skinny_linear"];
+        assert_eq!(c.gdn.gemm_backends, skinny);
+        assert_eq!(c.qsa.proj_gemm_backends, skinny);
+        assert_eq!(c.moe.router_backends, skinny);
+        assert_eq!(c.moe.shared.gemm_backends, skinny);
+        assert_eq!(c.head.gemm_backends, skinny);
+        assert_eq!(c.draft_head.gemm_backends, skinny);
+        assert_eq!(c.hc_combine.gemm_backends, ["torch_linear_vllm"]);
+        assert_eq!(c.ple.gemm_backends, ["torch_linear_vllm"]);
     }
 
     /// The pinned host table is gathered by the fork's UVA kernel; a device

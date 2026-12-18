@@ -96,6 +96,16 @@ impl KernelSpec for SingleGemmSpec {
         if config.backends.as_slice() == ["flashinfer_fp8_tensor"] {
             return SweepGrid::new(vec![fp8_tensor_m_axis()]);
         }
+        // vLLM's skinny dispatch picks its kernel by EXACT token count (plans at
+        // m = 1, 2, 4, 8, 16), and every other m runs cuBLAS. The cache
+        // interpolates linearly, so measure every m up to 16: a plan point beside
+        // an off-plan neighbour must not be blended into it.
+        if config.backends.as_slice() == ["vllm_skinny_linear"] {
+            return SweepGrid::new(vec![Axis::chain([
+                Axis::arithmetic(1, 16, 1),
+                Axis::token_axis(),
+            ])]);
+        }
         // Dense decode routinely evaluates GEMMs below the shared token axis'
         // m=32 floor. Keep those points measured instead of extrapolating the
         // first [32, 64] segment into the scheduler's common 1..16 batches.
@@ -260,6 +270,25 @@ mod tests {
 
         assert_eq!(&grid.axes()[0][..6], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
         assert_eq!(grid.axes()[0].len(), 68);
+    }
+
+    /// The skinny dispatch is exact-M: every decode micro-batch up to 16 is a
+    /// measured point, so a plan hit at m=4 never interpolates toward m=5's cuBLAS.
+    #[test]
+    fn vllm_skinny_axis_measures_every_m_up_to_16() {
+        let cfg = SingleGemmKernelConfig {
+            backends: vec!["vllm_skinny_linear"],
+            gpu_name: "NVIDIA B200".to_string(),
+            n: 2048.into(),
+            k: 4096.into(),
+            dtype: DType::Bf16,
+        };
+        let grid = SingleGemmSpec::sweep_grid(&cfg);
+        let axis = &grid.axes()[0];
+        let head: Vec<f64> = (1..=16).map(f64::from).collect();
+        assert_eq!(&axis[..16], head.as_slice());
+        assert_eq!(axis[16], 32.0);
+        assert!(axis.windows(2).all(|w| w[0] < w[1]));
     }
 
     fn mxfp8_cfg() -> SingleGemmKernelConfig {
