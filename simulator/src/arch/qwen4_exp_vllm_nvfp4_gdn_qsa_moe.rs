@@ -161,32 +161,90 @@ const MIXED_STEP_HOST_US_PER_DECODE_TOKEN: f32 = 13.8;
 /// FlashInfer `plan()` host time per QSA prefill invocation, unprofiled (T5).
 const QSA_PLAN_HOST_MS: f32 = 0.36;
 
-/// ReplaySSM (`--use-replayssm`) per GDN layer, microseconds: the replay
-/// verify + `direct_copy` + `layer_norm_fwd` launches minus the fused
-/// `gdn_decode_post_conv_mtp` they replace, at 1 and 64 spec requests (M = 4
-/// and 256). Same-machine nsys off/on pairs (T2 gaps, `summary.md` section 2):
-/// 5.6 + 2.7 + 1.7 - 8.5 and 88.5 + 4.1 + 2.6 - 115.7.
-const REPLAY_LAYER_DELTA_US: (f32, f32) = (1.5, -20.5);
-/// ReplaySSM per step, microseconds, at the same two request counts: the
-/// materialize, postprocess, compact and reset-slots launches (21, 531) plus
-/// the extra mamba state-copy time (`postprocess_mamba_fused` and
-/// `precopy_mamba_align_fused` cost 34 -> 96 us each at c64: 2, 125).
-const REPLAY_STEP_EXTRA_US: (f32, f32) = (23.0, 656.0);
-/// Request counts of the two measured pairs.
-const REPLAY_POINTS: (f32, f32) = (1.0, 64.0);
+/// ReplaySSM (`--use-replayssm`) is priced from same-VM nsys off/on pairs at
+/// 16 / 64 / 128 / 256 chat requests (`replayssm_rows_c256/summary.md`, Tables
+/// 1-5) and the T2 pair at one request (`t2_replayssm_gaps/summary.md`).
+/// Every table is `(requests R, microseconds)`, piecewise linear in R and
+/// extended past its ends along the end segment. R is the step's spec-verify
+/// requests (M = 4R rows at k = 3).
+///
+/// Decode-only step, per GDN layer: the replay verify + `direct_copy` +
+/// `layer_norm_fwd` minus the fused `gdn_decode_post_conv_mtp` they replace.
+/// Verify is concave in R (about 20 us + 0.98 us per request) while the off
+/// kernel is 7 + 1.68 R, so the saving steepens past c64: R = 16..256 measure
+/// +0.1 / -18.9 / -64.9 / -150.0 us. The profiled off rows price the off kernel
+/// within 2% of the trace (35.6 / 113.5 / 218.8 / 432.3 against 35.1 / 113.6 /
+/// 223.4 / 437.8 us at 16 / 64 / 128 / 256), so the delta rides on them.
+const REPLAY_DECODE_LAYER_DELTA_US: [(f32, f32); 5] = [
+    (1.0, 1.5),
+    (16.0, 0.1),
+    (64.0, -18.9),
+    (128.0, -64.9),
+    (256.0, -150.0),
+];
+/// Per GDN layer, the replay core itself: verify + `direct_copy` +
+/// `layer_norm_fwd`, 10.0 at one request (T2: 5.6 + 2.7 + 1.7), then
+/// 30.2 + 3.0 + 2.1, 88.0 + 4.1 + 2.6, 147.8 + 6.7 + 3.9, 247.3 + 10.6 + 6.7
+/// at R = 16 / 64 / 128 / 233 and 269.2 + 11.8 + 7.1 at 256.
+const REPLAY_LAYER_CORE_US: [(f32, f32); 6] = [
+    (1.0, 10.0),
+    (16.0, 35.3),
+    (64.0, 94.7),
+    (128.0, 158.4),
+    (233.0, 264.6),
+    (256.0, 288.1),
+];
+/// Per GDN layer, what the sim prices the off server's GDN spec core at in a
+/// step that also carries prefill rows: the Triton
+/// `fused_sigmoid_gating_delta_rule_update` (`gdn_recurrent_decode`,
+/// `vllm_triton_sigmoid_gating` rows; the trace has 291 us per layer at 127
+/// requests, Table 5). A mixed step does not use the fused decode kernel, so
+/// ReplaySSM saves its cost minus [`REPLAY_LAYER_CORE_US`]. Read off the model's
+/// own leaf at R = 1 / 16 / 49 / 64 / 128 / 176 / 256 with a 140-token chunk.
+const MIXED_OFF_CORE_US: [(f32, f32); 7] = [
+    (1.0, 9.6),
+    (16.0, 39.3),
+    (49.0, 111.8),
+    (64.0, 144.0),
+    (128.0, 281.3),
+    (176.0, 384.0),
+    (256.0, 555.0),
+];
+/// ReplaySSM per step, microseconds: materialize (8.1 per request), postprocess,
+/// compact and reset launches plus the extra mamba state copies (1.9-2.0 per
+/// request). Linear in R: 174 / 659 / 1307 / 2583 measured at R = 16 / 64 / 128
+/// / 256, 23 at one request. The ctx8k mixed steps agree (materialize 1059 and
+/// state copies +239 us at 127 requests).
+const REPLAY_STEP_EXTRA_US: [(f32, f32); 5] = [
+    (1.0, 23.0),
+    (16.0, 174.0),
+    (64.0, 659.0),
+    (128.0, 1307.0),
+    (256.0, 2583.0),
+];
+
+/// Piecewise-linear `table(x)`, extended along the first or last segment.
+fn interp_us(table: &[(f32, f32)], x: f32) -> f32 {
+    let i = table.partition_point(|&(r, _)| r <= x).clamp(1, table.len() - 1);
+    let ((x0, y0), (x1, y1)) = (table[i - 1], table[i]);
+    y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+}
 
 /// GPU ms ReplaySSM adds to a step of `requests` spec-verify requests over
-/// `gdn_layers` GDN layers, linear through the two measured pairs (and past
-/// 64: nothing measured at c128+, `NOT MEASURED`). A stand-in until
-/// profiled `gdn_replayssm_verify` / `gdn_replayssm_materialize` rows exist.
-fn replayssm_step_ms(requests: u32, gdn_layers: u32) -> f32 {
+/// `gdn_layers` GDN layers. `mixed` is a step that also carries prefill rows,
+/// where the off server's spec core is the Triton sigmoid-gating kernel and the
+/// per-layer saving is its cost minus the replay core.
+fn replayssm_step_ms(requests: u32, gdn_layers: u32, mixed: bool) -> f32 {
     if requests == 0 {
         return 0.0;
     }
-    let t = (requests as f32 - REPLAY_POINTS.0) / (REPLAY_POINTS.1 - REPLAY_POINTS.0);
-    let lerp = |(lo, hi): (f32, f32)| lo + (hi - lo) * t;
-    let layer = lerp(REPLAY_LAYER_DELTA_US);
-    ((gdn_layers as f32) * layer + lerp(REPLAY_STEP_EXTRA_US)) / 1000.0
+    let r = requests as f32;
+    let layer = if mixed {
+        interp_us(&REPLAY_LAYER_CORE_US, r) - interp_us(&MIXED_OFF_CORE_US, r)
+    } else {
+        interp_us(&REPLAY_DECODE_LAYER_DELTA_US, r)
+    };
+    ((gdn_layers as f32) * layer + interp_us(&REPLAY_STEP_EXTRA_US, r)) / 1000.0
 }
 
 /// `(extra sampler/prep GPU ms, host floor ms)` of a step.
@@ -1581,7 +1639,11 @@ impl Qwen4ExpVllmSpeculativeModel {
         // step (the device idles until the host has launched the eager layers).
         let (extra_sampler_ms, host_floor_ms) = step_host_terms(&batch);
         let replay_ms = self.replayssm_gdn_layers.map_or(0.0, |layers| {
-            replayssm_step_ms(batch.target.mamba_decodes().0, layers)
+            replayssm_step_ms(
+                batch.target.mamba_decodes().0,
+                layers,
+                batch.target.prefill_tokens() > 0,
+            )
         });
         total.m.time_ms = (total.m.time_ms + extra_sampler_ms + replay_ms).max(host_floor_ms);
         total
@@ -2240,15 +2302,37 @@ mod tests {
         }
     }
 
-    /// ReplaySSM's step term hits the two measured pairs: +72 us GDN-attributable
-    /// at one request (T2 gaps B: 30 x 1.5 + 23 = 68) and +41 us at 64
-    /// (30 x -20.5 + 656; measured +49), and stays near neutral past 64 (the layer saving and the extras cancel).
+    /// ReplaySSM's step term hits every measured pair: the GDN-attributable
+    /// delta of a decode-only step is 30 x per-layer delta + per-step extras
+    /// (T2 one request; chat c16 / c64 / c128 / c256 `replayssm_rows_c256`
+    /// Table 3), the extras alone are linear, and a mixed step saves the
+    /// Triton sigmoid-gating core instead of the fused kernel.
     #[test]
     fn replayssm_step_term_follows_the_measured_pairs() {
-        assert_eq!(replayssm_step_ms(0, 30), 0.0);
-        assert!((replayssm_step_ms(1, 30) * 1000.0 - 68.0).abs() < 1e-3);
-        assert!((replayssm_step_ms(64, 30) * 1000.0 - 41.0).abs() < 1e-3);
-        // Past 64 the two lines nearly cancel: about -0.04 ms at 256 requests.
-    assert!(replayssm_step_ms(256, 30).abs() < 0.1);
+        let us = |r, mixed| replayssm_step_ms(r, 30, mixed) * 1000.0;
+        assert_eq!(replayssm_step_ms(0, 30, false), 0.0);
+        for (r, delta, extras) in [
+            (1, 1.5, 23.0),
+            (16, 0.1, 174.0),
+            (64, -18.9, 659.0),
+            (128, -64.9, 1307.0),
+            (256, -150.0, 2583.0),
+        ] {
+            let want = 30.0 * delta + extras;
+            assert!((us(r, false) - want).abs() < 1e-2, "R={r}: {} vs {want}", us(r, false));
+        }
+        // Table 3 GDN-attributable column: +183 / +112 / -627 / -1918 us.
+        for (r, want) in [(16, 177.0), (64, 92.0), (128, -640.0), (256, -1917.0)] {
+            assert!((us(r, false) - want).abs() < 30.0, "R={r}");
+        }
+        // Between knots the curve is monotone: the saving steepens with R.
+        assert!(us(96, false) < us(64, false) && us(192, false) < us(128, false));
+        // Past the last knot it continues the end segment.
+        assert!(us(300, false) < us(256, false));
+        // Mixed step at 127 requests: the trace's -2.7 ms (Table 5: sigmoid
+        // gating 8744 vs verify 4624 + materialize 1059 + copies 240 + 104).
+        let mixed = us(127, true);
+        assert!((mixed + 2400.0).abs() < 400.0, "{mixed}");
+        assert!(us(127, true) < us(127, false) - 1000.0);
     }
 }
