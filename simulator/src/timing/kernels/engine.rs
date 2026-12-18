@@ -121,6 +121,10 @@ pub trait KernelSpec: 'static {
 
     const KIND: KernelKind;
 
+    /// Kernels one eval launches in a replayed CUDA graph (see
+    /// [`Probe::graph_launches`]). One unless the kernel kind is a chain.
+    const GRAPH_LAUNCHES: u32 = 1;
+
     /// Profiler facade / `profile.db` table the specs are profiled against
     /// (`get_{profile_kind}_times`). Defaults to `KIND`. Override when a cache
     /// *variant* (same physical kernel, different cache axes) reuses an existing
@@ -531,6 +535,9 @@ impl<S: KernelSpec> Probe for Kernel<S> {
     /// covers every kernel since all are `Kernel<S>`.
     fn kind(&self) -> &'static str {
         S::KIND
+    }
+    fn graph_launches(&self) -> u32 {
+        S::GRAPH_LAUNCHES
     }
     fn describe_config(&self) -> serde_json::Value {
         self.config.describe_config()

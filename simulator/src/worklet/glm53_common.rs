@@ -68,7 +68,7 @@ where
     } else {
         op.kernel.eval(&input)
     };
-    ev.push(metrics, || input.clone().into());
+    ev.push_launches(metrics, op.kernel.graph_launches(), || input.clone().into());
 }
 
 /// `n` identical launches of one leaf: the leaf is costed once and folded.

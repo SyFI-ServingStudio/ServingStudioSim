@@ -57,7 +57,11 @@ impl<K: Probe> Op<K> {
     where
         K::Input: Clone + Into<SlotInput>,
     {
-        ev.push(self.kernel.eval(input), || input.clone().into());
+        ev.push_launches(
+            self.kernel.eval(input),
+            self.kernel.graph_launches(),
+            || input.clone().into(),
+        );
     }
 }
 

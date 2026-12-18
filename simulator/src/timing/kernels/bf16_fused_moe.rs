@@ -53,6 +53,8 @@ impl KernelSpec for Bf16FusedMoeSpec {
     type Input = Bf16FusedMoeKernelInput;
 
     const KIND: KernelKind = "bf16_fused_moe";
+    /// Routing, FC1, FC2 and finalize (T3 trace: four kernels per layer).
+    const GRAPH_LAUNCHES: u32 = 4;
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // Deliberately the same axis as `nvfp4_fused_moe`. A draft step and a

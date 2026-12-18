@@ -21,6 +21,13 @@ pub trait Probe {
     /// the shape render). Folds in the old `Describe` leaf line.
     fn kind(&self) -> &'static str;
 
+    /// Kernels one eval of this leaf launches inside a replayed CUDA graph. The
+    /// in-graph PDL overlap credit counts launches, so a leaf that runs several
+    /// kernels back to back gets one credit per launch.
+    fn graph_launches(&self) -> u32 {
+        1
+    }
+
     /// Structured config for the compiled manifest entry. `Dim` fields contain
     /// their folded value plus expression provenance.
     fn describe_config(&self) -> serde_json::Value;

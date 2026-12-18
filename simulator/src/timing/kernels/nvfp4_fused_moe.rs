@@ -104,6 +104,8 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
     type Input = Nvfp4FusedMoeKernelInput;
 
     const KIND: KernelKind = "nvfp4_fused_moe";
+    /// Routing, FC1, FC2 and finalize (T3 trace: four kernels per layer).
+    const GRAPH_LAUNCHES: u32 = 4;
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![config.expert_demand.token_axis(Axis::chain([

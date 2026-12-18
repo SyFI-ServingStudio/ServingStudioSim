@@ -284,11 +284,23 @@ impl<'a> Evaluator<'a> {
     /// visit order, so `eval` must push in the order `compile` minted slots.
     /// Every leaf supplies its typed input here; `make_input` is invoked **only**
     /// when recording, so the no-logger path (`inputs: None`) does not clone.
-    pub fn push(&mut self, mut metrics: LeafMetrics, make_input: impl FnOnce() -> SlotInput) {
+    pub fn push(&mut self, metrics: LeafMetrics, make_input: impl FnOnce() -> SlotInput) {
+        self.push_launches(metrics, 1, make_input);
+    }
+
+    /// [`Self::push`] for a leaf that launches `launches` kernels back to back:
+    /// each launch hides one credit, still capped at the leaf's share.
+    pub fn push_launches(
+        &mut self,
+        mut metrics: LeafMetrics,
+        launches: u32,
+        make_input: impl FnOnce() -> SlotInput,
+    ) {
         if let Some(g) = self.graph_overlap {
             let t = metrics.m.time_ms;
             if t > 0.0 {
-                metrics.m.time_ms = t - g.credit_ms.min(g.max_share * t);
+                let credit = g.credit_ms * launches.max(1) as f32;
+                metrics.m.time_ms = t - credit.min(g.max_share * t);
             }
         }
         self.buf[self.cursor] = metrics;
@@ -548,6 +560,34 @@ mod tests {
         };
         let d = b.leaf("d", "kd", serde_json::json!({"x": 4}));
         b.finish(CostNode::Sum(vec![a, layer, d]))
+    }
+
+    #[test]
+    fn graph_credit_is_per_launch_and_capped_per_leaf() {
+        use crate::timing::kernels::SingleGemmKernelInput;
+        let leaf = |ms: f32| LeafMetrics {
+            m: Metrics4 {
+                time_ms: ms,
+                ..Metrics4::ZERO
+            },
+            ..LeafMetrics::ZERO
+        };
+        let mut buf = vec![LeafMetrics::ZERO; 4];
+        let mut ev = Evaluator::new(&mut buf);
+        ev.set_graph_overlap(Some(GraphOverlap {
+            credit_ms: 0.001,
+            max_share: 0.35,
+        }));
+        let input = || SingleGemmKernelInput { m: 1 }.into();
+        ev.push(leaf(0.010), input);
+        ev.push_launches(leaf(0.020), 4, input);
+        ev.push_launches(leaf(0.004), 4, input);
+        ev.push_launches(LeafMetrics::ZERO, 4, input);
+        assert!((buf[0].m.time_ms - 0.009).abs() < 1e-7);
+        assert!((buf[1].m.time_ms - 0.016).abs() < 1e-7);
+        // Four credits exceed 35% of 4 us, so the share caps the leaf.
+        assert!((buf[2].m.time_ms - 0.0026).abs() < 1e-7);
+        assert_eq!(buf[3].m.time_ms, 0.0);
     }
 
     #[test]

@@ -131,7 +131,10 @@ const SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST: f32 = 5.75;
 /// at c1/c8/c32/c128 show 836/1129/864/1134 us of it per step, nearly
 /// independent of M (it counts launches, not bytes), over about 1000 graph
 /// kernels: about 1 us each. Leaves are profiled in isolation, so each
-/// graph leaf gives back this much, capped at a share of its own time.
+/// graph leaf gives back this much per kernel it launches (the fused MoE
+/// leaf runs four: routing, FC1, FC2, finalize), capped at a share of its own
+/// time. T3 measures the in-graph MoE chain 6.2 / 3.3 / 4.6 / 5.3 us per layer
+/// below its isolated kernel sum at M = 4 / 32 / 128 / 512.
 const GRAPH_PDL_CREDIT_US: f32 = 0.7;
 const GRAPH_PDL_MAX_SHARE: f32 = 0.35;
 
