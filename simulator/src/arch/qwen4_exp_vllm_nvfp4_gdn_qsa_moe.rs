@@ -127,9 +127,41 @@ const EAGER_STEP_LAUNCHES: u32 = 52;
 /// residuals), zero at one request so the c1 step is unchanged.
 const SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST: f32 = 5.75;
 
-/// Extra sampler/prep GPU ms of a step.
-fn sampler_prep_fit_ms(batch: &NormalizedBatch) -> f32 {
-    SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST * batch.request_count.saturating_sub(1) as f32 / 1000.0
+/// Host time of a step that carries prefill rows, in ms.
+///
+/// Such a step is not a FULL graph: it replays PIECEWISE graphs and runs the 30
+/// GDN layers and 11 QSA invocations (10 target + MTP step 0) eagerly, about
+/// 835 launches (T1, `qwen4_35b_prefill_nsys.md`). Its period is flat at
+/// 35.3 ms + 0.44 us per prefill token + 19.3 us per decode token under nsys,
+/// while its GPU busy time is only 9.1 ms + 7.4 us per prefill token: the
+/// device waits for the host. nsys inflates host time about 1.4x (T5: the
+/// `plan()` of a QSA prefill layer is 0.36 ms unprofiled against 0.52 ms
+/// profiled), so the floor is the fit divided by 1.4. `plan()` is
+/// [`QSA_PLAN_HOST_MS`] of it per QSA invocation (11 x 0.36 = 4.0 ms); the
+/// remaining 21.2 ms is the eager launches and Python around them.
+const MIXED_STEP_HOST_OTHER_MS: f32 = 21.24;
+const QSA_PREFILL_INVOCATIONS: f32 = 11.0;
+const MIXED_STEP_HOST_US_PER_PREFILL_TOKEN: f32 = 0.31;
+const MIXED_STEP_HOST_US_PER_DECODE_TOKEN: f32 = 13.8;
+/// FlashInfer `plan()` host time per QSA prefill invocation, unprofiled (T5).
+const QSA_PLAN_HOST_MS: f32 = 0.36;
+
+/// `(extra sampler/prep GPU ms, host floor ms)` of a step.
+fn step_host_terms(batch: &NormalizedBatch) -> (f32, f32) {
+    let extra_sampler_ms = SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST
+        * batch.request_count.saturating_sub(1) as f32
+        / 1000.0;
+    let prefill = batch.target.prefill_tokens();
+    let host_floor_ms = if prefill == 0 {
+        0.0
+    } else {
+        MIXED_STEP_HOST_OTHER_MS
+            + QSA_PREFILL_INVOCATIONS * QSA_PLAN_HOST_MS
+            + (MIXED_STEP_HOST_US_PER_PREFILL_TOKEN * prefill as f32
+                + MIXED_STEP_HOST_US_PER_DECODE_TOKEN * (batch.target.tokens() - prefill) as f32)
+                / 1000.0
+    };
+    (extra_sampler_ms, host_floor_ms)
 }
 const KERNEL_BLOCK_TOKENS: u64 = 16;
 /// Upstream main's per-mamba-group prefill-checkpoint block under prefix
@@ -1474,9 +1506,11 @@ impl Qwen4ExpVllmSpeculativeModel {
             "eval must fill every compiled slot"
         );
         let mut total = CostTree::aggregate(&self.cost_flat, slots, scratch);
-        // The batch-dependent part of the sampler and input prep has no kernel to
-        // hang on (see `SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST`).
-        total.m.time_ms += sampler_prep_fit_ms(&batch);
+        // Step-level terms with no kernel to hang on: the batch-dependent part of
+        // the sampler and input prep, then the host floor of a prefill-bearing
+        // step (the device idles until the host has launched the eager layers).
+        let (extra_sampler_ms, host_floor_ms) = step_host_terms(&batch);
+        total.m.time_ms = (total.m.time_ms + extra_sampler_ms).max(host_floor_ms);
         total
     }
 }
@@ -1892,12 +1926,19 @@ mod tests {
     /// A lone one-row verify carries no draft: the PLE conv's plain decode,
     /// and on GDN the one-token chunk standing in for the unmodeled plain
     /// decode path.
-    /// The sampler/prep term is zero at one request (c1 unchanged) and linear past it.
+    /// The sampler/prep term is zero at one request (c1 unchanged) and linear
+    /// past it; only a step with prefill rows has a host floor.
     #[test]
-    fn sampler_prep_fit_is_zero_at_one_request_and_linear_past_it() {
+    fn step_host_terms_scale_with_requests_and_floor_only_mixed_steps() {
         let decode = |n: usize| normalize(&step(vec![], vec![4096; n])).unwrap();
-        assert_eq!(sampler_prep_fit_ms(&decode(1)), 0.0);
-        assert!((sampler_prep_fit_ms(&decode(129)) - 128.0 * 5.75 / 1000.0).abs() < 1e-6);
+        assert_eq!(step_host_terms(&decode(1)), (0.0, 0.0));
+        let (extra, floor) = step_host_terms(&decode(129));
+        assert!((extra - 128.0 * 5.75 / 1000.0).abs() < 1e-6);
+        assert_eq!(floor, 0.0);
+        let mixed = normalize(&step(vec![(0, 140)], vec![4096; 3])).unwrap();
+        let (_, floor) = step_host_terms(&mixed);
+        // 25.2 ms base, 0.31 us x 140 prefill tokens, 13.8 us x 12 decode tokens.
+        assert!((floor - (25.2 + 0.0434 + 0.1656)).abs() < 1e-3, "{floor}");
     }
 
     #[test]
