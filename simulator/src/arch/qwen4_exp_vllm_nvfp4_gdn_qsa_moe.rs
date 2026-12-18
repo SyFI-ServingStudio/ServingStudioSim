@@ -168,27 +168,29 @@ fn graph_overlap() -> Option<GraphOverlap> {
     })
 }
 
-/// Host time of a step that carries prefill rows, in ms.
+/// Host floor of a step that carries prefill rows and decode rows, in ms.
 ///
 /// Such a step is not a FULL graph: it replays PIECEWISE graphs and runs the 30
 /// GDN layers and 11 QSA invocations (10 target + MTP step 0) eagerly, about
-/// 835 launches (T1, `qwen4_35b_prefill_nsys.md`). Its period is flat at
-/// 35.3 ms + 0.44 us per prefill token + 19.3 us per decode token under nsys
-/// (c4 / c16, at most 64 decode rows), while its GPU busy time is only 9.1 ms
-/// + 7.4 us per prefill token: the device waits for the host. nsys inflates
-/// host time about 1.4x (T5: the `plan()` of a QSA prefill layer is 0.36 ms
-/// unprofiled against 0.52 ms profiled), so the base is the fit divided by
-/// 1.4. `plan()` is [`QSA_PLAN_HOST_MS`] of it per QSA invocation (11 x 0.36 =
-/// 4.0 ms); the remaining 21.2 ms is the eager launches and Python around
-/// them.
+/// 835 launches (T1, `qwen4_35b_prefill_nsys.md`), so the device waits for the
+/// host. T1 (nsys, c4 / c16) measured the period flat at 35.3 ms + 0.44 us per
+/// prefill token under the profiler, which inflates host time about 1.4x (T5);
+/// that gave a 25.2 ms base. T8 (unprofiled, `--enable-logging-iteration-details`,
+/// `lor-b200-handoff/results/T8`) shows the floor lower: ctx8k steps with a
+/// 128-token chunk (the GPU time is 11-12 ms, so the step is host-bound) and 1-20
+/// decode rows take 21.0 ms (ReplaySSM off 20.5 / 21.8 / 21.2 ms at 1-3 / 4-8 /
+/// 9-20 decodes, on 22.4 / 20.1 / 24.9; 118 steps), and with 41-70 decodes and
+/// at most 700 prefill tokens 17.4-20.1 ms (68 steps): no growth with the decode
+/// count. So the base is 21.0 ms at that chunk, [`MIXED_STEP_HOST_OTHER_MS`] +
+/// 11 x [`QSA_PLAN_HOST_MS`] (T5, unprofiled) + the prefill slope, and the T1
+/// per-decode-token slope is gone.
 ///
-/// Past about 50 decode rows the device, not the host, sets the period: the step
-/// is its GPU time, with no host time left over (T8, see [`step_time_ms`]).
-/// `MIXED_STEP_HOST_US_PER_DECODE_TOKEN` keeps the T1 slope.
-const MIXED_STEP_HOST_OTHER_MS: f32 = 21.24;
+/// A step with prefill rows and no decode rows (a lone request's prompt chunks,
+/// c1) has no floor: T8 logs 9.1 ms for a 128-token chunk (ReplaySSM off; 8.3 on)
+/// and 21.5 / 23.2 ms for 1664 / 2048 tokens, the GPU time to within 2 ms.
+const MIXED_STEP_HOST_OTHER_MS: f32 = 17.0;
 const QSA_PREFILL_INVOCATIONS: f32 = 11.0;
 const MIXED_STEP_HOST_US_PER_PREFILL_TOKEN: f32 = 0.31;
-const MIXED_STEP_HOST_US_PER_DECODE_TOKEN: f32 = 13.8;
 /// FlashInfer `plan()` host time per QSA prefill invocation, unprofiled (T5).
 const QSA_PLAN_HOST_MS: f32 = 0.36;
 
@@ -326,14 +328,12 @@ fn step_host_terms(batch: &NormalizedBatch) -> (f32, f32) {
         * batch.request_count.saturating_sub(1) as f32
         / 1000.0;
     let prefill = batch.target.prefill_tokens();
-    let host_floor_ms = if prefill == 0 {
+    let host_floor_ms = if prefill == 0 || batch.target.tokens() == prefill {
         0.0
     } else {
         MIXED_STEP_HOST_OTHER_MS
             + QSA_PREFILL_INVOCATIONS * QSA_PLAN_HOST_MS
-            + (MIXED_STEP_HOST_US_PER_PREFILL_TOKEN * prefill as f32
-                + MIXED_STEP_HOST_US_PER_DECODE_TOKEN * (batch.target.tokens() - prefill) as f32)
-                / 1000.0
+            + MIXED_STEP_HOST_US_PER_PREFILL_TOKEN * prefill as f32 / 1000.0
     };
     (extra_sampler_ms, host_floor_ms)
 }
@@ -2141,7 +2141,7 @@ mod tests {
     /// and on GDN the one-token chunk standing in for the unmodeled plain
     /// decode path.
     /// The sampler/prep term is zero at one request (c1 unchanged) and linear
-    /// past it; only a step with prefill rows has a host floor.
+    /// past it; only a step with prefill and decode rows has a host floor.
     #[test]
     fn step_host_terms_scale_with_requests_and_floor_only_mixed_steps() {
         let decode = |n: usize| normalize(&step(vec![], vec![4096; n])).unwrap();
@@ -2151,8 +2151,11 @@ mod tests {
         assert_eq!(floor, 0.0);
         let mixed = normalize(&step(vec![(0, 140)], vec![4096; 3])).unwrap();
         let (_, floor) = step_host_terms(&mixed);
-        // 25.2 ms base, 0.31 us x 140 prefill tokens, 13.8 us x 12 decode tokens.
-        assert!((floor - (25.2 + 0.0434 + 0.1656)).abs() < 1e-3, "{floor}");
+        // 17.0 ms + 11 x 0.36 ms base, 0.31 us x 140 prefill tokens, no decode slope.
+        assert!((floor - (20.96 + 0.0434)).abs() < 1e-3, "{floor}");
+        // No decode rows: no floor (T8: a 128-token chunk alone is 9.1 ms).
+        let lone = normalize(&step(vec![(0, 128)], vec![])).unwrap();
+        assert_eq!(step_host_terms(&lone).1, 0.0);
     }
 
     /// Only a decode-only step idles between steps; the gap follows the T3
