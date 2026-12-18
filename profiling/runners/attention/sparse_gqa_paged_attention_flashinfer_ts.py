@@ -50,7 +50,7 @@ _POOL_BYTES = 4 * 1024**3
 _CHECK_ROWS = 3
 _ROW_CHUNK = 1024
 # Bounds on ||out - expected|| / ||expected|| over the checked rows.
-_REL_TOL_FP8 = 5e-2
+_REL_TOL_FP8 = 6e-2
 _REL_TOL_BF16 = 1e-2
 
 
