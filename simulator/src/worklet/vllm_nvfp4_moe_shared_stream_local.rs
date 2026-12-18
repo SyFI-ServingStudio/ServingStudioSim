@@ -32,7 +32,9 @@ use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
 };
-use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
+use crate::timing::{
+    BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe,
+};
 
 use super::bf16_gated_shared_expert_local::{
     Bf16GatedSharedExpertLocalWorklet, Bf16GatedSharedExpertLocalWorkletConfig,
@@ -58,6 +60,19 @@ pub(super) fn shared_copies_off(num_tokens: u32) -> (bool, bool) {
     (!overlapped, overlapped || num_tokens == 0)
 }
 
+/// Extra time the router GEMM takes inside a replayed CUDA graph over its
+/// isolated profile row, for the row counts where cuBLAS runs it as a small
+/// split-K pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouterInGraphPenalty {
+    /// First row count the penalty covers (inclusive).
+    pub min_rows: u32,
+    /// Last row count the penalty covers (inclusive).
+    pub max_rows: u32,
+    /// Added to the router leaf per launch, in ms.
+    pub extra_ms: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct VllmNvfp4MoeSharedStreamLocalWorkletConfig {
     pub hidden: Dim,
@@ -66,6 +81,9 @@ pub struct VllmNvfp4MoeSharedStreamLocalWorkletConfig {
     pub gpu_name: String,
     /// The router `GateLinear` (BF16 weight, BF16 logits).
     pub router_backends: Vec<&'static str>,
+    /// In-graph excess of the router GEMM over its isolated row, if the arch
+    /// measured one. `None` prices the row as profiled.
+    pub router_in_graph_penalty: Option<RouterInGraphPenalty>,
     /// The shared + routed output add (`CUDAFunctor_add`; eager torch
     /// elementwise, fan-in 1 at the output bytes).
     pub add_backends: Vec<&'static str>,
@@ -185,10 +203,27 @@ impl VllmNvfp4MoeSharedStreamLocalWorklet {
         )
     }
 
+    /// The router leaf: its profile row, plus the arch's in-graph penalty when
+    /// the block runs inside a replayed graph at a covered row count.
+    fn push_router(&self, rows: u32, zero: bool, ev: &mut Evaluator) {
+        let input = SingleGemmKernelInput { m: rows };
+        let mut metrics = if zero {
+            LeafMetrics::ZERO
+        } else {
+            self.router.kernel.eval(&input)
+        };
+        if let Some(p) = self.resolved.raw_cfg.router_in_graph_penalty {
+            if !zero && ev.in_graph() && (p.min_rows..=p.max_rows).contains(&rows) {
+                metrics.m.time_ms += p.extra_ms;
+            }
+        }
+        ev.push_launches(metrics, self.router.kernel.graph_launches(), || input.into());
+    }
+
     pub fn eval(&self, input: &VllmNvfp4MoeSharedStreamLocalWorkletInput, ev: &mut Evaluator) {
         let rows = input.num_tokens;
         let zero = rows == 0;
-        push_or_zero(&self.router, SingleGemmKernelInput { m: rows }, zero, ev);
+        self.push_router(rows, zero, ev);
         self.routed
             .eval_or_zero(&Nvfp4MoeLocalWorkletInput { num_tokens: rows }, zero, ev);
         eval_shared_and_add(
@@ -326,7 +361,7 @@ pub(crate) mod tests {
     use crate::timing::cache::interp::CoverageFlags;
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
-    use crate::timing::{LeafMetrics, SlotInput};
+    use crate::timing::{SlotInput};
 
     use super::super::bf16_gated_shared_expert_local::tests::cfg as shared_cfg;
 
@@ -362,6 +397,7 @@ pub(crate) mod tests {
             activation_dtype: DType::Bf16,
             gpu_name: "NVIDIA B200".into(),
             router_backends: vec!["torch_linear_vllm"],
+            router_in_graph_penalty: None,
             add_backends: vec!["torch"],
             shared: shared_cfg(),
             shared_gate_add_in_combine: false,

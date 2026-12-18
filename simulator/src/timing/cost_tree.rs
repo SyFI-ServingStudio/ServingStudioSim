@@ -280,6 +280,12 @@ impl<'a> Evaluator<'a> {
         std::mem::replace(&mut self.graph_overlap, overlap)
     }
 
+    /// Whether leaves are being priced as part of a replayed CUDA graph (an
+    /// in-graph overlap credit is set).
+    pub fn in_graph(&self) -> bool {
+        self.graph_overlap.is_some()
+    }
+
     /// Write the next leaf's metrics into its slot and advance. Slot index =
     /// visit order, so `eval` must push in the order `compile` minted slots.
     /// Every leaf supplies its typed input here; `make_input` is invoked **only**

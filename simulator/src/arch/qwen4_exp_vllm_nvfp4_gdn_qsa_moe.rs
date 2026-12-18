@@ -100,7 +100,8 @@ use crate::worklet::vllm_fp8_moe_shared_stream_local::{
     VllmFp8MoeSharedStreamLocalWorkletInput, VllmFp8MoeSharedStreamLocalWorkletResolved,
 };
 use crate::worklet::vllm_nvfp4_moe_shared_stream_local::{
-    VllmNvfp4MoeSharedStreamLocalWorklet, VllmNvfp4MoeSharedStreamLocalWorkletConfig,
+    RouterInGraphPenalty, VllmNvfp4MoeSharedStreamLocalWorklet,
+    VllmNvfp4MoeSharedStreamLocalWorkletConfig,
     VllmNvfp4MoeSharedStreamLocalWorkletInput, VllmNvfp4MoeSharedStreamLocalWorkletResolved,
 };
 use crate::worklet::vllm_qsa_attn_local::{
@@ -137,6 +138,28 @@ const SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST: f32 = 5.75;
 /// below its isolated kernel sum at M = 4 / 32 / 128 / 512.
 const GRAPH_PDL_CREDIT_US: f32 = 0.7;
 const GRAPH_PDL_MAX_SHARE: f32 = 0.35;
+
+/// In-graph excess of the router GEMM at 17-64 rows, per launch, in us.
+///
+/// The router is plain BF16 `F.linear` (N = 256, K = 2048, no fp32 out); from
+/// 17 rows cuBLAS runs it as an `nvjet_sm100_tst_*_splitK` kernel plus a
+/// `splitKreduce`. T3 traces (`t3_work/c8,c32,c128` (M = 32, 128, 512), `rep64` and
+/// `c256/chat_c16_off,chat_c64_off`, router = the GEMM on the routing stream
+/// right before `cvt_fp16_to_fp4` and `routingIndices*`, reduce grid
+/// (8, M/16) = N 256 x M) put the pair's in-graph interval union at
+/// 8.90 us at M = 32 (32x64_4x1_v splitK, 16 CTAs, 62730 layers) and
+/// 9.06 us at M = 64 (64x32_2x2 splitK, 16 CTAs, 46289 layers), against
+/// 6.34 / 6.63 us for the isolated `torch_linear_vllm` rows: the splitK kernel
+/// runs 3.7-6.7 us instead of 4.5 and the reduce starts after a gap. The leaf
+/// is charged 5.51 / 5.86 us there (the row less the 0.7 us PDL credit), so it
+/// is 3.39 / 3.20 us short of the trace; 3.3 is their mean.
+///
+/// Not extended past 64 rows: at M = 128 (64x32_2x4 splitK, 32 CTAs) the pair
+/// is 5.76 us in graph against 6.52 isolated, already priced; at M = 512 the
+/// router is a single non-splitK nvjet (5.92 us in graph, 5.54 isolated).
+const ROUTER_SPLITK_IN_GRAPH_PENALTY_US: f32 = 3.3;
+const ROUTER_SPLITK_MIN_ROWS: u32 = 17;
+const ROUTER_SPLITK_MAX_ROWS: u32 = 64;
 
 fn graph_overlap() -> Option<GraphOverlap> {
     Some(GraphOverlap {
@@ -818,6 +841,11 @@ pub fn build_configs(
             activation_dtype: ACTIVATION_DTYPE,
             gpu_name: gpu.clone(),
             router_backends: SKINNY_GEMM_BACKENDS.to_vec(),
+            router_in_graph_penalty: Some(RouterInGraphPenalty {
+                min_rows: ROUTER_SPLITK_MIN_ROWS,
+                max_rows: ROUTER_SPLITK_MAX_ROWS,
+                extra_ms: ROUTER_SPLITK_IN_GRAPH_PENALTY_US * 1e-3,
+            }),
             add_backends: TORCH_BACKENDS.to_vec(),
             shared: shared.clone(),
             shared_gate_add_in_combine: true,
