@@ -182,25 +182,13 @@ fn graph_overlap() -> Option<GraphOverlap> {
 /// 4.0 ms); the remaining 21.2 ms is the eager launches and Python around
 /// them.
 ///
-/// Past about 50 decode rows the device, not the host, sets the period, but
-/// the step still runs [`MIXED_STEP_EXPOSED_HOST_MS`] longer than its GPU
-/// busy time (see there). `MIXED_STEP_HOST_US_PER_DECODE_TOKEN` keeps the T1
-/// slope.
+/// Past about 50 decode rows the device, not the host, sets the period: the step
+/// is its GPU time, with no host time left over (T8, see [`step_time_ms`]).
+/// `MIXED_STEP_HOST_US_PER_DECODE_TOKEN` keeps the T1 slope.
 const MIXED_STEP_HOST_OTHER_MS: f32 = 21.24;
 const QSA_PREFILL_INVOCATIONS: f32 = 11.0;
 const MIXED_STEP_HOST_US_PER_PREFILL_TOKEN: f32 = 0.31;
 const MIXED_STEP_HOST_US_PER_DECODE_TOKEN: f32 = 13.8;
-/// Host time a prefill-bearing step does not hide behind its GPU work, ms.
-/// The unprofiled ctx8k c512 server log has a plateau of about 130 decodes and
-/// 1.5k prefill tokens per step with no prefix hits: 42.2 ms per step with
-/// ReplaySSM off (prompt 35-37k tokens/s, ITL 28.1 ms x 1.44 accepted = 40.5 ms)
-/// and 37.0 ms with it on, against 36.1 / 32.5 ms of GPU busy in the same
-/// shape under nsys (`replayssm_rows_c256/summary.md` Table 5). The step is
-/// longer than its busy time by 6.1 / 4.5 ms, which `max(GPU, host)` cannot
-/// give once the GPU time exceeds the 33 ms floor. The sim's GPU time for the
-/// two is 37.8 / 35.4 ms, so the gaps it needs are 4.4 / 1.7 ms; the mean is
-/// used for both modes.
-const MIXED_STEP_EXPOSED_HOST_MS: f32 = 3.0;
 /// FlashInfer `plan()` host time per QSA prefill invocation, unprofiled (T5).
 const QSA_PLAN_HOST_MS: f32 = 0.36;
 
@@ -313,11 +301,20 @@ fn decode_step_gap_ms(batch: &NormalizedBatch) -> f32 {
 }
 
 /// Wall time of a step from its GPU time: a prefill-bearing step is the longer
-/// of its host floor and its GPU time plus the host time it cannot hide; a
-/// decode-only step is its GPU time plus the inter-step gap.
+/// of its host floor and its GPU time; a decode-only step is its GPU time plus
+/// the inter-step gap.
+///
+/// A prefill-bearing step carries no host time past its GPU time. T8 (the
+/// hit-free ctx8k sweep with `--enable-logging-iteration-details`,
+/// `lor-b200-handoff/results/T8`) logs 36.2 ms per step at the ~130-decode,
+/// ~1.5k-prefill-token plateau with ReplaySSM off and 33.3 ms on, and the
+/// engine's wall per step equals that iteration time to 0.1 ms. The sim's GPU
+/// time alone is 37.6 / 35.3 ms there, above it, so nothing is left to add. The
+/// earlier 3 ms (commit 1b7ac47e) was calibrated on a 42.2 ms plateau whose
+/// requests partly hit the prefix cache.
 fn step_time_ms(gpu_ms: f32, host_floor_ms: f32, batch: &NormalizedBatch) -> f32 {
     if batch.target.prefill_tokens() > 0 {
-        (gpu_ms + MIXED_STEP_EXPOSED_HOST_MS).max(host_floor_ms)
+        gpu_ms.max(host_floor_ms)
     } else {
         gpu_ms.max(host_floor_ms) + decode_step_gap_ms(batch)
     }
@@ -2173,14 +2170,13 @@ mod tests {
         assert_eq!(decode_step_gap_ms(&mixed), 0.0);
     }
 
-    /// A mixed step is the longer of the host floor and GPU + exposed host, so
-    /// a GPU-bound step (130 decodes, 36 ms) runs 3 ms past its GPU time and a
-    /// host-bound one is unchanged; a decode-only step adds its gap instead.
+    /// A mixed step is the longer of the host floor and its GPU time (no host
+    /// time past the GPU time, T8); a decode-only step adds its gap instead.
     #[test]
-    fn mixed_steps_run_past_their_gpu_time_by_the_exposed_host() {
+    fn mixed_steps_are_their_gpu_time_or_the_host_floor() {
         let mixed = normalize(&step(vec![(0, 1500)], vec![4096; 130])).unwrap();
         let (_, floor) = step_host_terms(&mixed);
-        assert!((step_time_ms(36.0, floor, &mixed) - 39.0).abs() < 1e-4);
+        assert!((step_time_ms(36.0, floor, &mixed) - 36.0).abs() < 1e-4);
         assert!((step_time_ms(20.0, floor, &mixed) - floor).abs() < 1e-4);
         let decode = normalize(&step(vec![], vec![4096; 8])).unwrap();
         assert!((step_time_ms(5.5, 0.0, &decode) - 5.638).abs() < 1e-4);
