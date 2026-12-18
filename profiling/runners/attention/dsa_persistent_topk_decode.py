@@ -515,9 +515,10 @@ def validate_native_semantics(
         long_logits = operands.logits.index_select(0, long_rows)
         actual_values = long_logits.gather(1, actual_long)
         expected_values = long_logits.gather(1, expected_long)
-        selection_rows = (actual_long.sort(1).values != expected_long.sort(1).values).any(1)
+        # Equal values under different indices are ties at the k-th score, which any
+        # exact top-k may break either way; only a different value set is wrong.
         value_rows = (actual_values.sort(1).values != expected_values.sort(1).values).any(1)
-        for position in torch.nonzero(selection_rows | value_rows).flatten().tolist():
+        for position in torch.nonzero(value_rows).flatten().tolist():
             length = int(operands.flat_lengths[long_rows[position]])
             if not (
                 overflow_allowed
@@ -529,8 +530,7 @@ def validate_native_semantics(
                     num_rows=int(operands.flat_lengths.numel()),
                 )
             ):
-                kind = "values" if bool(value_rows[position]) else "selections"
-                raise RuntimeError(f"pinned CUDA disagrees with long-row reference {kind}")
+                raise RuntimeError("pinned CUDA disagrees with long-row reference values")
 
     if returned is not None:
         raise RuntimeError("pinned persistent_topk must return None")
