@@ -95,6 +95,7 @@ from profiling.kernels import (
     q_pad_kv_rope_mxfp8_insert,  # noqa: F401
     qk_rms_norm_rope_gate,  # noqa: F401
     qnorm_rope_kv_insert,  # noqa: F401
+    qsa_prepare,  # noqa: F401
     rel_bias_attention,  # noqa: F401
     residual_rms_norm,  # noqa: F401
     rms_norm,  # noqa: F401

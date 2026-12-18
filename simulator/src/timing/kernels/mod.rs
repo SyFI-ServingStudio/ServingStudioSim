@@ -87,6 +87,7 @@ pub mod q_kv_rms_norm;
 pub mod q_pad_kv_rope_mxfp8_insert;
 pub mod qk_rms_norm_rope_gate;
 pub mod qnorm_rope_kv_insert;
+pub mod qsa_prepare;
 pub mod rel_bias_attention;
 pub mod residual_rms_norm;
 pub mod rms_norm;
@@ -381,6 +382,9 @@ pub use q_kv_rms_norm::{
 pub use q_pad_kv_rope_mxfp8_insert::{
     QPadKvRopeMxfp8InsertKernel, QPadKvRopeMxfp8InsertKernelConfig,
     QPadKvRopeMxfp8InsertKernelInput, QPadKvRopeMxfp8InsertSpec,
+};
+pub use qsa_prepare::{
+    QsaPrepareKernel, QsaPrepareKernelConfig, QsaPrepareKernelInput, QsaPrepareSpec,
 };
 pub use qk_rms_norm_rope_gate::{
     QkRmsNormRopeGateKernel, QkRmsNormRopeGateKernelConfig, QkRmsNormRopeGateKernelInput,

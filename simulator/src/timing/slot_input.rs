@@ -53,7 +53,7 @@ use crate::timing::kernels::{
     GroupedRmsNormKernelInput, MultiAddRmsNormKernelInput, QkRmsNormRopeGateKernelInput,
     ScaledSiluKernelInput, SiluAndMulKernelInput, SparseIndexExpandKernelInput,
     SparseIndexerLogitsDecodeKernelInput, SparseIndexerLogitsPrefillKernelInput,
-    SparseIndexerPrepareKernelInput, StaticFp8QuantKernelInput,
+    SparseIndexerPrepareKernelInput, StaticFp8QuantKernelInput, QsaPrepareKernelInput,
 };
 use crate::timing::kernels::{PagedAttnBatchDecodeKernelInput, PagedAttnBatchPrefillKernelInput};
 use crate::timing::kernels::{PleGateKernelInput, PleNgramIdsKernelInput, PleShortConvKernelInput};
@@ -246,6 +246,7 @@ log_inputs! {
     SparseIndexerLogitsDecode => SparseIndexerLogitsDecodeKernelInput,
     SparseIndexerLogitsPrefill => SparseIndexerLogitsPrefillKernelInput,
     SparseIndexerPrepare => SparseIndexerPrepareKernelInput,
+    QsaPrepare => QsaPrepareKernelInput,
     AllReduce   => AllReduceKernelInput,
     AllReduceFusion => AllReduceFusionKernelInput,
     AllReduceResidualRmsNorm => AllReduceResidualRmsNormKernelInput,
