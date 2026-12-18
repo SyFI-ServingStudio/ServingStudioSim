@@ -146,6 +146,34 @@ const MIXED_STEP_HOST_US_PER_DECODE_TOKEN: f32 = 13.8;
 /// FlashInfer `plan()` host time per QSA prefill invocation, unprofiled (T5).
 const QSA_PLAN_HOST_MS: f32 = 0.36;
 
+/// ReplaySSM (`--use-replayssm`) per GDN layer, microseconds: the replay
+/// verify + `direct_copy` + `layer_norm_fwd` launches minus the fused
+/// `gdn_decode_post_conv_mtp` they replace, at 1 and 64 spec requests (M = 4
+/// and 256). Same-machine nsys off/on pairs (T2 gaps, `summary.md` section 2):
+/// 5.6 + 2.7 + 1.7 - 8.5 and 88.5 + 4.1 + 2.6 - 115.7.
+const REPLAY_LAYER_DELTA_US: (f32, f32) = (1.5, -20.5);
+/// ReplaySSM per step, microseconds, at the same two request counts: the
+/// materialize, postprocess, compact and reset-slots launches (21, 531) plus
+/// the extra mamba state-copy time (`postprocess_mamba_fused` and
+/// `precopy_mamba_align_fused` cost 34 -> 96 us each at c64: 2, 125).
+const REPLAY_STEP_EXTRA_US: (f32, f32) = (23.0, 656.0);
+/// Request counts of the two measured pairs.
+const REPLAY_POINTS: (f32, f32) = (1.0, 64.0);
+
+/// GPU ms ReplaySSM adds to a step of `requests` spec-verify requests over
+/// `gdn_layers` GDN layers, linear through the two measured pairs (and past
+/// 64: nothing measured at c128+, `NOT MEASURED`). A stand-in until
+/// profiled `gdn_replayssm_verify` / `gdn_replayssm_materialize` rows exist.
+fn replayssm_step_ms(requests: u32, gdn_layers: u32) -> f32 {
+    if requests == 0 {
+        return 0.0;
+    }
+    let t = (requests as f32 - REPLAY_POINTS.0) / (REPLAY_POINTS.1 - REPLAY_POINTS.0);
+    let lerp = |(lo, hi): (f32, f32)| lo + (hi - lo) * t;
+    let layer = lerp(REPLAY_LAYER_DELTA_US);
+    ((gdn_layers as f32) * layer + lerp(REPLAY_STEP_EXTRA_US)) / 1000.0
+}
+
 /// `(extra sampler/prep GPU ms, host floor ms)` of a step.
 fn step_host_terms(batch: &NormalizedBatch) -> (f32, f32) {
     let extra_sampler_ms = SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST
@@ -1389,6 +1417,8 @@ pub struct Qwen4ExpVllmSpeculativeModel {
     /// Sorted, deduplicated capture sizes.
     cudagraph_capture_sizes: Vec<u32>,
     kv_cache_layout: KvCacheLayout,
+    /// GDN layer count when ReplaySSM is on, else `None`.
+    replayssm_gdn_layers: Option<u32>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
@@ -1435,6 +1465,10 @@ pub fn build(
             sizes
         },
         kv_cache_layout: cfg.kv_cache_layout.clone(),
+        replayssm_gdn_layers: cfg
+            .parallel
+            .replayssm_buffer_len
+            .map(|_| cfg.model.layer_count(Qwen4ExpMixer::Gdn)),
         cost_flat: Vec::new(),
         n_slots: 0,
         name,
@@ -1515,7 +1549,10 @@ impl Qwen4ExpVllmSpeculativeModel {
         // the sampler and input prep, then the host floor of a prefill-bearing
         // step (the device idles until the host has launched the eager layers).
         let (extra_sampler_ms, host_floor_ms) = step_host_terms(&batch);
-        total.m.time_ms = (total.m.time_ms + extra_sampler_ms).max(host_floor_ms);
+        let replay_ms = self.replayssm_gdn_layers.map_or(0.0, |layers| {
+            replayssm_step_ms(batch.target.mamba_decodes().0, layers)
+        });
+        total.m.time_ms = (total.m.time_ms + extra_sampler_ms + replay_ms).max(host_floor_ms);
         total
     }
 }
@@ -2170,5 +2207,17 @@ mod tests {
                 "{block_tokens}: {concurrency} vs {logged}"
             );
         }
+    }
+
+    /// ReplaySSM's step term hits the two measured pairs: +72 us GDN-attributable
+    /// at one request (T2 gaps B: 30 x 1.5 + 23 = 68) and +41 us at 64
+    /// (30 x -20.5 + 656; measured +49), and stays near neutral past 64 (the layer saving and the extras cancel).
+    #[test]
+    fn replayssm_step_term_follows_the_measured_pairs() {
+        assert_eq!(replayssm_step_ms(0, 30), 0.0);
+        assert!((replayssm_step_ms(1, 30) * 1000.0 - 68.0).abs() < 1e-3);
+        assert!((replayssm_step_ms(64, 30) * 1000.0 - 41.0).abs() < 1e-3);
+        // Past 64 the two lines nearly cancel: about -0.04 ms at 256 requests.
+    assert!(replayssm_step_ms(256, 30).abs() < 0.1);
     }
 }
