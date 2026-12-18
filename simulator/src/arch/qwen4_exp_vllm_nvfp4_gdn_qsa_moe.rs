@@ -401,7 +401,9 @@ pub fn build_configs(
         indexer_logits_backends: VLLM_TRITON_BACKENDS.to_vec(),
         topk_backends: TOPK_BACKENDS.to_vec(),
         cooperative_topk_backends: COOPERATIVE_TOPK_BACKENDS.to_vec(),
-        index_expand_backends: VLLM_TRITON_BACKENDS.to_vec(),
+        // FP8/BF16-KV attention expands the selected groups in-kernel; only an
+        // NVFP4 KV cache (not modeled) runs the separate expand.
+        index_expand_backends: Vec::new(),
         kv_append_backends: KV_APPEND_BACKENDS.to_vec(),
         zero_fill_backends: TORCH_BACKENDS.to_vec(),
         attention_backends: VLLM_TRITON_BACKENDS.to_vec(),
@@ -1875,14 +1877,14 @@ mod tests {
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified.json"
                 ),
-                340,
+                337,
             ),
             (
                 1,
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json"
                 ),
-                286,
+                284,
             ),
         ] {
             let mut layout = parallel();

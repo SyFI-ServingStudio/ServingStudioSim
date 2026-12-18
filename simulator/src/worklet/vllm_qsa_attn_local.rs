@@ -10,7 +10,7 @@
 //! graph piece   qkv_proj GEMM (q with its gate half, k, v)
 //!               fused q/k RMSNorm + partial RoPE + gate split
 //!               index_qk_proj GEMM (indexer q heads + one key head)
-//! _run_qsa      indexer: prepare, decode / prefill logits, top-k, expand
+//! _run_qsa      indexer: prepare, decode / prefill logits, top-k, [expand]
 //!               attention: KV append, output memset, sparse paged attention
 //! graph piece   o_proj GEMM
 //! ```

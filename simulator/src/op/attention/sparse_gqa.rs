@@ -131,7 +131,12 @@ impl SparseGqaAttentionOp {
             head_dim: cfg.head_dim.into(),
             token_topk: cfg.token_topk,
             compress_ratio: cfg.compress_ratio,
-            q_dtype: cfg.activation_dtype,
+            // An FP8 cache takes FP8 queries (`nvidia/qsa.py` `q_dtype`).
+            q_dtype: if cfg.kv_dtype == DType::Fp8E4m3 {
+                DType::Fp8E4m3
+            } else {
+                cfg.activation_dtype
+            },
             kv_dtype: cfg.kv_dtype,
             prefill_config,
         };

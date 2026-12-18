@@ -3,7 +3,7 @@
 //! `compress_ratio` tokens) and keeps the top `token_topk / compress_ratio`
 //! groups per query row.
 //!
-//! Six fixed leaves, in launch order:
+//! Up to six leaves, in launch order:
 //!
 //! ```text
 //! prepare           sparse_indexer_prepare   all rows: q norm + RoPE, raw-key ring, pooling
@@ -13,6 +13,10 @@
 //! topk_persistent   sparse_indexer_topk      aggregating: every other call
 //! expand            sparse_index_expand      all rows: groups to token indices + tail
 //! ```
+//!
+//! `expand` exists only when the attention kernel takes pre-expanded token
+//! indices (the NVFP4-KV path, `ops/qsa_nvfp4.py`); the FP8/BF16-KV attention
+//! expands groups itself (`nvidia/qsa.py` passes `positions`/`compress_ratio`).
 //!
 //! The decode rows lead the batch and share one query length; the prefill rows
 //! follow (`indexer_qsa.py` `forward`). Each selection call picks its top-k
@@ -97,6 +101,7 @@ pub struct SparseGqaIndexerOpConfig {
     pub topk_backends: Vec<&'static str>,
     /// Empty when the platform has no cooperative top-k (below SM90, or SM12x).
     pub cooperative_topk_backends: Vec<&'static str>,
+    /// Empty when the attention kernel expands the groups itself.
     pub expand_backends: Vec<&'static str>,
 }
 
@@ -123,7 +128,7 @@ pub struct SparseGqaIndexerOpResolved {
     pub topk_prefill: DsaPersistentTopkDecodeKernelConfig,
     pub cooperative_topk_decode: Option<DsaPersistentTopkDecodeKernelConfig>,
     pub cooperative_topk_prefill: Option<DsaPersistentTopkDecodeKernelConfig>,
-    pub expand: SparseIndexExpandKernelConfig,
+    pub expand: Option<SparseIndexExpandKernelConfig>,
     pub decode_query_len: u32,
     pub compress_ratio: u32,
     pub block_topk: u32,
@@ -163,7 +168,7 @@ pub struct SparseGqaIndexerOp {
     cooperative_topk: Option<(Arc<SparseIndexerTopkKernel>, Arc<SparseIndexerTopkKernel>)>,
     topk_decode: Arc<SparseIndexerTopkKernel>,
     topk_prefill: Arc<SparseIndexerTopkKernel>,
-    expand: Arc<SparseIndexExpandKernel>,
+    expand: Option<Arc<SparseIndexExpandKernel>>,
     resolved: SparseGqaIndexerOpResolved,
 }
 
@@ -235,12 +240,12 @@ impl SparseGqaIndexerOp {
             topk_prefill: topk(&cfg.topk_backends, 1),
             cooperative_topk_decode: cooperative.map(|b| topk(b, cfg.decode_query_len)),
             cooperative_topk_prefill: cooperative.map(|b| topk(b, 1)),
-            expand: SparseIndexExpandKernelConfig {
+            expand: (!cfg.expand_backends.is_empty()).then(|| SparseIndexExpandKernelConfig {
                 backends: cfg.expand_backends.clone(),
                 gpu_name: gpu.clone(),
                 token_topk: cfg.token_topk,
                 compress_ratio: cfg.compress_ratio,
-            },
+            }),
             decode_query_len: cfg.decode_query_len,
             compress_ratio: cfg.compress_ratio,
             block_topk: cfg.token_topk / cfg.compress_ratio,
@@ -300,18 +305,18 @@ impl SparseGqaIndexerOp {
                 r.topk_prefill,
                 bridge,
             )?),
-            expand: Arc::new(SparseIndexExpandKernel::build(
-                format!("{name}.expand"),
-                r.expand,
-                bridge,
-            )?),
+            expand: r
+                .expand
+                .map(|cfg| SparseIndexExpandKernel::build(format!("{name}.expand"), cfg, bridge))
+                .transpose()?
+                .map(Arc::new),
             name,
             resolved,
         })
     }
 
     /// Fixed leaves; the cooperative leaf exists only where the platform has
-    /// the kernel.
+    /// the kernel, the expand leaf only where attention takes token indices.
     pub fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let mut slots = vec![
             leaf(builder, &self.name, "prepare", &*self.prepare),
@@ -327,7 +332,9 @@ impl SparseGqaIndexerOp {
             "topk_persistent",
             &*self.topk_decode,
         ));
-        slots.push(leaf(builder, &self.name, "expand", &*self.expand));
+        if let Some(expand) = &self.expand {
+            slots.push(leaf(builder, &self.name, "expand", &**expand));
+        }
         CostNode::Sum(slots)
     }
 
@@ -400,15 +407,17 @@ impl SparseGqaIndexerOp {
             ev,
         );
 
-        let expand = SparseIndexExpandKernelInput {
-            num_rows: plan.rows,
-        };
-        let metrics = if plan.rows == 0 {
-            LeafMetrics::ZERO
-        } else {
-            self.expand.eval(&expand)
-        };
-        ev.push(metrics, || expand.clone().into());
+        if let Some(kernel) = &self.expand {
+            let expand = SparseIndexExpandKernelInput {
+                num_rows: plan.rows,
+            };
+            let metrics = if plan.rows == 0 {
+                LeafMetrics::ZERO
+            } else {
+                kernel.eval(&expand)
+            };
+            ev.push(metrics, || expand.clone().into());
+        }
     }
 
     /// One top-k leaf: the decode call and the prefill call that chose

@@ -1,11 +1,11 @@
 """Profile the alignment vLLM fork's split-K sparse GQA paged attention.
 
 Calls ``qsa_sparse_paged_attention`` (``models/qwen4_exp/nvidia/ops/qsa.py``)
-the way ``Qwen4ExpQSAFlashAttentionImpl.forward_qsa`` does: K and V are the two
+the way ``Qwen4ExpQSAFlashAttentionImpl.attend`` does: K and V are the two
 halves of one ``[pages, kv_heads, page, 2·dim]`` cache viewed as
 ``[pages, page, kv_heads, dim]``, FP8 caches are uint8 storage viewed as e4m3
-with host scales, and the packed indices come from the fork's own expansion
-kernel.
+with host scales, and the kernel takes the indexer's ``-1``-padded block ids
+with each row's position, expanding the groups and the open causal tail itself.
 """
 
 from __future__ import annotations
@@ -69,8 +69,8 @@ def _validate(
     if head_dim < 16 or head_dim & (head_dim - 1):
         raise ProfilerNotImplemented(f"{_BACKEND} needs a power-of-two head_dim >= 16")
     q_dtype, kv_dtype = DType.from_value(q_dtype), DType.from_value(kv_dtype)
-    if q_dtype is not DType.BF16 or kv_dtype not in (DType.BF16, DType.FP8_E4M3):
-        raise ProfilerNotImplemented(f"{_BACKEND} needs bf16 queries and a bf16 or fp8 cache")
+    if kv_dtype not in (DType.BF16, DType.FP8_E4M3) or q_dtype is not kv_dtype:
+        raise ProfilerNotImplemented(f"{_BACKEND} needs bf16 or fp8 queries matching the cache")
     return q_dtype, kv_dtype
 
 
@@ -82,6 +82,27 @@ def _launch_table_flag(prefill_config: Any) -> bool:
     if prefill_config is False or prefill_config == "0":
         return False
     raise ValueError(f"prefill_config must be a bool or '0'/'1', got {prefill_config!r}")
+
+
+def _packed_tokens(torch: Any, blocks: Any, context_len: int, compress_ratio: int) -> Any:
+    """The reference's ``[rows, width + 1]`` token ids plus count, from block ids."""
+    offsets = torch.arange(compress_ratio, device=blocks.device, dtype=torch.int32)
+    rows = []
+    for row in blocks:
+        valid = row[row >= 0]
+        tail = torch.arange(
+            context_len // compress_ratio * compress_ratio,
+            context_len,
+            device=blocks.device,
+            dtype=torch.int32,
+        )
+        rows.append(torch.cat([(valid[:, None] * compress_ratio + offsets).flatten(), tail]))
+    width = max(len(r) for r in rows)
+    packed = torch.full((len(rows), width + 1), -1, dtype=torch.int32, device=blocks.device)
+    for i, tokens in enumerate(rows):
+        packed[i, : len(tokens)] = tokens
+        packed[i, width] = len(tokens)
+    return packed
 
 
 def profile_sparse_gqa_paged_attention_vllm_triton(
@@ -111,7 +132,6 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
     try:
         import torch
         from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import expand_qsa_block_indices
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{_BACKEND} requires the alignment vLLM fork") from exc
 
@@ -171,7 +191,7 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
                 generator=generator,
             )
             token_to_req = torch.arange(num_rows, dtype=torch.int32, device=device)
-        blocks, positions, visible = random_group_selection(
+        blocks, positions, _ = random_group_selection(
             torch,
             num_rows=num_rows,
             context_len=context_len,
@@ -179,16 +199,14 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
             compress_ratio=compress_ratio,
             device=device,
         )
-        width = token_topk + compress_ratio - 1
-        indices = torch.empty((num_rows, width + 1), dtype=torch.int32, device=device)
-        expand_qsa_block_indices(blocks, positions, visible, compress_ratio, token_topk, indices)
-        del blocks
         q = torch.randn(
             (num_rows, num_q_heads, head_dim),
             dtype=torch.bfloat16,
             device=device,
             generator=generator,
         )
+        if is_fp8:
+            q = q.to(torch.float8_e4m3fn)
         gate = torch.randn(
             (num_rows, num_q_heads * head_dim),
             dtype=torch.bfloat16,
@@ -202,12 +220,14 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
                 q,
                 key_cache,
                 value_cache,
-                indices,
+                blocks,
                 block_table,
                 token_to_req,
                 prefill_config,
                 out,
                 output_gate=gate,
+                positions=positions,
+                compress_ratio=compress_ratio,
                 **scales,
             )
 
@@ -215,7 +235,15 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
         torch.cuda.synchronize()
         check_rows = sorted({0, num_rows // 2, num_rows - 1})[:_CHECK_ROWS]
         expected = sparse_gqa_paged_attention_reference(
-            torch, q, key_cache, value_cache, indices, block_table, token_to_req, gate, check_rows
+            torch,
+            q.view(torch.uint8)[check_rows].view(q.dtype),
+            key_cache,
+            value_cache,
+            _packed_tokens(torch, blocks[check_rows], context_len, compress_ratio),
+            block_table,
+            token_to_req[check_rows],
+            gate[check_rows],
+            list(range(len(check_rows))),
         )
         torch.testing.assert_close(out[check_rows], expected, rtol=3e-2, atol=3e-2)
 
