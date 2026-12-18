@@ -495,6 +495,12 @@ impl VllmBf16GdnSpecLocalWorklet {
         let spec = matches!(w.path, Path::Verify | Path::Mixed);
         let prefill = matches!(w.path, Path::Mixed | Path::Prefill);
         let gemm = |m: u32| SingleGemmKernelInput { m };
+        // The T1 nsys trace of a mixed step (a 2036- or 140-token chunk beside
+        // spec decodes) shows, per GDN layer, no b/a contiguous copy, no state
+        // gather / zero / scatter launch and no output_gate copy: the chunk path
+        // reads and writes the state in place and the gated norm takes the gate
+        // as a strided view. Pure Verify / Prefill steps have no trace and keep
+        // those leaves.
 
         let ba_overlapped = ba_on_aux_stream(input.graph_replay, w.padded);
         push_or_zero(&self.qkvz, gemm(w.padded), w.padded == 0, ev);
@@ -526,7 +532,7 @@ impl VllmBf16GdnSpecLocalWorklet {
             !fused,
             ev,
         );
-        push_or_zero(&self.ba_contiguous, tokens(w.real), !unfused, ev);
+        push_or_zero(&self.ba_contiguous, tokens(w.real), !unfused || mixed, ev);
         push_or_zero(&self.spec_qkv_select, rows(w.spec_tokens), !mixed, ev);
         push_or_zero(&self.spec_ab_select, rows(w.spec_tokens), !mixed, ev);
         push_or_zero(
@@ -552,9 +558,9 @@ impl VllmBf16GdnSpecLocalWorklet {
             },
             ev,
         );
-        push_or_zero(&self.state_gather, rows(w.prefills), !prefill, ev);
-        push_or_zero(&self.state_zero, rows(w.prefills), !prefill, ev);
-        push_or_zero(&self.state_scatter, rows(w.prefills), !prefill, ev);
+        push_or_zero(&self.state_gather, rows(w.prefills), !prefill || mixed, ev);
+        push_or_zero(&self.state_zero, rows(w.prefills), !prefill || mixed, ev);
+        push_or_zero(&self.state_scatter, rows(w.prefills), !prefill || mixed, ev);
         push_or_zero(&self.cu_seqlens_cast, tokens(w.prefills + 1), !prefill, ev);
         push_or_zero(&self.g_exp, tokens(w.prefill_tokens), !prefill, ev);
         push_or_zero(
@@ -575,7 +581,7 @@ impl VllmBf16GdnSpecLocalWorklet {
             w.path != Path::Verify,
             ev,
         );
-        push_or_zero(&self.output_gate_copy, tokens(w.real), !unfused, ev);
+        push_or_zero(&self.output_gate_copy, tokens(w.real), !unfused || mixed, ev);
         push_or_zero(
             &self.gated_norm,
             GdnGatedRmsNormKernelInput {
