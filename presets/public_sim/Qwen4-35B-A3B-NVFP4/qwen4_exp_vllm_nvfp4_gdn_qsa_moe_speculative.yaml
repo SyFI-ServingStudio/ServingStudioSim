@@ -2,8 +2,9 @@
 # 2048 tokens, as the baseline server ran (upstream vLLM d38892d99d, --max-model-len 131072,
 # --max-num-batched-tokens 2048, --max-num-seqs 256, --gpu-memory-utilization 0.9, prefix
 # caching on, PLE table on the host). The worker follows Flash-Next's (vLLM's KV discipline).
-# attn_gpu_memory_gb is the KV pool, measured from `Available KV cache memory: 133.5 GiB` in
-# the baseline server log (x 1.073741824). gpu_time_multiplier is 1.0: no kernel-alignment
+# attn_gpu_memory_gb is the KV pool the server ends with: `Extended KV cache to 5580 blocks
+# (131.36 GiB)` ReplaySSM off, 4516 blocks (131.32 GiB) on, i.e. the 133.5 GiB `Available KV
+# cache memory` less the 2.08 GiB the CUDA graphs take (x 1.073741824). gpu_time_multiplier is 1.0: no kernel-alignment
 # pack exists for this checkpoint yet.
 deployment: unified
 pools:
@@ -26,7 +27,7 @@ pools:
           kv_new_token_ratio_decay_steps: 1
           kv_retract_decode_steps: 1
           decode_retraction_policy: fcfs
-          attn_gpu_memory_gb: 143.3445
+          attn_gpu_memory_gb: 141.03
           gpu_time_multiplier: 1.0
 sweep:
   replicas: [1, 2]

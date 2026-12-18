@@ -163,7 +163,12 @@ fn step_host_terms(batch: &NormalizedBatch) -> (f32, f32) {
     };
     (extra_sampler_ms, host_floor_ms)
 }
-const KERNEL_BLOCK_TOKENS: u64 = 16;
+/// `_align_hybrid_block_size`'s alignment: with prefix caching it is
+/// lcm(backend kernel block 16, the FlashInfer GDN prefill's checkpoint
+/// alignment 64 -- `gdn_attn.py` `FLASHINFER_GDN_CHECKPOINT_ALIGNMENT`). The
+/// logged blocks 2176 / 2688 (35B, off / ReplaySSM) are 34 / 42 x 64; an
+/// alignment of 16 gave 2144 / 2640.
+const KERNEL_BLOCK_TOKENS: u64 = 64;
 /// Upstream main's per-mamba-group prefill-checkpoint block under prefix
 /// caching (`abstract.py` `num_prefill_checkpoint_blocks`, #61452 era).
 const PREFILL_CHECKPOINT_BLOCKS: u32 = 1;
@@ -2127,6 +2132,43 @@ mod tests {
             );
             assert_eq!(accounting.held_while_running(256, 1) * unit, held * stride);
             assert_eq!(accounting.needed_to_admit(256) * unit, held * stride);
+        }
+    }
+
+    /// The 35B checkpoint's logged pools (vLLM d38892d99d, 1x B200, 133.5 GiB
+    /// KV budget, prefix caching on; T2 gaps run, `block_math.py`). Off:
+    /// blocks of 2,176 tokens, 5580 of them, "64.88x" (8,504,439 tokens), 86
+    /// blocks per max-length request (61 KV + 4 x 6 mamba + 1). ReplaySSM:
+    /// 2,688-token blocks, 4516, "72.84x" (9,547,115 tokens), 62 blocks
+    /// (49 + 4 x 3 + 1): no state block per draft token.
+    #[test]
+    fn kv_cache_layout_reproduces_35b_logged_capacity() {
+        use crate::worker::kv::{KvAccounting, KvAccountingOptions};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/qwen4_35b_a3b_nvfp4.json");
+        let model = Qwen4ExpModelCfg::from_json(&path).unwrap();
+        let options = KvAccountingOptions {
+            max_in_flight_tokens: Some(2 * 2048),
+            prefix_caching: true,
+            ..Default::default()
+        };
+        let replay = Qwen4ExpVllmParallel {
+            replayssm_buffer_len: Some(16),
+            ..parallel()
+        };
+        for (parallel, tokens, blocks, logged_tokens) in [
+            (parallel(), 2176u32, 5580u64, 8_504_439.0),
+            (replay, 2688, 4516, 9_547_115.0),
+        ] {
+            let (layout, block_tokens) = kv_cache_layout(&model, &parallel);
+            assert_eq!(block_tokens, tokens);
+            let stride = 11 * (u64::from(tokens) * 1024 + u64::from(tokens) / 4 * 128);
+            let accounting = KvAccounting::resolve(&layout, options, blocks * stride).unwrap();
+            let concurrency = accounting.concurrency_at(131072);
+            let logged = logged_tokens / 131_072.0;
+            assert!(
+                (concurrency / logged - 1.0).abs() < 0.001,
+                "{block_tokens}: {concurrency} vs {logged}"
+            );
         }
     }
 }
