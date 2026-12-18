@@ -34,6 +34,7 @@ pub mod flashinfer_attn_rect;
 pub mod fp8_block_quant;
 pub mod fp8_blockscale_grouped_gemm;
 pub mod fp8_per_token_group_quant;
+pub mod fused_pre_fc_norms;
 pub mod gdn_causal_conv_decode;
 pub mod gdn_causal_conv_prefill;
 pub mod gdn_chunk_delta_rule;
@@ -46,7 +47,9 @@ pub mod grouped_gemm;
 pub mod grouped_rms_norm;
 pub mod hc_combine;
 pub mod hc_combine_norm;
+pub mod hc_down_silu;
 pub mod hc_gate_mix;
+pub mod hc_up_gate_mix;
 pub mod indexed_row_copy;
 pub mod inv_rope_fp8_quant;
 pub mod kda_chunk_prefill;
@@ -221,6 +224,7 @@ pub use fp8_per_token_group_quant::{
     Fp8PerTokenGroupQuantKernel, Fp8PerTokenGroupQuantKernelConfig,
     Fp8PerTokenGroupQuantKernelInput, Fp8PerTokenGroupQuantSpec,
 };
+pub use fused_pre_fc_norms::{FusedPreFcNormsKernel, FusedPreFcNormsKernelConfig, FusedPreFcNormsSpec};
 pub use gdn_causal_conv_decode::{
     GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput,
     GdnCausalConvDecodeSpec,
@@ -260,7 +264,11 @@ pub use grouped_rms_norm::{
 };
 pub use hc_combine::{HcCombineKernel, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
+pub use hc_down_silu::{
+    HcDownSiluKernel, HcDownSiluSpec, HcFusedKernelConfig, HcFusedKernelInput, HC_DOWN_SILU_MAX_M,
+};
 pub use hc_gate_mix::{HcGateMixKernel, HcGateMixSpec};
+pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec, HC_UP_GATE_MIX_MAX_M};
 pub use indexed_row_copy::{
     IndexedRowCopyKernel, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput,
     IndexedRowCopySpec,

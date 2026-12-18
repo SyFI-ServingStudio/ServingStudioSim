@@ -63,3 +63,33 @@ def test_gate_mix_averages_the_gated_streams() -> None:
         rtol=1e-2,
         atol=1e-2,
     )
+
+
+def test_down_silu_reference_activates_the_lowrank_columns_only() -> None:
+    gen = torch.Generator().manual_seed(3)
+    rank, tokens, k = 6, 3, 16
+    xn = torch.randn(tokens, k, generator=gen).bfloat16()
+    weight = (0.2 * torch.randn(16, k, generator=gen)).bfloat16()  # padded to 16 rows
+    out = ref.hc_down_silu_reference(torch, xn, weight, rank, STREAMS)
+    assert out.shape == (tokens, rank + STREAMS)
+    acc = (xn.float() @ weight[: rank + STREAMS].float().T).bfloat16().float()
+    torch.testing.assert_close(
+        out[:, :rank].float(), torch.nn.functional.silu(acc[:, :rank] / STREAMS).bfloat16().float()
+    )
+    torch.testing.assert_close(out[:, rank:].float(), acc[:, rank:])
+
+
+def test_up_gate_mix_reference_matches_a_per_stream_loop() -> None:
+    gen = torch.Generator().manual_seed(4)
+    rank = 5
+    low = torch.randn(TOKENS, rank, generator=gen).bfloat16()
+    xn = torch.randn(TOKENS, STREAMS * HIDDEN, generator=gen).bfloat16()
+    w_up = torch.randn(STREAMS * HIDDEN, rank, generator=gen).bfloat16()
+    expected = torch.zeros(TOKENS, HIDDEN)
+    for j in range(STREAMS):
+        gate = low.float() @ w_up[j * HIDDEN : (j + 1) * HIDDEN].float().T
+        expected += torch.sigmoid(gate) * xn[:, j * HIDDEN : (j + 1) * HIDDEN].float()
+    torch.testing.assert_close(
+        ref.hc_up_gate_mix_reference(torch, low, xn, w_up, STREAMS).float(),
+        (expected / STREAMS).bfloat16().float(),
+    )

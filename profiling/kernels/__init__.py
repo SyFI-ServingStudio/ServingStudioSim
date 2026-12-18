@@ -42,6 +42,7 @@ from profiling.kernels import (
     fp8_block_quant,  # noqa: F401
     fp8_blockscale_grouped_gemm,  # noqa: F401
     fp8_per_token_group_quant,  # noqa: F401
+    fused_pre_fc_norms,  # noqa: F401
     gdn_causal_conv_decode,  # noqa: F401
     gdn_causal_conv_prefill,  # noqa: F401
     gdn_chunk_delta_rule,  # noqa: F401
@@ -54,7 +55,9 @@ from profiling.kernels import (
     grouped_rms_norm,  # noqa: F401
     hc_combine,  # noqa: F401
     hc_combine_norm,  # noqa: F401
+    hc_down_silu,  # noqa: F401
     hc_gate_mix,  # noqa: F401
+    hc_up_gate_mix,  # noqa: F401
     indexed_row_copy,  # noqa: F401
     inv_rope_fp8_quant,  # noqa: F401
     kda_chunk_prefill,  # noqa: F401

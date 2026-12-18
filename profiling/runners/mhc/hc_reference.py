@@ -43,8 +43,26 @@ def scaled_silu_reference(torch: Any, x: Any, divisor: float) -> Any:
     return torch.nn.functional.silu(x.float() / divisor).to(x.dtype)
 
 
+def hc_down_silu_reference(torch: Any, xn: Any, weight: Any, rank: int, hc_count: int) -> Any:
+    """Merged down + injection GEMM with the SiLU epilogue, as ``[tokens, rank + hc_count]``.
+
+    The accumulator rounds to the input dtype; the first ``rank`` columns are
+    ``silu(acc / hc_count)`` and the next ``hc_count`` injection logits pass through.
+    """
+    acc = (xn.float() @ weight[: rank + hc_count].float().T).to(xn.dtype).float()
+    low = torch.nn.functional.silu(acc[:, :rank] / hc_count)
+    return torch.cat((low, acc[:, rank:]), dim=-1).to(xn.dtype)
+
+
+def hc_up_gate_mix_reference(torch: Any, low: Any, xn: Any, w_up: Any, hc_mult: int) -> Any:
+    """``mean_s(sigmoid(low @ w_up_s.T) * xn_s)``: the up GEMM fused with the gate mix."""
+    return hc_gate_mix_reference(torch, xn, low.float() @ w_up.float().T, hc_mult)
+
+
 __all__ = [
     "hc_combine_norm_reference",
+    "hc_down_silu_reference",
+    "hc_up_gate_mix_reference",
     "hc_combine_reference",
     "hc_gate_mix_reference",
     "scaled_silu_reference",
