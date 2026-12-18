@@ -18,6 +18,14 @@ not saturated. The rows are therefore split into requests of one route each:
 ``context_len - 1``, each row selecting ``min((p + 1) // ratio, block_topk)``
 random completed groups below its own position. All requests share one
 prefix's pages, as the routes of one real prefill chunk do.
+
+The kernel's metadata pass silently gives ``seq_len = 0`` to any multi-row route
+whose positions are not strictly consecutive, and the launch then writes all
+zeros in a few microseconds. A small reference (``max|expected|`` below the
+tolerance, as at ``context_len`` >= ~1500) would let that pass an elementwise
+check, so ``_check_output`` also rejects any all-zero output row and bounds the
+relative error ``||out - expected|| / ||expected||``. A failure raises, so the
+profiler records no row.
 """
 
 from __future__ import annotations
@@ -41,6 +49,36 @@ _PAGE_SIZE = 1024
 _POOL_BYTES = 4 * 1024**3
 _CHECK_ROWS = 3
 _ROW_CHUNK = 1024
+# Bounds on ||out - expected|| / ||expected|| over the checked rows.
+_REL_TOL_FP8 = 5e-2
+_REL_TOL_BF16 = 1e-2
+
+
+def _check_output(torch: Any, out: Any, expected: Any, check_rows: list[int], is_fp8: bool) -> None:
+    """Raise unless ``out`` matches ``expected`` on ``check_rows`` and no row is dead.
+
+    ``out`` holds every row; ``expected`` the reference for ``check_rows``.
+    """
+    dead = (~out.flatten(1).any(dim=1)).nonzero().flatten()
+    if dead.numel():
+        raise AssertionError(
+            f"{dead.numel()} of {out.shape[0]} output rows are all zero "
+            f"(first: {dead[:4].tolist()}): the kernel skipped their route"
+        )
+    got = out[check_rows].float()
+    want = expected.float()
+    want_norm = float(want.norm())
+    if not want_norm:
+        raise AssertionError("reference output is all zero; the check cannot tell a no-op")
+    rel = float((got - want).norm()) / want_norm
+    rel_tol = _REL_TOL_FP8 if is_fp8 else _REL_TOL_BF16
+    if not rel <= rel_tol:
+        raise AssertionError(f"relative error {rel:.3g} exceeds {rel_tol:g}")
+    # FlashInfer's FP8 path also rounds the softmax weights to e4m3 before the
+    # PV product, so a few outputs land up to ~0.065 off the reference; a
+    # wrong selection or row mapping misses by 0.1 to 1.8.
+    tol = 8e-2 if is_fp8 else 3e-2
+    torch.testing.assert_close(got, want, rtol=tol, atol=tol)
 
 
 def _prefill_rows(
@@ -250,11 +288,7 @@ def profile_sparse_gqa_paged_attention_flashinfer_ts(
                 for row in check_rows
             ]
         )
-        # FlashInfer's FP8 path also rounds the softmax weights to e4m3 before the
-        # PV product, so a few outputs land up to ~0.065 off the reference; a
-        # wrong selection or row mapping misses by 0.1 to 1.8.
-        tol = 8e-2 if is_fp8 else 3e-2
-        torch.testing.assert_close(out[check_rows], expected, rtol=tol, atol=tol)
+        _check_output(torch, out, expected, check_rows, is_fp8)
 
         time_ms = Timer.cupti(launch, warmup=3, kernel_name=None)
         energy_j = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
