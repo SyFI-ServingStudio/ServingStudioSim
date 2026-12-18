@@ -23,13 +23,14 @@
 //! The GEMMs are BF16 `F.linear`. Plain `Sum`: every launch is on the main
 //! stream and depends on the previous one.
 //!
-//! Small-M fusion (vLLM `GatedResidual._down_and_inject` / `_up_gate_mix`): at
-//! decode widths steps 2-3 collapse into one CuTe-DSL launch, `hc_down_silu`
-//! (a block module only; a final mixer's down projection stays a Linear plus
-//! `scaled_silu`), and steps 4-5 into one, `hc_up_gate_mix`. A module is then
-//! three launches: the entry norm, `hc_down_silu` and `hc_up_gate_mix`. The
-//! unfused leaves stay in the tree and price the rows above the fused launches'
-//! `fused_*_max_m`; the unused side is a zero slot (INV-1).
+//! Fusion (vLLM `GatedResidual._down_and_inject` / `_up_gate_mix` on SM100):
+//! steps 2-3 collapse into one launch, `hc_down_silu` (a block module only; a
+//! final mixer's down projection stays a Linear plus `scaled_silu`), and steps
+//! 4-5 into one, `hc_up_gate_mix`, at every row count (CuTe-DSL at small M,
+//! tcgen05 above the shape's crossover). A module is then three launches: the
+//! entry norm, `hc_down_silu` and `hc_up_gate_mix`. The unfused leaves stay in
+//! the tree for a shape that is not eligible; the unused side is a zero slot
+//! (INV-1).
 
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -69,13 +70,9 @@ pub struct HcMixLocalWorkletConfig {
     /// The HC Triton kernels (norms, `scaled_silu`, `hc_gate_mix`).
     pub hc_backends: Vec<&'static str>,
     pub gemm_backends: Vec<&'static str>,
-    /// The fused CuTe-DSL launches (`hc_down_silu`, `hc_up_gate_mix`); empty
-    /// prices every module unfused (the shape or GPU is not eligible).
+    /// The fused launches (`hc_down_silu`, `hc_up_gate_mix`); empty prices every
+    /// module unfused (the shape or GPU is not eligible).
     pub fused_backends: Vec<&'static str>,
-    /// Rows up to which the fused down launch is taken.
-    pub fused_down_max_m: u32,
-    /// Rows up to which the fused up launch is taken.
-    pub fused_up_max_m: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -291,9 +288,8 @@ impl HcMixLocalWorklet {
         if let Some(op) = &self.grouped_norm {
             push_or_zero(op, GroupedRmsNormKernelInput { num_tokens: m }, zero, ev);
         }
-        let cfg = &self.resolved.raw_cfg;
-        let down_fused = self.fused_down.is_some() && m <= cfg.fused_down_max_m;
-        let up_fused = self.fused_up.is_some() && m <= cfg.fused_up_max_m;
+        let down_fused = self.fused_down.is_some();
+        let up_fused = self.fused_up.is_some();
         // A final mixer's down projection is never fused, so it keeps its SiLU.
         push_or_zero(&self.down, SingleGemmKernelInput { m }, zero || down_fused, ev);
         push_or_zero(
@@ -334,14 +330,12 @@ mod tests {
             hc_backends: vec!["vllm_triton"],
             gemm_backends: vec!["torch_linear_vllm"],
             fused_backends: Vec::new(),
-            fused_down_max_m: 48,
-            fused_up_max_m: 32,
         }
     }
 
     fn fused_cfg(entry: HcMixEntry, use_combine: bool) -> HcMixLocalWorkletConfig {
         HcMixLocalWorkletConfig {
-            fused_backends: vec!["vllm_cute_dsl"],
+            fused_backends: vec!["vllm_gated_residual"],
             ..cfg(entry, use_combine)
         }
     }

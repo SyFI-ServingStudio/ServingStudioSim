@@ -40,7 +40,8 @@ DOC = KernelDoc(
         "the streams. vLLM's CuTe-DSL HcUpGateMixSmallM runs the GEMM on warp MMAs and "
         "keeps the gate in registers, so the [M, hc_mult·hidden_size] gate never reaches "
         "memory. The low-rank input is a column view of the down projection's output, "
-        "as in the model. The runner covers M up to 32, the small-M limit. Inputs are "
+        "as in the model. The runner makes the model's SM100 choice: the CuTe-DSL launch up "
+        "to M = 32, the tcgen05 kernel (hc_up_gate_mix_tcgen05) above. Inputs are "
         "seeded random bf16."
     ),
     category="GEMM",
@@ -55,8 +56,8 @@ DOC = KernelDoc(
         "PyTorch reference precede capture; every launch of the call is counted."
     ),
     caveats=(
-        "The model switches to the SM100 tcgen05 kernel (hc_up_gate_mix_tcgen05) above "
-        "M = 32; this backend measures the CuTe-DSL launch only.",
+        "The tcgen05 kernel is instantiated only for the (hidden_size, hc_lowrank) shapes "
+        "in vLLM's SM100_DOWN_MIN_M; other shapes cover M <= 32.",
     ),
     reference="profiling.runners.mhc.hc_reference",
 )
@@ -64,14 +65,14 @@ DOC = KernelDoc(
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
-        backend="vllm_cute_dsl",
+        backend="vllm_gated_residual",
         supports=BackendSupport(
             compute=frozenset({DType.BF16}),
             min_compute_capability=(8, 0),
         ),
         runner_ref=RunnerRef(
-            module_name="profiling.runners.mhc.hc_fused_vllm_cute_dsl",
-            function_name="profile_hc_up_gate_mix_vllm_cute_dsl",
+            module_name="profiling.runners.mhc.hc_fused_vllm_gated_residual",
+            function_name="profile_hc_up_gate_mix_vllm_gated_residual",
         ),
         table_name=KIND,
         args_schema=HcUpGateMixArgs,
@@ -79,7 +80,7 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="vllm_env",
         doc=BackendDoc(
-            summary="vLLM's CuTe-DSL fused HC up+gate-mix kernel (hc_up_gate_mix_small_m).",
+            summary="vLLM's fused HC up+gate-mix launch as GatedResidual dispatches it on SM100.",
             url="https://github.com/vllm-project/vllm/blob/d38892d99d/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_up_gate_mix_small_m.py",
         ),
     )

@@ -3,20 +3,17 @@
 //! qwen4_exp/nvidia/ops/cute_dsl/hc_up_gate_mix_small_m.py`), one launch that
 //! replaces the up GEMM and `hc_gate_mix`.
 //!
-//! Config, Input and payload are those of `hc_down_silu`. The launch serves
-//! `M <= HC_UP_GATE_MIX_MAX_M`; the model's larger-M paths are other launches
-//! that this kind does not price.
+//! Config, Input and payload are those of `hc_down_silu`. The backend is the
+//! model's dispatch on SM100: the CuTe-DSL launch up to M = 32, the tcgen05
+//! kernel above it.
 
 use crate::timing::bridge::{ArgsPayload, KernelKind};
 use crate::timing::cache::CacheKind;
 use crate::timing::kernels::engine::{register_kernel, KernelSpec};
 use crate::timing::kernels::hc_down_silu::{
-    enumerate, small_m_grid, HcFusedKernelConfig, HcFusedKernelInput,
+    enumerate, fused_m_grid, HcFusedKernelConfig, HcFusedKernelInput,
 };
 use crate::timing::sweep::SweepGrid;
-
-/// Largest `M` the model sends to `hc_up_gate_mix_small_m` on SM100.
-pub const HC_UP_GATE_MIX_MAX_M: u32 = 32;
 
 pub struct HcUpGateMixSpec;
 
@@ -27,7 +24,7 @@ impl KernelSpec for HcUpGateMixSpec {
     const KIND: KernelKind = "hc_up_gate_mix";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        small_m_grid(HC_UP_GATE_MIX_MAX_M)
+        fused_m_grid()
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {

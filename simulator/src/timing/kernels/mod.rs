@@ -265,10 +265,10 @@ pub use grouped_rms_norm::{
 pub use hc_combine::{HcCombineKernel, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
 pub use hc_down_silu::{
-    HcDownSiluKernel, HcDownSiluSpec, HcFusedKernelConfig, HcFusedKernelInput, HC_DOWN_SILU_MAX_M,
+    HcDownSiluKernel, HcDownSiluSpec, HcFusedKernelConfig, HcFusedKernelInput,
 };
 pub use hc_gate_mix::{HcGateMixKernel, HcGateMixSpec};
-pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec, HC_UP_GATE_MIX_MAX_M};
+pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec};
 pub use indexed_row_copy::{
     IndexedRowCopyKernel, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput,
     IndexedRowCopySpec,

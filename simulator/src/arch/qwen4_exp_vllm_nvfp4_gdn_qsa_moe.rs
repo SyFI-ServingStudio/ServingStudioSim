@@ -55,7 +55,6 @@ use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, EmbeddingRowGatherKernel,
     EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
 };
-use crate::timing::kernels::{HC_DOWN_SILU_MAX_M, HC_UP_GATE_MIX_MAX_M};
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
@@ -124,8 +123,9 @@ const DEVICE: &str = "device";
 const GEMM_BACKENDS: &[&str] = &["torch_linear_vllm"];
 /// The fork's Triton kernels (HC, PLE, QSA, GDN conv / post-conv / norm).
 const VLLM_TRITON_BACKENDS: &[&str] = &["vllm_triton"];
-/// `GatedResidual`'s fused small-M launches (`hc_down_silu`, `hc_up_gate_mix`).
-const HC_FUSED_BACKENDS: &[&str] = &["vllm_cute_dsl"];
+/// `GatedResidual`'s fused launches on SM100 (`hc_down_silu`, `hc_up_gate_mix`):
+/// CuTe-DSL at small M, tcgen05 from the shape's crossover.
+const HC_FUSED_BACKENDS: &[&str] = &["vllm_gated_residual"];
 /// Eager torch launches, measured in the serving fork's venv.
 const TORCH_BACKENDS: &[&str] = &["torch_vllm"];
 /// `F.embedding` row gather of a device-resident PLE table.
@@ -381,17 +381,15 @@ pub fn build_configs(
         gpu_name: gpu.clone(),
         hc_backends: VLLM_TRITON_BACKENDS.to_vec(),
         gemm_backends: GEMM_BACKENDS.to_vec(),
-        // `hc_up_gate_mix_small_m_supported`: four streams, rank % 32, width % 64.
+        // The shapes `SM100_DOWN_MIN_M` instantiates the tcgen05 kernels for
+        // (four streams); the CuTe-DSL launches alone would leave larger M unfused.
         fused_backends: if model.hc_count == 4
-            && model.hc_lowrank % 32 == 0
-            && streams % 64 == 0
+            && [(2560, 320), (2048, 256)].contains(&(model.hidden, model.hc_lowrank))
         {
             HC_FUSED_BACKENDS.to_vec()
         } else {
             Vec::new()
         },
-        fused_down_max_m: HC_DOWN_SILU_MAX_M,
-        fused_up_max_m: HC_UP_GATE_MIX_MAX_M,
     };
     let qsa = |decode_query_len| VllmQsaAttnLocalWorkletConfig {
         hidden: model.hidden,

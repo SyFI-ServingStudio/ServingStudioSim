@@ -5,8 +5,9 @@
 //!
 //! The Config, Input and payload are shared with `hc_up_gate_mix`: both kinds are
 //! keyed by the stream geometry and the low-rank width, swept over `num_tokens`.
-//! The CuTe-DSL launch serves `M <= HC_DOWN_SILU_MAX_M`; the model's larger-M
-//! paths are other launches that this kind does not price.
+//! The backend is `GatedResidual`'s own dispatch on SM100: the CuTe-DSL launch
+//! below the shape's tcgen05 crossover (`SM100_DOWN_MIN_M`), the tcgen05 kernel
+//! from it up, so the one grid covers every `M`.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -14,9 +15,6 @@ use crate::timing::kernels::engine::{register_kernel, KernelSpec};
 use crate::timing::kernels::mhc_pre_rms_norm::MhcRmsNormKernelInput;
 use crate::timing::sweep::{Axis, SweepGrid};
 use crate::timing::{Dim, KernelConfig};
-
-/// Largest `M` the CuTe-DSL `hc_down_silu` serves (vLLM `MAX_FUSED_M`).
-pub const HC_DOWN_SILU_MAX_M: u32 = 48;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HcFusedKernelConfig {
@@ -34,13 +32,14 @@ pub struct HcFusedKernelConfig {
 /// per-slot log records them as one variant.
 pub type HcFusedKernelInput = MhcRmsNormKernelInput;
 
-/// Every row count 1..=4 (the FMA backend compiles per `M`) and 5..=`max_m` in
-/// steps that follow the split-K plan boundaries (5, 17 and 33).
-pub(crate) fn small_m_grid(max_m: u32) -> SweepGrid {
-    let m = [1, 2, 3, 4, 5, 6, 8, 12, 16, 17, 20, 24, 32, 33, 40, 48]
-        .into_iter()
-        .filter(|&m| m <= max_m);
-    SweepGrid::new(vec![Axis::values(m)])
+/// Every row count 1..=4 (the FMA backend compiles per `M`), the split-K plan
+/// boundaries (5, 17, 33), the tcgen05 crossovers (9 and 20) and the token axis.
+pub(crate) fn fused_m_grid() -> SweepGrid {
+    let small = [1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 17, 19, 20, 24, 32, 33, 40, 48].map(f64::from);
+    SweepGrid::new(vec![Axis::chain([
+        small.to_vec(),
+        Axis::token_axis(),
+    ])])
 }
 
 pub(crate) fn enumerate(
@@ -68,7 +67,7 @@ impl KernelSpec for HcDownSiluSpec {
     const KIND: KernelKind = "hc_down_silu";
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        small_m_grid(HC_DOWN_SILU_MAX_M)
+        fused_m_grid()
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -91,9 +90,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enumerate_emits_the_python_args_up_to_the_cute_dsl_limit() {
+    fn enumerate_emits_the_python_args_over_the_small_m_and_token_axes() {
         let cfg = HcFusedKernelConfig {
-            backends: vec!["vllm_cute_dsl"],
+            backends: vec!["vllm_gated_residual"],
             gpu_name: "NVIDIA B200".into(),
             hidden_size: 2048.into(),
             hc_mult: 4,
@@ -101,7 +100,7 @@ mod tests {
             hidden_dtype: DType::Bf16,
         };
         let grid = HcDownSiluSpec::sweep_grid(&cfg);
-        let specs = HcDownSiluSpec::enumerate(&cfg, &grid, "vllm_cute_dsl");
+        let specs = HcDownSiluSpec::enumerate(&cfg, &grid, "vllm_gated_residual");
         let names: Vec<&str> = specs[0].fields().keys().map(String::as_str).collect();
         assert_eq!(
             names,
@@ -119,6 +118,6 @@ mod tests {
             .map(|s| s.fields()["num_tokens"].as_u64().unwrap())
             .collect();
         assert_eq!(ms.first(), Some(&1));
-        assert_eq!(ms.last(), Some(&u64::from(HC_DOWN_SILU_MAX_M)));
+        assert_eq!(ms.last(), Some(&65536));
     }
 }

@@ -40,7 +40,9 @@ DOC = KernelDoc(
         "logits as bf16(acc); the pad rows are never computed. vLLM's CuTe-DSL "
         "HcDownSiluFma serves M <= 4 and a split-K MMA kernel serves larger M; the "
         "launch is PDL-enabled and prefetches the weights ahead of the dependency wait. "
-        "The runner covers M up to the CuTe-DSL limit (48). Inputs are seeded random bf16."
+        "The runner makes the model's SM100 choice: the CuTe-DSL launch below the shape's "
+        "SM100_DOWN_MIN_M, the tcgen05 kernel (hc_down_silu_sm100) from it up. Inputs are "
+        "seeded random bf16."
     ),
     category="GEMM",
     formula=(
@@ -53,8 +55,8 @@ DOC = KernelDoc(
         "PyTorch reference precede capture; every launch of the call is counted."
     ),
     caveats=(
-        "The model switches to the SM100 tcgen05 kernel (hc_down_silu_sm100) at and "
-        "above a per-shape M; this backend measures the CuTe-DSL launch only.",
+        "The tcgen05 kernel is instantiated only for the (hidden_size, hc_lowrank) shapes "
+        "in vLLM's SM100_DOWN_MIN_M; other shapes cover M <= 48.",
     ),
     reference="profiling.runners.mhc.hc_reference",
 )
@@ -62,14 +64,14 @@ DOC = KernelDoc(
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
-        backend="vllm_cute_dsl",
+        backend="vllm_gated_residual",
         supports=BackendSupport(
             compute=frozenset({DType.BF16}),
             min_compute_capability=(9, 0),
         ),
         runner_ref=RunnerRef(
-            module_name="profiling.runners.mhc.hc_fused_vllm_cute_dsl",
-            function_name="profile_hc_down_silu_vllm_cute_dsl",
+            module_name="profiling.runners.mhc.hc_fused_vllm_gated_residual",
+            function_name="profile_hc_down_silu_vllm_gated_residual",
         ),
         table_name=KIND,
         args_schema=HcDownSiluArgs,
@@ -77,7 +79,7 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="vllm_env",
         doc=BackendDoc(
-            summary="vLLM's CuTe-DSL fused HC down+SiLU GEMM (hc_down_silu).",
+            summary="vLLM's fused HC down+SiLU launch as GatedResidual dispatches it on SM100.",
             url="https://github.com/vllm-project/vllm/blob/d38892d99d/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py",
         ),
     )
