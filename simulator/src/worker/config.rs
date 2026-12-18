@@ -470,6 +470,12 @@ pub enum IterWorkerSel {
         /// selects which deterministic stream, not whether there is one.
         #[serde(default)]
         acceptance_seed: Option<u64>,
+        /// vLLM `--max-num-seqs`: the scheduler admits no waiting request while
+        /// this many requests are running (decoding, or mid chunked prefill).
+        /// Speculative rows do not count: the limit is on requests, while the
+        /// verify rows spend `max_batch_tokens`. None = unlimited.
+        #[serde(default)]
+        max_num_seqs: Option<u32>,
         /// How resident decode shares an iteration with chunked prefill. See
         /// [`IterWorkerSel::ChunkedPrefill`]. Defaults to mixed batches;
         /// separate-prefill-priority also works and defers resident decode

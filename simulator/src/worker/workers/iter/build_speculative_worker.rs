@@ -125,6 +125,7 @@ pub(crate) fn build_speculative_worker<M: SpeculativeUnifiedModel>(
         Some(alignment) => admission.with_chunk_end_alignment(alignment),
         None => admission,
     };
+    let admission = admission.with_max_num_seqs(config.max_num_seqs);
 
     IterBatchWorker::from_components(
         essentials.context,
@@ -302,6 +303,78 @@ mod tests {
             assert_eq!(
                 record.progress.output_tokens_emitted, OUTPUT_TOKENS,
                 "accept_rate={accept_rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_num_seqs_bounds_the_requests_running_at_once() {
+        // The defect this catches: a speculating engine's token budget alone
+        // admits `max_batch_tokens / width` requests, far above vLLM's
+        // `--max-num-seqs`. The cap counts requests, not their verify rows.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct CountModel {
+            most_decodes: AtomicU32,
+        }
+        impl SpeculativeUnifiedModel for CountModel {
+            fn eval_speculative_iter(
+                &self,
+                batch: &SpeculativeArchInput,
+                slots: &mut Vec<LeafMetrics>,
+                _scratch: &mut Vec<LeafMetrics>,
+            ) -> LeafMetrics {
+                slots.clear();
+                for group in &batch.groups {
+                    self.most_decodes
+                        .fetch_max(group.decode_requests.len() as u32, Ordering::Relaxed);
+                }
+                lm(1.0)
+            }
+            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+                crate::arch::kv_layout::KvCacheLayout::new()
+                    .with_part(crate::arch::kv_layout::KvCachePart::per_token("kv", 1024))
+            }
+            fn max_model_len(&self) -> u32 {
+                8192
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                1
+            }
+        }
+        for (cap, expected) in [(Some(2), 2), (None, 6)] {
+            let store = shared_with(&(0..6).map(|i| (i, PROMPT_TOKENS, 200)).collect::<Vec<_>>());
+            for i in 0..6 {
+                store.borrow_mut()[RequestId(i)].request.definition.decoding =
+                    DecodingStrategy::Speculative {
+                        accept_rate: AcceptanceProfile::Uniform(0.5),
+                    };
+            }
+            let model = Arc::new(CountModel {
+                most_decodes: AtomicU32::new(0),
+            });
+            let mut cfg = config(KvAdmissionConfig::FullFootprint);
+            cfg.max_num_seqs = cap;
+            let mut worker = build_speculative_worker(
+                WorkerId(0),
+                "main",
+                model.clone(),
+                store,
+                cfg,
+                None,
+                PoolId(0),
+                "test-gpu",
+                test_cluster(),
+            );
+            for i in 0..6 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(i)));
+            }
+            for step in 0..40u64 {
+                worker.tick(Time::from_ms(step as f64), &mut Vec::new());
+            }
+            assert_eq!(
+                model.most_decodes.load(Ordering::Relaxed),
+                expected,
+                "cap {cap:?}"
             );
         }
     }

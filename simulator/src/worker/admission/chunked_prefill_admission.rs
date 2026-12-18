@@ -89,6 +89,9 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     /// (see `SpeculativeUnifiedModel::drafting_slots_per_request`). Zero for
     /// ordinary decode and sequential drafters.
     drafting_slots: u32,
+    /// vLLM `max_num_running_reqs`: no waiting request is admitted into a
+    /// partition that already runs this many.
+    max_num_seqs: Option<u32>,
 }
 
 impl<P: PendingOrderPolicy> ChunkedPrefillAdmission<P, SingleTokenDecodeCompletion> {
@@ -157,7 +160,18 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             next_admission: 0,
             decode_completion,
             drafting_slots,
+            max_num_seqs: None,
         }
+    }
+
+    /// Cap the requests one partition runs at once (decoding or mid-prefill).
+    pub(crate) fn with_max_num_seqs(mut self, max_num_seqs: Option<u32>) -> Self {
+        assert!(
+            max_num_seqs != Some(0),
+            "max_num_seqs must be positive when set"
+        );
+        self.max_num_seqs = max_num_seqs;
+        self
     }
 
     /// End every non-final chunk on a checkpoint boundary of `alignment`.
@@ -542,6 +556,16 @@ where
                 let Some(candidate) = policy.peek() else {
                     break;
                 };
+                // vLLM's waiting loop stops at `len(running) >= max_num_running_reqs`.
+                // A request mid-prefill is running, so count this step's
+                // scheduled prefill chunks with the resident decodes.
+                if let Some(cap) = self.max_num_seqs {
+                    let mut running = kv_store.live_decode_count(partition);
+                    kv_store.visit_prefill_admits(partition, |_| running += 1);
+                    if running >= cap {
+                        break;
+                    }
+                }
                 if candidate.remaining_output_tokens > 1
                     && future_decode_slots
                         .as_ref()

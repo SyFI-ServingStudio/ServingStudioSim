@@ -607,6 +607,10 @@ pub struct WorkerConfig {
     /// draw must be reproducible run-to-run like every other modeled quantity,
     /// so this selects *which* deterministic stream, never whether there is one.
     pub speculative_acceptance_seed: Option<u64>,
+    /// vLLM `--max-num-seqs`: most requests (decoding or mid-prefill) one
+    /// attention partition runs at once. `None` leaves only the token budget
+    /// and KV capacity to bound it.
+    pub max_num_seqs: Option<u32>,
     /// Attention-DP partition placement (from the chunked-prefill selector).
     /// Only multi-partition chunked-prefill workers read it.
     pub dp_placement: crate::worker::config::DpPlacement,
@@ -636,6 +640,7 @@ impl Default for WorkerConfig {
             prefill_chunk_alignment: None,
             speculative_draft_tokens: 0,
             speculative_acceptance_seed: None,
+            max_num_seqs: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
         }
     }

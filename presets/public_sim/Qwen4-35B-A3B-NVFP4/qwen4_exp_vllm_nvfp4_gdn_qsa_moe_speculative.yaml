@@ -19,6 +19,7 @@ pools:
           batch_policy: mix
           draft_tokens: 3
           acceptance_seed: 73
+          max_num_seqs: 256
           kv_admission_policy: bounded-future
           kv_page_size: 1
           kv_max_future_tokens: 4

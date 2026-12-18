@@ -187,6 +187,10 @@ impl Deployment for UnifiedDeployment {
             max_model_len: g.arch.max_model_len().ok(),
             speculative_draft_tokens: speculative_draft_tokens(&g.worker),
             speculative_acceptance_seed: speculative_acceptance_seed(&g.worker),
+            max_num_seqs: match &g.worker {
+                IterWorkerSel::Speculative { max_num_seqs, .. } => *max_num_seqs,
+                _ => None,
+            },
             dp_placement: match &g.worker {
                 IterWorkerSel::ChunkedPrefill { dp_placement, .. } => *dp_placement,
                 _ => DpPlacement::RoundRobin,
@@ -1426,6 +1430,7 @@ pools:
             max_batch_tokens: 8192,
             draft_tokens,
             acceptance_seed: Some(7),
+            max_num_seqs: None,
             batch_policy: BatchPolicy::Mix,
             kv_admission: Default::default(),
             gpu_time_multiplier: 1.0,
