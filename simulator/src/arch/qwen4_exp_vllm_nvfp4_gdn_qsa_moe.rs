@@ -138,10 +138,15 @@ const CHUNK_DELTA_RULE_BACKENDS: &[&str] = &["flashinfer"];
 const SIGMOID_GATING_DECODE_BACKENDS: &[&str] = &["vllm_triton_sigmoid_gating"];
 /// `fused_gdn_decode_post_conv_mtp`.
 const FUSED_VERIFY_BACKENDS: &[&str] = &["vllm_cuda"];
-const TOPK_BACKENDS: &[&str] = &["vllm_cuda"];
-const COOPERATIVE_TOPK_BACKENDS: &[&str] = &["vllm_cuda_cooperative"];
-/// `reshape_and_cache_flash`.
-const KV_APPEND_BACKENDS: &[&str] = &["vllm_cuda"];
+/// FlashInfer `gvr_2` top-k (`ops/qsa_indexer.py` on SM100, `top_k` 512, 1024
+/// or 2048): the decode call over the padded decode row, the prefill call over
+/// the batch's longest row rounded to 64. No cooperative kernel runs.
+const TOPK_BACKENDS: &[&str] = &["flashinfer_gvr2"];
+const PREFILL_TOPK_BACKENDS: &[&str] = &["flashinfer_gvr2_prefill"];
+/// FlashInfer's token-sparse paged prefill (`ops/qsa_flashinfer.py`).
+const FLASHINFER_QSA_PREFILL_BACKENDS: &[&str] = &["flashinfer_ts"];
+/// `qsa_flashinfer.GROUP_SIZE`: query rows FlashInfer packs per selection group.
+const FLASHINFER_QSA_GROUP_SIZE: u32 = 8;
 const QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
 /// `SiluAndMul.forward_cuda` (`torch.ops._C.silu_and_mul`).
 const SILU_AND_MUL_BACKENDS: &[&str] = &["vllm_cuda"];
@@ -395,18 +400,29 @@ pub fn build_configs(
         kv_dtype: parallel.kv_cache_dtype.dtype(),
         indexer_kv_dtype: parallel.indexer_kv_dtype.dtype(),
         gpu_name: gpu.clone(),
+        // vLLM d38892d99d on an FP8/BF16 KV cache: the indexer's q/k ride the
+        // qkv GEMM (`fuse_indexer_projection`) and one `qsa_prepare` launch
+        // replaces the q/k norm, the indexer prepare and the K/V append
+        // (`use_fused_qsa_prepare`).
+        fuse_indexer_projection: true,
         proj_gemm_backends: GEMM_BACKENDS.to_vec(),
-        qk_norm_rope_backends: VLLM_TRITON_BACKENDS.to_vec(),
-        indexer_prepare_backends: VLLM_TRITON_BACKENDS.to_vec(),
+        qsa_prepare_backends: VLLM_TRITON_BACKENDS.to_vec(),
+        qk_norm_rope_backends: Vec::new(),
+        indexer_prepare_backends: Vec::new(),
         indexer_logits_backends: VLLM_TRITON_BACKENDS.to_vec(),
         topk_backends: TOPK_BACKENDS.to_vec(),
-        cooperative_topk_backends: COOPERATIVE_TOPK_BACKENDS.to_vec(),
+        prefill_topk_backends: PREFILL_TOPK_BACKENDS.to_vec(),
+        cooperative_topk_backends: Vec::new(),
         // FP8/BF16-KV attention expands the selected groups in-kernel; only an
         // NVFP4 KV cache (not modeled) runs the separate expand.
         index_expand_backends: Vec::new(),
-        kv_append_backends: KV_APPEND_BACKENDS.to_vec(),
-        zero_fill_backends: TORCH_BACKENDS.to_vec(),
+        kv_append_backends: Vec::new(),
         attention_backends: VLLM_TRITON_BACKENDS.to_vec(),
+        prefill_attention_backends: if flashinfer_qsa_supported(model, parallel) {
+            FLASHINFER_QSA_PREFILL_BACKENDS.to_vec()
+        } else {
+            VLLM_TRITON_BACKENDS.to_vec()
+        },
     };
     let ple = |pending_combine| PleLocalWorkletConfig {
         hidden_size: model.hidden,
@@ -642,6 +658,20 @@ pub fn build_configs(
         model: model.clone(),
         parallel: parallel.clone(),
     })
+}
+
+/// `qsa_flashinfer.is_flashinfer_qsa_supported` on an SM100 GPU: whether the
+/// prefill rows run FlashInfer's token-sparse prefill rather than the Triton
+/// kernel with the prefill launch table.
+fn flashinfer_qsa_supported(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -> bool {
+    let block_topk = model.indexer_token_topk / model.indexer_compress_ratio;
+    matches!(
+        parallel.kv_cache_dtype.dtype(),
+        DType::Bf16 | DType::Fp8E4m3
+    ) && [4, 8, 16, 32, 64, 128].contains(&model.indexer_compress_ratio)
+        && [64, 128, 192, 256].contains(&model.qsa_head_dim)
+        && block_topk <= 512
+        && FLASHINFER_QSA_GROUP_SIZE * (model.qsa_heads / model.qsa_kv_heads) <= 128
 }
 
 /// One request's cache in vLLM's hybrid allocator, and the hybrid block.
@@ -1683,7 +1713,11 @@ mod tests {
         assert_eq!(r.final_mixer.down.n.get(), 320);
         assert_eq!((r.gdn.qkvz.n.get(), r.gdn.ba.n.get()), (16384, 96));
         assert!(r.gdn.fused_verify);
-        assert_eq!(r.qsa.qkv_proj.n.get(), 13312);
+        // qkv 13312 plus the fused indexer q/k (4 heads + 1 key of 128).
+        assert_eq!(r.qsa.qkv_proj.n.get(), 13952);
+        assert!(r.qsa.qsa_prepare.is_some() && r.qsa.index_qk_proj.is_none());
+        assert_eq!(r.qsa.attention.attn_prefill_cfg.backends, ["flashinfer_ts"]);
+        assert_eq!(r.qsa.indexer.topk_decode.logits_row_stride.get(), 32800);
         assert_eq!(c.qsa.kv_block_size, 3200);
         assert_eq!(
             (c.qsa.decode_query_len, c.qsa_recurrent.decode_query_len),
@@ -1877,14 +1911,14 @@ mod tests {
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified.json"
                 ),
-                337,
+                322,
             ),
             (
                 1,
                 include_str!(
                     "../../../model/work/location_maps/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json"
                 ),
-                284,
+                274,
             ),
         ] {
             let mut layout = parallel();

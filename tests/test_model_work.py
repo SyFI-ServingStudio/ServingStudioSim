@@ -4940,8 +4940,8 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
     assert location_map["mapping_id"] == mapping.replace("_", "-") + "-v1"
     assert location_map["arch_types"] == [QF_ARCH]
     locations = [row["location"] for row in location_map["locations"]]
-    # 340 single-GPU leaves; a one-token draft compiles no recurrent MTP pass (54).
-    assert len(locations) == len(set(locations)) == (284 if depth == 1 else 337)
+    # A one-token draft compiles no recurrent MTP pass.
+    assert len(locations) == len(set(locations)) == (274 if depth == 1 else 322)
     mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
     for prefill, decode in (
         ([[0, 2048]], [[4100, depth + 1]]),
@@ -4965,7 +4965,13 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
     assert semantics["unified.gdn.mlp_hc.down"] == ["gdn.hc.mlp.down", "gdn.hc.mlp.inject"]
     # A pure verify step takes the fused GDN verify kernels.
     assert semantics["unified.gdn.gdn.verify_recurrent_norm"][0] == "gdn.attn.decode"
-    assert semantics["unified.qsa.qsa.indexer.prepare"][-1] == "qsa.index_cache_append"
+    # One fused launch prepares the indexer and the main attention, and one GEMM
+    # projects both (vLLM's fused QSA path).
+    assert semantics["unified.qsa.qsa.qsa_prepare"][-2:] == [
+        "qsa.index_cache_append",
+        "qsa.kv_cache_append",
+    ]
+    assert semantics["unified.qsa.qsa.qkv_proj"] == ["qsa.qkv_proj", "qsa.indexer.index_qk_proj"]
     # The MTP attention module merges the projected embedding with unit weight.
     assert semantics["unified.mtp.step_0.attn_hc.combine_norm"] == ["mtp_first.hc.attn.norm"]
     assert semantics["unified.mtp.step_0.head.lm_head"] == ["mtp_first.lm_head"]
