@@ -114,6 +114,23 @@ const ACTIVATION_DTYPE: DType = DType::Bf16;
 /// (`MultipleOf(16)`, `qsa.py:434-442`).
 /// Eager launches per speculative step beyond the leaves `prep` and `sample` price.
 const EAGER_STEP_LAUNCHES: u32 = 52;
+
+/// Sampler and input-prep GPU time that grows with the batch beyond what the
+/// leaves price, in us per request past the first.
+///
+/// T3 (nsys, 1x B200, `qwen4_35b_nsys_concurrency.md`) measures the eager
+/// sampler/prep launches at 192 / 231 / 369 / 1012 us per decode step at
+/// 1 / 8 / 32 / 128 requests. The `sample` and `prep` leaves grow by only
+/// 6 / 20 / 84 us over the same range; the residual is 33 / 157 / 736 us, a
+/// straight line of 4.7-5.8 us per request. The write-up names no kernel for
+/// it, so this is a fitted term (least squares through the origin on the three
+/// residuals), zero at one request so the c1 step is unchanged.
+const SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST: f32 = 5.75;
+
+/// Extra sampler/prep GPU ms of a step.
+fn sampler_prep_fit_ms(batch: &NormalizedBatch) -> f32 {
+    SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST * batch.request_count.saturating_sub(1) as f32 / 1000.0
+}
 const KERNEL_BLOCK_TOKENS: u64 = 16;
 /// Upstream main's per-mamba-group prefill-checkpoint block under prefix
 /// caching (`abstract.py` `num_prefill_checkpoint_blocks`, #61452 era).
@@ -1456,7 +1473,11 @@ impl Qwen4ExpVllmSpeculativeModel {
             self.n_slots,
             "eval must fill every compiled slot"
         );
-        CostTree::aggregate(&self.cost_flat, slots, scratch)
+        let mut total = CostTree::aggregate(&self.cost_flat, slots, scratch);
+        // The batch-dependent part of the sampler and input prep has no kernel to
+        // hang on (see `SAMPLER_PREP_FIT_US_PER_EXTRA_REQUEST`).
+        total.m.time_ms += sampler_prep_fit_ms(&batch);
+        total
     }
 }
 
@@ -1871,6 +1892,14 @@ mod tests {
     /// A lone one-row verify carries no draft: the PLE conv's plain decode,
     /// and on GDN the one-token chunk standing in for the unmodeled plain
     /// decode path.
+    /// The sampler/prep term is zero at one request (c1 unchanged) and linear past it.
+    #[test]
+    fn sampler_prep_fit_is_zero_at_one_request_and_linear_past_it() {
+        let decode = |n: usize| normalize(&step(vec![], vec![4096; n])).unwrap();
+        assert_eq!(sampler_prep_fit_ms(&decode(1)), 0.0);
+        assert!((sampler_prep_fit_ms(&decode(129)) - 128.0 * 5.75 / 1000.0).abs() < 1e-6);
+    }
+
     #[test]
     fn a_lone_one_row_verify_is_a_plain_decode() {
         let mut input = step(vec![], vec![]);
