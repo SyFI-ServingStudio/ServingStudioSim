@@ -600,6 +600,7 @@ pub fn build_configs(
         router_backends: SKINNY_GEMM_BACKENDS.to_vec(),
         add_backends: TORCH_BACKENDS.to_vec(),
         shared: shared.clone(),
+        shared_gate_add_in_combine: true,
         routed: Bf16MoeLocalWorkletConfig {
             hidden: model.hidden.into(),
             moe_intermediate: model.moe_intermediate.into(),
@@ -693,6 +694,7 @@ pub fn build_configs(
             router_backends: SKINNY_GEMM_BACKENDS.to_vec(),
             add_backends: TORCH_BACKENDS.to_vec(),
             shared: shared.clone(),
+            shared_gate_add_in_combine: true,
             routed: Nvfp4MoeLocalWorkletConfig {
                 hidden: model.hidden.into(),
                 moe_intermediate: model.moe_intermediate.into(),

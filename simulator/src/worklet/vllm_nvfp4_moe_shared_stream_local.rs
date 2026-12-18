@@ -70,6 +70,10 @@ pub struct VllmNvfp4MoeSharedStreamLocalWorkletConfig {
     /// elementwise, fan-in 1 at the output bytes).
     pub add_backends: Vec<&'static str>,
     pub shared: Bf16GatedSharedExpertLocalWorkletConfig,
+    /// The block returns routed, shared and the gate logits unreduced
+    /// (`GatedSharedMoEOutput`) and the next HC combine kernel computes
+    /// `routed + sigmoid(gate) * shared`: no sigmoid, multiply or add launch.
+    pub shared_gate_add_in_combine: bool,
     /// The routed callable. Its `expert_demand` is whatever the arch resolves
     /// from `routing` (uniform/random, popularity or corpus).
     pub routed: Nvfp4MoeLocalWorkletConfig,
@@ -187,7 +191,14 @@ impl VllmNvfp4MoeSharedStreamLocalWorklet {
         push_or_zero(&self.router, SingleGemmKernelInput { m: rows }, zero, ev);
         self.routed
             .eval_or_zero(&Nvfp4MoeLocalWorkletInput { num_tokens: rows }, zero, ev);
-        eval_shared_and_add(rows, &self.shared, &self.shared_serial, &self.add, ev);
+        eval_shared_and_add(
+            rows,
+            self.resolved.raw_cfg.shared_gate_add_in_combine,
+            &self.shared,
+            &self.shared_serial,
+            &self.add,
+            ev,
+        );
     }
 }
 
@@ -288,19 +299,23 @@ pub(super) fn compose_block(
 /// branch's leaves.
 pub(super) fn eval_shared_and_add(
     rows: u32,
+    gate_add_in_combine: bool,
     shared: &Bf16GatedSharedExpertLocalWorklet,
     shared_serial: &Bf16GatedSharedExpertLocalWorklet,
     add: &Op<ElementwiseKernel>,
     ev: &mut Evaluator,
 ) {
     let (concurrent_off, serial_off) = shared_copies_off(rows);
-    let input = Bf16GatedSharedExpertLocalWorkletInput { batch_tokens: rows };
+    let input = Bf16GatedSharedExpertLocalWorkletInput {
+        batch_tokens: rows,
+        gate_fused_into_combine: gate_add_in_combine,
+    };
     shared.eval_or_zero(&input, concurrent_off, ev);
     shared_serial.eval_or_zero(&input, serial_off, ev);
     push_or_zero(
         add,
         ElementwiseKernelInput { num_tokens: rows },
-        rows == 0,
+        rows == 0 || gate_add_in_combine,
         ev,
     );
 }
@@ -349,6 +364,7 @@ pub(crate) mod tests {
             router_backends: vec!["torch_linear_vllm"],
             add_backends: vec!["torch"],
             shared: shared_cfg(),
+            shared_gate_add_in_combine: false,
             routed: routed_cfg(),
         }
     }

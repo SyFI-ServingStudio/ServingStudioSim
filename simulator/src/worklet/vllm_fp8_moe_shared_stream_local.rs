@@ -202,7 +202,7 @@ impl VllmFp8MoeSharedStreamLocalWorklet {
             zero,
             ev,
         );
-        eval_shared_and_add(rows, &self.shared, &self.shared_serial, &self.add, ev);
+        eval_shared_and_add(rows, false, &self.shared, &self.shared_serial, &self.add, ev);
     }
 }
 

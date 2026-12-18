@@ -57,6 +57,10 @@ pub struct Bf16GatedSharedExpertLocalWorkletResolved {
 #[derive(Clone, Debug, Default)]
 pub struct Bf16GatedSharedExpertLocalWorkletInput {
     pub batch_tokens: u32,
+    /// The sigmoid and the gate multiply run inside the consumer's next
+    /// combine kernel (Qwen4's `GatedSharedMoEOutput`, fused into
+    /// `_hc_combine_norm`), so they launch nothing of their own.
+    pub gate_fused_into_combine: bool,
 }
 
 pub struct Bf16GatedSharedExpertLocalWorklet {
@@ -182,8 +186,9 @@ impl Bf16GatedSharedExpertLocalWorklet {
         push_or_zero(&self.act_and_mul, act, zero, ev);
         push_or_zero(&self.down, gemm.clone(), zero, ev);
         push_or_zero(&self.gate, gemm, zero, ev);
-        push_or_zero(&self.gate_sigmoid, ew.clone(), zero, ev);
-        push_or_zero(&self.gate_mul, ew, zero, ev);
+        let gate_zero = zero || input.gate_fused_into_combine;
+        push_or_zero(&self.gate_sigmoid, ew.clone(), gate_zero, ev);
+        push_or_zero(&self.gate_mul, ew, gate_zero, ev);
     }
 }
 

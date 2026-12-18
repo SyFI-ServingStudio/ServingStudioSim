@@ -39,6 +39,8 @@ pub struct VllmBf16MoeSharedStreamLocalWorkletConfig {
     pub router_backends: Vec<&'static str>,
     pub add_backends: Vec<&'static str>,
     pub shared: Bf16GatedSharedExpertLocalWorkletConfig,
+    /// See the NVFP4 block: the gate and add are inside the next combine.
+    pub shared_gate_add_in_combine: bool,
     /// BF16 routed experts; `expert_demand` as in the NVFP4 block.
     pub routed: Bf16MoeLocalWorkletConfig,
 }
@@ -148,7 +150,14 @@ impl VllmBf16MoeSharedStreamLocalWorklet {
         push_or_zero(&self.router, SingleGemmKernelInput { m: num_tokens }, zero, ev);
         self.routed
             .eval_or_zero(&Bf16MoeLocalWorkletInput { num_tokens }, zero, ev);
-        eval_shared_and_add(num_tokens, &self.shared, &self.shared_serial, &self.add, ev);
+        eval_shared_and_add(
+            num_tokens,
+            self.resolved.raw_cfg.shared_gate_add_in_combine,
+            &self.shared,
+            &self.shared_serial,
+            &self.add,
+            ev,
+        );
     }
 }
 
@@ -171,6 +180,7 @@ mod tests {
             router_backends: vec!["torch_linear_vllm"],
             add_backends: vec!["torch"],
             shared: shared_cfg(),
+            shared_gate_add_in_combine: false,
             routed: Bf16MoeLocalWorkletConfig {
                 hidden: 2560.into(),
                 moe_intermediate: 640.into(),
