@@ -147,17 +147,34 @@ fn graph_overlap() -> Option<GraphOverlap> {
 /// Such a step is not a FULL graph: it replays PIECEWISE graphs and runs the 30
 /// GDN layers and 11 QSA invocations (10 target + MTP step 0) eagerly, about
 /// 835 launches (T1, `qwen4_35b_prefill_nsys.md`). Its period is flat at
-/// 35.3 ms + 0.44 us per prefill token + 19.3 us per decode token under nsys,
-/// while its GPU busy time is only 9.1 ms + 7.4 us per prefill token: the
-/// device waits for the host. nsys inflates host time about 1.4x (T5: the
-/// `plan()` of a QSA prefill layer is 0.36 ms unprofiled against 0.52 ms
-/// profiled), so the floor is the fit divided by 1.4. `plan()` is
-/// [`QSA_PLAN_HOST_MS`] of it per QSA invocation (11 x 0.36 = 4.0 ms); the
-/// remaining 21.2 ms is the eager launches and Python around them.
+/// 35.3 ms + 0.44 us per prefill token + 19.3 us per decode token under nsys
+/// (c4 / c16, at most 64 decode rows), while its GPU busy time is only 9.1 ms
+/// + 7.4 us per prefill token: the device waits for the host. nsys inflates
+/// host time about 1.4x (T5: the `plan()` of a QSA prefill layer is 0.36 ms
+/// unprofiled against 0.52 ms profiled), so the base is the fit divided by
+/// 1.4. `plan()` is [`QSA_PLAN_HOST_MS`] of it per QSA invocation (11 x 0.36 =
+/// 4.0 ms); the remaining 21.2 ms is the eager launches and Python around
+/// them.
+///
+/// Past about 50 decode rows the device, not the host, sets the period, but
+/// the step still runs [`MIXED_STEP_EXPOSED_HOST_MS`] longer than its GPU
+/// busy time (see there). `MIXED_STEP_HOST_US_PER_DECODE_TOKEN` keeps the T1
+/// slope.
 const MIXED_STEP_HOST_OTHER_MS: f32 = 21.24;
 const QSA_PREFILL_INVOCATIONS: f32 = 11.0;
 const MIXED_STEP_HOST_US_PER_PREFILL_TOKEN: f32 = 0.31;
 const MIXED_STEP_HOST_US_PER_DECODE_TOKEN: f32 = 13.8;
+/// Host time a prefill-bearing step does not hide behind its GPU work, ms.
+/// The unprofiled ctx8k c512 server log has a plateau of about 130 decodes and
+/// 1.5k prefill tokens per step with no prefix hits: 42.2 ms per step with
+/// ReplaySSM off (prompt 35-37k tokens/s, ITL 28.1 ms x 1.44 accepted = 40.5 ms)
+/// and 37.0 ms with it on, against 36.1 / 32.5 ms of GPU busy in the same
+/// shape under nsys (`replayssm_rows_c256/summary.md` Table 5). The step is
+/// longer than its busy time by 6.1 / 4.5 ms, which `max(GPU, host)` cannot
+/// give once the GPU time exceeds the 33 ms floor. The sim's GPU time for the
+/// two is 37.8 / 35.4 ms, so the gaps it needs are 4.4 / 1.7 ms; the mean is
+/// used for both modes.
+const MIXED_STEP_EXPOSED_HOST_MS: f32 = 3.0;
 /// FlashInfer `plan()` host time per QSA prefill invocation, unprofiled (T5).
 const QSA_PLAN_HOST_MS: f32 = 0.36;
 
@@ -245,6 +262,39 @@ fn replayssm_step_ms(requests: u32, gdn_layers: u32, mixed: bool) -> f32 {
         interp_us(&REPLAY_DECODE_LAYER_DELTA_US, r)
     };
     ((gdn_layers as f32) * layer + interp_us(&REPLAY_STEP_EXTRA_US, r)) / 1000.0
+}
+
+/// Idle time between two decode-only FULL-graph steps, `(requests, us)`: the
+/// step's wall time minus its GPU-busy union. T3 (`qwen4_35b_T3_digest.md`)
+/// measures 138 / 158 / 174 us (median) at 8 / 32 / 128 requests (M = 32 / 128
+/// / 512 rows). At one request the unprofiled ITL (2.63 ms x 1.44 accepted =
+/// 3.79 ms) sits about 70 us over the 3718 us busy union
+/// (`qwen4_35b_c1_nsys_vs_sim.md`); the nsys-only 1.7 ms gap there is a
+/// profiler artifact and is not modeled. The step's own kernels are priced
+/// from profiled rows, which carry no inter-step idle, so a decode-only step
+/// gets this on top. Past 128 requests the gap is held flat.
+const DECODE_STEP_GAP_US: [(f32, f32); 4] =
+    [(1.0, 70.0), (8.0, 138.0), (32.0, 158.0), (128.0, 174.0)];
+
+/// Host gap after a decode-only step, in ms (zero for a step with prefill
+/// rows: its host floor already covers the host side).
+fn decode_step_gap_ms(batch: &NormalizedBatch) -> f32 {
+    if batch.target.prefill_tokens() > 0 {
+        return 0.0;
+    }
+    let r = (batch.request_count as f32).clamp(1.0, 128.0);
+    interp_us(&DECODE_STEP_GAP_US, r) / 1000.0
+}
+
+/// Wall time of a step from its GPU time: a prefill-bearing step is the longer
+/// of its host floor and its GPU time plus the host time it cannot hide; a
+/// decode-only step is its GPU time plus the inter-step gap.
+fn step_time_ms(gpu_ms: f32, host_floor_ms: f32, batch: &NormalizedBatch) -> f32 {
+    if batch.target.prefill_tokens() > 0 {
+        (gpu_ms + MIXED_STEP_EXPOSED_HOST_MS).max(host_floor_ms)
+    } else {
+        gpu_ms.max(host_floor_ms) + decode_step_gap_ms(batch)
+    }
 }
 
 /// `(extra sampler/prep GPU ms, host floor ms)` of a step.
@@ -1645,7 +1695,8 @@ impl Qwen4ExpVllmSpeculativeModel {
                 batch.target.prefill_tokens() > 0,
             )
         });
-        total.m.time_ms = (total.m.time_ms + extra_sampler_ms + replay_ms).max(host_floor_ms);
+        total.m.time_ms =
+            step_time_ms(total.m.time_ms + extra_sampler_ms + replay_ms, host_floor_ms, &batch);
         total
     }
 }
@@ -2074,6 +2125,34 @@ mod tests {
         let (_, floor) = step_host_terms(&mixed);
         // 25.2 ms base, 0.31 us x 140 prefill tokens, 13.8 us x 12 decode tokens.
         assert!((floor - (25.2 + 0.0434 + 0.1656)).abs() < 1e-3, "{floor}");
+    }
+
+    /// Only a decode-only step idles between steps; the gap follows the T3
+    /// knots and is flat past 128 requests.
+    #[test]
+    fn decode_steps_carry_the_t3_inter_step_gap() {
+        let decode = |n: usize| normalize(&step(vec![], vec![4096; n])).unwrap();
+        for (n, us) in [(1, 70.0), (8, 138.0), (32, 158.0), (128, 174.0), (256, 174.0)] {
+            let ms = decode_step_gap_ms(&decode(n));
+            assert!((ms * 1000.0 - us).abs() < 1e-2, "{n}: {ms}");
+        }
+        let mid = decode_step_gap_ms(&decode(20)) * 1000.0;
+        assert!(mid > 138.0 && mid < 158.0, "{mid}");
+        let mixed = normalize(&step(vec![(0, 140)], vec![4096; 3])).unwrap();
+        assert_eq!(decode_step_gap_ms(&mixed), 0.0);
+    }
+
+    /// A mixed step is the longer of the host floor and GPU + exposed host, so
+    /// a GPU-bound step (130 decodes, 36 ms) runs 3 ms past its GPU time and a
+    /// host-bound one is unchanged; a decode-only step adds its gap instead.
+    #[test]
+    fn mixed_steps_run_past_their_gpu_time_by_the_exposed_host() {
+        let mixed = normalize(&step(vec![(0, 1500)], vec![4096; 130])).unwrap();
+        let (_, floor) = step_host_terms(&mixed);
+        assert!((step_time_ms(36.0, floor, &mixed) - 39.0).abs() < 1e-4);
+        assert!((step_time_ms(20.0, floor, &mixed) - floor).abs() < 1e-4);
+        let decode = normalize(&step(vec![], vec![4096; 8])).unwrap();
+        assert!((step_time_ms(5.5, 0.0, &decode) - 5.638).abs() < 1e-4);
     }
 
     #[test]
