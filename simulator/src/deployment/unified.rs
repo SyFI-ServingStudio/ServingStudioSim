@@ -41,7 +41,7 @@ use crate::timing::PerfApiBridge;
 use crate::worker::{
     build_barebone_worker, build_chunked_prefill_worker, build_hp_worker, build_speculative_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
-    KvAdmissionConfig, PendingOrderKind, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
+    KvAdmissionConfig, PendingOrderKind, WorkerConfig,
 };
 
 use super::Deployment;
@@ -124,25 +124,21 @@ impl Deployment for UnifiedDeployment {
                 batch_policy,
                 kv_admission,
                 gpu_time_multiplier,
+                prefix_cache_mode,
+                prefix_cache_policy,
+                prefix_cache_max_gpu_memory_gb,
                 // Read by `prefill_gpu_time_multiplier` below.
                 ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                Some(*max_batch_tokens),
-                PendingOrderKind::Fifo,
-                PrefixCacheMode::Opportunistic,
-                PrefixCachePolicy::Lru,
-                None,
-                *batch_policy,
-                kv_admission.resolve()?,
-            ),
-            IterWorkerSel::Speculative {
+            }
+            | IterWorkerSel::Speculative {
                 attn_gpu_memory_gb,
                 max_batch_tokens,
                 batch_policy,
                 kv_admission,
                 gpu_time_multiplier,
+                prefix_cache_mode,
+                prefix_cache_policy,
+                prefix_cache_max_gpu_memory_gb,
                 // Read by the two helpers below so this arm keeps the same
                 // bindings as its siblings.
                 ..
@@ -151,9 +147,9 @@ impl Deployment for UnifiedDeployment {
                 *gpu_time_multiplier,
                 Some(*max_batch_tokens),
                 PendingOrderKind::Fifo,
-                PrefixCacheMode::Opportunistic,
-                PrefixCachePolicy::Lru,
-                None,
+                *prefix_cache_mode,
+                *prefix_cache_policy,
+                *prefix_cache_max_gpu_memory_gb,
                 *batch_policy,
                 kv_admission.resolve()?,
             ),
@@ -1270,6 +1266,9 @@ mod tests {
             dp_placement: DpPlacement::RoundRobin,
             prefill_chunk_alignment: None,
             kv_accounting: Default::default(),
+            prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
+            prefix_cache_policy: crate::worker::PrefixCachePolicy::Lru,
+            prefix_cache_max_gpu_memory_gb: None,
         }
     }
 
@@ -1437,6 +1436,9 @@ pools:
             prefill_gpu_time_multiplier: None,
             kv_accounting: Default::default(),
             prefill_chunk_alignment: None,
+            prefix_cache_mode: crate::worker::PrefixCacheMode::Opportunistic,
+            prefix_cache_policy: crate::worker::PrefixCachePolicy::Lru,
+            prefix_cache_max_gpu_memory_gb: None,
         }
     }
 

@@ -401,6 +401,21 @@ pub enum IterWorkerSel {
         kv_accounting: KvAccountingSpec,
         /// Chunked-prefill cap: max tokens per batch.
         max_batch_tokens: u32,
+        /// Whether finished requests' KV / recurrent state stays resident for
+        /// later prefix hits. vLLM `--enable-prefix-caching` is `opportunistic`.
+        #[serde(default)]
+        #[param(string, default = "opportunistic", choices = PREFIX_CACHE_MODE_CHOICES)]
+        prefix_cache_mode: PrefixCacheMode,
+        /// Victim policy for retained prefixes (vLLM's own is `lru`). With a
+        /// hybrid layout an entry holds its resume-point recurrent states too,
+        /// so `largest-first` / `lfu` decide which snapshots survive.
+        #[serde(default)]
+        #[param(string, default = "lru", choices = PREFIX_CACHE_POLICY_CHOICES)]
+        prefix_cache_policy: PrefixCachePolicy,
+        /// Optional ceiling (GB) on retained prefixes inside the KV budget.
+        /// None uses all idle KV, as vLLM does.
+        #[serde(default)]
+        prefix_cache_max_gpu_memory_gb: Option<f64>,
         /// How resident decode shares an iteration with chunked prefill.
         /// `mix` charges both to the same token budget. Under
         /// `separate-prefill-priority`, any runnable prefill makes that
@@ -466,6 +481,21 @@ pub enum IterWorkerSel {
         /// arch selector's `draft_tokens`: it picks the profiled verify shape.
         #[param(default = 5, cache_key)]
         draft_tokens: u32,
+        /// Whether finished requests' KV / recurrent state stays resident for
+        /// later prefix hits. vLLM `--enable-prefix-caching` is `opportunistic`.
+        #[serde(default)]
+        #[param(string, default = "opportunistic", choices = PREFIX_CACHE_MODE_CHOICES)]
+        prefix_cache_mode: PrefixCacheMode,
+        /// Victim policy for retained prefixes (vLLM's own is `lru`). With a
+        /// hybrid layout an entry holds its resume-point recurrent states too,
+        /// so `largest-first` / `lfu` decide which snapshots survive.
+        #[serde(default)]
+        #[param(string, default = "lru", choices = PREFIX_CACHE_POLICY_CHOICES)]
+        prefix_cache_policy: PrefixCachePolicy,
+        /// Optional ceiling (GB) on retained prefixes inside the KV budget.
+        /// None uses all idle KV, as vLLM does.
+        #[serde(default)]
+        prefix_cache_max_gpu_memory_gb: Option<f64>,
         /// Seed for the per-iteration acceptance draws. None uses `0`; this
         /// selects which deterministic stream, not whether there is one.
         #[serde(default)]

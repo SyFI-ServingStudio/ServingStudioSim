@@ -235,7 +235,7 @@ dedup 或 ref-counted pages。PD prefill 在 handoff 后继续把 source KV 记�
 pull ack 才转成 retained prefix；handoff 携带 full initial-context token count，decode 不从
 request definition 重新推导。
 
-barebone、HP、PD prefill 与 AFD attention 都接通该 capability，并通过 worker selector
+barebone、HP、chunked_prefill、speculative、PD prefill 与 AFD attention 都接通该 capability，并通过 worker selector
 暴露 `prefix_cache_mode`、`prefix_cache_policy` 与可选
 `prefix_cache_max_gpu_memory_gb`；launcher 从 Rust schema 自动生成对应 CLI/sweep 参数。
 PD decode 消费 prefill 传来的 exact KV 数，但不另外维护 session prefix cache。默认类型参数
