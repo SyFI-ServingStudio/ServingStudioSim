@@ -238,6 +238,9 @@ pub struct Evaluator<'a> {
     /// In-graph launch-overlap credit applied to every pushed leaf while set
     /// (see [`Self::set_graph_overlap`]).
     graph_overlap: Option<GraphOverlap>,
+    /// What-if replacement for every in-graph overlap an arch sets (see
+    /// [`Self::override_graph_overlap`]). `None` keeps the arch's own credit.
+    graph_overlap_override: Option<Option<GraphOverlap>>,
 }
 
 /// Programmatic-dependent-launch overlap between consecutive kernels of one
@@ -258,6 +261,7 @@ impl<'a> Evaluator<'a> {
             cursor: 0,
             inputs: None,
             graph_overlap: None,
+            graph_overlap_override: None,
         }
     }
 
@@ -271,13 +275,28 @@ impl<'a> Evaluator<'a> {
             cursor: 0,
             inputs: Some(inputs),
             graph_overlap: None,
+            graph_overlap_override: None,
         }
     }
 
     /// Credit every following leaf with the in-graph overlap until reset;
-    /// returns the previous setting to restore.
+    /// returns the previous setting to restore. Under
+    /// [`Self::override_graph_overlap`] a `Some` here takes the override
+    /// instead, so one what-if switch reaches every in-graph section.
     pub fn set_graph_overlap(&mut self, overlap: Option<GraphOverlap>) -> Option<GraphOverlap> {
+        let overlap = match (overlap, self.graph_overlap_override) {
+            (Some(_), Some(replacement)) => replacement,
+            (overlap, _) => overlap,
+        };
         std::mem::replace(&mut self.graph_overlap, overlap)
+    }
+
+    /// Replace every in-graph overlap the arch sets from here on with
+    /// `overlap`: `None` prices the "graph" sections as eager launches (no
+    /// credit, [`Self::in_graph`] false), `Some` with another credit models a
+    /// different launch discipline (a persistent mono-kernel).
+    pub fn override_graph_overlap(&mut self, overlap: Option<GraphOverlap>) {
+        self.graph_overlap_override = Some(overlap);
     }
 
     /// Whether leaves are being priced as part of a replayed CUDA graph (an
@@ -323,6 +342,38 @@ impl<'a> Evaluator<'a> {
 }
 
 impl CostTree {
+    /// How many times each slot's leaf runs per evaluation: the product of the
+    /// `Scale` folds above it. Streams (`Max`/`Parallel`) count every child,
+    /// since the host launches each of them. Indexed like the slot buffer.
+    pub fn slot_multiplicity(flat: &[FlatCostNode], n_slots: usize) -> Vec<u32> {
+        let mut node_mult = vec![0u32; flat.len()];
+        let mut slot_mult = vec![0u32; n_slots];
+        if flat.is_empty() {
+            return slot_mult;
+        }
+        node_mult[0] = 1;
+        // BFS layout: a parent always precedes its children.
+        for i in 0..flat.len() {
+            let m = node_mult[i];
+            match &flat[i] {
+                FlatCostNode::Leaf(slot) => slot_mult[*slot] += m,
+                FlatCostNode::Sum { children }
+                | FlatCostNode::Max { children, .. }
+                | FlatCostNode::Parallel { children, .. } => {
+                    for c in children.clone() {
+                        node_mult[c] += m;
+                    }
+                }
+                FlatCostNode::Scale { n, children } => {
+                    for c in children.clone() {
+                        node_mult[c] += m * n;
+                    }
+                }
+            }
+        }
+        slot_mult
+    }
+
     /// Number of materialized leaf slots = the per-iter `buf` length. A folded
     /// (`Scale`) subtree is counted once, not `×n`.
     pub fn n_slots(&self) -> usize {
@@ -594,6 +645,42 @@ mod tests {
         // Four credits exceed 35% of 4 us, so the share caps the leaf.
         assert!((buf[2].m.time_ms - 0.0026).abs() < 1e-7);
         assert_eq!(buf[3].m.time_ms, 0.0);
+    }
+
+    #[test]
+    fn slot_multiplicity_follows_scale_folds() {
+        let t = sample();
+        assert_eq!(CostTree::slot_multiplicity(&t.flatten(), t.n_slots()), vec![1, 3, 3, 1]);
+    }
+
+    #[test]
+    fn graph_overlap_override_replaces_arch_credit() {
+        let leaf = LeafMetrics {
+            m: Metrics4 {
+                time_ms: 0.010,
+                ..Metrics4::ZERO
+            },
+            ..LeafMetrics::ZERO
+        };
+        let input = || crate::timing::kernels::SingleGemmKernelInput { m: 1 }.into();
+        let arch = Some(GraphOverlap {
+            credit_ms: 0.001,
+            max_share: 0.35,
+        });
+        let mut buf = vec![LeafMetrics::ZERO; 2];
+        let mut ev = Evaluator::new(&mut buf);
+        ev.override_graph_overlap(None);
+        ev.set_graph_overlap(arch);
+        assert!(!ev.in_graph());
+        ev.push(leaf, input);
+        ev.override_graph_overlap(Some(GraphOverlap {
+            credit_ms: 0.002,
+            max_share: 0.35,
+        }));
+        ev.set_graph_overlap(arch);
+        ev.push(leaf, input);
+        assert_eq!(buf[0].m.time_ms, 0.010);
+        assert!((buf[1].m.time_ms - 0.008).abs() < 1e-7);
     }
 
     #[test]

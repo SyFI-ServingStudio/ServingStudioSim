@@ -31,7 +31,7 @@ use serde::Deserialize;
 use schema_derive::{ParamStruct, ProviderSchema};
 
 use super::glm52_model_cfg::Glm52MtpMode;
-use super::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
+use super::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpExecutionMode};
 
 /// Model identity + layer controls. Flattened into every arch tag (§4), so it
 /// carries no `deny_unknown_fields` (the flattened struct must let the arch's
@@ -144,6 +144,8 @@ const fn default_qwen4_exp_replayssm_buffer_len() -> u32 {
 const QWEN4_EXP_CACHE_DTYPES: [&str; 2] = Qwen4ExpCacheDtype::CHOICES;
 /// [`PleTableResidency`]'s serde representation.
 const PLE_TABLE_RESIDENCIES: [&str; 2] = PleTableResidency::CHOICES;
+/// [`Qwen4ExpExecutionMode`]'s serde representation.
+const QWEN4_EXP_EXECUTION_MODES: [&str; 4] = Qwen4ExpExecutionMode::CHOICES;
 
 /// The captured GLM-5.3-Flash deployment ran `--enable-expert-parallel`.
 const fn default_glm53_flash_enable_expert_parallel() -> bool {
@@ -1204,6 +1206,36 @@ pub enum IterArchSel {
         /// padded too. Empty: no padding (eager).
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
+        /// What-if launch discipline: `vllm` (calibrated baseline), `eager`,
+        /// `full_graph` (prefill steps graphed too) or `megakernel`. Changes
+        /// host time and launch credit only, never a kernel row.
+        #[serde(default)]
+        #[param(string, default = "vllm", choices = QWEN4_EXP_EXECUTION_MODES)]
+        execution_mode: Qwen4ExpExecutionMode,
+        /// Host time per eager launch under `execution_mode: eager`, in us.
+        /// Absent: 20.4, the T1/T8 mixed-step floor (17.0 ms over ~835 eager
+        /// GDN/QSA launches).
+        #[serde(default)]
+        eager_host_us_per_launch: Option<f64>,
+        /// Time each launch boundary gives back under `execution_mode:
+        /// megakernel`, in us (capped at 35% of a leaf). Absent: 1.3, the top
+        /// of the per-kernel PDL overlap T3 measured; an assumption, not a
+        /// measurement of a mono-kernel.
+        #[serde(default)]
+        megakernel_credit_us_per_launch: Option<f64>,
+        /// What-if drafter: replace the MTP draft stage with this measured or
+        /// estimated cost, `[requests, us]` pairs, piecewise linear in the
+        /// step's scheduled requests (extended along the end segments). Use it
+        /// for a drafter the sim has no kernels for (e.g. DFlash2) together
+        /// with that drafter's `draft_tokens` and per-position acceptance in
+        /// the trace. Empty: the checkpoint's MTP layer.
+        #[serde(default)]
+        draft_stage_us: Vec<[u32; 2]>,
+        /// With `draft_stage_us`: the drafter's extra cost per target row the
+        /// step scheduled, in us (a block drafter's prefill-shaped context
+        /// pass, e.g. DFlash2's context-KV projection). Absent: 0.
+        #[serde(default)]
+        draft_stage_us_per_target_token: Option<f64>,
     },
 }
 

@@ -45,7 +45,9 @@ use crate::arch::kv_layout::{
     gqa_kv_bytes_per_token, hybrid_attention_block_tokens, EngineOverhead, KvCacheLayout,
     KvCachePart,
 };
-pub use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
+pub use crate::arch::qwen4_exp_model_cfg::{
+    PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpExecutionMode,
+};
 use crate::arch::qwen4_exp_model_cfg::{Qwen4ExpMixer, Qwen4ExpModelCfg, Qwen4ExpMtpExperts};
 use crate::op::attention::ring_tokens;
 use crate::op::Op;
@@ -160,6 +162,94 @@ const GRAPH_PDL_MAX_SHARE: f32 = 0.35;
 const ROUTER_SPLITK_IN_GRAPH_PENALTY_US: f32 = 3.3;
 const ROUTER_SPLITK_MIN_ROWS: u32 = 17;
 const ROUTER_SPLITK_MAX_ROWS: u32 = 64;
+
+/// `execution_mode: eager` default host cost per launch, in us: the mixed-step
+/// host floor's non-QSA part ([`MIXED_STEP_HOST_OTHER_MS`], 17.0 ms) over the
+/// ~835 eager GDN/QSA launches T1 counts in such a step.
+pub const DEFAULT_EAGER_HOST_US_PER_LAUNCH: f32 = 20.4;
+/// `execution_mode: megakernel` default credit per launch boundary, in us: the
+/// top of the 0.5-1.3 us per-kernel PDL overlap T3 measured. An assumption.
+pub const DEFAULT_MEGAKERNEL_CREDIT_US_PER_LAUNCH: f32 = 1.3;
+
+/// What-if knobs that change a step's host side, launch credit or drafter,
+/// never a kernel row. The default is the calibrated vLLM baseline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4ExpWhatIf {
+    pub execution_mode: Qwen4ExpExecutionMode,
+    pub eager_host_us_per_launch: f32,
+    pub megakernel_credit_us_per_launch: f32,
+    /// `(requests, us)` drafter cost replacing the MTP stage; empty keeps MTP.
+    pub draft_stage_us: Vec<(f32, f32)>,
+    /// Table drafter's extra us per scheduled target row.
+    pub draft_stage_us_per_target_token: f32,
+}
+
+impl Default for Qwen4ExpWhatIf {
+    fn default() -> Self {
+        Self {
+            execution_mode: Qwen4ExpExecutionMode::Vllm,
+            eager_host_us_per_launch: DEFAULT_EAGER_HOST_US_PER_LAUNCH,
+            megakernel_credit_us_per_launch: DEFAULT_MEGAKERNEL_CREDIT_US_PER_LAUNCH,
+            draft_stage_us: Vec::new(),
+            draft_stage_us_per_target_token: 0.0,
+        }
+    }
+}
+
+impl Qwen4ExpWhatIf {
+    /// Validate a drafter table: at least two points, requests strictly
+    /// increasing from at least one, costs non-negative.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let t = &self.draft_stage_us;
+        if t.len() == 1 {
+            return Err("draft_stage_us needs at least two [requests, us] points".into());
+        }
+        if t.iter().any(|&(r, us)| r < 1.0 || us < 0.0) {
+            return Err("draft_stage_us: requests must be >= 1 and us >= 0".into());
+        }
+        if t.windows(2).any(|w| w[1].0 <= w[0].0) {
+            return Err("draft_stage_us: requests must be strictly increasing".into());
+        }
+        if !(self.eager_host_us_per_launch >= 0.0
+            && self.megakernel_credit_us_per_launch >= 0.0
+            && self.draft_stage_us_per_target_token >= 0.0)
+        {
+            return Err("eager/megakernel per-launch terms must be >= 0".into());
+        }
+        Ok(())
+    }
+
+    /// The in-graph credit every section takes instead of the calibrated one,
+    /// or `None` to keep it.
+    fn overlap_override(&self) -> Option<Option<GraphOverlap>> {
+        match self.execution_mode {
+            Qwen4ExpExecutionMode::Vllm | Qwen4ExpExecutionMode::FullGraph => None,
+            Qwen4ExpExecutionMode::Eager => Some(None),
+            Qwen4ExpExecutionMode::Megakernel => Some(Some(GraphOverlap {
+                credit_ms: self.megakernel_credit_us_per_launch * 1e-3,
+                max_share: GRAPH_PDL_MAX_SHARE,
+            })),
+        }
+    }
+
+    /// Wall time of a step from its GPU time and its launch count.
+    fn step_time_ms(
+        &self,
+        gpu_ms: f32,
+        host_floor_ms: f32,
+        launches: u32,
+        batch: &NormalizedBatch,
+    ) -> f32 {
+        match self.execution_mode {
+            Qwen4ExpExecutionMode::Vllm => step_time_ms(gpu_ms, host_floor_ms, batch),
+            Qwen4ExpExecutionMode::FullGraph => step_time_ms(gpu_ms, 0.0, batch),
+            Qwen4ExpExecutionMode::Megakernel => gpu_ms,
+            Qwen4ExpExecutionMode::Eager => {
+                gpu_ms.max(launches as f32 * self.eager_host_us_per_launch / 1000.0)
+            }
+        }
+    }
+}
 
 fn graph_overlap() -> Option<GraphOverlap> {
     Some(GraphOverlap {
@@ -417,6 +507,8 @@ pub struct Qwen4ExpVllmParallel {
     pub ple_table_residency: PleTableResidency,
     /// `Some(B)` under vLLM `--use-replayssm` with `replayssm_buffer_len` B.
     pub replayssm_buffer_len: Option<u32>,
+    /// Execution-mode and drafter what-ifs; the default is the baseline.
+    pub what_if: Qwen4ExpWhatIf,
 }
 
 /// A run of layers with one identical shape, folded by `Scale{n}`.
@@ -1577,8 +1669,12 @@ impl MtpDraftStage {
 pub struct Qwen4ExpVllmSpeculativeModel {
     pub name: String,
     target: Qwen4ExpTargetForward,
-    draft: MtpDraftStage,
+    /// `None` when `what_if.draft_stage_us` prices the drafter instead.
+    draft: Option<MtpDraftStage>,
     prep: EnginePrepLocalWorklet,
+    what_if: Qwen4ExpWhatIf,
+    /// Runs of each slot's leaf per step (the layer folds), for launch counts.
+    slot_multiplicity: Vec<u32>,
     draft_tokens: u32,
     max_model_len: u32,
     /// Sorted, deduplicated capture sizes.
@@ -1599,9 +1695,17 @@ pub fn build(
     let n = name.as_str();
     let draft_tokens = cfg.parallel.draft_tokens;
     let recurrent_count = draft_tokens - 1;
+    let what_if = cfg.parallel.what_if.clone();
+    let mtp_drafts = what_if.draft_stage_us.is_empty();
+    let eager = what_if.execution_mode == Qwen4ExpExecutionMode::Eager;
     let mut model = Qwen4ExpVllmSpeculativeModel {
         target: Qwen4ExpTargetForward::build(n, &resolved, bridge)?,
-        draft: MtpDraftStage {
+        what_if,
+        slot_multiplicity: Vec::new(),
+        draft: if !mtp_drafts {
+            None
+        } else {
+            Some(MtpDraftStage {
             step_0: MtpPass::build(
                 &format!("{n}.mtp.step_0"),
                 &resolved,
@@ -1621,11 +1725,15 @@ pub fn build(
                 })
                 .transpose()?,
             recurrent_count,
+        })
         },
         prep: EnginePrepLocalWorklet::build(format!("{n}.prep"), resolved.prep.clone(), bridge)?,
         draft_tokens,
         max_model_len: cfg.parallel.max_model_len,
-        cudagraph_capture_sizes: {
+        // `--enforce-eager` captures nothing, so nothing is padded.
+        cudagraph_capture_sizes: if eager {
+            Vec::new()
+        } else {
             let mut sizes = cfg.parallel.cudagraph_capture_sizes.clone();
             sizes.sort_unstable();
             sizes.dedup();
@@ -1643,6 +1751,7 @@ pub fn build(
     let tree = model.cost_tree();
     model.cost_flat = tree.flatten();
     model.n_slots = tree.n_slots();
+    model.slot_multiplicity = CostTree::slot_multiplicity(&model.cost_flat, model.n_slots);
     Ok(model)
 }
 
@@ -1650,19 +1759,28 @@ impl Qwen4ExpVllmSpeculativeModel {
     pub fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
         let mut children = self.target.compile_children(&mut builder);
-        children.push(CostNode::Labeled {
-            label: format!("MTP layer [{}-deep draft]", self.draft_tokens),
-            child: Box::new(self.draft.compile(&mut builder, &self.name)),
-        });
+        if let Some(draft) = &self.draft {
+            children.push(CostNode::Labeled {
+                label: format!("MTP layer [{}-deep draft]", self.draft_tokens),
+                child: Box::new(draft.compile(&mut builder, &self.name)),
+            });
+        }
         children.push(self.prep.compile(&mut builder));
+        let drafter = if self.draft.is_some() { "MTP" } else { "table drafter" };
+        let execution = match self.what_if.execution_mode {
+            Qwen4ExpExecutionMode::Vllm => String::new(),
+            mode => format!("; execution={mode:?}"),
+        };
         let root = CostNode::Labeled {
             label: format!(
-                "{} (Qwen4ExpVllmSpeculativeModel) [local (1 GPU); MTP draft tokens={}; \
-                 verify width={}; timing_context<={}]",
+                "{} (Qwen4ExpVllmSpeculativeModel) [local (1 GPU); {} draft tokens={}; \
+                 verify width={}; timing_context<={}{}]",
                 self.name,
+                drafter,
                 self.draft_tokens,
                 self.draft_tokens + 1,
-                self.max_model_len
+                self.max_model_len,
+                execution
             ),
             child: Box::new(CostNode::Sum(children)),
         };
@@ -1697,8 +1815,13 @@ impl Qwen4ExpVllmSpeculativeModel {
             Some(inputs) => Evaluator::with_inputs(slots, inputs),
             None => Evaluator::new(slots),
         };
+        if let Some(overlap) = self.what_if.overlap_override() {
+            evaluator.override_graph_overlap(overlap);
+        }
         self.target.eval(&batch, &mut evaluator);
-        self.draft.eval(&batch, &mut evaluator);
+        if let Some(draft) = &self.draft {
+            draft.eval(&batch, &mut evaluator);
+        }
         self.prep.eval(
             &EnginePrepLocalWorkletInput {
                 requests: batch.request_count,
@@ -1723,9 +1846,34 @@ impl Qwen4ExpVllmSpeculativeModel {
                 batch.target.prefill_tokens() > 0,
             )
         });
-        total.m.time_ms =
-            step_time_ms(total.m.time_ms + extra_sampler_ms + replay_ms, host_floor_ms, &batch);
+        let draft_ms = if self.draft.is_none() {
+            (interp_us(&self.what_if.draft_stage_us, batch.request_count as f32).max(0.0)
+                + self.what_if.draft_stage_us_per_target_token * batch.target.tokens() as f32)
+                / 1000.0
+        } else {
+            0.0
+        };
+        let launches = self.launches(slots);
+        total.m.time_ms = self.what_if.step_time_ms(
+            total.m.time_ms + extra_sampler_ms + replay_ms + draft_ms,
+            host_floor_ms,
+            launches,
+            &batch,
+        );
         total
+    }
+
+    /// Kernel launches of the step just evaluated: every leaf that ran,
+    /// times its layer fold. A leaf that launches several kernels counts once,
+    /// so this undercounts a little (the eager per-launch cost was fitted to
+    /// a launch count of the same kind).
+    fn launches(&self, slots: &[LeafMetrics]) -> u32 {
+        slots
+            .iter()
+            .zip(&self.slot_multiplicity)
+            .filter(|(leaf, _)| leaf.m.time_ms > 0.0)
+            .map(|(_, &n)| n)
+            .sum()
     }
 }
 
@@ -1946,6 +2094,7 @@ mod tests {
             indexer_kv_dtype: Qwen4ExpCacheDtype::Fp8,
             ple_table_residency: PleTableResidency::HostUva,
             replayssm_buffer_len: None,
+            what_if: Qwen4ExpWhatIf::default(),
         }
     }
 
@@ -2183,6 +2332,53 @@ mod tests {
         assert!((step_time_ms(20.0, floor, &mixed) - floor).abs() < 1e-4);
         let decode = normalize(&step(vec![], vec![4096; 8])).unwrap();
         assert!((step_time_ms(5.5, 0.0, &decode) - 5.638).abs() < 1e-4);
+    }
+
+    /// The execution-mode what-ifs only swap the host side: `full_graph`
+    /// drops the mixed-step floor, `megakernel` also the inter-step gap, and
+    /// `eager` is the longer of the GPU time and launches x host cost.
+    #[test]
+    fn execution_modes_swap_only_the_host_terms() {
+        let mixed = normalize(&step(vec![(0, 1500)], vec![4096; 130])).unwrap();
+        let decode = normalize(&step(vec![], vec![4096; 8])).unwrap();
+        let (_, floor) = step_host_terms(&mixed);
+        let mode = |execution_mode| Qwen4ExpWhatIf {
+            execution_mode,
+            ..Default::default()
+        };
+        let vllm = mode(Qwen4ExpExecutionMode::Vllm);
+        assert_eq!(vllm.step_time_ms(20.0, floor, 0, &mixed), step_time_ms(20.0, floor, &mixed));
+        let full = mode(Qwen4ExpExecutionMode::FullGraph);
+        assert!((full.step_time_ms(20.0, floor, 0, &mixed) - 20.0).abs() < 1e-4);
+        assert!((full.step_time_ms(5.5, 0.0, 0, &decode) - 5.638).abs() < 1e-4);
+        let mega = mode(Qwen4ExpExecutionMode::Megakernel);
+        assert_eq!(mega.step_time_ms(5.5, 0.0, 0, &decode), 5.5);
+        let eager = mode(Qwen4ExpExecutionMode::Eager);
+        // 1000 launches x 20.4 us = 20.4 ms > 5.5 ms of GPU time.
+        assert!((eager.step_time_ms(5.5, 0.0, 1000, &decode) - 20.4).abs() < 1e-3);
+        assert_eq!(eager.step_time_ms(30.0, floor, 1000, &mixed), 30.0);
+    }
+
+    #[test]
+    fn draft_stage_table_is_validated_and_replaces_the_mtp_stage() {
+        let bad = |t: Vec<(f32, f32)>| Qwen4ExpWhatIf {
+            draft_stage_us: t,
+            ..Default::default()
+        };
+        assert!(bad(vec![(1.0, 100.0)]).check().is_err());
+        assert!(bad(vec![(8.0, 100.0), (1.0, 50.0)]).check().is_err());
+        assert!(bad(vec![(1.0, 100.0), (64.0, 400.0)]).check().is_ok());
+
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let mut p = parallel();
+        p.what_if = bad(vec![(1.0, 100.0), (64.0, 400.0)]);
+        let configs = build_configs(&model_cfg(), &p, demand()).unwrap();
+        let table = build("unified".into(), resolve_configs(&configs), &bridge).unwrap();
+        let mtp = built();
+        assert!(table.draft.is_none());
+        assert!(table.n_slots < mtp.n_slots, "the MTP leaves are gone");
+        assert_eq!(table.slot_multiplicity.len(), table.n_slots);
     }
 
     #[test]

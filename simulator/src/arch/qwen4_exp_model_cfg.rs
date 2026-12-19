@@ -98,6 +98,33 @@ impl PleTableResidency {
     }
 }
 
+/// What-if launch discipline of a step (`execution_mode`). `vllm` is the
+/// calibrated baseline: FULL graphs for uniform verify steps, breakable
+/// PIECEWISE graphs with eager GDN/QSA breaks (and their host floor) for
+/// prefill-bearing steps, the measured inter-step gap after decode steps.
+/// The others swap only the host side and the in-graph launch credit; every
+/// kernel keeps its profiled row, so none of them models kernel fusion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Qwen4ExpExecutionMode {
+    #[default]
+    Vllm,
+    /// `--enforce-eager`: no graph padding, no in-graph credit, and every
+    /// step is at least its launch count times the eager host cost per launch.
+    Eager,
+    /// Every step replays a graph, prefill-bearing ones included (what a
+    /// torch.compile + custom-op port that removes the eager breaks buys on
+    /// the host side): the mixed-step host floor is gone.
+    FullGraph,
+    /// A persistent mono-kernel per step: no host floor, no inter-step gap,
+    /// and each launch boundary gives back the mono-kernel credit.
+    Megakernel,
+}
+
+impl Qwen4ExpExecutionMode {
+    pub const CHOICES: [&'static str; 4] = ["vllm", "eager", "full_graph", "megakernel"];
+}
+
 /// The MTP layer's routed-expert weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen4ExpMtpExperts {

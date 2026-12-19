@@ -21,7 +21,7 @@ use crate::arch::contract::SpeculativeUnifiedModel;
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::model_cfg::ModelCfg;
 use crate::arch::moe_model_cfg::MoeModelCfg;
-use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
+use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype, Qwen4ExpExecutionMode};
 use crate::arch::{
     deepseek_v41_vllm, deepseek_v4_vllm, glm52_sglang_nvfp4_tp_dsa_moe, glm52_vllm_dsa_moe,
     glm52_vllm_nvfp4_dp_attn_dsa_moe, glm52_vllm_nvfp4_dsa_moe, glm52_vllm_nvfp4_pp_dsa_moe,
@@ -1620,6 +1620,7 @@ pub fn qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
     expert_popularity_file: Option<&str>,
     token_corpus_file: Option<&str>,
     cudagraph_capture_sizes: &[u32],
+    what_if: qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpWhatIf,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
@@ -1663,12 +1664,43 @@ pub fn qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
         indexer_kv_dtype,
         ple_table_residency,
         replayssm_buffer_len: replayssm,
+        what_if,
     };
     let configs = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build_configs(&model_cfg, &parallel, demand)
         .context("expanding Qwen4Exp architecture configs")?;
     let resolved = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::resolve_configs(&configs);
     qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build(name.to_string(), resolved, bridge)
         .context("building Qwen4Exp model (often a missing profile.db row)")
+}
+
+/// The Qwen4Exp selector's what-if knobs as the arch takes them, validated.
+pub fn qwen4_exp_what_if(
+    execution_mode: Qwen4ExpExecutionMode,
+    eager_host_us_per_launch: Option<f64>,
+    megakernel_credit_us_per_launch: Option<f64>,
+    draft_stage_us: &[[u32; 2]],
+    draft_stage_us_per_target_token: Option<f64>,
+) -> Result<qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpWhatIf> {
+    let mut what_if = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpWhatIf {
+        execution_mode,
+        draft_stage_us: draft_stage_us
+            .iter()
+            .map(|&[r, us]| (r as f32, us as f32))
+            .collect(),
+        draft_stage_us_per_target_token: draft_stage_us_per_target_token.unwrap_or(0.0) as f32,
+        ..Default::default()
+    };
+    if draft_stage_us.is_empty() && draft_stage_us_per_target_token.is_some() {
+        bail!("draft_stage_us_per_target_token needs draft_stage_us");
+    }
+    if let Some(us) = eager_host_us_per_launch {
+        what_if.eager_host_us_per_launch = us as f32;
+    }
+    if let Some(us) = megakernel_credit_us_per_launch {
+        what_if.megakernel_credit_us_per_launch = us as f32;
+    }
+    what_if.check().map_err(anyhow::Error::msg)?;
+    Ok(what_if)
 }
 
 /// Build the B200 GLM-5.3-Flash FP8 graph under pure pipeline parallelism:
@@ -2658,6 +2690,11 @@ pub fn build_speculative_iter_model(
             expert_popularity_file,
             token_corpus_file,
             cudagraph_capture_sizes,
+            execution_mode,
+            eager_host_us_per_launch,
+            megakernel_credit_us_per_launch,
+            draft_stage_us,
+            draft_stage_us_per_target_token,
         } => Ok((
             Box::new(qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
                 model,
@@ -2672,6 +2709,13 @@ pub fn build_speculative_iter_model(
                 expert_popularity_file.as_deref(),
                 token_corpus_file.as_deref(),
                 cudagraph_capture_sizes,
+                qwen4_exp_what_if(
+                    *execution_mode,
+                    *eager_host_us_per_launch,
+                    *megakernel_credit_us_per_launch,
+                    draft_stage_us,
+                    *draft_stage_us_per_target_token,
+                )?,
                 gpu,
                 name,
                 bridge,

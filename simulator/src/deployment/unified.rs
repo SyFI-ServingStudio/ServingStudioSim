@@ -815,6 +815,11 @@ impl Deployment for UnifiedDeployment {
                 expert_popularity_file,
                 token_corpus_file,
                 cudagraph_capture_sizes,
+                execution_mode,
+                eager_host_us_per_launch,
+                megakernel_credit_us_per_launch,
+                draft_stage_us,
+                draft_stage_us_per_target_token,
                 ..
             } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
@@ -831,6 +836,13 @@ impl Deployment for UnifiedDeployment {
                     expert_popularity_file.as_deref(),
                     token_corpus_file.as_deref(),
                     cudagraph_capture_sizes,
+                    arch_build::qwen4_exp_what_if(
+                        *execution_mode,
+                        *eager_host_us_per_launch,
+                        *megakernel_credit_us_per_launch,
+                        draft_stage_us,
+                        *draft_stage_us_per_target_token,
+                    )?,
                     &gpu_name,
                     MODEL_NAME,
                     bridge,
