@@ -1769,6 +1769,7 @@ pub(crate) mod tests {
             draft_tokens: k,
             groups: (0..dp).map(|_| group()).collect(),
             tokens_per_source_rank: vec![],
+            dsa_cp: Vec::new(),
         }
     }
 

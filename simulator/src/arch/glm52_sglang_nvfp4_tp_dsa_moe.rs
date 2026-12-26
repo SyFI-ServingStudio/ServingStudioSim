@@ -1245,6 +1245,7 @@ impl NormalizedBatch {
                         requires_padding: false,
                     }
                 }),
+                indexer_logits_pairs: None,
             },
         };
         Self {
@@ -1335,6 +1336,7 @@ fn normalize_input(
                     context_lens: Some(source.decode_kv_lens.clone()),
                     requires_padding: false,
                 }),
+                indexer_logits_pairs: None,
             },
         },
     })

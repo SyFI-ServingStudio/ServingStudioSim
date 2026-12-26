@@ -897,6 +897,12 @@ pub struct MicrobatchBudgetSpec {
     #[serde(default)]
     #[param(default = 0)]
     load_budget_low_tokens: u32,
+    /// With `load_budget_low_tokens`: every attention DP rank follows the
+    /// mean backlog of all ranks instead of its own, so ranks that step in
+    /// lockstep take equal prefill budgets. Not vLLM.
+    #[serde(default)]
+    #[param(default = false)]
+    load_budget_shared: bool,
     #[serde(default)]
     #[param(default = 0)]
     load_budget_backlog_lo_tokens: u64,
@@ -1009,6 +1015,7 @@ impl MicrobatchBudgetSpec {
                 .then_some(self.long_prefill_token_threshold),
             load,
             late,
+            load_shared: self.load_budget_shared,
         })
     }
 }
@@ -1073,6 +1080,82 @@ impl ForceScheduleSpec {
         Ok((ms > 0.0).then(|| ForceSchedule {
             after: Time::from_ms(ms),
             hits_first,
+        }))
+    }
+}
+
+/// DSA context-parallel prefill knobs of the `speculative` selector
+/// (`worker::admission::dsa_placement`). `dsa_cp: off` (the default) leaves
+/// every chunk on its owner and reads none of the others, so one sweep can
+/// hold the off point. Needs an arch compiled with
+/// `dsa_context_parallel: true`. Not vLLM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, ParamStruct)]
+pub struct DsaCpSpec {
+    /// `off` or `cp8_waterfill`: a long chunk runs context-parallel over the
+    /// 8 attention DP ranks in contiguous segments that level the ranks' DSA
+    /// work (the decodes and DP chunks each already runs).
+    #[serde(default)]
+    #[param(string, default = "off", choices = DSA_CP_CHOICES)]
+    dsa_cp: DsaCpKind,
+    /// A chunk runs context-parallel only when its append exceeds this many
+    /// tokens; required when on.
+    #[serde(default)]
+    dsa_cp_threshold_append: Option<u32>,
+    /// Consecutive steps a small chunk (append at most the threshold) may be
+    /// held back, in a step with no context-parallel chunk, to join a later
+    /// one. 0 (default): small chunks run at once.
+    #[serde(default)]
+    #[param(default = 0)]
+    dsa_cp_small_max_iterations: u32,
+    /// Share of each rank's KV capacity only the DSA copies of
+    /// context-parallel chunks may take (default 0): everything else is
+    /// admitted below capacity minus the unused part.
+    #[serde(default)]
+    #[param(default = 0.0)]
+    dsa_cp_copy_reserve: f64,
+    /// `dsa` (default): only a chunk's DSA attention runs on the segments'
+    /// ranks; `layer`: every sublayer does (rows, KDA with a state exchange,
+    /// MoE tokens), the logits row staying with the owner. `layer` needs an
+    /// arch compiled with `layer_context_parallel: true`.
+    #[serde(default)]
+    #[param(string, default = "dsa", choices = DSA_CP_SCOPE_CHOICES)]
+    dsa_cp_scope: crate::arch::DsaCpScope,
+}
+
+/// See [`DsaCpSpec::dsa_cp`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsaCpKind {
+    #[default]
+    Off,
+    Cp8Waterfill,
+}
+
+const DSA_CP_CHOICES: [&str; 2] = ["off", "cp8_waterfill"];
+const DSA_CP_SCOPE_CHOICES: [&str; 2] = ["dsa", "layer"];
+
+impl DsaCpSpec {
+    /// The resolved knobs, `None` when off; `owner` names the worker in errors.
+    pub(crate) fn resolve(
+        &self,
+        owner: &str,
+    ) -> Result<Option<crate::worker::admission::DsaCpConfig>> {
+        if self.dsa_cp == DsaCpKind::Off {
+            return Ok(None);
+        }
+        let Some(threshold_append) = self.dsa_cp_threshold_append else {
+            anyhow::bail!("{owner}: dsa_cp needs dsa_cp_threshold_append (tokens)");
+        };
+        let reserve = self.dsa_cp_copy_reserve;
+        ensure!(
+            (0.0..1.0).contains(&reserve),
+            "{owner}: dsa_cp_copy_reserve {reserve} must be in [0, 1)"
+        );
+        Ok(Some(crate::worker::admission::DsaCpConfig {
+            threshold_append,
+            small_max_iterations: self.dsa_cp_small_max_iterations,
+            copy_reserve_ppm: (reserve * 1e6).round() as u32,
+            scope: self.dsa_cp_scope,
         }))
     }
 }
@@ -1464,6 +1547,13 @@ pub enum IterWorkerSel {
         /// Per-rank force-schedule bound; see [`ForceScheduleSpec`].
         #[serde(flatten)]
         force_schedule: ForceScheduleSpec,
+        /// Decode runs elsewhere, as `chunked_prefill`'s `external_decode`: a
+        /// request completes at its first token and its decode hands the
+        /// context back to its rank's HBM and tiers. For prefill-only runs of
+        /// a speculative arch (whose worker must be `speculative`). Not vLLM.
+        #[serde(default)]
+        #[param(default = false)]
+        external_decode: bool,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]
@@ -1475,6 +1565,9 @@ pub enum IterWorkerSel {
         /// Per-rank squared-lateness order; see [`SquareCostSpec`].
         #[serde(flatten)]
         square_cost: SquareCostSpec,
+        /// DSA context-parallel prefill; see [`DsaCpSpec`].
+        #[serde(flatten)]
+        dsa_cp: DsaCpSpec,
         /// As the decode pool of a `pd` deployment: the most requests a rank
         /// decodes or pulls at once; a hand-off placed on a rank at the cap
         /// waits in its queue (its pull does not start) until a request
@@ -1848,6 +1941,9 @@ impl IterWorkerSel {
         };
         config.microbatch_budget =
             microbatch_budget.resolve(owner, *max_batch_tokens, pipelined)?;
+        if let Self::Speculative { dsa_cp, .. } = self {
+            config.dsa_cp = dsa_cp.resolve(owner)?;
+        }
         config.started_order = if *srpt {
             StartedOrder::ShortestRemaining
         } else {
@@ -2543,4 +2639,49 @@ mod tests {
             "{err}"
         );
     }
+
+    /// Catches a dsa_cp that turns on without its threshold, reads its knobs
+    /// while off, or takes a reserve outside [0, 1).
+    #[test]
+    fn dsa_cp_resolves_only_when_on_and_needs_its_threshold() {
+        let spec = |yaml: &str| {
+            serde_yaml::from_str::<DsaCpSpec>(yaml)
+                .unwrap()
+                .resolve("w")
+        };
+        // Off ignores the other knobs, so a sweep can hold the off point.
+        assert_eq!(
+            spec("dsa_cp: off\ndsa_cp_threshold_append: 512").unwrap(),
+            None
+        );
+        assert_eq!(spec("{}").unwrap(), None);
+        assert!(spec("dsa_cp: cp8_waterfill").is_err());
+        assert!(serde_yaml::from_str::<DsaCpSpec>("dsa_cp: cp8_even").is_err());
+        let config = spec(
+            "dsa_cp: cp8_waterfill\ndsa_cp_threshold_append: 1024\n\
+             dsa_cp_small_max_iterations: 4\ndsa_cp_copy_reserve: 0.05\ndsa_cp_scope: layer",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            config,
+            crate::worker::admission::DsaCpConfig {
+                threshold_append: 1024,
+                small_max_iterations: 4,
+                copy_reserve_ppm: 50_000,
+                scope: crate::arch::DsaCpScope::Layer,
+            }
+        );
+        // The scope defaults to DSA only.
+        let dsa = spec("dsa_cp: cp8_waterfill\ndsa_cp_threshold_append: 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dsa.scope, crate::arch::DsaCpScope::Dsa);
+        assert!(serde_yaml::from_str::<DsaCpSpec>("dsa_cp_scope: ffn").is_err());
+        assert!(
+            spec("dsa_cp: cp8_waterfill\ndsa_cp_threshold_append: 1\ndsa_cp_copy_reserve: 1.0")
+                .is_err()
+        );
+    }
+
 }

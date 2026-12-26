@@ -4,7 +4,8 @@
 //! [`Glm53FlashQuant`]: crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::Glm53FlashQuant
 //!
 //! Each pipeline stage is one GPU running a contiguous range of the 45 decoder
-//! layers at TP1 / EP1: all 64 KDA heads, all 64 MLA heads, and all 288 routed
+//! layers at TP1 / EP1 (`pp_size` 1: the whole model on one GPU, its one stage
+//! both first and last): all 64 KDA heads, all 64 MLA heads, and all 288 routed
 //! experts are local, so a stage reduces nothing and builds no collective. The
 //! leaves are the TP = EP graph's (`glm53_flash_vllm_fp8_kda_dsa_moe.rs`), built
 //! from its recipe at `tp_size = 1` without the sublayer all-reduces and named
@@ -173,9 +174,10 @@ pub fn resolve_configs(cfgs: &Glm53FlashVllmFp8PpConfigs) -> Glm53FlashVllmFp8Pp
 }
 
 fn validate_pp_size(pp_size: u16, num_layers: u32) -> Result<(), BuildError> {
-    if pp_size < 2 || u32::from(pp_size) > num_layers {
+    // One stage is the whole model on one GPU: stage 0 is also the last.
+    if pp_size == 0 || u32::from(pp_size) > num_layers {
         return Err(fit_failed(format!(
-            "pp_size {pp_size} must be in 2..={num_layers}; one stage is not a pipeline"
+            "pp_size {pp_size} must be in 1..={num_layers}"
         )));
     }
     Ok(())
@@ -917,7 +919,7 @@ mod tests {
 
     #[test]
     fn stages_split_the_whole_view_without_collectives() {
-        for pp_size in [4_u16, 8, 11] {
+        for pp_size in [1_u16, 4, 8, 11] {
             let model = built(pp_size);
             let stages = model.stages();
             assert_eq!(model.gpus_per_replica(), pp_size);
@@ -1112,7 +1114,7 @@ mod tests {
     #[test]
     fn invalid_pipelines_fail_closed() {
         let model = model_cfg();
-        for pp_size in [0_u16, 1, 46] {
+        for pp_size in [0_u16, 46] {
             let error = build_configs(&model, &parallel(pp_size), &uniform()).unwrap_err();
             assert!(error.to_string().contains("pp_size"), "{error}");
         }

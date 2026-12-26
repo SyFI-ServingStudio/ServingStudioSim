@@ -6,6 +6,7 @@ use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::types::IterBatchPlan;
 
 mod attention_layer_execution;
+mod dsa_cp_split;
 mod ffn_task_execution;
 mod speculative_iter_execution;
 mod unified_iter_execution;

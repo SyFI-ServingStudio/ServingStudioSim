@@ -11,6 +11,31 @@
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::timing::{CostManifest, CostManifestDoc, LeafMetrics, SlotInput};
 
+/// The host tier of a KV cache split between GPU and host memory (SGLang
+/// HiSparse). Same "total over the attention ranks of one KV partition"
+/// convention as [`IterwiseUnifiedModel::kv_cache_layout`].
+///
+/// A request's GPU footprint is the layout's bytes at its context: the layout
+/// of an offloading arch leaves the offloaded part out and declares
+/// `device_bytes_per_request` as a per-request part. Its host footprint is
+/// `context * host_bytes_per_token`, and the host tier of one KV partition
+/// holds at most `host_bytes_per_partition`. Admission must fit both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvHostOffload {
+    /// Fixed GPU bytes one request holds whatever its context: the device
+    /// buffer the sparse attention reads from. The arch's layout carries it
+    /// as its [`crate::arch::hisparse::DEVICE_BUFFER_PART`] part.
+    pub device_bytes_per_request: u64,
+    /// Host bytes one context token occupies.
+    pub host_bytes_per_token: u64,
+    /// Host memory one KV partition may use.
+    pub host_bytes_per_partition: u64,
+    /// Under `hisparse_prefill: load_once`, the latent bytes per context
+    /// token a prefilling request holds on the GPU from admission until its
+    /// prefill ends, and its round reads from the host; 0 otherwise.
+    pub prefill_latent_bytes_per_token: u64,
+}
+
 /// One attention/FFN group view for an iter-wise batch. Local/unified and PD
 /// prefill/decode workers usually pass one group; HP/DP-attn variants may pass
 /// multiple groups.
@@ -227,6 +252,17 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
         false
     }
 
+    /// The host tier of a KV cache split between GPU and host memory
+    /// (SGLang HiSparse), or `None` (the default) for a GPU-resident cache.
+    ///
+    /// When `Some`, the per-token parts of [`Self::kv_cache_layout`] are only
+    /// the part of a token's cache that stays on the GPU for the request's
+    /// whole life, and the returned facts carry the rest: see
+    /// [`KvHostOffload`].
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        None
+    }
+
     /// GPUs one replica of this model spans. The model_arch is the source of truth
     /// for this: it resolved the parallel layout, so it knows the real extent — the
     /// EP span with TP/HP groups nested inside it, *not* a `tp×ep×hp` product. L5/L6
@@ -402,6 +438,68 @@ pub struct SpeculativeArchInput {
     pub draft_tokens: u32,
     pub groups: Vec<SpeculativeArchGroupInput>,
     pub tokens_per_source_rank: Vec<u32>,
+    /// Prefill chunks whose DSA layers run context-parallel this iteration
+    /// (empty: every chunk's DSA runs on its owner rank). Only a model whose
+    /// [`SpeculativeUnifiedModel::dsa_context_parallel`] is `Some` accepts any.
+    pub dsa_cp: Vec<DsaCpChunk>,
+}
+
+/// One prefill chunk whose DSA layers run context-parallel over the
+/// attention DP ranks. The chunk stays in its owner group's
+/// `prefill_chunk_pairs`; `scope` says what moves to `segments`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DsaCpChunk {
+    /// The attention DP rank (group) that owns the request.
+    pub owner: u16,
+    /// Index of the chunk in the owner group's `prefill_chunk_pairs`.
+    pub pair_index: u32,
+    /// Contiguous segments in rank order covering the chunk's append exactly;
+    /// each rank's DSA computes its segment's queries at the segment's own
+    /// prefix (the chunk's prefix plus the earlier segments).
+    pub segments: Vec<DsaCpSegment>,
+    /// Prefix KV tokens (every DSA layer) the owner broadcasts to the other
+    /// ranks ahead of this chunk; 0 when they already hold it.
+    pub broadcast_prefix_tokens: u32,
+    pub scope: DsaCpScope,
+}
+
+/// What of a [`DsaCpChunk`] runs on its segments' ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsaCpScope {
+    /// Only the DSA attention: KDA, rows (mHC, FFN), logits and MoE tokens
+    /// stay on the owner, which scatters the hidden rows to the segments and
+    /// gathers the attention output back in each DSA layer.
+    #[default]
+    Dsa,
+    /// Every sublayer: each segment's tokens are rows of its rank (mHC, FFN,
+    /// MoE dispatch), its KDA layers run the segment and exchange the
+    /// segments' states, and only the request's logits row stays with the
+    /// owner. Needs [`DsaCpFacts::layer_scope`].
+    Layer,
+}
+
+/// One rank's slice of a [`DsaCpChunk`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DsaCpSegment {
+    pub rank: u16,
+    /// Context before the segment's first query.
+    pub prefix: u32,
+    /// Queries (new tokens) the rank computes; positive.
+    pub tokens: u32,
+}
+
+/// What a DSA context-parallel model declares to the worker
+/// ([`SpeculativeUnifiedModel::dsa_context_parallel`]).
+#[derive(Clone, Debug)]
+pub struct DsaCpFacts {
+    /// The KV a non-owner rank keeps as a copy of a CP request's context:
+    /// the DSA parts only (MLA latent, indexer, kpool tail).
+    pub copy_layout: KvCacheLayout,
+    /// Attention DP ranks a CP chunk spans (all of them).
+    pub ranks: u16,
+    /// The model also prices [`DsaCpScope::Layer`] chunks.
+    pub layer_scope: bool,
 }
 
 /// Iter-wise query face for a speculative co-located worker.
@@ -467,6 +565,11 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
         self.kv_cache_layout()
     }
 
+    /// See [`IterwiseUnifiedModel::kv_host_offload`].
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        None
+    }
+
     /// Maximum context accepted by the model's timing kernels. A verify
     /// window that would pass it is clipped
     /// ([`SpeculativeDecodeInput::verify_query_len`]).
@@ -494,6 +597,28 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// reuses the verify rows and adds none.
     fn drafting_slots_per_request(&self) -> u32 {
         0
+    }
+
+    /// `Some` when the model compiled DSA context parallelism: it accepts
+    /// [`SpeculativeArchInput::dsa_cp`] chunks and prices their
+    /// communication. `None` (every other model) rejects them.
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        None
+    }
+
+    /// One attention DP rank's DSA attention time over every DSA layer, in
+    /// ms, for its own `prefill_chunk_pairs`, the context-parallel
+    /// `segments` it runs (always prefills, never short-append decodes) and
+    /// decode requests at `decode_kv_lens` (each presenting the verify
+    /// width), priced by the model's own DSA worklet. Only a model with
+    /// [`Self::dsa_context_parallel`] answers; a load-aware CP split reads it.
+    fn dsa_rank_time_ms(
+        &self,
+        _prefill_chunk_pairs: &[(u32, u32)],
+        _segments: &[(u32, u32)],
+        _decode_kv_lens: &[u32],
+    ) -> f64 {
+        unreachable!("dsa_rank_time_ms needs a DSA context-parallel model")
     }
 
     /// Whether the drafter's prefix lookup prunes the last matching block

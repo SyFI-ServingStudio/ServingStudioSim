@@ -28,6 +28,7 @@
 
 pub(crate) mod balanced_retention;
 pub(crate) mod handoff_bytes;
+pub(crate) mod host_tier;
 pub(crate) mod kv_accounting;
 pub(crate) mod kv_cache_report;
 pub(crate) mod prefix_cache;

@@ -7,6 +7,7 @@ use crate::worker::types::{DecodeWriteback, IterBatchPlan};
 
 mod chunked_prefill_admission;
 mod decode_completion;
+mod dsa_placement;
 mod external_decode;
 mod fresh_reads;
 mod fresh_request_slot_admission;
@@ -30,6 +31,7 @@ pub(crate) use decode_completion::speculative_accepted_length;
 pub use decode_completion::{
     DecodeCompletion, SingleTokenDecodeCompletion, SpeculativeDecodeCompletion,
 };
+pub use dsa_placement::DsaCpConfig;
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
 pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSplit};
