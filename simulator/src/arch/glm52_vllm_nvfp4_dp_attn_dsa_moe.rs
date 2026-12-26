@@ -47,6 +47,29 @@
 //! the padded rows; attention and the lm_head (on the sampled rows only) keep
 //! the real counts. With no capture sizes every step is eager, and an idle
 //! rank's compute is billed as zero (it hides under the busy ranks' `Max`).
+//!
+//! # Options
+//!
+//! - **`expert_exchange: mega_moe`** (a what-if: vLLM runs GLM mega MoE only
+//!   in MXFP8): DeepGEMM's `nvfp4_mega_moe` (vLLM's `MEGA_MOE_NVFP4` experts)
+//!   runs the dispatch, the routed experts, the combine and the checkpoint's
+//!   bf16 shared expert in one launch per rank, priced at the busiest rank's
+//!   entered rows, the group's routed tokens and the least-loaded rank's
+//!   entered rows. No shared expert runs outside it, on either stream; the
+//!   router and its top-k select stay rank-local, and the input staging
+//!   (`prepare_megamoe_nvfp4_inputs`) is priced as the NVFP4 input quant. An
+//!   engine loads one weight layout at startup, so it is a deployment choice,
+//!   never a per-shape best-of.
+//! - **`expert_exchange: fixed_pattern`**: the NVFP4 dispatch and bf16
+//!   combine on the fixed-pattern MNNVL exchange (`op::comm::fixed_exchange`,
+//!   `mnnvl_lamport` rows at the EP size) in place of vLLM's pynccl
+//!   all-gatherv / reduce-scatterv; same slots, the dispatch quant still its
+//!   own launch, the shared expert as vLLM runs it.
+//! - **`dsa_topk_decode`**: the DSA decode top-k as the fastest of the listed
+//!   `dsa_persistent_topk_decode` backends at each shape (`best_of_*`: the
+//!   GLM-5.3-Flash ladder's `[deep_select, vllm_cuda]`), on the indexer's
+//!   `uniform` logits template or (`*_measured`) on `uniform_measured` rows.
+//!   The default is vLLM's `persistent_topk` alone on the template.
 
 use std::sync::Arc;
 
@@ -60,15 +83,17 @@ use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
 use crate::arch::kv_layout::KvCacheLayout;
+use crate::op::comm::FixedExpertExchangeConfig;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelInput, MoeEpCollectiveKernelInput,
-    MoeEpQuantizedAllGatherKernel, MoeEpQuantizedAllGatherKernelConfig, MoeEpReduceScatterKernel,
-    MoeEpReduceScatterKernelConfig, Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelInput,
-    Nvfp4QuantKernel, Nvfp4QuantKernelInput, ResidualRmsNormKernel, ResidualRmsNormKernelInput,
-    SingleGemmKernel, SingleGemmKernelInput,
+    ElementwiseKernel, ElementwiseKernelInput, MegaMoeKernel, MegaMoeKernelConfig,
+    MegaMoeKernelInput, MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernel,
+    MoeEpQuantizedAllGatherKernelConfig, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig,
+    Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelInput, Nvfp4QuantKernel, Nvfp4QuantKernelInput,
+    ResidualRmsNormKernel, ResidualRmsNormKernelInput, SingleGemmKernel, SingleGemmKernelInput,
 };
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
@@ -94,6 +119,75 @@ const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 const MAX_RANK_BATCH_TOKENS: u32 = 8_192;
 const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
 const ROUTED_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_routed_sm100"];
+/// vLLM's DeepGEMM `nvfp4_mega_moe` (`expert_exchange: mega_moe`).
+const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
+
+/// How the routed tokens reach the experts and come back (`expert_exchange`,
+/// module doc). The same choices, under the same names, as the GLM-5.3-Flash
+/// DP arch's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertExchange {
+    /// vLLM's pynccl quantized all-gatherv and bf16 reduce-scatterv.
+    #[default]
+    MeasuredAllgather,
+    /// The fixed-pattern MNNVL exchange (`op::comm::fixed_exchange`).
+    FixedPattern,
+    /// DeepGEMM's `nvfp4_mega_moe`: dispatch, routed and shared experts and
+    /// combine in one launch per rank.
+    MegaMoe,
+}
+
+/// The `expert_exchange` choices the launcher schema advertises.
+pub const EXPERT_EXCHANGES: [&str; 3] = ["measured_allgather", "fixed_pattern", "mega_moe"];
+
+/// The DSA decode top-k choice (`dsa_topk_decode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsaTopkDecode {
+    /// vLLM's `persistent_topk`.
+    #[default]
+    VllmCuda,
+    /// The faster of DeepSelect and `persistent_topk` at each shape.
+    BestOfDeepSelect,
+    /// `persistent_topk` priced on `uniform_measured` logits (seeded draws
+    /// from a measured live-indexer score CDF) instead of the `uniform`
+    /// linspace template, whose run lengths fall off cliffs at some context
+    /// lengths for both kernels (B200 2026-12-01: 100k rows 3-4x slower,
+    /// 64k/128k fast).
+    VllmCudaMeasured,
+    /// The faster of DeepSelect and `persistent_topk`, both on
+    /// `uniform_measured` logits.
+    BestOfDeepSelectMeasured,
+}
+
+/// The `dsa_topk_decode` choices the launcher schema advertises.
+pub const DSA_TOPK_DECODES: [&str; 4] = [
+    "vllm_cuda",
+    "best_of_deep_select",
+    "vllm_cuda_measured",
+    "best_of_deep_select_measured",
+];
+
+impl DsaTopkDecode {
+    /// The `dsa_persistent_topk_decode` backends this choice prices from.
+    pub fn backends(self) -> Vec<&'static str> {
+        match self {
+            Self::VllmCuda | Self::VllmCudaMeasured => vec!["vllm_cuda"],
+            Self::BestOfDeepSelect | Self::BestOfDeepSelectMeasured => {
+                vec!["deep_select", "vllm_cuda"]
+            }
+        }
+    }
+
+    /// The top-k's `context_mode` override; `None` keeps the indexer's.
+    pub fn context_mode(self) -> Option<&'static str> {
+        match self {
+            Self::VllmCuda | Self::BestOfDeepSelect => None,
+            Self::VllmCudaMeasured | Self::BestOfDeepSelectMeasured => Some("uniform_measured"),
+        }
+    }
+}
 
 fn fit_failed(reason: impl Into<String>) -> BuildError {
     BuildError::FitFailed {
@@ -112,6 +206,11 @@ pub struct Glm52VllmNvfp4DpAttnParallel {
     /// vLLM's CUDA-graph capture sizes, ascending and deduplicated. Empty:
     /// every step runs eager.
     pub cudagraph_capture_sizes: Vec<u32>,
+    /// `MeasuredAllgather` (vLLM's layout), `FixedPattern` or `MegaMoe`
+    /// (module doc).
+    pub expert_exchange: ExpertExchange,
+    /// DSA decode top-k (module doc).
+    pub dsa_topk_decode: DsaTopkDecode,
 }
 
 /// The EP1 recipe every GPU's non-expert work builds from, plus the expert
@@ -128,6 +227,7 @@ pub struct Glm52VllmNvfp4DpAttnConfigs {
     pub routed_experts: Vec<Nvfp4MoeLocalWorkletConfig>,
     pub dispatch: MoeEpQuantizedAllGatherKernelConfig,
     pub combine: MoeEpReduceScatterKernelConfig,
+    pub mega_moe: Option<MegaMoeKernelConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +237,9 @@ pub struct Glm52VllmNvfp4DpAttnResolved {
     pub routed_experts: Vec<Nvfp4MoeLocalWorkletResolved>,
     pub dispatch: MoeEpQuantizedAllGatherKernelConfig,
     pub combine: MoeEpReduceScatterKernelConfig,
+    /// `Some` under `expert_exchange: mega_moe`, in place of `dispatch`, the
+    /// routed experts, `combine` and the shared expert.
+    pub mega_moe: Option<MegaMoeKernelConfig>,
 }
 
 /// `body_demand` is the whole body's routed demand, folded over `ep_size`
@@ -173,6 +276,16 @@ pub fn build_configs(
             "cudagraph_capture_sizes {sizes:?} must be positive, ascending and distinct"
         )));
     }
+    let mega = match parallel.expert_exchange {
+        ExpertExchange::MegaMoe if fp8 => {
+            return Err(fit_failed(
+                "the mega MoE exchange runs DeepGEMM's nvfp4_mega_moe: it needs the NVFP4 \
+                 checkpoint",
+            ))
+        }
+        ExpertExchange::MegaMoe => true,
+        ExpertExchange::MeasuredAllgather | ExpertExchange::FixedPattern => false,
+    };
     let mut local = ep_graph::build_configs(
         model,
         &Glm52VllmNvfp4DsaMoeParallel {
@@ -186,6 +299,16 @@ pub fn build_configs(
         fp8,
         Glm52MtpMode::Off,
     )?;
+    for attention in [
+        &mut local.dense_full_index_attention,
+        &mut local.initial_shared_attention,
+        &mut local.cycle_full_attention,
+        &mut local.cycle_shared_attention,
+    ] {
+        attention.index_decode_topk_backends = parallel.dsa_topk_decode.backends();
+        attention.index_decode_topk_context_mode =
+            parallel.dsa_topk_decode.context_mode().map(str::to_string);
+    }
     // The modular experts take routing already chosen, so the router runs
     // vLLM's bias top-k on each GPU's own tokens before dispatch.
     local.sparse_router.include_router_select = true;
@@ -206,6 +329,18 @@ pub fn build_configs(
     let max_total_tokens = MAX_RANK_BATCH_TOKENS
         .checked_mul(u32::from(parallel.ep_size))
         .ok_or_else(|| fit_failed("gathered token bound overflows u32"))?;
+    let fixed = (parallel.expert_exchange == ExpertExchange::FixedPattern)
+        .then(|| {
+            FixedExpertExchangeConfig::new(
+                &parallel.gpu_name,
+                u32::from(parallel.ep_size),
+                model.hidden_dim.get(),
+                model.router_top_k.into(),
+                max_total_tokens,
+            )
+        })
+        .transpose()
+        .map_err(fit_failed)?;
     let dispatch = MoeEpQuantizedAllGatherKernelConfig {
         backends: COLLECTIVE_BACKENDS.to_vec(),
         gpu_name: parallel.gpu_name.clone(),
@@ -227,12 +362,41 @@ pub fn build_configs(
         max_total_tokens,
         extra_total_tokens: Vec::new(),
     };
+    let mega_moe = mega.then(|| MegaMoeKernelConfig {
+        backends: MEGA_MOE_BACKENDS.to_vec(),
+        gpu_name: parallel.gpu_name.clone(),
+        ep_size: u32::from(parallel.ep_size),
+        hidden_size: model.hidden_dim.clone(),
+        intermediate_size: model.moe_intermediate_dim.clone(),
+        num_experts: model.num_experts.get(),
+        num_shared_experts: model.num_shared_experts,
+        top_k: model.router_top_k.into(),
+        // vLLM MEGA_MOE_NVFP4: per-token NVFP4 dispatch, NVFP4 routed
+        // weights, the checkpoint's bf16 shared expert (routed_experts_only)
+        // fused.
+        activation_dtype: DType::Nvfp4E2m1,
+        weight_dtype: DType::Nvfp4E2m1,
+        shared_dtype: DType::Bf16,
+        max_tokens_per_rank: MAX_RANK_BATCH_TOKENS,
+        // The body's demand folded at the group total, as the routed experts
+        // of the measured exchange see it; no redundant slots.
+        expert_demand: body_demand.clone(),
+        placement: SlotPlacement::Contiguous,
+        skew_demand: None,
+    });
+    // The fixed-pattern exchange keeps the measured exchange's slots and
+    // shapes on its own (`mnnvl_lamport`) rows.
+    let (dispatch, combine) = match fixed {
+        Some(fixed) => (fixed.dispatch, fixed.combine),
+        None => (dispatch, combine),
+    };
     Ok(Glm52VllmNvfp4DpAttnConfigs {
         parallel: parallel.clone(),
         local,
         routed_experts,
         dispatch,
         combine,
+        mega_moe,
     })
 }
 
@@ -247,20 +411,34 @@ pub fn resolve_configs(cfgs: &Glm52VllmNvfp4DpAttnConfigs) -> Glm52VllmNvfp4DpAt
             .collect(),
         dispatch: cfgs.dispatch.clone(),
         combine: cfgs.combine.clone(),
+        mega_moe: cfgs.mega_moe.clone(),
     }
 }
 
 /// One sparse decoder layer under DP attention and EP MoE.
 struct DpSparseLayer {
     name: String,
+    /// DP ranks, which are the EP ranks.
+    ranks: usize,
     attention: VllmGlm52DsaAttnLocalWorklet,
     router: Glm52MoeRouterLocalWorklet,
     shared_expert: Glm52SharedExpertLocalWorklet,
     input_quant: Op<Nvfp4QuantKernel>,
-    dispatch: Op<MoeEpQuantizedAllGatherKernel>,
-    /// One per EP rank, ordered by identity-free active-expert workload.
-    routed_experts: Vec<Op<Nvfp4FusedMoeKernel>>,
-    combine: Op<MoeEpReduceScatterKernel>,
+    experts: ExpertPath,
+}
+
+/// How the routed tokens reach the experts and come back.
+enum ExpertPath {
+    /// vLLM's quantized all-gather, the routed experts and the bf16
+    /// reduce-scatter, with the shared expert outside them.
+    Measured {
+        dispatch: Op<MoeEpQuantizedAllGatherKernel>,
+        /// One per EP rank, ordered by identity-free active-expert workload.
+        routed_experts: Vec<Op<Nvfp4FusedMoeKernel>>,
+        combine: Op<MoeEpReduceScatterKernel>,
+    },
+    /// DeepGEMM's mega MoE: one launch per rank, shared expert included.
+    Mega(Op<MegaMoeKernel>),
 }
 
 impl DpSparseLayer {
@@ -306,31 +484,76 @@ impl DpSparseLayer {
                 bridge,
             )?,
             input_quant,
-            dispatch: build_atomic(
-                format!("{name}.moe.dispatch_ep_all_gather"),
-                resolved.dispatch.clone(),
-                MoeEpQuantizedAllGatherKernel::build,
-                bridge,
-            )?,
-            routed_experts: experts.into_iter().map(|expert| expert.fused_moe).collect(),
-            combine: build_atomic(
-                format!("{name}.moe.combine_ep_reduce_scatter"),
-                resolved.combine.clone(),
-                MoeEpReduceScatterKernel::build,
-                bridge,
-            )?,
+            experts: match &resolved.mega_moe {
+                Some(mega) => ExpertPath::Mega(build_atomic(
+                    format!("{name}.moe.mega_moe"),
+                    mega.clone(),
+                    MegaMoeKernel::build,
+                    bridge,
+                )?),
+                None => ExpertPath::Measured {
+                    dispatch: build_atomic(
+                        format!("{name}.moe.dispatch_ep_all_gather"),
+                        resolved.dispatch.clone(),
+                        MoeEpQuantizedAllGatherKernel::build,
+                        bridge,
+                    )?,
+                    routed_experts: experts.into_iter().map(|expert| expert.fused_moe).collect(),
+                    combine: build_atomic(
+                        format!("{name}.moe.combine_ep_reduce_scatter"),
+                        resolved.combine.clone(),
+                        MoeEpReduceScatterKernel::build,
+                        bridge,
+                    )?,
+                },
+            },
+            ranks: resolved.routed_experts.len(),
             name,
         })
     }
 
     fn ranks(&self) -> usize {
-        self.routed_experts.len()
+        self.ranks
     }
 
     /// Leaves are numbered in the order they are declared here, and `eval`
     /// pushes them in the same order.
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let ranks = self.ranks();
+        if let ExpertPath::Mega(mega) = &self.experts {
+            let local = labeled_max(
+                format!(
+                    "{} rank-local segment [Max over DP ranks: attention -> router + select -> \
+                     NVFP4 mega MoE input staging]",
+                    self.name
+                ),
+                (0..ranks)
+                    .map(|_| {
+                        CostNode::Sum(vec![
+                            self.attention.compile(builder),
+                            self.router.compile(builder),
+                            self.input_quant.compile(builder),
+                        ])
+                    })
+                    .collect(),
+            );
+            return CostNode::Labeled {
+                label: format!(
+                    "{} [sparse layer; DP attention x{ranks}; EP={ranks} DeepGEMM nvfp4 mega MoE \
+                     (dispatch, routed + shared experts, combine; one launch per rank)]",
+                    self.name
+                ),
+                child: Box::new(CostNode::Sum(vec![local, mega.compile(builder)])),
+            };
+        }
+        let ExpertPath::Measured {
+            dispatch,
+            routed_experts,
+            combine,
+        } = &self.experts
+        else {
+            unreachable!("the mega MoE returned above");
+        };
         let local = labeled_max(
             format!(
                 "{} rank-local segment [Max over DP ranks: attention -> router + select -> \
@@ -357,18 +580,18 @@ impl DpSparseLayer {
                 .map(|_| self.shared_expert.compile(builder))
                 .collect(),
         );
-        let dispatch = self.dispatch.compile(builder);
+        let dispatch = dispatch.compile(builder);
         let routed = labeled_max(
             format!(
                 "{}.moe.routed_experts [Max over EP ranks; every gathered token]",
                 self.name
             ),
-            self.routed_experts
+            routed_experts
                 .iter()
                 .map(|expert| expert.compile(builder))
                 .collect(),
         );
-        let combine = self.combine.compile(builder);
+        let combine = combine.compile(builder);
         let exchange = CostNode::Labeled {
             label: format!(
                 "{}.moe exchange [quantized all-gather -> routed experts -> reduce-scatter, \
@@ -390,6 +613,46 @@ impl DpSparseLayer {
     }
 
     fn eval(&self, batch: &DpBatch, ev: &mut Evaluator) {
+        if let ExpertPath::Mega(mega) = &self.experts {
+            for (group, &rows) in batch.groups.iter().zip(&batch.rows) {
+                self.attention.eval(&group.attention_input, ev);
+                self.router.eval_with_post_attn_norm(
+                    &Glm52MoeRouterLocalWorkletInput { batch_tokens: rows },
+                    true,
+                    ev,
+                );
+                eval_atomic_or_zero(
+                    &self.input_quant,
+                    Nvfp4QuantKernelInput { num_tokens: rows },
+                    rows == 0,
+                    ev,
+                );
+            }
+            // Every rank enters with its collective rows (the common graph
+            // size when padded, an idle rank's one-token dummy batch eager)
+            // and routes only its real tokens.
+            let routed: Vec<u32> = batch
+                .groups
+                .iter()
+                .zip(&batch.collective_tokens)
+                .map(|(group, &entered)| group.batch_tokens.min(entered))
+                .collect();
+            eval_atomic_or_zero(
+                mega,
+                MegaMoeKernelInput::from_rank_rows(&batch.collective_tokens, &routed),
+                batch.gathered_tokens == 0,
+                ev,
+            );
+            return;
+        }
+        let ExpertPath::Measured {
+            dispatch,
+            routed_experts,
+            combine,
+        } = &self.experts
+        else {
+            unreachable!("the mega MoE returned above");
+        };
         for (group, &rows) in batch.groups.iter().zip(&batch.rows) {
             self.attention.eval(&group.attention_input, ev);
             // No all-reduce owns the post-attention residual RMSNorm at TP1.
@@ -419,14 +682,14 @@ impl DpSparseLayer {
         }
         let idle = batch.gathered_tokens == 0;
         eval_atomic_or_zero(
-            &self.dispatch,
+            dispatch,
             MoeEpCollectiveKernelInput {
                 per_rank_tokens: batch.collective_tokens.clone(),
             },
             idle,
             ev,
         );
-        for expert in &self.routed_experts {
+        for expert in routed_experts {
             eval_atomic_or_zero(
                 expert,
                 Nvfp4FusedMoeKernelInput {
@@ -437,7 +700,7 @@ impl DpSparseLayer {
             );
         }
         eval_atomic_or_zero(
-            &self.combine,
+            combine,
             MoeEpCollectiveKernelInput {
                 per_rank_tokens: batch.collective_tokens.clone(),
             },
@@ -911,6 +1174,8 @@ mod tests {
             max_model_len: 131_072,
             gpu_name: "NVIDIA B200".to_string(),
             cudagraph_capture_sizes: Vec::new(),
+            expert_exchange: ExpertExchange::MeasuredAllgather,
+            dsa_topk_decode: DsaTopkDecode::VllmCuda,
         }
     }
 
@@ -963,6 +1228,123 @@ mod tests {
             groups,
             back_pass: None,
         }
+    }
+
+    fn built_with(parallel: Glm52VllmNvfp4DpAttnParallel) -> Glm52VllmNvfp4DpAttnDsaMoeModel {
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let cfgs = build_configs(&model_cfg("glm52_nvfp4"), &parallel, &demand(), false).unwrap();
+        build("unified".to_string(), resolve_configs(&cfgs), &bridge).unwrap()
+    }
+
+    /// Catches the mega MoE leaving a shared expert, a collective or a
+    /// per-rank routed kernel beside it, or pricing it at the padded rows
+    /// as routed tokens.
+    #[test]
+    fn mega_moe_replaces_the_exchange_and_both_shared_expert_streams() {
+        let ep_size = 8;
+        let model = built_with(Glm52VllmNvfp4DpAttnParallel {
+            expert_exchange: ExpertExchange::MegaMoe,
+            ..parallel(ep_size)
+        });
+        let ep = usize::from(ep_size);
+        let sparse = |attention: usize| ep * (attention + ROUTER_SLOTS + INPUT_QUANT_SLOTS) + 1;
+        assert_eq!(
+            model.n_slots,
+            ep + ep * (ATTN_FULL_SLOTS + DENSE_FFN_SLOTS)
+                + sparse(ATTN_SHARED_SLOTS)
+                + sparse(ATTN_FULL_SLOTS)
+                + sparse(ATTN_SHARED_SLOTS)
+                + 2 * ep
+        );
+        let slots = model.cost_log_manifest().slots;
+        assert_eq!(
+            slots.iter().filter(|slot| slot.kind == "mega_moe").count(),
+            3
+        );
+        assert!(!slots.iter().any(|slot| slot.name.contains("shared_expert")
+            || slot.kind.starts_with("moe_ep_")
+            || slot.kind == "nvfp4_fused_moe"));
+        // Entered rows: the padded graph size; routed: the real tokens.
+        let sizes = vllm_capture_sizes(2_048);
+        let batch = normalize_input(
+            &input(vec![
+                group(&[], &[100; 5]),
+                group(&[], &[]),
+                group(&[], &[200]),
+                group(&[], &[]),
+            ]),
+            4,
+            131_072,
+            &sizes,
+        )
+        .unwrap();
+        let routed: Vec<u32> = batch
+            .groups
+            .iter()
+            .zip(&batch.collective_tokens)
+            .map(|(group, &entered)| group.batch_tokens.min(entered))
+            .collect();
+        let mega = MegaMoeKernelInput::from_rank_rows(&batch.collective_tokens, &routed);
+        assert_eq!(
+            (mega.num_tokens, mega.group_tokens, mega.min_tokens),
+            (8, 6, Some(8))
+        );
+    }
+
+    /// Catches the fixed-pattern exchange changing the graph rather than only
+    /// the collectives' rows, and the decode top-k choice not reaching every
+    /// indexer.
+    #[test]
+    fn exchange_and_topk_options_change_only_their_backends() {
+        let fixed = configs_with(Glm52VllmNvfp4DpAttnParallel {
+            expert_exchange: ExpertExchange::FixedPattern,
+            dsa_topk_decode: DsaTopkDecode::BestOfDeepSelect,
+            ..parallel(8)
+        });
+        assert_eq!(fixed.dispatch.backends, vec!["mnnvl_lamport"]);
+        assert_eq!(fixed.combine.backends, vec!["mnnvl_lamport"]);
+        assert_eq!(fixed.dispatch.hidden_size.get(), 6144);
+        for attention in [
+            &fixed.local.dense_full_index_attention,
+            &fixed.local.initial_shared_attention,
+            &fixed.local.cycle_full_attention,
+            &fixed.local.cycle_shared_attention,
+        ] {
+            assert_eq!(
+                attention.index_decode_topk_backends,
+                vec!["deep_select", "vllm_cuda"]
+            );
+        }
+        let model = built_with(Glm52VllmNvfp4DpAttnParallel {
+            expert_exchange: ExpertExchange::FixedPattern,
+            ..parallel(8)
+        });
+        assert_eq!(model.n_slots, expected_slot_count(8));
+        assert!(configs_with(parallel(8)).mega_moe.is_none());
+        let measured = configs_with(Glm52VllmNvfp4DpAttnParallel {
+            dsa_topk_decode: DsaTopkDecode::BestOfDeepSelectMeasured,
+            ..parallel(8)
+        });
+        assert_eq!(
+            measured
+                .local
+                .cycle_full_attention
+                .index_decode_topk_context_mode
+                .as_deref(),
+            Some("uniform_measured")
+        );
+        assert_eq!(
+            fixed
+                .local
+                .cycle_full_attention
+                .index_decode_topk_context_mode,
+            None
+        );
+    }
+
+    fn configs_with(parallel: Glm52VllmNvfp4DpAttnParallel) -> Glm52VllmNvfp4DpAttnConfigs {
+        build_configs(&model_cfg("glm52_nvfp4"), &parallel, &demand(), false).unwrap()
     }
 
     #[test]

@@ -1486,41 +1486,49 @@ pub fn glm52_vllm_nvfp4_dsa_moe(
 
 /// Build the B200 GLM-5.2/5.3 NVFP4 graph under data-parallel attention and
 /// expert-parallel MoE: `ep_size` GPUs, each its own attention rank at TP1,
-/// sharing the routed experts.
+/// sharing the routed experts. `sel` is
+/// [`IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe`].
 ///
 /// Routing is folded over `ep_size` ranks, so a popularity profile must have
 /// been captured at that `expert_parallel_size`.
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
-    model_spec: &ModelSpec,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmNvfp4DpAttnDsaMoeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
+    let IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
+        model: model_spec,
         ep_size,
+        nvl_num_gpu,
+        max_model_len,
+        routing,
+        routing_seed,
         expert_popularity_file,
         token_corpus_file,
+        cudagraph_capture_sizes,
+        expert_exchange,
+        dsa_topk_decode,
+    } = sel
+    else {
+        bail!("{sel:?} is not a GLM-5.2/5.3 NVFP4 DP-attention selector");
+    };
+    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model_cfg.num_experts.get(),
+        experts_per_token: model_cfg.router_top_k,
+        ep_size: *ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
         num_routed_layers: num_sparse_layers(&model_cfg),
     };
     let body_demand = source.demand(0..num_sparse_layers(&model_cfg) as usize, 1)?;
     let parallel = Glm52VllmNvfp4DpAttnParallel {
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        max_model_len: *max_model_len,
         gpu_name: gpu.to_string(),
         cudagraph_capture_sizes: {
             let mut sizes = cudagraph_capture_sizes.to_vec();
@@ -1528,6 +1536,8 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
             sizes.dedup();
             sizes
         },
+        expert_exchange: *expert_exchange,
+        dsa_topk_decode: *dsa_topk_decode,
     };
     let configs = glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(
         &model_cfg,
@@ -3018,30 +3028,9 @@ pub fn build_iter_model(
             name,
             bridge,
         )?),
-        IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
-            model,
-            ep_size,
-            nvl_num_gpu,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-        } => Box::new(glm52_vllm_nvfp4_dp_attn_dsa_moe(
-            model,
-            *ep_size,
-            *nvl_num_gpu,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
+        sel @ IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
+            Box::new(glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?)
+        }
         IterArchSel::Glm52VllmNvfp4PpDsaMoe {
             model,
             pp_size,

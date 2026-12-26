@@ -380,6 +380,10 @@ const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"
 
 const EXPERT_EXCHANGES: [&str; 2] =
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::EXPERT_EXCHANGES;
+const GLM52_DP_EXPERT_EXCHANGES: [&str; 3] =
+    crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::EXPERT_EXCHANGES;
+const GLM52_DSA_TOPK_DECODES: [&str; 4] =
+    crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DSA_TOPK_DECODES;
 const MOE_SHARED_OVERLAPS: [&str; 2] =
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MOE_SHARED_OVERLAPS;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
@@ -1121,6 +1125,21 @@ pub enum IterArchSel {
         /// Empty: every step runs eager, unpadded.
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
+        /// `measured_allgather` (vLLM's pynccl quantized all-gather +
+        /// reduce-scatter), `fixed_pattern` (the fixed-pattern MNNVL
+        /// all-gather + reduce-scatter in its place) or `mega_moe` (DeepGEMM
+        /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
+        /// one kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
+        #[serde(default)]
+        #[param(string, default = "measured_allgather", choices = GLM52_DP_EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::ExpertExchange,
+        /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
+        /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
+        /// at each shape), or either priced on `uniform_measured` logits
+        /// (`*_measured`).
+        #[serde(default)]
+        #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
+        dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
     },
     /// [`Self::Glm52VllmNvfp4DsaMoe`]'s kernels under pure pipeline
     /// parallelism. Each of `pp_size` stages is one GPU running a contiguous
