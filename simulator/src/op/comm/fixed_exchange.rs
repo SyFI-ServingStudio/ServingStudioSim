@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use crate::op::Op;
 use crate::timing::bridge::DType;
+use crate::timing::kernels::moe_ep_all_gather::MAX_RANK_TOKENS;
 use crate::timing::kernels::{
     MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernel, MoeEpQuantizedAllGatherKernelConfig,
     MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig, RowAllGatherKernel,
@@ -228,9 +229,39 @@ impl GroupGatherScatter {
         let input = MoeEpCollectiveKernelInput {
             per_rank_tokens: member_rows.to_vec(),
         };
-        self.gather.eval(&input, ev);
-        self.scatter.eval(&input, ev);
+        ev.push(mnnvl_launches(&self.gather, member_rows), || {
+            input.clone().into()
+        });
+        ev.push(mnnvl_launches(&self.scatter, member_rows), || input.into());
     }
+}
+
+/// A fixed-pattern MNNVL collective at `member_rows`. A member past the
+/// collective grid's largest per-rank batch ([`MAX_RANK_TOKENS`]) splits the
+/// call into `k` launches of `ceil(rows / k)` rows per member, billed `k`
+/// times. The one-shot kernels size their landing rows per launch, so this is
+/// how they run such a call; reading the grid edge instead holds the last
+/// measured value, since an owner-only call past it has no measured corner on
+/// the total axis either.
+fn mnnvl_launches<K>(op: &Op<K>, member_rows: &[u32]) -> LeafMetrics
+where
+    K: Probe<Input = MoeEpCollectiveKernelInput>,
+{
+    let largest = member_rows.iter().copied().max().unwrap_or(0);
+    let launches = largest.div_ceil(MAX_RANK_TOKENS).max(1);
+    if launches == 1 {
+        return op.kernel.eval(&MoeEpCollectiveKernelInput {
+            per_rank_tokens: member_rows.to_vec(),
+        });
+    }
+    let mut metrics = op.kernel.eval(&MoeEpCollectiveKernelInput {
+        per_rank_tokens: member_rows
+            .iter()
+            .map(|&rows| rows.div_ceil(launches))
+            .collect(),
+    });
+    metrics.scale(launches as f32);
+    metrics
 }
 
 fn atomic<K, C, F>(
@@ -268,6 +299,8 @@ where
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    use crate::timing::cache::interp::CoverageFlags;
 
     use super::*;
 
@@ -398,5 +431,69 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A collective whose time is 0.001 ms per row summed over the members and
+    /// that records every input it is asked for.
+    struct RowCost {
+        seen: std::sync::Mutex<Vec<Vec<u32>>>,
+    }
+
+    impl Probe for RowCost {
+        type Input = MoeEpCollectiveKernelInput;
+        fn eval(&self, input: &MoeEpCollectiveKernelInput) -> LeafMetrics {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(input.per_rank_tokens.clone());
+            leaf(input.per_rank_tokens.iter().sum::<u32>() as f32 * 0.001)
+        }
+        fn kind(&self) -> &'static str {
+            "row_all_gather"
+        }
+        fn describe_config(&self) -> Value {
+            json!({})
+        }
+    }
+
+    fn leaf(time_ms: f32) -> LeafMetrics {
+        LeafMetrics {
+            m: crate::timing::Metrics4 {
+                time_ms,
+                flops: 0.0,
+                bytes: 0.0,
+                energy_j: 0.0,
+            },
+            coverage: CoverageFlags::EMPTY,
+            backend_index: 0,
+        }
+    }
+
+    fn row_cost() -> Op<RowCost> {
+        Op::new(
+            "l0.attn_tp_input_all_gather".into(),
+            Arc::new(RowCost {
+                seen: std::sync::Mutex::new(Vec::new()),
+            }),
+        )
+    }
+
+    /// Within the measured per-rank rows the call is read once as is.
+    #[test]
+    fn mnnvl_leg_within_the_measured_rows_is_one_launch() {
+        let op = row_cost();
+        let metrics = mnnvl_launches(&op, &[8192, 0]);
+        assert_eq!(*op.kernel.seen.lock().unwrap(), [vec![8192, 0]]);
+        assert!((metrics.m.time_ms - 8.192).abs() < 1e-4);
+    }
+
+    /// A member past the measured rows is split into launches of at most 8192
+    /// rows per member (ceil), each billed: 20000 rows -> 3 x 6667.
+    #[test]
+    fn mnnvl_leg_past_the_measured_rows_is_several_launches() {
+        let op = row_cost();
+        let metrics = mnnvl_launches(&op, &[20000, 100, 0]);
+        assert_eq!(*op.kernel.seen.lock().unwrap(), [vec![6667, 34, 0]]);
+        assert!((metrics.m.time_ms - 3.0 * 6.701).abs() < 1e-3);
     }
 }
