@@ -564,6 +564,9 @@ impl<S: KernelSpec> Kernel<S> {
                 &samples,
             )?;
             outlier_warnings.extend(warnings);
+            if refined.is_some() && skipped.iter().any(|&drop| drop) {
+                cache.fill_gaps(S::KIND, cache_kind, sweep_grid, &samples)?;
+            }
             if limited {
                 outlier_warnings.extend(cache.limit_reach(
                     S::KIND,

@@ -398,4 +398,67 @@ mod tests {
         assert!(short[1] > 1.0 && short[1] < 1.001);
         assert_eq!(ratio(vec![0, 0, 7, 0]), [7.0, 4.0]);
     }
+
+    /// Regression: 3 rows over 4 ranks as [1, 1, 0, 1] sat between the 1- and
+    /// 4-row lines at max/mean 1.33, where neither has a 1.25 or 1.5 split, and
+    /// the run aborted without a price. Every split of 1 to 32 rows has one, and
+    /// filling the gaps moves no input the measured cells already answer.
+    #[test]
+    fn every_split_of_a_few_rows_has_a_price() {
+        use crate::timing::bridge::KernelMetrics;
+        use crate::timing::cache::interp::CoverageFlags;
+        use crate::timing::cache::BackendCache;
+        for ranks in [2u32, 4, 8] {
+            let refined = split_grid("mnnvl_lamport", ranks, &[]).unwrap();
+            let samples: Vec<KernelMetrics> = refined
+                .specs
+                .iter()
+                .map(|spec| {
+                    let Some(spec) = spec else {
+                        return KernelMetrics::non_finite();
+                    };
+                    let rows: Vec<u64> =
+                        serde_json::from_value(spec.fields()["per_rank_tokens"].clone()).unwrap();
+                    let (total, largest) = (rows.iter().sum::<u64>(), *rows.iter().max().unwrap());
+                    KernelMetrics {
+                        time_ms: 5.0 + 0.01 * total as f64 + 0.1 * largest as f64,
+                        energy_j: 1.0,
+                        ..KernelMetrics::non_finite()
+                    }
+                })
+                .collect();
+            let fit = || {
+                BackendCache::fit("row_all_gather", "test", refined.cache_kind, &refined.grid, &samples)
+                    .unwrap()
+                    .0
+            };
+            let (measured, mut filled) = (fit(), fit());
+            filled
+                .fill_gaps("row_all_gather", refined.cache_kind, &refined.grid, &samples)
+                .unwrap();
+            let mut gaps = Vec::new();
+            for total in 1..=32u32 {
+                for largest in total.div_ceil(ranks)..=total {
+                    let ragged_max = if largest * ranks == total { 0 } else { largest };
+                    let shipped = Coords::new([f64::from(total), f64::from(ragged_max)]);
+                    let coords = split_ratio_coords(ranks, &shipped);
+                    let (before, after) = (measured.eval(&coords), filled.eval(&coords));
+                    assert!(
+                        !after.coverage.contains(CoverageFlags::NO_COVERAGE)
+                            && (5.0..12.0).contains(&after.m.time_ms),
+                        "{total} rows, largest {largest} of {ranks} ranks: {} ms",
+                        after.m.time_ms
+                    );
+                    if before.coverage.contains(CoverageFlags::NO_COVERAGE) {
+                        assert!(after.coverage.contains(CoverageFlags::EXTRAPOLATED));
+                        gaps.push((total, largest));
+                    } else {
+                        assert_eq!(before.m.time_ms.to_bits(), after.m.time_ms.to_bits());
+                        assert_eq!(before.coverage, after.coverage);
+                    }
+                }
+            }
+            assert_eq!(gaps, if ranks == 4 { vec![(3, 1)] } else { vec![] });
+        }
+    }
 }
