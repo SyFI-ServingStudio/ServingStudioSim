@@ -41,6 +41,7 @@ use crate::worker::kv::{LoadingQueue, TieredPrefixKv};
 use crate::worker::shared::advance_scope::PartitionId;
 
 use super::policy::{QueueAccess, Queued};
+use super::prefill_rank::Rank;
 use super::read_wait::{ReadWait, ReadWaitPolicy};
 use super::{AdmissionCandidate, Deadline, PendingOrderPolicy};
 
@@ -70,10 +71,79 @@ struct Landed {
     restored: bool,
 }
 
+/// The fresh-request queue an admission pass draws from: a partition's own
+/// `Deadline` policy ([`PolicyQueue`]), or, under late binding, the requests a
+/// formation offered the partition out of the shared queue
+/// (`late_binding::RankOffers`).
+pub(super) trait FreshQueue {
+    /// Whether the queue has a force-schedule bound.
+    fn has_bound(&self) -> bool;
+    /// The next candidate `access` offers; `held` re-ranks a policy's head.
+    fn peek_fresh(
+        &mut self,
+        access: QueueAccess,
+        held: &mut dyn FnMut(AdmissionCandidate) -> u32,
+    ) -> Option<(AdmissionCandidate, Queued)>;
+    /// Take the candidate [`Self::peek_fresh`] offered out of `from`.
+    fn take_fresh(&mut self, from: Queued) -> AdmissionCandidate;
+    /// Put a candidate taken this pass back at the front of `from`.
+    fn return_fresh(&mut self, candidate: AdmissionCandidate, from: Queued);
+    /// Put back what a hits-only pass went past.
+    fn restore_set_aside(&mut self);
+    /// Ranked mode: the head's rank.
+    fn head_rank(&self) -> Option<Rank>;
+}
+
+/// A partition's own pending policy as a [`FreshQueue`].
+pub(super) struct PolicyQueue<'a, P: PendingOrderPolicy> {
+    policy: &'a mut Deadline<P>,
+    context: &'a mut P::Context,
+}
+
+impl<'a, P: PendingOrderPolicy> PolicyQueue<'a, P> {
+    pub(super) fn new(policy: &'a mut Deadline<P>, context: &'a mut P::Context) -> Self {
+        Self { policy, context }
+    }
+}
+
+impl<P: PendingOrderPolicy> FreshQueue for PolicyQueue<'_, P> {
+    fn has_bound(&self) -> bool {
+        self.policy.has_bound()
+    }
+
+    fn peek_fresh(
+        &mut self,
+        access: QueueAccess,
+        held: &mut dyn FnMut(AdmissionCandidate) -> u32,
+    ) -> Option<(AdmissionCandidate, Queued)> {
+        self.policy.peek_head(access, self.context, held)
+    }
+
+    fn take_fresh(&mut self, from: Queued) -> AdmissionCandidate {
+        self.policy.take_head(from, self.context)
+    }
+
+    fn return_fresh(&mut self, candidate: AdmissionCandidate, from: Queued) {
+        self.policy.return_head(candidate, from, self.context);
+    }
+
+    fn restore_set_aside(&mut self) {
+        self.policy.restore_set_aside(self.context);
+    }
+
+    fn head_rank(&self) -> Option<Rank> {
+        self.policy.head_rank()
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct FreshReads {
     /// Fresh requests out of their queue while their host-tier read runs.
     reading: IdMap<RequestId, (PartitionId, AdmissionCandidate)>,
+    /// Late binding: the prefill tokens each reading request computes once
+    /// admitted (its prompt past the read's hit), frozen when its read
+    /// started from the shared queue.
+    compute_tokens: IdMap<RequestId, u32>,
     /// Per partition: requests whose read has landed, in landing order,
     /// offered before every queue.
     landed: Vec<VecDeque<Landed>>,
@@ -85,6 +155,7 @@ impl FreshReads {
     pub(super) fn new(partitions: usize) -> Self {
         Self {
             reading: IdMap::default(),
+            compute_tokens: IdMap::default(),
             landed: (0..partitions).map(|_| VecDeque::new()).collect(),
             read_wait: None,
         }
@@ -109,16 +180,67 @@ impl FreshReads {
         self.reading.len() + self.landed.iter().map(VecDeque::len).sum::<usize>()
     }
 
+    /// The read-wait bound, if any.
+    pub(super) fn read_wait(&self) -> Option<ReadWait> {
+        self.read_wait
+    }
+
+    /// Late binding: `candidate`'s read started on `partition` from the
+    /// shared queue; it computes `compute_tokens` once admitted there.
+    pub(super) fn start_reading(
+        &mut self,
+        partition: PartitionId,
+        candidate: AdmissionCandidate,
+        compute_tokens: u32,
+    ) {
+        self.reading
+            .insert(candidate.request_id, (partition, candidate));
+        self.compute_tokens
+            .insert(candidate.request_id, compute_tokens);
+    }
+
+    /// Late binding: the prefill tokens of the reads running to each of
+    /// `partitions` partitions.
+    pub(super) fn reading_compute_tokens(&self, partitions: usize) -> Vec<u64> {
+        let mut tokens = vec![0; partitions];
+        for (request, &(partition, _)) in &self.reading {
+            tokens[usize::from(partition)] +=
+                u64::from(self.compute_tokens.get(request).copied().unwrap_or(0));
+        }
+        tokens
+    }
+
+    /// Late binding: every landed read, out of the landed queues, with its
+    /// partition and the prefill tokens it computes once admitted; it rejoins
+    /// the shared queue at its place in the order.
+    pub(super) fn drain_landed(&mut self) -> Vec<(PartitionId, AdmissionCandidate, u32)> {
+        let mut drained = Vec::new();
+        for (partition, landed) in self.landed.iter_mut().enumerate() {
+            for Landed {
+                candidate,
+                restored,
+            } in landed.drain(..)
+            {
+                debug_assert!(!restored, "late binding restores at admission");
+                let compute = self
+                    .compute_tokens
+                    .remove(&candidate.request_id)
+                    .unwrap_or(0);
+                drained.push((partition as PartitionId, candidate, compute));
+            }
+        }
+        drained
+    }
+
     /// The next fresh candidate of `partition`: a landed read, then what
     /// `queues` offers of the overdue requests and the pending order, whose
     /// head is re-ranked by what HBM or a tier now holds. Landed reads come
     /// only with the pending order, or once an overdue-only pass is
     /// `unblocking` ([`Self::unblock_with_landed`]).
-    pub(super) fn peek<P: PendingOrderPolicy, K: TieredPrefixKv>(
+    pub(super) fn peek<Q: FreshQueue, K: TieredPrefixKv>(
         &self,
         partition: PartitionId,
-        policy: &mut Deadline<P>,
-        policy_context: &mut P::Context,
+        queue: &mut Q,
         kv_store: &K,
         queues: QueueAccess,
         unblocking: bool,
@@ -128,8 +250,8 @@ impl FreshReads {
                 return Some((FreshSource::Landed, landed.candidate));
             }
         }
-        policy
-            .peek_head(queues, policy_context, &mut |candidate| {
+        queue
+            .peek_fresh(queues, &mut |candidate| {
                 kv_store.reusable_prefix_tokens(
                     partition,
                     candidate.fresh_prompt_tokens,
@@ -159,11 +281,10 @@ impl FreshReads {
     }
 
     /// Take the candidate [`Self::peek`] returned out of its source.
-    pub(super) fn take<P: PendingOrderPolicy>(
+    pub(super) fn take<Q: FreshQueue>(
         &mut self,
         partition: PartitionId,
-        policy: &mut Deadline<P>,
-        policy_context: &mut P::Context,
+        queue: &mut Q,
         source: FreshSource,
         candidate: AdmissionCandidate,
     ) {
@@ -173,7 +294,7 @@ impl FreshReads {
                 debug_assert_eq!(landed.map(|landed| landed.candidate), Some(candidate));
             }
             FreshSource::Queued(queued) => {
-                let taken = policy.take_head(queued, policy_context);
+                let taken = queue.take_fresh(queued);
                 debug_assert_eq!(taken, candidate);
             }
         }
@@ -187,13 +308,12 @@ impl FreshReads {
     /// tracking when its read took it out of the queue, so back in the pending
     /// order nothing would make it overdue and a shortest-first order could
     /// pass it over for good (each pass re-reading it).
-    pub(super) fn return_passed_over<P: PendingOrderPolicy>(
-        policy: &mut Deadline<P>,
-        policy_context: &mut P::Context,
+    pub(super) fn return_passed_over<Q: FreshQueue>(
+        queue: &mut Q,
         passed_over: Vec<(FreshSource, AdmissionCandidate)>,
     ) {
-        policy.restore_set_aside(policy_context);
-        let landed_to = if policy.has_bound() {
+        queue.restore_set_aside();
+        let landed_to = if queue.has_bound() {
             Queued::Overdue { hit: false }
         } else {
             Queued::Pending
@@ -203,7 +323,7 @@ impl FreshReads {
                 FreshSource::Landed => landed_to,
                 FreshSource::Queued(queued) => queued,
             };
-            policy.return_head(candidate, queued, policy_context);
+            queue.return_fresh(candidate, queued);
         }
     }
 
@@ -272,7 +392,7 @@ impl FreshReads {
             self.reading
                 .insert(candidate.request_id, (partition, candidate));
         }
-        Self::return_passed_over(policy, policy_context, kept);
+        Self::return_passed_over(&mut PolicyQueue::new(policy, policy_context), kept);
     }
 
     /// The rest of a loading pass whose HBM queue has stopped: only a read
@@ -354,11 +474,10 @@ impl FreshReads {
     /// whose partition's tiers hold more than HBM starts its read or is
     /// passed over (`passed_over` takes it), or stops admission.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn at_head<P: PendingOrderPolicy, K: TieredPrefixKv>(
+    pub(super) fn at_head<Q: FreshQueue, K: TieredPrefixKv>(
         &mut self,
         partition: PartitionId,
-        policy: &mut Deadline<P>,
-        policy_context: &mut P::Context,
+        queue: &mut Q,
         kv_store: &mut K,
         source: FreshSource,
         candidate: AdmissionCandidate,
@@ -385,7 +504,7 @@ impl FreshReads {
         };
         if kv_store.stages_tier_reads() {
             // Not landed: a loading pass starts its read.
-            self.take(partition, policy, policy_context, source, candidate);
+            self.take(partition, queue, source, candidate);
             passed_over.push((source, candidate));
             return AtHead::Moved;
         }
@@ -395,7 +514,7 @@ impl FreshReads {
         {
             match read_wait.policy {
                 ReadWaitPolicy::PassOver => {
-                    self.take(partition, policy, policy_context, source, candidate);
+                    self.take(partition, queue, source, candidate);
                     passed_over.push((source, candidate));
                     return AtHead::Moved;
                 }
@@ -410,7 +529,7 @@ impl FreshReads {
                 // re-read does not fit: back to its queue
                 // (`return_passed_over`), so the landed reads behind it, which
                 // may hold the KV it needs, can go.
-                self.take(partition, policy, policy_context, source, candidate);
+                self.take(partition, queue, source, candidate);
                 passed_over.push((source, candidate));
                 return AtHead::Moved;
             }
@@ -423,7 +542,7 @@ impl FreshReads {
             read,
             now,
         );
-        self.take(partition, policy, policy_context, source, candidate);
+        self.take(partition, queue, source, candidate);
         self.reading
             .insert(candidate.request_id, (partition, candidate));
         AtHead::Moved
@@ -632,8 +751,7 @@ mod tests {
             };
             deadline.push_arrived(short, Time::from_ms(10.0), &mut ());
             FreshReads::return_passed_over(
-                &mut deadline,
-                &mut (),
+                &mut PolicyQueue::new(&mut deadline, &mut ()),
                 vec![(FreshSource::Landed, long)],
             );
             let head = deadline.peek().map(|candidate| candidate.request_id);
@@ -682,7 +800,13 @@ mod tests {
         });
         let mut peek = |reads: &FreshReads, queues, unblocking| {
             reads
-                .peek(0, &mut deadline, &mut (), &kv_store, queues, unblocking)
+                .peek(
+                    0,
+                    &mut PolicyQueue::new(&mut deadline, &mut ()),
+                    &kv_store,
+                    queues,
+                    unblocking,
+                )
                 .map(|(source, candidate)| (source, candidate.request_id))
         };
         assert!(matches!(
@@ -754,8 +878,7 @@ mod tests {
             let (source, head) = reads
                 .peek(
                     0,
-                    &mut deadline,
-                    &mut (),
+                    &mut PolicyQueue::new(&mut deadline, &mut ()),
                     &kv_store,
                     QueueAccess::All,
                     false,
@@ -764,8 +887,7 @@ mod tests {
             assert_eq!(head, request);
             let at = reads.at_head(
                 0,
-                &mut deadline,
-                &mut (),
+                &mut PolicyQueue::new(&mut deadline, &mut ()),
                 &mut kv_store,
                 source,
                 head,
@@ -781,8 +903,7 @@ mod tests {
         assert_eq!(
             reads.at_head(
                 0,
-                &mut deadline,
-                &mut (),
+                &mut PolicyQueue::new(&mut deadline, &mut ()),
                 &mut kv_store,
                 FreshSource::Landed,
                 first,
@@ -798,8 +919,7 @@ mod tests {
         assert_eq!(
             reads.at_head(
                 0,
-                &mut deadline,
-                &mut (),
+                &mut PolicyQueue::new(&mut deadline, &mut ()),
                 &mut kv_store,
                 FreshSource::Landed,
                 first,
@@ -812,8 +932,7 @@ mod tests {
         let next = reads
             .peek(
                 0,
-                &mut deadline,
-                &mut (),
+                &mut PolicyQueue::new(&mut deadline, &mut ()),
                 &kv_store,
                 QueueAccess::All,
                 false,

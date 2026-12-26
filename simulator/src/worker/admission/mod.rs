@@ -10,6 +10,7 @@ mod decode_completion;
 mod external_decode;
 mod fresh_reads;
 mod fresh_request_slot_admission;
+mod late_binding;
 mod local_prefill_decode_admission;
 mod microbatch_budget;
 mod pd_handoff;

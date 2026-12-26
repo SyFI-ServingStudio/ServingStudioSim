@@ -10,6 +10,7 @@ use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{
     ChunkEndAlignment, LoadBalance, PendingOrder, PipelinedChunkedPrefillAdmission,
 };
+use crate::worker::config::DpPlacement;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
@@ -27,7 +28,9 @@ use super::PipelineHead;
 /// `gpus_per_replica` GPUs in `num_attn_dp_groups` attention-DP ranks; the head
 /// keeps one KV partition (queue, budget) per rank, each spread over the rank's
 /// `num_attn_shards` GPUs, and places requests by `dp_placement`, sessions
-/// sticky to their rank under host tiers or an external decode. KV capacity comes from
+/// sticky to their rank under host tiers or an external decode; under late
+/// binding (`dp_placement: late-binding`) one shared queue serves every rank
+/// and the ranks share their host tiers' space. KV capacity comes from
 /// `kv_cache_layout`, not the stage model: every stage holds the same
 /// requests, so the stage with the most KV per token bounds the pipeline. With
 /// prefix caching on and a resumable recurrent state in the layout (vLLM's
@@ -114,19 +117,34 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
             .as_ref()
             .map_or(RetainedScale::ONE, |balanced| balanced.scale()),
     );
-    let kv_store = with_host_tiers(
+    let mut kv_store = with_host_tiers(
         kv_store,
         layout.tier_bytes.per_gpu(attn_shards),
         &config,
         essentials.tiers_reports,
     );
+    // Late binding chooses no rank at arrival: the per-rank queues stay empty
+    // and one shared queue in the pending order serves every rank. A context
+    // then belongs to the stage, so its ranks share their host tiers' space.
+    let late_binding = partitions > 1 && config.dp_placement == DpPlacement::LateBinding;
+    if late_binding {
+        kv_store.share_tier_space();
+    }
+    let balance = match late_binding {
+        true => LoadBalance::Single,
+        false => LoadBalance::for_dp(partitions, config.dp_placement),
+    };
     let admission = PipelinedChunkedPrefillAdmission::new(
         (0..partitions)
             .map(|_| (PendingOrder::new(config.pending_order), ()))
             .collect(),
         max_batch_tokens,
-        LoadBalance::for_dp(partitions, config.dp_placement),
+        balance,
     );
+    let admission = match late_binding {
+        true => admission.with_late_binding(PendingOrder::new(config.pending_order), ()),
+        false => admission,
+    };
     let mut admission = match chunk_end_quantum {
         Some(quantum) => admission.with_chunk_end_alignment(ChunkEndAlignment::on_blocks(quantum)),
         None => admission,
@@ -149,7 +167,10 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     if config.external_decode {
         admission = admission.with_external_decode();
     }
-    if config.sticky_sessions() {
+    if late_binding && config.dp_even_rank_split {
+        admission = admission.with_even_rank_split();
+    }
+    if config.sticky_sessions() && !late_binding {
         admission = admission.with_sticky_sessions();
     }
     if let Some(release) = config.pd_handoff {

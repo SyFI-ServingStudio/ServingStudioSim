@@ -56,7 +56,7 @@ use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
 use super::external_decode::ExternalDecode;
-use super::fresh_reads::{AtHead, FreshReads, FreshSource};
+use super::fresh_reads::{AtHead, FreshReads, FreshSource, PolicyQueue};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
 use super::placement::affine_partition;
 use super::policy::{ForceSchedule, Queued};
@@ -871,20 +871,16 @@ where
         let mut unblocking = false;
         while step.admits && remaining_budget > drafting_slots {
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
-            let Some((source, candidate)) = self.reads.peek(
-                partition,
-                policy,
-                policy_context,
-                kv_store,
-                gate.queues,
-                unblocking,
-            ) else {
+            let queue = &mut PolicyQueue::new(policy, policy_context);
+            let Some((source, candidate)) =
+                self.reads
+                    .peek(partition, queue, kv_store, gate.queues, unblocking)
+            else {
                 break;
             };
             match self.reads.at_head(
                 partition,
-                policy,
-                policy_context,
+                queue,
                 kv_store,
                 source,
                 candidate,
@@ -972,8 +968,12 @@ where
             if !fits {
                 break;
             }
-            self.reads
-                .take(partition, policy, policy_context, source, candidate);
+            self.reads.take(
+                partition,
+                &mut PolicyQueue::new(policy, policy_context),
+                source,
+                candidate,
+            );
             self.admission_order
                 .insert(candidate.request_id, self.next_admission);
             self.next_admission += 1;
@@ -1016,7 +1016,7 @@ where
             }
         }
         let (policy, policy_context) = &mut self.partition_policies[partition_index];
-        FreshReads::return_passed_over(policy, policy_context, passed_over);
+        FreshReads::return_passed_over(&mut PolicyQueue::new(policy, policy_context), passed_over);
         Admitted {
             taken: budget - remaining_budget,
             finished,

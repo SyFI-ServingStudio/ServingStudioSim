@@ -222,7 +222,13 @@ PD write-back landing keeps the session's shorter tier copies, so a victim
 tier writes only what its copy lacks). With `external_decode` the store's
 `release_handing_back` / `hand_back_context` split a request's release from its
 decode's hand-back, which extends the prompt's HBM context and writes the
-round through. Tier entry changes are `prefix_cache_event` rows with `tier` set; the tiers'
+round through. Under late binding a stage's ranks share their tiers' space
+(`StageTierSpace`, owned by the store above the partitions' chains): one LRU
+clock per tier across the ranks, and what a rank's last tier evicts moves to
+the sibling with the most room, the stage's older entries leaving first; a
+session's context moves between partitions at no cost
+(`SessionMigrationKv`, rows with reason `migrated`). A lone chain keeps its own
+clock. Tier entry changes are `prefix_cache_event` rows with `tier` set; the tiers'
 counters become the pool's `tiers` in `raw/kv_cache.json`, written when the
 store is dropped and rewritten after the run. Rules:
 `doc/detailed_design/L5.md` §3.3.
@@ -381,6 +387,16 @@ A pipeline-parallel replica is one head and `depth - 1` followers, each on its
 stage model's `gpus_per_replica` GPUs. A stage with several attention-DP ranks
 (`num_attn_dp_groups`) gets one KV partition, queue and microbatch budget per
 rank in the head, each spread over the rank's `num_attn_shards` GPUs.
+Requests go to a rank at arrival (`dp_placement`), or, with
+`dp_placement: late-binding` (not vLLM, `admission/late_binding.rs`), wait in
+one shared queue whose requests each formation offers to the ranks whose fill
+reaches them (`WorkAhead`), the session's home rank first, a host-tier read
+starting after the fill on the least-loaded rank; `dp_even_rank_split` then
+cuts every rank's prefill to the least work a rank with work holds, floored at
+`min_microbatch_tokens`. Late binding takes the PD hand-off (held per rank) but
+rejects the write-back, early hand-off, kept prefix copies, staged loading, a
+prefill rank, hits-first, balanced retention and back batching
+(`deployment::pp::validate_late_binding`).
 `PipelineHeadWorker` owns admission and KV for the whole pipeline and stage 0's
 compute. It forms a microbatch whenever stage 0 is idle and fewer than `depth`
 microbatches are in flight, and starts it at the exact time that became true

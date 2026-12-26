@@ -2768,4 +2768,256 @@ mod tests {
             Some(RequestId(2))
         );
     }
+
+    // ── Late binding across the attention-DP ranks ─────────────────────────
+
+    fn late(config: WorkerConfig) -> WorkerConfig {
+        WorkerConfig {
+            dp_placement: crate::worker::config::DpPlacement::LateBinding,
+            ..config
+        }
+    }
+
+    /// 2048 tokens per rank and ample KV.
+    fn wide(config: WorkerConfig) -> WorkerConfig {
+        WorkerConfig {
+            max_batch_tokens: Some(2048),
+            attn_kv_bytes: 1_000_000,
+            ..config
+        }
+    }
+
+    /// The first microbatch's chunks per rank, and what stayed queued.
+    fn first_microbatch(prompts: &[u32], config: WorkerConfig) -> (Vec<Vec<u32>>, usize) {
+        let requests: Vec<(u32, u32, u32)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(id, &tokens)| (id as u32, tokens, 1))
+            .collect();
+        let mut worker = dp2_head(shared_with(&requests), 4, wide(config));
+        for id in 0..prompts.len() as u32 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        let mut events = Vec::new();
+        worker.tick(Time::ZERO, &mut events);
+        let queued = worker.status().queued_requests as usize;
+        worker.tick(Time::from_ms(1.0), &mut events);
+        (launched_rank_chunks(&events)[0].clone(), queued)
+    }
+
+    #[test]
+    fn late_binding_offers_each_request_to_the_rank_with_the_least_work_ahead() {
+        // Round robin pins the third prompt behind the 3000-token one; late
+        // binding sends it to the rank whose fill reaches it this step.
+        let (chunks, _) = first_microbatch(&[3000, 1000, 1000], WorkerConfig::default());
+        assert_eq!(chunks, vec![vec![2048], vec![1000]]);
+        let (chunks, _) = first_microbatch(&[3000, 1000, 1000], late(WorkerConfig::default()));
+        assert_eq!(chunks, vec![vec![2048], vec![1000, 1000]]);
+    }
+
+    #[test]
+    fn late_binding_keeps_requests_no_rank_reaches_in_the_shared_queue() {
+        let (chunks, queued) = first_microbatch(&[3000, 3000, 500], late(WorkerConfig::default()));
+        assert_eq!(chunks, vec![vec![2048], vec![2048]]);
+        assert_eq!(queued, 1, "the third prompt waits unbound");
+    }
+
+    #[test]
+    fn late_binding_with_srpt_offers_short_prompts_first_to_both_ranks() {
+        let (chunks, _) = first_microbatch(&[5000, 700, 600, 500, 400], late(srpt_config()));
+        // Shortest first, each to the rank with less work ahead; the
+        // 5000-token prompt fills what its rank has left.
+        assert_eq!(chunks, vec![vec![400, 600, 1048], vec![500, 700]]);
+    }
+
+    #[test]
+    fn even_rank_split_cuts_every_rank_to_the_least_loaded_one() {
+        let config = WorkerConfig {
+            microbatch_budget: MicrobatchBudget {
+                split: PrefillSplit::Even { min_tokens: 256 },
+                ..EVEN
+            },
+            dp_even_rank_split: true,
+            ..late(WorkerConfig::default())
+        };
+        // The even split alone would put 750 of the 3000-token prompt in;
+        // the rank split cuts it to the other rank's 300.
+        let (chunks, _) = first_microbatch(&[3000, 300], config.clone());
+        assert_eq!(chunks, vec![vec![300], vec![300]]);
+        // Floored at min_microbatch_tokens.
+        let (chunks, _) = first_microbatch(&[3000, 100], config);
+        assert_eq!(chunks, vec![vec![256], vec![100]]);
+    }
+
+    /// Order `id` by its own arrival in a first-come order, not its
+    /// session's start.
+    fn starts_session_at(store: &SharedRequests, id: u32, ms: f64) {
+        if let SessionInput::Session {
+            session_start_time, ..
+        } = &mut store.borrow_mut()[RequestId(id)].request.definition.session
+        {
+            *session_start_time = Time::from_ms(ms);
+        }
+    }
+
+    /// Two ranks of 120 tokens, 64-token microbatches, a DRAM tier, decode
+    /// elsewhere. Round 0 of session 7 (50 tokens, 5 outputs) beside a
+    /// 30-token prompt: the prompt takes rank 0, the session rank 1, whose
+    /// hand-back retains 55 tokens there.
+    fn late_session_on_rank_1(store: &SharedRequests) -> PipelineHead<FakeModel> {
+        as_session(store, 1, 7, 0, 0.0);
+        let mut worker = dp2_head(
+            Rc::clone(store),
+            2,
+            late(WorkerConfig {
+                external_decode: true,
+                ..tiered_config()
+            }),
+        );
+        let mut events = Vec::new();
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        run_until(&mut worker, Time::ZERO, Time::from_ms(9.0), &mut events);
+        assert_eq!(completed(&events), vec![RequestId(0), RequestId(1)]);
+        let round_1 = store.borrow()[RequestId(4)].request.definition.session;
+        assert_eq!(worker.kv_store.retained_prefix_partition(round_1), Some(1));
+        worker
+    }
+
+    #[test]
+    fn late_binding_keeps_a_session_on_its_home_rank_while_its_fill_reaches_it() {
+        // Two prompts arrive before round 1: 20 tokens take rank 0, 30 rank 1.
+        // Round 1 then has more work ahead on rank 1, but its context is
+        // there and rank 1 still reaches it: it stays and hits 54.
+        let store = shared_with(&[(0, 30, 1), (1, 50, 5), (2, 20, 1), (3, 30, 1), (4, 4, 5)]);
+        as_session(&store, 4, 7, 55, 10.0);
+        starts_session_at(&store, 4, 10.0);
+        let mut worker = late_session_on_rank_1(&store);
+        let mut events = Vec::new();
+        for id in 2..5 {
+            store.borrow_mut()[RequestId(id)].request.core.arrival_time = Time::from_ms(10.0);
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(
+            &mut worker,
+            Time::from_ms(10.0),
+            Time::from_ms(11.0),
+            &mut events,
+        );
+        assert_eq!(
+            launched_rank_chunks(&events)[0],
+            vec![vec![20], vec![30, 5]]
+        );
+        assert_eq!(hit_tokens(&store, 4), Some(54));
+    }
+
+    #[test]
+    fn late_binding_moves_a_session_whose_home_rank_cannot_reach_it() {
+        // A 64-token prompt fills rank 1: round 1 goes to rank 0, its context
+        // moving along, and still hits 54.
+        let store = shared_with(&[(0, 30, 1), (1, 50, 5), (2, 20, 1), (3, 64, 1), (4, 4, 5)]);
+        as_session(&store, 4, 7, 55, 10.0);
+        starts_session_at(&store, 4, 10.0);
+        let mut worker = late_session_on_rank_1(&store);
+        let mut events = Vec::new();
+        for id in 2..5 {
+            store.borrow_mut()[RequestId(id)].request.core.arrival_time = Time::from_ms(10.0);
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(
+            &mut worker,
+            Time::from_ms(10.0),
+            Time::from_ms(11.0),
+            &mut events,
+        );
+        assert_eq!(
+            launched_rank_chunks(&events)[0],
+            vec![vec![20, 5], vec![64]]
+        );
+        assert_eq!(hit_tokens(&store, 4), Some(54));
+    }
+
+    #[test]
+    fn a_landed_read_is_admitted_on_its_rank_with_what_it_restored_after_one_read() {
+        // Session 7's 55 tokens leave HBM for DRAM when two 64-token prompts
+        // fill both ranks; round 1 reads them back once, on whichever rank
+        // has room, and is admitted there with the read's 54-token hit: no
+        // second read of a restored context.
+        let store = shared_with(&[(0, 30, 1), (1, 50, 5), (2, 100, 1), (3, 100, 1), (4, 4, 5)]);
+        as_session(&store, 4, 7, 55, 30.0);
+        let mut worker = late_session_on_rank_1(&store);
+        let mut events = Vec::new();
+        for id in 2..4 {
+            store.borrow_mut()[RequestId(id)].request.core.arrival_time = Time::from_ms(10.0);
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(
+            &mut worker,
+            Time::from_ms(10.0),
+            Time::from_ms(29.0),
+            &mut events,
+        );
+        let round_1 = store.borrow()[RequestId(4)].request.definition.session;
+        assert_eq!(worker.kv_store.retained_prefix_partition(round_1), None);
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(4)));
+        run_until(
+            &mut worker,
+            Time::from_ms(30.0),
+            Time::from_ms(60.0),
+            &mut events,
+        );
+        assert!(store.borrow()[RequestId(4)].lifecycle.completed);
+        assert_eq!(hit_tokens(&store, 4), Some(54));
+        let loads: u64 = worker
+            .kv_store
+            .tiers_reports()
+            .iter()
+            .map(|report| report.tiers[0].counters.loads)
+            .sum();
+        assert_eq!(loads, 1);
+    }
+
+    #[test]
+    fn late_binding_holds_a_pd_hand_off_on_the_rank_that_prefilled_it() {
+        // 120 tokens per rank: two 100-token prompts take one rank each and
+        // are held there after their hand-off; a 50-token prompt fits on
+        // neither until a hold is released, and then on that rank.
+        let store = shared_with(&[(0, 100, 5), (1, 100, 5), (2, 50, 5)]);
+        let mut worker = dp2_head(
+            Rc::clone(&store),
+            2,
+            late(WorkerConfig {
+                max_batch_tokens: Some(64),
+                attn_kv_bytes: 240,
+                pd_handoff: Some(PdRelease::Retain),
+                ..WorkerConfig::default()
+            }),
+        );
+        let mut events = Vec::new();
+        for id in 0..3 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(&mut worker, Time::ZERO, Time::from_ms(30.0), &mut events);
+        let handed: Vec<RequestId> = handed_off(&events).iter().map(|(req, ..)| *req).collect();
+        assert_eq!(handed, vec![RequestId(0), RequestId(1)]);
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(1),
+            at: Time::from_ms(40.0),
+        });
+        events.clear();
+        run_until(
+            &mut worker,
+            Time::from_ms(40.0),
+            Time::from_ms(60.0),
+            &mut events,
+        );
+        assert_eq!(
+            handed_off(&events).last().map(|(req, ..)| *req),
+            Some(RequestId(2))
+        );
+        // It ran on rank 1, whose hold was released.
+        assert!(launched_rank_chunks(&events)
+            .iter()
+            .all(|ranks| ranks[0].is_empty()));
+    }
 }
