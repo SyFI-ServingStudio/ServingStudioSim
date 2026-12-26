@@ -294,7 +294,11 @@ impl RequestLedger {
     fn apply_cp_copy(&mut self, mask: u64, units: u64, add: bool) {
         for (partition, total) in self.cp_copy_by_partition.iter_mut().enumerate() {
             if mask >> partition & 1 == 1 {
-                *total = if add { *total + units } else { total.saturating_sub(units) };
+                *total = if add {
+                    *total + units
+                } else {
+                    total.saturating_sub(units)
+                };
             }
         }
     }
@@ -340,6 +344,19 @@ impl RequestLedger {
 
     pub(crate) fn prefill_context(&self, request: RequestId) -> Option<ResolvedPrefillContext> {
         self.resolved_prefill_contexts.get(&request).copied()
+    }
+
+    /// The latest request of `session_id` whose prefill context is here, with
+    /// the partition it is placed or held on.
+    pub(crate) fn latest_of_session(&self, session_id: u32) -> Option<(RequestId, PartitionId)> {
+        self.resolved_prefill_contexts
+            .iter()
+            .filter(|(_, context)| context.session_id() == Some(session_id))
+            .filter_map(|(&request, _)| {
+                let held = || self.held.get(&request).map(|&(partition, ..)| partition);
+                Some((request, self.placement(request).or_else(held)?))
+            })
+            .max()
     }
 
     pub(crate) fn take_prefill_context(

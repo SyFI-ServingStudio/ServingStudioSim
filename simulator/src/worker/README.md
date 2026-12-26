@@ -393,9 +393,9 @@ one shared queue whose requests each formation offers to the ranks whose fill
 reaches them (`WorkAhead`), the session's home rank first, a host-tier read
 starting after the fill on the least-loaded rank; `dp_even_rank_split` then
 cuts every rank's prefill to the least work a rank with work holds, floored at
-`min_microbatch_tokens`. Late binding takes the PD hand-off (held per rank) but
-rejects the write-back, early hand-off, kept prefix copies, staged loading, a
-prefill rank, hits-first, balanced retention and back batching
+`min_microbatch_tokens`. Late binding takes the PD hand-off (held per rank) and
+the write-back (landing on the rank that has the session by then), but
+rejects the early hand-off, kept prefix copies, staged loading, a prefill rank, hits-first, balanced retention and back batching
 (`deployment::pp::validate_late_binding`).
 `PipelineHeadWorker` owns admission and KV for the whole pipeline and stage 0's
 compute. It forms a microbatch whenever stage 0 is idle and fewer than `depth`

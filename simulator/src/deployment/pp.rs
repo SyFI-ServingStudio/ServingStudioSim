@@ -497,10 +497,10 @@ pub(super) fn worker_config(
 
 /// Late binding's limits (`admission/late_binding.rs`): one shared queue
 /// ordered by start order or shortest-remaining (no rank key, no cost-class
-/// split), host-tier reads unstaged, and of the PD options only the hand-off
-/// itself (`pd_release`). The write-back and early hand-off land a context on
-/// the rank that held it, which late binding does not track, and keeping
-/// prefix copies duplicates what it moves. The even rank split needs late
+/// split), host-tier reads unstaged, and of the PD options the hand-off itself
+/// (`pd_release`) and the write-back, which lands on the rank that has the
+/// session by then. The early hand-off is not wired, and keeping prefix copies
+/// duplicates what late binding moves. The even rank split needs late
 /// binding and takes its floor from the even pipeline split. The PD
 /// deployment calls this again once it set its fields.
 pub(crate) fn validate_late_binding(owner: &str, config: &WorkerConfig) -> anyhow::Result<()> {
@@ -538,7 +538,6 @@ pub(crate) fn validate_late_binding(owner: &str, config: &WorkerConfig) -> anyho
             config.prefix_tier_keep_prefix_copies,
             "prefix_tier_keep_prefix_copies",
         ),
-        (config.pd_writeback, "the PD write-back (writeback_target)"),
         (config.pd_early_handoff, "the PD early hand-off"),
     ];
     for (set, option) in rejects {
@@ -698,6 +697,11 @@ mod tests {
             ..late()
         })
         .is_ok());
+        assert!(check(WorkerConfig {
+            pd_writeback: true,
+            ..late()
+        })
+        .is_ok());
         let rejected = [
             WorkerConfig {
                 force_schedule: force(HitsFirst::Always),
@@ -709,10 +713,6 @@ mod tests {
             },
             WorkerConfig {
                 prefix_tier_keep_prefix_copies: true,
-                ..late()
-            },
-            WorkerConfig {
-                pd_writeback: true,
                 ..late()
             },
             WorkerConfig {

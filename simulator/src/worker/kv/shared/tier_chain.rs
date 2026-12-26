@@ -1245,16 +1245,16 @@ impl TierChain {
     /// than the tier goes behind it instead (into a victim SSD, if it fits
     /// there). Every slower write-through tier also takes it, as a finished
     /// round. It keeps, beside the tier entries' states, `lineage`'s within
-    /// what the round shares. Returns whether a tier now holds the whole
-    /// round. Older copies stay: the caller supersedes them.
+    /// what the round shares. Older copies stay: the caller supersedes them
+    /// once a tier holds the whole round ([`Self::holds`]).
     pub(crate) fn land_round(
         &mut self,
         session_id: u32,
         round: RoundContext,
         lineage: &[RoundState],
-    ) -> bool {
+    ) {
         if self.tiers.is_empty() {
-            return false;
+            return;
         }
         self.write_round(0, TierEventKind::Writeback, session_id, round, lineage);
         for tier in 1..self.tiers.len() {
@@ -1268,7 +1268,10 @@ impl TierChain {
                 );
             }
         }
-        let tokens = round.positions.end();
+    }
+
+    /// Whether a tier's entry for the session has at least `tokens`.
+    pub(crate) fn holds(&self, session_id: u32, tokens: u64) -> bool {
         self.tiers.iter().any(|tier| {
             tier.entries
                 .get(&session_id)
@@ -1841,12 +1844,16 @@ mod tests {
                     ..TierStateOptions::default()
                 },
             );
-            assert!(chain.land_round(7, round(400, 0), &[]));
-            assert!(chain.land_round(8, round(700, 0), &[]));
-            assert!(chain.land_round(7, round(500, 400), &[]));
+            chain.land_round(7, round(400, 0), &[]);
+            assert!(chain.holds(7, 400));
+            chain.land_round(8, round(700, 0), &[]);
+            assert!(chain.holds(8, 700));
+            chain.land_round(7, round(500, 400), &[]);
+            assert!(chain.holds(7, 500));
             chain.invalidate_older(7, 500);
             assert_eq!(hit(&chain, 7, 501), Some((0, 500)), "{keep}");
-            assert!(chain.land_round(9, round(900, 0), &[]));
+            chain.land_round(9, round(900, 0), &[]);
+            assert!(chain.holds(9, 900));
             assert_eq!(hit(&chain, 7, 501), Some((1, 500)), "{keep}");
             assert_eq!(chain.counters(1).written_tokens, written, "{keep}");
         }

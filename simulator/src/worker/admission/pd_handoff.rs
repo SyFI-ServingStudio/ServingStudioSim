@@ -107,7 +107,8 @@ struct PdWriteback {
     cluster: SharedGpuCluster,
     payload: WritebackPayload,
     /// Each handed-off session request's round and the partition holding it,
-    /// until its write-back starts: the write-back lands there.
+    /// until its write-back starts: the write-back lands there, or where late
+    /// binding has moved the session.
     rounds: HashMap<RequestId, (PartitionId, HandBack)>,
     /// Each session's latest handed-off request: only its write-back is the
     /// session's current context.
@@ -235,8 +236,7 @@ impl PdHandoff {
     }
 
     /// Put back the write-backs landed by `now`, pushing each to `done`,
-    /// then start the ones that arrived, each at its arrival, on the
-    /// partition that held its round.
+    /// then start the ones that arrived, each at its arrival.
     pub(crate) fn advance_writebacks<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,

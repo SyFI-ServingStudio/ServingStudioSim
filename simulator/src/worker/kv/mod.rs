@@ -572,16 +572,18 @@ pub trait HandoffKv: IterWorkerKv {
         ready: Time,
     );
     /// Context tokens of `session_id`'s longest copy resident on
-    /// `partition` (HBM's retained prefix or a host tier's entry), at most
-    /// `limit`: what a delta write-back need not send.
+    /// `partition`, or where late binding has moved the session since (HBM's
+    /// retained prefix or a host tier's entry), at most `limit`: what a delta
+    /// write-back need not send.
     fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64;
     /// When the next write-back lands.
     fn next_writeback_landing(&self) -> Option<Time>;
     /// The write-backs landed by `now`, in landing order, with their landing
     /// times; each is put in place by [`Self::restore_writeback`].
     fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)>;
-    /// Put a landed write-back in place. If it is the session's `current`
-    /// round, it becomes the DRAM tier's entry for the session (DRAM making
+    /// Put a landed write-back in place, on the partition that held it or
+    /// where late binding has moved the session since. If it is the session's
+    /// `current` round, it becomes the DRAM tier's entry for the session (DRAM making
     /// room by evicting down the tier chain) and, once a tier keeps it,
     /// supersedes every shorter copy of the session (HBM's retained prefix
     /// and each tier's entry); otherwise (a later round has already left) it
