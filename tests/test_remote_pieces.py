@@ -583,3 +583,44 @@ def test_a_stop_before_the_job_starts_still_records_an_exit_code(tmp_path, monke
             signal.signal(signum, handler)
     assert (jobdir / "exit_code").read_text() == f"{128 + signal.SIGTERM}\n"
     assert not (tmp_path / "node" / "vibesim-job-j").exists()
+
+
+@pytest.mark.parametrize(
+    ("local", "remote", "zstd"),
+    [("3.2.7", "3.4.1", True), ("3.2.7", "3.1.3", False), ("3.1.3", "3.2.7", False)],
+)
+def test_rsync_compresses_with_zstd_only_when_both_ends_take_it(monkeypatch, local, remote, zstd):
+    from launcher.remote import transport as transport_module
+
+    transport = Transport(_remote(ssh=Ssh(f"me@zstd-{local}-{remote}")))
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        asks_version = argv[:2] == ["rsync", "--version"]
+        out = f"rsync  version {local}  protocol version 31\n" if asks_version else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(transport_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        Transport,
+        "run",
+        lambda self, script, **kwargs: subprocess.CompletedProcess(
+            script, 0, stdout=f"rsync  version v{remote}  protocol version 31\n", stderr=""
+        ),
+    )
+    transport.rsync("a/", transport.remote_spec("/w/a", directory=True))
+    transport.rsync("b/", transport.remote_spec("/w/b", directory=True))
+    copies = [argv for argv in calls if "-a" in argv]
+    assert len(copies) == 2
+    assert all(("--compress-choice=zstd" in argv) == zstd for argv in copies)
+    # The versions are asked once per connection.
+    assert sum(argv[:2] == ["rsync", "--version"] for argv in calls) == 1
+
+
+def test_rsync_version_reads_the_first_line():
+    from launcher.remote.transport import rsync_version
+
+    assert rsync_version("rsync  version 3.2.7  protocol version 31\n") == (3, 2)
+    assert rsync_version("rsync  version v3.4.1  protocol version 32\n") == (3, 4)
+    assert rsync_version("bash: rsync: command not found\n") is None
