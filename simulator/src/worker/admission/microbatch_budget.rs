@@ -73,6 +73,10 @@ pub struct MicrobatchBudget {
     pub long_prefill_token_threshold: Option<u32>,
     pub load: Option<LoadBudget>,
     pub late: Option<LateBudget>,
+    /// Every attention DP rank follows the mean backlog of all ranks under
+    /// the load-following budget (`load_budget_shared`), so lockstep ranks
+    /// take equal budgets. `false`: each rank its own backlog.
+    pub load_shared: bool,
 }
 
 impl MicrobatchBudget {
@@ -86,6 +90,22 @@ impl MicrobatchBudget {
     /// counting it otherwise.
     pub(crate) fn reads_round(&self) -> bool {
         self.load.is_some() || matches!(self.split, PrefillSplit::Even { .. })
+    }
+
+    /// The round each attention DP rank's budget follows, from every rank's
+    /// own backlog (evaluated only when [`Self::reads_round`]; empty
+    /// otherwise, every rank then reading 0): its own, or under
+    /// `load_shared` the ranks' mean.
+    pub(crate) fn round_backlogs(&self, backlogs: impl Iterator<Item = u64>) -> Vec<u64> {
+        if !self.reads_round() {
+            return Vec::new();
+        }
+        let mut backlogs: Vec<u64> = backlogs.collect();
+        if self.load_shared && !backlogs.is_empty() {
+            let mean = backlogs.iter().sum::<u64>() / backlogs.len() as u64;
+            backlogs.fill(mean);
+        }
+        backlogs
     }
 
     /// The prefill budget the rules allow (a batch takes the smaller of it and
@@ -227,6 +247,38 @@ mod tests {
         assert_eq!(budget.rule_budget(100_000, 1, false, 32_768), 16_384);
         assert_eq!(budget.rule_budget(22_000, 1, true, 32_768), 17_384);
         assert_eq!(budget.rule_budget(100_000, 1, true, 32_768), 32_768);
+    }
+
+    /// Catches a shared load budget letting lockstep ranks follow their own
+    /// backlogs (unequal budgets), or a rule that reads no round counting it.
+    #[test]
+    fn a_shared_load_budget_gives_every_rank_the_mean_backlog() {
+        let load = MicrobatchBudget {
+            load: Some(LoadBudget {
+                low_tokens: 2_000,
+                backlog_lo_tokens: 2_000,
+                backlog_hi_tokens: 42_000,
+            }),
+            ..MicrobatchBudget::default()
+        };
+        let backlogs = [40_000, 0, 2_000, 6_000];
+        assert_eq!(load.round_backlogs(backlogs.into_iter()), backlogs);
+        let shared = MicrobatchBudget {
+            load_shared: true,
+            ..load
+        };
+        assert_eq!(shared.round_backlogs(backlogs.into_iter()), [12_000; 4]);
+        let budgets: Vec<u32> = shared
+            .round_backlogs(backlogs.into_iter())
+            .into_iter()
+            .map(|round| shared.rule_budget(round, 1, false, 32_768))
+            .collect();
+        assert!(budgets.windows(2).all(|pair| pair[0] == pair[1]));
+        let fixed = MicrobatchBudget {
+            load_shared: true,
+            ..MicrobatchBudget::default()
+        };
+        assert!(fixed.round_backlogs(backlogs.into_iter()).is_empty());
     }
 
     #[test]

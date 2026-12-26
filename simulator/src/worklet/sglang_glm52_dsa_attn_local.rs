@@ -482,6 +482,7 @@ impl SglangGlm52DsaAttnLocalWorklet {
                     num_new_tokens: input.num_new_tokens,
                     prefill_query_key_pairs: input.prefill_query_cache_pairs.clone(),
                     decode: normalized.indexer_decode.clone(),
+                    logits_pairs: None,
                 },
                 ev,
             );
