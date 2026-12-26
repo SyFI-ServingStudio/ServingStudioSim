@@ -31,7 +31,7 @@ use crate::common::{Time, WorkerId};
 use crate::log::{
     remove_stale_cost_artifacts, CostLogEntry, CostLogPolicy, CostLogger, GroupInputLog,
 };
-use crate::timing::{CostManifestDoc, LeafMetrics, SlotInput};
+use crate::timing::{CostManifestDoc, CoverageFlags, LeafMetrics, SlotInput};
 
 /// Upper bound on distinct cached section results per worker. AFD attn keys churn
 /// as KV grows (~a few new keys per iteration), so the table is cleared wholesale
@@ -127,6 +127,9 @@ pub struct CostBuffers {
     /// schedules any prefill tokens. Equals `gpu_time_multiplier` unless set by
     /// [`with_prefill_gpu_time_multiplier`](Self::with_prefill_gpu_time_multiplier).
     prefill_gpu_time_multiplier: f64,
+    /// Slot names, kinds and configs per section, to name a slot no kernel
+    /// covers ([`uncovered_slots_message`]).
+    manifest: CostManifestDoc,
 }
 
 impl CostBuffers {
@@ -171,6 +174,7 @@ impl CostBuffers {
             key_scratch: Vec::new(),
             gpu_time_multiplier,
             prefill_gpu_time_multiplier: gpu_time_multiplier,
+            manifest: manifest.clone(),
         }
     }
 
@@ -242,7 +246,7 @@ impl CostBuffers {
     ) -> Time
     where
         G: GroupLogSource,
-        F: FnOnce(
+        F: FnMut(
             &mut Vec<LeafMetrics>,
             &mut Vec<LeafMetrics>,
             Option<&mut Vec<SlotInput>>,
@@ -271,7 +275,7 @@ impl CostBuffers {
     ) -> Time
     where
         G: GroupLogSource,
-        F: FnOnce(
+        F: FnMut(
             &mut Vec<LeafMetrics>,
             &mut Vec<LeafMetrics>,
             Option<&mut Vec<SlotInput>>,
@@ -331,11 +335,22 @@ impl CostBuffers {
         // A cached section still captures under a logger: a later hit may land on a
         // logged iteration and must replay the inputs with the result.
         let capture = self.logger.is_some() && (logs_row || cache_key.is_some());
+        let mut eval = eval;
         let agg = eval(
             &mut self.slots,
             &mut self.scratch,
             capture.then_some(&mut self.slot_inputs),
         );
+        // A slot no kernel covers answered a placeholder 0 ms. A missing
+        // measurement must fail the run, never price as free work: re-run the
+        // eval with input capture to name the slot, then abort.
+        if agg.coverage.contains(CoverageFlags::NO_COVERAGE) {
+            eval(&mut self.slots, &mut self.scratch, Some(&mut self.slot_inputs));
+            panic!(
+                "{}",
+                uncovered_slots_message(&self.manifest, section, &self.slots, &self.slot_inputs)
+            );
+        }
         if let Some(logger) = self.logger.as_mut().filter(|_| logs_row) {
             groups.fill_group_log(&mut self.groups);
             let entry = CostLogEntry {
@@ -468,6 +483,48 @@ impl CostBuffers {
             },
         )
     }
+}
+
+/// The abort message for a section whose cost carries
+/// [`CoverageFlags::NO_COVERAGE`]: every uncovered slot's name, kernel kind,
+/// candidate backends, GPU and input.
+fn uncovered_slots_message(
+    manifest: &CostManifestDoc,
+    section: &str,
+    slots: &[LeafMetrics],
+    inputs: &[SlotInput],
+) -> String {
+    let descs = manifest
+        .sections
+        .iter()
+        .find(|s| s.section == section)
+        .map(|s| s.manifest.slots.as_slice())
+        .unwrap_or_default();
+    let mut lines = vec![format!(
+        "no profiled coverage for a slot in cost section `{section}`: no candidate backend \
+         measured (or may extrapolate to) this input. Profile the missing rows (`launcher \
+         <preset> --export-missing WORK.json`, then `kernel-profile fill`) or list a backend \
+         that covers the input, rather than pricing the kernel at 0 ms."
+    )];
+    for (index, slot) in slots.iter().enumerate() {
+        if !slot.coverage.contains(CoverageFlags::NO_COVERAGE) {
+            continue;
+        }
+        let desc = descs.get(index);
+        let config = desc.map(|d| &d.kernel_config);
+        lines.push(format!(
+            "  slot {index} {} kind={} backends={} gpu={} input={}",
+            desc.map_or("?", |d| d.name.as_str()),
+            desc.map_or("?", |d| d.kind.as_str()),
+            config.and_then(|c| c.get("backends")).map_or("?".into(), |b| b.to_string()),
+            config.and_then(|c| c.get("gpu_name")).map_or("?".into(), |g| g.to_string()),
+            inputs
+                .get(index)
+                .and_then(|i| serde_json::to_string(i).ok())
+                .unwrap_or_else(|| "?".into()),
+        ));
+    }
+    lines.join("\n")
 }
 
 /// kernel-folded time → wall `Time`, applying the inter-kernel multiplier
@@ -647,6 +704,33 @@ mod tests {
                 node_labels: vec![None],
             },
         )
+    }
+
+    /// A slot no kernel covers aborts the run, naming the slot, its kind,
+    /// backends and input, instead of pricing the iteration with a 0-ms leaf.
+    #[test]
+    #[should_panic(
+        expected = "slot 0 m.test kind=unit backends=[\"torch\"] gpu=? input={\"num_tokens\":1020}"
+    )]
+    fn an_uncovered_slot_aborts_the_run() {
+        let mut cost = CostBuffers::new(
+            None,
+            CostLogPolicy::Full,
+            "attn",
+            WorkerId(0),
+            &trivial_manifest(),
+            1.0,
+        );
+        let a = vec![grp(&[10])];
+        cost.run_section("attn", 0, 0, 0, &a, None, Time::from_ms(0.0), |slots, _sc, inputs| {
+            slots.clear();
+            slots.push(LeafMetrics::MISS);
+            if let Some(inputs) = inputs {
+                inputs.clear();
+                inputs.push(crate::timing::kernels::ElementwiseKernelInput { num_tokens: 1020 }.into());
+            }
+            LeafMetrics::MISS
+        });
     }
 
     /// With no logger (the sim-speed path), a repeated `(section, cache_key)` hits the

@@ -13,7 +13,7 @@
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
-use crate::timing::kernels::engine::{register_kernel, KernelSpec};
+use crate::timing::kernels::engine::{register_kernel, KernelSpec, OffGrid};
 use crate::timing::sweep::{Axis, SweepGrid};
 use crate::timing::{KernelConfig, SweepCoords};
 
@@ -29,6 +29,32 @@ const ROW_LEN_POINTS: [u32; 14] = [
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 524288,
     1048576,
 ];
+
+/// Short rows a top-k narrower than the first [`ROW_LEN_POINTS`] entry still
+/// selects from (a top-128 over 16-token blocks of a 2K-8K context): every
+/// point from `top_k` up. A row no longer than `top_k` is a copy and one past
+/// it runs the selection, so the axis also holds `top_k + 1`: without it a
+/// 200-long top-128 row interpolated between the copy at 128 and 256 came out
+/// 18-29% low on B200 (minimax-m4 4db86f1c). Top-k of 512 and wider keep the
+/// axis unchanged.
+const SHORT_ROW_LEN_POINTS: [u32; 3] = [128, 256, 384];
+
+/// The row-length axis, up to the first point at or past `max_row_len`.
+pub(crate) fn row_len_points(top_k: u32, max_row_len: u32) -> Vec<u32> {
+    let mut short: Vec<u32> = SHORT_ROW_LEN_POINTS
+        .iter()
+        .copied()
+        .filter(|&n| n >= top_k && n < ROW_LEN_POINTS[0])
+        .collect();
+    if short.first() == Some(&top_k) {
+        short.insert(1, top_k + 1);
+    }
+    let mut points: Vec<u32> = short.into_iter().chain(ROW_LEN_POINTS).collect();
+    if let Some(i) = points.iter().position(|&n| n >= max_row_len) {
+        points.truncate(i + 1);
+    }
+    points
+}
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DeepSelectTopkKernelConfig {
@@ -57,19 +83,38 @@ impl KernelSpec for DeepSelectTopkSpec {
     const KIND: KernelKind = "deep_select_topk";
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        let cut = ROW_LEN_POINTS
-            .iter()
-            .position(|&n| n >= config.max_row_len)
-            .map_or(ROW_LEN_POINTS.len(), |i| i + 1);
         SweepGrid::new(vec![
             Axis::values(ROW_POINTS),
-            Axis::values(ROW_LEN_POINTS[..cut].iter().copied()),
+            Axis::values(row_len_points(config.top_k, config.max_row_len)),
         ])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         // One CTA streams each row: rows x length is the work.
         CacheKind::Cache2DLinear(Extrapolation::Product)
+    }
+
+    /// A row shorter than the row-length axis's first point (`top_k` or 512)
+    /// is a copy of at most that many scores: hold that point's time. The
+    /// cache's Product extension below it ran to 0 ms (DSv4.1 decode rows of
+    /// 1-91 scores). Rows past the row axis still extend linearly, as one
+    /// launch at the lifted row length.
+    fn off_grid(
+        config: &Self::Config,
+        input: &Self::Input,
+        _backend: &'static str,
+    ) -> OffGrid<Self::Input> {
+        let first = row_len_points(config.top_k, config.max_row_len)[0];
+        if input.row_len >= first {
+            return OffGrid::Cache;
+        }
+        if input.num_rows <= *ROW_POINTS.last().expect("non-empty axis") {
+            return OffGrid::Edge;
+        }
+        OffGrid::Launches(vec![DeepSelectTopkKernelInput {
+            num_rows: input.num_rows,
+            row_len: first,
+        }])
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
@@ -133,5 +178,39 @@ mod tests {
         // the pair, 384 decode rows interpolate 256..512 and lose a quarter.
         assert!(rows.contains(&296.0) && rows.contains(&297.0));
         assert_eq!(grid.axes()[1].last(), Some(&131072.0));
+    }
+
+    /// Catches a top-128 axis that starts at 512 (short block rows
+    /// extrapolated) or a change to the top-512 / top-2048 axes already filled.
+    #[test]
+    fn narrow_top_k_adds_short_rows_only() {
+        assert_eq!(row_len_points(512, 131072)[0], 512);
+        assert_eq!(row_len_points(2048, 131072)[0], 512);
+        assert_eq!(row_len_points(512, 131072).len(), 10);
+        let narrow = row_len_points(128, 65536);
+        assert_eq!(&narrow[..5], &[128, 129, 256, 384, 512]);
+        assert_eq!(narrow.last(), Some(&65536));
+        assert_eq!(row_len_points(256, 65536)[..2], [256, 257]);
+        // A deployment whose rows never pass 300 blocks stops at 384.
+        assert_eq!(row_len_points(128, 300), vec![128, 129, 256, 384]);
+        // Past the last point the whole axis stays.
+        assert_eq!(row_len_points(512, 2_000_000).len(), ROW_LEN_POINTS.len());
+    }
+
+    /// Rows shorter than the first row-length point hold that point (never a
+    /// Product extension toward 0 ms); rows past the row axis keep extending
+    /// from the lifted length.
+    #[test]
+    fn short_rows_hold_the_row_length_edge() {
+        let c = config(131072);
+        let at = |num_rows, row_len| {
+            DeepSelectTopkSpec::off_grid(&c, &DeepSelectTopkKernelInput { num_rows, row_len }, "deep_select")
+        };
+        assert!(matches!(at(64, 512), OffGrid::Cache));
+        assert!(matches!(at(64, 200), OffGrid::Edge));
+        match at(16384, 200) {
+            OffGrid::Launches(l) => assert!(l.len() == 1 && l[0].num_rows == 16384 && l[0].row_len == 512),
+            _ => panic!("rows past the axis must extend from the lifted row length"),
+        }
     }
 }

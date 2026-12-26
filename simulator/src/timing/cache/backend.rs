@@ -25,6 +25,21 @@ pub(crate) struct BackendCache {
     /// read from the raw samples, because the fitted cells keep only FLOPs and
     /// HBM bytes.
     network_ratios: (f64, f64),
+    /// Set when this backend's code cannot run some grid cells
+    /// (`KernelSpec::backend_runs`): see [`Reach`].
+    reach: Option<Reach>,
+}
+
+/// The part of the grid a backend's code can run, when that is not all of it.
+struct Reach {
+    /// The range of each axis over the runnable cells, with a side opened to
+    /// infinity where the runnable cells reach the grid's own edge: past that
+    /// edge the backend is unmeasured, not unable, and the spec's off-grid rule
+    /// answers as for any backend.
+    open: Vec<(f64, f64)>,
+    /// The backend refitted over the box its runnable cells span, which answers
+    /// an input outside [`Self::open`]; `None` when it runs no cell.
+    runnable: Option<Box<BackendCache>>,
 }
 
 /// Cache kinds whose own answer above the grid is not a measured trend, and so
@@ -80,9 +95,98 @@ impl BackendCache {
                 last_segments,
                 extend_last_segment: extends_last_segment(cache_kind),
                 network_ratios: network_ratios(samples),
+                reach: None,
             },
             warnings,
         ))
+    }
+
+    /// Restrict this backend to the grid cells its code can run. `runs` and
+    /// `samples` are row-major over `sweep_grid`; a cell it cannot run holds a
+    /// non-finite sample, so the full-grid fit already drops it.
+    ///
+    /// Only an axis side where the grid holds cells this backend cannot run is
+    /// cut. An input beyond a cut side is answered by [`Self::runnable`]: the
+    /// backend refitted over the box of the cells it runs, so it extrapolates
+    /// from what it measured, and best-of-N prefers any backend that reaches
+    /// the input.
+    pub(crate) fn limit_reach(
+        &mut self,
+        kernel_kind: KernelKind,
+        backend: &'static str,
+        cache_kind: CacheKind,
+        sweep_grid: &SweepGrid,
+        runs: &[bool],
+        samples: &[KernelMetrics],
+    ) -> Result<Vec<OutlierWarning>, BuildError> {
+        let axes = sweep_grid.axes();
+        let mut span = vec![(f64::INFINITY, f64::NEG_INFINITY); axes.len()];
+        for_each_cell(axes, |cell, coords| {
+            if runs[cell] {
+                for (d, &x) in coords.iter().enumerate() {
+                    span[d] = (span[d].0.min(x), span[d].1.max(x));
+                }
+            }
+        });
+        let open = span
+            .iter()
+            .zip(&self.bounds)
+            .map(|(&(lo, hi), &(grid_lo, grid_hi))| {
+                (
+                    if lo <= grid_lo { f64::NEG_INFINITY } else { lo },
+                    if hi >= grid_hi { f64::INFINITY } else { hi },
+                )
+            })
+            .collect();
+        let inside = |coords: &[f64]| coords.iter().zip(&span).all(|(x, &(lo, hi))| (lo..=hi).contains(x));
+        let (runnable, warnings) = if runs.iter().any(|&ok| ok) {
+            let sub_axes: Vec<Vec<f64>> = axes
+                .iter()
+                .zip(&span)
+                .map(|(axis, &(lo, hi))| axis.iter().copied().filter(|x| (lo..=hi).contains(x)).collect())
+                .collect();
+            let mut sub_samples = Vec::new();
+            for_each_cell(axes, |cell, coords| {
+                if inside(coords) {
+                    sub_samples.push(samples[cell].clone());
+                }
+            });
+            let (cache, warnings) =
+                Self::fit(kernel_kind, backend, cache_kind, &SweepGrid::new(sub_axes), &sub_samples)?;
+            (Some(Box::new(cache)), warnings)
+        } else {
+            (None, Vec::new())
+        };
+        self.reach = Some(Reach { open, runnable });
+        Ok(warnings)
+    }
+
+    /// Whether `sweep` lies within this backend's reach: always, unless
+    /// [`Self::limit_reach`] cut it.
+    pub(crate) fn reaches(&self, sweep: &[f64]) -> bool {
+        self.reach.as_ref().is_none_or(|reach| {
+            sweep
+                .iter()
+                .zip(&reach.open)
+                .all(|(&x, &(lo, hi))| (lo..=hi).contains(&x))
+        })
+    }
+
+    /// For an input this backend does not reach: the backend over the cells
+    /// it runs, and the input with every axis below that box's low edge
+    /// raised to it. Below the runnable cells sits the launch-overhead near
+    /// field, where extrapolating down a measured slope can run the time to
+    /// zero, so it holds the edge; above them the caller applies the spec's
+    /// off-grid rule to the refitted cache. `None` when the backend runs no
+    /// cell.
+    pub(crate) fn runnable(&self, sweep: &[f64]) -> Option<(&BackendCache, Vec<f64>)> {
+        let inner = self.reach.as_ref()?.runnable.as_deref()?;
+        let raised = sweep
+            .iter()
+            .zip(&inner.bounds)
+            .map(|(&x, &(lo, _))| x.max(lo))
+            .collect();
+        Some((inner, raised))
     }
 
     /// `(min, max)` of each grid axis.
@@ -210,6 +314,29 @@ impl BackendCache {
             network_bytes_per_flop: self.network_ratios.0,
             network_bytes_per_byte: self.network_ratios.1,
             ..self.cache.peak_rates()
+        }
+    }
+}
+
+/// Call `f(cell, coords)` for every cell of `axes` in row-major order (the
+/// last axis varies fastest), `cell` counting from 0.
+fn for_each_cell(axes: &[Vec<f64>], mut f: impl FnMut(usize, &[f64])) {
+    if axes.iter().any(Vec::is_empty) {
+        return;
+    }
+    let mut index = vec![0usize; axes.len()];
+    let mut coords: Vec<f64> = axes.iter().map(|axis| axis[0]).collect();
+    let cells: usize = axes.iter().map(Vec::len).product();
+    for cell in 0..cells {
+        f(cell, &coords);
+        for d in (0..axes.len()).rev() {
+            index[d] += 1;
+            if index[d] < axes[d].len() {
+                coords[d] = axes[d][index[d]];
+                break;
+            }
+            index[d] = 0;
+            coords[d] = axes[d][0];
         }
     }
 }
@@ -392,5 +519,82 @@ mod tests {
         assert!(super::extends_last_segment(CacheKind::Cache3DLinear));
         assert!(!super::extends_last_segment(CacheKind::Cache1DLinear));
         assert!(!super::extends_last_segment(CacheKind::Cache2DLinear(Extrapolation::Product)));
+    }
+
+    /// Fit `samples` over `grid`, then limit it to the cells `runs` marks
+    /// (a cell it cannot run holds a non-finite sample, as the build does).
+    fn limited(grid: &SweepGrid, cache_kind: CacheKind, samples: Vec<KernelMetrics>, runs: &[bool]) -> BackendCache {
+        let samples: Vec<KernelMetrics> = samples
+            .into_iter()
+            .zip(runs)
+            .map(|(sample, &ok)| if ok { sample } else { KernelMetrics::non_finite() })
+            .collect();
+        let (mut cache, _warnings) =
+            BackendCache::fit("single_gemm", "torch", cache_kind, grid, &samples).expect("fit");
+        cache
+            .limit_reach("single_gemm", "torch", cache_kind, grid, runs, &samples)
+            .expect("refit over the runnable cells");
+        cache
+    }
+
+    /// A backend whose code stops at x = 3 on a 1..4 grid: past 3 it answers
+    /// from the cells it runs, below the grid's own first point it is merely
+    /// unmeasured and stays reachable.
+    #[test]
+    fn a_limited_backend_reaches_only_the_cells_it_runs() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0, 3.0, 4.0]]);
+        let samples = vec![sample(1.0), sample(2.0), sample(3.0), sample(4.0)];
+        let cache = limited(&grid, CacheKind::Cache1DLinear, samples, &[true, true, true, false]);
+        assert!(cache.reaches(&[3.0]));
+        assert!(!cache.reaches(&[3.5]), "past the last cell it runs");
+        assert!(cache.reaches(&[0.5]), "below the grid's own edge");
+        let (runnable, raised) = cache.runnable(&[3.5]).expect("runs three cells");
+        assert_eq!(raised, vec![3.5]);
+        assert!(!runnable.contains(&raised));
+        assert!((runnable.eval(&raised).m.time_ms - 3.5).abs() < 1e-4);
+    }
+
+    /// A limit on one axis leaves the other axis open past the grid, and an
+    /// input below the runnable cells holds their low edge.
+    #[test]
+    fn a_limit_on_one_axis_leaves_the_others_open_past_the_grid() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0, 4.0], vec![1.0, 2048.0, 4096.0]]);
+        let runs = [false, true, true, false, true, true, false, true, true];
+        let samples = (0..9).map(|i| sample(1.0 + i as f64)).collect();
+        let cache = limited(
+            &grid,
+            CacheKind::Cache2DLinear(crate::timing::cache::Extrapolation::Product),
+            samples,
+            &runs,
+        );
+        assert!(cache.reaches(&[8.0, 3000.0]), "batch past the grid stays reachable");
+        assert!(cache.reaches(&[2.0, 8192.0]), "context past the grid stays reachable");
+        assert!(!cache.reaches(&[2.0, 100.0]), "the cut context side");
+        let (runnable, raised) = cache.runnable(&[2.0, 100.0]).expect("runs six cells");
+        assert_eq!(raised, vec![2.0, 2048.0]);
+        assert_eq!(runnable.eval(&raised).m.time_ms, 5.0);
+    }
+
+    #[test]
+    fn a_backend_that_runs_no_cell_reaches_nothing() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
+        let cache = limited(&grid, CacheKind::Cache1DLinear, vec![sample(1.0), sample(2.0)], &[false, false]);
+        assert!(!cache.reaches(&[1.0]));
+        assert!(!cache.reaches(&[3.0]));
+        assert!(cache.runnable(&[1.0]).is_none());
+    }
+
+    #[test]
+    fn reach_follows_row_major_cells_in_two_axes() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![10.0, 20.0, 30.0]]);
+        // Runs (1, 10), (1, 20), (2, 10), (2, 20): axis 1 stops at 20.
+        let cache = limited(
+            &grid,
+            CacheKind::Cache2DLinear(crate::timing::cache::Extrapolation::Clamp),
+            vec![sample(1.0); 6],
+            &[true, true, false, true, true, false],
+        );
+        assert!(cache.reaches(&[2.0, 20.0]));
+        assert!(!cache.reaches(&[2.0, 25.0]));
     }
 }

@@ -281,8 +281,8 @@ by kernel kind. On a speculative member each case also has `speculative`
   leaf did not run for this case (for example the prefill kernel in a
   decode-only batch);
 - `coverage`, the slot indices whose time did not come from inside the
-  measured grid, by flag: `extrapolated` (outside the grid), `jit` or
-  `no_coverage`;
+  measured grid, by flag: `extrapolated` (outside the grid) or `jit` (a case
+  with a slot no backend covers fails instead, naming the slot);
 - `limits`, each kernel leaf's distance to its limits, as arrays indexed by
   slot like `slot_backend` (absent when the Analyzer gave none; the answer's
   top-level `limits_unavailable` then says why, e.g. more than 1,024 cost-log

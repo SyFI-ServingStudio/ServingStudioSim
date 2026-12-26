@@ -158,10 +158,25 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   overshooting axes and, at an edge cell with a masked corner, falls back to
   the edge value or below it.
 
-Every lookup that leaves measured data (off the grid, on a masked cell, or with
-no coverage) warns once per `(kernel instance, axis, side)` / masked / no-coverage
-key, naming the backend, the requested coordinate against the grid range and
-what the cache did (`timing/lookup_warn.rs`). The run's end logs a
+- **`backend_runs()`** — whether one backend's code can run a grid cell (a
+  shape bound the other backends lack, such as a 16-bit row count). A cell a
+  backend cannot run is never profiled for it. Past the grid's own edge the
+  backend answers as `off_grid` says; beyond a cell it cannot run it answers
+  from a cache refitted over the box of cells it runs (low edge held, off-grid
+  rule above), flagged `EXTRAPOLATED`, and best-of-N prefers any backend that
+  reaches the input (`BackendCache::limit_reach`). Only a backend that runs no
+  cell answers `NO_COVERAGE`.
+
+A slot whose answer still carries `NO_COVERAGE` (no backend measured or may
+extrapolate to it) aborts the run or timing-predict, naming the slot, kind,
+backends, GPU and input (`CostBuffers`): a missing measurement is never priced
+as 0 ms.
+
+Every lookup that leaves measured data (off the grid, on a masked cell, beyond
+the cells its backend can run, or with no coverage) warns once per
+`(kernel instance, axis, side)` / masked / reach / no-coverage key, naming the
+backend, the requested coordinate against the grid range and what the cache
+did (`timing/lookup_warn.rs`). The run's end logs a
 `[lookup-summary]` tally and writes `<log_dir>/raw/lookup_warnings.json`
 (`run` and `timing-predict`); an empty `entries` list means every lookup stayed
 on measured data. The hot path pays one compare per lookup.

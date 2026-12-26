@@ -78,6 +78,21 @@ pub enum BuildError {
         property: &'static str,
     },
 
+    /// A candidate backend computes another numeric format than the config
+    /// asks for (its profiler registration's `BackendSupport` does not admit
+    /// the config's dtypes): its rows would price the wrong kernel.
+    #[error(
+        "{role} ({kind}): backends {backends:?} do not compute {compute} (kv {kv}); \
+         list backends registered for this format"
+    )]
+    BackendFormatMismatch {
+        kind: KernelKind,
+        role: String,
+        backends: Vec<&'static str>,
+        compute: String,
+        kv: String,
+    },
+
     /// None of a position's candidate backends can run a launch shape the
     /// position issues.
     #[error("{role} ({kind}): none of backends {backends:?} can run {launch}")]
