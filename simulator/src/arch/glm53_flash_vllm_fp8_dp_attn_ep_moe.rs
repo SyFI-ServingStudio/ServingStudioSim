@@ -68,6 +68,23 @@
 //!
 //! - `expert_exchange: FixedPattern`: the NVFP4 exchange as the fixed-pattern
 //!   MNNVL all-gather + reduce-scatter ([`FixedExpertExchange`], rows at the EP size).
+//! - `expert_exchange: MegaMoe`: DeepGEMM's `nvfp4_mega_moe` (vLLM's
+//!   `MEGA_MOE_NVFP4` experts, NVFP4 checkpoint): one launch per rank does the
+//!   dispatch, the routed experts, the combine and the bf16 shared expert, so
+//!   the expert sections are
+//!
+//!   ```text
+//!   Max_ranks[gate, top-k select, NVFP4 input staging] + mega MoE(n_max, T)
+//!   ```
+//!
+//!   priced at the busiest rank's rows and the group's total (the kernel
+//!   waits for every rank inside). No shared expert runs outside it, on either
+//!   stream, and its output is routed + shared already, so the boundary after
+//!   the layer is the plain fused mHC post/pre (one block output; no add).
+//!   The input staging (`prepare_megamoe_nvfp4_inputs`: per-token NVFP4
+//!   quant, top-k repack, bf16 shared-expert copy) is priced as the NVFP4
+//!   dispatch quant. An engine loads one weight layout at startup, so this is
+//!   a deployment choice, never a per-shape best-of.
 //! - `kda_tp_gpus = b > 1`: the KDA layers only run tensor-parallel over
 //!   groups of `b` ranks. Every rank still owns its requests (scheduler, KV
 //!   cache, DSA layers, FFN and MoE stay rank-local); each KDA layer
@@ -101,8 +118,10 @@ use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPos
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MegaMoeKernel,
+    MegaMoeKernelConfig, MegaMoeKernelInput,
     MhcFusedPostPreRmsNormKernel, MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormKernel,
     MhcPreRmsNormKernel, MhcRmsNormKernelInput, MoeEpAllGatherKernel, MoeEpAllGatherKernelConfig,
     MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernel, MoeEpQuantizedAllGatherKernelConfig,
@@ -127,6 +146,8 @@ const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
 /// The NVFP4 modular experts take the routing chosen before the dispatch.
 const NVFP4_ROUTED_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_routed_sm100"];
 const ROUTER_SELECT_BACKENDS: &[&str] = &["triton"];
+/// vLLM's DeepGEMM `nvfp4_mega_moe` (`expert_exchange: MegaMoe`).
+const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
 /// vLLM's after-MoE boundary with the shared + routed add read by the post
 /// kernel (`moe_combine_add_in_mhc_post`).
 const MHC_POST_ADDEND_BACKENDS: &[&str] = &["vllm_tilelang_post_addend"];
@@ -211,10 +232,13 @@ pub enum ExpertExchange {
     MeasuredAllgather,
     /// [`FixedExpertExchange`] (NVFP4; rows at the EP size).
     FixedPattern,
+    /// DeepGEMM's `nvfp4_mega_moe`: dispatch, routed and shared experts and
+    /// combine in one launch per rank (NVFP4; module doc).
+    MegaMoe,
 }
 
 /// The `expert_exchange` choices the launcher schema advertises.
-pub const EXPERT_EXCHANGES: [&str; 2] = ["measured_allgather", "fixed_pattern"];
+pub const EXPERT_EXCHANGES: [&str; 3] = ["measured_allgather", "fixed_pattern", "mega_moe"];
 
 #[derive(Clone, Debug)]
 pub struct Glm53FlashDpAttnEpConfigs {
@@ -236,6 +260,9 @@ pub struct Glm53FlashDpAttnEpConfigs {
     /// `Some` under `ExpertExchange::FixedPattern`, in place of `dispatch` /
     /// `combine`.
     pub fixed_exchange: Option<FixedExpertExchangeConfig>,
+    /// `Some` under `ExpertExchange::MegaMoe`, in place of `dispatch`, the
+    /// routed experts, `combine` and the shared expert.
+    pub mega_moe: Option<MegaMoeKernelConfig>,
     /// `Some` under `kda_tp_gpus > 1`.
     pub kda_gather_scatter: Option<GroupGatherScatterConfig>,
     /// `Some` under `moe_combine_add_in_mhc_post`: the boundary after an MoE
@@ -298,7 +325,14 @@ pub fn build_configs(
     } else {
         None
     };
-    let mhc_post_addend = parallel.moe_combine_add_in_mhc_post.then(|| {
+    let mega = parallel.expert_exchange == ExpertExchange::MegaMoe;
+    if mega && model.quant != Glm53FlashQuant::Nvfp4 {
+        return Err(fit_failed(
+            "the mega MoE exchange runs DeepGEMM's nvfp4_mega_moe: it needs the NVFP4 checkpoint",
+        ));
+    }
+    // The mega MoE returns routed + shared as one block output: no add to fold.
+    let mhc_post_addend = (parallel.moe_combine_add_in_mhc_post && !mega).then(|| {
         // The boundary after a dense layer has no MoE output to add.
         local.groups = split_groups_after_dense(model, std::mem::take(&mut local.groups));
         MhcFusedSumKernelConfig {
@@ -313,7 +347,7 @@ pub fn build_configs(
     });
     let max_total_tokens = RANK_TOKEN_BUDGET * u32::from(dp);
     let fixed_exchange = match parallel.expert_exchange {
-        ExpertExchange::MeasuredAllgather => None,
+        ExpertExchange::MeasuredAllgather | ExpertExchange::MegaMoe => None,
         ExpertExchange::FixedPattern if model.quant != Glm53FlashQuant::Nvfp4 => {
             return Err(fit_failed(
                 "the fixed-pattern expert exchange moves NVFP4 activations: it needs the \
@@ -328,6 +362,28 @@ pub fn build_configs(
             max_total_tokens,
         )),
     };
+    let mega_moe = mega.then(|| MegaMoeKernelConfig {
+        backends: MEGA_MOE_BACKENDS.to_vec(),
+        gpu_name: gpu.clone(),
+        ep_size: dp.into(),
+        hidden_size: model.hidden.into(),
+        intermediate_size: model.moe_intermediate_size.into(),
+        num_experts: model.n_routed_experts,
+        num_shared_experts: model.n_shared_experts,
+        top_k: model.num_experts_per_tok,
+        // vLLM MEGA_MOE_NVFP4: per-token NVFP4 dispatch, NVFP4 routed
+        // weights, the checkpoint's bf16 shared expert fused.
+        activation_dtype: DType::Nvfp4E2m1,
+        weight_dtype: DType::Nvfp4E2m1,
+        shared_dtype: DType::Bf16,
+        max_tokens_per_rank: RANK_TOKEN_BUDGET,
+        // Every routed layer's demand folded at the group total, as the
+        // routed experts of every other exchange are; no redundant slots.
+        expert_demand: demand.clone(),
+        placement: SlotPlacement::Contiguous,
+        // Already the fold: the skewed cells draw from it too.
+        skew_demand: None,
+    });
     let mut template = local.routed[0].clone();
     template.ep_size = dp;
     if model.quant == Glm53FlashQuant::Nvfp4 {
@@ -390,6 +446,7 @@ pub fn build_configs(
         kda_tp1,
         parallel: parallel.clone(),
         fixed_exchange,
+        mega_moe,
         kda_gather_scatter,
         mhc_post_addend,
     })
@@ -462,7 +519,8 @@ struct MoeBlock {
     router: Glm53MoeRouterLocalWorklet,
     /// `None` under `moe_input_copy: false`.
     input_glue: Option<Op<ElementwiseKernel>>,
-    shared_expert: Glm53MlpLocalWorklet,
+    /// `None` under the mega MoE, which runs it inside the kernel.
+    shared_expert: Option<Glm53MlpLocalWorklet>,
     router_select: Option<Op<ElementwiseKernel>>,
     dispatch_quant: Glm53ActivationQuant,
     exchange: Exchange,
@@ -480,6 +538,8 @@ enum Exchange {
         combine: Op<MoeEpReduceScatterKernel>,
     },
     Fixed(FixedExpertExchange),
+    /// One launch per rank: dispatch, routed and shared experts, combine.
+    Mega(Op<MegaMoeKernel>),
 }
 
 enum Ffn {
@@ -663,13 +723,14 @@ impl LayerGroup {
     /// One rank's FFN boundary, then its dense FFN or, for an MoE layer, its
     /// main-stream shared expert (T_r > 256).
     fn compile_ffn_local(&self, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
-        vec![
-            self.ffn_boundary.compile(builder),
-            match &self.ffn {
-                Ffn::Dense(worklet) => worklet.compile(builder),
-                Ffn::Moe(block) => block.shared_expert.compile(builder),
-            },
-        ]
+        let mut leaves = vec![self.ffn_boundary.compile(builder)];
+        match &self.ffn {
+            Ffn::Dense(worklet) => leaves.push(worklet.compile(builder)),
+            Ffn::Moe(block) => {
+                leaves.extend(block.shared_expert.as_ref().map(|shared| shared.compile(builder)))
+            }
+        }
+        leaves
     }
 
     fn eval(&self, batch: &NormalizedBatch, ev: &mut Evaluator) {
@@ -717,11 +778,15 @@ impl LayerGroup {
             Ffn::Dense(worklet) => {
                 worklet.eval(&Glm53MlpLocalWorkletInput { num_tokens: rows }, ev)
             }
-            Ffn::Moe(block) => block.shared_expert.eval_or_zero(
-                &Glm53MlpLocalWorkletInput { num_tokens: rows },
-                rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
-                ev,
-            ),
+            Ffn::Moe(block) => {
+                if let Some(shared) = &block.shared_expert {
+                    shared.eval_or_zero(
+                        &Glm53MlpLocalWorkletInput { num_tokens: rows },
+                        rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+                        ev,
+                    )
+                }
+            }
         }
     }
 }
@@ -732,6 +797,23 @@ impl MoeBlock {
     /// on the aux stream), then the per-rank shared + routed add. Exactly one
     /// chain copy is non-zero per step.
     fn compile_expert_sections(&self, dp: usize, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
+        if let Exchange::Mega(op) = &self.exchange {
+            return vec![
+                self.compile_pre_dispatch(dp, builder),
+                CostNode::Labeled {
+                    label: format!(
+                        "{} (MoE) [DeepGEMM nvfp4 mega MoE over EP{dp}: dispatch, routed experts, \
+                         fused bf16 shared expert, combine; busiest rank and group total]",
+                        self.name
+                    ),
+                    child: Box::new(op.compile(builder)),
+                },
+            ];
+        }
+        let shared_expert = self
+            .shared_expert
+            .as_ref()
+            .expect("every exchange but the mega MoE runs the shared expert outside it");
         let path = match &self.exchange {
             Exchange::Measured { .. } => format!(
                 "all_gatherv -> EP{} routed experts -> reduce_scatterv",
@@ -742,15 +824,14 @@ impl MoeBlock {
                 FixedExpertExchange::LABEL,
                 self.fused_moe.len()
             ),
+            Exchange::Mega(_) => unreachable!("returned above"),
         };
         let beside_shared = self.compile_routed_chain(dp, builder);
         let concurrent_shared = CostNode::Labeled {
             label: format!("{}.aux_stream_shared_expert [Max over DP ranks]", self.name),
             child: Box::new(CostNode::Max {
                 overlap: 1.0,
-                children: (0..dp)
-                    .map(|_| self.shared_expert.compile(builder))
-                    .collect(),
+                children: (0..dp).map(|_| shared_expert.compile(builder)).collect(),
             }),
         };
         let mut sections = vec![
@@ -785,7 +866,8 @@ impl MoeBlock {
     /// The main-stream chain: each rank's gate, top-k select, routed-input
     /// copy and dispatch quant, then the dispatch, the routed experts (max
     /// over EP ranks) and the combine.
-    fn compile_routed_chain(&self, dp: usize, builder: &mut CostTreeBuilder) -> CostNode {
+    /// Each rank's gate, top-k select, routed-input copy and dispatch quant.
+    fn compile_pre_dispatch(&self, dp: usize, builder: &mut CostTreeBuilder) -> CostNode {
         let ranks = (0..dp)
             .map(|_| {
                 let mut leaves = vec![self.router.compile(builder)];
@@ -795,7 +877,7 @@ impl MoeBlock {
                 CostNode::Sum(leaves)
             })
             .collect();
-        let pre_dispatch = CostNode::Labeled {
+        CostNode::Labeled {
             label: format!(
                 "{}.pre_dispatch [Max over DP ranks: gate, select, quant]",
                 self.name
@@ -804,10 +886,15 @@ impl MoeBlock {
                 overlap: 1.0,
                 children: ranks,
             }),
-        };
+        }
+    }
+
+    fn compile_routed_chain(&self, dp: usize, builder: &mut CostTreeBuilder) -> CostNode {
+        let pre_dispatch = self.compile_pre_dispatch(dp, builder);
         let dispatch = match &self.exchange {
             Exchange::Measured { dispatch, .. } => dispatch.compile(builder),
             Exchange::Fixed(exchange) => exchange.compile_dispatch(builder),
+            Exchange::Mega(_) => unreachable!("the mega MoE has no routed chain"),
         };
         let experts = CostNode::Labeled {
             label: format!("{}.ep_ranks (max over EP ranks)", self.name),
@@ -823,12 +910,27 @@ impl MoeBlock {
         let combine = match &self.exchange {
             Exchange::Measured { combine, .. } => combine.compile(builder),
             Exchange::Fixed(exchange) => exchange.compile_combine(builder),
+            Exchange::Mega(_) => unreachable!("the mega MoE has no routed chain"),
         };
         CostNode::Sum(vec![pre_dispatch, dispatch, experts, combine])
     }
 
     fn eval_expert_sections(&self, batch: &NormalizedBatch, ev: &mut Evaluator) {
         let tokens: Vec<u32> = batch.ranks.iter().map(|rank| rank.rows).collect();
+        if let Exchange::Mega(op) = &self.exchange {
+            self.eval_pre_dispatch(&tokens, ev);
+            // Every rank enters with its rows (the common graph size under a
+            // CUDA graph, an idle rank's dummy batch eager) and routes only its
+            // real tokens; each picks its tile from its own entered rows.
+            let routed: Vec<u32> = batch.ranks.iter().map(|rank| rank.routed_rows).collect();
+            let input = MegaMoeKernelInput::from_rank_rows(&tokens, &routed);
+            push(op, input, ev);
+            return;
+        }
+        let shared_expert = self
+            .shared_expert
+            .as_ref()
+            .expect("every exchange but the mega MoE runs the shared expert outside it");
         let aux_stream = tokens
             .iter()
             .any(|&rows| rows > 0 && rows <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD);
@@ -836,7 +938,7 @@ impl MoeBlock {
         self.eval_routed_chain(batch, &tokens, ev);
         let beside_shared = beside_shared..ev.filled();
         for &rows in &tokens {
-            self.shared_expert.eval_or_zero(
+            shared_expert.eval_or_zero(
                 &Glm53MlpLocalWorkletInput { num_tokens: rows },
                 rows > SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
                 ev,
@@ -856,7 +958,7 @@ impl MoeBlock {
         }
     }
 
-    fn eval_routed_chain(&self, batch: &NormalizedBatch, tokens: &[u32], ev: &mut Evaluator) {
+    fn eval_pre_dispatch(&self, tokens: &[u32], ev: &mut Evaluator) {
         for &rows in tokens {
             self.router
                 .eval(&Glm53MoeRouterLocalWorkletInput { num_tokens: rows }, ev);
@@ -868,6 +970,10 @@ impl MoeBlock {
             }
             self.dispatch_quant.eval_or_zero(rows, false, ev);
         }
+    }
+
+    fn eval_routed_chain(&self, batch: &NormalizedBatch, tokens: &[u32], ev: &mut Evaluator) {
+        self.eval_pre_dispatch(tokens, ev);
         match &self.exchange {
             Exchange::Measured { dispatch, .. } => dispatch.eval(
                 MoeEpCollectiveKernelInput {
@@ -876,6 +982,7 @@ impl MoeBlock {
                 ev,
             ),
             Exchange::Fixed(exchange) => exchange.eval_dispatch(tokens, ev),
+            Exchange::Mega(_) => unreachable!("the mega MoE has no routed chain"),
         }
         let input = Nvfp4FusedMoeKernelInput {
             num_tokens: batch.gathered_tokens,
@@ -892,6 +999,7 @@ impl MoeBlock {
                 ev,
             ),
             Exchange::Fixed(exchange) => exchange.eval_combine(tokens, ev),
+            Exchange::Mega(_) => unreachable!("the mega MoE has no routed chain"),
         }
     }
 }
@@ -906,7 +1014,7 @@ pub struct Glm53FlashDpAttnEpModel {
     /// speculative verify.
     pub verify_width: u32,
     cudagraph_capture_sizes: Vec<u32>,
-    fixed_exchange: bool,
+    expert_exchange: ExpertExchange,
     embedding: Op<ElementwiseKernel>,
     hc_expand: Op<ElementwiseKernel>,
     groups: Vec<LayerGroup>,
@@ -1024,7 +1132,7 @@ pub fn build(
             sizes.dedup();
             sizes
         },
-        fixed_exchange: cfg.fixed_exchange.is_some(),
+        expert_exchange: cfg.parallel.expert_exchange,
         kv_cache_layout,
         kda_commit: tp_arch::kda_commit_plan(&tp1),
         kda_commitless_verify: tp_arch::commitless_verify(&tp1),
@@ -1142,11 +1250,21 @@ fn build_moe(
             )
         })
         .transpose()?;
-    let shared_expert = Glm53MlpLocalWorklet::build(
-        format!("{m}.shared_expert"),
-        resolved.local.shared_expert.clone(),
-        bridge,
-    )?;
+    let mega = cfg
+        .mega_moe
+        .clone()
+        .map(|mega| atomic(m, "mega_moe", mega, MegaMoeKernel::build, bridge))
+        .transpose()?;
+    let shared_expert = mega
+        .is_none()
+        .then(|| {
+            Glm53MlpLocalWorklet::build(
+                format!("{m}.shared_expert"),
+                resolved.local.shared_expert.clone(),
+                bridge,
+            )
+        })
+        .transpose()?;
     let router_select = cfg
         .router_select
         .clone()
@@ -1164,6 +1282,7 @@ fn build_moe(
         .map(|fixed| FixedExpertExchange::build(m, fixed.clone(), bridge))
         .transpose()?;
     let dispatch = match (&fixed, cfg.dispatch.clone()) {
+        _ if mega.is_some() => None,
         (Some(_), _) => None,
         (None, Glm53FlashDispatchConfig::Fp8(dispatch)) => Some(Dispatch::Fp8(atomic(
             m,
@@ -1183,6 +1302,7 @@ fn build_moe(
     let fused_moe = resolved
         .routed
         .iter()
+        .filter(|_| mega.is_none())
         .enumerate()
         .map(|(rank, routed)| {
             atomic(
@@ -1194,9 +1314,10 @@ fn build_moe(
             )
         })
         .collect::<std::result::Result<_, _>>()?;
-    let exchange = match (fixed, dispatch) {
-        (Some(fixed), _) => Exchange::Fixed(fixed),
-        (None, Some(dispatch)) => Exchange::Measured {
+    let exchange = match (mega, fixed, dispatch) {
+        (Some(mega), _, _) => Exchange::Mega(mega),
+        (None, Some(fixed), _) => Exchange::Fixed(fixed),
+        (None, None, Some(dispatch)) => Exchange::Measured {
             dispatch,
             combine: atomic(
                 m,
@@ -1206,11 +1327,10 @@ fn build_moe(
                 bridge,
             )?,
         },
-        (None, None) => unreachable!("a measured exchange builds its dispatch"),
+        (None, None, None) => unreachable!("a measured exchange builds its dispatch"),
     };
-    let combine_glue = cfg
-        .mhc_post_addend
-        .is_none()
+    // The mega MoE's output is already routed + shared: no add.
+    let combine_glue = (cfg.mhc_post_addend.is_none() && cfg.mega_moe.is_none())
         .then(|| {
             atomic(
                 m,
@@ -1297,10 +1417,10 @@ impl Glm53FlashDpAttnEpModel {
                     String::new()
                 },
                 self.dp_size,
-                if self.fixed_exchange {
-                    "fixed-pattern all-gather + reduce-scatter"
-                } else {
-                    "all_gatherv/reduce_scatterv"
+                match self.expert_exchange {
+                    ExpertExchange::FixedPattern => "fixed-pattern all-gather + reduce-scatter",
+                    ExpertExchange::MeasuredAllgather => "all_gatherv/reduce_scatterv",
+                    ExpertExchange::MegaMoe => "DeepGEMM nvfp4 mega MoE",
                 },
                 self.max_model_len
             ),
@@ -1445,6 +1565,12 @@ struct RankBatch {
     /// Rows every kernel outside attention runs on: the scheduled tokens, the
     /// dummy batch of an idle rank, or the common graph size.
     rows: u32,
+    /// The rank's scheduled tokens, the rows it routes to the experts: vLLM
+    /// marks CUDA-graph padding and an idle rank's whole dummy batch
+    /// `is_padding` (`gpu_model_runner.py` `_prepare_padding_mask`, the dummy
+    /// run passes 0 unpadded tokens) and MegaMoE routes those rows nowhere
+    /// (`VLLM_MOE_SKIP_PADDING`, on by default).
+    routed_rows: u32,
     /// lm_head rows: one per prefill request plus every verify row of a
     /// decode request (none for a dummy batch).
     logits_rows: u32,
@@ -1559,6 +1685,7 @@ fn normalize_input(
         };
         ranks.push(RankBatch {
             rows: total.max(verify_width),
+            routed_rows: total,
             // vLLM's target logits: one row per prefill request plus every
             // verify row of a decode request (`num_reqs + num_draft_tokens`).
             logits_rows: group.prefill_chunk_pairs.len() as u32 + decode_tokens,
@@ -1866,6 +1993,57 @@ mod tests {
         assert_eq!(batch.ranks[2].logits_rows, 0);
         assert_eq!(batch.ranks[2].dsa.decode_kv_lens, [1]);
         assert_eq!(batch.ranks[1].dsa.prefill_chunk_pairs, [(8192, 384)]);
+    }
+
+    /// Catches the mega MoE routing CUDA-graph padding or an idle rank's
+    /// dummy batch: those rows enter the layer but vLLM routes them nowhere.
+    #[test]
+    fn routed_rows_are_the_scheduled_tokens_only() {
+        let groups = || {
+            vec![
+                prefill(0, 3),
+                prefill(0, 17),
+                ArchGroupInput::default(),
+                prefill(0, 1),
+            ]
+        };
+        let graph = normalize_input(&input(groups()), 4, 1, 131072, 1, &[1, 2, 4, 8, 16, 24])
+            .unwrap();
+        let eager = normalize_input(&input(groups()), 4, 1, 131072, 1, &[]).unwrap();
+        for batch in [&graph, &eager] {
+            let routed: Vec<_> = batch.ranks.iter().map(|rank| rank.routed_rows).collect();
+            assert_eq!(routed, [3, 17, 0, 1]);
+        }
+        assert!(graph.ranks.iter().all(|rank| rank.rows == 24));
+        assert_eq!(eager.ranks[2].rows, 1);
+    }
+
+    /// Catches the mega MoE exchange leaving a dispatch, combine, routed or
+    /// shared-expert leaf beside its one launch per MoE layer group, or building on
+    /// the FP8 checkpoint it cannot run.
+    #[test]
+    fn mega_moe_exchange_is_one_launch_per_moe_layer() {
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let model = config("glm53_flash_nvfp4");
+        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
+        let mut par = parallel(8);
+        par.expert_exchange = ExpertExchange::MegaMoe;
+        par.moe_combine_add_in_mhc_post = true;
+        let configs = build_configs(&model, &par, &demand).unwrap();
+        let mega = configs.mega_moe.as_ref().unwrap();
+        assert_eq!((mega.ep_size, mega.top_k), (8, model.num_experts_per_tok));
+        assert!(configs.fixed_exchange.is_none());
+        // The kernel returns routed + shared: no add for the boundary to fold.
+        assert!(configs.mhc_post_addend.is_none());
+        let built = build("unified".into(), resolve_configs(&configs), &bridge).unwrap();
+        let kinds: Vec<String> =
+            built.cost_log_manifest().slots.into_iter().map(|slot| slot.kind).collect();
+        // One launch per MoE layer group (the groups fold repeated layers).
+        let moe_groups = built.groups.iter().filter(|g| matches!(g.ffn, Ffn::Moe(_))).count();
+        assert_eq!(kinds.iter().filter(|kind| *kind == "mega_moe").count(), moe_groups);
+        assert!(!kinds.iter().any(|kind| kind.starts_with("moe_ep_") || kind.contains("fused_moe")));
+        assert!(build_configs(&model_cfg(), &par, &demand).is_err());
     }
 
     #[test]
