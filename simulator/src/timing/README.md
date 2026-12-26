@@ -150,6 +150,21 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   reason to reject a shape the production kernel runs. `dsa_sparse_mla_prefill`
   (bandwidth) and `compressed_sparse_mla_prefill` (64-request launches, then
   bandwidth) are the shipped examples.
+  `OffGrid::Cache` takes the cache's own form, except where that form is not
+  a measured trend: a `Cache3DLinear` or `Cache2DLinear(Clamp)` cache extends
+  each axis's last measured segment above its grid (per-axis rises add, a
+  falling segment adds nothing) and holds the edge below the first point
+  (`BackendCache::eval`). The trilinear form otherwise multiplies two
+  overshooting axes and, at an edge cell with a masked corner, falls back to
+  the edge value or below it.
+
+Every lookup that leaves measured data (off the grid, on a masked cell, or with
+no coverage) warns once per `(kernel instance, axis, side)` / masked / no-coverage
+key, naming the backend, the requested coordinate against the grid range and
+what the cache did (`timing/lookup_warn.rs`). The run's end logs a
+`[lookup-summary]` tally and writes `<log_dir>/raw/lookup_warnings.json`
+(`run` and `timing-predict`); an empty `entries` list means every lookup stayed
+on measured data. The hot path pays one compare per lookup.
 
 ## Cross-language identity (must stay equal)
 

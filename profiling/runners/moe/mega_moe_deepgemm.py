@@ -56,15 +56,24 @@ def profile_mega_moe_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
     return run_batch(kwargs_list)
 
 
-def run_batch(kwargs_list: list[dict], capacities: list[int] | None = None) -> list[RunnerResult]:
+def run_batch(
+    kwargs_list: list[dict],
+    capacities: list[int] | None = None,
+    *,
+    layer_cls: type | None = None,
+    validate: Any = None,
+) -> list[RunnerResult]:
     """Profile every spec in one rank group. ``capacities`` pins each spec's
     symmetric-buffer capacity (diagnostics only); by default a geometry group
-    uses its largest token count."""
+    uses its largest token count. ``layer_cls`` / ``validate`` select the
+    backend (this module's fp8xfp4 ``_Layer`` by default)."""
     if not kwargs_list:
         return []
+    layer_cls = layer_cls or _Layer
+    validate = validate or _validate
     try:
         for spec in kwargs_list:
-            _validate(**spec)
+            validate(**spec)
         ep_sizes = {int(spec["ep_size"]) for spec in kwargs_list}
         if len(ep_sizes) != 1:
             raise ProfilerNotImplemented("all batch specs must use the same ep_size")
@@ -74,7 +83,7 @@ def run_batch(kwargs_list: list[dict], capacities: list[int] | None = None) -> l
         return all_error(len(kwargs_list), str(exc))
     try:
         payloads = TorchMpLauncher(ep_sizes.pop()).run(
-            _per_rank_batch, specs=kwargs_list, capacities=capacities
+            _per_rank_batch, specs=kwargs_list, capacities=capacities, layer_cls=layer_cls
         )
     except Exception as exc:  # noqa: BLE001 - the rank group tore down; fail the chunk
         return all_error(len(kwargs_list), str(exc))
@@ -94,6 +103,31 @@ def run_batch(kwargs_list: list[dict], capacities: list[int] | None = None) -> l
 
 
 def _validate(
+    *,
+    activation_dtype: DType | str,
+    weight_dtype: DType | str,
+    shared_dtype: DType | str | None = None,
+    **spec: Any,
+) -> None:
+    if DType.from_value(activation_dtype) is not DType.MXFP8_E4M3:
+        raise ProfilerNotImplemented("deepgemm_sm100 mega_moe needs activation_dtype=mxfp8_e4m3")
+    if DType.from_value(weight_dtype) is not DType.MXFP4_E2M1:
+        raise ProfilerNotImplemented("deepgemm_sm100 mega_moe needs weight_dtype=mxfp4_e2m1")
+    if shared_dtype is not None and DType.from_value(shared_dtype) is not DType.MXFP8_E4M3:
+        raise ProfilerNotImplemented("deepgemm_sm100 mega_moe fuses an mxfp8_e4m3 shared expert")
+    validate_geometry(**spec)
+
+
+def rank_counts(
+    num_tokens: int, ep_size: int, per_rank_tokens: Any = None
+) -> list[int]:
+    """Every rank's token count: ``per_rank_tokens``, or ``num_tokens`` on each rank."""
+    if not per_rank_tokens:
+        return [int(num_tokens)] * int(ep_size)
+    return [int(t) for t in per_rank_tokens]
+
+
+def validate_geometry(
     ep_size: int,
     num_tokens: int,
     hidden_size: int,
@@ -101,14 +135,11 @@ def _validate(
     num_experts: int,
     num_shared_experts: int,
     top_k: int,
-    activation_dtype: DType | str,
-    weight_dtype: DType | str,
     per_slot_rows: list[int] | tuple[int, ...],
+    per_rank_tokens: Any = None,
+    token_layout: str | None = None,
 ) -> None:
-    if DType.from_value(activation_dtype) is not DType.MXFP8_E4M3:
-        raise ProfilerNotImplemented("deepgemm_sm100 mega_moe needs activation_dtype=mxfp8_e4m3")
-    if DType.from_value(weight_dtype) is not DType.MXFP4_E2M1:
-        raise ProfilerNotImplemented("deepgemm_sm100 mega_moe needs weight_dtype=mxfp4_e2m1")
+    """The shape checks every mega_moe backend shares."""
     # ep_size 1 is DeepGEMM's single-process mode (tests/test_mega_moe.py
     # --num-processes 1): every expert local, no NVLink traffic.
     if ep_size < 1:
@@ -122,37 +153,53 @@ def _validate(
         raise ValueError("hidden_size and intermediate_size must be multiples of 128")
     if num_shared_experts < 0 or not 1 <= top_k <= num_experts:
         raise ValueError("bad num_shared_experts or top_k")
+    if token_layout not in (None, "ragged", "padded"):
+        raise ValueError(f"token_layout must be ragged or padded, got {token_layout!r}")
+    counts = rank_counts(num_tokens, ep_size, per_rank_tokens)
+    if per_rank_tokens:
+        if len(counts) != ep_size:
+            raise ValueError(f"per_rank_tokens has {len(counts)} entries, ep_size={ep_size}")
+        if counts[0] != num_tokens or max(counts) != num_tokens or min(counts) < 0:
+            raise ValueError(
+                "per_rank_tokens must start with num_tokens, the most of any rank, and be "
+                "non-negative"
+            )
+        if len(set(counts)) == 1:
+            # One call, one key: the equal split is spelled by leaving it out.
+            raise ValueError("an equal split leaves per_rank_tokens out")
     rows = [int(r) for r in per_slot_rows]
     if len(rows) != num_experts:
         raise ValueError(f"per_slot_rows has {len(rows)} entries, num_experts={num_experts}")
-    group_tokens = ep_size * num_tokens
+    group_tokens = sum(counts)
     if min(rows) < 0 or sum(rows) != group_tokens * top_k:
-        raise ValueError("per_slot_rows must be non-negative and sum to ep_size*num_tokens*top_k")
+        raise ValueError("per_slot_rows must be non-negative and sum to the group's tokens*top_k")
     if max(rows) > group_tokens:
         raise ValueError("a slot cannot receive more rows than the group has tokens")
 
 
-def slot_topk(per_slot_rows: list[int], ep_size: int, num_tokens: int, top_k: int) -> Any:
-    """``[ep_size, num_tokens, top_k]`` distinct slot ids whose histogram is
-    exactly ``per_slot_rows``.
+def slot_topk(per_slot_rows: list[int], rank_tokens: list[int], top_k: int) -> list[Any]:
+    """Per rank, ``[rank_tokens[r], top_k]`` distinct slot ids; together their
+    histogram is exactly ``per_slot_rows``.
 
-    The ``ep_size * num_tokens * top_k`` (token, k) pairs are filled column by
-    column (pair ``j`` is token ``j % N``, choice ``j // N``) with every slot
-    repeated by its row count. A slot never covers more than ``N`` consecutive
-    pairs, so a token never meets the same slot twice, whatever order the slots
-    come in. The slot order and the group tokens are shuffled (fixed seed), so
-    a slot's rows come from scattered tokens of every source rank and a
-    token's slots are unrelated, as with a real router; filling in slot order
-    instead gives each slot one contiguous run of tokens.
+    The ``T * top_k`` (token, k) pairs of the group's ``T = sum(rank_tokens)``
+    tokens are filled column by column (pair ``j`` is token ``j % T``, choice
+    ``j // T``) with every slot repeated by its row count. A slot never covers
+    more than ``T`` consecutive pairs, so a token never meets the same slot
+    twice, whatever order the slots come in. The slot order and the group
+    tokens are shuffled (fixed seed), so a slot's rows come from scattered
+    tokens of every source rank, each rank's share following its token count,
+    and a token's slots are unrelated, as with a real router; filling in slot
+    order instead gives each slot one contiguous run of tokens. Rank ``r`` takes
+    the next ``rank_tokens[r]`` shuffled tokens.
     """
     import numpy as np
 
     rng = np.random.default_rng(_SEED)
-    n = ep_size * num_tokens
+    n = sum(rank_tokens)
     order = rng.permutation(len(per_slot_rows))
     flat = np.repeat(order.astype(np.int64), np.asarray(per_slot_rows, dtype=np.int64)[order])
     pairs = flat.reshape(top_k, n).T[rng.permutation(n)]  # [group token, k]
-    return pairs.reshape(ep_size, num_tokens, top_k)
+    return np.split(pairs, np.cumsum(rank_tokens)[:-1])
 
 
 def _geometry(spec: dict) -> tuple:
@@ -166,7 +213,12 @@ def _geometry(spec: dict) -> tuple:
 
 
 def _per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict], capacities: list[int] | None
+    *,
+    rank: int,
+    world_size: int,
+    specs: list[dict],
+    capacities: list[int] | None,
+    layer_cls: type,
 ) -> list[dict] | None:
     import torch
 
@@ -182,14 +234,19 @@ def _per_rank_batch(
             buckets: dict[int, list[int]] = {}
             for i in indices:
                 buckets.setdefault(int(capacities[i]), []).append(i)
-        layer = _Layer(rank, world_size, *geometry)
+        layer = layer_cls(rank, world_size, *geometry)
         try:
             layer.check(min(_CHECK_TOKENS, min(int(specs[i]["num_tokens"]) for i in indices)))
             for capacity, members in buckets.items():
                 layer.allocate(capacity)
                 for i in members:
+                    spec = specs[i]
                     payloads[i] = layer.measure(
-                        int(specs[i]["num_tokens"]), specs[i]["per_slot_rows"]
+                        rank_counts(
+                            int(spec["num_tokens"]), world_size, spec.get("per_rank_tokens")
+                        ),
+                        spec["per_slot_rows"],
+                        padded=spec.get("token_layout") == "padded",
                     )
         finally:
             layer.destroy()
@@ -280,13 +337,21 @@ class _Layer:
             mma_type=MMA_TYPE,
         )
 
-    def _inputs(self, num_tokens: int, per_slot_rows: Any = None) -> dict[str, Any]:
+    def _routing(
+        self,
+        num_tokens: int,
+        rank_tokens: list[int] | None = None,
+        per_slot_rows: Any = None,
+    ) -> dict[str, Any]:
+        """BF16 hidden states and top-k of this rank's ``num_tokens`` rows. Rows
+        past this rank's own count (``padded``) are routed nowhere (id -1, weight
+        0), as vLLM's padding mask stages them."""
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(_SEED * 7 + self.rank)
         x = torch.randn(
             (num_tokens, self.hidden), device="cuda", dtype=torch.bfloat16, generator=generator
         )
-        x_fp8, x_sf, _ = _cast_fp8(torch, x)
+        padding = None
         if per_slot_rows is None:
             # Uniform distinct slots (the correctness check only).
             topk_idx = (
@@ -295,14 +360,28 @@ class _Layer:
                 .indices
             )
         else:
-            ids = slot_topk(
-                [int(r) for r in per_slot_rows], self.world_size, num_tokens, self.top_k
-            )[self.rank]
-            topk_idx = torch.from_numpy(ids.copy()).to(device="cuda", dtype=torch.int64)
+            ids = slot_topk([int(r) for r in per_slot_rows], rank_tokens, self.top_k)[self.rank]
+            topk_idx = torch.full((num_tokens, self.top_k), -1, device="cuda", dtype=torch.int64)
+            topk_idx[: len(ids)] = torch.from_numpy(ids.copy()).to("cuda")
+            if len(ids) < num_tokens:
+                padding = torch.zeros((num_tokens,), device="cuda", dtype=torch.bool)
+                padding[len(ids) :] = True
         topk_weights = torch.rand(
             (num_tokens, self.top_k), device="cuda", dtype=torch.float, generator=generator
         )
-        return {"x_fp8": x_fp8, "x_sf": x_sf, "topk_idx": topk_idx, "topk_weights": topk_weights}
+        if padding is not None:
+            topk_weights[padding] = 0
+        return {"x": x, "topk_idx": topk_idx, "topk_weights": topk_weights, "padding": padding}
+
+    def _inputs(
+        self,
+        num_tokens: int,
+        rank_tokens: list[int] | None = None,
+        per_slot_rows: Any = None,
+    ) -> dict[str, Any]:
+        inputs = self._routing(num_tokens, rank_tokens, per_slot_rows)
+        inputs["x_fp8"], inputs["x_sf"], _ = _cast_fp8(self.torch, inputs["x"])
+        return inputs
 
     def _write_inputs(self, inputs: dict[str, Any], num_tokens: int, block_m: int) -> None:
         buffer = self.buffer
@@ -403,7 +482,9 @@ class _Layer:
         self.check_diff = max(diffs)
 
     # ---- timing --------------------------------------------------------
-    def measure(self, num_tokens: int, per_slot_rows: Any) -> dict:
+    def measure(self, rank_tokens: list[int], per_slot_rows: Any, padded: bool = False) -> dict:
+        """Time one call with ``rank_tokens[r]`` tokens on rank ``r``; under
+        ``padded`` every rank enters with ``max(rank_tokens)`` rows."""
         import torch.distributed as dist
 
         from profiling.profilers.cupti_kernel_profiler import (
@@ -413,10 +494,11 @@ class _Layer:
         from profiling.profilers.energy import energy_enabled
 
         torch = self.torch
+        num_tokens = max(rank_tokens) if padded else rank_tokens[self.rank]
         if num_tokens > self.buffer.num_max_tokens_per_rank:
             raise ValueError("num_tokens exceeds the symmetric buffer")
         block_m = self._block_m(num_tokens)
-        inputs = self._inputs(num_tokens, per_slot_rows)
+        inputs = self._inputs(num_tokens, rank_tokens, per_slot_rows)
         y = torch.empty((num_tokens, self.hidden), device="cuda", dtype=torch.bfloat16)
         token = torch.zeros((1,), device="cuda")
 
@@ -451,7 +533,7 @@ class _Layer:
         energy_j = (
             self._energy(time_ms, inputs, num_tokens, block_m, y) if energy_enabled() else 0.0
         )
-        flops, nbytes = self._work(inputs["topk_idx"], num_tokens)
+        flops, nbytes = self._work(inputs["topk_idx"], rank_tokens[self.rank])
         return {
             "time_ms": time_ms,
             "tflops": flops / (time_ms * 1e-3) / 1e12,
@@ -498,7 +580,8 @@ class _Layer:
         import torch.distributed as dist
 
         torch = self.torch
-        counts = torch.bincount(topk_idx.flatten(), minlength=self.num_experts)
+        routed = topk_idx.flatten()
+        counts = torch.bincount(routed[routed >= 0], minlength=self.num_experts)
         dist.all_reduce(counts)
         local = counts[self.rank * self.local_experts : (self.rank + 1) * self.local_experts]
         recv = int(local.sum())

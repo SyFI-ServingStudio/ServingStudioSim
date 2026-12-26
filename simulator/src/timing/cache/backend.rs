@@ -7,7 +7,7 @@
 
 use crate::timing::bridge::{BuildError, KernelKind, KernelMetrics};
 use crate::timing::cache::interp::{CoverageFlags, LeafMetrics};
-use crate::timing::cache::{build_cache, Cache, CacheKind, OutlierWarning, PeakRates};
+use crate::timing::cache::{build_cache, Cache, CacheKind, Extrapolation, OutlierWarning, PeakRates};
 use crate::timing::sweep::SweepGrid;
 
 /// Per-backend cache wrapper: a fitted `Box<dyn Cache>` and the range of each
@@ -15,10 +15,33 @@ use crate::timing::sweep::SweepGrid;
 pub(crate) struct BackendCache {
     cache: Box<dyn Cache>,
     bounds: Vec<(f64, f64)>,
+    /// The last two distinct points of each axis (`None` for a one-point
+    /// axis): the segment [`Self::eval_last_segment`] extends above the grid.
+    last_segments: Vec<Option<(f64, f64)>>,
+    /// Whether a lookup above the grid takes [`Self::eval_last_segment`]
+    /// instead of the cache's own off-grid form ([`extends_last_segment`]).
+    extend_last_segment: bool,
     /// [`PeakRates::network_bytes_per_flop`] and `network_bytes_per_byte`,
     /// read from the raw samples, because the fitted cells keep only FLOPs and
     /// HBM bytes.
     network_ratios: (f64, f64),
+}
+
+/// Cache kinds whose own answer above the grid is not a measured trend, and so
+/// extend each axis's last measured segment there instead:
+///
+/// - `Cache2DLinear(Clamp)` holds the edge value by design;
+/// - `Cache3DLinear` extends the trilinear form, whose cross terms multiply two
+///   overshooting axes, and falls back to a convex blend (the edge value)
+///   whenever the edge cell has a masked corner.
+///
+/// Below the first point they hold the edge (the near field is a
+/// launch-overhead plateau, where a far-field slope would run the time to
+/// zero). The other kinds keep their own form: `Cache1DLinear` already extends
+/// its edge segments, `Cache2DLinear(Product | Weighted)` their physics or
+/// fitted slopes, `Cache1DDirect` scales through the origin.
+pub(crate) fn extends_last_segment(kind: CacheKind) -> bool {
+    matches!(kind, CacheKind::Cache3DLinear | CacheKind::Cache2DLinear(Extrapolation::Clamp))
 }
 
 impl BackendCache {
@@ -30,6 +53,16 @@ impl BackendCache {
         samples: &[KernelMetrics],
     ) -> Result<(Self, Vec<OutlierWarning>), BuildError> {
         let (cache, warnings) = build_cache(kernel_kind, cache_kind, sweep_grid, samples)?;
+        let last_segments = sweep_grid
+            .axes()
+            .iter()
+            .map(|axis| {
+                let mut points = axis.clone();
+                points.sort_by(f64::total_cmp);
+                points.dedup();
+                (points.len() >= 2).then(|| (points[points.len() - 2], points[points.len() - 1]))
+            })
+            .collect();
         let bounds = sweep_grid
             .axes()
             .iter()
@@ -44,10 +77,39 @@ impl BackendCache {
             Self {
                 cache,
                 bounds,
+                last_segments,
+                extend_last_segment: extends_last_segment(cache_kind),
                 network_ratios: network_ratios(samples),
             },
             warnings,
         ))
+    }
+
+    /// `(min, max)` of each grid axis.
+    pub(crate) fn bounds(&self) -> &[(f64, f64)] {
+        &self.bounds
+    }
+
+    /// The cache's answer past its grid, in words (lookup warnings).
+    pub(crate) fn off_grid_policy(&self, kind: CacheKind) -> String {
+        match kind {
+            CacheKind::Cache3DLinear | CacheKind::Cache2DLinear(Extrapolation::Clamp)
+                if self.extend_last_segment =>
+            {
+                format!("{kind:?}: each axis's last measured segment extended above the grid, the edge held below")
+            }
+            CacheKind::Cache1DLinear => "Cache1DLinear: the edge segment extended".into(),
+            CacheKind::Cache1DDirect => {
+                "Cache1DDirect: through the origin above, the first bucket held below".into()
+            }
+            CacheKind::Cache2DLinear(Extrapolation::Product) => {
+                "Cache2DLinear(Product): the bilinear form extended".into()
+            }
+            CacheKind::Cache2DLinear(Extrapolation::Weighted) => {
+                "Cache2DLinear(Weighted): the edge plus the fitted top-band slope per axis".into()
+            }
+            other => format!("{other:?}: the cache's own form"),
+        }
     }
 
     /// Whether `sweep` lies within every axis's profiled range.
@@ -61,12 +123,7 @@ impl BackendCache {
     /// The answer past the grid that is the nearest grid point's: clamp
     /// `sweep` into the grid and read that point. Flagged `EXTRAPOLATED`.
     pub(crate) fn eval_at_edge(&self, sweep: &[f64]) -> LeafMetrics {
-        let clamped: Vec<f64> = sweep
-            .iter()
-            .zip(&self.bounds)
-            .map(|(&x, &(lo, hi))| x.clamp(lo, hi))
-            .collect();
-        let mut edge = self.cache.eval(&clamped);
+        let mut edge = self.cache.eval(&self.clamp(sweep));
         edge.coverage |= CoverageFlags::EXTRAPOLATED;
         edge
     }
@@ -80,7 +137,7 @@ impl BackendCache {
         let mut edge = self.eval_at_edge(sweep);
         let edge_bytes = f64::from(edge.m.bytes);
         if !(edge_bytes > 0.0 && edge_bytes.is_finite() && bytes.is_finite() && bytes >= 0.0) {
-            return self.cache.eval(sweep);
+            return self.eval(sweep);
         }
         edge.m.scale((bytes / edge_bytes) as f32);
         edge
@@ -88,8 +145,62 @@ impl BackendCache {
 
     /// Metrics fast path for CostTree eval — the caller (`Kernel::eval`)
     /// selects best-of-N itself. See `Cache::eval`.
+    ///
+    /// Past the top of an axis, a cache that would not follow a measured trend
+    /// there ([`extends_last_segment`]) extends the axis's last measured
+    /// segment instead: see [`Self::eval_last_segment`].
     pub(crate) fn eval(&self, sweep: &[f64]) -> LeafMetrics {
+        if self.extend_last_segment && !self.contains(sweep) {
+            return self.eval_last_segment(sweep);
+        }
         self.cache.eval(sweep)
+    }
+
+    /// The edge answer (the input clamped into the grid) plus, for each axis
+    /// the input passes the top of, that axis's last measured segment extended
+    /// linearly: `f(hi) + (x - hi) / (hi - prev) * (f(hi) - f(prev))`, both ends
+    /// read at the same clamped other coordinates. Per-axis rises add (no
+    /// cross term) and a falling segment adds nothing, so a larger shape never
+    /// prices below the edge. Below the first point the edge is held. Flagged
+    /// `EXTRAPOLATED`.
+    pub(crate) fn eval_last_segment(&self, sweep: &[f64]) -> LeafMetrics {
+        let clamped = self.clamp(sweep);
+        let mut out = self.cache.eval(&clamped);
+        if out.coverage.contains(CoverageFlags::NO_COVERAGE) {
+            return out;
+        }
+        let edge = out.m;
+        for (axis, &x) in sweep.iter().enumerate() {
+            let Some((prev, hi)) = self.last_segments[axis] else {
+                continue;
+            };
+            if x <= hi {
+                continue;
+            }
+            let mut at_prev = clamped.clone();
+            at_prev[axis] = prev;
+            let lower = self.cache.eval(&at_prev);
+            if lower.coverage.contains(CoverageFlags::NO_COVERAGE) {
+                continue;
+            }
+            let steps = ((x - hi) / (hi - prev)) as f32;
+            let rise = |top: f32, bottom: f32| (top - bottom).max(0.0) * steps;
+            out.m.time_ms += rise(edge.time_ms, lower.m.time_ms);
+            out.m.flops += rise(edge.flops, lower.m.flops);
+            out.m.bytes += rise(edge.bytes, lower.m.bytes);
+            out.m.energy_j += rise(edge.energy_j, lower.m.energy_j);
+        }
+        out.coverage |= CoverageFlags::EXTRAPOLATED;
+        out
+    }
+
+    /// `sweep` clamped into the grid on every axis.
+    fn clamp(&self, sweep: &[f64]) -> Vec<f64> {
+        sweep
+            .iter()
+            .zip(&self.bounds)
+            .map(|(&x, &(lo, hi))| x.clamp(lo, hi))
+            .collect()
     }
 
     /// Peak achieved rates over this backend's fitted grid — see
@@ -215,5 +326,71 @@ mod tests {
         assert!((at_bandwidth.m.time_ms - 10.0).abs() < 1e-4);
         assert!((at_bandwidth.m.energy_j - 10.0 / 3.0).abs() < 1e-4);
         assert!(at_bandwidth.coverage.contains(CoverageFlags::EXTRAPOLATED));
+    }
+
+    /// `f(x, y, z) = x + 10 y + 100 z` on a 3x2x2 grid, with the edge cell's
+    /// corner at (3, 2, 2) masked (NaN), fitted as `Cache3DLinear`.
+    fn linear_3d_with_masked_corner(f: impl Fn(f64, f64, f64) -> f64) -> BackendCache {
+        let axes = vec![vec![1.0, 2.0, 3.0], vec![1.0, 2.0], vec![1.0, 2.0]];
+        let mut samples = Vec::new();
+        for &x in &axes[0] {
+            for &y in &axes[1] {
+                for &z in &axes[2] {
+                    let masked = (x, y, z) == (3.0, 2.0, 2.0);
+                    samples.push(sample(if masked { f64::NAN } else { f(x, y, z) }));
+                }
+            }
+        }
+        BackendCache::fit("test_3d", "test", CacheKind::Cache3DLinear, &SweepGrid::new(axes), &samples)
+            .expect("fit")
+            .0
+    }
+
+    fn time(cache: &BackendCache, at: &[f64]) -> f32 {
+        let leaf = cache.eval(at);
+        if !cache.contains(at) {
+            assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED), "{at:?}");
+        }
+        leaf.m.time_ms
+    }
+
+    /// Above the grid the last measured segment of each axis carries on, also
+    /// when the edge cell has a masked corner (the trilinear form there falls
+    /// back to the edge value); the rises of two axes add.
+    #[test]
+    fn above_the_grid_a_3d_cache_extends_each_axis_last_segment() {
+        let cache = linear_3d_with_masked_corner(|x, y, z| x + 10.0 * y + 100.0 * z);
+        assert_eq!(time(&cache, &[5.0, 1.0, 1.0]), 115.0);
+        assert_eq!(time(&cache, &[5.0, 3.0, 1.0]), 135.0);
+        assert_eq!(time(&cache, &[3.0, 1.0, 4.0]), 413.0);
+    }
+
+    /// Below the first point the edge is held; a falling last segment adds
+    /// nothing (a larger shape never prices below the edge).
+    #[test]
+    fn below_the_grid_holds_and_a_falling_segment_adds_nothing() {
+        let cache = linear_3d_with_masked_corner(|x, y, z| x + 10.0 * y + 100.0 * z);
+        assert_eq!(time(&cache, &[0.25, 1.0, 1.0]), 111.0);
+        let falling = linear_3d_with_masked_corner(|x, y, z| 10.0 - x + 10.0 * y + 100.0 * z);
+        assert_eq!(time(&falling, &[6.0, 1.0, 1.0]), time(&falling, &[3.0, 1.0, 1.0]));
+    }
+
+    /// A `Clamp` 2D cache extends above the grid instead of holding the edge;
+    /// the other kinds keep their own off-grid form.
+    #[test]
+    fn only_clamp_and_3d_caches_take_the_last_segment() {
+        use crate::timing::cache::Extrapolation;
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![1.0, 2.0]]);
+        let samples: Vec<_> = [(1.0, 1.0), (1.0, 2.0), (2.0, 1.0), (2.0, 2.0)]
+            .iter()
+            .map(|&(x, y)| sample(x + 10.0 * y))
+            .collect();
+        let fit = |kind| BackendCache::fit("test_2d", "test", kind, &grid, &samples).unwrap().0;
+        let clamp = fit(CacheKind::Cache2DLinear(Extrapolation::Clamp));
+        assert_eq!(time(&clamp, &[4.0, 1.0]), 14.0);
+        assert_eq!(time(&clamp, &[0.5, 1.0]), 11.0);
+        assert!(super::extends_last_segment(CacheKind::Cache3DLinear));
+        assert!(!super::extends_last_segment(CacheKind::Cache1DLinear));
+        assert!(!super::extends_last_segment(CacheKind::Cache2DLinear(Extrapolation::Product)));
     }
 }
