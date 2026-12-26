@@ -402,9 +402,21 @@ backend candidate list cross-products with tp/ep like any axis). Role names are
 shape-invariant, so one file spans a tp/ep sweep; the override is injected in Rust
 at each `Kernel::build` by role name, before caches fit.
 
+To reuse another deployment's file for the same arch, `backends_file` takes
+`{path, rename}`: `rename` maps a key prefix to its replacement, or to null to
+drop the keys under it, and every key must match one prefix (the longest
+applies):
+
+```yaml
+backends_file:
+  path: ../tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
+  rename: {"stage/pp.": "prefill/pd.", "stage/pp_activation_transfer": null}
+```
+
 Validation (below) re-enumerates per concrete run and rejects an unknown/stale
 role key, a backend the kernel can't run at its dtype/GPU, or a role left
-unassigned (strict coverage). If a sweep yields runs with DIFFERENT role sets
+unassigned in a pool the map names (strict coverage per pool; a pool the map
+does not name keeps its arch defaults). If a sweep yields runs with DIFFERENT role sets
 (e.g. `tp=1` drops `tp_allreduce`), `--emit-backends` hard-rejects — split those
 into separate presets. Shape-only differences are fine (marked `(varies)`).
 
