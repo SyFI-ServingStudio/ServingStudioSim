@@ -13,7 +13,7 @@ use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
 use super::pipeline_stage_worker::PipelineStageWorker;
-use super::PipelineStage;
+use super::{register_rank_send_groups, PipelineStage};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pipeline_stage_worker<M: IterwiseUnifiedModel>(
@@ -29,11 +29,24 @@ pub(crate) fn build_pipeline_stage_worker<M: IterwiseUnifiedModel>(
 ) -> PipelineStage<M> {
     // A stage runs on its model's GPUs (one per attention-DP rank and shard).
     let gpus = stage_model.gpus_per_replica();
-    let communication_group_id = {
+    let (communication_group_id, allocation_base) = {
         let mut cluster = cluster.borrow_mut();
         let allocation_base = cluster.allocate(pool.0, id.0, gpus, gpu_name, pool_tag);
-        cluster.register_comm_group(allocation_base, gpus, pool_tag, id.0)
+        (
+            cluster.register_comm_group(allocation_base, gpus, pool_tag, id.0),
+            allocation_base,
+        )
     };
+    let rank_send_gids = register_rank_send_groups(
+        &cluster,
+        communication_group_id,
+        allocation_base,
+        gpus,
+        stage_model.num_attn_dp_groups(),
+        config.pd_handoff.is_some(),
+        pool_tag,
+        id,
+    );
     // Followers cost the same whole-stage iteration as the head.
     let cost = CostBuffers::new(
         cost_log_dir,
@@ -57,4 +70,5 @@ pub(crate) fn build_pipeline_stage_worker<M: IterwiseUnifiedModel>(
         cluster,
         communication_group_id,
     )
+    .with_rank_send_gids(rank_send_gids)
 }

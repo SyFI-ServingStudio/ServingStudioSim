@@ -61,6 +61,8 @@ use crate::worker::types::DecodeWriteback;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefillHandoff {
     pub request: RequestId,
+    /// The rank of every stage that holds it.
+    pub partition: PartitionId,
     pub kv_tokens: u64,
     /// Each stage's slice of the context, in stage order.
     pub stage_bytes: Rc<[u64]>,
@@ -82,6 +84,7 @@ pub struct LandedWriteback {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EarlyHandoffNote {
     pub request: RequestId,
+    pub partition: PartitionId,
     pub kv_tokens: u64,
     pub ready_stage_bytes: Rc<[u64]>,
 }
@@ -169,12 +172,14 @@ impl PdHandoff {
     pub(crate) fn note_last_chunk(
         &mut self,
         request: RequestId,
+        partition: PartitionId,
         kv_tokens: u64,
         ready_tokens: u64,
     ) {
         if let Some(early) = &mut self.early {
             early.push(EarlyHandoffNote {
                 request,
+                partition,
                 kv_tokens,
                 ready_stage_bytes: self.stage_bytes.bytes_at(ready_tokens),
             });
@@ -204,6 +209,7 @@ impl PdHandoff {
         kv_store.hold(partition, request, kv_tokens);
         self.handed_off.push(PrefillHandoff {
             request,
+            partition,
             kv_tokens,
             stage_bytes: self.stage_bytes.bytes_at(kv_tokens),
         });

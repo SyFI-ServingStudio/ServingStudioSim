@@ -326,19 +326,22 @@ mod tests {
             replicas,
             CostSource::analytic(100.0),
             None,
+            1,
         )
     }
 
-    /// [`build_flow_with`] on `network`, handing off `early`.
+    /// [`build_flow_with`] on `network`, handing off `early`, each prefill
+    /// stage of `prefill_ranks` attention-DP ranks of one GPU.
     fn build_flow_on(
         release: PdRelease,
         writeback: bool,
         replicas: u16,
         network: CostSource,
         early: Option<(PdEarlyHandoff, PdDecodeSelect)>,
+        prefill_ranks: u16,
     ) -> (Flow2, SharedRequests) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
-        let model = Arc::new(FakeModel::for_ms(1.0));
+        let model = Arc::new(FakeModel::with_dp_groups(1.0, prefill_ranks));
         let stage_layout =
             KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 1, KvPrecision::FP8_E4M3));
         let shares = PipelineKvShares::without_copies(vec![stage_layout.clone(); 2]);
@@ -624,8 +627,14 @@ mod tests {
     /// per ms: each stage's 256-byte slice takes 2.56 ms), handed off early
     /// as `early`; returns (prefill end, decode takeover) in ms.
     fn early_run(early: Option<(PdEarlyHandoff, PdDecodeSelect)>) -> (f64, f64) {
-        let (mut flow, store) =
-            build_flow_on(PdRelease::Drop, false, 1, CostSource::analytic(1e-4), early);
+        let (mut flow, store) = build_flow_on(
+            PdRelease::Drop,
+            false,
+            1,
+            CostSource::analytic(1e-4),
+            early,
+            1,
+        );
         let mut request = round(0, 256, 0, Time::ZERO);
         request.definition.session = SessionInput::Standalone;
         flow.on_arrival(request);
@@ -692,5 +701,42 @@ mod tests {
         let (flow, _store) = build_flow(PdRelease::Retain);
         // Two one-GPU stages, then the decode worker's two ranks.
         assert_eq!(flow.cluster().borrow().num_gpus(), 4);
+    }
+
+    /// A DP stage's rank holds its requests' KV alone, so each stage's slice
+    /// leaves from that rank's GPU, not over the whole stage's links.
+    #[test]
+    fn a_context_leaves_from_the_rank_that_holds_it() {
+        let cost = CostSource::analytic(100.0);
+        let (mut flow, _store) = build_flow_on(PdRelease::Drop, false, 1, cost, None, 2);
+        for id in 0..2 {
+            let mut request = round(id, 16, 0, Time::ZERO);
+            request.definition.session = SessionInput::Standalone;
+            flow.on_arrival(request);
+        }
+        let mut handed_off = Vec::new();
+        for step in 0..100u64 {
+            let now = Time::from_ms(step as f64 * 0.1);
+            flow.prefill_pool
+                .tick_collect(now, &mut flow.completed, &mut handed_off);
+        }
+        let cluster = flow.cluster.borrow();
+        let groups: Vec<_> = cluster.comm_groups().collect();
+        // Stage s is GPUs [2s, 2s + 2).
+        let mut senders: Vec<Vec<(u16, u16)>> = handed_off
+            .iter()
+            .map(|handoff| {
+                let KvSource::Slices(slices) = &handoff.source else {
+                    panic!("a pipeline hands off one slice per stage");
+                };
+                let block = |&(gid, _): &(u16, u64)| {
+                    let (_, base, count, ..) = groups[usize::from(gid)];
+                    (base, count)
+                };
+                slices.iter().map(block).collect()
+            })
+            .collect();
+        senders.sort_unstable();
+        assert_eq!(senders, [[(0, 1), (2, 1)], [(1, 1), (3, 1)]]);
     }
 }
