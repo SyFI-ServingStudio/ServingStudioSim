@@ -4,6 +4,9 @@
 //! vLLM's block-FP8 prepare (`naive_dp_ep.py`): fp8 activations plus their fp32
 //! per-128-element scales as the extra tensor, alongside the fp32 router logits.
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
 use crate::timing::kernels::engine::{register_kernel, KernelSpec, RefinedGrid};
@@ -178,8 +181,8 @@ const SPLIT_RATIOS: [f64; 3] = [1.25, 1.5, 2.0];
 /// launch whose work follows the ranks' counts, with no separate path for equal
 /// ones (unlike vLLM's NCCL calls, see [`MoeEpCollectiveKernelInput`]), so the
 /// even split is the ratio-1 end of the axis and a nearly even one is priced
-/// next to it. `None` for other backends, for group sizes the totals do not
-/// divide by, and for a config with its own equal-split totals.
+/// next to it. `None` for other backends and for group sizes the totals do not
+/// divide by. A config's own equal-split totals join the total-row axis.
 pub(crate) fn split_ratio_grid(
     backend: &'static str,
     num_gpus: u32,
@@ -187,19 +190,27 @@ pub(crate) fn split_ratio_grid(
     extra_total_tokens: &[u32],
     spec: impl Fn(Vec<u32>) -> ArgsPayload,
 ) -> Option<RefinedGrid> {
-    if !backend.starts_with("mnnvl_")
-        || !num_gpus.is_power_of_two()
-        || num_gpus < 2
-        || !extra_total_tokens.is_empty()
-    {
+    if !backend.starts_with("mnnvl_") || num_gpus < 2 {
+        return None;
+    }
+    if !num_gpus.is_power_of_two() {
+        static WARNED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+        if WARNED.lock().expect("split-ratio warnings").insert(num_gpus) {
+            tracing::warn!(
+                "[build]   {backend} collectives over {num_gpus} ranks have no total_tokens x \
+                 max_over_mean_rank_tokens grid; a nearly even split is priced as an uneven one"
+            );
+        }
         return None;
     }
     let mut totals: Vec<u32> = TOTAL_TOKEN_POINTS
         .into_iter()
         .chain([512, 2048])
+        .chain(extra_total_tokens.iter().copied())
         .filter(|&total| total <= max_total_tokens)
         .collect();
     totals.sort_unstable();
+    totals.dedup();
     let mut ratios = vec![1.0];
     ratios.extend(SPLIT_RATIOS.into_iter().filter(|&r| r < f64::from(num_gpus)));
     ratios.push(f64::from(num_gpus));
@@ -353,7 +364,10 @@ mod tests {
     #[test]
     fn only_the_mnnvl_exchange_prices_even_and_uneven_splits_on_one_axis() {
         assert!(split_grid("vllm_pynccl", 8, &[]).is_none());
-        assert!(split_grid("mnnvl_lamport", 8, &[48]).is_none());
+        // An extra total is one more line; one already on the axis changes nothing.
+        let totals = |extra: &[u32]| split_grid("mnnvl_lamport", 8, extra).unwrap().grid.axes()[0].clone();
+        assert_eq!(totals(&[8192]), totals(&[]));
+        assert_eq!(totals(&[6144]).len(), totals(&[]).len() + 1);
         assert!(split_grid("mnnvl_pull", 6, &[]).is_none());
         let grid = split_grid("mnnvl_lamport", 8, &[]).unwrap();
         assert_eq!(grid.grid.axes()[1], vec![1.0, 1.25, 1.5, 2.0, 8.0]);
