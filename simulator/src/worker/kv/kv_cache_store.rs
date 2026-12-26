@@ -612,8 +612,13 @@ impl TieredPrefixKv for KvCacheStore {
         if let Some(staged) = record.staged {
             self.tier_chains[partition as usize].release_area(LoadingQueue::Hbm, staged);
         }
+        // Dropping the read's hold frees no room under staged loading (the
+        // loading area is a floor of what the partition holds), and the
+        // physical limit, which decode KV can drive to zero, would bounce the
+        // context back to the tiers for the request to recompute: keep the
+        // landed context whole.
         let physical_limit = self.prefix_cache_physical_limit(partition);
-        let insert_result = self.prefix_caches[partition as usize].restore(
+        let insert_result = self.prefix_caches[partition as usize].restore_landed(
             record.session_id,
             record.read.positions,
             record.read.end,
