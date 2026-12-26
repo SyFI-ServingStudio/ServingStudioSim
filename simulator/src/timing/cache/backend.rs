@@ -28,6 +28,9 @@ pub(crate) struct BackendCache {
     /// Set when this backend's code cannot run some grid cells
     /// (`KernelSpec::backend_runs`): see [`Reach`].
     reach: Option<Reach>,
+    /// Answers the inputs whose surrounding cells all name no shape: see
+    /// [`Self::fill_gaps`].
+    filled: Option<Box<dyn Cache>>,
 }
 
 /// The part of the grid a backend's code can run, when that is not all of it.
@@ -96,9 +99,48 @@ impl BackendCache {
                 extend_last_segment: extends_last_segment(cache_kind),
                 network_ratios: network_ratios(samples),
                 reach: None,
+                filled: None,
             },
             warnings,
         ))
+    }
+
+    /// Cover the inputs of a 2D grid whose surrounding cells all name no shape
+    /// (3 rows over 4 ranks: no split of 1 or 4 rows has a max/mean of 1.25 or
+    /// 1.5). A cell without a shape takes the line between its nearest measured
+    /// neighbours at the same first coordinate, or the only one there is. Every
+    /// input the measured cells answer keeps that answer; the others read this
+    /// second fit, flagged `EXTRAPOLATED`.
+    pub(crate) fn fill_gaps(
+        &mut self,
+        kernel_kind: KernelKind,
+        cache_kind: CacheKind,
+        sweep_grid: &SweepGrid,
+        samples: &[KernelMetrics],
+    ) -> Result<(), BuildError> {
+        let xs = &sweep_grid.axes()[1];
+        let mut filled = samples.to_vec();
+        for (line, out) in samples.chunks(xs.len()).zip(filled.chunks_mut(xs.len())) {
+            for (j, cell) in out.iter_mut().enumerate().filter(|(_, cell)| !cell.is_finite()) {
+                let below = (0..j).rev().find(|&i| line[i].is_finite());
+                let above = (j + 1..xs.len()).find(|&i| line[i].is_finite());
+                *cell = match (below, above) {
+                    (Some(lo), Some(hi)) => {
+                        let t = (xs[j] - xs[lo]) / (xs[hi] - xs[lo]);
+                        let blend = |a: f64, b: f64| a + t * (b - a);
+                        KernelMetrics {
+                            time_ms: blend(line[lo].time_ms, line[hi].time_ms),
+                            energy_j: blend(line[lo].energy_j, line[hi].energy_j),
+                            ..line[lo].clone()
+                        }
+                    }
+                    (Some(only), None) | (None, Some(only)) => line[only].clone(),
+                    (None, None) => continue,
+                };
+            }
+        }
+        self.filled = Some(build_cache(kernel_kind, cache_kind, sweep_grid, &filled)?.0);
+        Ok(())
     }
 
     /// Restrict this backend to the grid cells its code can run. `runs` and
@@ -257,7 +299,15 @@ impl BackendCache {
         if self.extend_last_segment && !self.contains(sweep) {
             return self.eval_last_segment(sweep);
         }
-        self.cache.eval(sweep)
+        let leaf = self.cache.eval(sweep);
+        match &self.filled {
+            Some(filled) if leaf.coverage.contains(CoverageFlags::NO_COVERAGE) => {
+                let mut leaf = filled.eval(sweep);
+                leaf.coverage |= CoverageFlags::EXTRAPOLATED;
+                leaf
+            }
+            _ => leaf,
+        }
     }
 
     /// The edge answer (the input clamped into the grid) plus, for each axis
