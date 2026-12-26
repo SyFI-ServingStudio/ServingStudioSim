@@ -26,6 +26,38 @@ fn pow_exact(base: f64, exp: u32) -> f64 {
     result
 }
 
+/// Per-layer histogram of expert inclusion in whole request blocks (one
+/// request's verify rows routed together), measured on an input bank
+/// independent of any timing grid. Each pair is `[blocks that touched an
+/// expert, experts with that count]`.
+#[derive(Debug, serde::Deserialize)]
+pub struct RequestBlockPopularity {
+    pub request_blocks: u32,
+    pub layers: Vec<Vec<[u32; 2]>>,
+}
+
+impl RequestBlockPopularity {
+    /// Expected union of `batch_size` independently drawn blocks of `layer`.
+    /// The rows of one block are drawn together, so their overlap stays.
+    pub fn expected_distinct(&self, layer: usize, batch_size: u32) -> anyhow::Result<f64> {
+        anyhow::ensure!(self.request_blocks > 0, "empty request-block population");
+        let bins = self.layers.get(layer).ok_or_else(|| {
+            anyhow::anyhow!("missing per-request inclusion histogram for layer {layer}")
+        })?;
+        let n = f64::from(self.request_blocks);
+        let mut distinct = 0.0;
+        for &[present, experts] in bins {
+            anyhow::ensure!(
+                present <= self.request_blocks,
+                "expert occurrence exceeds the block count"
+            );
+            let miss = 1.0 - f64::from(present) / n;
+            distinct += f64::from(experts) * (1.0 - pow_exact(miss, batch_size));
+        }
+        Ok(distinct)
+    }
+}
+
 pub fn ranks_per_nvl_domain(ep_size: u32, nvl_num_gpu: u32) -> Vec<u32> {
     if ep_size == 0 {
         return Vec::new();
@@ -814,6 +846,19 @@ mod tests {
                 "ep={ep_size}: sharded {sharded} vs unsharded {unsharded}"
             );
         }
+    }
+
+    #[test]
+    fn request_block_unions_keep_row_dependence_and_layer_identity() {
+        let bank = super::RequestBlockPopularity {
+            request_blocks: 4,
+            layers: vec![vec![[4, 4]], vec![[2, 8], [4, 1]]],
+        };
+        assert_eq!(bank.expected_distinct(0, 3).unwrap(), 4.);
+        assert_eq!(bank.expected_distinct(1, 1).unwrap(), 5.);
+        assert_eq!(bank.expected_distinct(1, 2).unwrap(), 7.);
+        assert_eq!(bank.expected_distinct(1, 3).unwrap(), 8.);
+        assert!(bank.expected_distinct(2, 1).is_err());
     }
 
     #[test]

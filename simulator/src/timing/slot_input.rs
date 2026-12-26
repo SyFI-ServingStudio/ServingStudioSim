@@ -108,6 +108,20 @@ use crate::timing::kernels::{
 };
 use crate::timing::kernels::{PleGateKernelInput, PleNgramIdsKernelInput, PleShortConvKernelInput};
 use crate::timing::kernels::{CuteGemmRsKernelInput, FusedAgGemmKernelInput};
+use crate::timing::kernels::{
+    OfficialDsparkKernelInput, OfficialTargetAttentionKernelInput, OfficialTargetMoeKernelInput,
+    OfficialVerifyHeadKernelInput,
+};
+
+/// The official verify FFN leaf that stands for a run of target layers: each
+/// layer's own distinct-expert union, looked up one by one and averaged.
+#[derive(Clone, Serialize)]
+pub struct OfficialMoeLayersLog {
+    pub batch_size: u32,
+    pub history_tokens: u32,
+    pub first_layer: u32,
+    pub distinct_experts_by_layer: Vec<u32>,
+}
 
 /// The prefill aggregating leaf's input: the full `(prefix_len, append_len)`
 /// fan-out the attention op summed into one slot (many prefill requests fold to a
@@ -265,6 +279,11 @@ log_inputs! {
     KdaRecurrentDecode => KdaRecurrentDecodeKernelInput,
     MoeFinalizeRouting => MoeFinalizeRoutingKernelInput,
     MoeFusedTopk => MoeFusedTopkKernelInput,
+    OfficialDspark => OfficialDsparkKernelInput,
+    OfficialTargetAttention => OfficialTargetAttentionKernelInput,
+    OfficialTargetMoe => OfficialTargetMoeKernelInput,
+    OfficialMoeLayers => OfficialMoeLayersLog,
+    OfficialVerifyHead => OfficialVerifyHeadKernelInput,
     LogitsTopk => LogitsTopkKernelInput,
     MoeAlignBlockSize => MoeAlignBlockSizeKernelInput,
     MoeEpCollective => MoeEpCollectiveKernelInput,

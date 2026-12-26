@@ -8,12 +8,15 @@
 //! e.g. attention / moe) get their own files under `op/<family>/`.
 
 pub mod attention;
+mod batch_dispatch;
 pub mod comm;
 pub mod gemm;
 pub mod mhc;
 pub mod moe;
 pub mod spec;
 pub mod ssm;
+
+pub use batch_dispatch::BatchDispatch;
 
 use std::sync::Arc;
 
