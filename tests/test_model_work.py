@@ -5346,6 +5346,13 @@ def test_minimax_m4_location_maps_consume_every_semantic_once(mapping):
     ]
     for alternative in ("mega_moe_fused_shared", "shared_gate_up", "shared_down"):
         assert semantics[f"{root}.moe_layers.moe.{alternative}"] == []
+    if "_dcp_" in mapping:
+        # The separate prologue: the indexer pools and stores its own keys.
+        attn = f"{root}.moe_layers.attn"
+        assert semantics[f"{attn}.kv_index_proj"] == ["moe.kv_proj", "moe.index_qk_proj"]
+        assert semantics[f"{attn}.indexer.k_store"] == ["moe.index_k_norm", "moe.index_cache_append"]
+        assert semantics[f"{attn}.candidate_merge"] == semantics[f"{attn}.combine"] == []
+        return
     # The fused attention prologue writes the pooled index keys.
     assert semantics[f"{root}.moe_layers.attn.qk_norm_rope_fp8_kv_write_pooled_index"] == [
         f"moe.{name}"
