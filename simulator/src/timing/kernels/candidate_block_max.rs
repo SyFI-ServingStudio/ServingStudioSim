@@ -59,9 +59,11 @@ impl KernelSpec for CandidateBlockMaxSpec {
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // 8 / 16: DeepInfer's wrapper; 4: the same TileLang kernel (a 4:1
+        // compressed index scored per 16-token block).
         anyhow::ensure!(
-            matches!(config.block_size, 8 | 16),
-            "block_size must be 8 or 16"
+            matches!(config.block_size, 4 | 8 | 16),
+            "block_size must be 4, 8 or 16"
         );
         Ok(())
     }
@@ -114,5 +116,22 @@ mod tests {
                 "num_queries"
             ]
         );
+    }
+
+    /// Catches a 4:1-compressed index scored per 16-token block (4 keys per
+    /// block) being refused, or a block size no runner times being accepted.
+    #[test]
+    fn validate_config_takes_the_profiled_block_sizes() {
+        let mut config = CandidateBlockMaxKernelConfig {
+            backends: vec!["tilelang"],
+            gpu_name: "NVIDIA B300".to_string(),
+            compress_ratio: 4,
+            block_size: 4,
+            dtype: DType::Bf16,
+            max_context_len: 1048576,
+        };
+        assert!(CandidateBlockMaxSpec::validate_config(&config).is_ok());
+        config.block_size = 32;
+        assert!(CandidateBlockMaxSpec::validate_config(&config).is_err());
     }
 }
