@@ -160,11 +160,14 @@ pub enum Activity {
     Lookup,
     /// `top_k` of the component's `experts` equal experts per token. Each
     /// expert is cut into `slices` pieces on as many ranks (MoE TP), the
-    /// placement's other shards splitting the experts themselves (EP).
+    /// placement's other shards splitting the experts themselves (EP). The
+    /// ranks hold `slots` expert copies in all: `experts`, plus the redundant
+    /// (EPLB) ones.
     TopK {
         experts: u64,
         top_k: u64,
         slices: u32,
+        slots: u64,
     },
 }
 
@@ -240,6 +243,7 @@ impl WeightComponent {
                 experts,
                 top_k,
                 slices: 1,
+                slots: experts,
             },
             ..Self::new(
                 role,
@@ -261,18 +265,31 @@ impl WeightComponent {
         self
     }
 
-    /// Experts one GPU holds (a slice of each under MoE TP), and the bytes of
+    /// Keep `redundant` extra expert copies (EPLB) on the ranks. The model's
+    /// params and bytes stay one copy of each expert; the per-GPU numbers
+    /// count the extra slots.
+    pub fn with_redundant(mut self, redundant: u64) -> Self {
+        if let Activity::TopK { experts, slots, .. } = &mut self.activity {
+            *slots = *experts + redundant;
+        }
+        self
+    }
+
+    /// Expert slots one GPU holds (a slice of each under MoE TP), and the bytes of
     /// its piece of one expert. `None` unless an expert bank.
     pub fn experts_per_gpu(&self) -> Option<(u64, f64)> {
         let Activity::TopK {
-            experts, slices, ..
+            experts,
+            slices,
+            slots,
+            ..
         } = self.activity
         else {
             return None;
         };
         let by_expert = u64::from((self.placement.shards / slices).max(1));
         Some((
-            experts.div_ceil(by_expert),
+            slots.div_ceil(by_expert),
             (self.bytes() / experts) as f64 / f64::from(slices),
         ))
     }
@@ -291,9 +308,14 @@ impl WeightComponent {
         self.tensors.iter().map(WeightTensor::bytes).sum()
     }
 
-    /// One GPU's bytes: one copy cut into `shards` slices.
+    /// One GPU's bytes: one copy (and an expert bank's redundant slots) cut
+    /// into `shards` slices.
     pub fn per_gpu_bytes(&self) -> f64 {
-        self.bytes() as f64 / f64::from(self.placement.shards)
+        let copies = match self.activity {
+            Activity::TopK { experts, slots, .. } => slots as f64 / experts as f64,
+            Activity::Dense | Activity::Lookup => 1.0,
+        };
+        self.bytes() as f64 * copies / f64::from(self.placement.shards)
     }
 
     pub fn active_params_per_token(&self) -> u64 {
@@ -329,7 +351,9 @@ struct ExpertsJson {
     top_k: u64,
     params_per_expert: u64,
     bytes_per_expert: u64,
-    /// Experts resident on one GPU, whole or as a slice.
+    /// Expert copies over all ranks, redundant (EPLB) ones included.
+    slots: u64,
+    /// Expert slots resident on one GPU, whole or as a slice.
     per_gpu: u64,
     /// Bytes of one GPU's piece of one expert.
     bytes_per_expert_per_gpu: f64,
@@ -350,7 +374,12 @@ impl From<&WeightComponent> for WeightComponentJson {
             activity: c.activity,
             active_params_per_token: c.active_params_per_token(),
             experts: match c.activity {
-                Activity::TopK { experts, top_k, .. } => {
+                Activity::TopK {
+                    experts,
+                    top_k,
+                    slots,
+                    ..
+                } => {
                     let (per_gpu, bytes_per_expert_per_gpu) =
                         c.experts_per_gpu().expect("an expert bank");
                     Some(ExpertsJson {
@@ -358,6 +387,7 @@ impl From<&WeightComponent> for WeightComponentJson {
                         top_k,
                         params_per_expert: c.params() / experts,
                         bytes_per_expert: c.bytes() / experts,
+                        slots,
                         per_gpu,
                         bytes_per_expert_per_gpu,
                     })
@@ -610,10 +640,11 @@ struct LayerReport {
 ///
 /// `reads(B) = dense_bytes_per_gpu + B × lookup_row_bytes
 ///            + Σ_banks layers × bytes_per_expert_per_gpu × experts_per_gpu
-///                × (1 − (1 − top_k / experts)^B)`
+///                × (1 − (1 − top_k / expert_slots)^B)`
 ///
 /// under uniform routing, where the last factor is the chance a resident
-/// expert is picked by at least one of `B × 1` tokens.
+/// expert slot is picked by at least one of `B × 1` tokens (`expert_slots` is
+/// `experts` without redundant copies).
 #[derive(Serialize)]
 struct DecodeReads {
     formula: &'static str,
@@ -629,6 +660,7 @@ struct DecodeReads {
 struct ExpertBank {
     layers: u32,
     experts: u64,
+    expert_slots: u64,
     top_k: u64,
     experts_per_gpu: u64,
     bytes_per_expert_per_gpu: f64,
@@ -636,7 +668,7 @@ struct ExpertBank {
 }
 
 const READS_FORMULA: &str = "dense_bytes_per_gpu + B * lookup_row_bytes + sum over expert_banks \
-     of layers * experts_per_gpu * bytes_per_expert_per_gpu * (1 - (1 - top_k / experts)^B)";
+     of layers * experts_per_gpu * bytes_per_expert_per_gpu * (1 - (1 - top_k / expert_slots)^B)";
 
 impl WeightLayout {
     pub fn report(&self) -> WeightReport {
@@ -812,12 +844,18 @@ fn decode_reads(model: &ModelWeights) -> DecodeReads {
                     .map(|t| t.bytes() / (t.rows * t.count).max(1))
                     .sum::<u64>();
             }
-            Activity::TopK { experts, top_k, .. } => {
+            Activity::TopK {
+                experts,
+                top_k,
+                slots,
+                ..
+            } => {
                 let (experts_per_gpu, bytes_per_expert_per_gpu) =
                     c.experts_per_gpu().expect("an expert bank");
                 let bank = ExpertBank {
                     layers: 1,
                     experts,
+                    expert_slots: slots,
                     top_k,
                     experts_per_gpu,
                     bytes_per_expert_per_gpu,
@@ -825,6 +863,7 @@ fn decode_reads(model: &ModelWeights) -> DecodeReads {
                 };
                 match banks.iter_mut().find(|b| {
                     b.experts == bank.experts
+                        && b.expert_slots == bank.expert_slots
                         && b.top_k == bank.top_k
                         && b.experts_per_gpu == bank.experts_per_gpu
                         && b.bytes_per_expert_per_gpu == bank.bytes_per_expert_per_gpu

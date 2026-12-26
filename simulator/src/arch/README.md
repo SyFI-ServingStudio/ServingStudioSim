@@ -48,11 +48,13 @@ Capacity/topology methods are:
   components with a role, tensors at their served format (`WeightFormat`
   counts block scales), a `WeightPlacement {shards, replicas}` over one
   replica's (or one pipeline stage's) GPUs, and an activity (dense, embedding
-  lookup, or top-k of an expert bank, optionally sliced for MoE TP), plus an
+  lookup, or top-k of an expert bank, optionally sliced for MoE TP and with
+  redundant EPLB slots), plus an
   `AttentionDesc`. `report()` gives the `weights` subcommand's document
   (`launcher <preset> --weight-report`). Llama3 and Qwen3 layouts come from
   `ModelCfg::weight_layout` / `MoeModelCfg::weight_layout`, GLM-5.3-Flash's from
-  `glm53_flash_weights.rs` (with the DFlash2 draft). `weight_crosscheck.rs`
+  `glm53_flash_weights.rs` (with the DFlash2 draft), MiniMax-M4's from
+  `minimax_m4_weights.rs` (with the DSpark draft). `weight_crosscheck.rs`
   checks each wired arch's one-decode-step GEMM weight reads against its layout.
 
 `kv_cache_layout()` is required on all three KV-owning contracts

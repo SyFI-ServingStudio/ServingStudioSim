@@ -169,6 +169,8 @@ pub struct Model {
     target: Arc<MinimaxM4TargetModel>,
     stages: Vec<Stage>,
     layout: KvCacheLayout,
+    /// The whole pipeline's weights; `None` on a stage's own model.
+    weights: Option<WeightLayout>,
     hidden: u32,
     tree: CostTree,
     flat: Vec<FlatCostNode>,
@@ -199,6 +201,7 @@ impl Model {
             target,
             stages,
             layout,
+            weights: None,
             hidden,
             tree,
             flat,
@@ -289,6 +292,10 @@ impl IterwiseUnifiedModel for Model {
         self.layout.clone()
     }
 
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     /// Each stage rank sends its own rows to the same rank of the next stage,
     /// in parallel. The transfer spreads its bytes evenly over the stage's
     /// links, so the busiest rank's rows on every link pace it.
@@ -360,11 +367,30 @@ impl Pipeline {
                 ))
             })
             .collect();
-        let whole = Model::new(
+        let layer_stages = sections
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(u32::from(s.index), s.layers() as usize))
+            .collect();
+        let redundant = target
+            .0
+            .parallel
+            .expert_placement
+            .num_slots(cfg.n_routed_experts as usize) as u32
+            - cfg.n_routed_experts;
+        let mut whole = Model::new(
             target.clone(),
             sections,
             target.0.kv_cache_layout.clone(),
             cfg.hidden_size,
+        );
+        whole.weights = Some(
+            cfg.weight_layout(
+                &MinimaxM4WeightPlacement::pipeline(
+                    layer_stages,
+                    u32::from(target.0.parallel.dp_size),
+                )
+                .redundant(redundant),
+            ),
         );
         Ok(Self {
             whole,

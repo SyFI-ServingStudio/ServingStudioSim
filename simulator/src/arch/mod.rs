@@ -42,6 +42,7 @@ pub mod llama3_dense;
 pub mod llama3_dense_tp;
 pub mod llama3_dp_attn_tp_ffn;
 pub mod minimax_m4_ep_moe_dspark;
+pub mod minimax_m4_weights;
 pub mod mimo_v2_model_cfg;
 pub mod mimo_v2_vllm_fp8_swa_moe;
 pub mod model_cfg;

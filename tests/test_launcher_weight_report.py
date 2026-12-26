@@ -130,6 +130,18 @@ CASES = [
         "glm53_flash_nvfp4",
         False,
     ),
+    (
+        "shared_kv_sparse",
+        "NVIDIA B300",
+        {
+            "type": "minimax_m4_dp_attn_ep_moe_dspark",
+            "model_config": "model/config/minimax_m4.json",
+            "dp_size": 8,
+            "draft_tokens": 0,
+        },
+        "minimax_m4",
+        False,
+    ),
 ]
 
 

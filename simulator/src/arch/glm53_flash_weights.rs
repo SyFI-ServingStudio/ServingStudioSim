@@ -397,7 +397,7 @@ impl Glm53FlashModelCfg {
 }
 
 /// A SwiGLU MLP of width `inter`: fused gate/up and down.
-fn swiglu(hidden: u64, inter: u64, format: WeightFormat) -> Vec<WeightTensor> {
+pub(super) fn swiglu(hidden: u64, inter: u64, format: WeightFormat) -> Vec<WeightTensor> {
     vec![
         WeightTensor::matrix("gate_up_proj", 2 * inter, hidden, format),
         WeightTensor::matrix("down_proj", hidden, inter, format),
