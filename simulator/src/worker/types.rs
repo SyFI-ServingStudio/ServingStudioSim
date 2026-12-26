@@ -711,6 +711,9 @@ pub struct WorkerConfig {
     /// What a PD prefill head's write-backs send (`writeback_payload`). Only
     /// the pipeline recipe reads it.
     pub pd_writeback_payload: crate::worker::config::WritebackPayload,
+    /// PD decode: the most requests a rank decodes or pulls at once
+    /// (`pd_decode_rank_cap`); `None`: KV capacity only.
+    pub pd_decode_rank_cap: Option<u32>,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -803,6 +806,7 @@ impl Default for WorkerConfig {
             pd_handoff: None,
             pd_writeback: false,
             pd_writeback_payload: Default::default(),
+            pd_decode_rank_cap: None,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,

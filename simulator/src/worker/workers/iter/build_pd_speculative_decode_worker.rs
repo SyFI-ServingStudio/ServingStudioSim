@@ -64,7 +64,8 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
             )
         })
         .collect();
-    let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting);
+    let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting)
+        .with_rank_cap(config.pd_decode_rank_cap);
     let admission = parts.admission.with_ingress(match config.pd_writeback {
         true => ingress.with_writeback(),
         false => ingress,
@@ -265,5 +266,42 @@ mod tests {
         assert!(pulled_at(&log, 3) < completed_at(&log, 0));
         assert!(pulled_at(&log, 2) >= completed_at(&log, 0));
         assert!(store.borrow()[RequestId(2)].lifecycle.completed);
+    }
+
+    #[test]
+    fn a_rank_at_its_cap_starts_no_pull_until_a_request_leaves() {
+        // Round robin: 0, 2 and 4 on rank 0, 1 on rank 1, room for all. With
+        // pd_decode_rank_cap 2, rank 0 pulls 0 and 2 and holds 4's pull until
+        // one of them finishes; rank 1 is not held. Without the cap 4 pulls at
+        // once.
+        let run_with = |cap| {
+            let cluster = slow_cluster();
+            let store = handed_off(&[(0, 10, 40), (1, 10, 9), (2, 10, 40), (3, 10, 9), (4, 10, 9)]);
+            let mut worker = build(
+                Rc::clone(&store),
+                WorkerConfig {
+                    pd_decode_rank_cap: cap,
+                    ..config(DpPlacement::RoundRobin, 1_000_000)
+                },
+                &cluster,
+            );
+            for req in 0..5 {
+                let sender = send_group(&cluster);
+                worker.enqueue(handoff(req, sender, 10));
+            }
+            let mut log = Vec::new();
+            run(&mut worker, 0.0, 200.0, &mut log);
+            assert!(store.borrow()[RequestId(4)].lifecycle.completed);
+            log
+        };
+        let capped = run_with(Some(2));
+        let first_done = completed_at(&capped, 0).min(completed_at(&capped, 2));
+        assert!(
+            pulled_at(&capped, 4) > first_done,
+            "held until a request left"
+        );
+        assert!(pulled_at(&capped, 3) < first_done, "rank 1 is not held");
+        let free = run_with(None);
+        assert!(pulled_at(&free, 4) < completed_at(&free, 0));
     }
 }

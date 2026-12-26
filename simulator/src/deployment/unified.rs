@@ -933,6 +933,12 @@ pub(super) fn colocated_worker_config(
         batch_policy,
         kv_admission,
     ) = match worker {
+        IterWorkerSel::Speculative {
+            pd_decode_rank_cap: Some(_),
+            ..
+        } if owner != "pd decode" => {
+            bail!("{owner}: pd_decode_rank_cap applies to a pd deployment's decode pool")
+        }
         IterWorkerSel::Barebone {
             attn_gpu_memory_gb,
             gpu_time_multiplier,
@@ -1830,6 +1836,7 @@ pools:
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
+            pd_decode_rank_cap: None,
         }
     }
 
@@ -1909,6 +1916,28 @@ pools:
         ensure_speculative(&group.worker, *draft_tokens).expect("the pair is accepted");
         assert_eq!(speculative_draft_tokens(&group.worker), 3);
         assert_eq!(speculative_acceptance_seed(&group.worker), None);
+    }
+
+    #[test]
+    fn a_colocated_speculative_pool_refuses_the_pd_decode_rank_cap() {
+        let mut worker = speculative_worker(3);
+        let IterWorkerSel::Speculative {
+            pd_decode_rank_cap, ..
+        } = &mut worker
+        else {
+            unreachable!()
+        };
+        *pd_decode_rank_cap = Some(8);
+        let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
+            "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
+                 log_output_token_times: false }",
+        )
+        .expect("io parses");
+        let error = colocated_worker_config("unified", &worker, None, &io)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pd_decode_rank_cap"), "{error}");
+        assert!(colocated_worker_config("pd decode", &worker, None, &io).is_ok());
     }
 
     #[test]
