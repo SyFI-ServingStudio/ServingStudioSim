@@ -53,6 +53,7 @@ use crate::timing::kernels::DsaPooledTopkPageTableKernelInput;
 use crate::timing::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::timing::kernels::EmbeddingRowGatherKernelInput;
 use crate::timing::kernels::EngramLookupKernelInput;
+use crate::timing::kernels::QkNormRopeFp8KvWritePooledIndexKernelInput;
 use crate::timing::kernels::Fp32RowSplitLayerNormKernelInput;
 use crate::timing::kernels::HadamardFp8QuantKernelInput;
 use crate::timing::kernels::HadamardFp8QuantWeightScaleKernelInput;
@@ -326,6 +327,7 @@ log_inputs! {
     GroupedConvResidualRmsNorm => GroupedConvResidualRmsNormKernelInput,
     LayeredKvNormRopeCacheWrite => LayeredKvNormRopeCacheWriteKernelInput,
     QkNormRopeFp8KvWrite => QkNormRopeFp8KvWriteKernelInput,
+    QkNormRopeFp8KvWritePooledIndex => QkNormRopeFp8KvWritePooledIndexKernelInput,
     ScaledSilu => ScaledSiluKernelInput,
     StaticFp8Quant => StaticFp8QuantKernelInput,
     IndexedRowCopy => IndexedRowCopyKernelInput,

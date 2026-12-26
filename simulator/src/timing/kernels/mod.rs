@@ -131,6 +131,7 @@ pub mod q_kv_rms_norm;
 pub mod q_pad_kv_rope_mxfp8_insert;
 pub mod qk_rms_norm_rope_gate;
 pub mod qk_norm_rope_fp8_kv_write;
+pub mod qk_norm_rope_fp8_kv_write_pooled_index;
 pub mod qnorm_rope_kv_insert;
 pub mod rel_bias_attention;
 pub mod residual_rms_norm;
@@ -395,6 +396,10 @@ pub use layered_kv_norm_rope_cache_write::{
 pub use qk_norm_rope_fp8_kv_write::{
     QkNormRopeFp8KvWriteKernel, QkNormRopeFp8KvWriteKernelConfig, QkNormRopeFp8KvWriteKernelInput,
     QkNormRopeFp8KvWriteSpec,
+};
+pub use qk_norm_rope_fp8_kv_write_pooled_index::{
+    QkNormRopeFp8KvWritePooledIndexKernel, QkNormRopeFp8KvWritePooledIndexKernelConfig,
+    QkNormRopeFp8KvWritePooledIndexKernelInput, QkNormRopeFp8KvWritePooledIndexSpec,
 };
 pub use grouped_rms_norm::{
     GroupedRmsNormKernel, GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec,
