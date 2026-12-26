@@ -17,10 +17,20 @@
 //! context. A stale round (a later round of the session has already been
 //! handed off) writes nothing.
 //!
+//! It lands on the partition that held the round, or, when late binding may
+//! have moved the session since (`SessionMigrationKv`), on the one that has
+//! the session now ([`KvCacheStore::session_rank`]), and then supersedes the
+//! shorter copies on every partition. That takes no transfer: the write-back
+//! is scattered to the stage's GPUs as a whole, whose ranks share the host's
+//! DRAM (`StageTierSpace`), and a landing never writes HBM. The session's next
+//! round reads it into its rank's HBM on that rank's tier channel, as any tier
+//! read.
+//!
 //! Its context is the prompt plus every output but the last, whose KV the
 //! next round computes, as an external decode's hand-back
 //! (`PrefixKv::hand_back_context`).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::common::{RequestId, Time};
@@ -73,6 +83,38 @@ impl KvCacheStore {
         })
     }
 
+    /// The partition that has `session_id`, whose round `held_by` handed off:
+    /// `held_by` itself, unless late binding moves sessions between the
+    /// partitions; then the one reading for, admitting or running the
+    /// session's next request, else the one with its longest copy (the lower
+    /// on a tie), else, with no copy left, `held_by`.
+    fn session_rank(&self, session_id: u32, held_by: PartitionId) -> PartitionId {
+        if self.stage_tiers.is_none() {
+            return held_by;
+        }
+        let reading = self
+            .tier_reads
+            .as_ref()
+            .and_then(|reads| reads.latest_for(session_id));
+        let admitted = self.ledger.latest_of_session(session_id);
+        if let Some((_, partition)) = reading.max(admitted) {
+            return partition;
+        }
+        (0..self.prefix_caches.len() as PartitionId)
+            .map(|rank| (self.resident_tokens_on(rank, session_id, u64::MAX), rank))
+            .filter(|&(tokens, _)| tokens > 0)
+            .max_by_key(|&(tokens, rank)| (tokens, Reverse(rank)))
+            .map_or(held_by, |(_, rank)| rank)
+    }
+
+    /// The partitions a session of `partition` may have copies on.
+    fn session_ranks(&self, partition: PartitionId) -> std::ops::Range<PartitionId> {
+        match self.stage_tiers {
+            Some(_) => 0..self.prefix_caches.len() as PartitionId,
+            None => partition..partition + 1,
+        }
+    }
+
     /// See `HandoffKv::session_resident_tokens`.
     pub(crate) fn session_resident_tokens(
         &self,
@@ -80,6 +122,10 @@ impl KvCacheStore {
         session_id: u32,
         limit: u64,
     ) -> u64 {
+        self.resident_tokens_on(self.session_rank(session_id, partition), session_id, limit)
+    }
+
+    fn resident_tokens_on(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
         let hbm = self.prefix_caches[partition as usize].entry_tokens(session_id);
         let tier = self
             .tier_chains
@@ -112,13 +158,13 @@ impl KvCacheStore {
         if !current {
             return;
         }
-        let partition = writeback.partition;
         let HandBack {
             session_id,
             prompt_end,
             shared,
             ..
         } = writeback.round;
+        let partition = self.session_rank(session_id, writeback.partition);
         // The states the session's older copies keep up to what the round
         // shares (the prompt the pull retained, or an earlier round's prefix
         // of it, in HBM or moved to a tier while the decode ran) are this
@@ -139,10 +185,18 @@ impl KvCacheStore {
         // can be shorter than the context. Supersede by what it holds, or the
         // landing would invalidate itself.
         let stored = context.positions.end();
-        let kept = chain.land_round(session_id, context, &lineage);
+        chain.land_round(session_id, context, &lineage);
+        // Logging also moves what the stage's shared space spills to a
+        // sibling rank, the round itself if this rank's tiers cannot hold it.
         self.log_tier_events(partition, request, now);
+        let ranks = self.session_ranks(partition);
+        let kept = ranks
+            .clone()
+            .any(|rank| self.tier_chains[rank as usize].holds(session_id, stored));
         if kept {
-            self.invalidate_older_copies(partition, request, session_id, stored, now);
+            for rank in ranks {
+                self.invalidate_older_copies(rank, request, session_id, stored, now);
+            }
         }
     }
 
@@ -177,17 +231,20 @@ impl KvCacheStore {
     }
 
     /// The session's round-end states at positions in `1..=limit` that HBM's
-    /// retained copy and the host tiers' copies keep, ascending, one per
-    /// position.
+    /// retained copy and the host tiers' copies keep on the partitions it may
+    /// have copies on, ascending, one per position.
     fn lineage_within(
         &self,
         partition: PartitionId,
         session_id: u32,
         limit: u64,
     ) -> Vec<RoundState> {
-        let mut lineage = self.prefix_caches[partition as usize].states_within(session_id, limit);
-        if let Some(chain) = self.tier_chains.get(partition as usize) {
-            lineage.extend(chain.states_within(session_id, limit));
+        let mut lineage = Vec::new();
+        for rank in self.session_ranks(partition) {
+            lineage.extend(self.prefix_caches[rank as usize].states_within(session_id, limit));
+            if let Some(chain) = self.tier_chains.get(rank as usize) {
+                lineage.extend(chain.states_within(session_id, limit));
+            }
         }
         normalize(&mut lineage);
         lineage
@@ -203,7 +260,8 @@ mod tests {
     use crate::worker::kv::shared::prefix_cache::PrefixCacheBudget;
     use crate::worker::kv::shared::tier_chain::{TierStateOptions, TierWrites};
     use crate::worker::kv::{
-        ChunkedPrefillKv, PrefixCachePolicy, PrefixKv, TierBytes, TierSpec, TieredPrefixKv,
+        ChunkedPrefillKv, PrefixCachePolicy, PrefixKv, SessionMigrationKv, TierBytes, TierSpec,
+        TieredPrefixKv,
     };
 
     fn t(ms: f64) -> Time {
@@ -245,6 +303,16 @@ mod tests {
         tiers: [(u64, TierWrites); 2],
         block: Option<u32>,
     ) -> KvCacheStore {
+        ranks_with_tiers(1, capacity, tiers, block)
+    }
+
+    /// [`store_with`] over `ranks` partitions.
+    fn ranks_with_tiers(
+        ranks: usize,
+        capacity: u64,
+        tiers: [(u64, TierWrites); 2],
+        block: Option<u32>,
+    ) -> KvCacheStore {
         use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
         use crate::worker::kv::shared::kv_accounting::KvAccountingOptions;
         let [dram, ssd] = tiers;
@@ -270,7 +338,7 @@ mod tests {
             }
         };
         KvCacheStore::new(
-            1,
+            ranks,
             accounting,
             PrefixCacheBudget {
                 max_retained_units: capacity,
@@ -302,14 +370,25 @@ mod tests {
     /// Admit request `id` of session `session_id` (`declared` tokens shared,
     /// `fresh` new) and run its prefill, as a PD prefill head does.
     fn prefill(kv_store: &mut KvCacheStore, id: u32, session_id: u32, declared: u32, fresh: u32) {
+        prefill_on(kv_store, 0, id, session_id, declared, fresh);
+    }
+
+    fn prefill_on(
+        kv_store: &mut KvCacheStore,
+        rank: PartitionId,
+        id: u32,
+        session_id: u32,
+        declared: u32,
+        fresh: u32,
+    ) {
         let request = RequestId(id);
-        let resolved = kv_store.preview_prefill_context(0, fresh, session(session_id, declared));
+        let resolved = kv_store.preview_prefill_context(rank, fresh, session(session_id, declared));
         let tokens = resolved.post_prefill_context_tokens();
         let footprint = kv_store.footprint(request, tokens, 1);
-        kv_store.reserve_chunked_prefill_context(request, 0, resolved, footprint, Time::ZERO);
-        kv_store.schedule_prefill_chunk(request, 0, resolved.prefill_tokens_to_compute());
+        kv_store.reserve_chunked_prefill_context(request, rank, resolved, footprint, Time::ZERO);
+        kv_store.schedule_prefill_chunk(request, rank, resolved.prefill_tokens_to_compute());
         kv_store.complete_prefill_chunk(request);
-        kv_store.clear_prefill_admits(0);
+        kv_store.clear_prefill_admits(rank);
     }
 
     /// Prefill request `id` of session `session_id` and hand it off; returns
@@ -555,5 +634,153 @@ mod tests {
                 shared: 0,
             },
         );
+    }
+
+    /// A late-binding stage of three ranks: 100 HBM tokens, exclusive victim
+    /// DRAM of `dram` and victim SSD of `ssd` tokens each, one tier space.
+    fn stage(dram: u64, ssd: u64) -> KvCacheStore {
+        let tiers = [
+            (dram, TierWrites::EvictionsExclusive),
+            (ssd, TierWrites::Evictions),
+        ];
+        let mut kv_store = ranks_with_tiers(3, 100, tiers, None);
+        kv_store.share_tier_space();
+        kv_store
+    }
+
+    /// Hand off session 7's 40-token round 0 on rank 0, its prompt retained
+    /// there by the pull, and start its 44-token write-back, landing at 3 ms.
+    fn round_0_in_flight(kv_store: &mut KvCacheStore) {
+        let round = hand_off(kv_store, 0, 0, 40);
+        kv_store.complete_handoff(RequestId(0), t(1.0));
+        kv_store.start_writeback(0, RequestId(0), round, 44);
+    }
+
+    fn land_round_0(kv_store: &mut KvCacheStore) {
+        kv_store.restore_writeback(RequestId(0), true, t(3.0));
+    }
+
+    /// Session 7's tokens on each rank: `[HBM, DRAM, SSD]`.
+    fn session_7(kv_store: &KvCacheStore) -> Vec<[u64; 3]> {
+        (0..3)
+            .map(|rank| {
+                let mut held = [kv_store.prefix_caches[rank].entry_tokens(7), 0, 0];
+                for (tier, context) in kv_store.tier_chains[rank].copy_session(7) {
+                    held[tier + 1] = context.positions.end();
+                }
+                held
+            })
+            .collect()
+    }
+
+    const NOWHERE: [u64; 3] = [0; 3];
+
+    #[test]
+    fn a_writeback_lands_on_the_rank_running_the_sessions_next_round() {
+        let mut kv_store = stage(1_000, 1_000);
+        round_0_in_flight(&mut kv_store);
+        // Round 1 is bound to rank 1 and takes the prompt there.
+        kv_store.migrate_session(RequestId(1), session(7, 45), 1, t(2.0));
+        prefill_on(&mut kv_store, 1, 1, 7, 45, 6);
+        assert_eq!(session_7(&kv_store), [NOWHERE; 3]);
+        land_round_0(&mut kv_store);
+        assert_eq!(session_7(&kv_store), [NOWHERE, [0, 44, 0], NOWHERE]);
+        // Round 1's own context then supersedes it on that rank.
+        kv_store.hold(1, RequestId(1), 51);
+        kv_store.complete_handoff(RequestId(1), t(4.0));
+        let held = session_7(&kv_store);
+        assert_eq!([held[0], held[2]], [NOWHERE; 2]);
+        assert_eq!(held[1][0], 51);
+    }
+
+    #[test]
+    fn a_writeback_lands_on_the_rank_reading_for_the_sessions_next_round() {
+        let mut kv_store = stage(1_000, 1_000);
+        round_0_in_flight(&mut kv_store);
+        // The prompt left rank 0's HBM for its DRAM; round 1 reads it on 2.
+        let evicted = kv_store.prefix_caches[0].shrink_to(0);
+        assert_eq!(evicted.len(), 1);
+        for context in evicted {
+            kv_store.tier_chains[0].take_hbm_eviction(context.removed.unwrap());
+        }
+        let round_1 = session(7, 45);
+        kv_store.migrate_session(RequestId(1), round_1, 2, t(2.99));
+        let read = kv_store
+            .plan_tier_read(2, RequestId(1), 6, 1, round_1, t(2.99))
+            .expect("DRAM holds the prompt");
+        kv_store.start_tier_read(2, RequestId(1), round_1, read, t(2.99));
+        // The exclusive read took DRAM's entry: no copy says where it is.
+        assert_eq!(session_7(&kv_store), [NOWHERE; 3]);
+        land_round_0(&mut kv_store);
+        assert_eq!(session_7(&kv_store), [NOWHERE, NOWHERE, [0, 44, 0]]);
+    }
+
+    #[test]
+    fn a_writeback_follows_a_moved_session_that_was_evicted() {
+        // Moved to rank 1, then evicted from its HBM to its DRAM: still there.
+        let mut kv_store = stage(1_000, 1_000);
+        round_0_in_flight(&mut kv_store);
+        kv_store.migrate_session(RequestId(1), session(7, 45), 1, t(2.0));
+        let evicted = kv_store.prefix_caches[1].shrink_to(0);
+        for context in evicted {
+            kv_store.tier_chains[1].take_hbm_eviction(context.removed.unwrap());
+        }
+        assert_eq!(session_7(&kv_store), [NOWHERE, [0, 40, 0], NOWHERE]);
+        land_round_0(&mut kv_store);
+        assert_eq!(session_7(&kv_store), [NOWHERE, [0, 44, 0], NOWHERE]);
+        // Evicted from every tier: no rank has it, so it lands where the
+        // round was handed off.
+        let mut kv_store = stage(1_000, 1_000);
+        round_0_in_flight(&mut kv_store);
+        kv_store.migrate_session(RequestId(1), session(7, 45), 1, t(2.0));
+        kv_store.prefix_caches[1].shrink_to(0);
+        assert_eq!(session_7(&kv_store), [NOWHERE; 3]);
+        land_round_0(&mut kv_store);
+        assert_eq!(session_7(&kv_store), [[0, 44, 0], NOWHERE, NOWHERE]);
+    }
+
+    #[test]
+    fn a_landing_leaves_no_copy_on_a_second_rank() {
+        let copy = |kv_store: &mut KvCacheStore, rank: usize, tokens: u64| {
+            let positions = kv_store.accounting.resume_positions(tokens, tokens);
+            let round = RoundContext {
+                positions,
+                prompt_end: tokens,
+                shared: 0,
+            };
+            kv_store.tier_chains[rank].land_round(7, round, &[]);
+        };
+        // Older copies a sibling's tiers took from the shared space, whichever
+        // rank has the session.
+        for live in [false, true] {
+            let mut kv_store = stage(1_000, 1_000);
+            round_0_in_flight(&mut kv_store);
+            copy(&mut kv_store, 2, 30);
+            if live {
+                prefill_on(&mut kv_store, 1, 1, 7, 45, 6);
+            }
+            land_round_0(&mut kv_store);
+            let mut expected = [NOWHERE; 3];
+            expected[usize::from(live)] = [0, 44, 0];
+            assert_eq!(session_7(&kv_store), expected, "live {live}");
+        }
+        // No tier can hold the round: the older copy stays, on one rank.
+        let mut kv_store = stage(30, 30);
+        round_0_in_flight(&mut kv_store);
+        land_round_0(&mut kv_store);
+        assert_eq!(session_7(&kv_store), [[40, 0, 0], NOWHERE, NOWHERE]);
+    }
+
+    #[test]
+    fn without_late_binding_a_writeback_lands_where_its_round_was_held() {
+        let tiers = [
+            (1_000, TierWrites::EvictionsExclusive),
+            (1_000, TierWrites::Evictions),
+        ];
+        let mut kv_store = ranks_with_tiers(3, 100, tiers, None);
+        round_0_in_flight(&mut kv_store);
+        prefill_on(&mut kv_store, 1, 1, 7, 45, 6);
+        land_round_0(&mut kv_store);
+        assert_eq!(session_7(&kv_store), [[0, 44, 0], NOWHERE, NOWHERE]);
     }
 }
