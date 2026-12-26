@@ -221,6 +221,13 @@ Two concurrency mechanisms have different ownership:
 | host memory | in-process memory gate | a run starts only if the host keeps a reserve after it (below) |
 | analysis slot | independent in-process semaphore | renderer/trace load does not consume simulation capacity |
 
+A run takes its simulation slot first, then its `log_dir` lease, and only then
+writes its setup, so a sweep holds about `--parallelism` leases (open files),
+not one per pending run; an already complete run is skipped without a slot.
+Its journal, config, metadata, validation and `.complete` writes run in a
+thread pool, off the event loop, so exits are noticed at once on a slow disk;
+the journal is not fsync'd (`process/journal.py`).
+
 **Memory gate** (`workflow/memory.py`). `--parallelism` counts runs, not
 bytes: on 2026-12-03, 240 AgentX runs at ~7 GB private memory each hung a
 1.5 TB swapless host. A sweep's run therefore also waits, after its slot, until
@@ -233,6 +240,13 @@ MemTotal)). The first run always starts; `VIBESIM_MEM_GATE=off` disables the
 gate. It runs wherever the sweep runs, so a `--remote` sweep is gated by the
 remote host's memory. A held sweep prints `[memory] holding runs: ...` at most
 once a minute.
+
+**Launch order** (`--order`). A sweep launches its pending runs
+`longest-first` (default): sorted by `duration_ms x max_concurrency`, largest
+first, ties in expansion order, so the biggest runs do not start last and form
+the batch's tail (replaying a 593-run batch's measured walls, makespan at
+`--parallelism 240` 2636 -> 2425 s). `--order given` keeps expansion order.
+Outputs and the sweep manifest do not depend on the order.
 
 Cross-launcher leases use `fcntl.flock`; lock-file presence is never treated as
 ownership, so kernel cleanup after a crash is authoritative. Per-holder JSON is
@@ -388,9 +402,21 @@ backend candidate list cross-products with tp/ep like any axis). Role names are
 shape-invariant, so one file spans a tp/ep sweep; the override is injected in Rust
 at each `Kernel::build` by role name, before caches fit.
 
+To reuse another deployment's file for the same arch, `backends_file` takes
+`{path, rename}`: `rename` maps a key prefix to its replacement, or to null to
+drop the keys under it, and every key must match one prefix (the longest
+applies):
+
+```yaml
+backends_file:
+  path: ../tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
+  rename: {"stage/pp.": "prefill/pd.", "stage/pp_activation_transfer": null}
+```
+
 Validation (below) re-enumerates per concrete run and rejects an unknown/stale
 role key, a backend the kernel can't run at its dtype/GPU, or a role left
-unassigned (strict coverage). If a sweep yields runs with DIFFERENT role sets
+unassigned in a pool the map names (strict coverage per pool; a pool the map
+does not name keeps its arch defaults). If a sweep yields runs with DIFFERENT role sets
 (e.g. `tp=1` drops `tp_allreduce`), `--emit-backends` hard-rejects — split those
 into separate presets. Shape-only differences are fine (marked `(varies)`).
 

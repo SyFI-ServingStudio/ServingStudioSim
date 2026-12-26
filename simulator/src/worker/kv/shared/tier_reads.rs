@@ -10,12 +10,12 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 use std::rc::Rc;
 
 use serde::Serialize;
 
-use crate::common::{RequestId, Time};
+use crate::common::{IdMap, RequestId, Time};
 use crate::worker::shared::advance_scope::PartitionId;
 
 use super::tier_chain::{LoadingReport, StagedCharge, TierBytes, TierHit, TierRead, TierReport};
@@ -97,23 +97,23 @@ pub struct TiersReport {
 pub type SharedTiersReports = Rc<RefCell<Vec<TiersReport>>>;
 
 pub(crate) struct TierReads {
-    records: HashMap<RequestId, ReadRecord>,
+    records: IdMap<RequestId, ReadRecord>,
     /// Reads on a channel, by landing time.
     landing: BinaryHeap<Reverse<(Time, RequestId)>>,
     /// Per partition: reads in DRAM's loading area, in landing order.
     in_dram: Vec<VecDeque<RequestId>>,
     /// Per partition: the longest context the run stored for each session.
-    stored: Vec<HashMap<u32, u64>>,
+    stored: Vec<IdMap<u32, u64>>,
     stats: Vec<AdmissionStats>,
 }
 
 impl TierReads {
     pub(crate) fn new(num_partitions: usize, num_tiers: usize) -> Self {
         Self {
-            records: HashMap::new(),
+            records: IdMap::default(),
             landing: BinaryHeap::new(),
             in_dram: vec![VecDeque::new(); num_partitions],
-            stored: vec![HashMap::new(); num_partitions],
+            stored: vec![IdMap::default(); num_partitions],
             stats: vec![
                 AdmissionStats {
                     tier_hit_requests: vec![0; num_tiers],

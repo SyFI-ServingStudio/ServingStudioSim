@@ -2023,6 +2023,47 @@ def test_backends_file_merge(tmp_path, schema):
     assert preset["backends"] == {"main": {"unified.attn.qkv": ["fa2", "fa3"]}}
 
 
+def test_backends_file_rename(tmp_path, schema):
+    from launcher.__main__ import PresetError, _merge_backends_file
+
+    (tmp_path / "backends.yaml").write_text(
+        "backends:\n  stage/pp.kda.chunk_prefill: [fast]\n  stage/pp_activation_transfer: [nccl]\n"
+    )
+    preset = _base(backends_file={"path": "backends.yaml", "rename": {"stage/pp.": "prefill/pd."}})
+    # A key no prefix maps (the PP-only transfer) is refused, not dropped.
+    with pytest.raises(PresetError, match="matches no `rename` prefix"):
+        _merge_backends_file(preset, str(tmp_path / "preset.yml"))
+    preset = _base(
+        backends_file={
+            "path": "backends.yaml",
+            "rename": {"stage/pp.": "prefill/pd.", "stage/pp_activation_transfer": None},
+        }
+    )
+    preset = _merge_backends_file(preset, str(tmp_path / "preset.yml"))
+    # null drops the keys under its prefix.
+    assert preset["backends"] == {"prefill": {"pd.kda.chunk_prefill": ["fast"]}}
+    # The longest matching prefix applies.
+    preset = _base(
+        backends_file={
+            "path": "backends.yaml",
+            "rename": {"stage/": "x/", "stage/pp.": "prefill/pd.", "stage/pp_": None},
+        }
+    )
+    preset = _merge_backends_file(preset, str(tmp_path / "preset.yml"))
+    assert preset["backends"] == {"prefill": {"pd.kda.chunk_prefill": ["fast"]}}
+
+
+@pytest.mark.parametrize(
+    "file_ref",
+    [{"rename": {}}, {"path": "b.yaml", "extra": 1}, {"path": "b.yaml", "rename": {"a": 3}}],
+)
+def test_backends_file_mapping_is_checked(tmp_path, schema, file_ref):
+    from launcher.__main__ import PresetError, _merge_backends_file
+
+    with pytest.raises(PresetError, match="backends_file"):
+        _merge_backends_file(_base(backends_file=file_ref), str(tmp_path / "preset.yml"))
+
+
 def test_backends_file_wins_over_inline(tmp_path, schema):
     from launcher.__main__ import _merge_backends_file
 

@@ -505,6 +505,25 @@ impl TieredPrefixKv for KvCacheStore {
         self.tier_chains.first().is_some_and(TierChain::is_staged)
     }
 
+    fn may_plan_dram_read(&self, partition: PartitionId, session_input: SessionInput) -> bool {
+        let SessionInput::Session {
+            session_id,
+            declared_prefix_tokens,
+            ..
+        } = session_input
+        else {
+            return false;
+        };
+        // `plan_tier_read` stages a read on DRAM's queue only for a hit in
+        // tier 1 while DRAM's area is in use (`TierChain::staged_charge`).
+        self.tier_chains
+            .get(partition as usize)
+            .is_some_and(TierChain::dram_queue_in_use)
+            && self
+                .tier_lookup(partition, session_id, u64::from(declared_prefix_tokens))
+                .is_some_and(|(hit, _)| hit.tier == 1)
+    }
+
     fn has_loading_room(&self, partition: PartitionId, plan: &TierReadPlan<KvFootprint>) -> bool {
         let staged = plan.staged.expect("a staged read");
         self.tier_chains[partition as usize].area_fits(staged.queue, staged)
@@ -931,6 +950,83 @@ impl KvCacheStore {
             chain.set_loading_area(fraction, area * bytes_per_unit);
         }
         self
+    }
+
+    /// A plain-token store of 100,000 tokens with a 10% loading area (10,000
+    /// tokens) and tiers of 1 B per token: DRAM holds 1M tokens read at 1000
+    /// per ms, written through, or with `ssd` as HBM's victim tier in front of
+    /// a written-through SSD of 10M read at 100 per ms. Sessions 1.. each
+    /// complete a context of `contexts[i]` tokens, which only the tiers keep.
+    #[cfg(test)]
+    pub(crate) fn staged_for_test(contexts: &[u32], ssd: bool) -> Self {
+        let dram = TierSpec {
+            name: "dram",
+            capacity_gb: 1e-3,
+            read_gb_per_s: 1e-3,
+            writes: if ssd {
+                crate::worker::kv::shared::tier_chain::TierWrites::Evictions
+            } else {
+                crate::worker::kv::shared::tier_chain::TierWrites::EveryContext
+            },
+        };
+        let ssd_tier = TierSpec {
+            name: "ssd",
+            capacity_gb: 1e-2,
+            read_gb_per_s: 1e-4,
+            writes: crate::worker::kv::shared::tier_chain::TierWrites::EveryContext,
+        };
+        let specs = if ssd {
+            vec![dram, ssd_tier]
+        } else {
+            vec![dram]
+        };
+        let mut kv_store = Self::new(
+            1,
+            crate::worker::kv::shared::kv_accounting::KvAccounting::tokens_for_test(100_000),
+            PrefixCacheBudget {
+                max_retained_units: 100_000,
+                policy: crate::worker::kv::PrefixCachePolicy::Lru,
+                retained_scale: crate::worker::kv::shared::balanced_retention::RetainedScale::ONE,
+            },
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &specs,
+            TierBytes {
+                per_token: 1,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        )
+        .with_loading_area(0.1);
+        for (i, &tokens) in contexts.iter().enumerate() {
+            let id = i as u32 + 1;
+            let session_input = SessionInput::Session {
+                session_id: id,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 0,
+            };
+            let resolved = kv_store.preview_prefill_context(0, tokens, session_input);
+            let request = RequestId(100 + id);
+            let footprint = kv_store.footprint(request, resolved.post_prefill_context_tokens(), 1);
+            kv_store.reserve_prefill_context(request, 0, resolved, footprint, Time::ZERO);
+            PrefixKv::release_retaining_prefix(&mut kv_store, request, 0, Time::ZERO);
+        }
+        kv_store.prefix_caches[0].shrink_to(0);
+        kv_store
+    }
+
+    /// Test only: HBM's victim tier takes session `session_id`'s whole
+    /// `tokens`-token context, as an eviction would.
+    #[cfg(test)]
+    pub(crate) fn evict_to_victim_tier_for_test(&mut self, session_id: u32, tokens: u64) {
+        self.tier_chains[0].take_hbm_eviction(LeavingContext {
+            session_id,
+            positions: self.accounting.resume_positions(tokens, tokens),
+            end: crate::worker::kv::shared::state_retention::StateTag::default(),
+            earlier: Vec::new(),
+        });
     }
 
     /// Treat a declared prefix longer than anything the run stored for the
@@ -1836,57 +1932,6 @@ mod tests {
         assert_eq!(stats.rereads, 0);
     }
 
-    /// A plain-token store of 100,000 tokens with a 10% loading area (10,000
-    /// tokens) and tiers of 1 B per token: DRAM holds 1M tokens read at 1000
-    /// per ms, written through, or with `ssd` as HBM's victim tier in front of
-    /// a written-through SSD of 10M read at 100 per ms. Sessions 1.. each
-    /// complete a context of `contexts[i]` tokens, which only the tiers keep.
-    fn staged_store(contexts: &[u32], ssd: bool) -> KvCacheStore {
-        let dram = TierSpec {
-            name: "dram",
-            capacity_gb: 1e-3,
-            read_gb_per_s: 1e-3,
-            writes: if ssd {
-                TierWrites::Evictions
-            } else {
-                TierWrites::EveryContext
-            },
-        };
-        let ssd_tier = TierSpec {
-            name: "ssd",
-            capacity_gb: 1e-2,
-            read_gb_per_s: 1e-4,
-            writes: TierWrites::EveryContext,
-        };
-        let specs = if ssd {
-            vec![dram, ssd_tier]
-        } else {
-            vec![dram]
-        };
-        let mut kv_store = KvCacheStore::new(
-            1,
-            KvAccounting::tokens_for_test(100_000),
-            capped_prefix_cache(100_000, PrefixCachePolicy::Lru),
-            None,
-            None,
-        )
-        .with_prefix_tiers(
-            &specs,
-            TierBytes {
-                per_token: 1,
-                state: 0,
-            },
-            TierStateOptions::default(),
-        )
-        .with_loading_area(0.1);
-        for (i, &tokens) in contexts.iter().enumerate() {
-            let id = i as u32 + 1;
-            complete(&mut kv_store, 100 + id, session(id, 0), tokens);
-        }
-        kv_store.prefix_caches[0].shrink_to(0);
-        kv_store
-    }
-
     /// Start request `id`'s read of session `id`'s `declared` context if its
     /// loading area has room.
     fn stage(kv_store: &mut KvCacheStore, id: u32, declared: u32, now: Time) -> bool {
@@ -1900,7 +1945,7 @@ mod tests {
 
     #[test]
     fn a_loading_area_is_kept_free_and_a_staged_read_holds_only_what_it_lands() {
-        let mut kv_store = staged_store(&[6_000], false);
+        let mut kv_store = KvCacheStore::staged_for_test(&[6_000], false);
         assert!(kv_store.stages_tier_reads());
         assert_eq!(kv_store.ledger.partition_held(0), 10_000);
         let read = plan(&kv_store, 1, session(1, 6_000), 10, Time::ZERO).unwrap();
@@ -1930,7 +1975,7 @@ mod tests {
 
     #[test]
     fn a_staged_read_holds_its_area_until_its_context_is_put_back() {
-        let mut kv_store = staged_store(&[6_000, 4_000, 4_000], false);
+        let mut kv_store = KvCacheStore::staged_for_test(&[6_000, 4_000, 4_000], false);
         assert!(stage(&mut kv_store, 1, 6_000, Time::ZERO));
         assert!(stage(&mut kv_store, 2, 4_000, Time::ZERO));
         assert!(!stage(&mut kv_store, 3, 4_000, Time::ZERO));
@@ -1945,7 +1990,7 @@ mod tests {
 
     #[test]
     fn a_read_larger_than_the_area_starts_when_it_is_empty() {
-        let mut kv_store = staged_store(&[25_000, 100], false);
+        let mut kv_store = KvCacheStore::staged_for_test(&[25_000, 100], false);
         assert!(stage(&mut kv_store, 1, 25_000, Time::ZERO));
         assert!(!stage(&mut kv_store, 2, 100, Time::ZERO));
         assert_eq!(
@@ -1965,13 +2010,8 @@ mod tests {
         // DRAM's area is 10% of its 1M tokens. Session 1's 6000 tokens are
         // in DRAM and land in HBM's area; sessions 2 and 3 (5000 each) are
         // only in SSD.
-        let mut kv_store = staged_store(&[6_000, 5_000, 5_000], true);
-        kv_store.tier_chains[0].take_hbm_eviction(LeavingContext {
-            session_id: 1,
-            positions: kv_store.accounting.resume_positions(6_000, 6_000),
-            end: StateTag::default(),
-            earlier: Vec::new(),
-        });
+        let mut kv_store = KvCacheStore::staged_for_test(&[6_000, 5_000, 5_000], true);
+        kv_store.evict_to_victim_tier_for_test(1, 6_000);
         assert!(stage(&mut kv_store, 1, 6_000, Time::ZERO));
         assert!(stage(&mut kv_store, 2, 5_000, Time::ZERO));
         assert!(stage(&mut kv_store, 3, 5_000, Time::ZERO));

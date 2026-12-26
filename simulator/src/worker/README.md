@@ -463,8 +463,11 @@ shell wakes at each landing (`MicrobatchAdmission::next_read_landing`;
 the rank retaining the session in HBM, else the session's last rank, else load. With
 staged loading, `start_staged_reads` runs at the start of each fresh pass
 (overdue requests, then the pending order) and starts reads in order until
-both loading areas are out of room; admission passes over a request until its
-read lands. The areas and their arithmetic stay in the KV store. With
+both loading areas are out of room; once HBM's is, only SSD reads can still
+start, so the rest of the pass walks the queues in place
+(`Deadline::visit_all_in_order`) and plans only requests whose tier hit can
+land in DRAM (`TieredPrefixKv::may_plan_dram_read`). Admission passes over a
+request until its read lands. The areas and their arithmetic stay in the KV store. With
 `external_decode` either lifecycle owns an `ExternalDecode` completion rule
 (`admission/external_decode.rs`): a request runs to its first token, and its
 context is handed back after every release of the microbatch.

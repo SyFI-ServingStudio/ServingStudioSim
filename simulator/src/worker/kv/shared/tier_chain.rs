@@ -71,12 +71,12 @@
 //! larger than the whole area); it holds its share until the store gives it
 //! back.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth};
-use crate::common::Time;
+use crate::common::{IdMap, Time};
 
 use super::kv_accounting::ResumePositions;
 use super::state_retention::{normalize, RoundState, StateRetention, StateTag};
@@ -466,7 +466,7 @@ struct Tier {
     capacity: u64,
     used: u64,
     used_tokens: u64,
-    entries: HashMap<u32, TierEntry>,
+    entries: IdMap<u32, TierEntry>,
     lru: BTreeMap<u64, u32>,
     earlier_states: u64,
     next_stamp: u64,
@@ -598,7 +598,7 @@ impl TierChain {
                     capacity: (spec.capacity_gb * 1e9 / per_token) as u64,
                     used: 0,
                     used_tokens: 0,
-                    entries: HashMap::new(),
+                    entries: IdMap::default(),
                     lru: BTreeMap::new(),
                     earlier_states: 0,
                     next_stamp: 0,
@@ -651,6 +651,12 @@ impl TierChain {
     /// Whether reads stage through loading areas.
     pub(crate) fn is_staged(&self) -> bool {
         self.loading.is_some()
+    }
+
+    /// Whether [`Self::staged_charge`] can put a read on DRAM's loading
+    /// queue: DRAM's area is in use (an SSD sits behind it).
+    pub(crate) fn dram_queue_in_use(&self) -> bool {
+        self.loading.is_some_and(|loading| loading.dram.size > 0)
     }
 
     /// What a staged read from `tier` of `kv` context tokens and `states`

@@ -106,10 +106,26 @@ def _file_digest(path: Path) -> bytes:
     return executable + digest.digest()
 
 
+def _data_digest(path: Path) -> bytes:
+    """Workload data under ``DATA_DIRS`` (tens of GB of trace CSVs) is named by
+    size and mtime, not content: hashing it read every byte twice per
+    invocation (before and after shipping). rsync -a keeps mtimes, so a copy
+    keeps its identity; regenerating a trace changes its mtime and so the
+    version. A trace rewritten to the same size with its mtime restored would
+    keep it."""
+    if path.is_symlink():
+        return b"link\0" + os.readlink(path).encode()
+    stat = path.stat()
+    return f"stat\0{stat.st_size}\0{stat.st_mtime_ns}".encode()
+
+
 def tree_version(root: Path, files: list[str], head: str) -> str:
     digest = hashlib.sha256(f"head\0{head}\0".encode())
+    data = tuple(f"{directory}/" for directory in DATA_DIRS)
     for name in files:
-        digest.update(name.encode() + b"\0" + _file_digest(root / name))
+        path = root / name
+        part = _data_digest(path) if name.startswith(data) else _file_digest(path)
+        digest.update(name.encode() + b"\0" + part)
     return digest.hexdigest()[:16]
 
 

@@ -145,6 +145,15 @@ def _build_argparse():
         "(VIBESIM_MEM_GATE=off disables; launcher/README.md 'Memory gate').",
     )
     parser.add_argument(
+        "--order",
+        choices=("longest-first", "given"),
+        default="longest-first",
+        help="Launch order of a sweep's runs: longest-first by estimated cost "
+        "(duration_ms x max_concurrency; default), so the biggest runs do not "
+        "start last and form the batch's tail, or as expanded (given). "
+        "Outputs and the sweep manifest are the same either way.",
+    )
+    parser.add_argument(
         "--rebuild-trace-cache",
         action="store_true",
         help="Rewrite each trace's parsed-trace cache before the runs, even when "
@@ -569,7 +578,26 @@ def list_params(argv: list[str]) -> int:
     return 0
 
 
+def _raise_open_file_limit() -> None:
+    """Lift the soft RLIMIT_NOFILE to the hard limit. A sweep holds a lease
+    file, logs and pipes per run in flight; at --parallelism 200+ the common
+    1024 soft limit runs out ("Too many open files") and kills the launcher
+    mid-sweep."""
+    try:
+        import resource
+    except ImportError:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = hard if hard != resource.RLIM_INFINITY else 1 << 20
+    if soft != resource.RLIM_INFINITY and soft < want:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _raise_open_file_limit()
     return dispatch(list(sys.argv[1:] if argv is None else argv), simulation=run_simulation)
 
 
@@ -792,6 +820,7 @@ def run_simulation(argv: list[str]) -> int:
         analyze=not args.no_analyze,
         analyze_subjects=analyze_subjects,
         plot=not args.no_plot,
+        order=args.order,
     )
 
 
