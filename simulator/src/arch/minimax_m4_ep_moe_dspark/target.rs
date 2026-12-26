@@ -85,6 +85,10 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
         self.0.kv_cache_layout.clone()
     }
 
+    fn kv_host_offload(&self) -> Option<crate::arch::contract::KvHostOffload> {
+        self.0.kv_host_offload()
+    }
+
     fn gpus_per_replica(&self) -> u16 {
         self.0.parallel.ep_size()
     }

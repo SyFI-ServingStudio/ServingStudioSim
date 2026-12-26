@@ -34,17 +34,56 @@
 //! write ([`AttentionPrologue::Fused`]); `Separate` (the q/k glue plus the
 //! indexer's own key writes) serves a geometry the fused launch has no
 //! measured rows for (the TP8 rank's 16 q heads).
+//!
+//! # SGLang HiSparse ([`MinimaxM4Model::with_hisparse`], `arch::hisparse`)
+//!
+//! The `hisparse_*` params of the TP/DP tags move the MSA2 shared KV to host
+//! DRAM:
+//!
+//! - **Host**: `msa2_kv`, the one 256-d FP8 E4M3 vector per token per layer
+//!   (256 B per layer-token, 68 layers: 17,408 B per token per copy). Under TP
+//!   each rank keeps its own copy (one KV head, replicated), so a TP group's
+//!   host tier holds `tp` copies in `tp` GPUs' share of the node's DRAM.
+//! - **GPU**: the NVFP4 4:1-compressed index keys (`msa2_index`: the indexer
+//!   scores every block of the context every step), the DSpark draft's
+//!   sliding-window pool (unchanged), and per request a fixed LRU device
+//!   buffer of `buffer_tokens` KV slots per layer
+//!   ([`crate::arch::hisparse::DEVICE_BUFFER_PART`], placed like `msa2_kv`,
+//!   not prefix reusable).
+//! - **Selection unit**: the indexer picks the top `sparse_topk_blocks` (128)
+//!   blocks of `sparse_block_size` (16) tokens per layer per query row, the
+//!   forced first block and last 9 visible blocks included: `top_k` = 2048
+//!   tokens, from the config. A miss is a whole block; miss counts are in
+//!   tokens (16 per missed block). The buffer is rounded up to whole blocks
+//!   (the engine pages KV in 16-token blocks).
+//! - **IO**: one H2D leaf per attention DP group, under a `Max` (DP tag: per
+//!   rank; TP tag: per TP group, whose ranks each copy their own replica over
+//!   their own link at once, so the group's per-GPU bytes are one copy's):
+//!   misses per layer summed over the group's decode requests at verify width
+//!   `draft_tokens + 1`, times 256 B, times 68 layers; exposed is
+//!   `exposed_io_fraction * bytes / h2d_gb_per_s`. M4 has no IndexShare: what
+//!   could hide the copy is the lookahead-2 indexer (layer n's selection from
+//!   layer n-2's residual); the fraction is unmeasured for M4.
+//! - **Misses**: only from a replay-measured `hisparse_miss_table` at
+//!   `top_k` 2048 and the rounded buffer. The analytic curve is three LRU
+//!   points of token-granular GLM-5.1 DSA selections at width 1; M4 selects
+//!   16-token blocks with a forced window and verifies 8 rows, and nothing
+//!   measured states that curve for it, so it is not used. The GLM-5.3 B200
+//!   kernel model (`hisparse_kernel_model`) is not an M4 param.
 
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
-use crate::arch::contract::{split_short_appends, SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::arch::contract::{
+    split_short_appends, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
+};
 use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
     dense_weight_bytes, graph_padded, DraftStage, DraftStep, ErgoBackends, ErgoDsparkCfg,
     ErgoParallel,
 };
+use crate::arch::hisparse::{push_rank_step, HisparseConfig, HisparseRankStep};
 use crate::arch::kv_layout::{
     gqa_placement, ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole,
     PartStorage,
@@ -85,6 +124,9 @@ const ARCH_KIND: &str = "minimax_m4_ep_moe_dspark";
 
 /// KV page in tokens: one MSA2 selection block (report §3.1, "KV block size").
 pub const KV_BLOCK_TOKENS: u32 = 16;
+
+/// The layout part of the MSA2 shared KV vector, the part HiSparse offloads.
+pub const MSA2_KV_PART: &str = "msa2_kv";
 
 fn fit_failed(reason: impl Into<String>) -> BuildError {
     BuildError::FitFailed {
@@ -646,6 +688,21 @@ pub struct MinimaxM4Model {
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
     kv_cache_layout: KvCacheLayout,
+    /// SGLang HiSparse (see [`MinimaxM4Model::with_hisparse`]); `None` keeps
+    /// the cache on the GPU.
+    hisparse: Option<M4Hisparse>,
+}
+
+/// HiSparse as one M4 model serves it.
+#[derive(Clone, Debug)]
+struct M4Hisparse {
+    config: HisparseConfig,
+    /// The offloaded KV one GPU copies per layer-token (one copy, 256 B).
+    kv_bytes_per_layer_token: u64,
+    layers: u32,
+    offload: KvHostOffload,
+    /// `msa2_kv` as the GPU layout had it, for the PD hand-off receiver.
+    offloaded_part: KvCachePart,
 }
 
 #[derive(Clone, Debug)]
@@ -678,6 +735,8 @@ struct MultiStep {
     /// Rows each EP rank enters the MoE layers with (group-major, `tp` ranks
     /// per group, each the group's residual shard).
     ep_rank_tokens: Vec<u32>,
+    /// One HiSparse miss copy per attention DP group (empty without HiSparse).
+    hisparse: Vec<HisparseRankStep>,
 }
 
 pub fn build(
@@ -982,6 +1041,7 @@ pub fn build(
         cost_flat: Vec::new(),
         n_slots: 0,
         kv_cache_layout: kv_layout,
+        hisparse: None,
     };
     let tree = out.cost_tree();
     out.n_slots = tree.n_slots();
@@ -990,6 +1050,88 @@ pub fn build(
 }
 
 impl MinimaxM4Model {
+    /// Serve the MSA2 shared KV through SGLang HiSparse (module doc): drop
+    /// `msa2_kv` from the GPU layout, hold a `buffer_tokens` device buffer
+    /// per request in its place (rounded up to whole `sparse_block_size`
+    /// blocks, placed as `msa2_kv` was), return the host tier through
+    /// [`SpeculativeUnifiedModel::kv_host_offload`], and bill one exposed
+    /// host -> device miss copy per attention DP group per step. Kernels are
+    /// unchanged. `top_k` is the model's selection in tokens; the config must
+    /// carry a miss table and `gpus_per_node`, and no kernel model.
+    pub fn with_hisparse(
+        mut self,
+        model: &MinimaxM4ModelCfg,
+        mut config: HisparseConfig,
+    ) -> std::result::Result<Self, BuildError> {
+        let block = model.sparse_block_size;
+        config.top_k = model.sparse_topk_blocks * block;
+        config.buffer_tokens = config.buffer_tokens.div_ceil(block) * block;
+        if config.kernel_model.is_some() {
+            return Err(fit_failed(
+                "hisparse_kernel_model is a GLM-5.3 B200 fit; MiniMax-M4 prices the miss copy \
+                 by bandwidth only",
+            ));
+        }
+        let Some(gpus_per_node) = config.gpus_per_node else {
+            return Err(fit_failed(
+                "MiniMax-M4 HiSparse needs hisparse_gpus_per_node (GPUs sharing a node's host \
+                 DRAM)",
+            ));
+        };
+        if config.miss_table.is_none() {
+            return Err(fit_failed(
+                "MiniMax-M4 HiSparse needs hisparse_miss_table: no miss curve is measured for \
+                 MSA2 block selection",
+            ));
+        }
+        config.validate().map_err(fit_failed)?;
+        let Some(index) = self
+            .kv_cache_layout
+            .parts
+            .iter()
+            .position(|part| part.name == MSA2_KV_PART)
+        else {
+            return Err(fit_failed("the KV layout has no msa2_kv part to offload"));
+        };
+        let kv = self.kv_cache_layout.parts.remove(index);
+        let layers = model.num_hidden_layers;
+        let ranks = kv.placement.ranks();
+        let per_gpu_per_layer = kv.bytes_per_entry / u64::from(ranks) / u64::from(layers);
+        if per_gpu_per_layer * u64::from(layers) * u64::from(ranks) != kv.bytes_per_entry {
+            return Err(fit_failed(format!(
+                "msa2_kv's {} B per token do not split evenly over {ranks} ranks and {layers} \
+                 layers",
+                kv.bytes_per_entry
+            )));
+        }
+        let offload = config.kv_host_offload(kv.bytes_per_entry, 0, gpus_per_node, ranks as u16);
+        self.kv_cache_layout.parts.push(
+            KvCachePart::per_request(
+                crate::arch::hisparse::DEVICE_BUFFER_PART,
+                u64::from(config.buffer_tokens) * kv.one_copy_bytes_per_entry(),
+                kv.precision.clone(),
+            )
+            .placed(kv.placement)
+            .not_prefix_reusable(),
+        );
+        self.hisparse = Some(M4Hisparse {
+            config,
+            kv_bytes_per_layer_token: per_gpu_per_layer,
+            layers,
+            offload,
+            offloaded_part: kv,
+        });
+        let tree = self.cost_tree();
+        self.n_slots = tree.n_slots();
+        self.cost_flat = tree.flatten();
+        Ok(self)
+    }
+
+    /// The host tier under HiSparse, `None` for a GPU-resident cache.
+    pub fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        self.hisparse.as_ref().map(|h| h.offload)
+    }
+
     /// One copy per attention DP group, maxed (the groups run concurrently).
     fn dp_max(
         &self,
@@ -1123,6 +1265,9 @@ impl MinimaxM4Model {
         if let Some(draft) = &self.draft {
             top.push(self.dp_max(&mut b, |b| draft.compile(b)));
         }
+        if let Some(h) = &self.hisparse {
+            top.push(h.config.compile(&self.name, self.parallel.dp_size, &mut b));
+        }
         b.finish(CostNode::Labeled {
             label: format!(
                 "{} (MinimaxM4Model) [TP{} x DP{} attention / EP{} NVFP4 MegaMoE; verify width {}]",
@@ -1217,9 +1362,23 @@ impl MinimaxM4Model {
             .iter()
             .flat_map(|g| std::iter::repeat_n(g.shard_tokens, tp as usize))
             .collect();
+        let hisparse = match &self.hisparse {
+            None => Vec::new(),
+            Some(h) => input
+                .groups
+                .iter()
+                .map(|group| {
+                    let kv_lens: Vec<u32> =
+                        group.decode_requests.iter().map(|d| d.kv_len).collect();
+                    h.config
+                        .rank_step(&kv_lens, decode_q_len, h.kv_bytes_per_layer_token, h.layers)
+                })
+                .collect(),
+        };
         Ok(MultiStep {
             groups,
             ep_rank_tokens,
+            hisparse,
         })
     }
 
@@ -1295,6 +1454,9 @@ impl MinimaxM4Model {
                 draft.eval(&group.draft, ev);
             }
         }
+        for &rank in &step.hisparse {
+            push_rank_step(rank, ev);
+        }
     }
 
     fn eval_checked(
@@ -1364,6 +1526,22 @@ impl SpeculativeUnifiedModel for MinimaxM4Model {
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
+    }
+
+    /// Under HiSparse a hand-off's `msa2_kv` lands in host DRAM, where every
+    /// context token's KV lives: the receiver takes it as the GPU layout had it.
+    fn handoff_receiver_layout(&self) -> KvCacheLayout {
+        match &self.hisparse {
+            Some(h) => self
+                .kv_cache_layout
+                .clone()
+                .with_part(h.offloaded_part.clone()),
+            None => self.kv_cache_layout.clone(),
+        }
+    }
+
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        MinimaxM4Model::kv_host_offload(self)
     }
 
     fn max_model_len(&self) -> u32 {
@@ -1939,5 +2117,326 @@ mod work_map_tests {
             actual.difference(&map).collect::<Vec<_>>(),
             map.difference(&actual).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod hisparse_tests {
+    use std::sync::Arc;
+
+    use super::tests::{build_with, load_target, parallel};
+    use super::*;
+    use crate::arch::contract::{
+        IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeDecodeInput,
+    };
+    use crate::arch::hisparse::{
+        MissTable, MissTableBuffer, DEVICE_BUFFER_PART, HISPARSE_H2D_IO_KIND,
+    };
+    use crate::arch::kv_layout::KvGrowth;
+
+    /// 68 layers x one 256-d FP8 vector.
+    const KV_BPT: u64 = 68 * 256;
+
+    fn table(buffers: &[u32], top_k: u32) -> MissTable {
+        MissTable {
+            source: "unit test".into(),
+            top_k,
+            widths: vec![1, 8],
+            ctx_points: vec![10_000.0, 100_000.0],
+            buffers: buffers
+                .iter()
+                .map(|&buffer_tokens| MissTableBuffer {
+                    buffer_tokens,
+                    misses_per_layer: vec![vec![160.0, 320.0], vec![800.0, 1600.0]],
+                    prefetchable_fraction: vec![vec![0.0, 0.0], vec![0.0, 0.0]],
+                })
+                .collect(),
+        }
+    }
+
+    fn config(buffer_tokens: u32) -> HisparseConfig {
+        HisparseConfig {
+            buffer_tokens,
+            gpus_per_node: Some(8),
+            miss_table: Some(Arc::new(table(&[4016, 8192], 2048))),
+            ..HisparseConfig::default()
+        }
+    }
+
+    fn offloaded(tp: u16, dp: u16, draft_tokens: u32, buffer_tokens: u32) -> MinimaxM4Model {
+        build_with(MinimaxM4Parallel {
+            draft_tokens,
+            ..parallel(tp, dp)
+        })
+        .with_hisparse(&load_target(), config(buffer_tokens))
+        .unwrap()
+    }
+
+    fn part<'a>(layout: &'a KvCacheLayout, name: &str) -> Option<&'a KvCachePart> {
+        layout.parts.iter().find(|part| part.name == name)
+    }
+
+    /// `kv_lens[g]` are group g's decode requests, each verifying `k + 1` rows.
+    fn input(k: u32, kv_lens: &[Vec<u32>]) -> SpeculativeArchInput {
+        SpeculativeArchInput {
+            draft_tokens: k,
+            groups: kv_lens
+                .iter()
+                .map(|lens| SpeculativeArchGroupInput {
+                    batch_tokens: (k + 1) * lens.len() as u32,
+                    prefill_tokens: 0,
+                    decode_tokens: (k + 1) * lens.len() as u32,
+                    prefill_chunk_pairs: Vec::new(),
+                    decode_requests: lens
+                        .iter()
+                        .map(|&kv_len| SpeculativeDecodeInput {
+                            kv_len,
+                            query_len: k + 1,
+                            committed_rows: 1,
+                        })
+                        .collect(),
+                    total_kv_len: lens.iter().sum(),
+                })
+                .collect(),
+            tokens_per_source_rank: vec![],
+            dsa_cp: Vec::new(),
+        }
+    }
+
+    /// Catches the shared KV left on the GPU, a buffer charged at another
+    /// width or placement than `msa2_kv`, the index keys or the draft window
+    /// moved off the GPU, or a host tier sized off one copy under TP.
+    #[test]
+    fn hisparse_swaps_the_shared_kv_for_a_device_buffer() {
+        for tp in [1u16, 8] {
+            let plain = build_with(parallel(tp, 1));
+            let model = offloaded(tp, 1, 7, 8192);
+            let layout = SpeculativeUnifiedModel::kv_cache_layout(&model);
+            layout.check_placement(tp).unwrap();
+            layout.validate().unwrap();
+            assert!(part(&layout, MSA2_KV_PART).is_none());
+            let plain_layout = SpeculativeUnifiedModel::kv_cache_layout(&plain);
+            for kept in ["msa2_index", "dspark_draft"] {
+                assert_eq!(part(&layout, kept), part(&plain_layout, kept), "{kept}");
+            }
+            let buffer = part(&layout, DEVICE_BUFFER_PART).unwrap();
+            assert_eq!(buffer.growth, KvGrowth::PerRequest);
+            assert!(!buffer.prefix_reusable);
+            assert_eq!(
+                buffer.placement,
+                part(&plain_layout, MSA2_KV_PART).unwrap().placement
+            );
+            assert_eq!(buffer.per_gpu_bytes_per_entry(), (8192 * KV_BPT) as f64);
+            assert_eq!(
+                layout.per_token_bytes(),
+                plain_layout.per_token_bytes() - KV_BPT * u64::from(tp)
+            );
+            let offload = SpeculativeUnifiedModel::kv_host_offload(&model).unwrap();
+            assert_eq!(offload.host_bytes_per_token, KV_BPT * u64::from(tp));
+            assert_eq!(offload.device_bytes_per_request, buffer.bytes_per_entry);
+            assert_eq!(
+                offload.host_bytes_per_partition,
+                250_000_000_000 * u64::from(tp)
+            );
+            assert_eq!(offload.prefill_latent_bytes_per_token, 0);
+            // A PD receiver takes the hand-off's shared KV into host DRAM.
+            assert_eq!(
+                part(&model.handoff_receiver_layout(), MSA2_KV_PART),
+                part(&plain_layout, MSA2_KV_PART)
+            );
+        }
+    }
+
+    /// Catches the host tier not reaching the worker through either contract
+    /// (verify model, target-only face), or a plain model claiming one.
+    #[test]
+    fn the_offload_reaches_both_worker_contracts() {
+        assert!(SpeculativeUnifiedModel::kv_host_offload(&build_with(parallel(1, 8))).is_none());
+        let verify = offloaded(1, 8, 7, 8192);
+        let target = MinimaxM4TargetModel(offloaded(1, 8, 0, 8192));
+        assert_eq!(
+            IterwiseUnifiedModel::kv_host_offload(&target),
+            SpeculativeUnifiedModel::kv_host_offload(&verify)
+        );
+        assert!(IterwiseUnifiedModel::kv_host_offload(&target).is_some());
+        // The target face also holds the buffer, not the shared KV.
+        let layout = IterwiseUnifiedModel::kv_cache_layout(&target);
+        assert!(part(&layout, MSA2_KV_PART).is_none());
+        assert!(part(&layout, DEVICE_BUFFER_PART).is_some());
+    }
+
+    /// Catches a copy leaf missing a DP group (or one per TP rank instead of
+    /// per group), landing before a kernel slot, a context the buffer holds
+    /// billed, or misses read at another width or bytes per layer-token.
+    #[test]
+    fn one_io_step_per_attention_dp_group_and_none_inside_the_buffer() {
+        for (tp, dp) in [(1u16, 8u16), (8, 2), (8, 1)] {
+            let plain = build_with(parallel(tp, dp));
+            let model = offloaded(tp, dp, 7, 8192);
+            let slots = model.cost_log_manifest().slots;
+            let copies: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.kind == HISPARSE_H2D_IO_KIND)
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(copies, (plain.n_slots..model.n_slots).collect::<Vec<_>>());
+            assert_eq!(copies.len(), usize::from(dp));
+            // Group 0: one request inside the buffer, one at 100K; the others idle.
+            let mut lens = vec![Vec::new(); usize::from(dp)];
+            lens[0] = vec![8192, 100_000];
+            let step = model.normalize(&input(7, &lens)).unwrap();
+            assert_eq!(step.hisparse.len(), usize::from(dp));
+            let g0 = step.hisparse[0];
+            assert_eq!((g0.decode_requests, g0.offloaded_requests), (2, 1));
+            // Width 8 at 100K from the table.
+            assert_eq!(g0.misses_per_layer, 1600.0);
+            assert_eq!(g0.io_bytes, 1600.0 * 256.0 * 68.0);
+            assert!((g0.exposed_ms - 0.5 * g0.io_bytes / 50e9 * 1e3).abs() < 1e-12);
+            for idle in &step.hisparse[1..] {
+                assert_eq!(idle.exposed_ms, 0.0);
+            }
+            let inside = model
+                .normalize(&input(7, &vec![vec![8192]; usize::from(dp)]))
+                .unwrap();
+            assert!(inside.hisparse.iter().all(|s| s.io_bytes == 0.0));
+            let (mut s, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+            let with = model.eval_speculative_iter_with_inputs(
+                &input(7, &lens),
+                &mut s,
+                &mut scratch,
+                &mut inputs,
+            );
+            let without = plain.eval_speculative_iter(&input(7, &lens), &mut s, &mut scratch);
+            assert!((with.m.time_ms - without.m.time_ms - g0.exposed_ms as f32).abs() < 1e-3);
+        }
+        // The target-only face reads width 1.
+        let target = offloaded(1, 1, 0, 8192);
+        let step = target.normalize(&input(0, &[vec![100_000]])).unwrap();
+        assert_eq!(step.hisparse[0].misses_per_layer, 320.0);
+    }
+
+    /// Catches a buffer that is not a whole number of 16-token blocks, or a
+    /// top-k not derived from the model's block selection.
+    #[test]
+    fn the_buffer_rounds_up_to_whole_blocks() {
+        let model = offloaded(1, 8, 7, 4001);
+        let h = model.hisparse.as_ref().unwrap();
+        assert_eq!(h.config.buffer_tokens, 4016);
+        assert_eq!(h.config.top_k, 128 * 16);
+        assert_eq!(
+            part(&model.kv_cache_layout, DEVICE_BUFFER_PART)
+                .unwrap()
+                .bytes_per_entry,
+            4016 * KV_BPT
+        );
+        assert_eq!(
+            offloaded(1, 8, 7, 8192)
+                .hisparse
+                .unwrap()
+                .config
+                .buffer_tokens,
+            8192
+        );
+    }
+
+    /// Catches M4 falling back to the GLM analytic curve or kernel model, a
+    /// node DRAM split with no GPU count, or a table replayed at another
+    /// top-k or buffer.
+    #[test]
+    fn m4_rejects_what_it_cannot_price() {
+        let m = load_target();
+        let reject = |c: HisparseConfig| {
+            build_with(parallel(1, 8))
+                .with_hisparse(&m, c)
+                .err()
+                .map(|e| e.to_string())
+                .expect("must be rejected")
+        };
+        let no_table = reject(HisparseConfig {
+            miss_table: None,
+            ..config(8192)
+        });
+        assert!(no_table.contains("hisparse_miss_table"), "{no_table}");
+        let no_gpus = reject(HisparseConfig {
+            gpus_per_node: None,
+            ..config(8192)
+        });
+        assert!(no_gpus.contains("hisparse_gpus_per_node"), "{no_gpus}");
+        let kernel = reject(HisparseConfig {
+            kernel_model: Some(crate::arch::hisparse::KernelModel {
+                source: "glm".into(),
+                anchors: 21.0,
+                anchor_const_us: 0.0,
+                anchor_per_request_us: 0.0,
+                anchor_per_miss_row_us: 0.0,
+                follower_alpha_us: 0.0,
+                follower_knee: 0.0,
+            }),
+            ..config(8192)
+        });
+        assert!(kernel.contains("hisparse_kernel_model"), "{kernel}");
+        reject(HisparseConfig {
+            miss_table: Some(Arc::new(table(&[8192], 1024))),
+            ..config(8192)
+        });
+        // 4001 rounds to 4016, which this table lacks.
+        reject(HisparseConfig {
+            miss_table: Some(Arc::new(table(&[4001], 2048))),
+            ..config(4001)
+        });
+    }
+
+    /// Catches the selector params not reaching the config, or the GLM
+    /// reader picking up an M4 tag.
+    #[test]
+    fn the_m4_tags_parse_their_hisparse_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m4_miss.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "source": "unit test", "top_k": 2048, "widths": [1, 8],
+                "ctx_points": [10000.0, 100000.0],
+                "buffers": [{"buffer_tokens": 8192,
+                    "misses_per_layer": [[160.0, 320.0], [800.0, 1600.0]],
+                    "prefetchable_fraction": [[0.0, 0.0], [0.0, 0.0]]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for tag in [
+            "minimax_m4_dp_attn_ep_moe_dspark",
+            "minimax_m4_tp_attn_ep_moe_dspark",
+        ] {
+            let sel: crate::arch::config::IterArchSel = serde_json::from_value(serde_json::json!({
+                "type": tag,
+                "model_config": "model/config/minimax_m4.json",
+                "fp8": true,
+                "hisparse_buffer_tokens": 8192,
+                "hisparse_gpus_per_node": 8,
+                "hisparse_h2d_gb_per_s": 64.0,
+                "hisparse_exposed_io_fraction": 1.0,
+                "hisparse_miss_table": path.to_string_lossy(),
+                "hisparse_prefill": "load_once",
+            }))
+            .unwrap();
+            assert_eq!(sel.hisparse(), Ok(None));
+            let c = sel.minimax_m4_hisparse().unwrap().unwrap();
+            assert_eq!(c.buffer_tokens, 8192);
+            assert_eq!(c.gpus_per_node, Some(8));
+            assert_eq!(c.h2d_gb_per_s, 64.0);
+            assert_eq!(c.exposed_io_fraction, 1.0);
+            assert_eq!(c.prefill, crate::arch::hisparse::HisparsePrefill::LoadOnce);
+            assert!(c.miss_table.is_some());
+            let plain: crate::arch::config::IterArchSel =
+                serde_json::from_value(serde_json::json!({
+                    "type": tag,
+                    "model_config": "model/config/minimax_m4.json",
+                    "fp8": true,
+                }))
+                .unwrap();
+            assert_eq!(plain.minimax_m4_hisparse(), Ok(None));
+        }
     }
 }
