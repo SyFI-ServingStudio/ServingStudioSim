@@ -342,6 +342,29 @@ impl ResidentPartitionState {
     pub(crate) fn projected_peak_units(&self) -> u64 {
         self.settle_peak()
     }
+
+    /// Context tokens of every resident decode: what a host tier
+    /// (`super::host_tier`) holds for them. Summed on demand: only a store
+    /// with a host tier asks, once per admission test.
+    pub(crate) fn resident_context_tokens(&self) -> u64 {
+        self.decodes.iter().map(|(_, state)| state.current_kv).sum()
+    }
+
+    /// [`Self::projected_peak_units`] over context tokens alone, as a store
+    /// with a second, context-only capacity (a host tier) needs.
+    pub(crate) fn projected_peak_context_tokens(&self) -> u64 {
+        let entries = self
+            .decodes
+            .iter()
+            .map(|(_, state)| (state.remaining_decode, state.current_kv))
+            .collect();
+        peak_over_exits(
+            self.resident_context_tokens(),
+            entries,
+            |&(exit, context)| (exit, context),
+            |remaining, exit_step| remaining.len() as u64 * u64::from(exit_step),
+        )
+    }
 }
 
 /// Peak resident units from now until every live decode drains.
@@ -548,6 +571,19 @@ mod tests {
 
         partition.release_decode(request_id(1));
         assert_eq!(partition.resident_units(), 0, "release returns both halves");
+    }
+
+    /// Catches the host-tier context view counting state units, or a peak
+    /// that keeps a departing decode's context growing.
+    #[test]
+    fn context_tokens_and_their_peak_ignore_state_and_release_exits() {
+        let mut partition = with_state(1000);
+        partition.begin_decode(request_id(1), 100, 1, 100);
+        partition.begin_decode(request_id(2), 100, 10, 100);
+        assert_eq!(partition.resident_context_tokens(), 200);
+        // The first leaves after one step: 2 * 1 growth, then one decode
+        // grows alone, never past 200 + 2.
+        assert_eq!(partition.projected_peak_context_tokens(), 202);
     }
 
     #[test]

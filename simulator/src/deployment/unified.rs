@@ -708,6 +708,7 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+            | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -744,31 +745,10 @@ impl Deployment for UnifiedDeployment {
                     &g.worker,
                 )
             }
-            IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
-                ep_size,
-                nvl_num_gpu,
-                max_model_len,
-                routing,
-                routing_seed,
-                expert_popularity_file,
-                token_corpus_file,
-                cudagraph_capture_sizes,
-                ..
-            } => {
+            sel @ IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
                 ensure_hp_or_chunked_worker("GLM-5.2 NVFP4 DP attention", &g.worker)?;
                 let model = Arc::new(arch_build::glm52_vllm_nvfp4_dp_attn_dsa_moe(
-                    model_spec,
-                    *ep_size,
-                    *nvl_num_gpu,
-                    *max_model_len,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    cudagraph_capture_sizes,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
+                    sel, &gpu_name, MODEL_NAME, bridge,
                 )?);
                 assemble_hp_or_chunked_flow(
                     "GLM-5.2 NVFP4 DP attention",
@@ -1284,6 +1264,7 @@ pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
         | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -1420,6 +1401,15 @@ pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
                 gpu_name,
                 model_name,
                 bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. } => {
+            let model = Arc::new(arch_build::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                arch, gpu_name, model_name, bridge,
             )?);
             {
                 drop(guard);

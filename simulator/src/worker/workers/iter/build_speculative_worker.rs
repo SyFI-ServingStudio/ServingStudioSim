@@ -39,7 +39,7 @@ use super::build_chunked_prefill_worker::with_chunked_scheduling;
 use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
-    resolve_kv_accounting, with_host_tiers,
+    resolve_kv_accounting, with_hisparse_host_tier, with_host_tiers,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -160,13 +160,15 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
-    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
-    let kv_store = with_host_tiers(
+    let (kv_store, tier_bytes) = with_hisparse_host_tier(
         kv_store,
         TierBytes::of_layout(&kv_cache_layout).per_gpu(num_attn_shards),
+        model.kv_host_offload(),
+        num_attn_shards,
         config,
-        essentials.tiers_reports,
     );
+    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
+    let kv_store = with_host_tiers(kv_store, tier_bytes, config, essentials.tiers_reports);
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.
