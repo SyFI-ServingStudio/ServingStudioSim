@@ -667,6 +667,34 @@ impl PerfApiBridge {
         })
     }
 
+    /// Per backend, whether its profiler registration (`BackendSupport`)
+    /// admits a config of these dtypes (`profiling.perf_api.backends_compute`):
+    /// the one backend -> numeric-format map, kept where the backend is
+    /// registered.
+    pub fn backends_compute(
+        &self,
+        profile_kind: KernelKind,
+        backends: &[&'static str],
+        compute_dtype: Option<DType>,
+        kv_dtype: Option<DType>,
+    ) -> Result<Vec<bool>, PerfApiError> {
+        Python::with_gil(|py| {
+            let perf_api = PyModule::import(py, "profiling.perf_api").py_err()?;
+            perf_api
+                .getattr("backends_compute")
+                .and_then(|func| {
+                    func.call1((
+                        profile_kind.to_string(),
+                        backends.to_vec(),
+                        compute_dtype.map(|d| d.as_str()),
+                        kv_dtype.map(|d| d.as_str()),
+                    ))
+                })
+                .and_then(|value| value.extract::<Vec<bool>>())
+                .py_err()
+        })
+    }
+
     pub fn get_db_metadata(&self) -> Result<DbMetadata, PerfApiError> {
         Python::with_gil(|py| {
             let perf_api = PyModule::import(py, "profiling.perf_api").py_err()?;

@@ -310,6 +310,21 @@ impl<S: KernelSpec> Kernel<S> {
             });
         }
 
+        // A backend of another numeric format than the config's would price the
+        // wrong kernel without any missing row to say so: check every candidate
+        // against its profiler registration before any lookup.
+        if config.compute_dtype().is_some() {
+            let admits = bridge
+                .backends_compute(
+                    S::profile_kind(),
+                    config.backends(),
+                    config.compute_dtype(),
+                    config.kv_dtype(),
+                )
+                .map_err(BuildError::BridgeError)?;
+            ensure_backends_compute(S::KIND, &name, &config, &admits)?;
+        }
+
         let plan = GridPlan::of::<S>(&config);
         let sweep_grid = &plan.grid;
         let backends = config.backends();
@@ -1207,6 +1222,33 @@ fn config_grid<S: KernelSpec>(config: &S::Config) -> Result<ConfigGrid, BuildErr
     })
 }
 
+/// Fail when any candidate backend's registration does not admit the config's
+/// dtypes (`admits[i]` for `backends()[i]`, from the bridge).
+fn ensure_backends_compute<C: KernelConfig>(
+    kind: KernelKind,
+    role: &str,
+    config: &C,
+    admits: &[bool],
+) -> Result<(), BuildError> {
+    let wrong: Vec<&'static str> = config
+        .backends()
+        .iter()
+        .zip(admits)
+        .filter_map(|(&backend, &ok)| (!ok).then_some(backend))
+        .collect();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let name = |d: Option<DType>| d.map_or("any", |d| d.as_str()).to_string();
+    Err(BuildError::BackendFormatMismatch {
+        kind,
+        role: role.to_string(),
+        backends: wrong,
+        compute: name(config.compute_dtype()),
+        kv: name(config.kv_dtype()),
+    })
+}
+
 fn ensure_has_backends(
     kernel_kind: KernelKind,
     field_name: &'static str,
@@ -1225,7 +1267,7 @@ fn ensure_has_backends(
 mod tests {
     use std::marker::PhantomData;
 
-    use super::{ensure_has_backends, Kernel, KernelConfig, KernelSpec};
+    use super::{ensure_backends_compute, ensure_has_backends, Kernel, KernelConfig, KernelSpec};
     use crate::timing::bridge::{ArgsPayload, KernelKind, KernelMetrics};
     use crate::timing::cache::interp::CoverageFlags;
     use crate::timing::cache::{BackendCache, CacheKind, Extrapolation};
@@ -1380,6 +1422,42 @@ mod tests {
             gpu_name: "test-gpu".to_string(),
         };
         assert_eq!(config.identity(), serde_json::json!({}));
+    }
+
+    /// A config of one numeric format names exactly the backends whose
+    /// registration does not admit it.
+    #[test]
+    fn ensure_backends_compute_rejects_a_backend_of_another_format() {
+        #[derive(Clone, Debug, Hash, PartialEq, Eq, serde::Serialize)]
+        struct Fp4Config {
+            backends: Vec<&'static str>,
+        }
+        impl KernelConfig for Fp4Config {
+            fn backends(&self) -> &[&'static str] {
+                &self.backends
+            }
+            fn set_backends(&mut self, backends: Vec<&'static str>) {
+                self.backends = backends;
+            }
+            const BACKENDS_FIELD: &'static str = "Fp4Config.backends";
+            fn gpu_name(&self) -> &str {
+                "test-gpu"
+            }
+            fn compute_dtype(&self) -> Option<crate::timing::DType> {
+                Some(crate::timing::DType::Nvfp4E2m1)
+            }
+        }
+        let config = Fp4Config {
+            backends: vec!["deepgemm_nvfp4_sm100", "deepgemm_sm100"],
+        };
+        assert!(ensure_backends_compute("mega_moe", "moe", &config, &[true, true]).is_ok());
+        match ensure_backends_compute("mega_moe", "moe", &config, &[true, false]) {
+            Err(BuildError::BackendFormatMismatch { backends, compute, kv, .. }) => {
+                assert_eq!(backends, vec!["deepgemm_sm100"]);
+                assert_eq!((compute.as_str(), kv.as_str()), ("nvfp4_e2m1", "any"));
+            }
+            other => panic!("expected BackendFormatMismatch, got {other:?}"),
+        }
     }
 
     #[test]
