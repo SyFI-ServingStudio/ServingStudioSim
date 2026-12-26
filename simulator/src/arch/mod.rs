@@ -34,6 +34,7 @@ pub mod kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark;
 pub mod inkling_vllm_nvfp4_rel_attn_moe;
 pub mod glm53_vllm_nvfp4_dsa_moe_dflash2;
 pub mod glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2;
+pub mod hisparse;
 pub mod kv_layout;
 pub mod llama3_dense;
 pub mod llama3_dense_tp;

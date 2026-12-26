@@ -50,6 +50,11 @@
 //!
 //! # Options
 //!
+//! - **SGLang HiSparse** ([`Glm52VllmNvfp4DpAttnDsaMoeModel::with_hisparse`],
+//!   `arch::hisparse`): the per-token GPU cache shrinks to the indexer keys,
+//!   a fixed latent buffer per request and a host tier join the capacity
+//!   contract (`kv_host_offload`), and each step adds the exposed host ->
+//!   device miss copy as one more `Max` over ranks.
 //! - **`expert_exchange: mega_moe`** (a what-if: vLLM runs GLM mega MoE only
 //!   in MXFP8): DeepGEMM's `nvfp4_mega_moe` (vLLM's `MEGA_MOE_NVFP4` experts)
 //!   runs the dispatch, the routed experts, the combine and the checkpoint's
@@ -73,7 +78,7 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{IterwiseUnifiedModel, KvHostOffload, UnifiedArchInput};
 use crate::arch::glm52_model_cfg::{Glm52ModelCfg, Glm52MtpMode};
 use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
     self as ep_graph, build_atomic, eval_atomic_or_zero, kv_cache_layout, normalize_group,
@@ -82,7 +87,8 @@ use crate::arch::glm52_vllm_nvfp4_dsa_moe::{
 };
 use crate::arch::glm52_vllm_nvfp4_pp_dsa_moe::eval_compiled;
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::graph_padded_tokens;
-use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::hisparse::{push_rank_step, HisparseConfig, HisparseRankStep};
+use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
 use crate::op::comm::FixedExpertExchangeConfig;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -764,6 +770,8 @@ struct DpBatch {
     /// Every token the routed experts see on each rank; zero only when no
     /// rank has work.
     gathered_tokens: u32,
+    /// Each rank's HiSparse miss copy; empty without HiSparse.
+    hisparse: Vec<HisparseRankStep>,
 }
 
 /// vLLM's DP step agreement (`vllm/v1/worker/dp_utils.py`
@@ -832,6 +840,7 @@ fn normalize_input(
         rows,
         collective_tokens,
         gathered_tokens,
+        hisparse: Vec::new(),
     })
 }
 
@@ -854,6 +863,10 @@ pub struct Glm52VllmNvfp4DpAttnDsaMoeModel {
     /// the target of a DFlash2 verify.
     verify_width: u32,
     cudagraph_capture_sizes: Vec<u32>,
+    /// SGLang HiSparse KV offload (see [`Self::with_hisparse`]); `None` keeps
+    /// the whole cache on the GPU.
+    hisparse: Option<HisparseConfig>,
+    host_offload: Option<KvHostOffload>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
@@ -947,6 +960,8 @@ pub fn build(
         max_model_len: recipe.parallel.max_model_len,
         verify_width,
         cudagraph_capture_sizes: resolved.parallel.cudagraph_capture_sizes.clone(),
+        hisparse: None,
+        host_offload: None,
         cost_flat: Vec::new(),
         n_slots: 0,
     };
@@ -971,6 +986,41 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
         let tree = self.cost_tree();
         self.cost_flat = tree.flatten();
         self.n_slots = tree.n_slots();
+    }
+
+    /// Serve the cache through SGLang HiSparse (`arch::hisparse`): each rank
+    /// keeps every full-index layer's indexer keys and a `buffer_tokens`
+    /// latent buffer per request on the GPU, the whole latent cache in its
+    /// share of the node's host DRAM (`nvl_num_gpu` GPUs per node unless the
+    /// config says otherwise), and pays the exposed host -> device miss copy
+    /// as one more `Max` over ranks per step. Kernels are unchanged.
+    pub fn with_hisparse(
+        mut self,
+        config: HisparseConfig,
+        nvl_num_gpu: u16,
+    ) -> Result<Self, BuildError> {
+        config.validate().map_err(fit_failed)?;
+        let latent_bytes_per_token =
+            u64::from(ep_graph::NUM_LAYERS) * ep_graph::mla_bytes_per_layer_token();
+        // A token's indexer keys stay on the GPU: one per full-index layer
+        // (IndexShare layers build no indexer and cache no key).
+        self.kv_cache_layout
+            .parts
+            .retain(|part| part.name != ep_graph::MLA_LATENT_PART);
+        let host_offload = config.kv_host_offload(latent_bytes_per_token, 0, nvl_num_gpu, 1);
+        // In its place each request holds a fixed latent buffer on the GPU.
+        self.kv_cache_layout.parts.push(
+            KvCachePart::per_request(
+                crate::arch::hisparse::DEVICE_BUFFER_PART,
+                host_offload.device_bytes_per_request,
+                KvPrecision::FP8_E4M3,
+            )
+            .not_prefix_reusable(),
+        );
+        self.host_offload = Some(host_offload);
+        self.hisparse = Some(config);
+        self.recompile();
+        Ok(self)
     }
 
     fn per_rank(
@@ -1038,6 +1088,10 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 CostNode::Sum(vec![self.final_norm.compile(b), self.lm_head.compile(b)])
             }),
         );
+        let mut sections = vec![embedding, dense, initial_shared, cycle, head];
+        if let Some(hisparse) = &self.hisparse {
+            sections.push(hisparse.compile(&self.name, self.ep_size, builder));
+        }
         CostNode::Labeled {
             label: format!(
                 "{} (Glm52VllmNvfp4DpAttnDsaMoeModel) [DP attention x{n} at TP1; EP{n} NVFP4 MoE; \
@@ -1047,25 +1101,34 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 self.max_model_len,
                 n = self.ep_size
             ),
-            child: Box::new(CostNode::Sum(vec![
-                embedding,
-                dense,
-                initial_shared,
-                cycle,
-                head,
-            ])),
+            child: Box::new(CostNode::Sum(sections)),
         }
     }
 
     fn normalize(&self, input: &UnifiedArchInput) -> DpBatch {
-        normalize_input(
+        let mut batch = normalize_input(
             input,
             self.ep_size,
             self.verify_width,
             self.max_model_len,
             &self.cudagraph_capture_sizes,
         )
-        .unwrap_or_else(|reason| panic!("invalid Glm52VllmNvfp4DpAttnDsaMoeModel input: {reason}"))
+        .unwrap_or_else(|reason| panic!("invalid Glm52VllmNvfp4DpAttnDsaMoeModel input: {reason}"));
+        if let Some(hisparse) = &self.hisparse {
+            batch.hisparse = input
+                .groups
+                .iter()
+                .map(|group| {
+                    hisparse.rank_step(
+                        &group.decode_kv_lens,
+                        self.verify_width,
+                        ep_graph::mla_bytes_per_layer_token(),
+                        ep_graph::NUM_LAYERS,
+                    )
+                })
+                .collect();
+        }
+        batch
     }
 
     /// Fill the slots of [`Self::compile_root`] for one iteration.
@@ -1122,6 +1185,9 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 ev,
             );
         }
+        for &step in &batch.hisparse {
+            push_rank_step(step, ev);
+        }
     }
 }
 
@@ -1134,6 +1200,10 @@ impl IterwiseUnifiedModel for Glm52VllmNvfp4DpAttnDsaMoeModel {
     /// plus index key, with nothing replicated.
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
+    }
+
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        self.host_offload
     }
 
     fn gpus_per_replica(&self) -> u16 {
@@ -1357,6 +1427,41 @@ mod tests {
         bridge.enable_enumerate();
         let cfgs = build_configs(&model_cfg("glm52_nvfp4"), &parallel, &demand(), false).unwrap();
         build("unified".to_string(), resolve_configs(&cfgs), &bridge).unwrap()
+    }
+
+    /// Catches HiSparse keeping the latent on the GPU, or its copy missing a
+    /// rank or landing before a kernel slot.
+    #[test]
+    fn hisparse_keeps_the_indexer_on_the_gpu_and_bills_one_copy_per_rank() {
+        use crate::arch::hisparse::{HisparseConfig, HISPARSE_H2D_IO_KIND};
+        let ep_size = 8;
+        let model = built("glm52_nvfp4", ep_size)
+            .with_hisparse(HisparseConfig::default(), ep_size)
+            .unwrap();
+        // Only the 21 full-index layers' keys stay per token.
+        assert_eq!(model.kv_cache_layout().per_token_bytes(), 21 * 132);
+        let offload = model.kv_host_offload().unwrap();
+        assert_eq!(offload.host_bytes_per_token, 78 * 576);
+        assert_eq!(offload.device_bytes_per_request, 4096 * 44_928);
+        assert_eq!(offload.host_bytes_per_partition, 250_000_000_000);
+        let slots = model.cost_log_manifest().slots;
+        let copies: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.kind == HISPARSE_H2D_IO_KIND)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            copies,
+            (expected_slot_count(ep_size)..model.n_slots).collect::<Vec<_>>()
+        );
+        let mut groups = vec![group(&[], &[]); usize::from(ep_size)];
+        groups[0] = group(&[], &[100_000, 2_000]);
+        let batch = model.normalize(&input(groups));
+        assert_eq!(batch.hisparse.len(), usize::from(ep_size));
+        assert_eq!(batch.hisparse[0].offloaded_requests, 1);
+        assert!((batch.hisparse[0].misses_per_layer - 0.134 * 2048.0).abs() < 1e-6);
+        assert!(built("glm52_nvfp4", ep_size).kv_host_offload().is_none());
     }
 
     /// Catches the mega MoE leaving a shared expert, a collective or a

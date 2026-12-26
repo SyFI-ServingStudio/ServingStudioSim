@@ -1491,7 +1491,9 @@ pub fn glm52_vllm_nvfp4_dsa_moe(
 /// [`IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe`], or the
 /// [`IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2`] whose target this is
 /// (compiled at verify width `draft_tokens + 1`, the routed demand grouping
-/// that many consecutive rows).
+/// that many consecutive rows). Its `hisparse_*` params serve the cache
+/// through SGLang HiSparse
+/// ([`Glm52VllmNvfp4DpAttnDsaMoeModel::with_hisparse`]).
 ///
 /// Routing is folded over `ep_size` ranks, so a popularity profile must have
 /// been captured at that `expert_parallel_size`.
@@ -1585,9 +1587,14 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
     }
     .context("expanding B200 GLM-5.2 NVFP4 DP-attention + EP architecture configs")?;
     let resolved = glm52_vllm_nvfp4_dp_attn_dsa_moe::resolve_configs(&configs);
-    glm52_vllm_nvfp4_dp_attn_dsa_moe::build(name.to_string(), resolved, bridge).context(
-        "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
-    )
+    let model = glm52_vllm_nvfp4_dp_attn_dsa_moe::build(name.to_string(), resolved, bridge)
+        .context(
+            "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
+        )?;
+    match sel.hisparse().map_err(anyhow::Error::msg)? {
+        None => Ok(model),
+        Some(config) => Ok(model.with_hisparse(config, *nvl_num_gpu)?),
+    }
 }
 
 /// GLM-5.3 NVFP4 (DP-attention/EP graph) verifying the GLM-5.3 DFlash2
@@ -4765,6 +4772,65 @@ mod tests {
         let (mut slots, mut scratch) = (Vec::new(), Vec::new());
         model.eval_speculative_iter(&step(8), &mut slots, &mut scratch);
         assert_eq!(slots.len(), manifest.slots.len());
+    }
+
+    /// Catches HiSparse leaving the draft's KV per token, a PD hand-off
+    /// receiver that drops the host-held latent (so the prefill's `mla` part
+    /// would have nowhere to land), or the offload facts not reaching the
+    /// speculative model.
+    #[test]
+    fn glm53_dp_dflash2_under_hisparse_windows_the_draft_and_receives_the_latent() {
+        use crate::arch::contract::SpeculativeUnifiedModel;
+        use crate::arch::kv_layout::KvGrowth;
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/glm52_nvfp4.json");
+        let sel = |hisparse: Option<u32>| -> IterArchSel {
+            serde_json::from_value(serde_json::json!({
+                "type": "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
+                "model_config": config.to_string_lossy(),
+                "fp8": false,
+                "ep_size": 8,
+                "nvl_num_gpu": 8,
+                "max_model_len": 131072,
+                "routing": "uniform",
+                "draft_tokens": 7,
+                "hisparse_buffer_tokens": hisparse,
+            }))
+            .unwrap()
+        };
+        let build = |hisparse| {
+            glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                &sel(hisparse),
+                "NVIDIA B200",
+                "unified",
+                &bridge,
+            )
+            .unwrap()
+        };
+        let plain = build(None);
+        let offloaded = build(Some(65_536));
+        assert!(plain.kv_host_offload().is_none());
+        let offload = offloaded.kv_host_offload().unwrap();
+        let part = |layout: &crate::arch::kv_layout::KvCacheLayout, name: &str| {
+            layout.parts.iter().find(|part| part.name == name).cloned()
+        };
+        let plain_draft = part(&plain.kv_cache_layout(), "dflash2_draft").unwrap();
+        let windowed = part(&offloaded.kv_cache_layout(), "dflash2_draft").unwrap();
+        assert!(matches!(plain_draft.growth, KvGrowth::PerToken { .. }));
+        assert_eq!(windowed.growth, KvGrowth::PerRequest);
+        assert_eq!(
+            windowed.bytes_per_entry,
+            plain_draft.bytes_per_entry * 2_048
+        );
+        // The GPU layout has no latent; the receiver takes it per token.
+        assert!(part(&offloaded.kv_cache_layout(), "mla").is_none());
+        let latent = part(&offloaded.handoff_receiver_layout(), "mla").unwrap();
+        assert_eq!(latent.bytes_per_entry, offload.host_bytes_per_token);
+        assert_eq!(
+            plain.handoff_receiver_layout().parts.len(),
+            plain.kv_cache_layout().parts.len()
+        );
     }
 
     #[test]

@@ -2761,6 +2761,10 @@ pub(crate) fn indexer_bytes_per_layer_token() -> u64 {
     u64::from(INDEX_HEAD_DIM + DType::Fp32.size_bytes())
 }
 
+/// Name of the layout part holding the MLA latent, the part SGLang HiSparse
+/// moves to host memory.
+pub(crate) const MLA_LATENT_PART: &str = "mla";
+
 /// The MLA latent and DSA index caches of `mla_layers` and `index_layers`
 /// layers over an attention TP group of `attn_tp` ranks. vLLM and SGLang
 /// replicate both on every rank, so the group keeps `attn_tp` copies.
@@ -2777,7 +2781,7 @@ pub(crate) fn mla_dsa_kv_cache_layout(
     KvCacheLayout::new()
         .with_part(
             KvCachePart::per_token(
-                "mla",
+                MLA_LATENT_PART,
                 u64::from(mla_layers) * mla_bytes_per_layer_token(),
                 KvPrecision::FP8_E4M3,
             )

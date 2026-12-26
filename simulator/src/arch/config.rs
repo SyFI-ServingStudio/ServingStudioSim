@@ -1140,6 +1140,37 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
+        /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
+        /// token slots per layer). Absent: the whole cache stays on the GPU.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Indexer selection per layer per query position (default 2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_top_k: Option<u32>,
+        /// Host DRAM per node for the offloaded latent, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (default `nvl_num_gpu`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the IndexShare prefetch
+        /// (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Overlap of consecutive verify rows' top-k selections (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_intra_step_overlap: Option<f64>,
     },
     /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
     /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
@@ -1198,6 +1229,37 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
+        /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
+        /// token slots per layer). Absent: the whole cache stays on the GPU.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Indexer selection per layer per query position (default 2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_top_k: Option<u32>,
+        /// Host DRAM per node for the offloaded latent, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (default `nvl_num_gpu`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the IndexShare prefetch
+        /// (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Overlap of consecutive verify rows' top-k selections (default 0.5).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_intra_step_overlap: Option<f64>,
         /// Candidate positions drafted per request per iteration: at most the
         /// draft checkpoint's `block_size - 1` (7). The speculative worker's
         /// `draft_tokens` must match.
@@ -2309,6 +2371,51 @@ pub enum IterArchSel {
 }
 
 impl IterArchSel {
+    /// The `hisparse_*` params as one config, `None` unless
+    /// `hisparse_buffer_tokens` is set (on an arch that takes them).
+    pub fn hisparse(&self) -> Result<Option<crate::arch::hisparse::HisparseConfig>, String> {
+        let (Self::Glm52VllmNvfp4DpAttnDsaMoe {
+            hisparse_buffer_tokens,
+            hisparse_top_k,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_intra_step_overlap,
+            ..
+        }
+        | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+            hisparse_buffer_tokens,
+            hisparse_top_k,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_intra_step_overlap,
+            ..
+        }) = self
+        else {
+            return Ok(None);
+        };
+        let Some(buffer_tokens) = *hisparse_buffer_tokens else {
+            return Ok(None);
+        };
+        let defaults = crate::arch::hisparse::HisparseConfig::default();
+        let config = crate::arch::hisparse::HisparseConfig {
+            buffer_tokens,
+            top_k: hisparse_top_k.unwrap_or(defaults.top_k),
+            host_dram_gb_per_node: hisparse_host_dram_gb_per_node
+                .unwrap_or(defaults.host_dram_gb_per_node),
+            gpus_per_node: hisparse_gpus_per_node.or(defaults.gpus_per_node),
+            h2d_gb_per_s: hisparse_h2d_gb_per_s.unwrap_or(defaults.h2d_gb_per_s),
+            exposed_io_fraction: hisparse_exposed_io_fraction
+                .unwrap_or(defaults.exposed_io_fraction),
+            intra_step_overlap: hisparse_intra_step_overlap.unwrap_or(defaults.intra_step_overlap),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {

@@ -10,10 +10,16 @@
 //! costs the slowest rank's call. The draft's KV is full attention per token
 //! on the rank that holds the request (vLLM allocates the draft layers as
 //! full attention; their window only caps what each draft query reads), so it
-//! joins the target's per-token parts.
+//! joins the target's per-token parts. Under HiSparse it is held as its
+//! window per request on the GPU (an assumption, see [`build`]), and a PD
+//! hand-off lands the MLA latent in the rank's host DRAM
+//! ([`SpeculativeUnifiedModel::handoff_receiver_layout`]).
 
-use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel};
+use crate::arch::contract::{
+    IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
+};
 use crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnDsaMoeModel;
+use crate::arch::glm52_vllm_nvfp4_dsa_moe::MLA_LATENT_PART;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::verify_batch;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
     compile_draft_ranks, draft_kv_bytes_per_token, draft_kv_dtype, eval_draft_ranks,
@@ -135,6 +141,28 @@ impl SpeculativeUnifiedModel for Glm53VllmNvfp4DpAttnDflash2Model {
         self.kv_cache_layout.clone()
     }
 
+    /// Under HiSparse the layout keeps only the GPU side (indexer keys, the
+    /// per-request latent buffer); a hand-off's MLA latent lands in the rank's
+    /// host DRAM, where every context token's latent lives, so the receiver
+    /// keeps it there as a per-token part of the host bytes per token.
+    fn handoff_receiver_layout(&self) -> KvCacheLayout {
+        match self.target.kv_host_offload() {
+            Some(offload) => self
+                .kv_cache_layout
+                .clone()
+                .with_part(KvCachePart::per_token(
+                    MLA_LATENT_PART,
+                    offload.host_bytes_per_token,
+                    KvPrecision::FP8_E4M3,
+                )),
+            None => self.kv_cache_layout.clone(),
+        }
+    }
+
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        self.target.kv_host_offload()
+    }
+
     fn max_model_len(&self) -> u32 {
         self.target.max_model_len()
     }
@@ -205,14 +233,27 @@ pub fn build(
     let drafts = (0..target.num_attn_dp_groups().max(1))
         .map(|_| Dflash2DraftStage::build(format!("{name}.dflash2"), draft, bridge))
         .collect::<Result<Vec<_>, _>>()?;
+    let draft_per_token = draft_kv_bytes_per_token(draft)?;
+    let precision = KvPrecision::of(draft_kv_dtype(draft));
     // vLLM allocates the draft layers as full attention in the unified pool:
-    // their window caps only what each draft query reads.
-    let draft_part = KvCachePart::per_token(
-        DRAFT_KV_PART,
-        draft_kv_bytes_per_token(draft)?,
-        KvPrecision::of(draft_kv_dtype(draft)),
-    )
-    .held_by(ModelRole::Draft);
+    // their window caps only what each draft query reads. Under HiSparse the
+    // draft's KV is instead held as its window per request, like the target's
+    // device buffer (which a retained prefix does not keep): an engine that
+    // already pages the target's cache per request is assumed to hold only
+    // the window the draft attends to (an assumption, the GLM-5.3 study's).
+    let draft_part = if target.kv_host_offload().is_some() {
+        let window = draft_per_token
+            .checked_mul(u64::from(draft.sliding_window))
+            .ok_or_else(|| BuildError::FitFailed {
+                kind: ARCH_TAG,
+                reason: "DFlash2 draft window KV overflows u64".to_string(),
+            })?;
+        KvCachePart::per_request(DRAFT_KV_PART, window, precision)
+            .held_by(ModelRole::Draft)
+            .not_prefix_reusable()
+    } else {
+        KvCachePart::per_token(DRAFT_KV_PART, draft_per_token, precision).held_by(ModelRole::Draft)
+    };
     let kv_cache_layout = target.kv_cache_layout().with_part(draft_part);
     let mut model = Glm53VllmNvfp4DpAttnDflash2Model {
         target,
