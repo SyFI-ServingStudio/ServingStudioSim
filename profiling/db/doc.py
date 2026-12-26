@@ -121,6 +121,7 @@ class MetricDoc:
 #: (``profiling/runners/metrics.py``), by name.
 METRICS: dict[str, MetricDoc] = {
     "time_ms": MetricDoc("Time", "ms"),
+    "exposed_time_ms": MetricDoc("Incremental device busy time", "ms"),
     "tflops": MetricDoc("Throughput", "TFLOPS"),
     "memory_bandwidth_gbps": MetricDoc("Memory bandwidth", "GB/s"),
     "algbw_gbps": MetricDoc("Algorithm bandwidth", "GB/s"),

@@ -15,6 +15,8 @@ class ComputeMetrics:
     tflops: float
     memory_bandwidth_gbps: float
     energy_j: float = 0.0
+    # Extra busy time on this device after accounting for earlier overlapping launches.
+    exposed_time_ms: float | None = None
 
 
 @dataclass(frozen=True)

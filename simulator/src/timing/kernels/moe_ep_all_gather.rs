@@ -216,6 +216,7 @@ mod tests {
         use crate::timing::bridge::KernelMetrics;
         use crate::timing::cache::{Cache, Cache2DLinear};
         let timed = |time_ms: f64| KernelMetrics {
+            exposed_time_ms: None,
             time_ms,
             tflops: None,
             memory_bandwidth_gbps: None,

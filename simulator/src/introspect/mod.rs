@@ -54,12 +54,16 @@ enum KernelQueryRequest {
         config: Value,
         /// Each a JSON object of the kernel's own `Input` fields
         /// (e.g. `{"prefix_len":0,"append_len":192}`).
+        #[serde(default)]
+        use_exposed_time: bool,
         query_points: Vec<Value>,
     },
     /// Interpolate directly in the fitted cache's coordinate space.
     EvalCoords {
         kind: String,
         config: Value,
+        #[serde(default)]
+        use_exposed_time: bool,
         query_points: Vec<Vec<f64>>,
     },
     /// Report each config's fitted-grid peak achieved compute/BW rates (the
@@ -215,8 +219,10 @@ pub fn run_kernel_query() -> anyhow::Result<()> {
             kind,
             config,
             query_points,
+            use_exposed_time,
         } => {
-            let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+            let mut bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+            bridge.set_use_exposed_time(use_exposed_time);
             bridge
                 .enable_jit_profiling()
                 .context("enabling JIT profiling for the fidelity grid build")?;
@@ -245,8 +251,10 @@ pub fn run_kernel_query() -> anyhow::Result<()> {
             kind,
             config,
             query_points,
+            use_exposed_time,
         } => {
-            let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+            let mut bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+            bridge.set_use_exposed_time(use_exposed_time);
             bridge
                 .enable_jit_profiling()
                 .context("enabling JIT profiling for the fidelity grid build")?;

@@ -44,7 +44,7 @@ impl Metrics4 {
     /// Narrow a profiled `KernelMetrics` (f64 / u64) into the f32 cache form.
     pub fn from_sample(sample: &KernelMetrics) -> Self {
         Metrics4 {
-            time_ms: sample.time_ms as f32,
+            time_ms: sample.exposed_time_ms.unwrap_or(sample.time_ms) as f32,
             flops: sample.flops() as f32,
             bytes: sample.bytes() as f32,
             energy_j: sample.energy_j as f32,

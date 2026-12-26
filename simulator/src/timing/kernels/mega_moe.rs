@@ -1182,6 +1182,7 @@ mod tests {
                     KernelMetrics::non_finite()
                 } else {
                     KernelMetrics {
+                        exposed_time_ms: None,
                         time_ms: time(tokens),
                         tflops: Some(1.0),
                         memory_bandwidth_gbps: Some(1.0),

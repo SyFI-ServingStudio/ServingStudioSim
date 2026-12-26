@@ -113,6 +113,7 @@ mod tests {
 
     fn finite_sample(time_ms: f64) -> KernelMetrics {
         KernelMetrics {
+            exposed_time_ms: None,
             time_ms,
             tflops: Some(1.0),
             memory_bandwidth_gbps: Some(2.0),
@@ -127,6 +128,7 @@ mod tests {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
         let samples = vec![
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: 1.0,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),
@@ -135,6 +137,7 @@ mod tests {
                 energy_j: 3.0,
             },
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: 3.0,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),
@@ -160,6 +163,7 @@ mod tests {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0, 3.0]]);
         let samples = vec![
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: 1.0,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),
@@ -168,6 +172,7 @@ mod tests {
                 energy_j: 1.0,
             },
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: f64::NAN,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),
@@ -176,6 +181,7 @@ mod tests {
                 energy_j: 2.0,
             },
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: 3.0,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),
@@ -199,6 +205,7 @@ mod tests {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
         let samples = vec![
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: f64::NAN,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),
@@ -207,6 +214,7 @@ mod tests {
                 energy_j: 1.0,
             },
             KernelMetrics {
+                exposed_time_ms: None,
                 time_ms: f64::INFINITY,
                 tflops: Some(1.0),
                 memory_bandwidth_gbps: Some(2.0),

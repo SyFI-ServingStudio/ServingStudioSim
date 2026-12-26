@@ -185,6 +185,9 @@ impl ArgsPayload {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KernelMetrics {
+    /// Incremental device busy time for a launch that overlaps its predecessors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposed_time_ms: Option<f64>,
     pub time_ms: f64,
     pub tflops: Option<f64>,
     pub memory_bandwidth_gbps: Option<f64>,
@@ -202,6 +205,7 @@ impl KernelMetrics {
     /// profiling — see `KernelSpec::infeasible_mask`.
     pub fn non_finite() -> Self {
         Self {
+            exposed_time_ms: None,
             time_ms: f64::NAN,
             tflops: None,
             memory_bandwidth_gbps: None,
@@ -217,6 +221,12 @@ impl KernelMetrics {
     /// `f64 as u64` cast in `flops()` / `bytes()`.
     pub fn is_finite(&self) -> bool {
         if !finite_non_negative(self.time_ms) || !finite_non_negative(self.energy_j) {
+            return false;
+        }
+        if self
+            .exposed_time_ms
+            .is_some_and(|t| !finite_non_negative(t) || t > self.time_ms)
+        {
             return false;
         }
         for value in [
@@ -360,6 +370,7 @@ mod tests {
 
     fn metrics(time_ms: f64, tflops: Option<f64>) -> KernelMetrics {
         KernelMetrics {
+            exposed_time_ms: None,
             time_ms,
             tflops,
             memory_bandwidth_gbps: None,
@@ -367,6 +378,18 @@ mod tests {
             busbw_gbps: None,
             energy_j: 0.0,
         }
+    }
+
+    #[test]
+    fn overlap_changes_accounted_time_and_preserves_work() {
+        let mut sample = metrics(2.0, Some(1.0));
+        sample.exposed_time_ms = Some(0.0);
+        let cell = crate::timing::cache::interp::Metrics4::from_sample(&sample);
+        assert!(sample.is_finite());
+        assert_eq!(cell.time_ms, 0.0);
+        assert_eq!(cell.flops, 2.0e9);
+        sample.exposed_time_ms = Some(2.1);
+        assert!(!sample.is_finite());
     }
 
     #[test]

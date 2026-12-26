@@ -1483,6 +1483,7 @@ mod tests {
 
     fn metrics(time_ms: f64) -> KernelMetrics {
         KernelMetrics {
+            exposed_time_ms: None,
             time_ms,
             tflops: Some(1.0),
             memory_bandwidth_gbps: Some(1.0),

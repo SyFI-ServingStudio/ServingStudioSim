@@ -12,7 +12,7 @@ SCHEMA_VERSION = 3
 SCHEMA_HASH = "l1-compact-keys-v3"
 
 _METRIC_COLUMNS = frozenset(
-    {"time_ms", "tflops", "memory_bandwidth_gbps", "algbw_gbps", "busbw_gbps", "energy_j"}
+    {"time_ms", "exposed_time_ms", "tflops", "memory_bandwidth_gbps", "algbw_gbps", "busbw_gbps", "energy_j"}
 )
 # Tables an older checkout wrote that this one no longer reads (the kernel-config
 # registry). Migration drops them; `profiling.db.merge` refuses an input that

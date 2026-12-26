@@ -252,6 +252,7 @@ impl<T> PyErrExt<T> for Result<T, pyo3::PyErr> {
 /// so one bridge serves kernels modeling different GPUs.
 #[derive(Clone, Debug)]
 pub struct PerfApiBridge {
+    use_exposed_time: bool,
     /// `Some(..)` puts the bridge in dry-run mode: `Kernel::build` counts missing
     /// specs into this report instead of fitting caches (see `enable_dry_run`).
     /// Interior-mutable because `build` borrows the bridge by `&` only.
@@ -286,8 +287,14 @@ pub struct PerfApiBridge {
 }
 
 impl PerfApiBridge {
+    /// Standalone kernel queries can inspect raw launch duration. Composed models
+    /// account for incremental device busy time whenever the profiler supplies it.
+    pub fn set_use_exposed_time(&mut self, enabled: bool) {
+        self.use_exposed_time = enabled;
+    }
     pub fn new() -> Result<Self, PerfApiError> {
         let bridge = Self {
+            use_exposed_time: true,
             dry_run: RefCell::new(None),
             backend_overrides: RefCell::new(None),
             active_pool: RefCell::new(None),
@@ -303,6 +310,7 @@ impl PerfApiBridge {
     /// commands that need a model's cost tree and nothing measured.
     pub fn structure_only() -> Self {
         Self {
+            use_exposed_time: true,
             dry_run: RefCell::new(None),
             backend_overrides: RefCell::new(None),
             active_pool: RefCell::new(None),
@@ -620,7 +628,13 @@ impl PerfApiBridge {
                 .getattr(fn_name.as_str())
                 .and_then(|func| func.call((py_specs,), Some(kwargs)))
                 .py_err()?;
-            py_results_to_metrics(kind, backend, &payloads, results)
+            let mut samples = py_results_to_metrics(kind, backend, &payloads, results)?;
+            if !self.use_exposed_time {
+                for sample in &mut samples {
+                    sample.exposed_time_ms = None;
+                }
+            }
+            Ok(samples)
         })
     }
 
@@ -772,6 +786,7 @@ impl PerfApiBridge {
     /// exercise pure bridge state with no live perf_api / GIL.
     pub(crate) fn new_uninit_for_test() -> Self {
         Self {
+            use_exposed_time: true,
             dry_run: RefCell::new(None),
             backend_overrides: RefCell::new(None),
             active_pool: RefCell::new(None),
@@ -857,6 +872,7 @@ fn py_results_to_metrics(
             });
         }
         metrics.push(KernelMetrics {
+            exposed_time_ms: optional_f64(item, "exposed_time_ms")?,
             time_ms: extract_f64(item, "time_ms")?,
             tflops: optional_f64(item, "tflops")?,
             memory_bandwidth_gbps: optional_f64(item, "memory_bandwidth_gbps")?,
