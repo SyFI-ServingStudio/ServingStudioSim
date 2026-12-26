@@ -7,7 +7,7 @@
 //! all the same shape here — variations live in each per-kernel `KernelSpec`.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -158,6 +158,17 @@ pub trait KernelSpec: 'static {
         Vec::new()
     }
 
+    /// One interior plane of the grid, `(axis, coordinate)`, a backend may lack
+    /// in profile.db: a point added to a shipped axis, which existing configs
+    /// were not profiled at. A backend missing any row of the plane is fitted
+    /// without it, i.e. on the grid that shipped before the point was added,
+    /// with a `WARN` at build; it neither fails nor profiles the rows. They
+    /// join the profiling work list only under [`OPTIONAL_GRID_ENV`]. Default:
+    /// every cell is required.
+    fn optional_plane(_config: &Self::Config) -> Option<(usize, f64)> {
+        None
+    }
+
     /// How `backend` answers an input past the profiled grid. Only called for
     /// such inputs. Default: [`OffGrid::Cache`], the cache's own extrapolation.
     fn off_grid(
@@ -205,6 +216,10 @@ pub trait KernelSpec: 'static {
         Ok(())
     }
 }
+
+/// Set to `1` to count, export and profile the rows of
+/// [`KernelSpec::optional_plane`] like any other missing row.
+pub const OPTIONAL_GRID_ENV: &str = "SERVINGSTUDIO_OPTIONAL_GRID";
 
 /// A backend's answer for an input past its profiled grid, picked per spec by
 /// how the kernel scales there.
@@ -326,26 +341,25 @@ impl<S: KernelSpec> Kernel<S> {
         }
 
         let plan = GridPlan::of::<S>(&config);
-        let sweep_grid = &plan.grid;
         let backends = config.backends();
 
         // Physically-infeasible grid cells (row-major). We never send these to
-        // the profiler — `drop_infeasible` strips them from a spec list before
+        // the profiler — `profiled` strips them from a spec list before
         // profiling, so the profiler is only ever asked about shapes that exist.
-        let infeasible = &plan.infeasible;
-        let drop_infeasible = |specs: Vec<ArgsPayload>| -> Vec<ArgsPayload> {
-            if infeasible.is_empty() {
-                return specs;
-            }
-            assert_eq!(
-                infeasible.len(),
-                specs.len(),
+        // `on_plane` picks the optional plane's cells or all the others.
+        let profiled = |backend: &'static str, on_plane: bool| -> Vec<ArgsPayload> {
+            let specs = plan.specs::<S>(&config, backend);
+            assert!(
+                plan.infeasible.is_empty() || plan.infeasible.len() == specs.len(),
                 "infeasible_mask must align row-major with the sweep grid"
             );
             specs
-                .into_iter()
-                .zip(infeasible)
-                .filter_map(|(spec, &drop)| (!drop).then_some(spec))
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !plan.infeasible.get(i).copied().unwrap_or(false))
+                .filter(|&(i, _)| plan.on_optional_plane(i) == on_plane)
+                .map(|(_, spec)| spec.clone())
+                .filter(|spec| S::backend_runs(&config, backend, spec))
                 .collect()
         };
 
@@ -357,10 +371,10 @@ impl<S: KernelSpec> Kernel<S> {
             let mut missing = 0;
             let mut total = 0;
             for &backend in backends {
-                let specs: Vec<ArgsPayload> = drop_infeasible(plan.specs::<S>(&config, backend).to_vec())
-                    .into_iter()
-                    .filter(|spec| S::backend_runs(&config, backend, spec))
-                    .collect();
+                let mut specs = profiled(backend, false);
+                if std::env::var(OPTIONAL_GRID_ENV).is_ok_and(|v| v == "1") {
+                    specs.extend(profiled(backend, true));
+                }
                 let specs =
                     bridge.unique_dry_run_specs(S::profile_kind(), config.gpu_name(), specs);
                 total += specs.len();
@@ -382,7 +396,37 @@ impl<S: KernelSpec> Kernel<S> {
         let mut backend_caches = Vec::with_capacity(backends.len());
         let mut outlier_warnings = Vec::new();
         for &backend in backends {
-            let specs = plan.specs::<S>(&config, backend).to_vec();
+            let mut specs = plan.specs::<S>(&config, backend).to_vec();
+            let mut infeasible = plan.infeasible.clone();
+            let mut sweep_grid = &plan.grid;
+            if let Some(optional) = &plan.optional {
+                let missing = bridge
+                    .count_missing(
+                        profiled(backend, true),
+                        S::profile_kind(),
+                        backend,
+                        config.gpu_name(),
+                    )
+                    .map_err(|err| BuildError::from_perf_api(S::KIND, backend, err))?;
+                if missing > 0 && optional.first_warning(backend) {
+                    tracing::warn!(
+                        "[build]   kernel {name} ({}) backend={backend} gpu={}: {missing} rows at \
+                         {}={:.4} are not in profile.db; fitted without that grid plane",
+                        S::KIND,
+                        config.gpu_name(),
+                        S::Input::coord_field_names()
+                            .get(optional.axis)
+                            .copied()
+                            .unwrap_or("axis"),
+                        optional.value,
+                    );
+                }
+                if missing > 0 {
+                    specs = optional.without(specs);
+                    infeasible = optional.without(infeasible);
+                    sweep_grid = &optional.grid;
+                }
+            }
             // Cells this backend's code cannot run (`backend_runs`), on top of
             // the cells no backend can: neither is profiled.
             let runs: Vec<bool> = specs
@@ -396,7 +440,7 @@ impl<S: KernelSpec> Kernel<S> {
                     .map(|(i, &ok)| !ok || infeasible.get(i).copied().unwrap_or(false))
                     .collect()
             } else {
-                infeasible.to_vec()
+                infeasible
             };
             let kept: Vec<ArgsPayload> = if skipped.is_empty() {
                 specs
@@ -1112,7 +1156,53 @@ pub(crate) use register_kernel;
 struct GridPlan {
     grid: SweepGrid,
     infeasible: Vec<bool>,
+    optional: Option<OptionalPlane>,
     specs: Mutex<HashMap<&'static str, Arc<Vec<ArgsPayload>>>>,
+}
+
+/// A config's [`KernelSpec::optional_plane`] and the grid without it.
+pub(crate) struct OptionalPlane {
+    axis: usize,
+    value: f64,
+    pub(crate) grid: SweepGrid,
+    /// Per cell of the full grid (row-major), whether it lies on the plane.
+    cells: Vec<bool>,
+    /// Backends whose missing rows were already reported for this config.
+    warned: Mutex<HashSet<&'static str>>,
+}
+
+impl OptionalPlane {
+    pub(crate) fn new(full: &SweepGrid, axis: usize, value: f64) -> Self {
+        let mut axes = full.axes().to_vec();
+        axes[axis].retain(|&x| x != value);
+        assert!(
+            axes[axis].len() + 1 == full.axes()[axis].len(),
+            "the optional plane is one point of its axis"
+        );
+        Self {
+            axis,
+            value,
+            grid: SweepGrid::new(axes),
+            cells: full.expand(|coords| coords[axis] == value),
+            warned: Mutex::default(),
+        }
+    }
+
+    /// Whether this is the config's first report for `backend`: many layers
+    /// build one config, and one warning is enough.
+    fn first_warning(&self, backend: &'static str) -> bool {
+        self.warned.lock().expect("optional plane").insert(backend)
+    }
+
+    /// The per-cell list `values` of the full grid, without the plane's cells
+    /// (an empty list, "nothing masked", stays empty).
+    pub(crate) fn without<T>(&self, values: Vec<T>) -> Vec<T> {
+        values
+            .into_iter()
+            .zip(&self.cells)
+            .filter_map(|(value, &on_plane)| (!on_plane).then_some(value))
+            .collect()
+    }
 }
 
 /// Per spec type: a `HashMap<S::Config, Arc<GridPlan>>`.
@@ -1130,9 +1220,12 @@ impl GridPlan {
         }
         let grid = S::sweep_grid(config);
         let infeasible = S::infeasible_mask(config, &grid);
+        let optional = S::optional_plane(config)
+            .map(|(axis, value)| OptionalPlane::new(&grid, axis, value));
         let plan = Arc::new(Self {
             grid,
             infeasible,
+            optional,
             specs: Mutex::default(),
         });
         let mut plans = plans.lock().expect("grid plans");
@@ -1157,6 +1250,10 @@ impl GridPlan {
             .or_insert_with(|| Box::new(HashMap::<S::Config, Arc<Self>>::new()))
             .downcast_mut()
             .expect("grid plans are keyed by spec type")
+    }
+
+    fn on_optional_plane(&self, cell: usize) -> bool {
+        self.optional.as_ref().is_some_and(|plane| plane.cells[cell])
     }
 
     /// `S::enumerate` of this plan's grid for `backend`, computed on first use.
@@ -1371,6 +1468,21 @@ mod tests {
                 }
             })
         }
+    }
+
+    /// Catches a fallback grid whose cells no longer line up with its samples.
+    #[test]
+    fn dropping_an_optional_plane_leaves_the_other_cells_in_grid_order() {
+        let full = SweepGrid::new(vec![vec![1.0, 2.0], vec![0.0, 0.5, 1.0], vec![7.0, 8.0]]);
+        let plane = super::OptionalPlane::new(&full, 1, 0.5);
+        assert_eq!(plane.grid.axes()[1], [0.0, 1.0]);
+        assert_eq!(
+            plane.without(full.expand(|c| c.to_vec())),
+            plane.grid.expand(|c| c.to_vec())
+        );
+        assert!(plane.without(Vec::<bool>::new()).is_empty());
+        assert!(plane.first_warning("a") && plane.first_warning("b"));
+        assert!(!plane.first_warning("a"));
     }
 
     #[test]
