@@ -1,10 +1,9 @@
 //! Incremental shortest-job-first pending-request selection, keyed on the
 //! request's whole KV footprint or on the prefill it still has to compute.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 
-use crate::common::RequestId;
+use crate::common::{IdMap, RequestId};
 
 use super::{AdmissionCandidate, PendingOrderPolicy};
 
@@ -33,39 +32,19 @@ impl JobSize {
     }
 }
 
-struct ShortestWorkFirst {
-    candidate: AdmissionCandidate,
-    work: u64,
-}
+/// A queued request's place: shortest work first, then earliest enqueue.
+/// `enqueue_sequence` is unique within an admission instance, so the order
+/// is total; the id only keeps the key unique should a sequence repeat.
+type Place = (u64, u64, u32);
 
-impl Ord for ShortestWorkFirst {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.work.cmp(&self.work).then_with(|| {
-            other
-                .candidate
-                .enqueue_sequence
-                .cmp(&self.candidate.enqueue_sequence)
-        })
-    }
-}
-
-impl PartialOrd for ShortestWorkFirst {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Eq for ShortestWorkFirst {}
-
-impl PartialEq for ShortestWorkFirst {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
+/// An ordered map, not a heap: the same total order (so the same `peek` /
+/// `pop` sequence), O(log n) keyed removal (`Deadline::promote` removes every
+/// request that turns overdue) and in-order visits without popping
+/// ([`PendingOrderPolicy::visit_in_order`]).
 #[derive(Default)]
 pub struct ShortestJobFirst {
-    queue: BinaryHeap<ShortestWorkFirst>,
+    queue: BTreeMap<Place, AdmissionCandidate>,
+    places: IdMap<RequestId, Place>,
     queued_kv_tokens: u64,
     queued_prompt_tokens: u64,
     size: JobSize,
@@ -83,6 +62,17 @@ impl ShortestJobFirst {
             ..Self::default()
         }
     }
+
+    fn take(&mut self, place: Place) -> AdmissionCandidate {
+        let candidate = self
+            .queue
+            .remove(&place)
+            .expect("a placed request is queued");
+        self.places.remove(&candidate.request_id);
+        self.queued_kv_tokens -= candidate.queued_kv_tokens();
+        self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
+        candidate
+    }
 }
 
 impl PendingOrderPolicy for ShortestJobFirst {
@@ -91,49 +81,47 @@ impl PendingOrderPolicy for ShortestJobFirst {
     fn push(&mut self, candidate: AdmissionCandidate, _context: &mut Self::Context) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
-        let work = self.size.of(&candidate);
-        self.queue.push(ShortestWorkFirst { candidate, work });
+        let place = (
+            self.size.of(&candidate),
+            candidate.enqueue_sequence,
+            candidate.request_id.0,
+        );
+        let previous = self.places.insert(candidate.request_id, place);
+        assert!(
+            previous.is_none(),
+            "request {} queued twice",
+            candidate.request_id.0
+        );
+        self.queue.insert(place, candidate);
     }
 
     fn peek(&self) -> Option<AdmissionCandidate> {
-        self.queue.peek().map(|entry| entry.candidate)
+        self.queue
+            .first_key_value()
+            .map(|(_, &candidate)| candidate)
     }
 
     fn pop(&mut self, _context: &mut Self::Context) -> Option<AdmissionCandidate> {
-        let candidate = self.queue.pop()?.candidate;
-        self.queued_kv_tokens -= candidate.queued_kv_tokens();
-        self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
-        Some(candidate)
+        let place = *self.queue.first_key_value()?.0;
+        Some(self.take(place))
     }
 
-    /// `BinaryHeap` has no keyed removal. Cancellation is a rare control path;
-    /// rebuilding here keeps the per-iteration `peek`/`pop` path incremental.
     fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate> {
-        let mut removed = None;
-        let retained: Vec<ShortestWorkFirst> = std::mem::take(&mut self.queue)
-            .into_vec()
-            .into_iter()
-            .filter_map(|entry| {
-                if entry.candidate.request_id == request {
-                    removed = Some(entry.candidate);
-                    None
-                } else {
-                    Some(entry)
-                }
-            })
-            .collect();
-        self.queue = BinaryHeap::from(retained);
-        if let Some(candidate) = removed {
-            self.queued_kv_tokens -= candidate.queued_kv_tokens();
-            self.queued_prompt_tokens -= u64::from(candidate.fresh_prompt_tokens);
-        }
-        removed
+        let place = *self.places.get(&request)?;
+        Some(self.take(place))
     }
 
     fn contains(&self, request: RequestId) -> bool {
-        self.queue
-            .iter()
-            .any(|entry| entry.candidate.request_id == request)
+        self.places.contains_key(&request)
+    }
+
+    fn visit_in_order(&self, visit: &mut dyn FnMut(AdmissionCandidate) -> bool) -> bool {
+        for &candidate in self.queue.values() {
+            if !visit(candidate) {
+                break;
+            }
+        }
+        true
     }
 
     fn len(&self) -> usize {
@@ -211,6 +199,70 @@ mod tests {
 
         assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(0));
         assert_eq!(policy.pop(&mut ()).unwrap().request_id, RequestId(1));
+    }
+
+    /// The ordered map serves exactly what a max-heap on (shortest work,
+    /// earliest enqueue) served, under random pushes, pops and keyed
+    /// removals with many ties in work; `visit_in_order` walks the pop order.
+    #[test]
+    fn matches_a_heap_under_pushes_pops_and_removals() {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for size in [JobSize::KvTokens, JobSize::PrefillTokens] {
+            let mut policy = ShortestJobFirst::by(size);
+            let mut heap: BinaryHeap<Reverse<(u64, u64, u32)>> = BinaryHeap::new();
+            let mut queued: Vec<AdmissionCandidate> = Vec::new();
+            let mut sequence = 0;
+            for step in 0..20_000u32 {
+                match next(10) {
+                    0..=4 => {
+                        // Few distinct sizes, so work ties often.
+                        let mut c = candidate(step, sequence, 1 + next(4) as u32, next(3) as u32);
+                        c.session_input = SessionInput::PinnedPrefix {
+                            prefix_tokens: next(3) as u32,
+                        };
+                        c.resident_prefix_tokens = next(3) as u32;
+                        sequence += 1;
+                        policy.push(c, &mut ());
+                        heap.push(Reverse((size.of(&c), c.enqueue_sequence, step)));
+                        queued.push(c);
+                    }
+                    5..=7 => {
+                        let expected = heap.pop().map(|Reverse((_, _, id))| RequestId(id));
+                        assert_eq!(policy.peek().map(|c| c.request_id), expected);
+                        assert_eq!(policy.pop(&mut ()).map(|c| c.request_id), expected);
+                        queued.retain(|c| Some(c.request_id) != expected);
+                    }
+                    _ if !queued.is_empty() => {
+                        let gone = queued.swap_remove(next(queued.len() as u64) as usize);
+                        assert_eq!(policy.remove(gone.request_id), Some(gone));
+                        assert!(!policy.contains(gone.request_id));
+                        heap.retain(|&Reverse((_, _, id))| id != gone.request_id.0);
+                    }
+                    _ => {}
+                }
+                assert_eq!(policy.len(), heap.len());
+                let kv: u64 = queued.iter().map(|c| c.queued_kv_tokens()).sum();
+                assert_eq!(policy.queued_kv_tokens(), kv);
+            }
+            let mut visited = Vec::new();
+            assert!(policy.visit_in_order(&mut |c| {
+                visited.push(c.request_id);
+                true
+            }));
+            let popped: Vec<RequestId> = std::iter::from_fn(|| policy.pop(&mut ()))
+                .map(|c| c.request_id)
+                .collect();
+            assert_eq!(visited, popped);
+        }
     }
 
     #[test]

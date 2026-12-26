@@ -70,6 +70,15 @@ impl PendingOrderPolicy for FifoOrder {
             .any(|candidate| candidate.request_id == request)
     }
 
+    fn visit_in_order(&self, visit: &mut dyn FnMut(AdmissionCandidate) -> bool) -> bool {
+        for &candidate in &self.queue {
+            if !visit(candidate) {
+                break;
+            }
+        }
+        true
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.queue.len()

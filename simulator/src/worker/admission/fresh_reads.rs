@@ -187,7 +187,14 @@ impl FreshReads {
     ) {
         let (mut hbm_stopped, mut dram_stopped) = (false, false);
         let mut kept = Vec::new();
+        let mut walked_in_place = false;
         while !(hbm_stopped && dram_stopped) {
+            if hbm_stopped && !walked_in_place {
+                walked_in_place = true;
+                if self.start_dram_reads_in_place(partition, policy, kv_store, now) {
+                    break;
+                }
+            }
             let Some((candidate, queued)) =
                 policy.peek_head(QueueAccess::All, policy_context, &mut |candidate| {
                     kv_store.reusable_prefix_tokens(
@@ -232,6 +239,62 @@ impl FreshReads {
                 .insert(candidate.request_id, (partition, candidate));
         }
         Self::return_passed_over(policy, policy_context, kept);
+    }
+
+    /// The rest of a loading pass whose HBM queue has stopped: only a read
+    /// landing in DRAM (an SSD read) can still start, so walk the queues in
+    /// place, skipping by [`TieredPrefixKv::may_plan_dram_read`] every request
+    /// that cannot plan one, instead of taking each out and putting it back.
+    /// Starts and stops exactly where the taking walk would; requests that
+    /// start no read keep their places. Returns `false`, starting nothing,
+    /// under a queue order that cannot be walked in place.
+    fn start_dram_reads_in_place<P: PendingOrderPolicy, K: TieredPrefixKv>(
+        &mut self,
+        partition: PartitionId,
+        policy: &mut Deadline<P>,
+        kv_store: &mut K,
+        now: Time,
+    ) -> bool {
+        let mut started = Vec::new();
+        let walked = policy.visit_all_in_order(&mut |candidate, _queued| {
+            if !kv_store.may_plan_dram_read(partition, candidate.session_input) {
+                return true;
+            }
+            let Some(read) = kv_store.plan_tier_read(
+                partition,
+                candidate.request_id,
+                candidate.fresh_prompt_tokens,
+                candidate.remaining_output_tokens,
+                candidate.session_input,
+                now,
+            ) else {
+                return true;
+            };
+            match read.staged.expect("a staged read").queue {
+                // HBM's queue has stopped: the request keeps its place.
+                LoadingQueue::Hbm => true,
+                // No room stops DRAM's queue, which ends the pass.
+                LoadingQueue::Dram if !kv_store.has_loading_room(partition, &read) => false,
+                LoadingQueue::Dram => {
+                    kv_store.start_tier_read(
+                        partition,
+                        candidate.request_id,
+                        candidate.session_input,
+                        read,
+                        now,
+                    );
+                    started.push(candidate);
+                    true
+                }
+            }
+        });
+        for candidate in started {
+            let taken = PendingOrderPolicy::remove(policy, candidate.request_id);
+            debug_assert_eq!(taken, Some(candidate));
+            self.reading
+                .insert(candidate.request_id, (partition, candidate));
+        }
+        walked
     }
 
     /// Move the reads landed by `now` from reading to their partition's
@@ -351,5 +414,150 @@ impl FreshReads {
                 !(hbm > 0 && victim_tier)
                     && kv_store.reusable_prefix_tokens(partition, fresh, session_input) > hbm
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::SessionInput;
+    use crate::worker::admission::policy::{
+        EnqueueSequence, HitsFirst, PendingOrder, PendingOrderKind,
+    };
+    use crate::worker::kv::KvCacheStore;
+
+    /// `P` with its in-place visit hidden: a loading pass over it takes every
+    /// request out and puts it back, the walk the in-place one replaces.
+    struct TakingWalk<P>(P);
+
+    impl<P: PendingOrderPolicy<Context = ()>> PendingOrderPolicy for TakingWalk<P> {
+        type Context = ();
+
+        fn push(&mut self, candidate: AdmissionCandidate, context: &mut ()) {
+            self.0.push(candidate, context);
+        }
+        fn push_front(&mut self, candidate: AdmissionCandidate, context: &mut ()) {
+            self.0.push_front(candidate, context);
+        }
+        fn peek(&self) -> Option<AdmissionCandidate> {
+            self.0.peek()
+        }
+        fn pop(&mut self, context: &mut ()) -> Option<AdmissionCandidate> {
+            self.0.pop(context)
+        }
+        fn remove(&mut self, request: RequestId) -> Option<AdmissionCandidate> {
+            self.0.remove(request)
+        }
+        fn contains(&self, request: RequestId) -> bool {
+            self.0.contains(request)
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn queued_kv_tokens(&self) -> u64 {
+            self.0.queued_kv_tokens()
+        }
+        fn queued_prompt_tokens(&self) -> u64 {
+            self.0.queued_prompt_tokens()
+        }
+    }
+
+    /// One loading pass over `requests` (session, declared prefix; session 0
+    /// is a standalone request), half of them overdue and split by class, on
+    /// the staged store with an SSD: sessions in `in_dram` read from DRAM onto
+    /// HBM's queue, the others from SSD onto DRAM's. Returns what a pass
+    /// leaves behind: every read's landing, in order, and the queue's order.
+    fn loading_pass<P: PendingOrderPolicy<Context = ()>>(
+        inner: P,
+        contexts: &[u32],
+        in_dram: &[u32],
+        requests: &[(u32, u32)],
+    ) -> (Vec<(RequestId, Time)>, Vec<RequestId>, usize) {
+        let mut kv_store = KvCacheStore::staged_for_test(contexts, true);
+        for &session in in_dram {
+            kv_store
+                .evict_to_victim_tier_for_test(session, u64::from(contexts[session as usize - 1]));
+        }
+        let mut policy = Deadline::new(inner)
+            .with_bound(Time::from_ms(10.0))
+            .with_hits_first(HitsFirst::Always);
+        let mut sequence = EnqueueSequence::default();
+        for (i, &(session_id, declared)) in requests.iter().enumerate() {
+            let session_input = if session_id == 0 {
+                SessionInput::Standalone
+            } else {
+                SessionInput::Session {
+                    session_id,
+                    session_start_time: Time::ZERO,
+                    declared_prefix_tokens: declared,
+                }
+            };
+            let candidate = sequence.freeze(
+                RequestId(i as u32),
+                10 + (i as u32 * 37) % 500,
+                1,
+                session_input,
+                Time::ZERO,
+                0,
+            );
+            policy.push_arrived(candidate, Time::from_ms(i as f64), &mut ());
+        }
+        let now = Time::from_ms(requests.len() as f64 / 2.0 + 10.0);
+        policy.promote(now, |candidate| candidate.request_id.0 % 3);
+        let mut fresh = FreshReads::new(1);
+        fresh.start_staged_reads(0, &mut policy, &mut (), &mut kv_store, now);
+        let started = fresh.reading();
+        let landings = kv_store.take_landed_reads(Time::from_ms(1e9));
+        let order = std::iter::from_fn(|| policy.pop(&mut ()))
+            .map(|candidate| candidate.request_id)
+            .collect();
+        (landings, order, started)
+    }
+
+    /// Once HBM's queue stops, the loading pass walks the queues in place;
+    /// it starts the same reads, in the same order, and leaves the queues as
+    /// the walk that takes each request out and puts it back does, for FIFO
+    /// and SJF orders over overdue hits, overdue misses and pending requests.
+    #[test]
+    fn the_in_place_walk_matches_taking_and_returning() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut reads_started = 0;
+        for _ in 0..60 {
+            let sessions = 40u32;
+            let contexts: Vec<u32> = (0..sessions).map(|_| 1_000 + next(8_000) as u32).collect();
+            let in_dram: Vec<u32> = (1..=sessions).filter(|_| next(3) == 0).collect();
+            let requests: Vec<(u32, u32)> = (0..60)
+                .map(|_| {
+                    let session = next(u64::from(sessions) + 4) as u32;
+                    if session > sessions {
+                        (0, 0)
+                    } else {
+                        (session.max(1), contexts[session.max(1) as usize - 1])
+                    }
+                })
+                .collect();
+            for kind in [
+                PendingOrderKind::Fifo,
+                PendingOrderKind::ShortestPrefillFirst,
+            ] {
+                let in_place =
+                    loading_pass(PendingOrder::new(kind), &contexts, &in_dram, &requests);
+                let taking = loading_pass(
+                    TakingWalk(PendingOrder::new(kind)),
+                    &contexts,
+                    &in_dram,
+                    &requests,
+                );
+                assert_eq!(in_place, taking, "{kind:?}");
+                reads_started += in_place.2;
+            }
+        }
+        assert!(reads_started > 0);
     }
 }

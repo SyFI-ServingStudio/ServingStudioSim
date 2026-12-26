@@ -653,6 +653,12 @@ impl TierChain {
         self.loading.is_some()
     }
 
+    /// Whether [`Self::staged_charge`] can put a read on DRAM's loading
+    /// queue: DRAM's area is in use (an SSD sits behind it).
+    pub(crate) fn dram_queue_in_use(&self) -> bool {
+        self.loading.is_some_and(|loading| loading.dram.size > 0)
+    }
+
     /// What a staged read from `tier` of `kv` context tokens and `states`
     /// states holds in the loading areas: an SSD read lands in DRAM's area
     /// when there is one, every other read in HBM's. `None` without staged
