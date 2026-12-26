@@ -113,6 +113,80 @@ pub struct HisparseConfig {
     pub intra_step_overlap: f64,
     /// Replay-measured misses; `None` keeps the analytic curve.
     pub miss_table: Option<Arc<MissTable>>,
+    /// Measured decode kernel cost (`hisparse_kernel_model`); `Some` prices a
+    /// rank's decode misses with it instead of
+    /// `exposed_io_fraction * bytes / h2d_gb_per_s`.
+    pub kernel_model: Option<KernelModel>,
+}
+
+/// Exposed decode cost of a measured HiSparse kernel per rank-step, in us:
+/// `anchors * (const + per_request * R + per_miss_row * R m) + follower_alpha *
+/// max(0, R m - follower_knee)`, with `R` the rank's offloaded decode requests
+/// and `R m` their misses per layer summed (one 78-layer step), fitted on B200
+/// to the HiSparse kernel evaluator (the JSON's `source` and `formula`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelModel {
+    pub source: String,
+    /// Leader (indexer) layers whose copy is on the critical path.
+    pub anchors: f64,
+    pub anchor_const_us: f64,
+    pub anchor_per_request_us: f64,
+    pub anchor_per_miss_row_us: f64,
+    pub follower_alpha_us: f64,
+    pub follower_knee: f64,
+}
+
+impl KernelModel {
+    /// Load `path` (the evaluator's `costmodel_*.json`) at the `by_buffer`
+    /// entry closest to `buffer_tokens`. `anchors` defaults to GLM-5.3's 21
+    /// leader layers, the count the fit's formula states.
+    pub fn load(path: &str, buffer_tokens: u32) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading hisparse kernel model {path}: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("parsing hisparse kernel model {path}: {e}"))?;
+        let by = v["by_buffer"]
+            .as_object()
+            .ok_or(format!("{path}: no by_buffer"))?;
+        let (key, e) = by
+            .iter()
+            .min_by_key(|(k, _)| {
+                k.parse::<i64>()
+                    .map_or(i64::MAX, |b| (b - i64::from(buffer_tokens)).abs())
+            })
+            .ok_or(format!("{path}: empty by_buffer"))?;
+        let f = |x: &serde_json::Value, what: &str| {
+            x.as_f64()
+                .ok_or(format!("{path}: by_buffer.{key}: missing {what}"))
+        };
+        Ok(Self {
+            source: format!("{} [B={key}]", v["candidate"].as_str().unwrap_or(path)),
+            anchors: v["anchors"].as_f64().unwrap_or(21.0),
+            anchor_const_us: f(&e["anchor"]["const"], "anchor.const")?,
+            anchor_per_request_us: f(&e["anchor"]["per_request"], "anchor.per_request")?,
+            anchor_per_miss_row_us: f(&e["anchor"]["per_miss_row"], "anchor.per_miss_row")?,
+            follower_alpha_us: f(
+                &e["follower"]["alpha_us_per_Rm"],
+                "follower.alpha_us_per_Rm",
+            )?,
+            follower_knee: f(&e["follower"]["knee_Rm"], "follower.knee_Rm")?,
+        })
+    }
+
+    /// Exposed ms for `requests` offloaded decode requests with `rm` misses per
+    /// layer summed over them.
+    pub fn exposed_ms(&self, requests: u32, rm: f64) -> f64 {
+        if requests == 0 {
+            return 0.0;
+        }
+        let r = f64::from(requests);
+        let anchor = self.anchors
+            * (self.anchor_const_us
+                + self.anchor_per_request_us * r
+                + self.anchor_per_miss_row_us * rm);
+        let follower = self.follower_alpha_us * (rm - self.follower_knee).max(0.0);
+        (anchor + follower) * 1e-3
+    }
 }
 
 impl Default for HisparseConfig {
@@ -126,6 +200,7 @@ impl Default for HisparseConfig {
             exposed_io_fraction: default_half(),
             intra_step_overlap: default_half(),
             miss_table: None,
+            kernel_model: None,
         }
     }
 }
@@ -380,8 +455,10 @@ impl HisparseConfig {
         }
         step.io_bytes =
             step.misses_per_layer * latent_bytes_per_layer_token as f64 * f64::from(layers);
-        step.exposed_ms =
-            self.exposed_io_fraction * step.io_bytes / (self.h2d_gb_per_s * 1e9) * 1e3;
+        step.exposed_ms = match &self.kernel_model {
+            None => self.exposed_io_fraction * step.io_bytes / (self.h2d_gb_per_s * 1e9) * 1e3,
+            Some(km) => km.exposed_ms(step.offloaded_requests, step.misses_per_layer),
+        };
         step
     }
 
@@ -403,11 +480,21 @@ impl HisparseConfig {
                 "replay table".to_string()
             }
         };
+        let priced = match &self.kernel_model {
+            None => format!(
+                "{}x exposed at {} GB/s",
+                self.exposed_io_fraction, self.h2d_gb_per_s
+            ),
+            Some(km) => {
+                config["kernel_model"] = serde_json::json!(km.source);
+                format!("measured kernel {}", km.source)
+            }
+        };
         CostNode::Labeled {
             label: format!(
-                "hisparse host->device miss copy [{misses}; B={} k={}; {}x exposed at {} GB/s; \
-                 Max over DP ranks]",
-                self.buffer_tokens, self.top_k, self.exposed_io_fraction, self.h2d_gb_per_s
+                "hisparse host->device miss copy [{misses}; B={} k={}; {priced}; Max over DP \
+                 ranks]",
+                self.buffer_tokens, self.top_k
             ),
             child: Box::new(CostNode::Max {
                 overlap: 1.0,
@@ -653,5 +740,54 @@ mod tests {
             assert_eq!(table.top_k, 2048);
             assert!(table.buffer(buffer).is_some(), "{policy}");
         }
+    }
+
+    /// Catches the kernel model's knee applied below it, an idle rank billed
+    /// its constant, or a rank step that keeps the bandwidth price.
+    #[test]
+    fn the_kernel_model_prices_decode_misses() {
+        let km = KernelModel {
+            source: "t".into(),
+            anchors: 21.0,
+            anchor_const_us: 8.0,
+            anchor_per_request_us: 0.18,
+            anchor_per_miss_row_us: 0.0129,
+            follower_alpha_us: 1.09,
+            follower_knee: 1800.0,
+        };
+        // R16 m50: 21*(8 + 2.88 + 0.0129*800) us, follower hidden.
+        assert!(close(
+            km.exposed_ms(16, 800.0),
+            21.0 * (8.0 + 2.88 + 0.0129 * 800.0) * 1e-3
+        ));
+        // R16 m150: R m = 2400 is past the knee.
+        let want = 21.0 * (8.0 + 2.88 + 0.0129 * 2400.0) * 1e-3 + 1.09 * 600.0 * 1e-3;
+        assert!(close(km.exposed_ms(16, 2400.0), want));
+        assert_eq!(km.exposed_ms(0, 0.0), 0.0);
+        let config = HisparseConfig {
+            kernel_model: Some(km.clone()),
+            ..with_table()
+        };
+        let step = config.rank_step(&[100_000; 16], 8, 576, 78);
+        assert!(close(
+            step.exposed_ms,
+            km.exposed_ms(16, step.misses_per_layer)
+        ));
+    }
+
+    /// Catches the shipped cost model losing a buffer or a coefficient.
+    #[test]
+    fn the_shipped_kernel_model_loads_at_the_nearest_buffer() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/model/hisparse/glm53_hisparse_widetile512_B200_costmodel.json"
+        );
+        let km = KernelModel::load(path, 65_536).unwrap();
+        assert!(km.source.ends_with("[B=65536]"));
+        assert_eq!(km.anchors, 21.0);
+        assert!(KernelModel::load(path, 40_000)
+            .unwrap()
+            .source
+            .ends_with("[B=32768]"));
     }
 }

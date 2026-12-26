@@ -1177,6 +1177,12 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
+        /// Measured decode kernel cost model (JSON, the HiSparse evaluator's
+        /// `costmodel_*.json`); replaces `exposed_io_fraction * bytes /
+        /// hisparse_h2d_gb_per_s` for decode misses. Absent: the bandwidth model.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_kernel_model: Option<String>,
     },
     /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
     /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
@@ -1272,6 +1278,12 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_miss_table: Option<String>,
+        /// Measured decode kernel cost model (JSON, the HiSparse evaluator's
+        /// `costmodel_*.json`); replaces `exposed_io_fraction * bytes /
+        /// hisparse_h2d_gb_per_s` for decode misses. Absent: the bandwidth model.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_kernel_model: Option<String>,
         /// Candidate positions drafted per request per iteration: at most the
         /// draft checkpoint's `block_size - 1` (7). The speculative worker's
         /// `draft_tokens` must match.
@@ -2395,6 +2407,7 @@ impl IterArchSel {
             hisparse_exposed_io_fraction,
             hisparse_intra_step_overlap,
             hisparse_miss_table,
+            hisparse_kernel_model,
             ..
         }
         | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
@@ -2406,6 +2419,7 @@ impl IterArchSel {
             hisparse_exposed_io_fraction,
             hisparse_intra_step_overlap,
             hisparse_miss_table,
+            hisparse_kernel_model,
             ..
         }) = self
         else {
@@ -2430,6 +2444,10 @@ impl IterArchSel {
                 Some(path) => Some(std::sync::Arc::new(crate::arch::hisparse::MissTable::load(
                     path,
                 )?)),
+            },
+            kernel_model: match hisparse_kernel_model {
+                None => None,
+                Some(path) => Some(crate::arch::hisparse::KernelModel::load(path, buffer_tokens)?),
             },
         };
         config.validate()?;
