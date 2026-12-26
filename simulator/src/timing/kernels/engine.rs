@@ -185,6 +185,20 @@ pub trait KernelSpec: 'static {
         None
     }
 
+    /// A finer grid of `backend` in coordinates of its own, for a backend whose
+    /// time the shipped coordinates describe badly. It is used when profile.db
+    /// holds every row of it; a backend missing any keeps the shipped grid and
+    /// its prices, with a `WARN` at build. Its rows join the profiling work list
+    /// only under [`OPTIONAL_GRID_ENV`]. Default: none.
+    fn refined_grid(_config: &Self::Config, _backend: &'static str) -> Option<RefinedGrid> {
+        None
+    }
+
+    /// The coordinates of [`Self::refined_grid`] for shipped cache coordinates.
+    fn refined_coords(_config: &Self::Config, shipped: &Coords) -> Coords {
+        *shipped
+    }
+
     /// How `backend` answers an input past the profiled grid. Only called for
     /// such inputs. Default: [`OffGrid::Cache`], the cache's own extrapolation.
     fn off_grid(
@@ -233,8 +247,19 @@ pub trait KernelSpec: 'static {
     }
 }
 
+/// One backend's [`KernelSpec::refined_grid`].
+pub struct RefinedGrid {
+    pub grid: SweepGrid,
+    /// Names of the grid's axes, for lookup warnings.
+    pub axis_names: &'static [&'static str],
+    pub cache_kind: CacheKind,
+    /// The row of each cell, row-major; `None` for a cell that names no shape.
+    pub specs: Vec<Option<ArgsPayload>>,
+}
+
 /// Set to `1` to count, export and profile the rows of
-/// [`KernelSpec::optional_plane`] like any other missing row.
+/// [`KernelSpec::optional_plane`] and [`KernelSpec::refined_grid`] like any
+/// other missing row.
 pub const OPTIONAL_GRID_ENV: &str = "SERVINGSTUDIO_OPTIONAL_GRID";
 
 /// A backend's answer for an input past its profiled grid, picked per spec by
@@ -262,6 +287,10 @@ pub struct Kernel<S: KernelSpec> {
     pub config: S::Config,
     pub outlier_warnings: Vec<OutlierWarning>,
     backend_caches: Vec<BackendCache>,
+    /// Per backend, the axis names and cache kind of its
+    /// [`KernelSpec::refined_grid`] when its cache is fitted on it. Empty:
+    /// every cache is on the shipped grid.
+    refined: Vec<Option<(&'static [&'static str], CacheKind)>>,
     /// Role name the kernel was built under; read by lookup warnings only.
     name: String,
     /// Lookup-warning state, created on the first lookup that leaves measured
@@ -335,6 +364,7 @@ impl<S: KernelSpec> Kernel<S> {
                 config,
                 outlier_warnings: Vec::new(),
                 backend_caches: Vec::new(),
+                refined: Vec::new(),
                 name,
                 lookup: OnceLock::new(),
                 _spec: PhantomData,
@@ -390,6 +420,8 @@ impl<S: KernelSpec> Kernel<S> {
                 let mut specs = profiled(backend, false);
                 if std::env::var(OPTIONAL_GRID_ENV).is_ok_and(|v| v == "1") {
                     specs.extend(profiled(backend, true));
+                    let refined = S::refined_grid(&config, backend);
+                    specs.extend(refined.into_iter().flat_map(|r| r.specs).flatten());
                 }
                 let specs =
                     bridge.unique_dry_run_specs(S::profile_kind(), config.gpu_name(), specs);
@@ -403,6 +435,7 @@ impl<S: KernelSpec> Kernel<S> {
                 config,
                 outlier_warnings: Vec::new(),
                 backend_caches: Vec::new(),
+                refined: Vec::new(),
                 name,
                 lookup: OnceLock::new(),
                 _spec: PhantomData,
@@ -410,12 +443,45 @@ impl<S: KernelSpec> Kernel<S> {
         }
 
         let mut backend_caches = Vec::with_capacity(backends.len());
+        let mut refined_fits = Vec::with_capacity(backends.len());
         let mut outlier_warnings = Vec::new();
         for &backend in backends {
+            let refined = match S::refined_grid(&config, backend) {
+                Some(refined) => {
+                    let rows: Vec<ArgsPayload> = refined.specs.iter().flatten().cloned().collect();
+                    let missing = bridge
+                        .count_missing(rows, S::profile_kind(), backend, config.gpu_name())
+                        .map_err(|err| BuildError::from_perf_api(S::KIND, backend, err))?;
+                    if missing > 0 && plan.first_refined_warning(backend) {
+                        tracing::warn!(
+                            "[build]   kernel {name} ({}) backend={backend} gpu={}: {missing} rows \
+                             of the {} grid are not in profile.db; fitted on the {} grid",
+                            S::KIND,
+                            config.gpu_name(),
+                            refined.axis_names.join(" x "),
+                            S::cache_coord_field_names(&config).join(" x "),
+                        );
+                    }
+                    (missing == 0).then_some(refined)
+                }
+                None => None,
+            };
+            refined_fits.push(refined.as_ref().map(|r| (r.axis_names, r.cache_kind)));
+            let cache_kind = refined
+                .as_ref()
+                .map_or_else(|| S::cache_kind_for_config(&config, backend), |r| r.cache_kind);
             let mut specs = plan.specs::<S>(&config, backend).to_vec();
             let mut infeasible = plan.infeasible.clone();
             let mut sweep_grid = &plan.grid;
-            if let Some(optional) = &plan.optional {
+            if let Some(refined) = &refined {
+                infeasible = refined.specs.iter().map(Option::is_none).collect();
+                specs = refined
+                    .specs
+                    .iter()
+                    .map(|spec| spec.clone().unwrap_or_else(ArgsPayload::new))
+                    .collect();
+                sweep_grid = &refined.grid;
+            } else if let Some(optional) = &plan.optional {
                 let missing = bridge
                     .count_missing(
                         profiled(backend, true),
@@ -493,7 +559,7 @@ impl<S: KernelSpec> Kernel<S> {
             let (mut cache, warnings) = BackendCache::fit(
                 S::KIND,
                 backend,
-                S::cache_kind_for_config(&config, backend),
+                cache_kind,
                 sweep_grid,
                 &samples,
             )?;
@@ -502,7 +568,7 @@ impl<S: KernelSpec> Kernel<S> {
                 outlier_warnings.extend(cache.limit_reach(
                     S::KIND,
                     backend,
-                    S::cache_kind_for_config(&config, backend),
+                    cache_kind,
                     sweep_grid,
                     &runs,
                     &samples,
@@ -520,6 +586,7 @@ impl<S: KernelSpec> Kernel<S> {
             config,
             outlier_warnings,
             backend_caches,
+            refined: refined_fits,
             name,
             lookup: OnceLock::new(),
             _spec: PhantomData,
@@ -536,13 +603,30 @@ impl<S: KernelSpec> Kernel<S> {
     pub fn eval(&self, input: &S::Input) -> LeafMetrics {
         let coords = S::cache_coords(&self.config, input);
         let leaf =
-            self.best_of(|index, backend_cache| self.eval_backend(index, backend_cache, input, &coords));
+            self.best_of(|index, backend_cache| {
+                let coords = self.coords_of(index, &coords);
+                self.eval_backend(index, backend_cache, input, &coords)
+            });
         // Hot path: one compare. Only a lookup that left measured data takes
         // the cold warning path.
         if !leaf.coverage.is_empty() {
             self.note_lookup(input, &coords, &leaf);
         }
         leaf
+    }
+
+    /// Axis names and cache kind of backend `index`'s refined grid, if its
+    /// cache is fitted on one.
+    fn refined_fit(&self, index: usize) -> Option<(&'static [&'static str], CacheKind)> {
+        self.refined.get(index).copied().flatten()
+    }
+
+    /// Shipped cache coordinates in the coordinates backend `index` is fitted in.
+    fn coords_of(&self, index: usize, shipped: &Coords) -> Coords {
+        match self.refined_fit(index) {
+            None => *shipped,
+            Some(_) => S::refined_coords(&self.config, shipped),
+        }
     }
 
     /// Count a lookup that left measured data; warn the first time its key
@@ -566,7 +650,9 @@ impl<S: KernelSpec> Kernel<S> {
             );
             lookup_warn::site(key, || {
                 let bounds = first_cache.bounds().to_vec();
-                let names = S::cache_coord_field_names(&self.config);
+                let names = self
+                    .refined_fit(0)
+                    .map_or_else(|| S::cache_coord_field_names(&self.config), |fit| fit.0);
                 SiteInfo {
                     kernel: S::KIND,
                     profile_kind: S::profile_kind(),
@@ -588,8 +674,11 @@ impl<S: KernelSpec> Kernel<S> {
             usize::from(leaf.backend_index)
         };
         let cache = &self.backend_caches[index];
+        // The site counts in the first backend's coordinates, like its bounds.
+        let site_coords = self.coords_of(0, coords);
+        let coords = &self.coords_of(index, coords);
         let beyond_reach = !cache.reaches(coords);
-        site.note(coords, leaf.coverage, beyond_reach, || {
+        site.note(&site_coords, leaf.coverage, beyond_reach, || {
             let backend = self.config.backends()[index];
             let (policy, edge_ms) = if let Some((runnable, _)) =
                 cache.runnable(coords).filter(|_| beyond_reach)
@@ -612,7 +701,10 @@ impl<S: KernelSpec> Kernel<S> {
             } else {
                 let policy = match S::off_grid(&self.config, input, backend) {
                     OffGrid::Cache => {
-                        cache.off_grid_policy(S::cache_kind_for_config(&self.config, backend))
+                        cache.off_grid_policy(self.refined_fit(index).map_or_else(
+                            || S::cache_kind_for_config(&self.config, backend),
+                            |fit| fit.1,
+                        ))
                     }
                     OffGrid::Edge => "OffGrid::Edge, the nearest grid point".to_string(),
                     OffGrid::Bandwidth(_) => {
@@ -683,7 +775,8 @@ impl<S: KernelSpec> Kernel<S> {
             OffGrid::Launches(launches) => {
                 let mut total = LeafMetrics::ZERO;
                 for launch in &launches {
-                    let launch_coords = S::cache_coords(&self.config, launch);
+                    let launch_coords =
+                        self.coords_of(index, &S::cache_coords(&self.config, launch));
                     total.add(self.eval_backend(index, backend_cache, launch, &launch_coords).0);
                 }
                 total
@@ -692,7 +785,8 @@ impl<S: KernelSpec> Kernel<S> {
     }
 
     fn eval_cache_coords(&self, coords: &Coords) -> LeafMetrics {
-        self.best_of(|_, backend_cache| {
+        self.best_of(|index, backend_cache| {
+            let coords = &self.coords_of(index, coords);
             if backend_cache.reaches(coords) {
                 return (backend_cache.eval(coords), false);
             }
@@ -1175,6 +1269,8 @@ struct GridPlan {
     grid: SweepGrid,
     infeasible: Vec<bool>,
     optional: Option<OptionalPlane>,
+    /// Backends whose missing refined-grid rows were already reported.
+    refined_warned: Mutex<HashSet<&'static str>>,
     specs: Mutex<HashMap<&'static str, Arc<Vec<ArgsPayload>>>>,
 }
 
@@ -1244,6 +1340,7 @@ impl GridPlan {
             grid,
             infeasible,
             optional,
+            refined_warned: Mutex::default(),
             specs: Mutex::default(),
         });
         let mut plans = plans.lock().expect("grid plans");
@@ -1268,6 +1365,11 @@ impl GridPlan {
             .or_insert_with(|| Box::new(HashMap::<S::Config, Arc<Self>>::new()))
             .downcast_mut()
             .expect("grid plans are keyed by spec type")
+    }
+
+    /// Whether this is the config's first refined-grid report for `backend`.
+    fn first_refined_warning(&self, backend: &'static str) -> bool {
+        self.refined_warned.lock().expect("refined grid").insert(backend)
     }
 
     fn on_optional_plane(&self, cell: usize) -> bool {
@@ -1648,6 +1750,7 @@ mod tests {
             },
             outlier_warnings: Vec::new(),
             backend_caches,
+            refined: Vec::new(),
             name: "test.role".to_string(),
             lookup: std::sync::OnceLock::new(),
             _spec: PhantomData,
@@ -1670,6 +1773,19 @@ mod tests {
         let leaf = kernel_with_backends(&[f64::NAN, f64::NAN]).eval_cache_coords(&coords);
         assert!(leaf.coverage.contains(CoverageFlags::NO_COVERAGE));
         assert_eq!(leaf.m.time_ms, 0.0);
+    }
+
+    /// A backend fitted on its refined grid is read in that grid's coordinates,
+    /// one on the shipped grid in the shipped ones; both see the same input.
+    #[test]
+    fn each_backend_is_read_in_the_coordinates_it_is_fitted_in() {
+        let mut kernel = kernel_with_backends(&[2.0, 3.0]);
+        let coords = Coords::new([1.5, 1.5]);
+        assert_eq!(&*kernel.coords_of(0, &coords), &[1.5, 1.5]);
+        assert!(kernel.refined_fit(0).is_none());
+        kernel.refined = vec![Some((&["a", "b"], CacheKind::Cache1DLinear)), None];
+        assert_eq!(kernel.refined_fit(0).unwrap().0, ["a", "b"]);
+        assert!(kernel.refined_fit(1).is_none());
     }
 
     /// A lookup past the grid gets a warning site whose entry names the axis
@@ -1713,6 +1829,7 @@ mod tests {
             },
             outlier_warnings: Vec::new(),
             backend_caches,
+            refined: Vec::new(),
             name: "test.limited".to_string(),
             lookup: std::sync::OnceLock::new(),
             _spec: PhantomData,
