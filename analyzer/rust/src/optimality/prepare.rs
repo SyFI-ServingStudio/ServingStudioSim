@@ -358,6 +358,7 @@ pub(super) fn is_communication_kind(kind: &str) -> bool {
             | "all_gather"
             | "reduce_scatter"
             | "all_to_all"
+            | "fixed_collective"
             | "moe_alltoall"
             | "moe_ep_all_gather"
             | "moe_ep_quantized_all_gather"
@@ -524,6 +525,7 @@ mod tests {
     #[test]
     fn naive_dp_ep_gather_and_scatter_are_communication() {
         for kind in [
+            "fixed_collective",
             "moe_ep_all_gather",
             "moe_ep_quantized_all_gather",
             "moe_ep_reduce_scatter",

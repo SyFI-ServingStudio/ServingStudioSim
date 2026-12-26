@@ -135,6 +135,7 @@ _MEGA_MOE_SHARED_ARCHS = frozenset(
     {
         "minimax_m4_tp_attn_ep_moe_dspark",
         "minimax_m4_dp_attn_ep_moe_dspark",
+        "minimax_m4_owner_attn_ep_moe_dspark",
         "minimax_m4_pp",
     }
 )
@@ -231,6 +232,7 @@ _SPECULATIVE_ARCHS = frozenset(
         "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
         "minimax_m4_tp_attn_ep_moe_dspark",
         "minimax_m4_dp_attn_ep_moe_dspark",
+        "minimax_m4_owner_attn_ep_moe_dspark",
         "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative",
     }
 )
@@ -250,6 +252,7 @@ _DEFAULT_DRAFT_TOKENS = {
     "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark": 8,
     "minimax_m4_tp_attn_ep_moe_dspark": 7,
     "minimax_m4_dp_attn_ep_moe_dspark": 7,
+    "minimax_m4_owner_attn_ep_moe_dspark": 7,
     "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative": 3,
 }
 

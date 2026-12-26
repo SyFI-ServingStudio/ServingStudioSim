@@ -239,13 +239,13 @@ pub enum ResidualNormConfig {
     Mxfp8(RmsNormMxfp8KernelConfig),
 }
 
-enum ResidualNormOp {
+pub(crate) enum ResidualNormOp {
     Bf16(Op<ResidualRmsNormKernel>),
     Mxfp8(Op<RmsNormMxfp8Kernel>),
 }
 
 impl ResidualNormOp {
-    fn build(
+    pub(crate) fn build(
         name: String,
         cfg: &ResidualNormConfig,
         bridge: &PerfApiBridge,
@@ -262,7 +262,7 @@ impl ResidualNormOp {
         })
     }
 
-    fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+    pub(crate) fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
         match self {
             Self::Bf16(op) => op.compile(b),
             Self::Mxfp8(op) => op.compile(b),
@@ -270,7 +270,7 @@ impl ResidualNormOp {
     }
 
     /// Charges `rows` rows, or nothing when `zero`.
-    fn push(&self, rows: u32, zero: bool, ev: &mut Evaluator) {
+    pub(crate) fn push(&self, rows: u32, zero: bool, ev: &mut Evaluator) {
         match self {
             Self::Bf16(op) => push(op, ResidualRmsNormKernelInput { m: rows }, zero, ev),
             Self::Mxfp8(op) => push(op, RmsNormMxfp8KernelInput { num_tokens: rows }, zero, ev),
@@ -328,43 +328,7 @@ impl MinimaxM4AttnTpWorklet {
         let hd = cfg.head_dim;
         let proj_n = heads * hd + hd + cfg.index_heads * cfg.index_head_dim + cfg.index_head_dim;
         let o_k = heads * cfg.v_head_dim;
-        let attn = |rows_per_request: u32, backends: &Vec<&'static str>| {
-            SparseSharedKvMqaAttentionKernelConfig {
-                backends: backends.clone(),
-                gpu_name: gpu.clone(),
-                num_q_heads: heads.into(),
-                qk_dim: hd.into(),
-                rope_dim: cfg.rope_dim.into(),
-                v_dim: cfg.v_head_dim.into(),
-                block_size: cfg.select_block,
-                top_k_blocks: cfg.select_top_k,
-                rows_per_request,
-                q_dtype: DType::Fp8E4m3,
-                kv_dtype: DType::Fp8E4m3,
-            }
-        };
-        let glue = shared_kv_norm_rope_write_config(
-            &gpu,
-            cfg.glue_backends.clone(),
-            heads,
-            hd,
-            cfg.rope_dim,
-            cfg.select_block,
-        );
-        let prologue = match &cfg.fused_prologue_backends {
-            Some(backends) => AttentionPrologueConfig::Fused(pooled_index_prologue_config(
-                &glue,
-                backends.clone(),
-                PooledIndexKeys {
-                    head_dim: cfg.index_head_dim,
-                    rope_dim: cfg.index_rope_dim,
-                    pool_tokens: cfg.index_compress_ratio,
-                    block_tokens: cfg.select_block,
-                    page_tokens: OFFICIAL_INDEX_PAGE_TOKENS,
-                },
-            )),
-            None => AttentionPrologueConfig::Separate(glue),
-        };
+        let prologue = prologue_config(cfg, heads);
         MinimaxM4AttnTpWorkletResolved {
             heads_per_rank: heads,
             in_norm: if !has_tp
@@ -407,34 +371,18 @@ impl MinimaxM4AttnTpWorklet {
                 fabric: Fabric::Nvlink,
             }),
             // All 16 index heads on every rank; `indexer_split` picks the rows.
-            indexer: CompressedBlockIndexerOpConfig {
-                gpu_name: gpu.clone(),
-                num_heads: cfg.index_heads,
-                head_dim: cfg.index_head_dim,
-                rope_dim: cfg.index_rope_dim,
-                compress_ratio: cfg.index_compress_ratio,
-                select_block_size: cfg.select_block,
-                select_topk_blocks: cfg.select_top_k,
-                keys_written_in_prologue: prologue.writes_index_keys(),
-                decode_next_n: cfg.decode_q_len,
-                max_model_len: cfg.max_model_len,
-                max_tokens_per_rank: cfg.max_total_tokens,
-                kv_backends: cfg.indexer_kv_backends.clone(),
-                elementwise_backends: cfg.indexer_elementwise_backends.clone(),
-            },
+            indexer: indexer_config(cfg, prologue.writes_index_keys()),
             prologue,
             indexer_select_ag: (has_tp && cfg.indexer_split == IndexerSplit::Rows).then(|| {
-                FixedCollectiveKernelConfig {
-                    backends: vec!["nccl"],
-                    gpu_name: gpu.clone(),
-                    num_gpus: cfg.tp_size,
-                    operation: FixedCollectiveOp::AllGather,
-                    fabric: Fabric::Nvlink,
-                    extra_bytes_per_peer: Vec::new(),
-                }
+                nccl_collective(&gpu, cfg.tp_size, FixedCollectiveOp::AllGather)
             }),
-            attn_decode: attn(cfg.decode_q_len, &cfg.attn_decode_backends),
-            attn_prefill: attn(0, &cfg.attn_prefill_backends),
+            attn_decode: sparse_attention_config(
+                cfg,
+                heads,
+                cfg.decode_q_len,
+                &cfg.attn_decode_backends,
+            ),
+            attn_prefill: sparse_attention_config(cfg, heads, 0, &cfg.attn_prefill_backends),
             o_proj: gemm(cfg.hidden_size, o_k),
             rs: has_tp.then(|| MoeEpReduceScatterKernelConfig {
                 backends: cfg.sp_collective_backends.clone(),
@@ -700,6 +648,99 @@ impl MinimaxM4AttnTpWorklet {
     }
 }
 
+/// An equal-count NCCL byte collective over `ranks` NVLink peers
+/// (`fixed_collective`).
+pub(crate) fn nccl_collective(
+    gpu_name: &str,
+    ranks: u32,
+    operation: FixedCollectiveOp,
+) -> FixedCollectiveKernelConfig {
+    FixedCollectiveKernelConfig {
+        backends: vec!["nccl"],
+        gpu_name: gpu_name.to_string(),
+        num_gpus: ranks,
+        operation,
+        fabric: Fabric::Nvlink,
+        extra_bytes_per_peer: Vec::new(),
+    }
+}
+
+/// The attention prologue over `q_heads` query heads: the one-launch pooled
+/// index write (`fused_prologue_backends`) or the shared-K/V glue alone.
+pub(crate) fn prologue_config(
+    cfg: &MinimaxM4AttnTpWorkletConfig,
+    q_heads: u32,
+) -> AttentionPrologueConfig {
+    let glue = shared_kv_norm_rope_write_config(
+        &cfg.gpu_name,
+        cfg.glue_backends.clone(),
+        q_heads,
+        cfg.head_dim,
+        cfg.rope_dim,
+        cfg.select_block,
+    );
+    match &cfg.fused_prologue_backends {
+        Some(backends) => AttentionPrologueConfig::Fused(pooled_index_prologue_config(
+            &glue,
+            backends.clone(),
+            PooledIndexKeys {
+                head_dim: cfg.index_head_dim,
+                rope_dim: cfg.index_rope_dim,
+                pool_tokens: cfg.index_compress_ratio,
+                block_tokens: cfg.select_block,
+                page_tokens: OFFICIAL_INDEX_PAGE_TOKENS,
+            },
+        )),
+        None => AttentionPrologueConfig::Separate(glue),
+    }
+}
+
+/// The block indexer of one rank: all index heads, at most
+/// `max_total_tokens` rows.
+pub(crate) fn indexer_config(
+    cfg: &MinimaxM4AttnTpWorkletConfig,
+    keys_written_in_prologue: bool,
+) -> CompressedBlockIndexerOpConfig {
+    CompressedBlockIndexerOpConfig {
+        gpu_name: cfg.gpu_name.clone(),
+        num_heads: cfg.index_heads,
+        head_dim: cfg.index_head_dim,
+        rope_dim: cfg.index_rope_dim,
+        compress_ratio: cfg.index_compress_ratio,
+        select_block_size: cfg.select_block,
+        select_topk_blocks: cfg.select_top_k,
+        keys_written_in_prologue,
+        decode_next_n: cfg.decode_q_len,
+        max_model_len: cfg.max_model_len,
+        max_tokens_per_rank: cfg.max_total_tokens,
+        kv_backends: cfg.indexer_kv_backends.clone(),
+        elementwise_backends: cfg.indexer_elementwise_backends.clone(),
+    }
+}
+
+/// The MSA2 sparse attention launch over `q_heads` heads
+/// (`rows_per_request` 0: one prefill chunk per call).
+pub(crate) fn sparse_attention_config(
+    cfg: &MinimaxM4AttnTpWorkletConfig,
+    q_heads: u32,
+    rows_per_request: u32,
+    backends: &[&'static str],
+) -> SparseSharedKvMqaAttentionKernelConfig {
+    SparseSharedKvMqaAttentionKernelConfig {
+        backends: backends.to_vec(),
+        gpu_name: cfg.gpu_name.clone(),
+        num_q_heads: q_heads.into(),
+        qk_dim: cfg.head_dim.into(),
+        rope_dim: cfg.rope_dim.into(),
+        v_dim: cfg.v_head_dim.into(),
+        block_size: cfg.select_block,
+        top_k_blocks: cfg.select_top_k,
+        rows_per_request,
+        q_dtype: DType::Fp8E4m3,
+        kv_dtype: DType::Fp8E4m3,
+    }
+}
+
 /// One step's indexer rows under `indexer_split = rows`.
 #[derive(Clone, Debug)]
 struct IndexerRowSplit {
@@ -756,7 +797,7 @@ fn split_indexer_rows(
 /// The indexer's view of one rank's step: each prefill chunk as `(rows,
 /// context)`; each decode request's `q_len` rows with the KV resident before
 /// each row (`kv_len` is the context the request's last row sees).
-fn sparse_indexer_input(
+pub(crate) fn sparse_indexer_input(
     q_len: u32,
     decode_kv_lens: &[u32],
     prefill_chunks: &[(u32, u32)],
@@ -780,7 +821,7 @@ fn sparse_indexer_input(
 /// decode request at their mean context (the kernel takes one context), and
 /// one launch per prefill chunk summed into the prefill leaf (its slot input
 /// records the chunks' total rows at the longest context).
-fn eval_sparse_attention(
+pub(crate) fn eval_sparse_attention(
     attn_decode: &Op<SparseSharedKvMqaAttentionKernel>,
     attn_prefill: &Op<SparseSharedKvMqaAttentionKernel>,
     q_len: u32,
@@ -802,6 +843,16 @@ fn eval_sparse_attention(
         }
     };
     push(attn_decode, decode, n == 0, ev);
+    eval_sparse_prefill(attn_prefill, prefill_chunks, ev);
+}
+
+/// The prefill leaf: one launch per chunk, summed (its slot input records the
+/// chunks' total rows at the longest context).
+pub(crate) fn eval_sparse_prefill(
+    attn_prefill: &Op<SparseSharedKvMqaAttentionKernel>,
+    prefill_chunks: &[(u32, u32)],
+    ev: &mut Evaluator,
+) {
     let mut acc = LeafMetrics::ZERO;
     let (mut rows, mut ctx) = (0u32, 0u32);
     for &(prefix, append) in prefill_chunks {
@@ -823,7 +874,7 @@ fn eval_sparse_attention(
     ev.push(acc, || summary.into());
 }
 
-fn push<K>(op: &Op<K>, input: K::Input, zero: bool, ev: &mut Evaluator)
+pub(crate) fn push<K>(op: &Op<K>, input: K::Input, zero: bool, ev: &mut Evaluator)
 where
     K: Probe,
     K::Input: Clone + Into<SlotInput>,

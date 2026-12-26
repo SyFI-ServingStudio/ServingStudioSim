@@ -94,10 +94,10 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
     }
 
     fn num_attn_dp_groups(&self) -> u16 {
-        self.0.parallel.dp_size
+        self.0.parallel.attn_dp_groups()
     }
 
     fn num_attn_shards(&self) -> u16 {
-        self.0.parallel.tp_size
+        self.0.parallel.attn_shards()
     }
 }

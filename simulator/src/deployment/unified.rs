@@ -708,6 +708,9 @@ impl Deployment for UnifiedDeployment {
             }
             | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
                 draft_tokens: 0, ..
+            }
+            | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
+                draft_tokens: 0, ..
             }) => {
                 ensure_chunked_prefill_worker("MiniMax-M4 target", &g.worker)?;
                 let model = Arc::new(arch_build::minimax_m4_target(
@@ -736,7 +739,8 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4OfficialDcp8 { draft_tokens, .. }
-            | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => {
+            | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. }
+            | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
                 build_speculative_model(
                     &g.arch,
@@ -1309,7 +1313,8 @@ pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
         | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Some(*draft_tokens),
         // At draft_tokens 0 the M4 archs run the target alone on the chunked worker.
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. } => {
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
             (*draft_tokens > 0).then_some(*draft_tokens)
         }
         _ => None,
@@ -1376,7 +1381,8 @@ pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
             }
         }
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
-        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark { .. } => {
             let model = Arc::new(arch_build::minimax_m4_ep_moe_dspark(
                 arch, gpu_name, model_name, bridge,
             )?);
