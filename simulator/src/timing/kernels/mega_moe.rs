@@ -56,6 +56,20 @@
 //! `max_tokens_per_rank` (the symmetric buffer's capacity, a kernel template
 //! argument) only bounds the token axis; it is not a profiler key because an
 //! A/B at fixed token count showed no timing effect.
+//!
+//! A group wider than one profiling node (`profiled_ep_size < ep_size`, e.g.
+//! EP64) is measured on a rig of `profiled_ep_size` ranks ([`rig_cell`]). The
+//! cache axes stay the true group's `(n_max, s, u)`; each cell's true per-rank
+//! split and its true-width slot histogram are reduced to the rig: rig rank 0
+//! sends the busiest rank's `n_max` tokens and receives the busiest receiving
+//! rank's slot rows exactly; the other rig ranks send the true group's token
+//! total scaled to the rig's width (so a rig receiver gets the true group's
+//! mean rows) and receive representative true ranks' rows. The key then
+//! describes the rig (`ep_size` the rig width, `num_experts` the rig's slots).
+//! That a rig prices the wide group's launch is a model assumption, not
+//! validated: an 8-GPU node cannot run the 64-rank kernel. Below a skew of
+//! `1/9` (EP64 on an 8-rank rig) rank 0's own tokens already exceed the
+//! scaled total, so the rig's receivers get more rows than the true ones.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
@@ -94,6 +108,9 @@ pub struct MegaMoeKernelConfig {
     /// Largest per-rank token count the deployment runs (the symmetric
     /// buffer's capacity). Bounds the token axis only.
     pub max_tokens_per_rank: u32,
+    /// GPUs the profiler runs the group on: `ep_size`, or a rig of the
+    /// profiling node's width ([`profiled_ep_size`]) for a wider group.
+    pub profiled_ep_size: u32,
     /// Where the routed rows come from (over the logical experts).
     pub expert_demand: ExpertDemand,
     /// How the logical experts sit on the `num_experts` physical slots.
@@ -285,6 +302,170 @@ fn group_total(ep_size: u32, num_tokens: u32, fill: f64) -> u32 {
     num_tokens + others as u32
 }
 
+/// GPUs on one profiling node: the widest EP group the profiler runs as
+/// itself. A wider group is measured on a rig this wide.
+pub const PROFILER_NODE_GPUS: u32 = 8;
+
+/// The width the profiler measures an `ep_size` group on.
+pub fn profiled_ep_size(ep_size: u32) -> u32 {
+    ep_size.min(PROFILER_NODE_GPUS)
+}
+
+/// Largest-remainder rounding of `heights` to integers summing to `total`
+/// (ties to the lower index). All-zero heights share `total` evenly.
+fn apportion(heights: &[u64], total: u64) -> Vec<u64> {
+    let even = heights.iter().all(|&h| h == 0);
+    let weight = |h: u64| if even { 1.0 } else { h as f64 };
+    let sum: f64 = heights.iter().map(|&h| weight(h)).sum();
+    let exact: Vec<f64> = heights
+        .iter()
+        .map(|&h| weight(h) * total as f64 / sum)
+        .collect();
+    let mut out: Vec<u64> = exact.iter().map(|x| x.floor() as u64).collect();
+    let mut order: Vec<usize> = (0..heights.len()).collect();
+    order.sort_by(|&a, &b| {
+        (exact[b] - exact[b].floor())
+            .total_cmp(&(exact[a] - exact[a].floor()))
+            .then(a.cmp(&b))
+    });
+    let short = total - out.iter().sum::<u64>();
+    for &i in order.iter().take(short as usize) {
+        out[i] += 1;
+    }
+    out
+}
+
+/// Evenly spaced quantile picks (`(2j + 1) / 2n`) of `count` items out of
+/// `len` sorted ones.
+fn quantile_picks(len: usize, count: usize) -> impl Iterator<Item = usize> {
+    (0..count).map(move |j| ((2 * j + 1) * len) / (2 * count))
+}
+
+/// One profiled rig cell standing for a wider group's cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RigCell {
+    /// Tokens each rig rank routes, rank 0 the most.
+    pub routed: Vec<u32>,
+    /// Rows each rig slot receives, rank-major.
+    pub per_slot_rows: Vec<u32>,
+}
+
+/// The rig for one cell of a group wider than the rig: the true per-rank
+/// routed tokens `group` (rank 0 the busiest, `group.len()` ranks) and the
+/// true-width slot histogram `slots` drawn at their total.
+///
+/// Tokens: rig rank 0 routes `group[0]`; the other rig ranks route the rest
+/// of `sum(group) * rig / ep` (the true group's total scaled to the rig, so a
+/// rig receiver gets a true receiver's mean rows), shaped like the true
+/// peers at evenly spaced quantiles with the least-loaded peer last, each at
+/// most `group[0]`. When rank 0 alone exceeds the scaled total (a skew below
+/// `(ep / rig - 1) / (ep - 1)`, 1/9 for EP64 on 8) the peers route nothing.
+///
+/// Rows: rig rank 0 receives the true busiest receiving rank's slot rows
+/// exactly. The other rig ranks receive the rest of `top_k` rows per rig
+/// token, shaped like true ranks at evenly spaced quantiles of their rows and
+/// kept at or below rank 0's rows when the rest allows it. A slot holds at
+/// most one row per rig token; when the busiest rank's rows need more rig
+/// tokens than that, every rig rank's tokens grow by the same factor.
+pub fn rig_cell(group: &[u32], slots: &[u32], rig: usize, top_k: u32) -> RigCell {
+    let ep = group.len();
+    assert!(rig >= 2 && rig < ep, "a rig is narrower than its group");
+    let local = slots.len() / ep;
+    assert!(local >= top_k as usize, "a rank holds at least top_k slots");
+    let n_max = group[0];
+    let total: u64 = group.iter().map(|&t| u64::from(t)).sum();
+    let mut routed = vec![n_max];
+    let scaled = (total * rig as u64).div_ceil(ep as u64);
+    let peers_total = scaled.saturating_sub(u64::from(n_max));
+    let mut peers: Vec<u64> = group[1..].iter().map(|&t| u64::from(t)).collect();
+    peers.sort_unstable_by(|a, b| b.cmp(a));
+    let mut shape: Vec<u64> = quantile_picks(peers.len() - 1, rig - 2)
+        .map(|i| peers[i])
+        .collect();
+    shape.push(*peers.last().expect("a peer"));
+    let mut peer_tokens = apportion(&shape, peers_total);
+    // A peer above rank 0 would be the busiest sender instead.
+    let cap = u64::from(n_max);
+    if cap * peer_tokens.len() as u64 >= peers_total {
+        cap_and_spill(&mut peer_tokens, cap);
+    }
+    routed.extend(peer_tokens.iter().map(|&t| t as u32));
+
+    let ranks: Vec<&[u32]> = slots.chunks(local).collect();
+    let sums: Vec<u64> = ranks
+        .iter()
+        .map(|r| r.iter().map(|&x| u64::from(x)).sum())
+        .collect();
+    let busiest = (0..ep)
+        .max_by(|&a, &b| sums[a].cmp(&sums[b]).then(b.cmp(&a)))
+        .expect("non-empty group");
+    let busy = ranks[busiest];
+    let busy_sum = sums[busiest];
+    let max_slot = u64::from(*busy.iter().max().expect("local slots"));
+    let rig_total: u64 = routed.iter().map(|&t| u64::from(t)).sum();
+    let need = (max_slot as f64 / rig_total as f64)
+        .max(busy_sum as f64 / (u64::from(top_k) * rig_total) as f64);
+    if need > 1.0 {
+        for tokens in &mut routed {
+            *tokens = (f64::from(*tokens) * need).ceil() as u32;
+        }
+        // The equal split grows to exactly the bound it needs.
+        if routed.iter().all(|&t| t == routed[0]) {
+            let bound = max_slot
+                .div_ceil(rig as u64)
+                .max(busy_sum.div_ceil(u64::from(top_k) * rig as u64))
+                .max(u64::from(n_max));
+            routed.iter_mut().for_each(|t| *t = bound as u32);
+        }
+    }
+    let rig_total: u64 = routed.iter().map(|&t| u64::from(t)).sum();
+    let slot_cap = rig_total;
+
+    let mut others: Vec<usize> = (0..ep).filter(|&r| r != busiest).collect();
+    others.sort_by_key(|&r| sums[r]);
+    let picked: Vec<usize> = quantile_picks(others.len(), rig - 1)
+        .map(|j| others[j])
+        .collect();
+    let mut rows = apportion(
+        &picked.iter().map(|&r| sums[r]).collect::<Vec<_>>(),
+        u64::from(top_k) * rig_total - busy_sum,
+    );
+    // A rig rank above the busiest would make it the critical receiver
+    // instead; kept when the rest fits under it.
+    if busy_sum * rows.len() as u64 >= rows.iter().sum::<u64>() {
+        loop {
+            let Some(i) = (0..rows.len()).find(|&i| rows[i] > busy_sum) else { break };
+            let j = (0..rows.len()).min_by_key(|&j| rows[j]).expect("rig ranks");
+            rows[i] -= 1;
+            rows[j] += 1;
+        }
+    }
+    let mut per_slot_rows: Vec<u32> = busy.to_vec();
+    for (&rank, &total) in picked.iter().zip(&rows) {
+        let shape: Vec<u64> = ranks[rank].iter().map(|&x| u64::from(x)).collect();
+        let mut reduced = apportion(&shape, total);
+        cap_and_spill(&mut reduced, slot_cap);
+        per_slot_rows.extend(reduced.into_iter().map(|x| x as u32));
+    }
+    RigCell { routed, per_slot_rows }
+}
+
+/// Clip every entry to `cap` and share the clipped excess evenly over the
+/// entries still below it (the caller guarantees it fits).
+fn cap_and_spill(values: &mut [u64], cap: u64) {
+    loop {
+        let excess: u64 = values.iter().map(|&x| x.saturating_sub(cap)).sum();
+        if excess == 0 {
+            return;
+        }
+        values.iter_mut().for_each(|x| *x = (*x).min(cap));
+        let room: Vec<usize> = (0..values.len()).filter(|&e| values[e] < cap).collect();
+        for (&e, add) in room.iter().zip(apportion(&vec![0; room.len()], excess)) {
+            values[e] += add;
+        }
+    }
+}
+
 pub struct MegaMoeSpec;
 
 /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
@@ -396,6 +577,19 @@ impl KernelSpec for MegaMoeSpec {
             config.max_tokens_per_rank >= 1,
             "max_tokens_per_rank must be positive"
         );
+        anyhow::ensure!(
+            config.profiled_ep_size == config.ep_size
+                || (2..config.ep_size).contains(&config.profiled_ep_size),
+            "profiled_ep_size {} must equal ep_size {} or be a rig of 2..ep_size ranks",
+            config.profiled_ep_size,
+            config.ep_size
+        );
+        anyhow::ensure!(
+            config.profiled_ep_size == config.ep_size
+                || config.num_experts / config.ep_size >= config.top_k,
+            "a rig needs at least top_k = {} slots per rank",
+            config.top_k
+        );
         let slots = config
             .placement
             .num_slots(config.expert_demand.num_experts());
@@ -462,17 +656,35 @@ impl KernelSpec for MegaMoeSpec {
                     .expect("one histogram per cell")
             })
             .collect();
+        let rig = config.profiled_ep_size;
+        let rig_slots = config.num_experts / ep * rig;
         cells
             .into_iter()
             .zip(slots)
             .map(|((num_tokens, split, _), rows)| {
+                // A wider group: its cell measured on the rig (`rig_cell`).
+                let (num_tokens, split, rows) = if rig == ep {
+                    (num_tokens, split, rows)
+                } else {
+                    let group = split
+                        .routed
+                        .clone()
+                        .unwrap_or_else(|| vec![num_tokens; ep as usize]);
+                    let cell = rig_cell(&group, &rows, rig as usize, config.top_k);
+                    let unequal = cell.routed.iter().any(|&t| t != cell.routed[0]);
+                    let split = CellSplit {
+                        routed: unequal.then(|| cell.routed.clone()),
+                        padded: split.padded && unequal,
+                    };
+                    (cell.routed[0], split, cell.per_slot_rows)
+                };
                 let payload = ArgsPayload::new()
                     .with("backend", backend)
-                    .with("ep_size", ep)
+                    .with("ep_size", rig)
                     .with("num_tokens", num_tokens)
                     .with("hidden_size", config.hidden_size.get())
                     .with("intermediate_size", config.intermediate_size.get())
-                    .with("num_experts", config.num_experts)
+                    .with("num_experts", rig_slots)
                     .with("num_shared_experts", config.num_shared_experts)
                     .with("top_k", config.top_k)
                     .with("activation_dtype", config.activation_dtype.as_str())
@@ -514,6 +726,7 @@ mod tests {
             weight_dtype: DType::Mxfp4E2m1,
             shared_dtype: DType::Mxfp8E4m3,
             max_tokens_per_rank,
+            profiled_ep_size: 4,
             expert_demand: ExpertDemand::popularity(
                 &crate::timing::routing::RoutingDistribution::uniform(384),
                 2,
@@ -722,6 +935,7 @@ mod tests {
         for ep in [4, 8] {
             let mut config = dsv41_flash_ep4(8192);
             config.ep_size = ep;
+            config.profiled_ep_size = ep;
             let grid = SweepGrid::new(vec![
                 Axis::chain([
                     mega_token_points(8192),
@@ -741,11 +955,144 @@ mod tests {
     fn single_rank_groups_profile_only_the_equal_split() {
         let mut config = dsv41_flash_ep4(4096);
         config.ep_size = 1;
+        config.profiled_ep_size = 1;
         config.num_experts = 416;
         let grid = MegaMoeSpec::sweep_grid(&config);
         let mask = MegaMoeSpec::infeasible_mask(&config, &grid);
         let feasible = mask.iter().filter(|&&m| !m).count();
         assert_eq!(feasible, grid.axes()[0].len());
+    }
+
+    fn m4_ep64_r64(max_tokens_per_rank: u32) -> MegaMoeKernelConfig {
+        let mut config = dsv41_flash_ep4(max_tokens_per_rank);
+        config.ep_size = 64;
+        config.profiled_ep_size = profiled_ep_size(64);
+        config.hidden_size = 7168.into();
+        config.intermediate_size = 5120.into();
+        config.top_k = 4;
+        config.num_experts = 448;
+        config.activation_dtype = DType::Nvfp4E2m1;
+        config.weight_dtype = DType::Nvfp4E2m1;
+        let mut hot = vec![1.0f32; 384];
+        hot[..16].iter_mut().for_each(|ratio| *ratio = 20.0);
+        config.expert_demand = ExpertDemand::popularity(
+            &crate::timing::routing::RoutingDistribution::from_profile(&hot),
+            1,
+        );
+        config.placement = SlotPlacement::Eplb { num_redundant: 64 };
+        config
+    }
+
+    fn rows_of(payload: &ArgsPayload) -> Vec<u64> {
+        payload.fields()["per_slot_rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect()
+    }
+
+    /// A group wider than the profiling node is keyed as an 8-rank rig with
+    /// (E + R) / ep slots per rank: the true busiest receiver's slot rows
+    /// lead unchanged, the rig's rows match its tokens, and no rig rank or
+    /// slot exceeds what the rig can send. The equal split keeps one key.
+    #[test]
+    fn wide_group_equal_split_is_keyed_as_a_rig_holding_the_busiest_rank() {
+        let config = m4_ep64_r64(8192);
+        MegaMoeSpec::validate_config(&config).unwrap();
+        let tokens = [1u32, 64, 4096];
+        let payloads = MegaMoeSpec::enumerate(
+            &config,
+            &SweepGrid::new(vec![Axis::values(tokens), vec![1.0], vec![1.0]]),
+            "deepgemm_sm100_upstream_nvfp4_gs",
+        );
+        let groups = config
+            .expert_demand
+            .per_slot_batches(4, &tokens.map(|t| t * 64), config.placement, 64)
+            .unwrap();
+        for ((payload, group), &t) in payloads.iter().zip(&groups).zip(&tokens) {
+            let fields = payload.fields();
+            assert_eq!(fields["ep_size"], Value::from(8_u32));
+            assert_eq!(fields["num_experts"], Value::from(56_u32));
+            assert!(!fields.contains_key("per_rank_tokens"));
+            let rig_tokens = fields["num_tokens"].as_u64().unwrap();
+            assert!(rig_tokens >= u64::from(t));
+            let rows = rows_of(payload);
+            assert_eq!(rows.len(), 56);
+            assert_eq!(rows.iter().sum::<u64>(), 4 * 8 * rig_tokens);
+            let busiest = group
+                .chunks(7)
+                .max_by_key(|r| r.iter().map(|&x| u64::from(x)).sum::<u64>())
+                .unwrap();
+            let lead: Vec<u64> = busiest.iter().map(|&x| u64::from(x)).collect();
+            assert_eq!(rows[..7], lead[..]);
+            let lead_sum: u64 = lead.iter().sum();
+            assert!(rows.chunks(7).all(|r| r.iter().sum::<u64>() <= lead_sum));
+            assert!(rows.iter().all(|&x| x <= 8 * rig_tokens));
+        }
+    }
+
+    /// A skewed EP64 cell keeps the true busiest sender's tokens on rig rank
+    /// 0, scales the group's total to the rig's width (a rig receiver gets a
+    /// true receiver's mean rows), keeps the least-loaded peer last, and
+    /// routes `top_k` rows per rig token.
+    #[test]
+    fn wide_group_skewed_cell_scales_the_group_total_to_the_rig() {
+        let config = m4_ep64_r64(8192);
+        let payloads = MegaMoeSpec::enumerate(
+            &config,
+            &SweepGrid::new(vec![Axis::values([2048]), vec![0.0, 0.5], vec![0.5, 1.0, 2.0]]),
+            "deepgemm_sm100_upstream_nvfp4_gs",
+        );
+        let ranks = |p: &ArgsPayload| -> Vec<u64> {
+            serde_json::from_value(p.fields()["per_rank_tokens"].clone()).unwrap()
+        };
+        // fill 0 (light 1): one busy rank; the rig's peers route nothing.
+        let busy = &payloads[1];
+        assert_eq!(ranks(busy), [2048, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(rows_of(busy).iter().sum::<u64>(), 4 * 2048);
+        // fill 0.5, light 1: group 2048 + 63 * 1024; rig total = group * 8 / 64.
+        let spread = &payloads[4];
+        let rig = ranks(spread);
+        assert_eq!(rig[0], 2048);
+        assert_eq!(rig.iter().sum::<u64>(), (2048 + 63 * 1024_u64).div_ceil(8));
+        assert!(rig[1..].iter().all(|&t| t <= 2048));
+        assert_eq!(rows_of(spread).iter().sum::<u64>(), 4 * rig.iter().sum::<u64>());
+        // fill 0.5, light 0.5: the light peer is the rig's last rank.
+        let light = ranks(&payloads[3]);
+        assert!(light[7] < light[1], "{light:?}");
+        // fill 0.5, padded: every rank enters rank 0's rows.
+        assert_eq!(payloads[5].fields()["token_layout"], Value::from("padded"));
+        assert_eq!(payloads[5].fields()["num_tokens"], Value::from(rig[0]));
+    }
+
+    /// An EP64 query reads the true group's cell axes, not the rig's.
+    #[test]
+    fn wide_group_queries_project_with_the_true_group_size() {
+        let config = m4_ep64_r64(8192);
+        let mut ranks = vec![512_u32; 64];
+        ranks[0] = 2048;
+        let coords = MegaMoeSpec::cache_coords(&config, &MegaMoeKernelInput::from_ranks(ranks));
+        assert_eq!(coords.to_vec(), [2048.0, 0.25, 1.0]);
+    }
+
+    #[test]
+    fn apportion_keeps_the_total_and_shares_zero_heights_evenly() {
+        assert_eq!(apportion(&[1, 1, 1], 4), vec![2, 1, 1]);
+        assert_eq!(apportion(&[0, 0], 3), vec![2, 1]);
+        assert_eq!(apportion(&[3, 1], 8), vec![6, 2]);
+    }
+
+    #[test]
+    fn config_rejects_a_rig_not_narrower_than_the_group() {
+        let mut config = m4_ep64_r64(8192);
+        MegaMoeSpec::validate_config(&config).unwrap();
+        config.profiled_ep_size = 64;
+        MegaMoeSpec::validate_config(&config).unwrap();
+        config.profiled_ep_size = 128;
+        assert!(MegaMoeSpec::validate_config(&config).is_err());
+        config.profiled_ep_size = 1;
+        assert!(MegaMoeSpec::validate_config(&config).is_err());
     }
 
     #[test]
