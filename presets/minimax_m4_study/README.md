@@ -261,3 +261,27 @@ Colocated runs of the overview comparison: EP64 + EPLB and the 8-GPU layouts, re
   groups, and decode on a pipeline (`minimax_m4_pp` is prefill only).
 
 The report's B200 columns use the same deployments with B200 kernels; this branch has no presets for them.
+
+## `pd/`
+
+Prefill/decode disaggregation: one PP2 x DP4 prefill (KV 33.8 GB/GPU, mbt 8192, 600 GB DRAM + 2 TB SSD per GPU) hands
+each round to one DSpark k=7 decode. 12 presets for checking the pairings, not load studies: one replica a side, C 16.
+They are not converted from the study's runs and are not among the 262 above. No result has been published from them.
+
+| Decode | File | Settings |
+|---|---|---|
+| owner attention g8 | `v31w300_pp2dp4_owner_g8_{fixed,late}{,_wb}.yaml` | KV 52.4 GB/GPU, mbt 2048 |
+| DP8 attention, EP8 | `v31w300_pp2dp4_dp8_{fixed,late}{,_wb}.yaml` | KV 16.3 GB/GPU, mbt 2048 |
+| DP64 attention, EP64, 64 redundant experts | `v31w300_pp2dp4_ep64_{fixed,late}{,_wb}.yaml` | KV 178.8 GB/GPU, mbt 8192 |
+
+`fixed` keeps a session on its prefill rank, `late` binds it late with the even rank split; `_wb` writes each finished
+round back into the prefill's DRAM tier (`writeback_target: sticky-prefill`).
+
+What these runs leave out or approximate:
+
+- The DSpark draft window is state the decode builds itself; the prefill does not send it. Not priced: moving it (2,048
+  tokens x 5,120 B, about 10.5 MB a request), the draft context commit on the decode for up to 2,048 rows, and getting
+  the target layers' features that commit needs, which the prefill does not send either.
+- Late binding moves a session's retained context between a stage's ranks at no cost, HBM copies included.
+- Cross-node KV links use the NVIDIA H200 infiniband rows as a proxy (`inter_profile_gpu`): B300 has no measured
+  `p2p_inter` rows.
