@@ -10,7 +10,10 @@
 //! while other requests go ahead; one that does not fit stops admission. Once
 //! the read lands the request is offered before every queue of its partition,
 //! in landing order, and its context goes back into HBM just before admission
-//! resolves its prefix; one evicted again before admission is read again. A
+//! resolves its prefix; one evicted again before admission is read again, or,
+//! when that read does not fit, goes back to its queue so the landed reads
+//! behind it (which may hold the KV it needs) can go. An overdue-only pass
+//! that stops at its head goes on with the landed reads. A
 //! `ReadWait` bound passes over or stops at a request whose tier would begin
 //! its read too late (`read_wait.rs`).
 //!
@@ -109,7 +112,8 @@ impl FreshReads {
     /// The next fresh candidate of `partition`: a landed read, then what
     /// `queues` offers of the overdue requests and the pending order, whose
     /// head is re-ranked by what HBM or a tier now holds. Landed reads come
-    /// only with the pending order.
+    /// only with the pending order, or once an overdue-only pass is
+    /// `unblocking` ([`Self::unblock_with_landed`]).
     pub(super) fn peek<P: PendingOrderPolicy, K: TieredPrefixKv>(
         &self,
         partition: PartitionId,
@@ -117,8 +121,9 @@ impl FreshReads {
         policy_context: &mut P::Context,
         kv_store: &K,
         queues: QueueAccess,
+        unblocking: bool,
     ) -> Option<(FreshSource, AdmissionCandidate)> {
-        if queues.takes_pending() {
+        if queues.takes_pending() || unblocking {
             if let Some(landed) = self.landed[usize::from(partition)].front() {
                 return Some((FreshSource::Landed, landed.candidate));
             }
@@ -132,6 +137,25 @@ impl FreshReads {
                 )
             })
             .map(|(candidate, queued)| (FreshSource::Queued(queued), candidate))
+    }
+
+    /// Whether a pass with `queues` that stopped at its head goes on with
+    /// `partition`'s landed reads, setting `unblocking` for the rest of the
+    /// pass. Only an overdue-only pass does, once: its head cannot start its
+    /// read because landed reads hold the KV it needs, and landed reads come
+    /// only with the pending order, so without this the rank would never
+    /// admit again.
+    pub(super) fn unblock_with_landed(
+        &self,
+        partition: PartitionId,
+        queues: QueueAccess,
+        unblocking: &mut bool,
+    ) -> bool {
+        if queues.takes_pending() || *unblocking || self.landed[usize::from(partition)].is_empty() {
+            return false;
+        }
+        *unblocking = true;
+        true
     }
 
     /// Take the candidate [`Self::peek`] returned out of its source.
@@ -318,6 +342,15 @@ impl FreshReads {
         // The whole request must fit before its read starts (vLLM's waiting
         // loop stops at an async load that cannot allocate).
         if !kv_store.fits(partition, &read.hold) {
+            if source == FreshSource::Landed {
+                // A landed read whose context HBM evicted again and whose
+                // re-read does not fit: back to its queue
+                // (`return_passed_over`), so the landed reads behind it, which
+                // may hold the KV it needs, can go.
+                self.take(partition, policy, policy_context, source, candidate);
+                passed_over.push((source, candidate));
+                return AtHead::Moved;
+            }
             return AtHead::Stop;
         }
         kv_store.start_tier_read(
@@ -405,5 +438,184 @@ mod tests {
             assert_eq!(head, Some(RequestId(if bound { 0 } else { 1 })));
             assert_eq!(deadline.head_is_overdue(), bound);
         }
+    }
+
+    fn candidate(id: u32, fresh: u32, session_input: SessionInput) -> AdmissionCandidate {
+        AdmissionCandidate {
+            request_id: RequestId(id),
+            enqueue_sequence: u64::from(id),
+            fresh_prompt_tokens: fresh,
+            remaining_output_tokens: 1,
+            session_input,
+            conversation_start_time: Time::ZERO,
+            resident_prefix_tokens: 0,
+            retracted: false,
+        }
+    }
+
+    fn session(session_id: u32, declared_prefix_tokens: u32) -> SessionInput {
+        SessionInput::Session {
+            session_id,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens,
+        }
+    }
+
+    /// An overdue-only pass whose head stops while landed reads wait goes on
+    /// with the landed reads (once); otherwise landed reads come only with
+    /// the pending order.
+    #[test]
+    fn an_overdue_only_pass_stopped_at_its_head_goes_on_with_the_landed_reads() {
+        use crate::worker::kv::{KvAccounting, KvCacheStore};
+        let kv_store =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(100_000), None);
+        let mut deadline = Deadline::new(ShortestJobFirst::by(JobSize::PrefillTokens))
+            .with_bound(Time::from_ms(60_000.0));
+        deadline.push_front_overdue(candidate(0, 1_000, SessionInput::Standalone), false);
+        let mut reads = FreshReads::new(1);
+        reads.landed[0].push_back(Landed {
+            candidate: candidate(1, 1_000, SessionInput::Standalone),
+            restored: false,
+        });
+        let mut peek = |reads: &FreshReads, queues, unblocking| {
+            reads
+                .peek(0, &mut deadline, &mut (), &kv_store, queues, unblocking)
+                .map(|(source, candidate)| (source, candidate.request_id))
+        };
+        assert!(matches!(
+            peek(&reads, QueueAccess::Overdue, false),
+            Some((FreshSource::Queued(_), RequestId(0)))
+        ));
+        assert_eq!(
+            peek(&reads, QueueAccess::All, false),
+            Some((FreshSource::Landed, RequestId(1)))
+        );
+        let mut unblocking = false;
+        assert!(!reads.unblock_with_landed(0, QueueAccess::All, &mut unblocking));
+        assert!(reads.unblock_with_landed(0, QueueAccess::Overdue, &mut unblocking));
+        assert!(!reads.unblock_with_landed(0, QueueAccess::Overdue, &mut unblocking));
+        assert_eq!(
+            peek(&reads, QueueAccess::Overdue, unblocking),
+            Some((FreshSource::Landed, RequestId(1)))
+        );
+    }
+
+    /// A landed read whose context HBM evicted again, and whose re-read does
+    /// not fit because the landed read behind it holds the KV, goes back to
+    /// its queue instead of stopping admission, so the one behind it can go.
+    #[test]
+    fn a_landed_re_read_that_does_not_fit_lets_the_landed_reads_behind_it_go() {
+        use crate::worker::kv::{
+            KvAccounting, KvCacheStore, PrefixCacheConfig, PrefixCachePolicy, PrefixKv, TierBytes,
+            TierSpec, TierStateOptions, TierWrites,
+        };
+        let accounting = KvAccounting::tokens_for_test(9_100);
+        // HBM retains nothing, so every context lives in DRAM only.
+        let retention = PrefixCacheConfig::Opportunistic {
+            policy: PrefixCachePolicy::Lru,
+            max_retained_bytes: Some(0),
+        }
+        .resolve_units(&accounting, 1);
+        let mut kv_store = KvCacheStore::new(1, accounting, retention, None, None)
+            .with_prefix_tiers(
+                &[TierSpec {
+                    name: "dram",
+                    capacity_gb: 1.0,
+                    read_gb_per_s: 1.0,
+                    writes: TierWrites::EveryContext,
+                }],
+                TierBytes {
+                    per_token: 1_000,
+                    state: 0,
+                },
+                TierStateOptions::default(),
+            );
+        // Sessions 1 (3,000 tokens) and 2 (6,000) leave their contexts.
+        for (id, session_id, tokens) in [(1, 1, 3_000), (2, 2, 6_000)] {
+            let resolved = kv_store.preview_prefill_context(0, tokens, session(session_id, 0));
+            let footprint =
+                kv_store.footprint(RequestId(id), resolved.post_prefill_context_tokens(), 1);
+            kv_store.reserve_prefill_context(RequestId(id), 0, resolved, footprint, Time::ZERO);
+            kv_store.release_retaining_prefix(RequestId(id), 0, Time::ZERO);
+        }
+        let mut deadline = Deadline::new(ShortestJobFirst::by(JobSize::PrefillTokens));
+        let mut reads = FreshReads::new(1);
+        let mut passed_over = Vec::new();
+        // Both next rounds start their reads (holds 3,011 + 6,011 of 9,100)
+        // and land, the shorter first.
+        for request in [
+            candidate(10, 10, session(1, 3_000)),
+            candidate(20, 10, session(2, 6_000)),
+        ] {
+            deadline.push(request, &mut ());
+            let (source, head) = reads
+                .peek(
+                    0,
+                    &mut deadline,
+                    &mut (),
+                    &kv_store,
+                    QueueAccess::All,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(head, request);
+            let at = reads.at_head(
+                0,
+                &mut deadline,
+                &mut (),
+                &mut kv_store,
+                source,
+                head,
+                &mut passed_over,
+                Time::ZERO,
+            );
+            assert_eq!(at, AtHead::Moved, "its read started");
+        }
+        reads.land(&mut kv_store, Time::from_ms(10.0));
+        let first = candidate(10, 10, session(1, 3_000));
+        let now = Time::from_ms(10.0);
+        // Its context goes back into HBM, which keeps none of it ...
+        assert_eq!(
+            reads.at_head(
+                0,
+                &mut deadline,
+                &mut (),
+                &mut kv_store,
+                FreshSource::Landed,
+                first,
+                &mut passed_over,
+                now,
+            ),
+            AtHead::Admit
+        );
+        // ... and before admission takes it, another request takes KV: its
+        // re-read (3,011) no longer fits beside the landed read's 6,011.
+        let other = kv_store.footprint(RequestId(30), 100, 1);
+        kv_store.reserve(RequestId(30), 0, other, now);
+        assert_eq!(
+            reads.at_head(
+                0,
+                &mut deadline,
+                &mut (),
+                &mut kv_store,
+                FreshSource::Landed,
+                first,
+                &mut passed_over,
+                now,
+            ),
+            AtHead::Moved
+        );
+        assert_eq!(passed_over, vec![(FreshSource::Landed, first)]);
+        let next = reads
+            .peek(
+                0,
+                &mut deadline,
+                &mut (),
+                &kv_store,
+                QueueAccess::All,
+                false,
+            )
+            .map(|(source, candidate)| (source, candidate.request_id));
+        assert_eq!(next, Some((FreshSource::Landed, RequestId(20))));
     }
 }

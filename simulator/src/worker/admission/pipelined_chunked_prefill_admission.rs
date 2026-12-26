@@ -466,11 +466,17 @@ where
             self.reads
                 .start_staged_reads(PARTITION, policy, policy_context, kv_store, now);
         }
+        // Set once an overdue-only pass goes on with the landed reads.
+        let mut unblocking = false;
         while remaining_budget > 0 {
-            let Some((source, candidate)) =
-                self.reads
-                    .peek(PARTITION, policy, policy_context, kv_store, gate.queues)
-            else {
+            let Some((source, candidate)) = self.reads.peek(
+                PARTITION,
+                policy,
+                policy_context,
+                kv_store,
+                gate.queues,
+                unblocking,
+            ) else {
                 break;
             };
             match self.reads.at_head(
@@ -485,6 +491,13 @@ where
             ) {
                 AtHead::Admit => {}
                 AtHead::Moved => continue,
+                AtHead::Stop
+                    if self
+                        .reads
+                        .unblock_with_landed(PARTITION, gate.queues, &mut unblocking) =>
+                {
+                    continue
+                }
                 AtHead::Stop => break,
             }
             let resolved_prefill = kv_store.preview_prefill_context(

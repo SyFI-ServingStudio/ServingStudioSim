@@ -739,12 +739,18 @@ where
             self.reads
                 .start_staged_reads(partition, policy, policy_context, kv_store, now);
         }
+        // Set once an overdue-only pass goes on with the landed reads.
+        let mut unblocking = false;
         while step.admits && remaining_budget > drafting_slots {
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
-            let Some((source, candidate)) =
-                self.reads
-                    .peek(partition, policy, policy_context, kv_store, gate.queues)
-            else {
+            let Some((source, candidate)) = self.reads.peek(
+                partition,
+                policy,
+                policy_context,
+                kv_store,
+                gate.queues,
+                unblocking,
+            ) else {
                 break;
             };
             match self.reads.at_head(
@@ -759,6 +765,13 @@ where
             ) {
                 AtHead::Admit => {}
                 AtHead::Moved => continue,
+                AtHead::Stop
+                    if self
+                        .reads
+                        .unblock_with_landed(partition, gate.queues, &mut unblocking) =>
+                {
+                    continue
+                }
                 AtHead::Stop => break,
             }
             if candidate.remaining_output_tokens > 1 && step.future_decode_slots == Some(0) {
