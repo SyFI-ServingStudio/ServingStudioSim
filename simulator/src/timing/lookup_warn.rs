@@ -2,14 +2,15 @@
 //!
 //! Every L1 cost query goes through [`Kernel::eval`](crate::timing::kernels::Kernel),
 //! and every answer carries [`CoverageFlags`]. A lookup past the profiled grid,
-//! one that leaned on a masked cell, or one no backend covers sets
-//! `EXTRAPOLATED` / `NO_COVERAGE`, which otherwise only reach the `cost_log`
-//! column. This module turns them into warnings.
+//! one that leaned on a masked cell, one past the cells its backend's code can
+//! run (reach), or one no backend covers sets `EXTRAPOLATED` / `NO_COVERAGE`,
+//! which otherwise only reach the `cost_log` column. This module turns them
+//! into warnings.
 //!
 //! The hot path pays one compare per lookup (`coverage` non-empty); only a
 //! flagged lookup enters the `#[cold]` [`LookupSite::note`], which bumps relaxed
-//! atomics and, the first time a `(kernel site, axis, side)`, `(site, masked)`
-//! or `(site, no coverage)` key fires, logs one `WARN` naming the kernel,
+//! atomics and, the first time a `(kernel site, axis, side)`, `(site, masked)`,
+//! `(site, reach)` or `(site, no coverage)` key fires, logs one `WARN` naming the kernel,
 //! backend, requested coordinate against the grid range and what the cache did.
 //! [`log_summary`] gives the end-of-run tally and [`write_json`] writes it to
 //! `<log_dir>/raw/lookup_warnings.json`.
@@ -34,6 +35,10 @@ pub enum LookupKind {
     MaskedCell,
     /// No backend had data: priced at zero.
     NoCoverage,
+    /// The selected backend's code cannot run the grid cells around the input
+    /// (`KernelSpec::backend_runs`), and no backend that can reached it: an
+    /// extrapolation from the cells it runs.
+    Reach,
 }
 
 /// Facts about one kernel instance, gathered on its first flagged lookup.
@@ -83,7 +88,7 @@ struct First {
 pub struct LookupSite {
     info: SiteInfo,
     /// `2 * axis` below the grid, `2 * axis + 1` above, then masked, then no
-    /// coverage.
+    /// coverage, then reach.
     keys: Vec<Key>,
 }
 
@@ -115,7 +120,7 @@ fn fmt_num(x: f64) -> String {
 
 impl LookupSite {
     pub fn new(info: SiteInfo) -> Self {
-        let keys = (0..info.bounds.len() * 2 + 2)
+        let keys = (0..info.bounds.len() * 2 + 3)
             .map(|_| Key {
                 count: AtomicU64::new(0),
                 extreme: AtomicU64::new(0),
@@ -133,23 +138,32 @@ impl LookupSite {
         self.info.bounds.len() * 2 + 1
     }
 
+    fn reach_key(&self) -> usize {
+        self.info.bounds.len() * 2 + 2
+    }
+
     fn axis_name(&self, axis: usize) -> &str {
         self.info.axis_names.get(axis).map_or("axis", String::as_str)
     }
 
-    /// Count one flagged lookup at cache coordinates `coords`; `context` runs
-    /// only when a key fires for the first time. Returns the warnings emitted.
+    /// Count one flagged lookup at cache coordinates `coords`; `beyond_reach`
+    /// says the selected backend's code cannot run the cells around it.
+    /// `context` runs only when a key fires for the first time. Returns the
+    /// warnings emitted.
     #[cold]
     #[inline(never)]
     pub fn note(
         &self,
         coords: &[f64],
         coverage: CoverageFlags,
+        beyond_reach: bool,
         context: impl FnOnce() -> FireContext,
     ) -> usize {
         let mut fired = Vec::new();
         if coverage.contains(CoverageFlags::NO_COVERAGE) {
             fired.push(self.no_coverage_key());
+        } else if beyond_reach {
+            fired.push(self.reach_key());
         }
         let mut off_grid = false;
         for (axis, (&x, &(lo, hi))) in coords.iter().zip(&self.info.bounds).enumerate() {
@@ -165,6 +179,7 @@ impl LookupSite {
             off_grid = true;
         }
         if !off_grid
+            && !beyond_reach
             && coverage.contains(CoverageFlags::EXTRAPOLATED)
             && !coverage.contains(CoverageFlags::NO_COVERAGE)
         {
@@ -215,6 +230,15 @@ impl LookupSite {
                     "{head}: no coverage at ({at}), priced 0 ms (grid {grid}); profile the \
                      missing `{}` rows",
                     info.profile_kind
+                ),
+            )
+        } else if key_index == self.reach_key() {
+            (
+                LookupKind::Reach,
+                format!(
+                    "{head}: ({at}) is beyond the cells this backend's code can run, priced \
+                     {got:.4} ms by {} (grid {grid}); list a backend that runs `{}` there",
+                    ctx.policy, info.profile_kind
                 ),
             )
         } else if key_index == self.masked_key() {
@@ -438,10 +462,10 @@ mod tests {
         let site = site_1d();
         let emitted: usize = [16384.0, 12288.0, 32768.0]
             .into_iter()
-            .map(|x| site.note(&[x], CoverageFlags::EXTRAPOLATED, context(1.6, 1.6)))
+            .map(|x| site.note(&[x], CoverageFlags::EXTRAPOLATED, false, context(1.6, 1.6)))
             .sum();
         assert_eq!(emitted, 1);
-        assert_eq!(site.note(&[0.5], CoverageFlags::EXTRAPOLATED, context(0.1, 0.2)), 1);
+        assert_eq!(site.note(&[0.5], CoverageFlags::EXTRAPOLATED, false, context(0.1, 0.2)), 1);
         let entries = site.entries();
         assert_eq!(entries.len(), 2);
         let above = entries.iter().find(|e| e.count == 3).unwrap();
@@ -458,9 +482,22 @@ mod tests {
     #[test]
     fn masked_and_uncovered_lookups_have_their_own_keys() {
         let site = site_1d();
-        site.note(&[64.0], CoverageFlags::EXTRAPOLATED, context(1.0, 1.0));
-        site.note(&[64.0], CoverageFlags::NO_COVERAGE, context(0.0, 0.0));
+        site.note(&[64.0], CoverageFlags::EXTRAPOLATED, false, context(1.0, 1.0));
+        site.note(&[64.0], CoverageFlags::NO_COVERAGE, false, context(0.0, 0.0));
         let kinds: Vec<LookupKind> = site.entries().iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [LookupKind::MaskedCell, LookupKind::NoCoverage]);
+    }
+
+    /// An answer from beyond the backend's runnable cells is its own `reach`
+    /// key, not a masked cell; past the grid it also counts on the axis side.
+    #[test]
+    fn a_lookup_beyond_reach_has_its_own_key() {
+        let site = site_1d();
+        site.note(&[64.0], CoverageFlags::EXTRAPOLATED, true, context(1.0, 1.0));
+        site.note(&[16384.0], CoverageFlags::EXTRAPOLATED, true, context(2.0, 1.0));
+        let entries = site.entries();
+        let kinds: Vec<LookupKind> = entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [LookupKind::Extrapolate, LookupKind::Reach]);
+        assert_eq!(entries[1].count, 2);
     }
 }
