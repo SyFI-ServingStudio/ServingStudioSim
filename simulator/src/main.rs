@@ -29,8 +29,8 @@ use simulator::deployment::{build_flow, check_trace, pool_bounds, RunConfig, Wor
 use simulator::log::LoggerSession;
 use simulator::schema::list_params;
 use simulator::sim::{
-    run_sim, trace_formats, ArrivalSchedule, CapacityLimit, InputFileFormat, InputFileSchema,
-    LoadedTrace, TickCfg, TraceFrontend, TraceTag,
+    run_sim, trace_formats, ArrivalSchedule, CapacityLimit, IdleCaps, InputFileFormat,
+    InputFileSchema, LoadedTrace, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
 };
 use simulator::timing::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
@@ -230,10 +230,20 @@ fn parse_file<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result
 /// `run` and `workload-plan`, so a plan is the requests a run would release.
 fn load_frontend(workload: &WorkloadSpec) -> Result<TraceFrontend> {
     let (_, input_file_schema) = workload_schema(workload)?;
-    let arrival = ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?;
+    let arrival =
+        ArrivalSchedule::parse(&workload.arrival_mode, workload.request_rate)?.with_idle_caps(
+            IdleCaps::from_seconds(workload.tree_idle_cap_s, workload.system_idle_cap_s)?,
+        );
     let capacity = CapacityLimit::parse(workload.max_concurrency.map(|n| n as usize))?;
-    LoadedTrace::load(&workload.trace_files, &input_file_schema, arrival, capacity)?
-        .into_current_text_frontend()
+    let repeat = TraceRepeat::new(workload.trace_repeat, workload.trace_shuffle_seed)?;
+    LoadedTrace::load_repeated(
+        &workload.trace_files,
+        &input_file_schema,
+        arrival,
+        capacity,
+        repeat,
+    )?
+    .into_current_text_frontend()
 }
 
 /// A workload's trace files and declared input schema.

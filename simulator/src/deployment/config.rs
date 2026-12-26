@@ -89,6 +89,41 @@ pub struct WorkloadSpec {
     /// either arrival mode; omit for no cap.
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// AIPerf agentic-replay idle cap per session tree (s): while nothing of a
+    /// tree is in flight, its pending waits shift so it idles at most this
+    /// long (`trace_idle_gap_cap_seconds`, 300 in the agentx scenario). A tree
+    /// is a session with every session it spawned (`dependency` tag); without
+    /// the tag each session is its own tree, so on one-stream sessions this
+    /// clips every tool wait at the cap. Needs a trace with sessions (an error
+    /// otherwise). Omit for none.
+    #[serde(default)]
+    pub tree_idle_cap_s: Option<f64>,
+    /// AIPerf's system idle cap (s): while nothing at all is in flight, every
+    /// pending wait shifts so the system idles at most this long
+    /// (`system_idle_gap_cap_seconds`, 10 in the agentx scenario). Needs a
+    /// trace with sessions (an error otherwise). Omit for none.
+    #[serde(default)]
+    pub system_idle_cap_s: Option<f64>,
+    /// Replay the trace this many times. Every copy of a session tree (a
+    /// session with every session it spawned; a session alone without the
+    /// `dependency` tag; a row without a session) gets its own request and
+    /// session ids (copy k > 0 appends `#k` to the source ids), and its
+    /// `spawned_by`, `depends_on` and `prefix_from` references point into the
+    /// same copy. Copies follow one another in trace order, each arrival
+    /// timeline shifted past the previous one (period = last arrival + mean
+    /// gap between tree arrivals). 1 = the trace as written.
+    #[serde(default = "default_trace_repeat")]
+    #[param(default = 1)]
+    pub trace_repeat: u32,
+    /// Shuffle the replayed trees (all `trace_repeat` copies together) with
+    /// this seed: the permutation of Python's `random.Random(seed).shuffle`
+    /// over the trees in copy-major order, so a closed-loop run admits a mix
+    /// of the trace's trees from the start rather than its file order. Each
+    /// tree keeps its rows together and in order; tree arrivals are then
+    /// reassigned by position from the sorted original arrivals, repeated
+    /// with the same period. Omit to keep trace order.
+    #[serde(default)]
+    pub trace_shuffle_seed: Option<u64>,
     /// When a new top-level unit becomes eligible: `trace_timed` replays the
     /// trace's own arrival timeline, `saturated` makes every unit eligible at
     /// once. Independent of `max_concurrency`, which caps how many may be
@@ -112,6 +147,11 @@ pub struct WorkloadSpec {
 /// launcher still emits the schema default explicitly (see `#[param]` above).
 fn default_tick_dt_us() -> u64 {
     100
+}
+
+/// serde fallback for `trace_repeat`: the trace once, as written.
+fn default_trace_repeat() -> u32 {
+    1
 }
 
 fn default_kv_log_stride() -> u32 {
