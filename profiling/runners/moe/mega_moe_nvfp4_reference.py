@@ -95,14 +95,26 @@ def emulated_reference(
     num_tokens, hidden = inputs["x"].shape
     world, local, inter = layer.world_size, layer.local_experts, layer.intermediate
     x = nvfp4_dequant(xq, xsf, rs)
+    # Ranks may hold different counts (a ragged split): every rank's rows are
+    # padded to the largest count with rows routed nowhere (id -1), so the
+    # collectives see equal shapes, and the padding is cut off the result.
+    width = torch.tensor([num_tokens], device="cuda")
+    dist.all_reduce(width, op=dist.ReduceOp.MAX)
+    width = int(width)
 
-    def gather(t: Any) -> Any:
-        out = torch.empty((world * t.shape[0], *t.shape[1:]), dtype=t.dtype, device=t.device)
+    def gather(t: Any, fill: float) -> Any:
+        if t.shape[0] != width:
+            padded = torch.full((width, *t.shape[1:]), fill, dtype=t.dtype, device=t.device)
+            padded[: t.shape[0]] = t
+            t = padded
+        out = torch.empty((world * width, *t.shape[1:]), dtype=t.dtype, device=t.device)
         dist.all_gather_into_tensor(out, t.contiguous())
         return out
 
-    all_x, all_idx, all_w = gather(x), gather(inputs["topk_idx"]), gather(inputs["topk_weights"])
-    part = torch.zeros((world * num_tokens, hidden), dtype=torch.float, device="cuda")
+    all_x = gather(x, 0.0)
+    all_idx = gather(inputs["topk_idx"], -1)
+    all_w = gather(inputs["topk_weights"], 0.0)
+    part = torch.zeros((world * width, hidden), dtype=torch.float, device="cuda")
     for e in range(local):
         rows, slots = (all_idx == layer.rank * local + e).nonzero(as_tuple=True)
         if rows.numel() == 0:
@@ -122,8 +134,9 @@ def emulated_reference(
             aq, asf = nvfp4_quant(a, hs)
             a = nvfp4_dequant(aq, asf, hs)
         part.index_add_(0, rows, ((a @ w2.t()) * wt).bfloat16().float())
-    y = torch.empty((num_tokens, hidden), dtype=torch.float, device="cuda")
+    y = torch.empty((width, hidden), dtype=torch.float, device="cuda")
     dist.reduce_scatter_tensor(y, part)
+    y = y[:num_tokens]
     if layer.raw_shared is not None:
         s1, s2 = layer.raw_shared
         xs = inputs["x"].float()

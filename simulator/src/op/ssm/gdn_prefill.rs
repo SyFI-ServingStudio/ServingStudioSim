@@ -321,6 +321,7 @@ mod tests {
                 },
                 coverage: CoverageFlags::EMPTY,
                 backend_index: 0,
+                routing_imbalance_ms: 0.0,
             }
         }
     }
@@ -492,6 +493,7 @@ mod tests {
                 },
                 coverage: CoverageFlags::EMPTY,
                 backend_index: 2,
+                routing_imbalance_ms: 0.0,
             }
         });
         assert_eq!(seen, [(1, 3), (1, 65), (1, 2)]);

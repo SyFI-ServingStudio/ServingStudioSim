@@ -258,3 +258,87 @@ register(
         ),
     )
 )
+
+
+# MiniMax-M4's NVFP4 Mega MoE backends. Each runs in the SGLang image or in an
+# image derived from the deepinfer image: the base env registers, every chunk
+# selects the derived env (batch_env), which resolves through
+# profiling/container/derived_images.json.
+_NVFP4_SUPPORT = BackendSupport(
+    compute=frozenset({DType.NVFP4_E2M1}),
+    sm_targets=frozenset({"sm_100f"}),
+)
+
+
+def _nvfp4_backend(
+    backend: str,
+    function_name: str,
+    module: str,
+    env: str,
+    doc: BackendDoc,
+    derived_env: str | None = None,
+) -> None:
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=backend,
+            supports=_NVFP4_SUPPORT,
+            runner_ref=RunnerRef(module_name=module, function_name=function_name),
+            table_name=KIND,
+            args_schema=MegaMoeArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env=env,
+            batch_env=None if derived_env is None else (lambda _specs: derived_env),
+            gpu_count_fn=lambda spec: int(spec["ep_size"]),
+            list_native=True,
+            doc=doc,
+        )
+    )
+
+
+# sgl-deep-gemm 0.2.6 (SGLang profiler image): nvfp4_mega_moe is fp8_fp4_mega_moe with mma_type
+# nvfp4xnvfp4 (sm100_fp8_fp4_mega_moe.cuh, arch_major == 10). Wider intermediates fall back to a
+# completion counter (scheduler/mega_moe.cuh), so MiniMax-M4's 5120 runs unpatched.
+_nvfp4_backend(
+    "sgl_deepgemm_nvfp4",
+    "profile_mega_moe_batch_sgl_nvfp4",
+    "profiling.runners.moe.mega_moe_nvfp4",
+    "sglang_env",
+    BackendDoc(
+        summary=(
+            "SGLang's NVFP4 W4A4 MegaMoE (sgl-deep-gemm 0.2.6 nvfp4_mega_moe) as SGLang calls "
+            "it: mega_moe_pre_dispatch quantizes tokens to NVFP4 with a per-token scale, "
+            "per-expert weight alphas and static SwiGLU-output scale, fast math; no fused "
+            "shared expert (its fused shared expert takes only the routed format)."
+        ),
+        url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/muse_spark/muse_spark_megamoe.py",
+    ),
+)
+
+# Upstream DeepGEMM 09e7d8e + M4 port + nvfp4_port.py + version m_gate_sft's headers
+# (profiling/container/dg_upstream_nvfp4_moe): sm100_nvfp4_mega_moe_inference, tcgen05
+# kind::mxf4nvf4 block16, arch_major == 10 only; a shared expert is fused in MXFP8 (upstream's
+# FP8 path in the same launch), as the released checkpoint holds it.
+_nvfp4_backend(
+    "deepgemm_sm100_upstream_nvfp4_gs",
+    "profile_mega_moe_batch_upstream_nvfp4_gs",
+    "profiling.runners.moe.mega_moe_nvfp4_upstream",
+    "deepinfer_env",
+    BackendDoc(
+        summary=(
+            "Upstream DeepGEMM 09e7d8e Mega MoE inference ported to NVFP4 W4A4 (MiniMax-M4 "
+            "port): upstream dispatch/ring/scheduler/combine with sgl-deep-gemm 0.2.6's "
+            "mxf4nvf4 MMA, E4M3-per-16 scales, per-token input factor, static per-expert "
+            "SwiGLU-output factor after the top-k weight; SwiGLU clamp 10, fast math; shared "
+            "expert fused in MXFP8 (upstream's FP8 path). At EP8 with one pull token, dispatch "
+            "pulls each token's E4M3 scales by TMA with its data; early shared L2 tasks are "
+            "claimed from the routed loop once their M block's shared L1 output is complete. "
+            "Own BLOCK_M rule: the smallest tile holding min(4 x mean rows per local expert, "
+            "tokens x ranks) in one M block, else 240 (gs/block_m_rule.py). Reference check on "
+            "every point."
+        ),
+        url="https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf/deep_gemm/mega_moe",
+    ),
+    derived_env="deepinfer_dg_upstream_nvfp4_gs_moe_env",
+)

@@ -105,6 +105,7 @@ impl Cache for Cache3DLinear {
                 CoverageFlags::EMPTY
             },
             backend_index: LeafMetrics::NO_BACKEND,
+            routing_imbalance_ms: 0.0,
         }
     }
 

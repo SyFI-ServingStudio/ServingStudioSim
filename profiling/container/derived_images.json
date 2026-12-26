@@ -7,5 +7,17 @@
       "/opt/deepinfer/deepinfer/model_executor/layers/tilelang_ops/norm.py": "f2467202dfce7c0ba45faa19d7c8129a98e252dee0dc03d0f51078ef511076c2",
       "/opt/deepinfer/deepinfer/model_executor/layers/tilelang_ops/cuda/norm.py": "f41d215d10499390d2bb81a794361bdff703a40c5dcf952e9ec07f1b5c8b9b39"
     }
+  },
+  "deepinfer_dg_upstream_nvfp4_gs_moe_env": {
+    "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-dgup09e7d8e-nvfp4-gs-bmr1",
+    "base_env": "deepinfer_env",
+    "base_inputs": "2c7a71d2b5a109a7",
+    "files": {
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe_inference.cuh": "7e9a9b1811dd3085ec0c2076e4c0c8310247ab9d200015db1225fc35e7b943f8",
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/scheduler/mega_moe/inference.cuh": "1edae5979074b4928e779aca38def98f82f573b66b9b05c3a1d6c7eb4ce24b80",
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/layout/mega_moe_inference.cuh": "3ca107b7d5f289f05a0acf1f0e95293809b3c26aef9c6b559f40febe8addf9f9",
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe_inference.hpp": "337c326267e4ccb1ff03ccad82632f280146b0d3471be819055ec17657f20506",
+      "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/csrc/apis/mega_moe_inference.hpp": "2009cb8deaa2eff23b35321f937dbc3f22c7d29007b81366cfc21ea7e0c21b15"
+    }
   }
 }

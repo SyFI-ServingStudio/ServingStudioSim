@@ -38,6 +38,7 @@ use crate::timing::kernels::{
     MegaMhcKernelConfig, MegaMhcKernelInput, MegaMoeKernelConfig, MegaMoeKernelInput,
 };
 use crate::timing::kernels::mega_mhc::SF_LAYOUT_MEGA_MOE;
+use crate::timing::kernels::mega_moe::profiled_ep_size;
 use crate::timing::{BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge};
 
 #[derive(Clone, Debug)]
@@ -140,6 +141,7 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                 weight_dtype: DType::Mxfp4E2m1,
                 shared_dtype: DType::Mxfp8E4m3,
                 max_tokens_per_rank: cfg.max_rank_tokens,
+                profiled_ep_size: profiled_ep_size(cfg.ep_size),
                 expert_demand: demand.clone(),
                 placement: cfg.placement,
                 skew_demand: Some(cfg.fold_demand.clone()),
