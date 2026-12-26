@@ -73,6 +73,7 @@ use crate::arch::contract::{split_short_appends, IterwiseUnifiedModel, UnifiedAr
 use crate::arch::kv_layout::{
     ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvElements, KvPrecision,
 };
+use crate::arch::weight_layout::WeightLayout;
 use crate::common::Fabric;
 use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use crate::op::Op;
@@ -1278,6 +1279,8 @@ pub(crate) fn build_layer_group(
 }
 
 pub struct Glm53FlashVllmModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     pub name: String,
     pub tp_size: u16,
     pub enable_expert_parallel: bool,
@@ -1326,6 +1329,7 @@ pub fn build(
         cfg.parallel.tp_size,
     );
     let mut model = Glm53FlashVllmModel {
+        weights: None,
         embedding: atomic(
             n,
             "embedding",
@@ -1669,6 +1673,10 @@ impl Glm53FlashVllmModel {
 }
 
 impl IterwiseUnifiedModel for Glm53FlashVllmModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
         normalize_input(batch, self.max_model_len, &self.cudagraph_capture_sizes).map(|_| ())
     }

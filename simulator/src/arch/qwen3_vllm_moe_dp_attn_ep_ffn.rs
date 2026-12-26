@@ -54,6 +54,7 @@ use crate::arch::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
 use crate::arch::moe_model_cfg::MoeModelCfg;
+use crate::arch::weight_layout::WeightLayout;
 use crate::common::Fabric;
 use crate::op::gemm::{
     SingleFp8GemmWithQuantConfig, SingleFp8GemmWithQuantInput, SingleFp8GemmWithQuantOp,
@@ -175,6 +176,8 @@ pub struct Qwen3VllmMoeDpAttnEpFfnResolved {
 }
 
 pub struct Qwen3VllmMoeDpAttnEpFfnModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     pub name: String,
     pub num_layers: u32,
     pub attn_tp_size: u16,
@@ -594,6 +597,7 @@ pub fn build(
     let lm_head = SingleFp8GemmWithQuantOp::build(lm_head_name, resolved.lm_head, bridge)?;
 
     let mut model = Qwen3VllmMoeDpAttnEpFfnModel {
+        weights: None,
         name: model_name,
         num_layers,
         attn_tp_size,
@@ -837,6 +841,10 @@ impl Qwen3VllmMoeDpAttnEpFfnModel {
 }
 
 impl IterwiseUnifiedModel for Qwen3VllmMoeDpAttnEpFfnModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn kv_cache_layout(&self) -> KvCacheLayout {
         KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }

@@ -19,6 +19,10 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use crate::arch::weight_layout::{
+    gqa_attention, AttentionDesc, LayerWeights, ModelWeights, WeightComponent, WeightFormat,
+    WeightLayout, WeightPlacement, WeightRole, WeightTensor,
+};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 
@@ -52,6 +56,8 @@ pub struct MoeModelCfg {
     pub top_k: u32,
     /// Per-expert intermediate dim (MoE FFN gate/up/down width).
     pub moe_intermediate: Dim,
+    /// Whether the LM head reuses the embedding table.
+    pub tie_word_embeddings: bool,
 }
 
 impl MoeModelCfg {
@@ -81,6 +87,7 @@ impl MoeModelCfg {
             num_experts: Dim::param("num_experts", raw.num_experts),
             top_k: raw.num_experts_per_tok,
             moe_intermediate: Dim::param("moe_intermediate", raw.moe_intermediate_size),
+            tie_word_embeddings: raw.tie_word_embeddings,
         })
     }
 
@@ -126,6 +133,105 @@ impl MoeModelCfg {
     }
 }
 
+impl MoeModelCfg {
+    /// The Qwen3-MoE decoder's weights on one replica of `ep` GPUs: attention
+    /// cut over `attn_tp` ranks in `ep / attn_tp` DP groups, experts split
+    /// over the `ep` ranks, router, norms, embedding and LM head whole on
+    /// every rank (the arches price the full LM head per rank). Every linear
+    /// layer is served in [`Self::compute_dtype`] — FP8 with 128x128 block
+    /// scales in an FP8 run, the arches' GEMM dtype for the router and LM head
+    /// too — and norms and the embedding table in the master dtype. Each layer
+    /// carries Qwen3's per-head `q_norm` / `k_norm`.
+    pub fn weight_layout(&self, attn_tp: u32, ep: u32) -> WeightLayout {
+        let master = WeightFormat::of_master(self.dtype);
+        let linear = if self.fp8 {
+            WeightFormat::Fp8Block128
+        } else {
+            master
+        };
+        let h = u64::from(self.hidden.get());
+        let (q, kv, d) = (
+            u64::from(self.num_qo_heads.get()),
+            u64::from(self.num_kv_heads.get()),
+            u64::from(self.head_dim.get()),
+        );
+        let experts = u64::from(self.num_experts.get());
+        let inter = u64::from(self.moe_intermediate.get());
+        let everywhere = WeightPlacement::replicated(ep);
+        let attention = AttentionDesc {
+            kind: "gqa",
+            q_heads: q as u32,
+            kv_heads: kv as u32,
+            qk_head_dim: d as u32,
+            v_head_dim: d as u32,
+            kv_dtype: self.kv_dtype.as_str().to_string(),
+            ..Default::default()
+        };
+        let layers = (0..self.num_layers)
+            .map(|index| LayerWeights {
+                index,
+                kind: "gqa+moe".to_string(),
+                attention: attention.clone(),
+                components: [
+                    gqa_attention(h, q, kv, d, linear, attn_tp, ep / attn_tp),
+                    vec![
+                        WeightComponent::experts(
+                            WeightRole::RoutedExperts,
+                            experts,
+                            u64::from(self.top_k),
+                            vec![
+                                WeightTensor::matrix("gate_up_proj", 2 * inter, h, linear),
+                                WeightTensor::matrix("down_proj", h, inter, linear),
+                            ],
+                        )
+                        .placed(WeightPlacement::sharded(ep)),
+                        WeightComponent::new(
+                            WeightRole::Router,
+                            vec![WeightTensor::matrix("gate", experts, h, linear)],
+                        )
+                        .placed(everywhere),
+                        WeightComponent::new(
+                            WeightRole::Norms,
+                            vec![
+                                WeightTensor::vector("input_layernorm", h, master),
+                                WeightTensor::vector("post_attention_layernorm", h, master),
+                                WeightTensor::vector("q_norm", d, master),
+                                WeightTensor::vector("k_norm", d, master),
+                            ],
+                        )
+                        .placed(everywhere),
+                    ],
+                ]
+                .concat(),
+            })
+            .collect();
+        let vocab = u64::from(self.vocab.get());
+        let mut outside = vec![
+            WeightComponent::new(
+                WeightRole::Embedding,
+                vec![WeightTensor::matrix("embed_tokens", vocab, h, master)],
+            )
+            .lookup()
+            .placed(everywhere),
+            WeightComponent::new(
+                WeightRole::Norms,
+                vec![WeightTensor::vector("norm", h, master)],
+            )
+            .placed(everywhere),
+        ];
+        if !self.tie_word_embeddings {
+            outside.push(
+                WeightComponent::new(
+                    WeightRole::LmHead,
+                    vec![WeightTensor::matrix("lm_head", vocab, h, linear)],
+                )
+                .placed(everywhere),
+            );
+        }
+        WeightLayout::new(ep, ModelWeights::target(layers, outside))
+    }
+}
+
 /// HuggingFace MoE `config.json` shape (only the fields a MoE arch needs).
 #[derive(Deserialize)]
 struct JsonMoeModelConfig {
@@ -140,6 +246,8 @@ struct JsonMoeModelConfig {
     num_experts: u32,
     num_experts_per_tok: u32,
     moe_intermediate_size: u32,
+    #[serde(default)]
+    tie_word_embeddings: bool,
 }
 
 fn parse_dtype(s: &str) -> Result<DType> {
@@ -176,6 +284,7 @@ impl MoeModelCfg {
             num_experts: Dim::param("num_experts", 128),
             top_k: 8,
             moe_intermediate: Dim::param("moe_intermediate", 3072),
+            tie_word_embeddings: false,
         }
     }
 }

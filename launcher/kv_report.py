@@ -52,17 +52,41 @@ def report_kv_cache(
 ) -> int:
     """Print the KV report of every distinct candidate (JSON with `as_json`).
     Returns a process exit code: 0 iff every report was built."""
+    return report_structure(
+        param_sets,
+        build_type,
+        subcommand="kv-cache",
+        groups=group_by_kv_report(param_sets),
+        document_key="kv_cache",
+        name="kv-report",
+        as_json=as_json,
+    )
+
+
+def report_structure(
+    param_sets: list[dict],
+    build_type: str,
+    *,
+    subcommand: str,
+    groups: list[list[dict]],
+    document_key: str,
+    name: str,
+    as_json: bool,
+) -> int:
+    """Run the binary's structure-only `subcommand` once per group of
+    candidates and print each distinct report once, under every run's
+    log_dir: text, or `{schema_version, reports: [{log_dirs, <document_key>}]}`.
+    Returns a process exit code: 0 iff every report was built."""
     binary = binary_path(build_type)
     env = _build_subprocess_env()
-    groups = group_by_kv_report(param_sets)
-    with tempfile.TemporaryDirectory(prefix="kv-report-") as scratch:
+    with tempfile.TemporaryDirectory(prefix=f"{name}-") as scratch:
 
         def build(index: int):
             argv = build_cli_command(
                 groups[index][0],
                 binary,
                 Path(scratch) / f"{index}.yaml",
-                subcommand="kv-cache",
+                subcommand=subcommand,
             )
             if as_json:
                 argv.append("--json")
@@ -73,7 +97,7 @@ def report_kv_cache(
                     env=env,
                     capture_output=True,
                     separate_stderr=True,
-                    name="kv-report",
+                    name=name,
                 )
             )
 
@@ -89,14 +113,14 @@ def report_kv_cache(
         if not result.succeeded:
             rc = result.exit_code or 1
             print(
-                f"kv-report failed for {log_dirs[0]}:\n{result.stderr or result.output}",
+                f"{name} failed for {log_dirs[0]}:\n{result.stderr or result.output}",
                 file=sys.stderr,
             )
             continue
         by_output.setdefault(result.output, []).extend(log_dirs)
     if as_json:
         reports = [
-            {"log_dirs": log_dirs, "kv_cache": json.loads(output)}
+            {"log_dirs": log_dirs, document_key: json.loads(output)}
             for output, log_dirs in by_output.items()
         ]
         print(json.dumps({"schema_version": SCHEMA_VERSION, "reports": reports}, indent=2))
