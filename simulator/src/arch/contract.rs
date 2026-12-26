@@ -30,6 +30,10 @@ pub struct KvHostOffload {
     pub host_bytes_per_token: u64,
     /// Host memory one KV partition may use.
     pub host_bytes_per_partition: u64,
+    /// Under `hisparse_prefill: load_once`, the latent bytes per context
+    /// token a prefilling request holds on the GPU from admission until its
+    /// prefill ends, and its round reads from the host; 0 otherwise.
+    pub prefill_latent_bytes_per_token: u64,
 }
 
 /// One attention/FFN group view for an iter-wise batch. Local/unified and PD

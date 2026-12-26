@@ -38,7 +38,17 @@
 //!   device -> host backup of the step's new tokens is asynchronous and not
 //!   billed.
 //!
-//! Prefill chunks are not charged any IO: HiSparse is a decode-side mechanism.
+//! * **Prefill** ([`HisparsePrefill`], `hisparse_prefill`): how a prefill
+//!   chunk reads a prefix whose latent is on the host.
+//!   - `none` (default): no IO, the PD-prefill view (a prefill server keeps
+//!     its prefix on the GPU, and the decode lane's folded trace presents
+//!     its whole context as a 1-token chunk's prefix).
+//!   - `load_once` (a colocated server): at the round's first chunk the
+//!     prefix latent is copied host -> GPU once and stays GPU resident until
+//!     the round's prefill finishes. The model charges nothing per chunk; the
+//!     worker's KV store reserves the full-context latent at admission
+//!     ([`KvHostOffload::prefill_latent_bytes_per_token`]) and moves it on
+//!     the host tiers' read channel.
 //!
 //! ## Calibration caveat
 //!
@@ -92,6 +102,29 @@ const fn default_half() -> f64 {
     0.5
 }
 
+/// How a prefill chunk reads a host-resident prefix (module doc).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HisparsePrefill {
+    #[default]
+    None,
+    /// The prefix latent copied once per round and held until its prefill
+    /// ends (the KV store's charge).
+    LoadOnce,
+}
+
+impl HisparsePrefill {
+    /// Parse `hisparse_prefill` (`none` | `load_once`; absent: `none`).
+    pub fn parse(mode: Option<&str>) -> Result<Self, String> {
+        match mode.unwrap_or("none") {
+            "none" => Ok(Self::None),
+            "load_once" => Ok(Self::LoadOnce),
+            other => Err(format!(
+                "hisparse_prefill must be none or load_once, got {other}"
+            )),
+        }
+    }
+}
+
 /// HiSparse parameters, from the arch's `hisparse_*` params
 /// (`IterArchSel::hisparse`). Absent: the cache is GPU resident.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +150,8 @@ pub struct HisparseConfig {
     /// rank's decode misses with it instead of
     /// `exposed_io_fraction * bytes / h2d_gb_per_s`.
     pub kernel_model: Option<KernelModel>,
+    /// How prefill chunks read a host-resident prefix.
+    pub prefill: HisparsePrefill,
 }
 
 /// Exposed decode cost of a measured HiSparse kernel per rank-step, in us:
@@ -201,6 +236,7 @@ impl Default for HisparseConfig {
             intra_step_overlap: default_half(),
             miss_table: None,
             kernel_model: None,
+            prefill: HisparsePrefill::None,
         }
     }
 }
@@ -428,6 +464,10 @@ impl HisparseConfig {
                 + extra_device_bytes_per_request,
             host_bytes_per_token: latent_bytes_per_token,
             host_bytes_per_partition: (host_bytes_per_gpu * f64::from(gpus_per_partition)) as u64,
+            prefill_latent_bytes_per_token: match self.prefill {
+                HisparsePrefill::LoadOnce => latent_bytes_per_token,
+                HisparsePrefill::None => 0,
+            },
         }
     }
 
@@ -789,5 +829,28 @@ mod tests {
             .unwrap()
             .source
             .ends_with("[B=32768]"));
+    }
+
+    /// Catches load_once not declaring the latent the store reserves, or an
+    /// unknown prefill mode (the dropped `union`) parsing.
+    #[test]
+    fn load_once_declares_the_latent_the_store_reserves() {
+        let load_once = HisparseConfig {
+            prefill: HisparsePrefill::LoadOnce,
+            ..HisparseConfig::default()
+        };
+        let offload = load_once.kv_host_offload(44_928, 0, 8, 1);
+        assert_eq!(offload.prefill_latent_bytes_per_token, 44_928);
+        let none = HisparseConfig::default().kv_host_offload(44_928, 0, 8, 1);
+        assert_eq!(none.prefill_latent_bytes_per_token, 0);
+        assert_eq!(
+            HisparsePrefill::parse(Some("load_once")),
+            Ok(HisparsePrefill::LoadOnce)
+        );
+        assert_eq!(HisparsePrefill::parse(None), Ok(HisparsePrefill::None));
+        assert!(HisparsePrefill::parse(Some("union")).is_err());
+        // The model charges no chunk IO under load_once: decode only.
+        let step = load_once.rank_step(&[100_000], 1, 576, 78);
+        assert!(close(step.misses_per_layer, 0.134 * 2048.0));
     }
 }

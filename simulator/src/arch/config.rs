@@ -1183,6 +1183,11 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_kernel_model: Option<String>,
+        /// How a prefill chunk reads a host-resident prefix: `none` (default)
+        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
     },
     /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
     /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
@@ -1284,6 +1289,11 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         hisparse_kernel_model: Option<String>,
+        /// How a prefill chunk reads a host-resident prefix: `none` (default)
+        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
         /// Candidate positions drafted per request per iteration: at most the
         /// draft checkpoint's `block_size - 1` (7). The speculative worker's
         /// `draft_tokens` must match.
@@ -2408,6 +2418,7 @@ impl IterArchSel {
             hisparse_intra_step_overlap,
             hisparse_miss_table,
             hisparse_kernel_model,
+            hisparse_prefill,
             ..
         }
         | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
@@ -2420,6 +2431,7 @@ impl IterArchSel {
             hisparse_intra_step_overlap,
             hisparse_miss_table,
             hisparse_kernel_model,
+            hisparse_prefill,
             ..
         }) = self
         else {
@@ -2449,6 +2461,7 @@ impl IterArchSel {
                 None => None,
                 Some(path) => Some(crate::arch::hisparse::KernelModel::load(path, buffer_tokens)?),
             },
+            prefill: crate::arch::hisparse::HisparsePrefill::parse(hisparse_prefill.as_deref())?,
         };
         config.validate()?;
         Ok(Some(config))
