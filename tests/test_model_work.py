@@ -5263,11 +5263,11 @@ def test_minimax_m4_floors_target_only_and_fused_shared_expert():
 
 _M4_MAPS = {
     # mapping file: (arch type, location count, speculative)
-    "minimax_m4_tp_attn_ep_moe_dspark": ("minimax_m4_tp_attn_ep_moe_dspark", 85, True),
-    "minimax_m4_tp_attn_ep_moe_target": ("minimax_m4_tp_attn_ep_moe_dspark", 65, False),
-    "minimax_m4_dp_attn_ep_moe_dspark": ("minimax_m4_dp_attn_ep_moe_dspark", 85, True),
-    "minimax_m4_dp_attn_ep_moe_target": ("minimax_m4_dp_attn_ep_moe_dspark", 65, False),
-    "minimax_m4_pp": ("minimax_m4_pp", 65, False),
+    "minimax_m4_tp_attn_ep_moe_dspark": ("minimax_m4_tp_attn_ep_moe_dspark", 64, True),
+    "minimax_m4_tp_attn_ep_moe_target": ("minimax_m4_tp_attn_ep_moe_dspark", 44, False),
+    "minimax_m4_dp_attn_ep_moe_dspark": ("minimax_m4_dp_attn_ep_moe_dspark", 64, True),
+    "minimax_m4_dp_attn_ep_moe_target": ("minimax_m4_dp_attn_ep_moe_dspark", 44, False),
+    "minimax_m4_pp": ("minimax_m4_pp", 44, False),
 }
 
 
