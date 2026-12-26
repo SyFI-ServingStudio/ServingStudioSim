@@ -55,6 +55,10 @@ use crate::worker::kv::{
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
+mod writeback;
+
+use writeback::InboundWritebacks;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservationBasis {
     FullFootprint,
@@ -85,6 +89,8 @@ pub struct KvCacheStore {
     tier_chains: Vec<TierChain>,
     /// Reads from those tiers; `None` without tiers.
     tier_reads: Option<TierReads>,
+    /// A PD prefill's inbound decode write-backs (`kv_cache_store/writeback.rs`).
+    writebacks: InboundWritebacks,
     /// Whether a declared prefix longer than anything the run stored for the
     /// session is a pre-run context, read from the slowest tier.
     tier_warm_start: bool,
@@ -262,6 +268,33 @@ impl HandoffKv for KvCacheStore {
 
     fn drop_handoff(&mut self, request: RequestId, now: Time) {
         KvCacheStore::drop_handoff(self, request, now);
+    }
+
+    fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
+        KvCacheStore::writeback_round(self, request)
+    }
+
+    fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+    ) {
+        KvCacheStore::start_writeback(self, partition, request, round, tokens, ready);
+    }
+
+    fn next_writeback_landing(&self) -> Option<Time> {
+        self.writebacks.next_landing()
+    }
+
+    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)> {
+        self.writebacks.land(now)
+    }
+
+    fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
+        KvCacheStore::restore_writeback(self, request, current, now);
     }
 }
 
@@ -871,6 +904,7 @@ impl KvCacheStore {
                 .collect(),
             tier_chains: Vec::new(),
             tier_reads: None,
+            writebacks: InboundWritebacks::default(),
             tier_warm_start: false,
             tiers_reports: None,
             journal: PrefixCacheJournal::new(prefix_cache_logger),

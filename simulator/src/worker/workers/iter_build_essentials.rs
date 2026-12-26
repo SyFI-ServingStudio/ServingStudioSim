@@ -115,7 +115,12 @@ pub(crate) fn kv_cache_store_with_retained_scale(
         sampler,
         prefix_cache_logger,
     )
-    .with_external_decode(config.external_decode)
+    // A decode run elsewhere hands each round's output back: under
+    // `external_decode`, or as a PD decode's write-back to the prefill head.
+    // Either way a round adds its pass's end and the decode's end. (A decode
+    // worker with a write-back holds its rounds for the head instead of
+    // retaining them, so the count acts on nothing there.)
+    .with_external_decode(config.external_decode || config.pd_writeback)
 }
 
 /// `kv_store` with the config's host tiers behind each partition's prefix

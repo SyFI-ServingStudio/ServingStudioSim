@@ -3,7 +3,7 @@
 use crate::common::{RequestId, Time};
 use crate::worker::kv::KvStore;
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::IterBatchPlan;
+use crate::worker::types::{DecodeWriteback, IterBatchPlan};
 
 mod chunked_prefill_admission;
 mod decode_completion;
@@ -32,7 +32,7 @@ pub use decode_completion::{
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
 pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSplit};
-pub use pd_handoff::PrefillHandoff;
+pub use pd_handoff::{LandedWriteback, PrefillHandoff};
 pub use pipelined_chunked_prefill_admission::PipelinedChunkedPrefillAdmission;
 pub use placement::LoadBalance;
 pub(crate) use placement::PartitionLoad;
@@ -135,6 +135,25 @@ pub trait MicrobatchAdmission<K: KvStore> {
     /// PD prefill: the decode side's pull of `request` landed at `at`;
     /// release the context held for it.
     fn release_handoff(&mut self, kv_store: &mut K, request: RequestId, at: Time);
+    /// PD prefill with a write-back: queue a decode's return of a finished
+    /// round's context (`pd_handoff.rs`).
+    fn accept_writeback(&mut self, _writeback: DecodeWriteback) {
+        unreachable!("only a PD prefill head with a write-back takes a decode's context back")
+    }
+    /// PD prefill with a write-back: put back the write-backs landed by `now`
+    /// (pushing each done one to `done`), then start the waiting ones the
+    /// store has room for.
+    fn advance_writebacks(
+        &mut self,
+        _kv_store: &mut K,
+        _now: Time,
+        _done: &mut Vec<LandedWriteback>,
+    ) {
+    }
+    /// When the next write-back lands.
+    fn next_writeback_landing(&self, _kv_store: &K) -> Option<Time> {
+        None
+    }
     fn queued_requests(&self) -> u32;
     /// Take in the host-tier reads landed by `now`; returns the latest
     /// landing, if any landed.

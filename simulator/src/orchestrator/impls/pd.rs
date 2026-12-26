@@ -174,6 +174,9 @@ where
                     self.prefill_pool
                         .route_msg_to(prefill_worker, PdPrefillMsg::ReleaseKv { req, at: now });
                 }
+                PdDecodeEvent::WritebackReady { .. } => {
+                    unreachable!("a pd_decode worker does not write its context back")
+                }
             }
         }
         self.decode_events = decode_events;

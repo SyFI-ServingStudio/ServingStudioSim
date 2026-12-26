@@ -381,6 +381,12 @@ pub(crate) enum TierEventKind {
     TooLarge,
     /// The session's next request shares less than the entry holds.
     Cut,
+    /// A stale copy dropped for a newer context of the session (a PD decode's
+    /// write-back, [`TierChain::invalidate_older`]).
+    Invalidate,
+    /// A PD decode's finished round landed in the fastest tier
+    /// ([`TierChain::land_round`]).
+    Writeback,
     /// A read of the entry's first `hit_tokens`.
     Read,
     /// A staged SSD read of `hit_tokens` moving on from DRAM's loading area
@@ -1138,46 +1144,107 @@ impl TierChain {
     /// round shares with it, and the round's prompt end when the context goes
     /// past it, the context's end then being a handed-back decode's.
     pub(crate) fn store_round(&mut self, session_id: u32, round: RoundContext) {
+        for tier in 0..self.tiers.len() {
+            if self.tiers[tier].spec.writes == TierWrites::EveryContext {
+                self.write_round(tier, TierEventKind::WriteThrough, session_id, round, &[]);
+            }
+        }
+    }
+
+    /// Write a finished round into `tier` (see [`Self::store_round`]),
+    /// keeping, of the tier's old entry's states and `lineage`'s (states the
+    /// session's other copies keep), those within what the round shares.
+    fn write_round(
+        &mut self,
+        tier: usize,
+        kind: TierEventKind,
+        session_id: u32,
+        round: RoundContext,
+        lineage: &[RoundState],
+    ) {
         let tokens = round.positions.end();
         let prompt_end = (round.prompt_end < tokens).then_some(round.prompt_end);
-        for tier in 0..self.tiers.len() {
-            if self.tiers[tier].spec.writes != TierWrites::EveryContext {
-                continue;
-            }
-            let limit = round.shared.min(tokens.saturating_sub(1));
-            let mut states: Vec<RoundState> = self.tiers[tier]
-                .entries
-                .get(&session_id)
-                .into_iter()
-                .flat_map(TierEntry::states)
-                .filter(|state| state.at > 0 && state.at <= limit)
-                .collect();
-            // The round is one past the latest state it shares.
-            let pass = StateTag {
-                round: states.last().map_or(0, |state| state.tag.round + 1),
-                handback: false,
-            };
-            let end = StateTag {
-                handback: prompt_end.is_some(),
-                ..pass
-            };
-            states.extend(prompt_end.map(|at| RoundState { at, tag: pass }));
-            let earlier = self.kept_below(
-                states,
-                RoundState {
-                    at: tokens,
-                    tag: end,
-                },
-            );
-            self.store_in(
-                tier,
-                TierEventKind::WriteThrough,
-                session_id,
-                round.positions,
-                end,
-                earlier,
-            );
+        let limit = round.shared.min(tokens.saturating_sub(1));
+        let mut states: Vec<RoundState> = self.tiers[tier]
+            .entries
+            .get(&session_id)
+            .into_iter()
+            .flat_map(TierEntry::states)
+            .chain(lineage.iter().copied())
+            .filter(|state| state.at > 0 && state.at <= limit)
+            .collect();
+        normalize(&mut states);
+        // The round is one past the latest state it shares.
+        let pass = StateTag {
+            round: states.last().map_or(0, |state| state.tag.round + 1),
+            handback: false,
+        };
+        let end = StateTag {
+            handback: prompt_end.is_some(),
+            ..pass
+        };
+        states.extend(prompt_end.map(|at| RoundState { at, tag: pass }));
+        let earlier = self.kept_below(
+            states,
+            RoundState {
+                at: tokens,
+                tag: end,
+            },
+        );
+        self.store_in(tier, kind, session_id, round.positions, end, earlier);
+    }
+
+    /// Land a PD decode's finished round in the fastest tier (a sticky
+    /// write-back into the head's DRAM): written there whatever the tier's
+    /// writes are otherwise, the tier making room by evicting its least
+    /// recently used entries to the victim tier behind it; a round larger
+    /// than the tier goes behind it instead (into a victim SSD, if it fits
+    /// there). Every slower write-through tier also takes it, as a finished
+    /// round. It keeps, beside the tier entries' states, `lineage`'s within
+    /// what the round shares. Returns whether a tier now holds the whole
+    /// round. Older copies stay: the caller supersedes them.
+    pub(crate) fn land_round(
+        &mut self,
+        session_id: u32,
+        round: RoundContext,
+        lineage: &[RoundState],
+    ) -> bool {
+        if self.tiers.is_empty() {
+            return false;
         }
+        self.write_round(0, TierEventKind::Writeback, session_id, round, lineage);
+        for tier in 1..self.tiers.len() {
+            if self.tiers[tier].spec.writes == TierWrites::EveryContext {
+                self.write_round(
+                    tier,
+                    TierEventKind::WriteThrough,
+                    session_id,
+                    round,
+                    lineage,
+                );
+            }
+        }
+        let tokens = round.positions.end();
+        self.tiers.iter().any(|tier| {
+            tier.entries
+                .get(&session_id)
+                .is_some_and(|entry| entry.tokens() >= tokens)
+        })
+    }
+
+    /// The session's states every tier's entry keeps at positions in
+    /// `1..=limit`, ascending, one per position: the lineage a newer context
+    /// of the session sharing `limit` tokens keeps from copies it supersedes.
+    pub(crate) fn states_within(&self, session_id: u32, limit: u64) -> Vec<RoundState> {
+        let mut states: Vec<RoundState> = self
+            .tiers
+            .iter()
+            .filter_map(|tier| tier.entries.get(&session_id))
+            .flat_map(TierEntry::states)
+            .filter(|state| state.at > 0 && state.at <= limit)
+            .collect();
+        normalize(&mut states);
+        states
     }
 
     /// Put a context that predates the run into the slowest tier only, where
@@ -1380,6 +1447,35 @@ impl TierChain {
             positions,
             end,
             earlier,
+        }
+    }
+
+    /// A newer context of the session, `tokens` long, superseded the shorter
+    /// copies: drop each tier's entry holding fewer than `tokens`, passing
+    /// nothing down. A longer entry (a later round's) stays.
+    pub(crate) fn invalidate_older(&mut self, session_id: u32, tokens: u64) {
+        let state_tokens = self.state_tokens;
+        for tier in 0..self.tiers.len() {
+            if !self.tiers[tier]
+                .entries
+                .get(&session_id)
+                .is_some_and(|entry| entry.tokens() < tokens)
+            {
+                continue;
+            }
+            let before = self.used(tier);
+            let entry = self.tiers[tier]
+                .remove(session_id, state_tokens)
+                .expect("checked above");
+            self.log(
+                tier,
+                TierEventKind::Invalidate,
+                session_id,
+                (entry.tokens(), 0),
+                before,
+                0,
+                None,
+            );
         }
     }
 

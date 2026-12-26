@@ -173,7 +173,8 @@ pub trait KvStore {
 }
 
 /// A session request whose decode runs elsewhere, from its release until its
-/// context comes back ([`PrefixKv::hand_back_context`]).
+/// context comes back ([`PrefixKv::hand_back_context`], or a PD decode's
+/// write-back, [`HandoffKv::start_writeback`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandBack {
     request: RequestId,
@@ -182,6 +183,12 @@ pub struct HandBack {
     prompt_end: u64,
     /// Tokens it shared with the session's previous context.
     shared: u64,
+}
+
+impl HandBack {
+    pub(crate) fn session_id(&self) -> u32 {
+        self.session_id
+    }
 }
 
 /// Prefix-aware refinement of the same KV owner.
@@ -445,13 +452,45 @@ pub trait TieredPrefixKv: ChunkedPrefillKv {
     fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool;
 }
 
-/// Additional KV lifecycle required by a PD prefill worker.
+/// Additional KV lifecycle of a PD worker that holds a context for a
+/// transfer: the prefill for the decode side's pull, and, with a write-back
+/// (`writeback_target: sticky-prefill`), the decode for its write-back, which
+/// the prefill takes in.
 pub trait HandoffKv: IterWorkerKv {
-    /// Move a prefilled request's context into the held ledger: counted in
-    /// capacity, no longer placed, until the decode side's pull lands.
+    /// Move a request's context into the held ledger: counted in capacity, no
+    /// longer placed, until the other side's transfer lands.
     fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64);
     /// Release the hold and retain the context as the session's prefix.
     fn complete_handoff(&mut self, request: RequestId, now: Time);
     /// Release the hold and retain nothing.
     fn drop_handoff(&mut self, request: RequestId, now: Time);
+
+    /// The round a held session request's decode will write back: where its
+    /// prompt ended and what it shared with the session's previous context.
+    /// Read at the hand-off, while the store still knows its prefill; `None`
+    /// for a standalone request.
+    fn writeback_round(&self, request: RequestId) -> Option<HandBack>;
+    /// Start `request`'s write-back of `round`, `tokens` context tokens
+    /// landing at `ready` in the DRAM tier. It holds nothing meanwhile (no
+    /// HBM, no loading area), so it never waits.
+    fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+    );
+    /// When the next write-back lands.
+    fn next_writeback_landing(&self) -> Option<Time>;
+    /// The write-backs landed by `now`, in landing order, with their landing
+    /// times; each is put in place by [`Self::restore_writeback`].
+    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)>;
+    /// Put a landed write-back in place. If it is the session's `current`
+    /// round, it becomes the DRAM tier's entry for the session (DRAM making
+    /// room by evicting down the tier chain) and, once a tier keeps it,
+    /// supersedes every shorter copy of the session (HBM's retained prefix
+    /// and each tier's entry); otherwise (a later round has already left) it
+    /// is dropped.
+    fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time);
 }

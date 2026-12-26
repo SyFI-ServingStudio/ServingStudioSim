@@ -36,7 +36,8 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
-use crate::worker::kv::check_handoff_layouts;
+use crate::worker::config::WritebackTarget;
+use crate::worker::kv::{check_handoff_layouts, DRAM_TIER};
 use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
     build_pd_decode_worker, build_pd_prefill_worker, build_pipeline_head_worker,
@@ -273,7 +274,10 @@ const DECODE_POOL_TAG: &str = "decode";
 /// the stages' layouts; [`check_handoff_layouts`] refuses a pairing whose two
 /// sides do not cache the same per-token bytes. One `ClusterNetwork` from
 /// `network` (default: packed placement, infiniband between domains) prices
-/// both the stage activations and the pulls.
+/// both the stage activations and the pulls. With `writeback_target:
+/// sticky-prefill` the decode sends each finished session round's whole
+/// context back into the DRAM tier of the pipeline that prefilled it (a
+/// scatter from the decode rank to the stages on the same network).
 fn build_pipeline_prefill(
     cfg: &PdConfig,
     pg: &GroupSpec<IterArchSel, IterWorkerSel>,
@@ -297,9 +301,15 @@ fn build_pipeline_prefill(
         pg.gpu,
         dg.gpu
     );
-    let IterWorkerSel::PipelineChunkedPrefill { pd_release, .. } = &pg.worker else {
+    let IterWorkerSel::PipelineChunkedPrefill {
+        pd_release,
+        writeback_target,
+        ..
+    } = &pg.worker
+    else {
         unreachable!("routed here on the prefill worker");
     };
+    let writeback = writeback_target.unwrap_or_default() == WritebackTarget::StickyPrefill;
     let mut prefill_wc =
         super::pp::worker_config(&cfg.io, &pg.worker, pg.arch.max_model_len().ok())?;
     ensure!(
@@ -308,6 +318,17 @@ fn build_pipeline_prefill(
          models a decode outside the simulation"
     );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
+    prefill_wc.pd_writeback = writeback;
+    if writeback {
+        ensure!(
+            prefill_wc
+                .prefix_tiers
+                .first()
+                .is_some_and(|tier| tier.name == DRAM_TIER),
+            "pd: writeback_target: sticky-prefill lands each round in the prefill \
+             pipeline's DRAM tier; set dram_tier_gb"
+        );
+    }
     let IterWorkerSel::Speculative { draft_tokens, .. } = &dg.worker else {
         bail!(
             "pd: a pipeline prefill pool pairs with a speculative decode pool (worker \
@@ -315,12 +336,13 @@ fn build_pipeline_prefill(
             dg.worker
         );
     };
-    let decode_wc = super::unified::colocated_worker_config(
+    let mut decode_wc = super::unified::colocated_worker_config(
         "pd decode",
         &dg.worker,
         dg.arch.max_model_len().ok(),
         &cfg.io,
     )?;
+    decode_wc.pd_writeback = writeback;
     let decode_draft_tokens = super::unified::arch_draft_tokens(&dg.arch).ok_or_else(|| {
         anyhow::anyhow!(
             "pd: a pipeline prefill pool hands off to a speculative decode arch; decode arch \
