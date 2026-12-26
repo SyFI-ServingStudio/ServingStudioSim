@@ -1,6 +1,7 @@
-//! GLM-5.3-Flash NVFP4 + DFlash2 on one 8x B200 node: attention DP, the KDA
-//! layers tensor-parallel in groups, MoE EP8 behind the fixed-pattern
-//! exchange, and the design's kernels. Selector tag
+//! GLM-5.3-Flash NVFP4 + DFlash2 on the B200s of one node (8, or a 4-GPU
+//! pool such as the PD decode pool): attention DP, the KDA layers
+//! tensor-parallel in groups, MoE EP over all of them behind the
+//! fixed-pattern exchange, and the design's kernels. Selector tag
 //! `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`.
 //!
 //! Not a vLLM layout. It is a fixed configuration of
@@ -31,24 +32,30 @@
 //!   up-projections as one batched GEMM.
 //! * **Expert exchange.** The fixed-pattern MNNVL exchange as measured:
 //!   quantized all-gather dispatch and reduce-scatter combine, each its own
-//!   launch, the dispatch quant separate.
+//!   launch, the dispatch quant separate. Or, with `expert_exchange:
+//!   mega_moe`, DeepGEMM's nvfp4 mega MoE in place of the exchange, the
+//!   routed experts and the shared expert (one launch per rank; see
+//!   [`crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe`]).
 //! * **Fused routed MoE.** The routed experts run FC1 and FC2 in one CuTe DSL
-//!   kernel (`cutedsl_routed_fused_fc1_fc2_sm100`).
+//!   kernel (`cutedsl_routed_fused_fc1_fc2_sm100`), or FlashInfer's TRT-LLM
+//!   routed kernel at the few tokens where that is faster.
 //! * **Shared expert capped, dispatch triggered.** The aux-stream shared
 //!   expert's GEMMs run on 64 SMs and the dispatch releases its consumers
-//!   early; the time the shared expert still adds is the measured
-//!   `fused_cap64_trig` column of the shipped exposure table.
+//!   early; the shared expert runs beside the routed chain at the overlap
+//!   fitted to this block ([`DESIGN_KERNELS`] `moe_shared_overlap`).
 //! * **KDA in_proj / o_proj.** FlashInfer's CuTe DSL bf16 GEMM, or vLLM's
 //!   linear where that is faster at the shape.
 //! * **Fused conv + verify, commit v4.** The RecoverSSM conv + verify and the
-//!   commit on the persistent CUDA kernels (`cuda_persistent_wy_mma`,
-//!   `cuda_persistent_ws`).
+//!   commit on the persistent CUDA kernels (`cuda_persistent_wy_mma`;
+//!   `cuda_persistent_ws` or its 3xTF32 fold, the faster at the shape). The
+//!   conv + verify is built for verify windows 4 and 8 (draft depths 3 and 7);
+//!   other depths run the fork's CuTe verify ([`design_kernels`]).
 //! * **DSA fused chain.** The hidden GEMM writes the fp32 split state in its
 //!   epilogue, the q-LoRA GEMM concatenates and Hadamard-quantizes in its
 //!   epilogue, `q_absorb` quantizes to fp8 in its epilogue, and the decode
 //!   top-k writes the final page table in one launch.
-//! * **DSA decode top-k.** DeepSelect's long-row kernel behind the fork's
-//!   cooperative kernel.
+//! * **DSA decode top-k.** DeepSelect's long-row kernel or vLLM's persistent
+//!   top-k, the faster at the shape, behind the fork's cooperative kernel.
 //! * **Draft chain.** FA4 without splits from 16 requests per launch,
 //!   threshold top-k at small row counts, one launch for the context K/V
 //!   store, one for q/k norm + RoPE + the block's K/V write, and each conv
@@ -62,8 +69,10 @@
 //!   below). The after-MoE boundary is one kernel either way: the add is
 //!   inside it, priced once, by whichever kernel's row is faster.
 //! * **Router gate.** Once per MoE layer, on the fork's GateLinear.
-//! * **KDA prefill.** FlashInfer's CuTe persistent chunked prefill and Dao's
-//!   channel-last short conv.
+//! * **Prefill kernels.** The prefill-only kernels are the PD prefill head's
+//!   (SSEngine's, [`SSENGINE_PREFILL_KERNELS`]): FlashInfer's CuTe persistent
+//!   chunked prefill, Dao's channel-last short conv and the faster of
+//!   DeepSelect and vLLM for the DSA prefill top-k.
 //!
 //! # Where each component's time comes from
 //!
@@ -74,19 +83,18 @@
 //! | DSA, dense FFN, shared expert, router gate, mHC pre/post | measured |
 //! | KDA input all-gather / output reduce-scatter | measured at the group size `b` (`row_all_gather` / `moe_ep_reduce_scatter`) |
 //! | routed experts, dispatch quant, router top-k select | measured |
-//! | exchange dispatch + combine | measured (`moe_ep_quantized_all_gather` / `moe_ep_reduce_scatter` `mnnvl_lamport`, B200 EP8) |
-//! | shared-expert exposure | measured table (`model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json`) |
+//! | exchange dispatch + combine | measured (`moe_ep_quantized_all_gather` / `moe_ep_reduce_scatter` `mnnvl_lamport`, B200, rows at the EP size) |
+//! | aux-stream shared expert beside the routed chain | measured leaves; one `Parallel` overlap fitted to the measured block (`model/fit_glm53_flash_moe_shared_overlap.py`) |
 //! | DFlash2 draft (TP1 per rank) | measured |
-//! | mHC boundaries | measured, faster of `vllm_tilelang(_post_addend)` and `cuda_one_launch` per row count |
+//! | mHC boundaries | measured, fastest of `vllm_tilelang`, `cuda_one_launch` and `deepgemm_mega_nonshifted` (post + pre), of `vllm_tilelang_post_addend` and `cuda_one_launch` (after-MoE sum) per row count |
 
 use anyhow::{bail, ensure, Result};
 
 use crate::arch::config::{
     DsaGluePricing, DsaHiddenGemmMode, DsaQLoraGemmMode, IterArchSel, KdaStateDtype,
 };
-use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
-    ExpertExchange, MoeSharedOverlap, MoeSharedPair,
-};
+use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange;
+use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SSENGINE_PREFILL_KERNELS;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{DraftAttention, DraftTopk};
 use crate::worklet::KdaSpecVerify;
@@ -97,20 +105,62 @@ pub const ARCH_TAG: &str = "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash
 /// The design's kernels where the worklets take a choice (module doc).
 pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
     router_gate: &["vllm_gate_linear"],
-    kda_chunk_prefill: &["flashinfer_cute_persistent"],
-    kda_conv_prefill: &["dao_channellast"],
+    // Prefill-only roles run the PD prefill head's kernels (SSEngine's).
+    kda_chunk_prefill: SSENGINE_PREFILL_KERNELS.kda_chunk_prefill,
+    kda_conv_prefill: SSENGINE_PREFILL_KERNELS.kda_conv_prefill,
     kda_in_out_proj: &["flashinfer_cutedsl_bf16", "torch_linear_vllm"],
     kda_conv_verify: &["cuda_persistent_wy_mma"],
-    kda_commit: &["cuda_persistent_ws"],
-    routed_moe: &["cutedsl_routed_fused_fc1_fc2_sm100"],
-    dsa_topk_decode: &["deep_select"],
-    // Each boundary prices at the faster measured row of the TileLang kernel
-    // and the one-launch CUDA kernel at its rows per rank.
-    mhc_post_pre: &["vllm_tilelang", "cuda_one_launch"],
+    // The 3xTF32 tensor-core fold (checked against the fork's commit before
+    // timing) is faster from a mean commit length of about 4.
+    kda_commit: &["cuda_persistent_ws", "cuda_persistent_ws_tf32_mma"],
+    // FlashInfer's TRT-LLM routed kernel is faster at a few dozen tokens and
+    // below (the vLLM fork's choice on this layout).
+    routed_moe: &[
+        "cutedsl_routed_fused_fc1_fc2_sm100",
+        "flashinfer_trtllm_routed_sm100",
+    ],
+    // DeepSelect wins past 32K contexts, vLLM's persistent top-k below.
+    dsa_topk_decode: &["deep_select", "vllm_cuda"],
+    dsa_topk_prefill: SSENGINE_PREFILL_KERNELS.dsa_topk_prefill,
+    // Each boundary prices at the fastest measured row of the TileLang
+    // kernel, the one-launch CUDA kernel and DeepGEMM's mega mHC kernel
+    // (SSEngine's prefill boundary) at its rows per rank.
+    mhc_post_pre: &[
+        "vllm_tilelang",
+        "cuda_one_launch",
+        "deepgemm_mega_nonshifted",
+    ],
     mhc_sum_post_pre: &["vllm_tilelang_post_addend", "cuda_one_launch"],
     // The fork's eager torch glue, as the vLLM tag.
     dsa_fork_glue: &["torch_vllm"],
+    // The fused routed MoE behind the triggered fixed-pattern exchange with a
+    // PDL router, shared-expert GEMMs capped at 64 SMs: capped + triggered
+    // block with the shared expert (Slurm 21728) minus the uncapped,
+    // untriggered block without it (21710), 4.52 / 6.54 / 5.26 / 6.12 us at
+    // 8 / 32 / 128 / 256 rows per rank. Fitted in
+    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
+    // and (uncapped) shared expert; residual -0.7 / -1.6 / +0.4 / +1.2 us.
+    moe_shared_overlap: 0.9557,
 };
+
+/// Verify windows (`1 + draft_tokens`) the vendored `cuda_persistent_wy_mma`
+/// conv + verify is compiled for (`-DSQ`, a compile-time parameter).
+pub const WY_MMA_CONV_VERIFY_WINDOWS: [u32; 2] = [4, 8];
+
+/// [`DESIGN_KERNELS`] at draft depth `draft_tokens`: at a verify window the
+/// vendored conv + verify has no build for, the fork's CuTe RecoverSSM verify
+/// (the only other kernel for the default conv pages).
+pub fn design_kernels(draft_tokens: u32) -> Glm53FlashDflash2Kernels {
+    let kda_conv_verify = if WY_MMA_CONV_VERIFY_WINDOWS.contains(&(draft_tokens + 1)) {
+        DESIGN_KERNELS.kda_conv_verify
+    } else {
+        crate::worklet::RECOVERSSM_CUTE_BACKENDS
+    };
+    Glm53FlashDflash2Kernels {
+        kda_conv_verify,
+        ..DESIGN_KERNELS
+    }
+}
 
 /// `sel` (this tag) as the `glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2`
 /// selector it fixes (module doc).
@@ -119,6 +169,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         model,
         ep_size,
         kda_tp_gpus,
+        rank_token_budget,
         max_model_len,
         routing,
         routing_seed,
@@ -127,10 +178,20 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         cudagraph_capture_sizes,
         indexer_max_logits_mb,
         draft_tokens,
+        expert_exchange,
+        dsa_context_parallel,
+        layer_context_parallel,
     } = sel
     else {
         bail!("{sel:?} is not {ARCH_TAG}");
     };
+    ensure!(
+        matches!(
+            expert_exchange,
+            ExpertExchange::FixedPattern | ExpertExchange::MegaMoe
+        ),
+        "{ARCH_TAG}: expert_exchange is fixed_pattern or mega_moe, not {expert_exchange:?}"
+    );
     ensure!(
         *kda_tp_gpus >= 1 && ep_size % kda_tp_gpus == 0,
         "{ARCH_TAG}: kda_tp_gpus {kda_tp_gpus} must divide ep_size {ep_size}"
@@ -139,6 +200,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         model: model.clone(),
         ep_size: *ep_size,
         kda_tp_gpus: *kda_tp_gpus,
+        rank_token_budget: *rank_token_budget,
         kda_gate_b_merged: true,
         max_model_len: *max_model_len,
         routing: *routing,
@@ -151,7 +213,7 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         draft_tokens: *draft_tokens,
         kda_state_dtype: KdaStateDtype::Bf16,
         kda_spec_verify: KdaSpecVerify::Recoverssm,
-        expert_exchange: ExpertExchange::FixedPattern,
+        expert_exchange: *expert_exchange,
         mhc_fused_saving_us: None,
         dsa_glue: DsaGluePricing::ForkLaunchList,
         dsa_hidden_gemm: DsaHiddenGemmMode::Fp32SplitStateWriter,
@@ -163,14 +225,13 @@ pub fn target_selector(sel: &IterArchSel) -> Result<IterArchSel> {
         router_gate_once: true,
         moe_input_copy: false,
         moe_combine_add_in_mhc_post: true,
-        moe_shared_overlap: MoeSharedOverlap::Exposed,
-        moe_shared_pair_file: None,
-        moe_shared_pair_column: Some(MoeSharedPair::FUSED_CAP64_TRIGGER.into()),
         draft_attention: DraftAttention::Fa4Fp8NosplitFrom16,
         draft_topk: DraftTopk::ThresholdSmallRows,
         draft_context_kv_store: true,
         draft_qk_norm_rope_kv_write: true,
         draft_conv_residual_norm: true,
+        dsa_context_parallel: *dsa_context_parallel,
+        layer_context_parallel: *layer_context_parallel,
     })
 }
 
@@ -222,7 +283,6 @@ mod tests {
                 "dsa_q_absorb_fp8_backend": "cuda_tcgen05",
                 "dsa_topk_page_table_backend": "cuda_row_scan_compact",
                 "moe_combine_add_in_mhc_post": true,
-                "moe_shared_pair_column": "fused_cap64_trig",
                 "draft_attention": "fa4_fp8_nosplit_from16",
                 "draft_topk": "threshold_small_rows",
                 "draft_context_kv_store": true,
@@ -247,6 +307,29 @@ mod tests {
             assert!(
                 seen.insert(ours.0),
                 "kda_tp_gpus {b} built another b's tree"
+            );
+        }
+    }
+
+    /// Catches a draft depth priced on the vendored conv + verify at a
+    /// window it has no build for.
+    #[test]
+    fn depths_without_a_wy_mma_build_verify_on_the_fork_kernel() {
+        for k in 1..=7 {
+            let kernels = design_kernels(k);
+            let expected = if k == 3 || k == 7 {
+                DESIGN_KERNELS.kda_conv_verify
+            } else {
+                crate::worklet::RECOVERSSM_CUTE_BACKENDS
+            };
+            assert_eq!(kernels.kda_conv_verify, expected, "k {k}");
+            assert_eq!(
+                Glm53FlashDflash2Kernels {
+                    kda_conv_verify: DESIGN_KERNELS.kda_conv_verify,
+                    ..kernels
+                },
+                DESIGN_KERNELS,
+                "k {k}"
             );
         }
     }

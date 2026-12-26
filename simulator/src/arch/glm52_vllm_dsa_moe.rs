@@ -1546,6 +1546,7 @@ impl NormalizedBatch {
                             requires_padding: false,
                         }
                     }),
+                    indexer_logits_pairs: None,
                 },
             })
             .collect();
@@ -1587,6 +1588,7 @@ fn attention_input(
             context_lens: None,
             requires_padding: false,
         }),
+        indexer_logits_pairs: None,
     }
 }
 

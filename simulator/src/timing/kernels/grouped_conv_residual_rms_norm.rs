@@ -2,11 +2,11 @@
 //! within each block) fused with the residual add and the RMSNorm that follows
 //! it. The Python `GroupedConvResidualRmsNormArgs` dataclass owns the schema.
 //!
-//! One axis, the row count -> `Cache1DLinear`.
+//! One axis, the row count in whole blocks of `block_len` -> `Cache1DLinear`.
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::CacheKind;
-use crate::timing::kernels::draft_rows::draft_row_axis;
+use crate::timing::kernels::draft_rows::draft_block_row_axis;
 use crate::timing::kernels::engine::{register_kernel, KernelSpec};
 use crate::timing::sweep::SweepGrid;
 use crate::timing::{Dim, KernelConfig, SweepCoords};
@@ -37,8 +37,9 @@ impl KernelSpec for GroupedConvResidualRmsNormSpec {
 
     const KIND: KernelKind = "grouped_conv_residual_rms_norm";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        SweepGrid::new(vec![draft_row_axis()])
+    /// Rows are whole draft blocks (the fork's kernel asserts it).
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        SweepGrid::new(vec![draft_block_row_axis(config.block_len)])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {

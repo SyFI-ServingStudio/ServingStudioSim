@@ -39,7 +39,7 @@ use super::build_chunked_prefill_worker::with_chunked_scheduling;
 use super::iter_batch_worker::{IterBatchWorker, SpeculativeWorker};
 use crate::worker::workers::iter_build_essentials::{
     kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
-    resolve_kv_accounting, with_host_tiers,
+    resolve_kv_accounting, with_hisparse_host_tier, with_host_tiers,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -162,13 +162,15 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         essentials.sampler,
         prefix_cache_logger,
     );
-    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
-    let kv_store = with_host_tiers(
+    let (kv_store, tier_bytes) = with_hisparse_host_tier(
         kv_store,
         TierBytes::of_layout(&kv_cache_layout).per_gpu(num_attn_shards),
+        model.kv_host_offload(),
+        num_attn_shards,
         config,
-        essentials.tiers_reports,
     );
+    // Host tiers behind each rank's HBM, as on `chunked_prefill`.
+    let kv_store = with_host_tiers(kv_store, tier_bytes, config, essentials.tiers_reports);
     let balance = LoadBalance::for_dp(num_partitions, config.dp_placement);
     // One seed for the completion that retires each verify and the execution
     // that bills its commit.
@@ -187,17 +189,37 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
     let max_running_requests = model.max_running_requests();
     let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id)
         .with_max_running_requests(max_running_requests);
+    let mut execution =
+        SpeculativeIterExecution::new(Arc::clone(&model), essentials.cost, draft_tokens, acceptance_seed);
+    // DSA context parallel: copies charged in KV, placement in admission, the
+    // water-fill split in execution.
+    let (kv_store, admission) = match config.dsa_cp {
+        Some(dsa_cp) => {
+            let facts = model
+                .dsa_context_parallel()
+                .expect("dsa_cp needs an arch compiled with dsa_context_parallel: true");
+            assert_eq!(
+                usize::from(facts.ranks),
+                num_partitions,
+                "dsa_cp spans every attention DP rank"
+            );
+            execution = execution.with_dsa_cp(dsa_cp.scope);
+            (
+                kv_store.with_dsa_cp_copy(
+                    &facts.copy_layout,
+                    f64::from(dsa_cp.copy_reserve_ppm) / 1e6,
+                ),
+                admission.with_dsa_cp(dsa_cp),
+            )
+        }
+        None => (kv_store, admission),
+    };
 
     SpeculativeParts {
         context: essentials.context,
         kv_store,
         admission,
-        execution: SpeculativeIterExecution::new(
-            model,
-            essentials.cost,
-            draft_tokens,
-            acceptance_seed,
-        ),
+        execution,
         allocation_base: essentials.allocation_base,
         num_attn_shards,
         kv_accounting,

@@ -43,6 +43,10 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
     gpu_name: &str,
     cluster: SharedGpuCluster,
 ) -> PdSpeculativeDecodeWorker<M> {
+    assert!(
+        config.dsa_cp.is_none(),
+        "dsa_cp is a prefill placement; a pd decode pool runs none"
+    );
     let parts = speculative_parts(
         id,
         pool_tag,

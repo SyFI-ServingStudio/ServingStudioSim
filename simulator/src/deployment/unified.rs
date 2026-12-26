@@ -728,6 +728,7 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+            | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -768,31 +769,10 @@ impl Deployment for UnifiedDeployment {
                     &g.worker,
                 )
             }
-            IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
-                ep_size,
-                nvl_num_gpu,
-                max_model_len,
-                routing,
-                routing_seed,
-                expert_popularity_file,
-                token_corpus_file,
-                cudagraph_capture_sizes,
-                ..
-            } => {
+            sel @ IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
                 ensure_hp_or_chunked_worker("GLM-5.2 NVFP4 DP attention", &g.worker)?;
                 let model = Arc::new(arch_build::glm52_vllm_nvfp4_dp_attn_dsa_moe(
-                    model_spec,
-                    *ep_size,
-                    *nvl_num_gpu,
-                    *max_model_len,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    cudagraph_capture_sizes,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
+                    sel, &gpu_name, MODEL_NAME, bridge,
                 )?);
                 assemble_hp_or_chunked_flow(
                     "GLM-5.2 NVFP4 DP attention",
@@ -1125,9 +1105,11 @@ pub(super) fn colocated_worker_config(
             prefix_tiers,
             ..
         } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
-        IterWorkerSel::Speculative { prefix_tiers, .. } => {
-            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?
-        }
+        IterWorkerSel::Speculative {
+            external_decode,
+            prefix_tiers,
+            ..
+        } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
         _ => {}
     }
     Ok(worker_config)
@@ -1318,6 +1300,7 @@ pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
         | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -1481,6 +1464,15 @@ pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
                 gpu_name,
                 model_name,
                 bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. } => {
+            let model = Arc::new(arch_build::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                arch, gpu_name, model_name, bridge,
             )?);
             {
                 drop(guard);
@@ -1916,10 +1908,12 @@ pools:
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
+            dsa_cp: Default::default(),
             pd_decode_rank_cap: None,
             pd_handoff_queue: None,
             pd_early_handoff: None,
             pd_decode_select: None,
+            external_decode: false,
         }
     }
 
@@ -2021,6 +2015,29 @@ pools:
             .to_string();
         assert!(error.contains("pd_decode_rank_cap"), "{error}");
         assert!(colocated_worker_config("pd decode", &worker, None, &io).is_ok());
+    }
+
+    /// Catches a speculative worker that drops `external_decode` (a
+    /// prefill-only run would then decode in place).
+    #[test]
+    fn a_speculative_worker_carries_external_decode() {
+        let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
+            "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
+                 log_output_token_times: false }",
+        )
+        .expect("io parses");
+        let mut worker = speculative_worker(3);
+        let config = colocated_worker_config("unified", &worker, None, &io).unwrap();
+        assert!(!config.external_decode);
+        let IterWorkerSel::Speculative {
+            external_decode, ..
+        } = &mut worker
+        else {
+            unreachable!()
+        };
+        *external_decode = true;
+        let config = colocated_worker_config("unified", &worker, None, &io).unwrap();
+        assert!(config.external_decode);
     }
 
     #[test]

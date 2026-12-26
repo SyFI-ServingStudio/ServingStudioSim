@@ -637,6 +637,7 @@ mod tests {
             draft_tokens: 7,
             groups: vec![group],
             tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
         }
     }
 

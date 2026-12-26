@@ -364,13 +364,17 @@ pub fn site(key: String, info: impl FnOnce() -> SiteInfo) -> Arc<LookupSite> {
 pub fn summary() -> Vec<Entry> {
     let map = registry().lock().unwrap_or_else(|e| e.into_inner());
     let mut entries: Vec<Entry> = map.values().flat_map(|site| site.entries()).collect();
-    entries.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then_with(|| a.kernel.cmp(b.kernel))
-            .then_with(|| a.role.cmp(&b.role))
-    });
+    sort_entries(&mut entries);
     entries
+}
+
+/// Most hits first, then kernel and role; the serialized entry breaks the
+/// remaining ties, so the order never depends on the registry's `HashMap`
+/// iteration order (two sites can share a role, one site several keys).
+fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by_cached_key(|e| {
+        (std::cmp::Reverse(e.count), e.kernel, e.role.clone(), serde_json::to_string(e).unwrap_or_default())
+    });
 }
 
 /// Log the end-of-run tally, one line per fired key, and return it.
@@ -444,6 +448,24 @@ mod tests {
             got_ms,
             edge_ms: Some(edge_ms),
         }
+    }
+
+    /// Entries tied on count, kernel and role still come out in one order,
+    /// whatever order the registry handed them over in.
+    #[test]
+    fn summary_order_is_total() {
+        let site = site_1d();
+        site.note(&[0.5], CoverageFlags::EXTRAPOLATED, false, context(1.0, 1.0));
+        site.note(&[9000.0], CoverageFlags::EXTRAPOLATED, false, context(3.0, 2.0));
+        let entries = site.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].count, entries[1].count);
+        let mut forward = entries.clone();
+        let mut backward: Vec<Entry> = entries.into_iter().rev().collect();
+        sort_entries(&mut forward);
+        sort_entries(&mut backward);
+        let json = |v: &[Entry]| serde_json::to_string(v).unwrap();
+        assert_eq!(json(&forward), json(&backward));
     }
 
     #[test]
