@@ -3280,6 +3280,8 @@ pub fn build_iter_model(
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
         | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
         | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4OfficialDcp8 { .. }
+        | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
         | IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
             bail!("timing-predict: use arch.speculative_iter for a speculative model")
@@ -3504,8 +3506,85 @@ pub fn build_speculative_iter_model(
                 *draft_tokens,
             ))
         }
+        IterArchSel::MinimaxM4OfficialDcp8 { draft_tokens, .. }
+        | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Ok((
+            Box::new(minimax_m4_official(selector, gpu, name, bridge)?),
+            *draft_tokens,
+        )),
         _ => bail!("timing-predict speculative_iter requires a speculative architecture"),
     }
+}
+
+/// MiniMax's DCP8 or TP7-batch decode plan, as its selector describes it
+/// (`arch::minimax_m4_official`).
+pub fn minimax_m4_official(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::minimax_m4_official::OfficialModel> {
+    use crate::arch::minimax_m4_official::{self as msa, OfficialStack, Plan};
+    let (model, draft, depth, plan) = match sel {
+        IterArchSel::MinimaxM4OfficialDcp8 {
+            model,
+            draft_config,
+            draft_tokens,
+            max_model_len,
+            request_block_popularity_file,
+        } => (
+            model,
+            draft_config,
+            *draft_tokens,
+            Plan {
+                stack: OfficialStack::Dcp8,
+                max_context: *max_model_len,
+                max_requests: 1,
+                pool_pages: None,
+                request_block_popularity_file: request_block_popularity_file
+                    .as_ref()
+                    .map(Into::into),
+                router_bias: None,
+            },
+        ),
+        IterArchSel::MinimaxM4OfficialTp7Batch {
+            model,
+            draft_config,
+            draft_tokens,
+            max_model_len,
+            request_block_popularity_file,
+            max_requests,
+            kv_pool_pages,
+            router_bias_scale,
+        } => (
+            model,
+            draft_config,
+            *draft_tokens,
+            Plan {
+                stack: OfficialStack::Tp7Batch,
+                max_context: *max_model_len,
+                max_requests: *max_requests,
+                pool_pages: Some(*kv_pool_pages),
+                request_block_popularity_file: request_block_popularity_file
+                    .as_ref()
+                    .map(Into::into),
+                router_bias: Some(*router_bias_scale),
+            },
+        ),
+        _ => bail!("expected an official DCP8 or TP7-batch decode selector"),
+    };
+    anyhow::ensure!(
+        model.num_layers.is_none() && model.sim_num_layers.is_none(),
+        "the official graphs run the full checkpoint depth"
+    );
+    msa::build(
+        name,
+        gpu,
+        std::path::Path::new(&model.model_config),
+        std::path::Path::new(draft),
+        plan,
+        depth,
+        bridge,
+    )
 }
 
 /// Build ONE AFD attn-side model from its selector, boxed as `dyn` — the
@@ -3786,6 +3865,8 @@ fn build_arch(
                     | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
                     | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
                     | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+                    | IterArchSel::MinimaxM4OfficialDcp8 { .. }
+                    | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
                     | IterArchSel::MinimaxM4TpAttnEpMoeDspark {
                         draft_tokens: 1.., ..
                     }

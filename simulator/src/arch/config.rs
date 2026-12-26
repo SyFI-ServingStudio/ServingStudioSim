@@ -2090,6 +2090,52 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
+    /// MiniMax's own eight-rank DCP8 decode graph for one request
+    /// (`arch::minimax_m4_official`), on the `speculative` worker.
+    MinimaxM4OfficialDcp8 {
+        #[serde(flatten)]
+        model: ModelSpec,
+        #[param(cache_key)]
+        draft_config: String,
+        #[param(cache_key)]
+        draft_tokens: u32,
+        max_model_len: u32,
+        /// Per-layer expert inclusion over whole verify blocks of a workload
+        /// (`model/expert_popularity/*.request_blocks.json`). Unset: routed
+        /// rows draw equiprobable top-k experts.
+        #[serde(default)]
+        #[param(cache_key)]
+        request_block_popularity_file: Option<String>,
+    },
+    /// MiniMax's own eight-rank TP7-batch decode graphs
+    /// (`arch::minimax_m4_official`): index on rank 0, attention on ranks
+    /// 1..8, request-count segments up to `max_requests`, on the
+    /// `speculative` worker.
+    MinimaxM4OfficialTp7Batch {
+        #[serde(flatten)]
+        model: ModelSpec,
+        #[param(cache_key)]
+        draft_config: String,
+        #[param(cache_key)]
+        draft_tokens: u32,
+        max_model_len: u32,
+        /// Per-layer expert inclusion over whole verify blocks of a workload
+        /// (single- and multi-request populations). Unset: routed rows draw
+        /// equiprobable top-k experts.
+        #[serde(default)]
+        #[param(cache_key)]
+        request_block_popularity_file: Option<String>,
+        /// Requests the captured graphs hold (1..=64): the most that run.
+        #[param(cache_key)]
+        max_requests: u32,
+        /// 512-token pages in the plan's fixed target page pool.
+        #[param(cache_key)]
+        kv_pool_pages: u64,
+        /// Router bias scale the request-block population was drawn with.
+        #[serde(default)]
+        #[param(default = 0.0, cache_key)]
+        router_bias_scale: f64,
+    },
     /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`, released precision:
     /// MXFP8 projections, NVFP4 routed experts and index cache) verifying its
     /// DSpark block proposer: TP attention and dense FFN with a
@@ -2407,6 +2453,8 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4Pp { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4OfficialDcp8 { model, .. }
+            | Self::MinimaxM4OfficialTp7Batch { model, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4Pp { model, .. } => model,
@@ -2441,6 +2489,8 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4OfficialDcp8 { max_model_len, .. }
+            | Self::MinimaxM4OfficialTp7Batch { max_model_len, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4Pp { max_model_len, .. } => Ok(*max_model_len),

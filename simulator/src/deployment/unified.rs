@@ -733,7 +733,9 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
             | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
-            | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. } => {
+            | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
+            | IterArchSel::MinimaxM4OfficialDcp8 { draft_tokens, .. }
+            | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
                 build_speculative_model(
                     &g.arch,
@@ -1319,7 +1321,9 @@ pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
-        | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => Some(*draft_tokens),
+        | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::MinimaxM4OfficialDcp8 { draft_tokens, .. }
+        | IterArchSel::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Some(*draft_tokens),
         // At draft_tokens 0 the M4 archs run the target alone on the chunked worker.
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. } => {
@@ -1391,6 +1395,16 @@ pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
         IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
         | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
             let model = Arc::new(arch_build::minimax_m4_ep_moe_dspark(
+                arch, gpu_name, model_name, bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::MinimaxM4OfficialDcp8 { .. }
+        | IterArchSel::MinimaxM4OfficialTp7Batch { .. } => {
+            let model = Arc::new(arch_build::minimax_m4_official(
                 arch, gpu_name, model_name, bridge,
             )?);
             {
