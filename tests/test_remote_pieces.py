@@ -4,6 +4,7 @@ status parsing, ssh arguments, and the node-side job runner."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -56,6 +57,20 @@ def test_the_version_follows_content_and_commit(repo):
     assert source.tree_version(repo, files, "h1") == first
     assert source.tree_version(repo, files, "h2") != first
     (repo / "a.py").write_text("A = 2\n")
+    assert source.tree_version(repo, files, "h1") != first
+
+
+def test_trace_data_is_versioned_by_size_and_mtime_not_content(repo):
+    files = source.shipped_files(repo)
+    trace = repo / "trace" / "big.csv"
+    first = source.tree_version(repo, files, "h1")
+    stat = trace.stat()
+    # Same size, mtime put back: the content is not read.
+    trace.write_text("y\n")
+    os.utime(trace, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert source.tree_version(repo, files, "h1") == first
+    # A regenerated trace has a new mtime.
+    os.utime(trace, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
     assert source.tree_version(repo, files, "h1") != first
 
 
