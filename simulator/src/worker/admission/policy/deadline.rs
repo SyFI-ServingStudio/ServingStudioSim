@@ -601,6 +601,12 @@ impl<P: PendingOrderPolicy> Deadline<P> {
         }
     }
 
+    /// Whether a force-schedule bound is set (`promote` can make requests
+    /// overdue).
+    pub fn has_bound(&self) -> bool {
+        self.after.is_some()
+    }
+
     /// Put a candidate taken this pass back at the front of `from`.
     pub fn return_head(
         &mut self,
