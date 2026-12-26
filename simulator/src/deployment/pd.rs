@@ -520,8 +520,10 @@ where
         check.receiver_only_parts
     );
 
-    // Each stage is one GPU; the prefill pipelines' GPUs come first.
-    let gpus = usize::from(pg.replicas) * usize::from(layout.depth)
+    // The prefill pipelines' GPUs come first, stage by stage.
+    let gpus = usize::from(pg.replicas)
+        * usize::from(layout.depth)
+        * usize::from(stages[0].gpus_per_replica())
         + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
     let network = cfg.network.clone().unwrap_or_default().cluster_network(
         "pd_kv_transfer",
