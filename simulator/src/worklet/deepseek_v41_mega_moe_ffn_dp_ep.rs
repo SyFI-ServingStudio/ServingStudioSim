@@ -15,8 +15,9 @@
 //! expert, all-gather, reduce-scatter or residual add (DeepInfer capture,
 //! `wt-dsv41-deepinfer/logs/20261114_2_deepinfer_prefill/nsys`). Its EP group
 //! synchronizes inside the kernel, so the group section is one leaf priced at
-//! the busiest rank's token count, with every slot's rows drawn from the
-//! routed demand under DeepInfer's EPLB placement.
+//! the busiest rank's token count and the group total (the mega MoE cache's
+//! skew axis), with every slot's rows drawn from the routed demand under
+//! DeepInfer's EPLB placement.
 //!
 //! DeepInfer's `hc.py` has no mHC side stream, so there is no overlap
 //! boundary: the entry is always the one `mega_mhc` launch.
@@ -64,6 +65,10 @@ pub struct DeepseekV41MegaMoeFfnDpEpWorkletConfig {
     /// Each layer this body stands for, its routed demand over the logical
     /// experts; with the placement it sets every rank's rows in that layer.
     pub layer_demands: Vec<ExpertDemand>,
+    /// The model's routed layers folded into one demand: the skewed cells'
+    /// rows (`MegaMoeKernelConfig::skew_demand`), so one row set prices every
+    /// layer's rank skew while the equal split stays per layer.
+    pub fold_demand: ExpertDemand,
     pub placement: SlotPlacement,
 }
 
@@ -133,9 +138,11 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
                 // DeepInfer's `fp8_mlp` + `mxfp4` checkpoint path (mma fp8xfp4).
                 activation_dtype: DType::Mxfp8E4m3,
                 weight_dtype: DType::Mxfp4E2m1,
+                shared_dtype: DType::Mxfp8E4m3,
                 max_tokens_per_rank: cfg.max_rank_tokens,
                 expert_demand: demand.clone(),
                 placement: cfg.placement,
+                skew_demand: Some(cfg.fold_demand.clone()),
             })
                 .collect(),
             raw_cfg: cfg.clone(),
@@ -199,17 +206,10 @@ impl DeepseekV41MegaMoeFfnDpEpWorklet {
 
     pub fn eval_exchange(&self, input: &DeepseekV41MoeFfnDpEpWorkletInput, ev: &mut Evaluator) {
         // Every rank's rows enter the kernel (padding included: DeepInfer
-        // routes them like any other); the group waits for the busiest.
-        let busiest = input
-            .ranks
-            .iter()
-            .map(|rank| rank.num_tokens)
-            .max()
-            .unwrap_or(0);
-        let group = MegaMoeKernelInput {
-            num_tokens: busiest,
-        };
-        if busiest == 0 {
+        // routes them like any other); the group waits for the busiest, and
+        // the group total sets the expert GEMMs' rows.
+        let group = MegaMoeKernelInput::from_ranks(input.ranks.iter().map(|rank| rank.num_tokens));
+        if group.num_tokens == 0 {
             self.mega_moe.eval_zero(&group, ev);
         } else {
             self.mega_moe.eval(&group, ev);
