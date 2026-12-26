@@ -5861,6 +5861,7 @@ pub fn minimax_m4_ep_moe_dspark(
             num_redundant_experts,
             force_load_balance,
             cudagraph_capture_sizes,
+            ..
         } => {
             parallel = m4::MinimaxM4Parallel {
                 tp_size: *tp_size,
@@ -5897,6 +5898,7 @@ pub fn minimax_m4_ep_moe_dspark(
             num_redundant_experts,
             force_load_balance,
             cudagraph_capture_sizes,
+            ..
         } => {
             parallel = m4::MinimaxM4Parallel {
                 dp_size: *dp_size,
@@ -6004,9 +6006,13 @@ pub fn minimax_m4_ep_moe_dspark(
         num_routed_layers: routed_layers,
     };
     let demand = source.demand(0..routed_layers as usize, parallel.draft_tokens + 1)?;
-    m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
+    let built = m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
         "building MiniMax-M4 TP/DP-attention + EP-MegaMoE + DSpark (often a missing profile.db row)",
-    )
+    )?;
+    match sel.minimax_m4_hisparse().map_err(anyhow::Error::msg)? {
+        None => Ok(built),
+        Some(config) => Ok(built.with_hisparse(&model, config)?),
+    }
 }
 
 /// `minimax_m4_pp`: `pp_size` stages of the DP-attention target graph.

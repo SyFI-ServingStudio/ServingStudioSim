@@ -2484,6 +2484,46 @@ pub enum IterArchSel {
         /// Graph token sizes: rows pad up to the next one. Empty: no padding.
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
+        /// SGLang HiSparse KV offload of the MSA2 shared KV
+        /// (`arch::minimax_m4_ep_moe_dspark::MinimaxM4Model::with_hisparse`),
+        /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
+        /// device buffer, KV token slots per layer, rounded up to whole
+        /// 16-token blocks). Absent: the whole cache stays on the GPU. The
+        /// selection (top-k) comes from the model config; no M4 analytic
+        /// miss curve or kernel model exists, so `hisparse_miss_table` is
+        /// required.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Host DRAM per node for the offloaded KV, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (required with HiSparse: the M4
+        /// tags carry no NVLink-domain size to default from).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the lookahead-2 indexer's
+        /// prefetch (default 0.5; unmeasured for M4).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Replay-measured miss table (JSON, `arch::hisparse::MissTable`) of
+        /// M4 MSA2 block selections at top_k = 2048 tokens; required with
+        /// HiSparse.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_miss_table: Option<String>,
+        /// How a prefill chunk reads a host-resident prefix: `none` (default)
+        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
     },
     /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`) verifying its DSpark
     /// block proposer under DP attention (each rank its own requests, all
@@ -2531,6 +2571,46 @@ pub enum IterArchSel {
         /// Graph token sizes: rows pad up to the next one. Empty: no padding.
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
+        /// SGLang HiSparse KV offload of the MSA2 shared KV
+        /// (`arch::minimax_m4_ep_moe_dspark::MinimaxM4Model::with_hisparse`),
+        /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
+        /// device buffer, KV token slots per layer, rounded up to whole
+        /// 16-token blocks). Absent: the whole cache stays on the GPU. The
+        /// selection (top-k) comes from the model config; no M4 analytic
+        /// miss curve or kernel model exists, so `hisparse_miss_table` is
+        /// required.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Host DRAM per node for the offloaded KV, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (required with HiSparse: the M4
+        /// tags carry no NVLink-domain size to default from).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the lookahead-2 indexer's
+        /// prefetch (default 0.5; unmeasured for M4).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Replay-measured miss table (JSON, `arch::hisparse::MissTable`) of
+        /// M4 MSA2 block selections at top_k = 2048 tokens; required with
+        /// HiSparse.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_miss_table: Option<String>,
+        /// How a prefill chunk reads a host-resident prefix: `none` (default)
+        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
     },
     /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`) under request-owned
     /// attention (tech report §3.3.1): every rank owns its requests' KV,
@@ -2813,12 +2893,69 @@ impl IterArchSel {
             },
             kernel_model: match hisparse_kernel_model {
                 None => None,
-                Some(path) => Some(crate::arch::hisparse::KernelModel::load(path, buffer_tokens)?),
+                Some(path) => Some(crate::arch::hisparse::KernelModel::load(
+                    path,
+                    buffer_tokens,
+                )?),
             },
             prefill: crate::arch::hisparse::HisparsePrefill::parse(hisparse_prefill.as_deref())?,
         };
         config.validate()?;
         Ok(Some(config))
+    }
+
+    /// The MiniMax-M4 TP/DP tags' `hisparse_*` params as one config, `None`
+    /// unless `hisparse_buffer_tokens` is set. Not yet validated: the model's
+    /// block selection fixes `top_k` and rounds the buffer to whole blocks,
+    /// then `MinimaxM4Model::with_hisparse` validates and rejects what M4
+    /// cannot price (no miss table, no `gpus_per_node`).
+    pub fn minimax_m4_hisparse(
+        &self,
+    ) -> Result<Option<crate::arch::hisparse::HisparseConfig>, String> {
+        let (Self::MinimaxM4TpAttnEpMoeDspark {
+            hisparse_buffer_tokens,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_miss_table,
+            hisparse_prefill,
+            ..
+        }
+        | Self::MinimaxM4DpAttnEpMoeDspark {
+            hisparse_buffer_tokens,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_miss_table,
+            hisparse_prefill,
+            ..
+        }) = self
+        else {
+            return Ok(None);
+        };
+        let Some(buffer_tokens) = *hisparse_buffer_tokens else {
+            return Ok(None);
+        };
+        let defaults = crate::arch::hisparse::HisparseConfig::default();
+        Ok(Some(crate::arch::hisparse::HisparseConfig {
+            buffer_tokens,
+            host_dram_gb_per_node: hisparse_host_dram_gb_per_node
+                .unwrap_or(defaults.host_dram_gb_per_node),
+            gpus_per_node: *hisparse_gpus_per_node,
+            h2d_gb_per_s: hisparse_h2d_gb_per_s.unwrap_or(defaults.h2d_gb_per_s),
+            exposed_io_fraction: hisparse_exposed_io_fraction
+                .unwrap_or(defaults.exposed_io_fraction),
+            miss_table: match hisparse_miss_table {
+                None => None,
+                Some(path) => Some(std::sync::Arc::new(crate::arch::hisparse::MissTable::load(
+                    path,
+                )?)),
+            },
+            prefill: crate::arch::hisparse::HisparsePrefill::parse(hisparse_prefill.as_deref())?,
+            ..defaults
+        }))
     }
 
     /// The model identity/dims this arch operates on (every variant carries it).
