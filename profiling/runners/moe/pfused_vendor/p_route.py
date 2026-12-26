@@ -1,6 +1,7 @@
 # Vendored kernel source, temporary: delete once the kernel ships as a callable package.
 # Origin: untracked development tree moe-copy-gap/lanes/P_fused/p_route.py, tree HEAD d3563d86, file mtime 2026-11-12 23:58 PST.
 # Only change: compile-time config is read from the module global _PFUSED_CFG (a dict) instead of os.environ.
+# Expert count (ported from ssengine-5.3-flash-decode a7b4b84): P_NE sizes the gate banks / weight prefetch, router ME 64|128.
 """Lane P copy of lane O's router (p_route.cuh, + zero-fill of out in the router, bits & 16). ORouter has the same output attributes as lane N's RouterN."""
 import os
 import torch
@@ -32,7 +33,9 @@ class PRouter:
         assert K == 8 and H == 4096 and slots % 128 == 0
         self.tb, self.nt, self.mode = cfg
         assert T % self.tb == 0
+        assert E <= 128, 'router expert capacity'
         self.E, self.slots = E, slots
+        self.me = 64 if E <= 64 else 128  # r20: histogram / ghist row / tile-table offset capacity (table at counts + me)
         self.bits = int(pdl) | (2 if through_perm else 0) | (0 if copy else 4) | (16 if zout is not None else 0) | (32 if carve else 0) | (64 if zlast else 0) | (128 if nloc is not None else 0)
         self.zout = zout if zout is not None else torch.zeros(16, dtype=torch.int32, device="cuda")
         if nloc is not None:
@@ -45,15 +48,15 @@ class PRouter:
             # counts + tile table (round 8). R20: the table is 2 * ntc * S + 160 ints (ntc <= 32 weight tiles per token tile,
             # S = token tiles <= E * slots / 128); the old fixed 16384 overflowed at S > 507 (u) / 253 (t) -> T=65536 crash.
             assert slots <= 256 * 128, 'table entry token-tile field is 8 bits'
-            self.cbuf = torch.full((64 + max(16384, 64 * (E * slots // 128) + 160),), -1, dtype=torch.int32, device=dev)
-            self.cbuf[:64].zero_()
+            self.cbuf = torch.full((self.me + max(16384, 64 * (E * slots // 128) + 160),), -1, dtype=torch.int32, device=dev)
+            self.cbuf[:self.me].zero_()
             self.cbuf[8192:8192 + 1344].zero_()  # round 12 P_FLAG flag area (r12b layout)
             self.counts = self.cbuf[:E]
             self.perm = torch.full((E, slots), -1, dtype=torch.int32, device=dev)
             self.route_w = torch.zeros(E, slots, dtype=torch.float32, device=dev)
             self.sfb = torch.zeros(E, slots // 128, H // 64, 32, 4, 4, dtype=torch.uint8, device=dev)
             self.xg = torch.zeros(E, slots, H // 2, dtype=torch.uint8, device=dev)
-        self.ghist = torch.zeros(T // self.tb * 64, dtype=torch.int32, device=dev)
+        self.ghist = torch.zeros(T // self.tb * self.me, dtype=torch.int32, device=dev)
         self.gbar = torch.zeros(2, dtype=torch.int32, device=dev)
         self.pslot = torch.full((T * 8,), -1, dtype=torch.int32, device=dev)
         self.m = mod(build_dir)
