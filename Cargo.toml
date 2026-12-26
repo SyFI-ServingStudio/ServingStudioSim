@@ -19,6 +19,9 @@ path = "simulator/src/main.rs"
 path = "simulator/src/lib.rs"
 
 [dependencies]
+# Scratch log dirs for the structural commands (`probe_config` in main.rs) and
+# temp dirs/files for the L7 frontend, tick-driver and parquet writer tests.
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 # `rc` enables Serialize/Deserialize for the `Arc<str>` name on `LookupResult`
 # (cheap clone on the hot lookup path — see timing/result.rs).
@@ -88,8 +91,6 @@ memmap2 = "0.9"
 dhat-heap = ["dep:dhat"]
 
 [dev-dependencies]
-# Temp dirs/files for L7 frontend + tick-driver + parquet writer tests.
-tempfile = "3"
 # Statistical microbenchmark harness for the cache-lookup hot path
 # (benches/cache_lookup.rs). `default-features = false` drops the plotters/rayon
 # pulls; we only need the sampling + confidence-interval estimates.

@@ -264,6 +264,18 @@ impl RunConfig {
         }
     }
 
+    /// Point `log_dir` at a fresh temporary directory, removed when the returned
+    /// guard drops: for a command that builds the flow without simulating (cache
+    /// fill, dry run, KV report, backend enumeration). Building workers opens
+    /// their `cost_log` streams, or removes an earlier run's files when cost
+    /// logging is off, so building against the run's own `log_dir` would clear
+    /// the evidence of the simulation that wrote it.
+    pub fn log_to_scratch(&mut self) -> std::io::Result<tempfile::TempDir> {
+        let scratch = tempfile::tempdir()?;
+        self.io_mut().log_dir = scratch.path().to_owned();
+        Ok(scratch)
+    }
+
     /// The per-deployment stage vocabulary (`code → "category:detail"` names) written
     /// into `run_meta.json` so the analyzer can decode the `request_slo`
     /// stage-transition codes. Barebone and HP unified share `UnifiedStage`.
@@ -503,6 +515,18 @@ pools:
         arch: { type: llama3_dense_tp, model_config: "model/config/llama3_8b.json", fp8: false, tp_size: 4 }
         worker: { type: barebone, attn_gpu_memory_gb: 80.0 }
 "#;
+
+    #[test]
+    fn a_scratch_log_dir_leaves_the_runs_own_dir_and_goes_with_its_guard() {
+        let mut cfg: RunConfig = serde_yaml::from_str(UNIFIED_YAML).expect("parse unified yaml");
+        let scratch = cfg.log_to_scratch().expect("scratch dir");
+        let dir = cfg.io().log_dir.clone();
+        assert_ne!(dir, std::path::PathBuf::from("logs/smoke"));
+        assert_eq!(dir, scratch.path());
+        assert!(dir.is_dir());
+        drop(scratch);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn unified_yaml_roundtrip() {

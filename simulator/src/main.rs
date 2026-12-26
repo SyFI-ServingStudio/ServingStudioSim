@@ -463,6 +463,15 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The config of a command that builds the flow but runs no simulation, logging
+/// into a scratch directory ([`RunConfig::log_to_scratch`]) so the run's own
+/// `log_dir` keeps its evidence. The directory goes when the guard drops.
+fn probe_config(path: &Path) -> anyhow::Result<(RunConfig, tempfile::TempDir)> {
+    let mut cfg = load_config(path)?;
+    let scratch = cfg.log_to_scratch().context("creating a scratch log directory")?;
+    Ok((cfg, scratch))
+}
+
 /// `build-cache-only` — collect every miss in one walk, then measure them all in
 /// one pass, then exit before the tick loop.
 ///
@@ -481,7 +490,7 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
 /// `issue_collected` does all the measuring. The walk-then-issue sequence is
 /// [`fill_missing_profiles`], shared with `timing-predict`.
 fn cmd_build_cache(config: &Path) -> anyhow::Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _scratch) = probe_config(config)?;
     fill_missing_profiles(|bridge| {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         drop(build_flow(&cfg, bridge, store)?);
@@ -497,7 +506,7 @@ fn cmd_build_cache(config: &Path) -> anyhow::Result<()> {
 /// build would do). Exits before the tick loop. JIT stays off so nothing is
 /// profiled — this is a read-only coverage probe.
 fn cmd_dry_run(config: &Path, report_json: Option<&Path>) -> anyhow::Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _scratch) = probe_config(config)?;
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
     bridge.enable_dry_run();
     let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
@@ -517,13 +526,9 @@ fn cmd_dry_run(config: &Path, report_json: Option<&Path>) -> anyhow::Result<()> 
 
 /// `kv-cache` — build the flow structure only (no Python, `profile.db` or GPU)
 /// and print every KV pool's report (`raw/kv_cache.json`'s document with
-/// `--json`). Workers open their
-/// log streams at construction, which clears an earlier run's files, so the
-/// build logs into a scratch directory under `TMPDIR` instead of `log_dir`.
+/// `--json`). Logs into a scratch directory ([`probe_config`]).
 fn cmd_kv_cache(config: &Path, json: bool) -> anyhow::Result<()> {
-    let mut cfg = load_config(config)?;
-    let scratch = std::env::temp_dir().join(format!("simulator-kv-cache-{}", std::process::id()));
-    cfg.io_mut().log_dir = scratch.clone();
+    let (cfg, _scratch) = probe_config(config)?;
     // KV capacity needs the layout and the worker options, never a kernel time:
     // build structure only, with no Python, profile.db or GPU.
     let bridge = PerfApiBridge::structure_only();
@@ -537,11 +542,6 @@ fn cmd_kv_cache(config: &Path, json: bool) -> anyhow::Result<()> {
             simulator::log::kv_cache_text(&cluster)
         }
     });
-    if let Err(error) = std::fs::remove_dir_all(&scratch) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!("removing {}: {error}", scratch.display());
-        }
-    }
     print!("{}", printed?);
     if json {
         println!();
@@ -556,7 +556,7 @@ fn cmd_kv_cache(config: &Path, json: bool) -> anyhow::Result<()> {
 /// map (dedup by `(pool, name)`, dtype parsed from `config`, options from the
 /// Python capability table). Structural only — no `profile.db`, no CUDA device.
 fn cmd_emit_backends(config: &Path) -> anyhow::Result<()> {
-    let cfg = load_config(config)?;
+    let (cfg, _scratch) = probe_config(config)?;
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
     bridge.enable_enumerate();
     let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
