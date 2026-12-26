@@ -266,6 +266,29 @@ reconcile exactly with the safetensors header (176,943,899,520 body,
 `qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified.json` (286) maps
 `draft_tokens = 1`, which compiles no recurrent MTP pass.
 
+MiniMax-M4 (`MiniMaxM4ForCausalLM`, from the released definition; no checkpoint) is
+one first dense layer, three more dense layers and 64 MoE layers, all on MSA2
+(`attention/msa2.py`: one shared FP8 K/V vector, top-128 pages of 16 tokens with
+the current page forced in, NVFP4 indexer over 4:1 pooled keys), with its dense
+DSpark proposer (`models/dspark.py` `dense_stacks`) as staged stacks. MSA2 work is
+not linear in the KV total, so every M4 arch logs per-request decode KV lengths; a
+speculative arch run at `draft_tokens: 0` is labelled as a plain causal LM. The
+pooling row is split by phase (`index_pool.prefill` / `.decode`). Under
+`moe_path: mega_moe` the routed leaf also runs the shared expert, so `floors.py`
+takes the shared rows' work from that leaf's R5 too (`_MEGA_MOE_SHARED_ARCHS`)
+instead of counting it twice. Maps cover the shipped knob set (fused attention
+prologue, `nvfp4_shared_expert: best`): `minimax_m4_{tp,dp}_attn_ep_moe_dspark.json`
+(DSpark, draft locations included) and `..._target.json` (`draft_tokens: 0`) per
+attention layout, and `minimax_m4_pp.json` for the PP stages. The fused prologue
+location carries the QK norms, the KV append and the whole pooled index-key path.
+Where the simulator charges the faster of two leaves per step (the fused prefill
+and decode indexers, the fused-shared MegaMoE launch under `best`), the rows sit at
+the unfused leaf and the alternative maps to `[]`, so the per-kernel view of a step
+that ran the other one shows the work beside it; worker and pool totals are
+unaffected. A `best` step that runs the separate shared GEMMs prices its routed
+leaf without the shared expert, so that step's floors omit the shared expert's work
+(a lower bound, never a double count).
+
 ## Modality-agnostic workload
 
 `Workload` is **not** a fixed causal-LM struct. The weight/FFN/param side needs only the

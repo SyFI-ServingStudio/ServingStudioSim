@@ -1,0 +1,8 @@
+{
+  "generator": "trace/m4/decode/tile.py",
+  "source": "agentx_full_chain_k1.csv",
+  "source_sha256": "92912e95f2cba181e16d601839f26b9472414fe1efd2217ec3fc26f346007852",
+  "copies": 16,
+  "rows": 6324928,
+  "sha256": "fae1fee66251ba58e6b2c883c8e59b46c7d96af31e2f696d3da3c0705f77de9e"
+}
