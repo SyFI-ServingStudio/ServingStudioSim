@@ -387,11 +387,13 @@ impl NetworkSpec {
     /// The cluster network for `gpus` GPUs of `gpu_name`, on its profiled
     /// transfer curves: NVLink inside a domain, `inter_fabric` across domains.
     /// GPUs that all fit one domain need no inter curve, so none is built.
+    /// `max_intra_bytes`: see [`crate::worker::ClusterNetwork::profiled`].
     pub fn cluster_network(
         &self,
         name: &str,
         gpu_name: &str,
         gpus: usize,
+        max_intra_bytes: Option<u64>,
         bridge: &crate::timing::PerfApiBridge,
     ) -> anyhow::Result<crate::worker::ClusterNetwork> {
         if let Some(nics) = self.nics_per_domain {
@@ -404,7 +406,12 @@ impl NetworkSpec {
             );
         }
         let mut network = if self.domains(gpu_name, gpus)? <= 1 {
-            crate::worker::ClusterNetwork::profiled_within_domain(name, gpu_name, bridge)?
+            crate::worker::ClusterNetwork::profiled_within_domain(
+                name,
+                gpu_name,
+                max_intra_bytes,
+                bridge,
+            )?
         } else {
             if let Some(proxy) = self.inter_profile_gpu.as_deref().filter(|p| *p != gpu_name) {
                 tracing::info!(
@@ -418,6 +425,7 @@ impl NetworkSpec {
                 gpu_name,
                 self.inter_fabric,
                 self.inter_profile_gpu.as_deref(),
+                max_intra_bytes,
                 bridge,
             )?
         };
