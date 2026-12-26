@@ -25,7 +25,7 @@
 
 use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
 use crate::worker::{
-    CostSource, GpuCluster, IterWorker, PipelineHeadEvent, PipelineHeadMsg, PipelineStageEvent,
+    ClusterNetwork, GpuCluster, IterWorker, PipelineHeadEvent, PipelineHeadMsg, PipelineStageEvent,
     PipelineStageMsg, SharedGpuCluster,
 };
 
@@ -329,11 +329,12 @@ where
 {
     /// Build the shared cluster with the activation-transfer `cost`, then the
     /// stage pool. The builders receive the cluster so each worker allocates its
-    /// own GPU and communication group in it.
+    /// own GPU and communication group in it. `cost` is a bare `CostSource`
+    /// (every pair alike) or a fabric-aware `ClusterNetwork`.
     pub fn new(
         requests: SharedRequests,
         cfg: &PpStagePoolConfig,
-        cost: CostSource,
+        cost: impl Into<ClusterNetwork>,
         mut build_head: impl FnMut(WorkerId, &SharedGpuCluster) -> H,
         mut build_follower: impl FnMut(WorkerId, u16, &SharedGpuCluster) -> S,
     ) -> Self {
@@ -389,8 +390,8 @@ mod tests {
     use crate::common::{RequestStore, SessionInput};
     use crate::test_helpers::{text_request, FakeModel};
     use crate::worker::{
-        build_pipeline_head_worker, build_pipeline_stage_worker, PipelineHead, PipelineLayout,
-        PipelineStage, WorkerConfig,
+        build_pipeline_head_worker, build_pipeline_stage_worker, CostSource, PipelineHead,
+        PipelineLayout, PipelineStage, WorkerConfig,
     };
 
     const STAGE_MS: f64 = 1.0;

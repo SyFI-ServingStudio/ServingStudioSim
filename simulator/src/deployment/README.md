@@ -104,6 +104,17 @@ arch pairings are:
 Each side builds its own concrete model (so TP/layout may differ), then
 `assemble_pd_flow` builds a `PdFlow` with one `UnifiedWorkerFactory` per pool.
 
+The KV handoff is priced by one `p2p_inter` curve over infiniband for every
+prefill/decode pair (`build_transfer_cost`); PP stage hand-offs use one
+`p2p_intra` NVLink curve. `PdFlow::new` and `PpFlow::new` take
+`impl Into<ClusterNetwork>`, so a deployment opts into fabric-aware pricing by
+passing `ClusterNetwork::profiled(name, gpu_name, inter_fabric, bridge)` (or
+`ClusterNetwork::by_domain(intra, inter)`) instead of a bare `CostSource`: each
+pair then takes the NVLink curve when both comm groups sit in one NVLink domain
+and the inter curve otherwise. `.with_nics_per_domain(n)` caps inter-domain links
+per side, and `.with_placement(NvlPlacement::Explicit(..))` replaces the default
+packed GPU→domain placement (see `worker/gpu_cluster.rs`).
+
 ## The build cascade (`AfdDeployment`)
 
 `afd` has an attention pool and an FFN pool. The wired arch pairs are

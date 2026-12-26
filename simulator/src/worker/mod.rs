@@ -27,7 +27,9 @@ pub use config::{
     KvAdmissionConfig, KvAdmissionPolicy, PrefillChunkAlignment,
 };
 pub use cost_buffers::CostBuffers;
-pub use gpu_cluster::{CostSource, GpuCluster, GpuInfo, SharedGpuCluster};
+pub use gpu_cluster::{
+    ClusterNetwork, CostSource, GpuCluster, GpuInfo, NvlPlacement, SharedGpuCluster, TransferCost,
+};
 pub use iter_worker::{AfdAttnWorker, AfdFfnWorker, IterWorker};
 pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use types::{
