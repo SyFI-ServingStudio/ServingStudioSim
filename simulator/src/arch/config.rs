@@ -2241,10 +2241,24 @@ pub enum IterArchSel {
         #[serde(default = "default_minimax_m4_tp_dp_size")]
         #[param(default = 1, cache_key)]
         dp_size: u16,
-        /// Which ranks attend a request: `owner` (the rank that holds it).
+        /// Which ranks attend a request: `owner` (the rank that holds it) or
+        /// `dcp` (decode only: KV and index keys sharded by selection block
+        /// over one projection group; needs `dp_size: 1` and
+        /// `attention_prologue: separate`).
         #[serde(default = "default_minimax_m4_attention_placement")]
         #[param(string, default = "owner", choices = MINIMAX_M4_ATTENTION_PLACEMENTS, cache_key)]
         attention_placement: String,
+        /// How the `dcp` exchanges are priced: `fused` (in-kernel NVLink peer
+        /// writes: measured all-gather bandwidth plus `dcp_exchange_sync_us`),
+        /// `nccl` (standalone collectives) or `none` (free, an upper bound).
+        #[serde(default = "default_minimax_m4_dcp_exchange")]
+        #[param(string, default = "fused", choices = MINIMAX_M4_DCP_EXCHANGES, cache_key)]
+        dcp_exchange: String,
+        /// Cross-rank wait per layer (us) of the `fused` DCP exchanges;
+        /// required there, 0 for the other modes.
+        #[serde(default)]
+        #[param(default = 0.0, cache_key)]
+        dcp_exchange_sync_us: f64,
         /// The MSA2 attention prologue, as the TP tag (`fused` | `separate`).
         #[serde(default = "default_minimax_m4_attention_prologue")]
         #[param(string, default = "fused", choices = MINIMAX_M4_ATTENTION_PROLOGUES, cache_key)]
@@ -3217,7 +3231,12 @@ fn default_ergo_max_batch_tokens() -> u32 {
 
 const MINIMAX_M4_INDEXER_SPLITS: [&str; 2] = ["replicated", "rows"];
 const MINIMAX_M4_ATTENTION_PROLOGUES: [&str; 2] = ["fused", "separate"];
-const MINIMAX_M4_ATTENTION_PLACEMENTS: [&str; 1] = ["owner"];
+const MINIMAX_M4_ATTENTION_PLACEMENTS: [&str; 2] = ["owner", "dcp"];
+const MINIMAX_M4_DCP_EXCHANGES: [&str; 3] = ["fused", "nccl", "none"];
+
+fn default_minimax_m4_dcp_exchange() -> String {
+    "fused".to_string()
+}
 
 fn default_minimax_m4_attention_placement() -> String {
     "owner".to_string()

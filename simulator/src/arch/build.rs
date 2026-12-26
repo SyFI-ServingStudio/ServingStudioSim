@@ -5509,6 +5509,8 @@ pub fn minimax_m4_ep_moe_dspark(
             tp_size,
             dp_size,
             attention_placement,
+            dcp_exchange,
+            dcp_exchange_sync_us,
             attention_prologue,
             max_model_len,
             max_batch_tokens,
@@ -5529,7 +5531,11 @@ pub fn minimax_m4_ep_moe_dspark(
                 cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
                 draft_tokens: *draft_tokens,
                 attention_prologue: m4::AttentionPrologue::parse(attention_prologue)?,
-                attention: m4::AttentionPlacement::parse(attention_placement)?,
+                attention: m4::AttentionPlacement::parse(
+                    attention_placement,
+                    dcp_exchange,
+                    *dcp_exchange_sync_us,
+                )?,
                 draft_nccl_all_reduce: *draft_nccl_all_reduce,
                 expert_placement: m4::expert_placement(*num_redundant_experts, *force_load_balance),
                 ..parallel

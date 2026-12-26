@@ -12,7 +12,9 @@
 //!   report §3.3.1): every rank owns its requests (KV, index cache, indexer,
 //!   all-head MSA2), W_q / W_o and the dense FFN TP over projection groups of
 //!   `tp_size`, `dp_size` groups, MegaMoE EP = `tp_size x dp_size` on each
-//!   owner's own rows ([`AttentionPlacement::RequestOwned`]);
+//!   owner's own rows ([`AttentionPlacement::RequestOwned`]); with
+//!   `attention_placement: dcp`, decode-only context-parallel attention over
+//!   one projection group ([`AttentionPlacement::DecodeContextParallel`]);
 //! - `minimax_m4_pp` ([`pp`]): contiguous layer stages, each a DP-attention
 //!   + EP-MegaMoE group of `dp_size` GPUs (prefill).
 //!
@@ -70,6 +72,10 @@ use crate::timing::result::Probe;
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
+};
+pub use crate::worklet::minimax_m4_attn_dcp_tp::DcpExchange;
+use crate::worklet::minimax_m4_attn_dcp_tp::{
+    MinimaxM4AttnDcpTpWorklet, MinimaxM4AttnDcpTpWorkletConfig, MinimaxM4AttnDcpTpWorkletInput,
 };
 use crate::worklet::minimax_m4_attn_owner_tp::{
     MinimaxM4AttnOwnerTpWorklet, MinimaxM4AttnOwnerTpWorkletInput, OwnerAttnInput,
@@ -349,6 +355,9 @@ pub struct MinimaxM4Backends {
     /// The indexer's own key path (separate prologue only).
     pub indexer_kv: Vec<&'static str>,
     pub indexer_elementwise: Vec<&'static str>,
+    /// Decode context parallelism's global top-k merge of the ranks'
+    /// candidate blocks.
+    pub candidate_topk: Vec<&'static str>,
     pub fused_ag_gemm: Vec<&'static str>,
     pub cute_gemm_rs: Vec<&'static str>,
 }
@@ -387,6 +396,7 @@ impl Default for MinimaxM4Backends {
             attn_prologue: vec!["cuda_one_launch"],
             indexer_kv: vec!["tilelang"],
             indexer_elementwise: vec!["triton"],
+            candidate_topk: vec!["deep_select"],
             fused_ag_gemm: vec!["vllm_symm_mem"],
             cute_gemm_rs: vec!["vllm_cutedsl"],
         }
@@ -422,14 +432,23 @@ pub enum AttentionPlacement {
     /// attention; only W_q / W_o (and the dense FFN) are TP over the
     /// projection group (`MinimaxM4AttnOwnerTpWorklet`).
     RequestOwned,
+    /// Decode only, one projection group: every request's KV and index keys
+    /// sharded by selection block over the `tp` ranks, which score, select
+    /// and attend their own blocks and exchange candidates and partial
+    /// outputs (`MinimaxM4AttnDcpTpWorklet`).
+    DecodeContextParallel { exchange: DcpExchange },
 }
 
 impl AttentionPlacement {
-    /// The owner tag's `attention_placement`.
-    pub fn parse(s: &str) -> Result<Self> {
+    /// The owner tag's `attention_placement`, with the DCP exchange keys
+    /// (`dcp_exchange`, `dcp_exchange_sync_us`; checked for `dcp` only).
+    pub fn parse(s: &str, dcp_exchange: &str, dcp_exchange_sync_us: f64) -> Result<Self> {
         match s {
             "owner" => Ok(Self::RequestOwned),
-            other => anyhow::bail!("attention_placement must be owner, got {other:?}"),
+            "dcp" => Ok(Self::DecodeContextParallel {
+                exchange: DcpExchange::parse(dcp_exchange, dcp_exchange_sync_us)?,
+            }),
+            other => anyhow::bail!("attention_placement must be owner or dcp, got {other:?}"),
         }
     }
 }
@@ -490,7 +509,9 @@ impl MinimaxM4Parallel {
     /// attention, else one per TP group.
     pub fn attn_dp_groups(&self) -> u16 {
         match self.attention {
-            AttentionPlacement::HeadParallel => self.dp_size,
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => {
+                self.dp_size
+            }
             AttentionPlacement::RequestOwned => self.ep_size(),
         }
     }
@@ -498,7 +519,9 @@ impl MinimaxM4Parallel {
     /// Ranks one request's attention state is placed on.
     pub fn attn_shards(&self) -> u16 {
         match self.attention {
-            AttentionPlacement::HeadParallel => self.tp_size,
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => {
+                self.tp_size
+            }
             AttentionPlacement::RequestOwned => 1,
         }
     }
@@ -567,7 +590,26 @@ pub fn kv_cache_layout(
     draft: &ErgoDsparkCfg,
     tp_size: u16,
 ) -> KvCacheLayout {
+    kv_cache_layout_placed(model, draft, tp_size, false)
+}
+
+/// [`kv_cache_layout`], with the target's KV and index keys sharded over the
+/// `tp` shards instead of replicated when `context_sharded` (decode context
+/// parallelism: each rank holds `1/tp` of every request's blocks).
+pub fn kv_cache_layout_placed(
+    model: &MinimaxM4ModelCfg,
+    draft: &ErgoDsparkCfg,
+    tp_size: u16,
+    context_sharded: bool,
+) -> KvCacheLayout {
     let tp = u32::from(tp_size);
+    let target = |part: KvCachePart| {
+        if context_sharded {
+            part.sharded(tp)
+        } else {
+            part.replicated(tp)
+        }
+    };
     let layers = u64::from(model.num_hidden_layers);
     let kv_bpt = layers * u64::from(model.head_dim); // FP8: 1 B/elem
     let index_entry = layers * u64::from(index_key_bytes(model.index_head_dim));
@@ -577,16 +619,17 @@ pub fn kv_cache_layout(
         * u64::from(draft.head_dim)
         * 2;
     KvCacheLayout::new()
-        .with_part(KvCachePart::per_token("msa2_kv", kv_bpt, KvPrecision::FP8_E4M3).replicated(tp))
-        .with_part(
-            KvCachePart::compressed(
-                "msa2_index",
-                model.index_compress_ratio,
-                index_entry,
-                KvPrecision::block_scaled(ElementType::Fp4E2m1, ElementType::Fp8E4m3, 16),
-            )
-            .replicated(tp),
-        )
+        .with_part(target(KvCachePart::per_token(
+            "msa2_kv",
+            kv_bpt,
+            KvPrecision::FP8_E4M3,
+        )))
+        .with_part(target(KvCachePart::compressed(
+            "msa2_index",
+            model.index_compress_ratio,
+            index_entry,
+            KvPrecision::block_scaled(ElementType::Fp4E2m1, ElementType::Fp8E4m3, 16),
+        )))
         .with_part(
             KvCachePart::sliding_window(
                 "dspark_draft",
@@ -712,6 +755,7 @@ pub struct MinimaxM4Model {
 enum AttnSublayer {
     Tp(MinimaxM4AttnTpWorklet),
     Owner(MinimaxM4AttnOwnerTpWorklet),
+    Dcp(MinimaxM4AttnDcpTpWorklet),
 }
 
 impl AttnSublayer {
@@ -719,6 +763,7 @@ impl AttnSublayer {
         name: String,
         cfg: &MinimaxM4AttnTpWorkletConfig,
         placement: AttentionPlacement,
+        backends: &MinimaxM4Backends,
         bridge: &PerfApiBridge,
     ) -> std::result::Result<Self, BuildError> {
         Ok(match placement {
@@ -732,6 +777,17 @@ impl AttnSublayer {
                 MinimaxM4AttnOwnerTpWorklet::resolve_config(cfg),
                 bridge,
             )?),
+            AttentionPlacement::DecodeContextParallel { exchange } => {
+                Self::Dcp(MinimaxM4AttnDcpTpWorklet::build(
+                    name,
+                    MinimaxM4AttnDcpTpWorklet::resolve_config(&MinimaxM4AttnDcpTpWorkletConfig {
+                        attn: cfg.clone(),
+                        exchange,
+                        candidate_topk_backends: backends.candidate_topk.clone(),
+                    }),
+                    bridge,
+                )?)
+            }
         })
     }
 
@@ -739,6 +795,7 @@ impl AttnSublayer {
         match self {
             Self::Tp(w) => w.compile(b),
             Self::Owner(w) => w.compile(b),
+            Self::Dcp(w) => w.compile(b),
         }
     }
 
@@ -748,6 +805,14 @@ impl AttnSublayer {
             Self::Owner(w) => w.eval(
                 &MinimaxM4AttnOwnerTpWorkletInput {
                     owners: g.owners.clone(),
+                },
+                ev,
+            ),
+            Self::Dcp(w) => w.eval(
+                &MinimaxM4AttnDcpTpWorkletInput {
+                    rows: g.num_tokens,
+                    per_rank_rows: g.per_rank_rows.clone(),
+                    decode_kv_lens: g.decode_kv_lens.clone(),
                 },
                 ev,
             ),
@@ -856,6 +921,25 @@ pub fn build(
         return Err(fit_failed(format!(
             "owner attention shards W_q / W_o over a projection group of >= 2 ranks, got tp {tp}"
         )));
+    }
+    if matches!(
+        parallel.attention,
+        AttentionPlacement::DecodeContextParallel { .. }
+    ) {
+        if dp != 1 || tp < 2 {
+            return Err(fit_failed(format!(
+                "decode context parallelism shards attention over one group of >= 2 ranks, \
+                 got tp {tp} x dp {dp}"
+            )));
+        }
+        // Each rank stores only its own blocks of the index cache: the fused
+        // prologue (every rank writing every new key) is not this layout.
+        if parallel.attention_prologue == AttentionPrologue::Fused {
+            return Err(fit_failed(
+                "attention_prologue = fused is not available with attention_placement = dcp"
+                    .to_string(),
+            ));
+        }
     }
     if parallel.indexer_split != IndexerSplit::Replicated
         && parallel.attention != AttentionPlacement::HeadParallel
@@ -973,6 +1057,7 @@ pub fn build(
             format!("{name}.{section}.attn"),
             cfg,
             parallel.attention,
+            &parallel.backends,
             bridge,
         )
     };
@@ -1020,7 +1105,8 @@ pub fn build(
             // Each EP rank enters with its residual shard, or under owner
             // attention with its own rows (before the projection gather).
             max_tokens_per_rank: match parallel.attention {
-                AttentionPlacement::HeadParallel => max_total / tp,
+                AttentionPlacement::HeadParallel
+                | AttentionPlacement::DecodeContextParallel { .. } => max_total / tp,
                 AttentionPlacement::RequestOwned => parallel.max_step_rows(),
             },
             expert_demand: demand.clone(),
@@ -1127,7 +1213,15 @@ pub fn build(
     let draft = (parallel.draft_tokens > 0)
         .then(|| DraftStage::build(&name, draft_cfg, &parallel.draft_parallel(), bridge))
         .transpose()?;
-    let mut kv_layout = kv_cache_layout(model, draft_cfg, parallel.attn_shards());
+    let mut kv_layout = kv_cache_layout_placed(
+        model,
+        draft_cfg,
+        parallel.attn_shards(),
+        matches!(
+            parallel.attention,
+            AttentionPlacement::DecodeContextParallel { .. }
+        ),
+    );
     if draft.is_none() {
         kv_layout
             .parts
@@ -1303,6 +1397,7 @@ impl MinimaxM4Model {
                 match self.parallel.attention {
                     AttentionPlacement::HeadParallel => "head-parallel",
                     AttentionPlacement::RequestOwned => "request-owned",
+                    AttentionPlacement::DecodeContextParallel { .. } => "decode context-parallel",
                 },
                 self.parallel.ep_size(),
                 self.parallel.draft_tokens + 1
@@ -1345,6 +1440,16 @@ impl MinimaxM4Model {
                 ctx_sum += u64::from(context);
             }
             let (prefill_chunks, short_appends) = split_short_appends(&group.prefill_chunk_pairs);
+            if !prefill_chunks.is_empty()
+                && matches!(
+                    self.parallel.attention,
+                    AttentionPlacement::DecodeContextParallel { .. }
+                )
+            {
+                return Err(
+                    "decode context parallelism runs decode rows only, got a prefill chunk".into(),
+                );
+            }
             let mut decode_kv_lens =
                 Vec::with_capacity(group.decode_requests.len() + short_appends.len());
             let mut decode_rows = 0u32;
@@ -2137,6 +2242,73 @@ pub(crate) mod tests {
         let slots = slot_inputs(&model, &spec_input(8, 7, 1, 8192, None));
         let ar = input_of(&slots, "attn_all_reduce_large").unwrap();
         assert!(ar["message_size_bytes"].as_u64().unwrap() > 0, "{ar}");
+    }
+
+    fn dcp(tp: u16, dp: u16) -> MinimaxM4Parallel {
+        MinimaxM4Parallel {
+            attention: AttentionPlacement::DecodeContextParallel {
+                exchange: DcpExchange::Fused { sync_ns: 20_340 },
+            },
+            attention_prologue: AttentionPrologue::Separate,
+            ..parallel(tp, dp)
+        }
+    }
+
+    /// DCP8: one scheduler group over eight ranks, each holding 1/8 of every
+    /// request's KV and index keys; the MoE side enters as under TP.
+    #[test]
+    fn dcp_shards_context_and_evaluates_every_slot() {
+        let model = build_with(dcp(8, 1));
+        assert_eq!(
+            (
+                model.gpus_per_replica(),
+                model.num_attn_dp_groups(),
+                model.num_attn_shards()
+            ),
+            (8, 1, 8)
+        );
+        let layout = SpeculativeUnifiedModel::kv_cache_layout(&model);
+        layout.check_placement(8).unwrap();
+        layout.validate().unwrap();
+        assert_eq!(
+            layout.parts[0].per_gpu_bytes_per_entry(),
+            68.0 * 256.0 / 8.0
+        );
+        assert_eq!(layout.parts[1].per_gpu_bytes_per_entry(), 68.0 * 72.0 / 8.0);
+        let slots = slot_inputs(&model, &spec_input(1, 7, 16, 262_144, None));
+        assert_eq!(
+            input_of(&slots, "moe_layers.attn.attn_decode").unwrap()["num_rows"],
+            128
+        );
+        let mega = input_of(&slots, "moe_layers.moe.mega_moe").unwrap();
+        assert_eq!(
+            (&mega["num_tokens"], &mega["group_tokens"]),
+            (&16.into(), &128.into())
+        );
+        // Decode only.
+        assert!(model
+            .check_input(&spec_input(1, 7, 1, 8192, Some((4096, 1024))))
+            .is_err());
+    }
+
+    #[test]
+    fn dcp_needs_one_group_and_the_separate_prologue() {
+        let (m, d) = (load_target(), load_draft());
+        let bridge = PerfApiBridge::structure_only();
+        let fused = MinimaxM4Parallel {
+            attention_prologue: AttentionPrologue::Fused,
+            ..dcp(8, 1)
+        };
+        for p in [fused, dcp(4, 2), dcp(1, 1)] {
+            let r = build("x".into(), &m, &d, p, &demand(&m), &bridge);
+            assert!(matches!(r, Err(BuildError::FitFailed { .. })));
+        }
+        assert!(AttentionPlacement::parse("dcp", "fused", 0.0).is_err());
+        assert!(AttentionPlacement::parse("ring", "fused", 1.0).is_err());
+        assert_eq!(
+            AttentionPlacement::parse("owner", "fused", 0.0).unwrap(),
+            AttentionPlacement::RequestOwned
+        );
     }
 
     #[test]
