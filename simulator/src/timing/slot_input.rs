@@ -58,6 +58,7 @@ use crate::timing::kernels::HadamardFp8QuantKernelInput;
 use crate::timing::kernels::HadamardFp8QuantWeightScaleKernelInput;
 use crate::timing::kernels::IndexedRowCopyKernelInput;
 use crate::timing::kernels::MegaMoeKernelInput;
+use crate::timing::kernels::KdaCpStateExchangeKernelInput;
 use crate::timing::kernels::NcclBroadcastKernelInput;
 use crate::timing::kernels::NcclReduceKernelInput;
 use crate::timing::kernels::RowScatterGatherKernelInput;
@@ -347,4 +348,5 @@ log_inputs! {
     NcclBroadcast => NcclBroadcastKernelInput,
     NcclReduce  => NcclReduceKernelInput,
     RowScatterGather => RowScatterGatherKernelInput,
+    KdaCpStateExchange => KdaCpStateExchangeKernelInput,
 }
