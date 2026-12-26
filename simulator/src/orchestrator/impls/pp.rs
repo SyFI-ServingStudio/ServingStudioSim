@@ -23,13 +23,13 @@
 //!
 //! [`PipelineHeadWorker`]: crate::worker::workers::pipeline::PipelineHeadWorker
 
-use crate::common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
+use crate::common::{
+    IdMap, PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId,
+};
 use crate::worker::{
     CostSource, GpuCluster, IterWorker, PipelineHeadEvent, PipelineHeadMsg, PipelineStageEvent,
     PipelineStageMsg, SharedGpuCluster,
 };
-
-use std::collections::HashMap;
 
 use super::super::{Flow, OrchAction};
 use super::simple_dp::session_affine_worker;
@@ -79,10 +79,10 @@ where
     placement: PpPlacement,
     rr_next: usize,
     /// Each admitted request's replica and prompt tokens, until it completes.
-    assigned: HashMap<RequestId, (usize, u64)>,
+    assigned: IdMap<RequestId, (usize, u64)>,
     /// Each session's replica: a session's later rounds follow its first, to
     /// the pipeline holding its context.
-    session_replica: HashMap<u32, usize>,
+    session_replica: IdMap<u32, usize>,
     head_events: Vec<PipelineHeadEvent>,
     stage_events: Vec<PipelineStageEvent>,
 }
@@ -122,8 +122,8 @@ where
             replicas,
             placement: cfg.placement,
             rr_next: 0,
-            assigned: HashMap::new(),
-            session_replica: HashMap::new(),
+            assigned: IdMap::default(),
+            session_replica: IdMap::default(),
             head_events: Vec::new(),
             stage_events: Vec::new(),
         }
