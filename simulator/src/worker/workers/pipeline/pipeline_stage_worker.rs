@@ -21,6 +21,7 @@
 //! handler → tick (schedule arrivals, report finished) → tests.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use crate::common::{Time, WorkerId};
 use crate::worker::execution::PipelineStageExecution;
@@ -41,6 +42,8 @@ pub struct PipelineStageWorker<E: PipelineStageExecution> {
     execution: E,
     cluster: SharedGpuCluster,
     communication_group_id: u16,
+    /// Per rank, where its handed-off contexts are sent from.
+    rank_send_gids: Rc<[u16]>,
     incoming: VecDeque<PipelineMicrobatch>,
     scheduled: VecDeque<ScheduledMicrobatch>,
     /// Start and end of the last scheduled compute.
@@ -60,6 +63,7 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
             execution,
             cluster,
             communication_group_id,
+            rank_send_gids: Rc::from([communication_group_id]),
             incoming: VecDeque::new(),
             scheduled: VecDeque::new(),
             last_compute_start: Time::ZERO,
@@ -70,6 +74,15 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
     /// The comm group this stage sends its output from.
     pub fn send_gid(&self) -> u16 {
         self.communication_group_id
+    }
+
+    pub(super) fn with_rank_send_gids(mut self, groups: Rc<[u16]>) -> Self {
+        self.rank_send_gids = groups;
+        self
+    }
+
+    pub(super) fn rank_send_gids(&self) -> Rc<[u16]> {
+        Rc::clone(&self.rank_send_gids)
     }
 }
 

@@ -95,6 +95,8 @@ where
     layout: PipelineLayout,
     /// Communication group the next stage pulls stage 0's output from.
     send_gid: u16,
+    /// Per rank, where its handed-off contexts are sent from.
+    rank_send_gids: Rc<[u16]>,
     /// The decodes the microbatch being formed carries, for input lowering.
     batch_plan: IterBatchPlan,
     next_microbatch: u64,
@@ -154,6 +156,7 @@ where
             execution,
             layout,
             send_gid,
+            rank_send_gids: Rc::from([send_gid]),
             batch_plan,
             next_microbatch: 1,
             computing: None,
@@ -175,6 +178,16 @@ where
 
     pub fn send_gid(&self) -> u16 {
         self.send_gid
+    }
+
+    /// The groups the ranks' handed-off contexts are sent from.
+    pub(super) fn with_rank_send_gids(mut self, groups: Rc<[u16]>) -> Self {
+        self.rank_send_gids = groups;
+        self
+    }
+
+    pub(super) fn rank_send_gids(&self) -> Rc<[u16]> {
+        Rc::clone(&self.rank_send_gids)
     }
 
     /// Dispatch back passes as their own units (virtual stages).
@@ -351,6 +364,7 @@ where
                 PipelineHeadEvent::PrefillDone {
                     worker: self.context.id,
                     req: handoff.request,
+                    partition: handoff.partition,
                     kv_tokens: handoff.kv_tokens,
                     stage_bytes: handoff.stage_bytes,
                 }
@@ -379,6 +393,7 @@ where
                 microbatch: id,
                 at: start,
                 req: note.request,
+                partition: note.partition,
                 kv_tokens: note.kv_tokens,
                 ready_stage_bytes: note.ready_stage_bytes,
             });

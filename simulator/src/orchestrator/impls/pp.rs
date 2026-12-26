@@ -86,6 +86,25 @@ struct PpReplica<H, S> {
     follower_wakeups: Vec<Time>,
     /// Each stage's send group, stage 0 first.
     send_groups: Rc<[u16]>,
+    /// Each stage's rank send groups, stage 0 first.
+    rank_send_groups: Vec<Rc<[u16]>>,
+}
+
+impl<H, S> PpReplica<H, S> {
+    /// Each stage's slice of a context rank `partition` holds, with the group
+    /// it is sent from.
+    fn slices(&self, partition: u16, stage_bytes: &[u64]) -> Rc<[(u16, u64)]> {
+        assert_eq!(
+            stage_bytes.len(),
+            self.rank_send_groups.len(),
+            "a hand-off has one slice per stage"
+        );
+        self.rank_send_groups
+            .iter()
+            .map(|groups| groups[usize::from(partition)])
+            .zip(stage_bytes.iter().copied())
+            .collect()
+    }
 }
 
 /// A request a PD prefill pipeline handed off: its context, held on the
@@ -176,12 +195,16 @@ where
                 let send_groups = std::iter::once(head.send_group())
                     .chain(followers.iter().map(PipelineSendGroup::send_group))
                     .collect();
+                let rank_send_groups = std::iter::once(head.rank_send_groups())
+                    .chain(followers.iter().map(PipelineSendGroup::rank_send_groups))
+                    .collect();
                 PpReplica {
                     head,
                     head_wakeup: NO_WAKEUP_TIME,
                     follower_wakeups: vec![NO_WAKEUP_TIME; followers.len()],
                     followers,
                     send_groups,
+                    rank_send_groups,
                 }
             })
             .collect();
@@ -370,6 +393,7 @@ where
             PipelineHeadEvent::PrefillDone {
                 worker,
                 req,
+                partition,
                 kv_tokens,
                 stage_bytes,
             } => {
@@ -377,17 +401,7 @@ where
                     .remove(&req)
                     .expect("a handed-off request was admitted");
                 let (replica, _) = self.locate(worker);
-                let send_groups = &self.replicas[replica].send_groups;
-                assert_eq!(
-                    stage_bytes.len(),
-                    send_groups.len(),
-                    "a hand-off has one slice per stage"
-                );
-                let slices: Rc<[(u16, u64)]> = send_groups
-                    .iter()
-                    .copied()
-                    .zip(stage_bytes.iter().copied())
-                    .collect();
+                let slices = self.replicas[replica].slices(partition, &stage_bytes);
                 handed_off.push(PipelineHandoff {
                     head: worker,
                     req,
@@ -409,6 +423,7 @@ where
                 worker,
                 microbatch,
                 req,
+                partition,
                 kv_tokens,
                 ready_stage_bytes,
                 ..
@@ -417,13 +432,7 @@ where
                     .early_trigger
                     .expect("only a pipeline with pd_early_handoff reports last chunks");
                 let (replica, _) = self.locate(worker);
-                let send_groups = &self.replicas[replica].send_groups;
-                assert_eq!(ready_stage_bytes.len(), send_groups.len());
-                let ready: Rc<[(u16, u64)]> = send_groups
-                    .iter()
-                    .copied()
-                    .zip(ready_stage_bytes.iter().copied())
-                    .collect();
+                let ready = self.replicas[replica].slices(partition, &ready_stage_bytes);
                 // What the pipeline holds goes out at formation; the
                 // reservation with it, or when the microbatch finishes the
                 // trigger's stage (an arrival trigger came before).

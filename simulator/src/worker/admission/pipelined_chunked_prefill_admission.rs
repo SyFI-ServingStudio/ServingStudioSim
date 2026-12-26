@@ -1311,7 +1311,7 @@ where
                 if let Some(pd_handoff) = &mut self.pd_handoff {
                     let kv_tokens = u64::from(resolved.post_prefill_context_tokens());
                     let ready = kv_tokens.saturating_sub(u64::from(chunk.chunk_tokens));
-                    pd_handoff.note_last_chunk(chunk.request, kv_tokens, ready);
+                    pd_handoff.note_last_chunk(chunk.request, chunk.partition, kv_tokens, ready);
                 }
             }
         }
