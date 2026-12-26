@@ -18,7 +18,8 @@ use req_frontend::schema::format::{
 use req_frontend::schema::{RequestPriority, RequestSession, RequestSlo, RequestSpeculative};
 
 use super::arrival::{
-    ReleaseMetadata, ScheduledRequest, SchedulingDeclaration, SessionReleaseMetadata,
+    DeclaredDependency, ReleaseMetadata, ScheduledRequest, SchedulingDeclaration,
+    SessionReleaseMetadata,
 };
 use super::pinned_prefix::{self, TextGenerationIndependentRow};
 use crate::common::{
@@ -222,7 +223,20 @@ impl TraceDefinition for TextGenerationDefinition {
                         .entry(session_id)
                         .or_insert(declared_session_start_time);
                     for round in rounds {
+                        let dependency =
+                            (!round.dependency.is_empty()).then(|| DeclaredDependency {
+                                spawned_by: round.dependency.spawn_parent().map(str::to_string),
+                                spawn_wait: Time::from_ms(round.dependency.spawn_wait_ms_or_zero()),
+                                depends_on: round
+                                    .dependency
+                                    .depends_on_ids()
+                                    .map(str::to_string)
+                                    .collect(),
+                            });
                         let request_id = source_identities.intern_request(round.request_id);
+                        if let Some(dependency) = dependency {
+                            source_identities.declare_dependency(request_id, dependency);
+                        }
                         let declared_prefix_tokens = usize_to_u32(round.prefix_len, "prefix_len")?;
                         output.push(ScheduledRequest {
                             release: ReleaseMetadata {
@@ -605,6 +619,9 @@ pub struct SourceIdentities {
     sessions: HashMap<String, u32>,
     session_order: Vec<String>,
     requests: Vec<String>,
+    /// Edges the `dependency` tag declares, by dense request id, still in
+    /// source ids; resolved into the release graph ([`super::graph::build`]).
+    dependencies: Vec<(RequestId, DeclaredDependency)>,
     /// A trace loaded from its cache reads ids from the mapped file instead.
     cached: Option<std::sync::Arc<super::cache::CachedTrace>>,
 }
@@ -636,6 +653,16 @@ impl SourceIdentities {
         let dense = RequestId(self.requests.len() as u32);
         self.requests.push(source_id.into());
         dense
+    }
+
+    fn declare_dependency(&mut self, request: RequestId, dependency: DeclaredDependency) {
+        self.dependencies.push((request, dependency));
+    }
+
+    /// The `dependency` tag's edges, in row order. Loaded (not cached) traces
+    /// only: a cached trace holds them resolved, in its release graph.
+    pub(super) fn declared_dependencies(&self) -> &[(RequestId, DeclaredDependency)] {
+        &self.dependencies
     }
 
     /// Ids read from a trace cache, materialized only on demand.

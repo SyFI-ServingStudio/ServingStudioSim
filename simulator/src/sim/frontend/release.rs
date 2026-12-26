@@ -18,7 +18,7 @@
 use anyhow::{bail, Result};
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use super::graph::{ReleaseGraph, Releases};
 use super::{InputFileSchema, ReleaseMetadata, TraceTag};
@@ -170,6 +170,11 @@ enum ActiveUnits {
         /// Rows declaring no session at all; each is its own unit while in
         /// flight, exactly as an independent request would be.
         standalone_in_flight: u64,
+        /// With `dependency` edges the unit is a session *tree*:
+        /// `open_sessions` holds tree roots, and this counts each open tree's
+        /// sessions that are spawned (or running) and not yet finished. The
+        /// root's slot frees when it reaches zero. Empty without edges.
+        tree_live: HashMap<u32, u32>,
     },
 }
 
@@ -180,6 +185,7 @@ impl ActiveUnits {
             Self::Sessions {
                 open_sessions,
                 standalone_in_flight,
+                ..
             } => open_sessions.len() as u64 + standalone_in_flight,
         }
     }
@@ -188,18 +194,29 @@ impl ActiveUnits {
     ///
     /// A later round is deliberately not counted again: its session was already
     /// admitted when its head was released and has held the slot ever since.
-    fn on_release(&mut self, release: &ReleaseMetadata, has_predecessor: bool) {
+    fn on_release(
+        &mut self,
+        release: &ReleaseMetadata,
+        has_predecessor: bool,
+        trees: Option<&ReleaseGraph>,
+    ) {
         let Self::Sessions {
             open_sessions,
             standalone_in_flight,
+            tree_live,
         } = self
         else {
             return;
         };
         match release.session {
             Some(session) => {
+                // A spawned session's head counts as having a predecessor (its
+                // spawner): it was counted into its tree when spawned.
                 if !has_predecessor {
                     open_sessions.insert(session.session_id);
+                    if trees.is_some() {
+                        tree_live.insert(session.session_id, 1);
+                    }
                 }
             }
             None => *standalone_in_flight += 1,
@@ -208,22 +225,111 @@ impl ActiveUnits {
 
     /// Record that `release` completed. A session frees its slot only when its
     /// *last* round finishes.
-    fn on_completion(&mut self, release: &ReleaseMetadata, has_successor: bool) {
+    fn on_completion(
+        &mut self,
+        release: &ReleaseMetadata,
+        has_successor: bool,
+        trees: Option<&ReleaseGraph>,
+    ) {
         let Self::Sessions {
             open_sessions,
             standalone_in_flight,
+            tree_live,
         } = self
         else {
             return;
         };
         match release.session {
             Some(session) => {
-                if !has_successor {
+                if has_successor {
+                    return;
+                }
+                let Some(trees) = trees else {
                     open_sessions.remove(&session.session_id);
+                    return;
+                };
+                let root = trees.root_of(session.session_id);
+                let live = tree_live
+                    .get_mut(&root)
+                    .expect("a finishing session's tree is open");
+                *live -= 1;
+                if *live == 0 {
+                    tree_live.remove(&root);
+                    open_sessions.remove(&root);
                 }
             }
             None => *standalone_in_flight = standalone_in_flight.saturating_sub(1),
         }
+    }
+
+    /// `count` child sessions of the tree rooted at `root` were just spawned.
+    fn on_spawn(&mut self, root: u32, count: u32) {
+        if let Self::Sessions { tree_live, .. } = self {
+            *tree_live
+                .get_mut(&root)
+                .expect("a spawning session's tree is open") += count;
+        }
+    }
+}
+
+/// Run state of the `dependency` tag's edges.
+///
+/// The edges themselves are the trace's [`ReleaseGraph`]; this holds only what
+/// the run changed, for the rows it touched, so it stays as small as the set
+/// of rows in flight rather than the trace.
+#[derive(Debug, Default)]
+struct DependencyGate {
+    /// `depends_on` rows not yet completed, for every row one of whose
+    /// dependencies has completed and that has not been released since. A row
+    /// absent here waits on all of its [`ReleaseGraph::depends_on_count`].
+    unmet: HashMap<u32, u32>,
+    /// Rows otherwise due that wait only for their `depends_on` rows.
+    parked: HashSet<u32>,
+}
+
+impl DependencyGate {
+    fn unmet(&self, graph: &ReleaseGraph, index: u32) -> u32 {
+        self.unmet
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| graph.depends_on_count(index as usize))
+    }
+
+    /// Hold `index` back if some row it depends on has not completed. A row
+    /// let through is released, so its entry is no longer needed.
+    fn park_if_blocked(&mut self, graph: &ReleaseGraph, index: u32) -> bool {
+        if self.unmet(graph, index) > 0 {
+            self.parked.insert(index);
+            return true;
+        }
+        self.unmet.remove(&index);
+        false
+    }
+
+    /// `finished` completed at `now`: schedule the sessions it spawns and
+    /// re-queue every parked row it was the last outstanding dependency of.
+    /// Returns how many sessions it spawned.
+    fn on_completion(
+        &mut self,
+        graph: &ReleaseGraph,
+        finished: u32,
+        now: Time,
+        ready: &mut BinaryHeap<Reverse<(Time, u32)>>,
+    ) -> u32 {
+        let mut spawned = 0;
+        for (child, wait) in graph.spawns(finished as usize) {
+            ready.push(Reverse((now + wait, child)));
+            spawned += 1;
+        }
+        for dependent in graph.dependents(finished as usize) {
+            let unmet = self.unmet(graph, dependent);
+            assert!(unmet > 0, "a dependent has an unmet count until released");
+            self.unmet.insert(dependent, unmet - 1);
+            if unmet == 1 && self.parked.remove(&dependent) {
+                ready.push(Reverse((now, dependent)));
+            }
+        }
+        spawned
     }
 }
 
@@ -244,17 +350,21 @@ enum SessionDependencyState {
     ///
     Chained {
         /// Next round of each session ([`ReleaseGraph::successor`]) and which
-        /// rows are later rounds ([`ReleaseGraph::has_predecessor`]): those
-        /// enter through `ready`, not through the head cursor, so the cursor
-        /// scan skips them.
+        /// rows are later rounds or spawned heads
+        /// ([`ReleaseGraph::has_predecessor`]): those enter through `ready`,
+        /// not through the head cursor, so the cursor scan skips them. With
+        /// the `dependency` tag also the cross-session edges.
         graph: ReleaseGraph,
         /// Next head candidate, in trace order.
         cursor: usize,
         /// Successors unlocked by a completion, keyed by the instant their
         /// predecessor's tool wait elapses. A heap rather than a queue because
         /// waits differ per round: a long wait at the front must not hold back a
-        /// short one unlocked later.
+        /// short one unlocked later. Spawned session heads and rows released
+        /// by their last dependency enter here too.
         ready: BinaryHeap<Reverse<(Time, u32)>>,
+        /// Run state of the `dependency` tag's edges; `None` without them.
+        gate: Option<DependencyGate>,
     },
 }
 
@@ -272,6 +382,7 @@ impl ReplayScheduler {
             ),
             SessionDependency::Chained => (
                 SessionDependencyState::Chained {
+                    gate: graph.has_edges().then(DependencyGate::default),
                     graph,
                     cursor: 0,
                     ready: BinaryHeap::new(),
@@ -279,6 +390,7 @@ impl ReplayScheduler {
                 ActiveUnits::Sessions {
                     open_sessions: HashSet::new(),
                     standalone_in_flight: 0,
+                    tree_live: HashMap::new(),
                 },
             ),
         };
@@ -335,6 +447,7 @@ impl ReplayScheduler {
                 graph,
                 cursor,
                 ready,
+                gate,
             } => {
                 // Live conversations first: a successor whose tool wait has
                 // elapsed is already mid-session, so it outranks starting a new
@@ -347,11 +460,21 @@ impl ReplayScheduler {
                 // it again would deadlock a full run, since the only thing that
                 // frees a slot is the completion of a session this very branch
                 // has to release.
-                if let Some(&Reverse((due, index))) = ready.peek() {
-                    if due <= now {
-                        ready.pop();
-                        return self.admit(releases, index as usize, now);
+                //
+                // A due row still waiting for a `depends_on` row is parked; the
+                // completion that clears its last dependency re-queues it.
+                while let Some(&Reverse((due, index))) = ready.peek() {
+                    if due > now {
+                        break;
                     }
+                    ready.pop();
+                    if gate
+                        .as_mut()
+                        .is_some_and(|gate| gate.park_if_blocked(graph, index))
+                    {
+                        continue;
+                    }
+                    return self.admit(releases, index as usize, now);
                 }
                 // Otherwise the next session head due by its own arrival. Rows
                 // already spoken for by a chain are stepped over; they enter
@@ -399,25 +522,46 @@ impl ReplayScheduler {
         index: usize,
         release_time: Time,
     ) -> Option<(usize, Time)> {
-        let has_predecessor = match &self.dependency {
-            SessionDependencyState::Chained { graph, .. } => graph.has_predecessor(index),
-            SessionDependencyState::Independent { .. } => false,
+        let (has_predecessor, trees) = match &self.dependency {
+            SessionDependencyState::Chained { graph, gate, .. } => {
+                (graph.has_predecessor(index), gate.as_ref().map(|_| graph))
+            }
+            SessionDependencyState::Independent { .. } => (false, None),
         };
         self.active
-            .on_release(&releases.get(index), has_predecessor);
+            .on_release(&releases.get(index), has_predecessor, trees);
         Some((index, release_time))
     }
 
     /// A request finished at `now`. Only chaining reacts: it unlocks that round's
-    /// successor, due once the completing round's own `tool_wait` elapses.
+    /// successor, due once the completing round's own `tool_wait` elapses, and
+    /// with `dependency` edges the sessions it spawns and the rows it was the
+    /// last dependency of.
     pub(super) fn on_completion(&mut self, releases: &Releases, request: RequestId, now: Time) {
-        let SessionDependencyState::Chained { graph, ready, .. } = &mut self.dependency else {
+        let SessionDependencyState::Chained {
+            graph, ready, gate, ..
+        } = &mut self.dependency
+        else {
             return;
         };
         let finished = request.0 as usize;
         let release = releases.get(finished);
         let next = graph.successor(finished);
-        self.active.on_completion(&release, next.is_some());
+        if let Some(gate) = gate.as_mut() {
+            // Spawns are counted into the tree before the finishing session is
+            // counted out, so a session that spawns on its last round never
+            // drains its tree to zero in between.
+            let spawned = gate.on_completion(graph, finished as u32, now, ready);
+            if spawned > 0 {
+                let session = release
+                    .session
+                    .expect("the dependency tag needs session rows")
+                    .session_id;
+                self.active.on_spawn(graph.root_of(session), spawned);
+            }
+        }
+        self.active
+            .on_completion(&release, next.is_some(), gate.as_ref().map(|_| &*graph));
         let Some(next) = next else {
             return;
         };

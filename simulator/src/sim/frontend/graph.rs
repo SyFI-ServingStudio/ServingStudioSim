@@ -1,9 +1,11 @@
 //! The run-independent release topology of a trace, in a flat byte layout.
 //!
 //! Replay needs, per row, the next round of its session and whether the row
-//! enters through a predecessor (a later round) rather than through the head
-//! cursor. Neither depends on the run (arrival mode, capacity): both are a
-//! function of the rows alone.
+//! enters through a predecessor (a later round, or a spawned session head)
+//! rather than through the head cursor; with the `dependency` tag also the
+//! sessions each row spawns, the rows waiting on it, how many rows it waits on,
+//! and every session's tree root ([`super::dependency`]). None of that depends
+//! on the run (arrival mode, capacity): it is a function of the rows alone.
 //!
 //! Rebuilt at every load as `Vec`s over every row, together with a release
 //! record and a request-store slot per row, that was per-run private memory
@@ -14,12 +16,21 @@
 //! the cache builds the same bytes in memory, so replay has one reader either
 //! way.
 //!
-//! Layout (little-endian; every section starts 8-aligned), `n` rows:
+//! Layout (little-endian; every section starts 8-aligned), `n` rows; `s`, `p`
+//! and `d` are 0 without dependency edges, and so are the sections they size:
 //!
 //! ```text
-//! header     u64: n
-//! successor  u32 x n   next round of the row's session, or NONE
-//! flags      u8  x n   bit 0: enters through a predecessor
+//! header           u64 x 4   n, s (largest session id + 1), p, d
+//! successor        u32 x n   next round of the row's session, or NONE
+//! flags            u8  x n   bit 0: enters through a predecessor
+//! -- only with dependency edges (p + d > 0) --
+//! depends_on_count u32 x n        distinct `depends_on` rows
+//! spawn_offsets    u32 x (n + 1)  CSR over rows: the child heads each spawns
+//! spawn_children   u32 x p        (in row order)
+//! spawn_waits      u64 x p        each child's spawn wait (Time units)
+//! dep_offsets      u32 x (n + 1)  CSR over rows: rows listing it in depends_on
+//! dependents       u32 x d        (in row order)
+//! session_root     u32 x s        tree root of every session (itself if top-level)
 //! ```
 
 use std::collections::HashMap;
@@ -27,19 +38,31 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use super::arrival::ReleaseMetadata;
+use super::arrival::{DeclaredDependency, ReleaseMetadata};
 use super::cache::CachedTrace;
+use super::dependency::ReleaseDependencies;
+use crate::common::{RequestId, Time};
 
 const NONE: u32 = u32::MAX;
-const HEADER_BYTES: usize = 8;
+const HEADER_BYTES: usize = 32;
 const HAS_PREDECESSOR: u8 = 1;
 
-/// Where each section of a graph of `rows` rows starts.
+/// Where each section of a graph of a given shape starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     rows: usize,
+    sessions: usize,
+    spawn_edges: usize,
+    dependent_edges: usize,
     successor: usize,
     flags: usize,
+    depends_on_count: usize,
+    spawn_offsets: usize,
+    spawn_children: usize,
+    spawn_waits: usize,
+    dep_offsets: usize,
+    dependents: usize,
+    session_root: usize,
     end: usize,
 }
 
@@ -50,16 +73,39 @@ fn take(at: &mut usize, bytes: usize) -> usize {
 }
 
 impl Layout {
-    fn of(rows: usize) -> Self {
+    fn of(rows: usize, sessions: usize, spawn_edges: usize, dependent_edges: usize) -> Self {
         let mut at = HEADER_BYTES;
+        let edged = spawn_edges + dependent_edges > 0;
+        let per_row = |count: usize| if edged { count } else { 0 };
         let successor = take(&mut at, 4 * rows);
         let flags = take(&mut at, rows);
+        let depends_on_count = take(&mut at, 4 * per_row(rows));
+        let spawn_offsets = take(&mut at, 4 * per_row(rows + 1));
+        let spawn_children = take(&mut at, 4 * spawn_edges);
+        let spawn_waits = take(&mut at, 8 * spawn_edges);
+        let dep_offsets = take(&mut at, 4 * per_row(rows + 1));
+        let dependents = take(&mut at, 4 * dependent_edges);
+        let session_root = take(&mut at, 4 * sessions);
         Self {
             rows,
+            sessions,
+            spawn_edges,
+            dependent_edges,
             successor,
             flags,
+            depends_on_count,
+            spawn_offsets,
+            spawn_children,
+            spawn_waits,
+            dep_offsets,
+            dependents,
+            session_root,
             end: at,
         }
+    }
+
+    fn has_edges(&self) -> bool {
+        self.spawn_edges + self.dependent_edges > 0
     }
 
     /// The layout `bytes` declares, if it is exactly that long.
@@ -67,11 +113,18 @@ impl Layout {
         if bytes.len() < HEADER_BYTES {
             return Err("release graph header runs past the file".into());
         }
-        let rows = usize::try_from(u64_at(bytes, 0))
-            .ok()
-            .filter(|&rows| rows <= bytes.len())
-            .ok_or_else(|| "release graph row count runs past the file".to_string())?;
-        let layout = Self::of(rows);
+        let count = |slot: usize| -> std::result::Result<usize, String> {
+            usize::try_from(u64_at(bytes, 8 * slot))
+                .ok()
+                .filter(|&count| count <= bytes.len())
+                .ok_or_else(|| "release graph counts run past the file".to_string())
+        };
+        let (rows, sessions, spawn_edges, dependent_edges) =
+            (count(0)?, count(1)?, count(2)?, count(3)?);
+        if spawn_edges + dependent_edges == 0 && sessions != 0 {
+            return Err("release graph header is malformed".into());
+        }
+        let layout = Self::of(rows, sessions, spawn_edges, dependent_edges);
         if layout.end != bytes.len() {
             return Err(format!(
                 "release graph is {} bytes, its header declares {}",
@@ -117,24 +170,92 @@ fn build_chains(releases: &[ReleaseMetadata]) -> (Vec<u32>, Vec<u8>) {
     (successor, flags)
 }
 
-/// Encode the release topology of `releases`.
-pub(super) fn build(releases: &[ReleaseMetadata]) -> Result<Vec<u8>> {
+/// Resolve `declared` (the `dependency` tag's edges in source ids, by row)
+/// and encode the whole release topology of `releases`. Fails as dependency
+/// resolution does.
+pub(super) fn build(
+    releases: &[ReleaseMetadata],
+    declared: &[(RequestId, DeclaredDependency)],
+    source_request_ids: &[String],
+) -> Result<Vec<u8>> {
     anyhow::ensure!(
         releases.len() < NONE as usize,
         "a trace holds at most {} rows",
         NONE - 1
     );
+    let edges = ReleaseDependencies::resolve(releases, declared, source_request_ids)?;
+    Ok(encode(releases, edges.as_ref()))
+}
+
+fn encode(releases: &[ReleaseMetadata], edges: Option<&ReleaseDependencies>) -> Vec<u8> {
     let rows = releases.len();
-    let (successor, flags) = build_chains(releases);
-    let layout = Layout::of(rows);
-    let mut out = vec![0u8; layout.end];
-    out[0..8].copy_from_slice(&(rows as u64).to_le_bytes());
-    for (index, value) in successor.iter().enumerate() {
-        let at = layout.successor + 4 * index;
-        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let (successor, mut flags) = build_chains(releases);
+    let mut depends_on_count = Vec::new();
+    let mut spawn_offsets = Vec::new();
+    let mut spawn_children = Vec::new();
+    let mut spawn_waits = Vec::new();
+    let mut dep_offsets = Vec::new();
+    let mut dependents = Vec::new();
+    let mut session_root = Vec::new();
+    if let Some(edges) = edges {
+        spawn_offsets.push(0u32);
+        dep_offsets.push(0u32);
+        for row in 0..rows as u32 {
+            for &(child, wait) in edges.spawns.get(&row).map_or(&[][..], Vec::as_slice) {
+                // A spawned head enters through its spawner's completion,
+                // never through the head cursor.
+                flags[child as usize] |= HAS_PREDECESSOR;
+                spawn_children.push(child);
+                spawn_waits.push(wait.0);
+            }
+            spawn_offsets.push(spawn_children.len() as u32);
+            dependents.extend_from_slice(edges.dependents.get(&row).map_or(&[][..], Vec::as_slice));
+            dep_offsets.push(dependents.len() as u32);
+            depends_on_count.push(edges.depends_on_count.get(&row).copied().unwrap_or(0));
+        }
+        let sessions = releases
+            .iter()
+            .filter_map(|release| release.session.map(|session| session.session_id + 1))
+            .max()
+            .unwrap_or(0);
+        session_root = (0..sessions)
+            .map(|session| edges.root_of(session))
+            .collect();
     }
+    let layout = Layout::of(
+        rows,
+        session_root.len(),
+        spawn_children.len(),
+        dependents.len(),
+    );
+    let mut out = vec![0u8; layout.end];
+    let header = [
+        rows,
+        session_root.len(),
+        spawn_children.len(),
+        dependents.len(),
+    ];
+    for (slot, value) in header.into_iter().enumerate() {
+        out[8 * slot..8 * slot + 8].copy_from_slice(&(value as u64).to_le_bytes());
+    }
+    let put_u32 = |out: &mut [u8], at: usize, values: &[u32]| {
+        for (index, value) in values.iter().enumerate() {
+            out[at + 4 * index..at + 4 * index + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    };
+    put_u32(&mut out, layout.successor, &successor);
     out[layout.flags..layout.flags + rows].copy_from_slice(&flags);
-    Ok(out)
+    put_u32(&mut out, layout.depends_on_count, &depends_on_count);
+    put_u32(&mut out, layout.spawn_offsets, &spawn_offsets);
+    put_u32(&mut out, layout.spawn_children, &spawn_children);
+    for (index, wait) in spawn_waits.iter().enumerate() {
+        let at = layout.spawn_waits + 8 * index;
+        out[at..at + 8].copy_from_slice(&wait.to_le_bytes());
+    }
+    put_u32(&mut out, layout.dep_offsets, &dep_offsets);
+    put_u32(&mut out, layout.dependents, &dependents);
+    put_u32(&mut out, layout.session_root, &session_root);
+    out
 }
 
 #[derive(Debug)]
@@ -190,9 +311,62 @@ impl ReleaseGraph {
     }
 
     /// Whether row `index` enters through a predecessor (a later round of its
-    /// session) rather than through the head cursor.
+    /// session, or a spawned session head) rather than through the head cursor.
     pub(super) fn has_predecessor(&self, index: usize) -> bool {
         self.bytes()[self.layout.flags + index] & HAS_PREDECESSOR != 0
+    }
+
+    /// Whether the `dependency` tag declared any edge.
+    pub(super) fn has_edges(&self) -> bool {
+        self.layout.has_edges()
+    }
+
+    /// Number of distinct rows row `index` waits on (`depends_on`).
+    pub(super) fn depends_on_count(&self, index: usize) -> u32 {
+        if !self.has_edges() {
+            return 0;
+        }
+        u32_at(self.bytes(), self.layout.depends_on_count + 4 * index)
+    }
+
+    /// Edge range of row `index` in the CSR whose offsets start at `offsets`.
+    fn edge_range(&self, offsets: usize, index: usize) -> std::ops::Range<usize> {
+        if !self.has_edges() {
+            return 0..0;
+        }
+        let bytes = self.bytes();
+        let at = offsets + 4 * index;
+        u32_at(bytes, at) as usize..u32_at(bytes, at + 4) as usize
+    }
+
+    /// The child session heads row `index` spawns when it completes, each
+    /// with its spawn wait, in row order.
+    pub(super) fn spawns(&self, index: usize) -> impl Iterator<Item = (u32, Time)> + '_ {
+        self.edge_range(self.layout.spawn_offsets, index)
+            .map(move |edge| {
+                let bytes = self.bytes();
+                (
+                    u32_at(bytes, self.layout.spawn_children + 4 * edge),
+                    Time(u64_at(bytes, self.layout.spawn_waits + 8 * edge)),
+                )
+            })
+    }
+
+    /// Rows that list row `index` in their `depends_on`, in row order.
+    pub(super) fn dependents(&self, index: usize) -> impl Iterator<Item = u32> + '_ {
+        self.edge_range(self.layout.dep_offsets, index)
+            .map(move |edge| u32_at(self.bytes(), self.layout.dependents + 4 * edge))
+    }
+
+    /// Tree root of `session` (itself when top-level or without edges).
+    pub(super) fn root_of(&self, session: u32) -> u32 {
+        if session as usize >= self.layout.sessions {
+            return session;
+        }
+        u32_at(
+            self.bytes(),
+            self.layout.session_root + 4 * session as usize,
+        )
     }
 }
 
@@ -209,7 +383,8 @@ pub(super) fn check(bytes: &[u8], rows: usize) -> std::result::Result<(), String
     validate(bytes, &layout)
 }
 
-/// Every successor names a row and every flag is known.
+/// Every successor and edge names a row, every flag is known, every CSR is
+/// monotone and ends at its edge count, and every root names a session.
 fn validate(bytes: &[u8], layout: &Layout) -> std::result::Result<(), String> {
     let n = layout.rows;
     for index in 0..n {
@@ -218,6 +393,43 @@ fn validate(bytes: &[u8], layout: &Layout) -> std::result::Result<(), String> {
             || bytes[layout.flags + index] & !HAS_PREDECESSOR != 0
         {
             return Err(format!("release graph row {index} is malformed"));
+        }
+    }
+    if !layout.has_edges() {
+        return Ok(());
+    }
+    for (offsets, values, count) in [
+        (
+            layout.spawn_offsets,
+            layout.spawn_children,
+            layout.spawn_edges,
+        ),
+        (
+            layout.dep_offsets,
+            layout.dependents,
+            layout.dependent_edges,
+        ),
+    ] {
+        let mut previous = 0u32;
+        for index in 0..=n {
+            let offset = u32_at(bytes, offsets + 4 * index);
+            if offset < previous || (index == 0 && offset != 0) {
+                return Err("release graph offsets are not monotone".into());
+            }
+            previous = offset;
+        }
+        if previous as usize != count {
+            return Err("release graph offsets do not end at the edge count".into());
+        }
+        for edge in 0..count {
+            if u32_at(bytes, values + 4 * edge) as usize >= n {
+                return Err(format!("release graph edge {edge} names no row"));
+            }
+        }
+    }
+    for session in 0..layout.sessions {
+        if u32_at(bytes, layout.session_root + 4 * session) as usize >= layout.sessions {
+            return Err(format!("release graph session {session} has a bad root"));
         }
     }
     Ok(())
@@ -251,7 +463,6 @@ impl Releases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{RequestId, Time};
     use crate::sim::frontend::SessionReleaseMetadata;
 
     fn releases(sessions: &[Option<u32>]) -> Vec<ReleaseMetadata> {
@@ -274,25 +485,93 @@ mod tests {
     #[test]
     fn encodes_each_sessions_chain_in_row_order() {
         let rel = releases(&[Some(5), Some(2), Some(5), None, Some(2), Some(5)]);
-        let graph = ReleaseGraph::owned(build(&rel).unwrap());
+        let graph = ReleaseGraph::owned(build(&rel, &[], &ids(6)).unwrap());
         let successors: Vec<_> = (0..6).map(|row| graph.successor(row)).collect();
         assert_eq!(successors, [Some(2), Some(4), Some(5), None, None, None]);
         let preds: Vec<_> = (0..6).map(|row| graph.has_predecessor(row)).collect();
         assert_eq!(preds, [false, false, true, false, true, true]);
+        assert!(!graph.has_edges());
+        assert_eq!(graph.depends_on_count(2), 0);
+        assert_eq!(graph.spawns(0).count(), 0);
+        assert_eq!(graph.root_of(5), 5);
+    }
+
+    fn ids(n: usize) -> Vec<String> {
+        (0..n).map(|row| format!("r{row}")).collect()
+    }
+
+    fn dep(
+        row: u32,
+        spawned_by: Option<&str>,
+        wait: u64,
+        depends_on: &[&str],
+    ) -> (RequestId, DeclaredDependency) {
+        (
+            RequestId(row),
+            DeclaredDependency {
+                spawned_by: spawned_by.map(str::to_string),
+                spawn_wait: Time(wait),
+                depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            },
+        )
+    }
+
+    /// The encoded graph answers every query as the resolved edges say.
+    #[test]
+    fn encodes_spawns_dependents_and_tree_roots() {
+        // session 0: r0, r1 (joins on r4, r2, r2); session 1: r2, r3, spawned
+        // by r0 after 7; session 2: r4 spawned by r2 (tree of 0); r5
+        // standalone; session 3: r6 top-level.
+        let rel = releases(&[Some(0), Some(0), Some(1), Some(1), Some(2), None, Some(3)]);
+        let declared = vec![
+            dep(1, None, 0, &["r4", "r2", "r2"]),
+            dep(2, Some("r0"), 7, &[]),
+            dep(4, Some("r2"), 3, &[]),
+        ];
+        let bytes = build(&rel, &declared, &ids(7)).unwrap();
+        assert!(check(&bytes, 7).is_ok());
+        let graph = ReleaseGraph::owned(bytes);
+        assert!(graph.has_edges());
+        let successors: Vec<_> = (0..7).map(|row| graph.successor(row)).collect();
+        assert_eq!(successors, [Some(1), None, Some(3), None, None, None, None]);
+        let preds: Vec<_> = (0..7).map(|row| graph.has_predecessor(row)).collect();
+        assert_eq!(preds, [false, true, true, true, true, false, false]);
+        assert_eq!(graph.spawns(0).collect::<Vec<_>>(), [(2, Time(7))]);
+        assert_eq!(graph.spawns(2).collect::<Vec<_>>(), [(4, Time(3))]);
+        assert_eq!(graph.spawns(1).count(), 0);
+        assert_eq!(graph.dependents(2).collect::<Vec<_>>(), [1]);
+        assert_eq!(graph.dependents(4).collect::<Vec<_>>(), [1]);
+        assert_eq!(graph.depends_on_count(1), 2);
+        assert_eq!(graph.depends_on_count(0), 0);
+        assert_eq!(
+            (0..4).map(|s| graph.root_of(s)).collect::<Vec<_>>(),
+            [0, 0, 0, 3]
+        );
     }
 
     #[test]
     fn a_truncated_or_out_of_range_graph_is_rejected() {
         let rel = releases(&[Some(0), Some(0)]);
-        let mut bytes = build(&rel).unwrap();
+        let mut bytes = build(&rel, &[], &ids(2)).unwrap();
         assert!(check(&bytes, 2).is_ok());
         assert!(check(&bytes, 3).is_err());
         assert!(Layout::read(&bytes[..bytes.len() - 8]).is_err());
         let layout = Layout::read(&bytes).unwrap();
         bytes[layout.successor..layout.successor + 4].copy_from_slice(&9u32.to_le_bytes());
         assert!(validate(&bytes, &layout).is_err());
-        let mut flagged = build(&rel).unwrap();
+        let mut flagged = build(&rel, &[], &ids(2)).unwrap();
         flagged[layout.flags] = 0b10;
         assert!(validate(&flagged, &layout).is_err());
+        // An edge naming no row, and a root naming no session.
+        let rel = releases(&[Some(0), Some(1)]);
+        let edged = build(&rel, &[dep(1, Some("r0"), 0, &[])], &ids(2)).unwrap();
+        let layout = Layout::read(&edged).unwrap();
+        let mut bad_edge = edged.clone();
+        bad_edge[layout.spawn_children..layout.spawn_children + 4]
+            .copy_from_slice(&9u32.to_le_bytes());
+        assert!(validate(&bad_edge, &layout).is_err());
+        let mut bad_root = edged;
+        bad_root[layout.session_root..layout.session_root + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(validate(&bad_root, &layout).is_err());
     }
 }

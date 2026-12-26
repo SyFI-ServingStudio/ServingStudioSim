@@ -12,7 +12,8 @@
 //! SLO, priority, text definition) as one fixed-size little-endian record; the
 //! source request and session ids as string tables; the distinct accept-rate
 //! profiles; and the trace's release topology ([`super::graph`]: session
-//! chains). The file is memory-mapped read-only, so concurrent runs share one
+//! chains and, with the `dependency` tag, its resolved spawn and `depends_on`
+//! edges). The file is memory-mapped read-only, so concurrent runs share one
 //! copy in the page cache, a row is decoded into its [`ScheduledRequest`] only
 //! when replay releases it, and replay reads release facts and chains from the
 //! mapping: a cached load allocates nothing per row. Only this module reads or
@@ -70,6 +71,7 @@ pub(super) const FORMAT_VERSION: u32 = 1;
 const FINGERPRINT_SOURCES: &[&str] = &[
     include_str!("cache.rs"),
     include_str!("arrival.rs"),
+    include_str!("dependency.rs"),
     include_str!("graph.rs"),
     include_str!("schema.rs"),
     include_str!("pinned_prefix.rs"),
@@ -85,6 +87,7 @@ const FINGERPRINT_SOURCES: &[&str] = &[
     include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/slo.rs"),
     include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/priority.rs"),
     include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/speculative.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/dependency.rs"),
 ];
 
 /// A hash of [`FINGERPRINT_SOURCES`]: any edit to the parse, the row types or
@@ -841,6 +844,31 @@ mod tests {
         )
     }
 
+    /// Sessions with `dependency` edges: two spawned children, a join, and a
+    /// cross-stream `depends_on` naming two rows.
+    fn dependency_tree(dir: &Path) -> (PathBuf, InputFileSchema) {
+        let path = dir.join("tree.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_c_round_000001\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,4.0,\n\
+             session_c_round_000001,c,1,0.000000,10,8,2,0.000000,,,\n\
+             session_d_round_000000,d,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_d_round_000001,d,1,0.000000,10,8,2,0.000000,,,session_c_round_000000;session_r_round_000000\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        (
+            path,
+            schema(
+                InputFileFormat::TextGenerationSessionExecutionV2,
+                &["dependency"],
+            ),
+        )
+    }
+
     /// Independent rows: standalone, pinned prefix, and session-tagged.
     fn independent(dir: &Path) -> (PathBuf, InputFileSchema) {
         let path = dir.join("independent.csv");
@@ -878,6 +906,7 @@ mod tests {
         vec![
             tagged_sessions(dir),
             plain_sessions(dir),
+            dependency_tree(dir),
             independent(dir),
             pinned(dir),
         ]
@@ -898,7 +927,7 @@ mod tests {
                 &key,
                 &rows,
                 &ids,
-                &super::super::release_graph(&rows).unwrap(),
+                &super::super::release_graph(&rows, &ids).unwrap(),
             )
             .unwrap();
             let cached = CachedTrace::open(&cache, &key)
@@ -917,6 +946,12 @@ mod tests {
             for (index, id) in ids.session_source_ids().iter().enumerate() {
                 assert_eq!(cached.session_source_id(index), id);
             }
+            assert_eq!(
+                CachedTrace::release_graph(&cached).has_edges(),
+                !ids.declared_dependencies().is_empty(),
+                "{}",
+                path.display()
+            );
         }
     }
 
@@ -1008,7 +1043,7 @@ mod tests {
             &key_,
             &rows,
             &ids,
-            &super::super::release_graph(&rows).unwrap(),
+            &super::super::release_graph(&rows, &ids).unwrap(),
         )
         .unwrap();
         // Another schema keys another file.
@@ -1065,7 +1100,11 @@ mod tests {
             }
             // The release topology the cache maps is the one the parse builds.
             let cached = reader.cached.as_ref().unwrap();
-            let graph = super::super::release_graph(parsed.scheduled_requests.parsed()).unwrap();
+            let graph = super::super::release_graph(
+                parsed.scheduled_requests.parsed(),
+                &parsed.source_identities,
+            )
+            .unwrap();
             assert_eq!(
                 &cached.bytes()[cached.off_graph..cached.off_graph + cached.graph_len],
                 &graph[..],
@@ -1164,7 +1203,7 @@ mod tests {
             &key_,
             &rows,
             &ids,
-            &super::super::release_graph(&rows).unwrap(),
+            &super::super::release_graph(&rows, &ids).unwrap(),
         )
         .unwrap();
         // A cache left by an older layout of the same trace.

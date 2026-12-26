@@ -8,6 +8,7 @@
 
 mod arrival;
 mod cache;
+mod dependency;
 mod graph;
 mod pinned_prefix;
 mod release;
@@ -398,7 +399,7 @@ fn load_typed<Definition: TraceDefinition>(
     capacity: CapacityLimit,
 ) -> Result<TraceFrontend<Definition>> {
     let (scheduled_requests, source_identities) = parse_rows(files, input_file_schema)?;
-    let graph = release_graph(&scheduled_requests)?;
+    let graph = release_graph(&scheduled_requests, &source_identities)?;
     assemble_parsed(
         scheduled_requests,
         ReleaseGraph::owned(graph),
@@ -409,16 +410,21 @@ fn load_typed<Definition: TraceDefinition>(
     )
 }
 
-/// Encode the parsed rows' release topology ([`graph`]): run-independent,
-/// so a cached trace stores it.
+/// Encode the parsed rows' release topology ([`graph`]), the `dependency`
+/// tag's edges resolved: run-independent, so a cached trace stores it.
 fn release_graph<Definition: RequestDefinition>(
     rows: &[ScheduledRequest<Definition>],
+    identities: &SourceIdentities,
 ) -> Result<Vec<u8>> {
     let releases = rows
         .iter()
         .map(|request| request.release)
         .collect::<Vec<_>>();
-    graph::build(&releases)
+    graph::build(
+        &releases,
+        identities.declared_dependencies(),
+        identities.request_source_ids(),
+    )
 }
 
 /// Parse and validate every row of `files`: the run-independent part of a
@@ -608,7 +614,7 @@ fn load_text(
         ),
     }
     let (rows, identities) = parse_rows::<TextGenerationDefinition>(files, input_file_schema)?;
-    let graph = release_graph(&rows)?;
+    let graph = release_graph(&rows, &identities)?;
     let parsed = started.elapsed().as_secs_f64();
     match cache::write(&path, &key, &rows, &identities, &graph) {
         Ok(()) => tracing::info!(
@@ -1220,6 +1226,124 @@ mod tests {
         frontend.record_completion(RequestId(1), Time::from_ms(25.0));
         assert_eq!(drain_pairs(&mut frontend, 25.0), vec![(RequestId(4), 25.0)]);
         assert!(frontend.exhausted());
+    }
+
+    /// The `dependency` tag: a spawned child session starts its wait after its
+    /// spawner completes, a join round waits for its own tool wait *and* the
+    /// child's last round, a cross-stream `depends_on` holds a round that is
+    /// otherwise due, and the session tree (root + child) holds one capacity
+    /// slot until both have finished.
+    #[test]
+    fn dependency_edges_spawn_join_and_hold_the_tree_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tree.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_c_round_000001\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,4.0,\n\
+             session_c_round_000001,c,1,0.000000,10,8,2,0.000000,,,\n\
+             session_d_round_000000,d,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_d_round_000001,d,1,0.000000,10,8,2,0.000000,,,session_c_round_000000\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            capped(1),
+        )
+        .unwrap();
+        // Rows: r0=0 r1=1 c0=2 c1=3 d0=4 d1=5 x0=6. Only the root enters; x
+        // waits for the whole tree.
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        // r0 completes at 10: d (no wait) starts now, c after 4 ms; r1 is due
+        // at 11 (tool wait 1) but joins on c1.
+        frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+        assert_eq!(drain_pairs(&mut frontend, 10.0), vec![(RequestId(4), 10.0)]);
+        // d1 waits for c0 (cross-stream depends_on), not just for d0.
+        frontend.record_completion(RequestId(4), Time::from_ms(12.0));
+        assert_eq!(drain_pairs(&mut frontend, 12.0), vec![]);
+        assert_eq!(drain_pairs(&mut frontend, 14.0), vec![(RequestId(2), 14.0)]);
+        frontend.record_completion(RequestId(2), Time::from_ms(16.0));
+        assert_eq!(
+            drain_pairs(&mut frontend, 16.0),
+            vec![(RequestId(3), 16.0), (RequestId(5), 16.0)]
+        );
+        // r1 is past its tool wait but still waits for c1, the last round of c.
+        frontend.record_completion(RequestId(5), Time::from_ms(17.0));
+        assert_eq!(drain_pairs(&mut frontend, 17.0), vec![]);
+        frontend.record_completion(RequestId(3), Time::from_ms(20.0));
+        assert_eq!(drain_pairs(&mut frontend, 20.0), vec![(RequestId(1), 20.0)]);
+        // The root's last round completes; c and d are done, so the tree's
+        // slot frees and x enters.
+        frontend.record_completion(RequestId(1), Time::from_ms(30.0));
+        assert_eq!(drain_pairs(&mut frontend, 30.0), vec![(RequestId(6), 30.0)]);
+        assert!(frontend.exhausted());
+    }
+
+    /// A background child (never joined) keeps its tree's slot after the root
+    /// finishes: the lane recycles only when the whole tree has drained.
+    #[test]
+    fn a_background_child_keeps_the_tree_slot_after_the_root_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("background.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,0.000000,,,\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            capped(1),
+        )
+        .unwrap();
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        frontend.record_completion(RequestId(0), Time::from_ms(5.0));
+        assert_eq!(drain_pairs(&mut frontend, 5.0), vec![(RequestId(1), 5.0)]);
+        frontend.record_completion(RequestId(1), Time::from_ms(9.0));
+        assert_eq!(drain_pairs(&mut frontend, 9.0), vec![(RequestId(2), 9.0)]);
+    }
+
+    #[test]
+    fn dependency_tag_rejects_an_edge_to_an_unknown_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,0.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_q_round_000000\n",
+        )
+        .unwrap();
+        let error = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            uncapped(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a request of this trace"),
+            "{error}"
+        );
+    }
+
+    fn declare_execution_v2_with(tags: &[&str]) -> InputFileSchema {
+        InputFileSchema::new(
+            InputFileFormat::TextGenerationSessionExecutionV2,
+            tags.iter()
+                .map(|tag| TraceTag::parse(tag).unwrap())
+                .collect(),
+        )
+        .unwrap()
     }
 
     /// The exit evidence named in the alignment plan: with a cap of two,
@@ -2151,7 +2275,7 @@ mod tests {
         // A session-execution file declares its own sessions: no `session` tag.
         assert_eq!(
             formats[1]["tags"],
-            serde_json::json!(["slo", "priority", "speculative"])
+            serde_json::json!(["slo", "priority", "speculative", "dependency"])
         );
         let speculative = described["tags"]
             .as_array()
