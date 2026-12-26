@@ -38,6 +38,7 @@ impl MinimaxM4TargetModel {
             draft_tokens: 0,
             groups,
             tokens_per_source_rank: batch.tokens_per_source_rank.clone(),
+            dsa_cp: Vec::new(),
         })
     }
 }

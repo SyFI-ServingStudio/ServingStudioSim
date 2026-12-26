@@ -55,6 +55,7 @@ use crate::worker::shared::back_stash::{BackEntry, BackStash};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
+use super::dsa_placement::{DsaCpConfig, DsaPlacement};
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource, PolicyQueue};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
@@ -118,6 +119,8 @@ pub struct ChunkedPrefillAdmission<
     /// Per partition: prompts that have started and still have prefill tokens
     /// left to schedule, in start order.
     started_prefills: Vec<Vec<AdmissionCandidate>>,
+    /// DSA context-parallel placement; `None`: every chunk runs on its owner.
+    dsa_cp: Option<DsaPlacement>,
     /// Where chunks may end, when the engine can only checkpoint recurrent
     /// state on block boundaries.
     chunk_end_alignment: Option<ChunkEndAlignment>,
@@ -239,6 +242,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             current_new_token_ratio,
             balance,
             started_prefills: Vec::new(),
+            dsa_cp: None,
             chunk_end_alignment: None,
             prefill_episodes: IdMap::default(),
             admission_order: IdMap::default(),
@@ -271,6 +275,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             current_new_token_ratio: self.current_new_token_ratio,
             balance: self.balance,
             started_prefills: self.started_prefills,
+            dsa_cp: self.dsa_cp,
             chunk_end_alignment: self.chunk_end_alignment,
             prefill_episodes: self.prefill_episodes,
             admission_order: self.admission_order,
@@ -288,6 +293,13 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
 }
 
 impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, I> {
+    /// Run long prefill chunks context-parallel over every partition
+    /// ([`DsaPlacement`]).
+    pub(crate) fn with_dsa_cp(mut self, config: DsaCpConfig) -> Self {
+        self.dsa_cp = Some(DsaPlacement::new(config));
+        self
+    }
+
     /// Batch the back pass of a bounded-replay arch through `stash`.
     pub(crate) fn with_back_stash(mut self, stash: BackStash) -> Self {
         self.back = Some(BackBatching {
@@ -1008,6 +1020,9 @@ where
                 "request entered two simultaneous prefill episodes"
             );
             kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
+            if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+                dsa_cp.note_scheduled(partition, candidate);
+            }
             remaining_budget -= chunk_tokens + drafting_slots;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
                 self.started_prefills[partition_index].push(candidate);
@@ -1040,6 +1055,9 @@ where
             return (0, 0);
         }
         kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.note_scheduled(partition, candidate);
+        }
         (chunk_tokens, chunk_tokens + self.drafting_slots)
     }
 }
@@ -1147,6 +1165,9 @@ where
         }
         self.started_prefills.resize_with(num_partitions, Vec::new);
         batch_plan.reset_decode_participation(num_partitions, true);
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.begin_formation(batch_plan);
+        }
         let has_live_decode = |kv_store: &K| {
             (0..num_partitions as u16).any(|partition| kv_store.has_live_decode(partition))
         };
@@ -1208,12 +1229,12 @@ where
                     .partition_policies
                     .iter()
                     .any(|(policy, _)| policy.has_late());
+            let backlogs = self.budget.round_backlogs(
+                (0..num_partitions)
+                    .map(|partition| self.partition_backlog_tokens(kv_store, partition)),
+            );
             for (partition, budget) in remaining_budgets.iter_mut().enumerate() {
-                let backlog = if self.budget.reads_round() {
-                    self.partition_backlog_tokens(kv_store, partition)
-                } else {
-                    0
-                };
+                let backlog = backlogs.get(partition).copied().unwrap_or(0);
                 let late = any_late || self.partition_policies[partition].0.has_late();
                 let rule = self
                     .budget
@@ -1241,6 +1262,10 @@ where
                 budget,
                 now,
             );
+        }
+
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.place(kv_store, batch_plan, &mut self.started_prefills, now);
         }
 
         let mut had_prefill = false;
@@ -1368,6 +1393,9 @@ where
                     .resolved_prefill_context(request)
                     .remaining_prefill_tokens()
                     == 0;
+                if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+                    dsa_cp.complete_chunk(kv_store, request, finished);
+                }
                 {
                     let mut store = context.requests.borrow_mut();
                     let record = &mut store[request];
@@ -1450,6 +1478,9 @@ where
     fn cancel_pending(&mut self, request: RequestId) -> bool {
         if self.ingress.cancel_handoff(request) {
             return true;
+        }
+        if let Some(dsa_cp) = self.dsa_cp.as_mut() {
+            dsa_cp.forget(request);
         }
         for (policy, _) in &mut self.partition_policies {
             if policy.remove(request).is_some() {

@@ -101,8 +101,10 @@ impl SweepCoords for KdaChunkPrefillKernelInput {
         ])
     }
 
+    /// The cache axes in `coords()` order: the longest prefill sequence and
+    /// `prefill_tokens / max_sequence_length`, not the input's fields.
     fn coord_field_names() -> &'static [&'static str] {
-        &["num_tokens", "max_sequence_length", "num_decode_sequences"]
+        &["max_sequence_length", "sequences_per_length", "num_decode_sequences"]
     }
 }
 
@@ -230,7 +232,7 @@ mod tests {
         );
         assert_eq!(
             KdaChunkPrefillKernelInput::coord_field_names(),
-            &["num_tokens", "max_sequence_length", "num_decode_sequences"]
+            &["max_sequence_length", "sequences_per_length", "num_decode_sequences"]
         );
     }
 

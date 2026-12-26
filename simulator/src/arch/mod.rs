@@ -17,6 +17,7 @@ pub mod deepseek_v41_vllm_dp_attn_ep_moe_dspark;
 pub mod deepseek_v41_vllm_pp;
 pub mod deepseek_v4_vllm;
 pub mod ergo_vllm_mxfp4_pp;
+pub mod expert_exchange;
 pub mod ergo_vllm_mxfp4_tp_attn_ep_moe_dspark;
 pub mod glm52_model_cfg;
 pub mod glm52_sglang_nvfp4_tp_dsa_moe;
@@ -33,6 +34,8 @@ pub mod inkling_model_cfg;
 pub mod kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark;
 pub mod inkling_vllm_nvfp4_rel_attn_moe;
 pub mod glm53_vllm_nvfp4_dsa_moe_dflash2;
+pub mod glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2;
+pub mod hisparse;
 pub mod kv_layout;
 pub mod llama3_dense;
 pub mod llama3_dense_tp;
@@ -56,8 +59,9 @@ pub mod qwen3_vllm_moe_dp_attn_ep_ffn;
 
 pub use config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 pub use contract::{
-    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel,
-    IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
+    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, DsaCpChunk, DsaCpFacts, DsaCpScope,
+    DsaCpSegment, FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel,
+    SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
 pub use deepseek_v41_vllm::{

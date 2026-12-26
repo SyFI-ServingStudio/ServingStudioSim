@@ -37,6 +37,11 @@ pub(crate) struct RequestLedger {
     chunked_prefill: IdMap<RequestId, (PartitionId, u64)>,
     /// Charge and count of `promised` plus `chunked_prefill`, per partition.
     reserved_by_partition: Vec<(u64, u32)>,
+    /// Context tokens a host tier holds for a request of `promised` or
+    /// `chunked_prefill` (only footprints that declare one), and their sum per
+    /// partition.
+    reserved_context: IdMap<RequestId, (PartitionId, u64)>,
+    reserved_context_by_partition: Vec<u64>,
     /// Prefilled KV awaiting a decode-side pull acknowledgement, as
     /// `(partition, units, context tokens)`.
     held: IdMap<RequestId, (PartitionId, u64, u64)>,
@@ -49,6 +54,12 @@ pub(crate) struct RequestLedger {
     /// Runtime prefill facts stay beside placement; the shared request record
     /// carries only the immutable declaration.
     resolved_prefill_contexts: IdMap<RequestId, ResolvedPrefillContext>,
+    /// DSA context-parallel copies of a request's DSA KV on the ranks other
+    /// than its owner, as `(partition mask, units per partition)`
+    /// (`kv_cache_store/dsa_cp.rs`). Empty for every other worker.
+    cp_copies: IdMap<RequestId, (u64, u64)>,
+    /// Units of `cp_copies` on each partition.
+    cp_copy_by_partition: Vec<u64>,
 }
 
 impl RequestLedger {
@@ -58,11 +69,15 @@ impl RequestLedger {
             next_promise: 0,
             chunked_prefill: IdMap::default(),
             reserved_by_partition: vec![(0, 0); num_partitions],
+            reserved_context: IdMap::default(),
+            reserved_context_by_partition: vec![0; num_partitions],
             held: IdMap::default(),
             held_by_partition: vec![0; num_partitions],
             loading_area_by_partition: vec![0; num_partitions],
             placement: IdMap::default(),
             resolved_prefill_contexts: IdMap::default(),
+            cp_copies: IdMap::default(),
+            cp_copy_by_partition: vec![0; num_partitions],
         }
     }
 
@@ -99,7 +114,28 @@ impl RequestLedger {
     pub(crate) fn forget_promise(&mut self, request: RequestId) {
         if let Some((partition, charge, _)) = self.promised.remove(&request) {
             self.remove_reserved(partition, charge);
+            self.forget_context(request);
         }
+    }
+
+    /// Record the context tokens `request`'s reservation on `partition`
+    /// covers, for a host tier; replaces any earlier record.
+    pub(crate) fn set_context(&mut self, request: RequestId, partition: PartitionId, tokens: u64) {
+        self.forget_context(request);
+        self.reserved_context.insert(request, (partition, tokens));
+        self.reserved_context_by_partition[partition as usize] += tokens;
+    }
+
+    fn forget_context(&mut self, request: RequestId) -> Option<u64> {
+        let (partition, tokens) = self.reserved_context.remove(&request)?;
+        self.reserved_context_by_partition[partition as usize] -= tokens;
+        Some(tokens)
+    }
+
+    /// Context tokens of `partition`'s reservations (see [`Self::set_context`]).
+    #[inline]
+    pub(crate) fn partition_promised_context(&self, partition: PartitionId) -> u64 {
+        self.reserved_context_by_partition[partition as usize]
     }
 
     pub(crate) fn has_promise(&self, request: RequestId) -> bool {
@@ -157,6 +193,7 @@ impl RequestLedger {
     pub(crate) fn forget_chunked_prefill(&mut self, request: RequestId) {
         if let Some((partition, charge)) = self.chunked_prefill.remove(&request) {
             self.remove_reserved(partition, charge);
+            self.forget_context(request);
         }
     }
 
@@ -172,8 +209,9 @@ impl RequestLedger {
             .drain()
             .map(|(request, (partition, charge, seq))| (seq, partition, request, charge))
             .collect();
-        for &(_, partition, _, charge) in &drained {
+        for &(_, partition, request, charge) in &drained {
             self.remove_reserved(partition, charge);
+            self.forget_context(request);
         }
         drained.sort_unstable_by_key(|&(seq, _, _, _)| seq);
         drained
@@ -220,6 +258,47 @@ impl RequestLedger {
             .max(self.loading_area_by_partition[partition as usize])
     }
 
+    /// Held units plus DSA context-parallel copies: everything on `partition`
+    /// beside its residents and promises.
+    #[inline]
+    pub(crate) fn partition_held_and_copies(&self, partition: PartitionId) -> u64 {
+        self.partition_held(partition) + self.cp_copy_by_partition[partition as usize]
+    }
+
+    // ── DSA context-parallel copies ──────────────────────────────────────────
+
+    /// Charge `request` a copy of `units` on every partition in `mask`,
+    /// replacing its earlier copy.
+    pub(crate) fn set_cp_copy(&mut self, request: RequestId, mask: u64, units: u64) {
+        self.clear_cp_copy(request);
+        self.apply_cp_copy(mask, units, true);
+        self.cp_copies.insert(request, (mask, units));
+    }
+
+    pub(crate) fn clear_cp_copy(&mut self, request: RequestId) {
+        if let Some((mask, units)) = self.cp_copies.remove(&request) {
+            self.apply_cp_copy(mask, units, false);
+        }
+    }
+
+    /// `request`'s copy as `(mask, units per partition)`.
+    pub(crate) fn cp_copy(&self, request: RequestId) -> Option<(u64, u64)> {
+        self.cp_copies.get(&request).copied()
+    }
+
+    /// Units of DSA copies on `partition`.
+    pub(crate) fn partition_cp_copy(&self, partition: PartitionId) -> u64 {
+        self.cp_copy_by_partition[partition as usize]
+    }
+
+    fn apply_cp_copy(&mut self, mask: u64, units: u64, add: bool) {
+        for (partition, total) in self.cp_copy_by_partition.iter_mut().enumerate() {
+            if mask >> partition & 1 == 1 {
+                *total = if add { *total + units } else { total.saturating_sub(units) };
+            }
+        }
+    }
+
     /// Keep `units` of `partition` free for staged reads: admission and the
     /// retained-prefix tier never use them.
     pub(crate) fn set_loading_area(&mut self, partition: PartitionId, units: u64) {
@@ -242,6 +321,14 @@ impl RequestLedger {
             .get_mut(&request)
             .expect("chunked prefill context must exist")
             .schedule_chunk(chunk_tokens);
+    }
+
+    /// Take back `request`'s scheduled chunk (nothing scheduled).
+    pub(crate) fn unschedule_prefill_chunk(&mut self, request: RequestId) {
+        self.resolved_prefill_contexts
+            .get_mut(&request)
+            .expect("chunked prefill context must exist")
+            .schedule_chunk(0);
     }
 
     pub(crate) fn complete_prefill_chunk(&mut self, request: RequestId) {

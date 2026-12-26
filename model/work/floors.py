@@ -192,6 +192,7 @@ _FP4_ARCHS = frozenset(
         "glm52_vllm_nvfp4_dsa_moe_speculative",
         "glm52_sglang_nvfp4_tp_dsa_moe",
         "glm53_vllm_nvfp4_dsa_moe_dflash2",
+        "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm52_vllm_nvfp4_pp_dsa_moe",
         "glm52_vllm_nvfp4_dp_attn_dsa_moe",
         # GLM-5.3-Flash NVFP4; its config's kv_cache_scheme already sets the FP8 cache.
@@ -223,6 +224,7 @@ _SPECULATIVE_ARCHS = frozenset(
         "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
         "glm52_vllm_nvfp4_dsa_moe_speculative",
         "glm53_vllm_nvfp4_dsa_moe_dflash2",
+        "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
         "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
@@ -241,6 +243,7 @@ _DEFAULT_DRAFT_TOKENS = {
     "deepseek_v41_vllm_dp_attn_ep_moe_dspark": 5,
     "glm52_vllm_nvfp4_dsa_moe_speculative": 5,
     "glm53_vllm_nvfp4_dsa_moe_dflash2": 7,
+    "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": 7,
     "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark": 7,
@@ -255,6 +258,7 @@ _DEFAULT_DRAFT_TOKENS = {
 #: target's config; the draft is fixed by the arch.
 _DRAFT_CONFIGS = {
     "glm53_vllm_nvfp4_dsa_moe_dflash2": "model/config/glm53_dflash2.json",
+    "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm53_dflash2.json",
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm53_flash_dflash2.json",
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": "model/config/glm53_flash_dflash2.json",
 }
