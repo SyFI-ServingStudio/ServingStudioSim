@@ -2090,6 +2090,175 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
+    /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`, released precision:
+    /// MXFP8 projections, NVFP4 routed experts and index cache) verifying its
+    /// DSpark block proposer: TP attention and dense FFN with a
+    /// sequence-parallel residual over `dp_size` attention groups, NVFP4
+    /// MegaMoE EP = `tp_size * dp_size`, MSA2 sparse attention.
+    /// `draft_tokens: 0` runs the target alone (chunked-prefill worker).
+    MinimaxM4TpAttnEpMoeDspark {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_config: Option<String>,
+        /// TP of attention and the dense FFN.
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        tp_size: u16,
+        /// Attention TP groups sharing the routed expert group.
+        #[serde(default = "default_minimax_m4_tp_dp_size")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
+        /// Padded rows from which the fused BF16 all-gather + GEMM
+        /// (`fused_ag_gemm`) competes with all-gather + MXFP8 GEMM; the faster
+        /// at each step's shape is charged. Default 0: always compared.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        fused_ag_min_rows: u32,
+        /// Padded rows from which the fused BF16 GEMM + reduce-scatter
+        /// (`cute_gemm_rs`) competes with MXFP8 GEMM + reduce-scatter.
+        /// Default 0: always compared.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        fused_rs_min_rows: u32,
+        /// Placement of the MSA2 block indexer on the TP ranks: `replicated`
+        /// (every rank scores every row) or `rows` (each rank scores and
+        /// selects 1/tp of the query rows, then the ranks all-gather the
+        /// selected block ids).
+        #[serde(default = "default_minimax_m4_indexer_split")]
+        #[param(string, default = "replicated", choices = MINIMAX_M4_INDEXER_SPLITS, cache_key)]
+        indexer_split: String,
+        /// The MSA2 attention prologue: `fused` (one launch writes the FP8
+        /// q / KV and the pooled NVFP4 index keys) or `separate` (the q/k glue,
+        /// the indexer compressing and storing its own keys), for a rank
+        /// geometry the fused launch has no rows for (TP8's 16 q heads).
+        #[serde(default = "default_minimax_m4_attention_prologue")]
+        #[param(string, default = "fused", choices = MINIMAX_M4_ATTENTION_PROLOGUES, cache_key)]
+        attention_prologue: String,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// The per-step token budget (sizes the collectives' and MegaMoE's
+        /// buffers; the worker's `max_batch_tokens` sets the schedule).
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        #[serde(default = "default_minimax_m4_draft_tokens")]
+        #[param(default = 7, cache_key)]
+        draft_tokens: u32,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Redundant (EPLB) expert slots over the EP group: each rank holds
+        /// `(n_routed_experts + num_redundant_experts) / ep` slots, which must
+        /// be whole. 0 keeps one slot per expert unless `force_load_balance`.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        num_redundant_experts: u32,
+        /// Forced load balance: every token takes `top_k` distinct slots
+        /// uniformly over all slots (`SlotPlacement::ForcedBalance`).
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        force_load_balance: bool,
+        /// Graph token sizes: rows pad up to the next one. Empty: no padding.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+    },
+    /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`) verifying its DSpark
+    /// block proposer under DP attention (each rank its own requests, all
+    /// heads), NVFP4 MegaMoE EP = `dp_size`. `draft_tokens: 0` runs the
+    /// target alone (chunked-prefill worker).
+    MinimaxM4DpAttnEpMoeDspark {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_config: Option<String>,
+        /// Attention DP ranks; EP = dp_size.
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        dp_size: u16,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// The per-rank step token budget.
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        #[serde(default = "default_minimax_m4_draft_tokens")]
+        #[param(default = 7, cache_key)]
+        draft_tokens: u32,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Redundant (EPLB) expert slots, as the TP tag.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        num_redundant_experts: u32,
+        /// Forced load balance, as the TP tag.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        force_load_balance: bool,
+        /// Graph token sizes: rows pad up to the next one. Empty: no padding.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+    },
+    /// MiniMax-M4 prefill under pipeline parallelism
+    /// (`arch::minimax_m4_ep_moe_dspark::pp`): `pp_size` contiguous layer
+    /// stages, each `dp_size` DP-attention ranks with NVFP4 MegaMoE EP =
+    /// `dp_size` over them. Prefill rows only.
+    MinimaxM4Pp {
+        #[serde(flatten)]
+        model: ModelSpec,
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        pp_size: u16,
+        /// DP attention ranks (and the EP width) inside each stage.
+        #[serde(default = "default_minimax_m4_tp_dp_size")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// Maximum number of new tokens in one rank's pipeline microbatch.
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Redundant (EPLB) expert slots over each stage's EP group.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        num_redundant_experts: u32,
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        force_load_balance: bool,
+    },
     /// Kimi-K3.1-Pro NVFP4 (`KimiK31ForConditionalGeneration`) under the
     /// vLLM Kimi-K3 fork verifying the DSpark proposer's drafts
     /// (`arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark`): TP attention and
@@ -2237,7 +2406,10 @@ impl IterArchSel {
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
             | Self::ErgoVllmMxfp4Pp { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. } => model,
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4Pp { model, .. } => model,
         }
     }
 
@@ -2268,7 +2440,10 @@ impl IterArchSel {
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. } => Ok(*max_model_len),
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4Pp { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
                 model,
                 max_model_len,
@@ -2969,6 +3144,33 @@ fn default_ergo_max_model_len() -> u32 {
 
 fn default_ergo_max_batch_tokens() -> u32 {
     8192
+}
+
+const MINIMAX_M4_INDEXER_SPLITS: [&str; 2] = ["replicated", "rows"];
+const MINIMAX_M4_ATTENTION_PROLOGUES: [&str; 2] = ["fused", "separate"];
+
+fn default_minimax_m4_parallel() -> u16 {
+    8
+}
+
+fn default_minimax_m4_tp_dp_size() -> u16 {
+    1
+}
+
+fn default_minimax_m4_indexer_split() -> String {
+    "replicated".to_string()
+}
+
+fn default_minimax_m4_attention_prologue() -> String {
+    "fused".to_string()
+}
+
+fn default_minimax_m4_max_model_len() -> u32 {
+    1_048_576
+}
+
+const fn default_minimax_m4_draft_tokens() -> u32 {
+    7
 }
 
 const fn default_ergo_draft_tokens() -> u32 {

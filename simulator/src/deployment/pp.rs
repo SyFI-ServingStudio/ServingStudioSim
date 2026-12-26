@@ -188,6 +188,11 @@ pub(super) fn build_pipeline<V: PipelineVisitor, G>(
         }};
     }
     match arch {
+        sel @ IterArchSel::MinimaxM4Pp { .. } => {
+            visit_pipeline!(arch_build::minimax_m4_pp(
+                sel, gpu_name, model_name, bridge
+            )?)
+        }
         sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
             visit_pipeline!(arch_build::ergo_vllm_mxfp4_pp(
                 sel, gpu_name, model_name, bridge
