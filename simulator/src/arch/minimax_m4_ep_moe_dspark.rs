@@ -46,8 +46,8 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
     ErgoParallel,
 };
 use crate::arch::kv_layout::{
-    gqa_placement, ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole,
-    PartStorage,
+    gqa_placement, ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvGrowth, KvPrecision,
+    ModelRole, PartStorage,
 };
 use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
 use crate::arch::weight_layout::WeightLayout;
@@ -547,6 +547,28 @@ pub fn kv_cache_layout(
             block_tokens: Some(KV_BLOCK_TOKENS),
             fixed_device_bytes: 0,
         })
+}
+
+/// `layout` as a PD decode takes a context into it: the draft's sliding window
+/// is one full window of state per request, as GLM-5.3-Flash's `dflash2_draft`
+/// is declared, which no prefill sends and the decode builds itself. The
+/// decode's own accounting keeps [`kv_cache_layout`].
+///
+/// Building it is not priced: neither moving the window (2,048 tokens x
+/// 5,120 B, about 10.5 MB a request) nor computing it on the decode, which
+/// runs the draft context commit on up to 2,048 rows and needs the DSpark
+/// target layers' features of those rows, which the prefill does not send
+/// either.
+fn draft_window_state(mut layout: KvCacheLayout) -> KvCacheLayout {
+    for part in &mut layout.parts {
+        if let (ModelRole::Draft, KvGrowth::SlidingWindow { window_tokens }) =
+            (part.model, part.growth)
+        {
+            part.growth = KvGrowth::PerRequest;
+            part.bytes_per_entry *= u64::from(window_tokens);
+        }
+    }
+    layout
 }
 
 // ---------------------------------------------------------------------------
@@ -1380,6 +1402,12 @@ impl SpeculativeUnifiedModel for MinimaxM4Model {
         Some(self.weights.clone())
     }
 
+    /// The draft's window is state the decode builds itself
+    /// ([`draft_window_state`]).
+    fn handoff_receiver_layout(&self) -> KvCacheLayout {
+        draft_window_state(self.kv_cache_layout.clone())
+    }
+
     fn max_model_len(&self) -> u32 {
         self.parallel.max_model_len
     }
@@ -1834,6 +1862,56 @@ pub(crate) mod tests {
             ..parallel(1, 1)
         };
         assert!(build("x".into(), &m, &d, p, &demand(&m), &bridge).is_err());
+    }
+
+    /// Catches the draft window blocking a hand-off no prefill sends it in, the
+    /// decode's own accounting changing with it, or the exception widening to
+    /// a target part.
+    #[test]
+    fn a_handoff_takes_the_draft_window_as_state_the_decode_builds() {
+        use crate::arch::kv_layout::KvGrowth;
+        use crate::worker::kv::check_handoff_layouts;
+        for (tp, dp) in [(1u16, 8u16), (8, 1), (1, 64)] {
+            let model = build_with(parallel(tp, dp));
+            let own = SpeculativeUnifiedModel::kv_cache_layout(&model);
+            let window = own
+                .parts
+                .iter()
+                .find(|part| part.name == "dspark_draft")
+                .unwrap();
+            assert_eq!(
+                window.growth,
+                KvGrowth::SlidingWindow {
+                    window_tokens: 2_048
+                }
+            );
+            // The prefill caches the target alone.
+            let mut sent = own.clone();
+            sent.parts.retain(|part| part.model == ModelRole::Target);
+            let stages = [sent.clone()];
+            let receiver = model.handoff_receiver_layout();
+            let check = check_handoff_layouts(&stages, &receiver).unwrap();
+            assert_eq!(check.receiver_only_parts, ["dspark_draft"]);
+            assert_eq!(check.sent_state_bytes, 0);
+            assert_eq!(check.received_state_bytes, 2_048 * 5_120);
+            assert!(check_handoff_layouts(&stages, &own).is_err());
+            // Every target part must still match.
+            for name in ["msa2_kv", "msa2_index"] {
+                let mut missing = sent.clone();
+                missing.parts.retain(|part| part.name != name);
+                assert!(
+                    check_handoff_layouts(&[missing], &receiver).is_err(),
+                    "{name}"
+                );
+                let mut resized = sent.clone();
+                let part = resized.parts.iter_mut().find(|part| part.name == name);
+                part.unwrap().bytes_per_entry *= 2;
+                assert!(
+                    check_handoff_layouts(&[resized], &receiver).is_err(),
+                    "{name}"
+                );
+            }
+        }
     }
 }
 
