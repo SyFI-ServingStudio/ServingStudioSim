@@ -52,6 +52,8 @@ pub mod fp8_block_quant;
 pub mod fp8_blockscale_grouped_gemm;
 pub mod fp8_per_token_group_quant;
 pub mod fused_ag_gemm;
+pub mod fused_block_indexer_decode;
+pub mod fused_block_indexer_prefill;
 pub mod fused_norm_rope_cast;
 pub mod fused_sample;
 pub mod gdn_causal_conv_decode;
@@ -339,6 +341,14 @@ pub use fp8_per_token_group_quant::{
 };
 pub use fused_ag_gemm::{
     FusedAgGemmKernel, FusedAgGemmKernelConfig, FusedAgGemmKernelInput, FusedAgGemmSpec,
+};
+pub use fused_block_indexer_decode::{
+    FusedBlockIndexerDecodeKernel, FusedBlockIndexerDecodeKernelConfig,
+    FusedBlockIndexerDecodeKernelInput, FusedBlockIndexerDecodeSpec,
+};
+pub use fused_block_indexer_prefill::{
+    FusedBlockIndexerPrefillKernel, FusedBlockIndexerPrefillKernelConfig,
+    FusedBlockIndexerPrefillKernelInput, FusedBlockIndexerPrefillSpec,
 };
 pub use fused_norm_rope_cast::{
     FusedNormRopeCastKernel, FusedNormRopeCastKernelConfig, FusedNormRopeCastKernelInput,
