@@ -15,6 +15,7 @@ pub mod compress_state_prefill;
 pub mod compressed_sparse_mla_decode;
 pub mod compressed_sparse_mla_prefill;
 pub mod compressed_sparse_mla_rope_cast;
+pub mod copy_engine_batch;
 pub mod cute_gemm_rs;
 pub mod deep_select_logits_topk;
 pub mod deep_select_topk;
@@ -210,6 +211,10 @@ pub use compressed_sparse_mla_rope_cast::{
     CompressedSparseMlaRopeCastKernelInput, CompressedSparseMlaRopeCastSpec, prefill_chunk_plan,
     swapab_layer,
     SWAPAB_MAX_TOKENS,
+};
+pub use copy_engine_batch::{
+    CopyEngineBatchKernel, CopyEngineBatchKernelConfig, CopyEngineBatchKernelInput,
+    CopyEngineBatchSpec, CopyRoute,
 };
 pub use cute_gemm_rs::{
     CuteGemmRsKernel, CuteGemmRsKernelConfig, CuteGemmRsKernelInput, CuteGemmRsSpec,
