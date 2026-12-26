@@ -2154,6 +2154,7 @@ mod tests {
                 tokens_per_source_rank.push(t);
             }
             let batch = SpeculativeArchInput {
+                dsa_cp: Vec::new(),
                 groups,
                 tokens_per_source_rank,
                 draft_tokens: 8,
@@ -2296,6 +2297,7 @@ mod tests {
 
         let run_prefill = |t: u32| {
             let batch = SpeculativeArchInput {
+                dsa_cp: Vec::new(),
                 groups: vec![SpeculativeArchGroupInput {
                     batch_tokens: t,
                     prefill_tokens: t,
@@ -2371,6 +2373,7 @@ mod tests {
         });
         let decode_tokens = (reqs.len() as u32) * 9;
         let batch = SpeculativeArchInput {
+            dsa_cp: Vec::new(),
             groups: vec![SpeculativeArchGroupInput {
                 batch_tokens: decode_tokens,
                 prefill_tokens: 0,
@@ -2454,6 +2457,7 @@ mod tests {
 
         // Case A: (100_000, 1) -> decode, prefill empty
         let batch_hit = SpeculativeArchInput {
+            dsa_cp: Vec::new(),
             groups: vec![SpeculativeArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,
@@ -2485,6 +2489,7 @@ mod tests {
 
         // Case B: (0, 1) -> stays in prefill, decode empty
         let batch_prompt1 = SpeculativeArchInput {
+            dsa_cp: Vec::new(),
             groups: vec![SpeculativeArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,

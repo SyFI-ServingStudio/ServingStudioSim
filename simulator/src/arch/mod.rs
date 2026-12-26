@@ -17,6 +17,7 @@ pub mod deepseek_v41_vllm_dp_attn_ep_moe_dspark;
 pub mod deepseek_v41_vllm_pp;
 pub mod deepseek_v4_vllm;
 pub mod ergo_vllm_mxfp4_pp;
+pub mod expert_exchange;
 pub mod ergo_vllm_mxfp4_tp_attn_ep_moe_dspark;
 pub mod glm52_model_cfg;
 pub mod glm52_sglang_nvfp4_tp_dsa_moe;
@@ -57,8 +58,9 @@ pub mod qwen3_vllm_moe_dp_attn_ep_ffn;
 
 pub use config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 pub use contract::{
-    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel,
-    IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
+    ArchGroupInput, AttnArchInput, AttnLayerwiseModel, DsaCpChunk, DsaCpFacts, DsaCpScope,
+    DsaCpSegment, FfnArchInput, FfnLayerwiseModel, IterwiseUnifiedModel,
+    SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
     SpeculativeUnifiedModel, UnifiedArchInput,
 };
 pub use deepseek_v41_vllm::{

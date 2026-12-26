@@ -1071,9 +1071,11 @@ pub(super) fn colocated_worker_config(
             prefix_tiers,
             ..
         } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
-        IterWorkerSel::Speculative { prefix_tiers, .. } => {
-            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?
-        }
+        IterWorkerSel::Speculative {
+            external_decode,
+            prefix_tiers,
+            ..
+        } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
         _ => {}
     }
     Ok(worker_config)
@@ -1845,10 +1847,12 @@ pools:
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
+            dsa_cp: Default::default(),
             pd_decode_rank_cap: None,
             pd_handoff_queue: None,
             pd_early_handoff: None,
             pd_decode_select: None,
+            external_decode: false,
         }
     }
 
@@ -1950,6 +1954,29 @@ pools:
             .to_string();
         assert!(error.contains("pd_decode_rank_cap"), "{error}");
         assert!(colocated_worker_config("pd decode", &worker, None, &io).is_ok());
+    }
+
+    /// Catches a speculative worker that drops `external_decode` (a
+    /// prefill-only run would then decode in place).
+    #[test]
+    fn a_speculative_worker_carries_external_decode() {
+        let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
+            "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
+                 log_output_token_times: false }",
+        )
+        .expect("io parses");
+        let mut worker = speculative_worker(3);
+        let config = colocated_worker_config("unified", &worker, None, &io).unwrap();
+        assert!(!config.external_decode);
+        let IterWorkerSel::Speculative {
+            external_decode, ..
+        } = &mut worker
+        else {
+            unreachable!()
+        };
+        *external_decode = true;
+        let config = colocated_worker_config("unified", &worker, None, &io).unwrap();
+        assert!(config.external_decode);
     }
 
     #[test]

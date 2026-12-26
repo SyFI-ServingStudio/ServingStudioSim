@@ -149,24 +149,7 @@ const INDEXER_SHARD_QUERY_BYTES: u32 = 4_224;
 /// Bytes per returned candidate: int32 index + fp32 score.
 const INDEXER_SHARD_CANDIDATE_BYTES: u32 = 8;
 
-/// How the routed tokens reach the experts and come back (`expert_exchange`,
-/// module doc). The same choices, under the same names, as the GLM-5.3-Flash
-/// DP arch's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExpertExchange {
-    /// vLLM's pynccl quantized all-gatherv and bf16 reduce-scatterv.
-    #[default]
-    MeasuredAllgather,
-    /// The fixed-pattern MNNVL exchange (`op::comm::fixed_exchange`).
-    FixedPattern,
-    /// DeepGEMM's `nvfp4_mega_moe`: dispatch, routed and shared experts and
-    /// combine in one launch per rank.
-    MegaMoe,
-}
-
-/// The `expert_exchange` choices the launcher schema advertises.
-pub const EXPERT_EXCHANGES: [&str; 3] = ["measured_allgather", "fixed_pattern", "mega_moe"];
+pub use crate::arch::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 
 /// The DSA decode top-k choice (`dsa_topk_decode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -400,9 +383,7 @@ fn build_configs_for(
                 model.router_top_k.into(),
                 max_total_tokens,
             )
-        })
-        .transpose()
-        .map_err(fit_failed)?;
+        });
     let dispatch = MoeEpQuantizedAllGatherKernelConfig {
         backends: COLLECTIVE_BACKENDS.to_vec(),
         gpu_name: parallel.gpu_name.clone(),

@@ -378,14 +378,9 @@ pub enum DsaQLoraGemmMode {
 
 const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"];
 
-const EXPERT_EXCHANGES: [&str; 2] =
-    crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::EXPERT_EXCHANGES;
-const GLM52_DP_EXPERT_EXCHANGES: [&str; 3] =
-    crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::EXPERT_EXCHANGES;
+const EXPERT_EXCHANGES: [&str; 3] = crate::arch::expert_exchange::EXPERT_EXCHANGES;
 const GLM52_DSA_TOPK_DECODES: [&str; 4] =
     crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DSA_TOPK_DECODES;
-const MOE_SHARED_OVERLAPS: [&str; 2] =
-    crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MOE_SHARED_OVERLAPS;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
 const DRAFT_TOPKS: [&str; 2] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_TOPKS;
 
@@ -397,7 +392,17 @@ const fn default_kda_tp_gpus() -> u16 {
     1
 }
 
+const fn default_rank_token_budget() -> u32 {
+    8192
+}
+
 /// The KDA-TP design's one-node EP group.
+const KDA_TP_FUSED_EXPERT_EXCHANGES: [&str; 2] = ["fixed_pattern", "mega_moe"];
+
+const fn default_fixed_pattern() -> crate::arch::expert_exchange::ExpertExchange {
+    crate::arch::expert_exchange::ExpertExchange::FixedPattern
+}
+
 const fn default_kda_tp_fused_ep_size() -> u16 {
     8
 }
@@ -410,12 +415,6 @@ const fn default_recurrent_per_position() -> crate::worklet::KdaSpecVerify {
 /// The fork's DSA decode glue launches.
 const fn default_fork_launch_list() -> DsaGluePricing {
     DsaGluePricing::ForkLaunchList
-}
-
-/// The measured shared-expert exposure.
-const fn default_moe_shared_exposed(
-) -> crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MoeSharedOverlap {
-    crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MoeSharedOverlap::Exposed
 }
 
 /// The engine's DFlash2 draft attention call.
@@ -1131,8 +1130,8 @@ pub enum IterArchSel {
         /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
         /// one kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
-        #[param(string, default = "measured_allgather", choices = GLM52_DP_EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::ExpertExchange,
+        #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::expert_exchange::ExpertExchange,
         /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
         /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
         /// at each shape), or either priced on `uniform_measured` logits
@@ -1249,8 +1248,8 @@ pub enum IterArchSel {
         /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
         /// one kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
-        #[param(string, default = "measured_allgather", choices = GLM52_DP_EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::ExpertExchange,
+        #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::expert_exchange::ExpertExchange,
         /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
         /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
         /// at each shape), or either priced on `uniform_measured` logits
@@ -1831,6 +1830,15 @@ pub enum IterArchSel {
         #[serde(default = "default_kda_tp_gpus")]
         #[param(default = 1, cache_key)]
         kda_tp_gpus: u16,
+        /// Most tokens one DP rank runs in a step (the worker's
+        /// `max_batch_tokens`): the top of the per-rank token grids the MoE
+        /// exchange, the mega MoE and the KDA group gather are priced on. A
+        /// step above it is priced at this edge, so set it to the worker's
+        /// `max_batch_tokens` when that is larger. Default 8192 (vLLM's
+        /// `max_num_batched_tokens`).
+        #[serde(default = "default_rank_token_budget")]
+        #[param(default = 8192, cache_key)]
+        rank_token_budget: u32,
         /// Each KDA layer's two low-rank gate up-projections (`f_b`, `g_b`) as
         /// one batched GEMM. Not a vLLM path.
         #[serde(default)]
@@ -1884,11 +1892,13 @@ pub enum IterArchSel {
         #[param(string, default = "recurrent_per_position", choices = KDA_SPEC_VERIFIES, cache_key)]
         kda_spec_verify: crate::worklet::KdaSpecVerify,
         /// Expert exchange: `measured_allgather` (vLLM's all-gatherv and
-        /// reduce-scatterv) or `fixed_pattern` (the fixed-pattern MNNVL
-        /// exchange as measured; NVFP4 EP 8).
+        /// reduce-scatterv), `fixed_pattern` (the fixed-pattern MNNVL
+        /// exchange as measured; NVFP4 EP 8) or `mega_moe` (DeepGEMM's NVFP4
+        /// mega MoE: dispatch, routed and shared experts and combine in one
+        /// kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
         #[serde(default)]
         #[param(string, default = "measured_allgather", choices = EXPERT_EXCHANGES, cache_key)]
-        expert_exchange: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange,
+        expert_exchange: crate::arch::expert_exchange::ExpertExchange,
         /// What-if (`extrapolated`): every fused mHC post/pre boundary costs
         /// vLLM's row less this many us. Absent: vLLM's rows.
         #[serde(default)]
@@ -1950,24 +1960,6 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         moe_combine_add_in_mhc_post: bool,
-        /// How the aux-stream shared expert (local rows <= 256) overlaps the
-        /// MoE chain: `exposed` (the default: the measured time it adds) or
-        /// `chain` (an overlap factor).
-        #[serde(default = "default_moe_shared_exposed")]
-        #[param(string, default = "exposed", choices = MOE_SHARED_OVERLAPS, cache_key)]
-        moe_shared_overlap: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MoeSharedOverlap,
-        /// `moe_shared_overlap: exposed` only: a table `{"points": [{"rows",
-        /// "<column>_us", ...}, ...]}` of the time the shared expert adds to the
-        /// MoE block by rows per rank. Absent: the measured 8x B200 EP8 table in
-        /// `model/`.
-        #[serde(default)]
-        #[param(cache_key)]
-        moe_shared_pair_file: Option<String>,
-        /// The `<column>_us` column of the table; absent: `production`, the
-        /// vLLM fork's MoE block.
-        #[serde(default)]
-        #[param(cache_key)]
-        moe_shared_pair_column: Option<String>,
         /// DFlash2 draft attention leaf
         /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention`]).
         #[serde(default = "default_fa4_fp8_split32")]
@@ -1993,6 +1985,20 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         draft_conv_residual_norm: bool,
+        /// Compile the DSA context-parallel shape
+        /// ([`crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel::dsa_context_parallel`]);
+        /// the speculative worker's `dsa_cp` needs it. Off compiles nothing
+        /// new.
+        #[serde(default)]
+        #[param(cache_key)]
+        dsa_context_parallel: bool,
+        /// Also compile the whole-layer context-parallel shape
+        /// ([`crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel::layer_context_parallel`]);
+        /// the worker's `dsa_cp_scope: layer` needs it. Needs
+        /// `dsa_context_parallel`; off compiles nothing new.
+        #[serde(default)]
+        #[param(cache_key)]
+        layer_context_parallel: bool,
     },
     /// GLM-5.3-Flash NVFP4 + DFlash2 under attention DP with the KDA layers
     /// tensor-parallel in groups of `kda_tp_gpus`, the fixed-pattern expert
@@ -2004,6 +2010,7 @@ pub enum IterArchSel {
         #[serde(flatten)]
         model: ModelSpec,
         /// Attention DP ranks, which are also the EP group: one GPU each.
+        /// 1 is one GPU running every expert: `expert_exchange: mega_moe` only.
         #[serde(default = "default_kda_tp_fused_ep_size")]
         #[param(default = 8, cache_key)]
         ep_size: u16,
@@ -2011,6 +2018,15 @@ pub enum IterArchSel {
         /// divide `ep_size`; the fastest group size depends on the load.
         #[param(cache_key)]
         kda_tp_gpus: u16,
+        /// Most tokens one DP rank runs in a step (the worker's
+        /// `max_batch_tokens`): the top of the per-rank token grids the MoE
+        /// exchange, the mega MoE and the KDA group gather are priced on. A
+        /// step above it is priced at this edge, so set it to the worker's
+        /// `max_batch_tokens` when that is larger. Default 8192 (vLLM's
+        /// `max_num_batched_tokens`).
+        #[serde(default = "default_rank_token_budget")]
+        #[param(default = 8192, cache_key)]
+        rank_token_budget: u32,
         #[serde(default = "default_glm53_flash_max_model_len")]
         #[param(default = 8192, cache_key)]
         max_model_len: u32,
@@ -2043,6 +2059,24 @@ pub enum IterArchSel {
         #[serde(default = "default_dflash2_draft_tokens")]
         #[param(default = 7, cache_key)]
         draft_tokens: u32,
+        /// The MoE layer's kernels, fixed at engine startup: `fixed_pattern`
+        /// (the design's fused routed experts behind the fixed-pattern
+        /// exchange, the shared expert beside them) or `mega_moe` (DeepGEMM's
+        /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
+        /// one launch).
+        #[serde(default = "default_fixed_pattern")]
+        #[param(string, default = "fixed_pattern", choices = KDA_TP_FUSED_EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::expert_exchange::ExpertExchange,
+        /// See the same field of
+        /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`].
+        #[serde(default)]
+        #[param(cache_key)]
+        dsa_context_parallel: bool,
+        /// See the same field of
+        /// [`Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`].
+        #[serde(default)]
+        #[param(cache_key)]
+        layer_context_parallel: bool,
     },
     /// SGLang's B200 NVFP4 launch graph under pure tensor parallelism. Every
     /// rank owns all experts (EP1) and shards the routed intermediate axis by

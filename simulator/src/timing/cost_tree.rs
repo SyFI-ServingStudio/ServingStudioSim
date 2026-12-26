@@ -279,7 +279,27 @@ impl<'a> Evaluator<'a> {
     /// section that runs no rows this step was walked with a placeholder
     /// input to keep the slot order, and costs nothing.
     pub fn zero_from(&mut self, start: usize) {
-        self.buf[start..self.cursor].fill(LeafMetrics::ZERO);
+        self.zero_range(start..self.cursor);
+    }
+
+    /// Zero the already-written slots `range` (marks from [`Self::filled`]).
+    pub fn zero_range(&mut self, range: Range<usize>) {
+        assert!(range.end <= self.cursor, "zeroing unwritten slots");
+        self.buf[range].fill(LeafMetrics::ZERO);
+    }
+
+    /// Write a copy of the already-written slots `range` (metrics and recorded
+    /// inputs) as the next slots: a section compiled twice, one copy of which
+    /// is zeroed, is evaluated once.
+    pub fn push_copy(&mut self, range: Range<usize>) {
+        assert!(range.end <= self.cursor, "copying unwritten slots");
+        for slot in range {
+            self.buf[self.cursor] = self.buf[slot];
+            if let Some(inputs) = self.inputs.as_deref_mut() {
+                inputs.push(inputs[slot].clone());
+            }
+            self.cursor += 1;
+        }
     }
 }
 
@@ -665,6 +685,35 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
             coverage: CoverageFlags::EMPTY,
             backend_index: LeafMetrics::NO_BACKEND,
         }
+    }
+
+    /// Catches a copied section losing its metrics or inputs, or a zeroed range
+    /// spilling into its neighbours.
+    #[test]
+    fn push_copy_duplicates_a_section_and_zero_range_clears_one_copy() {
+        use crate::timing::kernels::ElementwiseKernelInput;
+        let mut buf = [LeafMetrics::ZERO; 5];
+        let mut inputs = Vec::new();
+        let mut ev = Evaluator::with_inputs(&mut buf, &mut inputs);
+        for (t, n) in [(1.0, 1), (2.0, 2)] {
+            ev.push(leaf(t, 0.0, 0.0), || {
+                ElementwiseKernelInput { num_tokens: n }.into()
+            });
+        }
+        ev.push(leaf(5.0, 0.0, 0.0), || {
+            ElementwiseKernelInput { num_tokens: 5 }.into()
+        });
+        ev.push_copy(0..2);
+        ev.zero_range(0..2);
+        assert_eq!(ev.filled(), 5);
+        drop(ev);
+        let times: Vec<f32> = buf.iter().map(|m| m.m.time_ms).collect();
+        assert_eq!(times, [0.0, 0.0, 5.0, 1.0, 2.0]);
+        let tokens = |i: usize| match &inputs[i] {
+            SlotInput::Elementwise(input) => input.num_tokens,
+            _ => unreachable!(),
+        };
+        assert_eq!((0..5).map(tokens).collect::<Vec<_>>(), [1, 2, 5, 1, 2]);
     }
 
     #[test]

@@ -54,6 +54,12 @@ pub(crate) struct RequestLedger {
     /// Runtime prefill facts stay beside placement; the shared request record
     /// carries only the immutable declaration.
     resolved_prefill_contexts: IdMap<RequestId, ResolvedPrefillContext>,
+    /// DSA context-parallel copies of a request's DSA KV on the ranks other
+    /// than its owner, as `(partition mask, units per partition)`
+    /// (`kv_cache_store/dsa_cp.rs`). Empty for every other worker.
+    cp_copies: IdMap<RequestId, (u64, u64)>,
+    /// Units of `cp_copies` on each partition.
+    cp_copy_by_partition: Vec<u64>,
 }
 
 impl RequestLedger {
@@ -70,6 +76,8 @@ impl RequestLedger {
             loading_area_by_partition: vec![0; num_partitions],
             placement: IdMap::default(),
             resolved_prefill_contexts: IdMap::default(),
+            cp_copies: IdMap::default(),
+            cp_copy_by_partition: vec![0; num_partitions],
         }
     }
 
@@ -250,6 +258,47 @@ impl RequestLedger {
             .max(self.loading_area_by_partition[partition as usize])
     }
 
+    /// Held units plus DSA context-parallel copies: everything on `partition`
+    /// beside its residents and promises.
+    #[inline]
+    pub(crate) fn partition_held_and_copies(&self, partition: PartitionId) -> u64 {
+        self.partition_held(partition) + self.cp_copy_by_partition[partition as usize]
+    }
+
+    // ── DSA context-parallel copies ──────────────────────────────────────────
+
+    /// Charge `request` a copy of `units` on every partition in `mask`,
+    /// replacing its earlier copy.
+    pub(crate) fn set_cp_copy(&mut self, request: RequestId, mask: u64, units: u64) {
+        self.clear_cp_copy(request);
+        self.apply_cp_copy(mask, units, true);
+        self.cp_copies.insert(request, (mask, units));
+    }
+
+    pub(crate) fn clear_cp_copy(&mut self, request: RequestId) {
+        if let Some((mask, units)) = self.cp_copies.remove(&request) {
+            self.apply_cp_copy(mask, units, false);
+        }
+    }
+
+    /// `request`'s copy as `(mask, units per partition)`.
+    pub(crate) fn cp_copy(&self, request: RequestId) -> Option<(u64, u64)> {
+        self.cp_copies.get(&request).copied()
+    }
+
+    /// Units of DSA copies on `partition`.
+    pub(crate) fn partition_cp_copy(&self, partition: PartitionId) -> u64 {
+        self.cp_copy_by_partition[partition as usize]
+    }
+
+    fn apply_cp_copy(&mut self, mask: u64, units: u64, add: bool) {
+        for (partition, total) in self.cp_copy_by_partition.iter_mut().enumerate() {
+            if mask >> partition & 1 == 1 {
+                *total = if add { *total + units } else { total.saturating_sub(units) };
+            }
+        }
+    }
+
     /// Keep `units` of `partition` free for staged reads: admission and the
     /// retained-prefix tier never use them.
     pub(crate) fn set_loading_area(&mut self, partition: PartitionId, units: u64) {
@@ -272,6 +321,14 @@ impl RequestLedger {
             .get_mut(&request)
             .expect("chunked prefill context must exist")
             .schedule_chunk(chunk_tokens);
+    }
+
+    /// Take back `request`'s scheduled chunk (nothing scheduled).
+    pub(crate) fn unschedule_prefill_chunk(&mut self, request: RequestId) {
+        self.resolved_prefill_contexts
+            .get_mut(&request)
+            .expect("chunked prefill context must exist")
+            .schedule_chunk(0);
     }
 
     pub(crate) fn complete_prefill_chunk(&mut self, request: RequestId) {

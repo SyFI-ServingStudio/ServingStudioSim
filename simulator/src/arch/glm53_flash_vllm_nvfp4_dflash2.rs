@@ -32,9 +32,10 @@
 //! verify on an fp32 state pool, the router gate once per layer on GateLinear,
 //! no routed-input copy, the DSA glue as the fork's launch list, FA4 over the
 //! fp8 draft cache at 32 splits, no sparse-MLA layout copies, and the shared
-//! expert's measured exposure (the `production` column of
-//! `model/glm53_flash_nvfp4_b200_ep8_moe_shared_exposure.json`). Where a
-//! worklet takes a kernel choice, [`VLLM_FORK_KERNELS`] names the fork's call.
+//! expert on vLLM's aux stream beside the routed chain at the overlap fitted
+//! to the fork's MoE block ([`Glm53FlashDflash2Kernels::moe_shared_overlap`]).
+//! Where a worklet takes a kernel choice, [`VLLM_FORK_KERNELS`] names the
+//! fork's call.
 //! The DSA glue launches are priced as the fork runs them, eager torch ops
 //! (`torch_vllm`).
 //!
@@ -47,8 +48,8 @@
 //! beside the KDA state, not per context token.
 
 use crate::arch::contract::{
-    ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel,
-    UnifiedArchInput,
+    ArchGroupInput, DsaCpFacts, IterwiseUnifiedModel, SpeculativeArchInput,
+    SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
     Glm53FlashDpAttnEpConfigs, Glm53FlashDpAttnEpModel,
@@ -56,7 +57,8 @@ use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::{
 use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{atomic, push};
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::draft_kv_dtype;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
-    draft_kv_bytes_per_token, Dflash2DraftResolved, Dflash2DraftStage,
+    compile_draft_ranks, draft_kv_bytes_per_token, eval_draft_ranks, Dflash2DraftResolved,
+    Dflash2DraftStage,
 };
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
 use crate::op::Op;
@@ -93,6 +95,8 @@ pub struct Glm53FlashDflash2Kernels {
     pub routed_moe: &'static [&'static str],
     /// DSA decode top-k (`dsa.indexer.topk_decode`).
     pub dsa_topk_decode: &'static [&'static str],
+    /// DSA prefill top-k (`dsa.indexer.topk_prefill`).
+    pub dsa_topk_prefill: &'static [&'static str],
     /// The mHC post + pre boundary between sublayers (`*mhc_post_pre`,
     /// `mhc_fused_post_pre_rms_norm`).
     pub mhc_post_pre: &'static [&'static str],
@@ -102,6 +106,11 @@ pub struct Glm53FlashDflash2Kernels {
     pub mhc_sum_post_pre: &'static [&'static str],
     /// The DSA glue launches of the fork's launch list (`dsa.glue.*`).
     pub dsa_fork_glue: &'static [&'static str],
+    /// `Parallel{overlap}` of the aux-stream shared expert against the routed
+    /// chain (`Glm53FlashDpAttnEpParallel::moe_shared_overlap`): one scalar
+    /// per kernel set, fitted by `model/fit_glm53_flash_moe_shared_overlap.py`
+    /// to the time the shared expert adds to that set's measured MoE block.
+    pub moe_shared_overlap: f32,
 }
 
 /// What the vLLM fork (79838a5a, the DFlash2 serving fork) calls; the source
@@ -127,6 +136,8 @@ pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels
     routed_moe: &["flashinfer_trtllm_routed_sm100"],
     // `persistent_topk` (vLLM's "auto" top-k chain).
     dsa_topk_decode: &["vllm_cuda"],
+    // vLLM's `top_k_per_row_prefill` (the TP arch's `TOPK_PREFILL_BACKENDS`).
+    dsa_topk_prefill: &["vllm_cuda"],
     // `glm5next/common/model.py:405-408` `MHCFusedPostPreOp`, vLLM's TileLang
     // mHC kernels. The add into the post is not a fork path; its TileLang
     // addend variant is the nearest.
@@ -135,6 +146,13 @@ pub const VLLM_FORK_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels
     // Eager torch ops: `common/attention.py:318`, `nvidia/sparse_indexer.py:291,
     // 563, 719, 746`, `common/sparse_indexer.py:114`.
     dsa_fork_glue: &["torch_vllm"],
+    // The fork's MoE block on 8x B200 (EP8, NCCL all-gatherv / reduce-scatterv,
+    // shared expert uncapped): block with the aux-stream shared expert minus
+    // block without it, 8.3 / 8.1 / 9.6 / 17.3 us at 8 / 32 / 128 / 256 rows
+    // per rank (Slurm 21674). Fitted in
+    // `model/fit_glm53_flash_moe_shared_overlap.py` to the leaves' routed chain
+    // and shared expert; residual -0.7 / +1.9 / +2.2 / -2.8 us.
+    moe_shared_overlap: 0.9457,
 };
 
 impl Glm53FlashDflash2Kernels {
@@ -152,11 +170,13 @@ impl Glm53FlashDflash2Kernels {
             routed.fused_moe_backends = self.routed_moe.to_vec();
         }
         configs.local.dsa.topk_backends = self.dsa_topk_decode.to_vec();
+        configs.local.dsa.topk_prefill_backends = self.dsa_topk_prefill.to_vec();
         configs.local.dsa.fork_glue_backends = self.dsa_fork_glue.to_vec();
         configs.local.mhc_fused.backends = self.mhc_post_pre.to_vec();
         if let Some(sum) = &mut configs.mhc_post_addend {
             sum.backends = self.mhc_sum_post_pre.to_vec();
         }
+        configs.parallel.moe_shared_overlap = self.moe_shared_overlap;
     }
 }
 
@@ -202,19 +222,7 @@ impl Glm53FlashDflash2Model {
                 })
                 .collect()
         };
-        let mut drafts: Vec<CostNode> = self
-            .drafts
-            .iter()
-            .map(|draft| draft.compile(&mut builder))
-            .collect();
-        let draft = if drafts.len() == 1 {
-            drafts.pop().expect("one draft stage")
-        } else {
-            CostNode::Max {
-                overlap: 1.0,
-                children: drafts,
-            }
-        };
+        let draft = compile_draft_ranks(&self.drafts, &mut builder);
         let width = self.draft_tokens + 1;
         let mut stages = vec![CostNode::Labeled {
             label: format!("target verify [{width} query rows per resident request]"),
@@ -251,7 +259,8 @@ impl Glm53FlashDflash2Model {
     fn eval_into(&self, input: &SpeculativeArchInput, ev: &mut Evaluator) {
         self.check_input(input)
             .unwrap_or_else(|reason| panic!("invalid {ARCH_KIND} input: {reason}"));
-        self.target.eval_into(&verify_batch(input), ev);
+        self.target
+            .eval_into(&verify_batch(input), &input.dsa_cp, ev);
         for group in &input.groups {
             let requests = group.decode_requests.len() as u32;
             let committed: u32 = group.decode_requests.iter().map(|d| d.committed_rows).sum();
@@ -271,22 +280,7 @@ impl Glm53FlashDflash2Model {
                 }
             }
         }
-        for (draft, group) in self.drafts.iter().zip(&input.groups) {
-            // Each request's context at the end of its scheduled rows.
-            let endpoints: Vec<u32> = group
-                .prefill_chunk_pairs
-                .iter()
-                .map(|&(prefix, append)| prefix + append)
-                .chain(group.decode_requests.iter().map(|decode| decode.kv_len))
-                .collect();
-            draft.eval_group(
-                group.request_count(),
-                group.batch_tokens,
-                &endpoints,
-                self.draft_tokens,
-                ev,
-            );
-        }
+        eval_draft_ranks(&self.drafts, input, self.draft_tokens, ev);
     }
 
     fn eval_checked(
@@ -371,7 +365,24 @@ impl SpeculativeUnifiedModel for Glm53FlashDflash2Model {
                 return Err(format!("group {index} token counts are inconsistent"));
             }
         }
-        self.target.check_input(&verify_batch(batch))
+        self.target
+            .check_input_with(&verify_batch(batch), &batch.dsa_cp)
+    }
+
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        // A peer holds the target's DSA parts; the draft window stays with
+        // the owner.
+        self.target.dsa_context_parallel()
+    }
+
+    fn dsa_rank_time_ms(
+        &self,
+        prefill_chunk_pairs: &[(u32, u32)],
+        segments: &[(u32, u32)],
+        decode_kv_lens: &[u32],
+    ) -> f64 {
+        self.target
+            .dsa_rank_time_ms(prefill_chunk_pairs, segments, decode_kv_lens)
     }
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
@@ -538,6 +549,7 @@ mod tests {
                 total_kv_len: 6 + 46,
             }],
             tokens_per_source_rank: vec![24],
+            dsa_cp: Vec::new(),
         };
         let target = verify_batch(&input);
         let group = &target.groups[0];

@@ -56,6 +56,7 @@ use crate::worker::kv::{
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
+mod dsa_cp;
 mod writeback;
 
 use writeback::InboundWritebacks;
@@ -108,6 +109,9 @@ pub struct KvCacheStore {
     host_tier: Option<HostKvTier>,
     /// See [`Self::with_prefill_latent`]; 0 without.
     prefill_latent_bytes_per_token: u64,
+    /// What a DSA context-parallel copy charges (`kv_cache_store/dsa_cp.rs`);
+    /// `None` unless the worker runs DSA context parallel.
+    dsa_cp_copy: Option<dsa_cp::DsaCpCopyCharge>,
 }
 
 impl KvStore for KvCacheStore {
@@ -259,7 +263,7 @@ impl IterWorkerKv for KvCacheStore {
     fn kv_usage(&self, partition: PartitionId) -> f64 {
         let partition_state = &self.partitions[partition as usize];
         let used = partition_state.resident_units()
-            + self.ledger.partition_held(partition)
+            + self.ledger.partition_held_and_copies(partition)
             + self.ledger.partition_promised(partition);
         let gpu = used as f64 / partition_state.capacity_units().max(1) as f64;
         // With a host tier, the fuller of the two memories.
@@ -376,7 +380,7 @@ impl ChunkedPrefillKv for KvCacheStore {
         let partition_state = &self.partitions[partition as usize];
         let protected_units = partition_state.resident_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition)
+            + self.ledger.partition_held_and_copies(partition)
             + footprint.reserved_units();
         let mut running_future =
             partition_state.bounded_future_decode_units(max_future_tokens, new_token_ratio);
@@ -406,7 +410,7 @@ impl ChunkedPrefillKv for KvCacheStore {
             .expect("positive decode allocation requires a live request");
         let protected = partition_state.resident_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition);
+            + self.ledger.partition_held_and_copies(partition);
         let capacity = partition_state.capacity_units();
         let slack_after_step = capacity.saturating_sub(protected.saturating_add(required));
         // Live checkpoints keep their precedence over retained prefixes but,
@@ -459,6 +463,34 @@ impl ChunkedPrefillKv for KvCacheStore {
 
     fn complete_prefill_chunk(&mut self, request: RequestId) {
         self.ledger.complete_prefill_chunk(request);
+    }
+
+    fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId) {
+        self.ledger.unschedule_prefill_chunk(request);
+        self.partitions[partition as usize].unschedule_prefill_admit(request);
+    }
+
+    fn dsa_cp_copy_fits(
+        &self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+    ) -> bool {
+        KvCacheStore::dsa_cp_copy_fits(self, request, owner, context_tokens)
+    }
+
+    fn set_dsa_cp_copy(
+        &mut self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+        now: Time,
+    ) {
+        KvCacheStore::set_dsa_cp_copy(self, request, owner, context_tokens, now);
+    }
+
+    fn clear_dsa_cp_copy(&mut self, request: RequestId) {
+        self.ledger.clear_cp_copy(request);
     }
 
     fn finish_chunked_prefill(
@@ -932,7 +964,7 @@ impl SlotPipelineKv for KvCacheStore {
     fn estimated_peak(&self, partition: PartitionId) -> u64 {
         self.partitions[partition as usize].projected_peak_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition)
+            + self.ledger.partition_held_and_copies(partition)
             + self.prefix_caches[partition as usize].used_units()
     }
 
@@ -991,6 +1023,7 @@ impl KvCacheStore {
             sampler,
             host_tier: None,
             prefill_latent_bytes_per_token: 0,
+            dsa_cp_copy: None,
             accounting,
         }
     }
@@ -1371,14 +1404,34 @@ impl KvCacheStore {
 
     #[inline]
     pub(crate) fn fits(&self, partition: PartitionId, footprint: &KvFootprint) -> bool {
-        let partition_state = &self.partitions[partition as usize];
-        let reserved_units = self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition)
-            + footprint.reserved_units();
-        partition_state.resident_units() + reserved_units <= partition_state.capacity_units()
-            && partition_state.projected_peak_units() + reserved_units
-                <= partition_state.capacity_units()
+        self.fits_units(partition, footprint.reserved_units(), 0)
             && self.host_fits(partition, footprint.context_tokens)
+    }
+
+    /// Whether `partition` takes `add` more units once `credit` of what it
+    /// already holds is released. Everything but a DSA context-parallel copy
+    /// stays out of the copies' unused reserve (`kv_cache_store/dsa_cp.rs`).
+    fn fits_units(&self, partition: PartitionId, add: u64, credit: u64) -> bool {
+        let headroom = self.dsa_cp_copy_reserve_left(partition);
+        self.fits_units_leaving(partition, add, credit, headroom)
+    }
+
+    /// [`Self::fits_units`] with `headroom` units of the capacity kept free.
+    fn fits_units_leaving(
+        &self,
+        partition: PartitionId,
+        add: u64,
+        credit: u64,
+        headroom: u64,
+    ) -> bool {
+        let partition_state = &self.partitions[partition as usize];
+        let capacity = partition_state.capacity_units().saturating_sub(headroom);
+        let reserved_units = (self.ledger.partition_promised(partition)
+            + self.ledger.partition_held_and_copies(partition)
+            + add)
+            .saturating_sub(credit);
+        partition_state.resident_units() + reserved_units <= capacity
+            && partition_state.projected_peak_units() + reserved_units <= capacity
     }
 
     pub(crate) fn reserve(
@@ -1476,6 +1529,7 @@ impl KvCacheStore {
         self.ledger.forget_chunked_prefill(request);
         self.partitions[partition as usize].release_decode(request);
         self.ledger.forget_placement(request);
+        self.ledger.clear_cp_copy(request);
         self.drop_carried_states(request, partition);
     }
 
@@ -1581,6 +1635,7 @@ impl KvCacheStore {
         request: RequestId,
         _current_kv: u64,
     ) -> Option<PartitionId> {
+        self.ledger.clear_cp_copy(request);
         let Some(partition) = self.ledger.forget_placement(request) else {
             self.ledger.take_held(request);
             self.ledger.forget_chunked_prefill(request);
@@ -1671,7 +1726,7 @@ impl KvCacheStore {
         }
         let retained_prefix_kv = self.prefix_caches[partition as usize].used_units();
         let live_checkpoints = self.clamped_live_checkpoint_units(partition);
-        let held = self.ledger.partition_held(partition);
+        let held = self.ledger.partition_held_and_copies(partition);
         let submit = KvSubmit {
             active_kv: self.partitions[partition as usize].resident_units()
                 + held
@@ -1737,7 +1792,7 @@ impl KvCacheStore {
     /// is larger, including everything reserved but not yet resident.
     fn non_cache_peak(&self, partition: PartitionId) -> u64 {
         let reserved =
-            self.ledger.partition_promised(partition) + self.ledger.partition_held(partition);
+            self.ledger.partition_promised(partition) + self.ledger.partition_held_and_copies(partition);
         let partition_state = &self.partitions[partition as usize];
         (partition_state.resident_units() + reserved)
             .max(partition_state.projected_peak_units() + reserved)
@@ -1780,7 +1835,7 @@ impl KvCacheStore {
         let partition_state = &self.partitions[partition as usize];
         let protected = partition_state.resident_units()
             + self.ledger.partition_promised(partition)
-            + self.ledger.partition_held(partition);
+            + self.ledger.partition_held_and_copies(partition);
         let slack = partition_state.capacity_units().saturating_sub(protected);
         let physical_limit = slack - partition_state.live_checkpoint_units().min(slack);
         self.prefix_caches[partition as usize].shrink_to(physical_limit)
