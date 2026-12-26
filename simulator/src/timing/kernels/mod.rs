@@ -157,6 +157,7 @@ pub mod sparse_mqa_logits_decode;
 pub mod sparse_mqa_logits_decode_metadata;
 pub mod sparse_mqa_logits_metadata;
 pub mod sparse_mqa_logits_prefill;
+pub mod sparse_shared_kv_mqa_attention;
 pub mod static_fp8_quant;
 pub mod vllm_fused_moe;
 pub mod vllm_mla_rope;
@@ -682,6 +683,10 @@ pub use sparse_mqa_logits_metadata::{
 pub use sparse_mqa_logits_prefill::{
     SparseMqaLogitsPrefillKernel, SparseMqaLogitsPrefillKernelConfig,
     SparseMqaLogitsPrefillKernelInput, SparseMqaLogitsPrefillSpec,
+};
+pub use sparse_shared_kv_mqa_attention::{
+    SparseSharedKvMqaAttentionKernel, SparseSharedKvMqaAttentionKernelConfig,
+    SparseSharedKvMqaAttentionKernelInput, SparseSharedKvMqaAttentionSpec,
 };
 pub use static_fp8_quant::{
     StaticFp8QuantKernel, StaticFp8QuantKernelConfig, StaticFp8QuantKernelInput, StaticFp8QuantSpec,
