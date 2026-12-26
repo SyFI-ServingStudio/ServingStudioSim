@@ -520,9 +520,10 @@ where
         check.receiver_only_parts
     );
 
-    // Each stage is one GPU; the prefill pipelines' GPUs come first.
-    let gpus = usize::from(pg.replicas) * usize::from(layout.depth)
-        + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
+    let gpus = deployment_gpus(
+        (pg.replicas, layout.depth, stages[0].gpus_per_replica()),
+        (dg.replicas, decode_model.gpus_per_replica()),
+    );
     let network = cfg.network.clone().unwrap_or_default().cluster_network(
         "pd_kv_transfer",
         &dg.gpu,
@@ -705,6 +706,16 @@ fn worker_config(
     Ok(config)
 }
 
+/// The GPUs of a pipeline-prefill deployment: `(replicas, stages, GPUs per
+/// stage)` of prefill, which come first, stage by stage, then `(replicas, GPUs
+/// per replica)` of decode.
+fn deployment_gpus(prefill: (u16, u16, u16), decode: (u16, u16)) -> usize {
+    let (pipelines, depth, stage_gpus) = prefill;
+    let (decodes, decode_gpus) = decode;
+    usize::from(pipelines) * usize::from(depth) * usize::from(stage_gpus)
+        + usize::from(decodes) * usize::from(decode_gpus)
+}
+
 fn pool_cfg(
     pool: crate::common::PoolId,
     replicas: u16,
@@ -810,4 +821,21 @@ fn placement_into(p: PlacementPolicy) -> anyhow::Result<DpPlacementPolicy> {
             bail!("pd: placement least-work-ahead is implemented only for the pp deployment")
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Catches a stage of several GPUs (attention DP or TP) counted as one,
+    /// which refuses the deployment's own `nvl_domains` list.
+    #[test]
+    fn every_gpu_of_a_prefill_stage_counts() {
+        // One PP2 x DP4 pipeline and an 8-GPU decode.
+        assert_eq!(deployment_gpus((1, 2, 4), (1, 8)), 16);
+        // Two of them, and two 64-GPU decodes.
+        assert_eq!(deployment_gpus((2, 2, 4), (2, 64)), 144);
+        // One-GPU stages: a PP4 pipeline and an EP4 decode.
+        assert_eq!(deployment_gpus((1, 4, 1), (1, 4)), 8);
+    }
 }

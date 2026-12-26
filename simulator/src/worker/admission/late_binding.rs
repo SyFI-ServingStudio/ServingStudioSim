@@ -41,9 +41,10 @@
 //! share one space (`StageTierSpace`), so a context a rank's tiers let go of
 //! lands on a sibling's before it leaves the stage.
 //!
-//! Staged loading, a prefill rank, cost classes and the PD write-back, early
-//! hand-off and copy-keeping options do not combine with late binding
-//! (`deployment::pp::validate_late_binding`).
+//! A PD write-back lands on the rank that has the session when it arrives
+//! (`kv/kv_cache_store/writeback.rs`). Staged loading, a prefill rank, cost
+//! classes and the PD early hand-off and copy-keeping options do not combine
+//! with late binding (`deployment::pp::validate_late_binding`).
 
 use std::collections::{HashMap, VecDeque};
 

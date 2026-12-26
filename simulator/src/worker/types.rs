@@ -581,10 +581,12 @@ pub enum PipelineHeadEvent {
     /// token, and the pipeline holds its `kv_tokens` of context until the
     /// decode side acknowledges the pull (`PipelineHeadMsg::ReleaseKv`). Each
     /// stage holds only its own layers: `stage_bytes[s]` is what stage `s`
-    /// sends, so L6 pairs it with that stage's send group.
+    /// sends, from its attention-DP rank `partition`; L6 pairs it with that
+    /// rank's send group.
     PrefillDone {
         worker: WorkerId,
         req: RequestId,
+        partition: u16,
         kv_tokens: u64,
         stage_bytes: Rc<[u64]>,
     },
@@ -606,6 +608,7 @@ pub enum PipelineHeadEvent {
         microbatch: u64,
         at: Time,
         req: RequestId,
+        partition: u16,
         kv_tokens: u64,
         ready_stage_bytes: Rc<[u64]>,
     },

@@ -40,6 +40,10 @@ pub(crate) enum ReadPhase {
 #[derive(Clone, Debug)]
 pub(crate) struct ReadRecord {
     pub(crate) partition: PartitionId,
+    /// The session of the request that reads.
+    pub(crate) reader: u32,
+    /// The session whose context it reads: the reader's own, or a cross-stream
+    /// prefix's source.
     pub(crate) session_id: u32,
     pub(crate) hit: TierHit,
     pub(crate) read: TierRead,
@@ -127,6 +131,16 @@ impl TierReads {
 
     pub(crate) fn record(&self, request: RequestId) -> Option<&ReadRecord> {
         self.records.get(&request)
+    }
+
+    /// The latest request of `session_id` with a read not yet admitted, with
+    /// the partition it reads on.
+    pub(crate) fn latest_for(&self, session_id: u32) -> Option<(RequestId, PartitionId)> {
+        self.records
+            .iter()
+            .filter(|(_, record)| record.reader == session_id)
+            .map(|(&request, record)| (request, record.partition))
+            .max()
     }
 
     /// Track a read that just started.

@@ -699,6 +699,7 @@ impl TieredPrefixKv for KvCacheStore {
             request,
             ReadRecord {
                 partition,
+                reader: session_id,
                 session_id: read_session,
                 hit,
                 read,
@@ -1895,8 +1896,8 @@ impl KvCacheStore {
     /// Hard-tier occupancy: whichever of the immediate and the projected total
     /// is larger, including everything reserved but not yet resident.
     fn non_cache_peak(&self, partition: PartitionId) -> u64 {
-        let reserved =
-            self.ledger.partition_promised(partition) + self.ledger.partition_held_and_copies(partition);
+        let reserved = self.ledger.partition_promised(partition)
+            + self.ledger.partition_held_and_copies(partition);
         let partition_state = &self.partitions[partition as usize];
         (partition_state.resident_units() + reserved)
             .max(partition_state.projected_peak_units() + reserved)

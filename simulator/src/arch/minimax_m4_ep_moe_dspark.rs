@@ -98,8 +98,8 @@ use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
 };
 use crate::arch::hisparse::{push_rank_step, HisparseConfig, HisparseRankStep};
 use crate::arch::kv_layout::{
-    gqa_placement, ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole,
-    PartStorage,
+    gqa_placement, ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvGrowth, KvPrecision,
+    ModelRole, PartStorage,
 };
 use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
 use crate::arch::weight_layout::WeightLayout;
@@ -710,6 +710,28 @@ pub fn kv_cache_layout_placed(
             block_tokens: Some(KV_BLOCK_TOKENS),
             fixed_device_bytes: 0,
         })
+}
+
+/// `layout` as a PD decode takes a context into it: the draft's sliding window
+/// is one full window of state per request, as GLM-5.3-Flash's `dflash2_draft`
+/// is declared, which no prefill sends and the decode builds itself. The
+/// decode's own accounting keeps [`kv_cache_layout`].
+///
+/// Building it is not priced: neither moving the window (2,048 tokens x
+/// 5,120 B, about 10.5 MB a request) nor computing it on the decode, which
+/// runs the draft context commit on up to 2,048 rows and needs the DSpark
+/// target layers' features of those rows, which the prefill does not send
+/// either.
+fn draft_window_state(mut layout: KvCacheLayout) -> KvCacheLayout {
+    for part in &mut layout.parts {
+        if let (ModelRole::Draft, KvGrowth::SlidingWindow { window_tokens }) =
+            (part.model, part.growth)
+        {
+            part.growth = KvGrowth::PerRequest;
+            part.bytes_per_entry *= u64::from(window_tokens);
+        }
+    }
+    layout
 }
 
 // ---------------------------------------------------------------------------
@@ -1953,15 +1975,18 @@ impl SpeculativeUnifiedModel for MinimaxM4Model {
     }
 
     /// Under HiSparse a hand-off's `msa2_kv` lands in host DRAM, where every
-    /// context token's KV lives: the receiver takes it as the GPU layout had it.
+    /// context token's KV lives: the receiver takes it as the GPU layout had
+    /// it. The draft's window is state the decode builds itself
+    /// ([`draft_window_state`]).
     fn handoff_receiver_layout(&self) -> KvCacheLayout {
-        match &self.hisparse {
+        let layout = match &self.hisparse {
             Some(h) => self
                 .kv_cache_layout
                 .clone()
                 .with_part(h.offloaded_part.clone()),
             None => self.kv_cache_layout.clone(),
-        }
+        };
+        draft_window_state(layout)
     }
 
     fn kv_host_offload(&self) -> Option<KvHostOffload> {
@@ -2949,7 +2974,6 @@ mod hisparse_tests {
     use crate::arch::hisparse::{
         MissTable, MissTableBuffer, DEVICE_BUFFER_PART, HISPARSE_H2D_IO_KIND,
     };
-    use crate::arch::kv_layout::KvGrowth;
 
     /// 68 layers x one 256-d FP8 vector.
     const KV_BPT: u64 = 68 * 256;
@@ -3061,6 +3085,51 @@ mod hisparse_tests {
                 part(&model.handoff_receiver_layout(), MSA2_KV_PART),
                 part(&plain_layout, MSA2_KV_PART)
             );
+        }
+    }
+
+    /// Catches the draft window blocking a hand-off no prefill sends it in, the
+    /// decode's own accounting changing with it, or the exception widening to
+    /// a target part.
+    #[test]
+    fn a_handoff_takes_the_draft_window_as_state_the_decode_builds() {
+        use crate::worker::kv::check_handoff_layouts;
+        for (tp, dp) in [(1u16, 8u16), (8, 1), (1, 64)] {
+            let model = build_with(parallel(tp, dp));
+            let own = SpeculativeUnifiedModel::kv_cache_layout(&model);
+            let window = part(&own, "dspark_draft").unwrap();
+            assert_eq!(
+                window.growth,
+                KvGrowth::SlidingWindow {
+                    window_tokens: 2_048
+                }
+            );
+            // The prefill caches the target alone.
+            let mut sent = own.clone();
+            sent.parts.retain(|part| part.model == ModelRole::Target);
+            let stages = [sent.clone()];
+            let receiver = model.handoff_receiver_layout();
+            let check = check_handoff_layouts(&stages, &receiver).unwrap();
+            assert_eq!(check.receiver_only_parts, ["dspark_draft"]);
+            assert_eq!(check.sent_state_bytes, 0);
+            assert_eq!(check.received_state_bytes, 2_048 * 5_120);
+            assert!(check_handoff_layouts(&stages, &own).is_err());
+            // Every target part must still match.
+            for name in [MSA2_KV_PART, "msa2_index"] {
+                let mut missing = sent.clone();
+                missing.parts.retain(|part| part.name != name);
+                assert!(
+                    check_handoff_layouts(&[missing], &receiver).is_err(),
+                    "{name}"
+                );
+                let mut resized = sent.clone();
+                let part = resized.parts.iter_mut().find(|part| part.name == name);
+                part.unwrap().bytes_per_entry *= 2;
+                assert!(
+                    check_handoff_layouts(&[resized], &receiver).is_err(),
+                    "{name}"
+                );
+            }
         }
     }
 

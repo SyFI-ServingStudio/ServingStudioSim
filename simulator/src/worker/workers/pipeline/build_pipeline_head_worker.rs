@@ -22,7 +22,7 @@ use crate::worker::workers::iter_build_essentials::{
 };
 
 use super::pipeline_head_worker::{PipelineHeadWorker, PipelineLayout};
-use super::PipelineHead;
+use super::{register_rank_send_groups, PipelineHead};
 
 /// `stage_model` is stage 0's layers. A stage runs on the model's
 /// `gpus_per_replica` GPUs in `num_attn_dp_groups` attention-DP ranks; the head
@@ -99,6 +99,16 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         cluster
             .borrow_mut()
             .register_comm_group(essentials.allocation_base, gpus, pool_tag, id.0);
+    let rank_send_gids = register_rank_send_groups(
+        &cluster,
+        send_gid,
+        essentials.allocation_base,
+        gpus,
+        partitions as u16,
+        config.pd_handoff.is_some(),
+        pool_tag,
+        id,
+    );
     let balanced = config.balanced_retention.clone().map(|spec| {
         let balanced =
             BalancedRetention::resolve(kv_cache_layout, kv_shares, kv_accounting.options(), spec)
@@ -224,7 +234,8 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
             ..layout
         },
         send_gid,
-    );
+    )
+    .with_rank_send_gids(rank_send_gids);
     match config.back_batching.is_some() && config.pipeline_split_back {
         true => head.with_split_back(),
         false => head,
