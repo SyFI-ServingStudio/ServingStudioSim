@@ -221,6 +221,13 @@ Two concurrency mechanisms have different ownership:
 | host memory | in-process memory gate | a run starts only if the host keeps a reserve after it (below) |
 | analysis slot | independent in-process semaphore | renderer/trace load does not consume simulation capacity |
 
+A run takes its simulation slot first, then its `log_dir` lease, and only then
+writes its setup, so a sweep holds about `--parallelism` leases (open files),
+not one per pending run; an already complete run is skipped without a slot.
+Its journal, config, metadata, validation and `.complete` writes run in a
+thread pool, off the event loop, so exits are noticed at once on a slow disk;
+the journal is not fsync'd (`process/journal.py`).
+
 **Memory gate** (`workflow/memory.py`). `--parallelism` counts runs, not
 bytes: on 2026-12-03, 240 AgentX runs at ~7 GB private memory each hung a
 1.5 TB swapless host. A sweep's run therefore also waits, after its slot, until
