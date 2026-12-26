@@ -1141,12 +1141,15 @@ pub fn build(
     let g = g.as_str();
     let b = parallel.backends.clone();
     let h = model.hidden_size;
-    // The rows of one TP / projection group: a DP group's own budget, or its
-    // ranks' part of the one batch context parallelism splits over all ranks.
-    let group_budget = if context_parallel {
-        parallel.max_step_rows().div_ceil(dp)
-    } else {
-        parallel.max_step_rows()
+    // The rows of one TP / projection group: a DP group's own budget, its
+    // ranks' part of the one batch context parallelism splits over all ranks,
+    // or under owner attention every owner's own budget together.
+    let group_budget = match parallel.attention {
+        AttentionPlacement::ContextParallel => parallel.max_step_rows().div_ceil(dp),
+        AttentionPlacement::RequestOwned => parallel.max_step_rows() * tp,
+        AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => {
+            parallel.max_step_rows()
+        }
     };
     let max_total = group_budget.div_ceil(tp) * tp;
     // A full context-parallel chunk exchanges a balanced group total, which
@@ -2500,6 +2503,37 @@ pub(crate) mod tests {
                     slot_inputs(&model, &input);
                 }
             }
+        }
+    }
+
+    /// Every owner of a projection group can fill its own budget in one step,
+    /// so the group's collectives are measured up to all of them together.
+    #[test]
+    fn owner_collectives_cover_a_step_with_every_budget_full() {
+        for (tp, dp) in [(8u16, 1u16), (4, 2)] {
+            let model = build_with(MinimaxM4Parallel {
+                draft_tokens: 0,
+                ..owner(tp, dp)
+            });
+            let budget = model.parallel.max_batch_tokens;
+            let slots = slot_inputs(&model, &spec_input(8, 0, 0, 0, Some((0, budget))));
+            let mut checked = 0;
+            for slot in model.cost_log_manifest().slots {
+                let Some(cap) = slot.kernel_config["max_total_tokens"].as_u64() else {
+                    continue;
+                };
+                let Some(input) = input_of(&slots, &slot.name) else {
+                    continue;
+                };
+                let Some(ranks) = input["per_rank_tokens"].as_array() else {
+                    continue;
+                };
+                let rows: u64 = ranks.iter().map(|r| r.as_u64().unwrap()).sum();
+                assert!(rows <= cap, "{}: {rows} rows over {cap}", slot.name);
+                assert_eq!(cap, u64::from(budget) * u64::from(tp), "{}", slot.name);
+                checked += u32::from(rows == cap);
+            }
+            assert!(checked > 0, "no collective saw the full group");
         }
     }
 
