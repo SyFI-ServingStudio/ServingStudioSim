@@ -5230,3 +5230,32 @@ def test_minimax_m4_target_and_dense_dspark(prefix, q, verify):
             "lm_head": 2 * 7 * v * (h + 256),
         }
         assert block.bytes["kv"] - label.bytes["kv"] == 5 * 2 * 1 * 256 * 2 * (q + 2047)
+
+
+def test_minimax_m4_floors_target_only_and_fused_shared_expert():
+    """draft_tokens 0 is an ordinary causal-LM run; MegaMoE's shared expert is
+    the routed leaf's work, while ag_rs keeps it in the label."""
+    spec = dict(
+        arch_type="minimax_m4_dp_attn_ep_moe_dspark",
+        config=str(CONFIG.with_name("minimax_m4.json")),
+        draft_tokens=0,
+    )
+    work_floors._validate_speculative_totals(spec, {})
+    with pytest.raises(ValueError, match="requires a speculative architecture"):
+        work_floors._validate_speculative_totals(spec, {"speculative_geometry": {"{}": 1}})
+    workload = Workload.causal_lm(decode=[5000], sampled=1)
+    shared = {"moe.shared_gate_up", "moe.shared_down"}
+    mega = work_floors._floor_label(work_floors._model_for_spec(spec), workload)
+    ag_rs = work_floors._floor_label(
+        work_floors._model_for_spec(dict(spec, moe_path="ag_rs")), workload
+    )
+    assert all(s.flops == s.bytes == 0 for s in mega.segments if s.name in shared)
+    assert all(s.flops > 0 and s.bytes > 0 for s in ag_rs.segments if s.name in shared)
+    others = {s.name: (s.flops, s.bytes) for s in mega.segments if s.name not in shared}
+    assert others == {s.name: (s.flops, s.bytes) for s in ag_rs.segments if s.name not in shared}
+    # The PP prefill arch prices its MoE layers the same way.
+    pp_model = work_floors._model_for_spec(dict(spec, arch_type="minimax_m4_pp"))
+    pp = work_floors._floor_label(pp_model, workload)
+    assert {s.name: (s.flops, s.bytes) for s in pp.segments} == {
+        s.name: (s.flops, s.bytes) for s in mega.segments
+    }
