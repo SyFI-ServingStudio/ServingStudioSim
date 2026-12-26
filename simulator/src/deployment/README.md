@@ -108,12 +108,20 @@ The KV handoff is priced by one `p2p_inter` curve over infiniband for every
 prefill/decode pair (`build_transfer_cost`); PP stage hand-offs use one
 `p2p_intra` NVLink curve. `PdFlow::new` and `PpFlow::new` take
 `impl Into<ClusterNetwork>`, so a deployment opts into fabric-aware pricing by
-passing `ClusterNetwork::profiled(name, gpu_name, inter_fabric, bridge)` (or
+passing `ClusterNetwork::profiled(name, gpu_name, inter_fabric, inter_gpu, bridge)` (or
 `ClusterNetwork::by_domain(intra, inter)`) instead of a bare `CostSource`: each
 pair then takes the NVLink curve when both comm groups sit in one NVLink domain
 and the inter curve otherwise. `.with_nics_per_domain(n)` caps inter-domain links
 per side, and `.with_placement(NvlPlacement::Explicit(..))` replaces the default
 packed GPU→domain placement (see `worker/gpu_cluster.rs`).
+
+A `pd` deployment with a pipeline prefill pool configures this through
+`network` (`NetworkSpec`): `inter_fabric`, `nics_per_domain`, `nvl_domains`
+(explicit GPU→domain list, prefill GPUs first) and `inter_profile_gpu`. That
+names the GPU whose measured `p2p_inter` rows price the inter-domain link: an
+explicit proxy for a GPU type with no inter-node measurement (B200 nodes
+priced on the H200 rows, the same one 400G CX-7 NIC per GPU); its transfer
+rows log `fabric = <inter_fabric>@<gpu>`.
 
 ## The build cascade (`AfdDeployment`)
 

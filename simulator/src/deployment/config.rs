@@ -329,6 +329,14 @@ pub struct NetworkSpec {
     /// GPU type's `nvl_domain_size` in id order.
     #[serde(default)]
     pub nvl_domains: Vec<u16>,
+    /// The GPU type whose measured `p2p_inter` rows price the link between
+    /// NVLink domains. Absent = the deployment's own GPU. Another GPU is an
+    /// explicit proxy for a GPU type whose inter-node link has no measurement
+    /// but whose nodes carry the same NICs (e.g. `NVIDIA H200` for B200 nodes
+    /// with the same one 400G ConnectX-7 per GPU); every proxied transfer row
+    /// in `raw/gpu_cluster.parquet` reads `<inter_fabric>@<this GPU>`.
+    #[serde(default)]
+    pub inter_profile_gpu: Option<String>,
 }
 
 fn default_inter_fabric() -> crate::common::Fabric {
@@ -341,6 +349,7 @@ impl Default for NetworkSpec {
             inter_fabric: default_inter_fabric(),
             nics_per_domain: None,
             nvl_domains: Vec::new(),
+            inter_profile_gpu: None,
         }
     }
 }
@@ -379,10 +388,29 @@ impl NetworkSpec {
         if let Some(nics) = self.nics_per_domain {
             anyhow::ensure!(nics > 0, "network.nics_per_domain must be at least 1");
         }
+        if let Some(proxy) = self.inter_profile_gpu.as_deref() {
+            anyhow::ensure!(
+                crate::common::gpu::compute_capability(proxy).is_some(),
+                "network.inter_profile_gpu {proxy:?} is not a GPU in gpu/spec.json"
+            );
+        }
         let mut network = if self.domains(gpu_name, gpus)? <= 1 {
             crate::worker::ClusterNetwork::profiled_within_domain(name, gpu_name, bridge)?
         } else {
-            crate::worker::ClusterNetwork::profiled(name, gpu_name, self.inter_fabric, bridge)?
+            if let Some(proxy) = self.inter_profile_gpu.as_deref().filter(|p| *p != gpu_name) {
+                tracing::info!(
+                    "network: inter-domain link of {gpu_name} priced on {proxy}'s measured \
+                     p2p_inter ({}) curve (explicit proxy, network.inter_profile_gpu)",
+                    self.inter_fabric.as_str()
+                );
+            }
+            crate::worker::ClusterNetwork::profiled(
+                name,
+                gpu_name,
+                self.inter_fabric,
+                self.inter_profile_gpu.as_deref(),
+                bridge,
+            )?
         };
         if let Some(nics) = self.nics_per_domain {
             network = network.with_nics_per_domain(nics);
