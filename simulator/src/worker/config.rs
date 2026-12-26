@@ -889,6 +889,12 @@ pub struct MicrobatchBudgetSpec {
     #[serde(default)]
     #[param(default = 0)]
     load_budget_low_tokens: u32,
+    /// With `load_budget_low_tokens`: every attention DP rank follows the
+    /// mean backlog of all ranks instead of its own, so ranks that step in
+    /// lockstep take equal prefill budgets. Not vLLM.
+    #[serde(default)]
+    #[param(default = false)]
+    load_budget_shared: bool,
     #[serde(default)]
     #[param(default = 0)]
     load_budget_backlog_lo_tokens: u64,
@@ -1001,6 +1007,7 @@ impl MicrobatchBudgetSpec {
                 .then_some(self.long_prefill_token_threshold),
             load,
             late,
+            load_shared: self.load_budget_shared,
         })
     }
 }

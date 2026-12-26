@@ -1214,12 +1214,12 @@ where
                     .partition_policies
                     .iter()
                     .any(|(policy, _)| policy.has_late());
+            let backlogs = self.budget.round_backlogs(
+                (0..num_partitions)
+                    .map(|partition| self.partition_backlog_tokens(kv_store, partition)),
+            );
             for (partition, budget) in remaining_budgets.iter_mut().enumerate() {
-                let backlog = if self.budget.reads_round() {
-                    self.partition_backlog_tokens(kv_store, partition)
-                } else {
-                    0
-                };
+                let backlog = backlogs.get(partition).copied().unwrap_or(0);
                 let late = any_late || self.partition_policies[partition].0.has_late();
                 let rule = self
                     .budget
