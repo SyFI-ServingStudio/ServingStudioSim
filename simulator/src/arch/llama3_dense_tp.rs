@@ -26,6 +26,7 @@ use crate::arch::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
 use crate::arch::model_cfg::ModelCfg;
+use crate::arch::weight_layout::WeightLayout;
 use crate::common::Fabric;
 use crate::op::Op;
 use crate::timing::kernels::{
@@ -76,6 +77,8 @@ pub struct Llama3DenseTpResolved {
 }
 
 pub struct Llama3DenseTpModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     pub name: String,
     pub num_layers: u32,
     pub tp_size: u16,
@@ -254,6 +257,7 @@ pub fn build(
     );
 
     let mut model = Llama3DenseTpModel {
+        weights: None,
         attn_block,
         mlp_block,
         embed,
@@ -345,6 +349,10 @@ impl Llama3DenseTpModel {
 }
 
 impl IterwiseUnifiedModel for Llama3DenseTpModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn kv_cache_layout(&self) -> KvCacheLayout {
         KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }

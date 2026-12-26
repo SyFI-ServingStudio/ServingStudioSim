@@ -119,6 +119,8 @@ cache_build.py Prebuild profile.db per unique cache key, sequentially (INV-3),
                Then one trace cache per distinct trace (`build-trace-cache`).
 kv_report.py   `--kv-report[-json]`: the binary's structure-only `kv-cache` report
                per distinct candidate.
+weight_report.py `--weight-report[-json]`: the binary's structure-only `weights`
+               report per distinct candidate (same plumbing as kv_report.py).
 metadata.py    Repro metadata written BEFORE spawn (INV-2): preset.json,
                git_snapshot/, raw/params.json, command.txt, manifest.json.
 
@@ -156,6 +158,7 @@ workflow/      Explicit stage topology and in-process resource scheduling.
    (`validate_unique_log_dirs`).
 5. **Branch:** `--dry-run` prints the expanded configs and stops; `--cache-report`
    probes coverage and stops; `--kv-report` prints KV capacity and stops;
+   `--weight-report` prints the weights and stops;
    otherwise hand off to `sweep`.
 6. **Run** (`sweep.run_single` / `run_sweep`): ensure cache → simulate → validate
    raw artifacts → optional analyzer compute/render/trace → finalize. A sweep
@@ -704,6 +707,7 @@ silently mixing incompatible sweep geometries.
 python -m launcher <preset.yaml|json> [<preset2.yaml|json> ...]
                    [--override path=value ...]
                    [--dry-run] [--cache-report] [--kv-report | --kv-report-json]
+                   [--weight-report | --weight-report-json]
                    [--refresh]
                    [--build-type <cargo-profile>] [--profile [--profile-freq HZ]]
                    [--energy | --no-energy]
@@ -746,6 +750,32 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   run's log_dir. `--kv-report-json` prints one document,
   `{schema_version, reports: [{log_dirs, kv_cache}]}`, where `kv_cache` is the
   run's `raw/kv_cache.json`.
+- `--weight-report` prints each pool group's weights, from the compiled arch
+  (`arch/weight_layout.rs`, each arch's `weight_layout()`), then exits
+  (`weight_report.py`). It runs the binary's `weights` subcommand: structure
+  only, no profile.db, GPU or log_dir. Only the deployment and each group's
+  `gpu`, `replicas` and `arch` split a report. `--weight-report-json` prints
+  `{schema_version, reports: [{log_dirs, weights}]}` to stdout (redirect it to
+  a file), where `weights` is `{schema_version, pools: [{pool_tag, group, gpu,
+  replicas, arch, weights, reason?}]}`. `weights` is `null`, with a `reason`, for
+  an arch that declares no layout. Otherwise it holds `gpus_per_replica`,
+  `stages` and `models` (the target, then a draft if any). Each model has:
+  - `summary`: params, bytes at the served precision, active params per token
+    with and without the embedding table, per-GPU bytes per pipeline stage, and
+    the majority layer kind;
+  - `by_role`: the same per component role (attention, indexer, routed_experts,
+    shared_experts, router, dense_mlp, norms, residual_mix, embedding,
+    lm_head, other);
+  - `layers[]`: `index`, `kind` (e.g. `kda+moe`), `attention` (type, Q/KV heads,
+    head dims, MLA ranks, window, sparse top-k, indexer, KV dtype), params,
+    bytes, active params, `differs_from_majority`, and `components[]` with
+    tensors (shape, format, bytes), placement, per-GPU bytes and, for an expert
+    bank, `experts {count, top_k, per_gpu, bytes_per_expert_per_gpu}`;
+  - `outside`: embedding, final norm and LM head;
+  - `shares_target`: for a draft, the target tables it reads;
+  - `decode_reads`: the inputs of per-step weight reads on one GPU,
+    `reads(B) = dense_bytes_per_gpu + B·lookup_row_bytes + Σ_banks
+    layers·experts_per_gpu·bytes_per_expert_per_gpu·(1-(1-top_k/experts)^B)`.
 - `--emit-backends [FILE]` enumerates the distinct kernels (structural, no GPU) and
   writes the annotated `backends:` skeleton (stdout, or `FILE`), then exits — the
   starting point for a `backends_file` (see the `backends` section above).

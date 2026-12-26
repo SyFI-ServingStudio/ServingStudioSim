@@ -59,6 +59,7 @@ use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
     draft_kv_bytes_per_token, Dflash2DraftResolved, Dflash2DraftStage,
 };
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
+use crate::arch::weight_layout::{ModelWeights, WeightLayout};
 use crate::op::Op;
 use crate::timing::kernels::{
     KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput,
@@ -177,6 +178,8 @@ pub struct Glm53FlashDflash2Model {
     draft_tokens: u32,
     /// The target's layout plus the draft's window as one per-request part.
     kv_cache_layout: KvCacheLayout,
+    /// The draft's weights, one copy per attention DP rank.
+    pub draft_weights: Option<ModelWeights>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
@@ -336,6 +339,14 @@ fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
 }
 
 impl SpeculativeUnifiedModel for Glm53FlashDflash2Model {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        let target = self.target.weights.clone()?;
+        Some(match &self.draft_weights {
+            Some(draft) => target.with_draft(draft.clone()),
+            None => target,
+        })
+    }
+
     fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
         if batch.draft_tokens != self.draft_tokens {
             return Err(format!(
@@ -493,6 +504,7 @@ pub fn build(
         .held_by(ModelRole::Draft),
     );
     let mut model = Glm53FlashDflash2Model {
+        draft_weights: None,
         target,
         commit,
         drafts,

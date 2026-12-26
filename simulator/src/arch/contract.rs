@@ -9,6 +9,7 @@
 //! interleave attn-of-layer-N with ffn-of-layer-(N-1).
 
 use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::weight_layout::WeightLayout;
 use crate::timing::{CostManifest, CostManifestDoc, LeafMetrics, SlotInput};
 
 /// One attention/FFN group view for an iter-wise batch. Local/unified and PD
@@ -207,6 +208,13 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
     /// over every rank of one KV partition. L5 sizes capacity, admission, prefix
     /// entries and PD transfers from it; see [`crate::arch::kv_layout`].
     fn kv_cache_layout(&self) -> KvCacheLayout;
+
+    /// The weights one replica keeps, layer by layer and part by part, at the
+    /// precision this arch prices them; see [`crate::arch::weight_layout`].
+    /// `None`: the arch does not declare its weights yet.
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        None
+    }
 
     /// Bytes this model, run as one pipeline stage, sends to the next stage
     /// for `batch`, when that is not the pipeline's per-token activation size
@@ -456,6 +464,12 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// The target model's layout plus the drafter's own cache parts. See
     /// [`IterwiseUnifiedModel::kv_cache_layout`].
     fn kv_cache_layout(&self) -> KvCacheLayout;
+
+    /// The target's weights plus the drafter's. See
+    /// [`IterwiseUnifiedModel::weight_layout`].
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        None
+    }
 
     /// Maximum context accepted by the model's timing kernels. A verify
     /// window that would pass it is clipped

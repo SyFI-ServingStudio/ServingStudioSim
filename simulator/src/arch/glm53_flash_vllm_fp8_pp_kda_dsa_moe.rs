@@ -55,6 +55,7 @@ use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
     Glm53FlashVllmResolved, LayerGroup, NormalizedBatch, ACTIVATION_DTYPE, MHC_BACKENDS,
 };
 use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::weight_layout::WeightLayout;
 use crate::op::mhc::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use crate::op::Op;
 use crate::timing::expert_demand::ExpertDemand;
@@ -249,6 +250,7 @@ pub fn build(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut model = Glm53FlashVllmFp8PpModel {
+        weights: None,
         name,
         stages,
         max_model_len: recipe.parallel.max_model_len,
@@ -678,6 +680,8 @@ impl IterwiseUnifiedModel for Glm53FlashVllmFp8PpStageModel {
 /// stage-to-stage transfers and without the overlap of microbatches in
 /// flight -- those belong to the pipeline workers that run the stages.
 pub struct Glm53FlashVllmFp8PpModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     name: String,
     stages: Vec<Arc<Glm53FlashVllmFp8PpStageModel>>,
     max_model_len: u32,
@@ -773,6 +777,10 @@ impl Glm53FlashVllmFp8PpModel {
 }
 
 impl IterwiseUnifiedModel for Glm53FlashVllmFp8PpModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
         normalize_input(batch, self.max_model_len, self.capture_sizes()).map(|_| ())
     }

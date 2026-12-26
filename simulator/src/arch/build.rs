@@ -19,11 +19,13 @@ use serde::Deserialize;
 use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 use crate::arch::contract::SpeculativeUnifiedModel;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::{self, Glm53FlashDflash2Model};
+use crate::arch::glm53_flash_weights::Glm53FlashWeightPlacement;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::Dflash2DraftChain;
 use crate::arch::kv_layout::KvCacheLayout;
-use crate::arch::model_cfg::ModelCfg;
+use crate::arch::model_cfg::{DenseWeightPlacement, ModelCfg};
 use crate::arch::moe_model_cfg::MoeModelCfg;
 use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
+use crate::arch::weight_layout::WeightLayout;
 use crate::arch::{
     deepseek_v41_vllm, deepseek_v41_vllm_dp_attn_ep_moe, deepseek_v41_vllm_dp_attn_ep_moe_dspark,
     deepseek_v41_vllm_dspark, deepseek_v41_vllm_pp, deepseek_v4_vllm,
@@ -768,8 +770,13 @@ pub fn dense(
     };
     let resolved =
         llama3_dense::resolve_configs(&llama3_dense::build_configs(&model_cfg, &parallel));
-    llama3_dense::build(name.to_string(), resolved, bridge)
-        .context("building Llama3-dense model (often a missing profile.db row)")
+    let mut model = llama3_dense::build(name.to_string(), resolved, bridge)
+        .context("building Llama3-dense model (often a missing profile.db row)")?;
+    model.weights = Some(model_cfg.weight_layout(DenseWeightPlacement {
+        attn_tp: 1,
+        attn_dp: 1,
+    }));
+    Ok(model)
 }
 
 /// Build the tensor-parallel dense Llama3 model.
@@ -787,8 +794,13 @@ pub fn dense_tp(
     };
     let resolved =
         llama3_dense_tp::resolve_configs(&llama3_dense_tp::build_configs(&model_cfg, &parallel));
-    llama3_dense_tp::build(name.to_string(), resolved, bridge)
-        .context("building Llama3-dense-TP model (often a missing profile.db row)")
+    let mut model = llama3_dense_tp::build(name.to_string(), resolved, bridge)
+        .context("building Llama3-dense-TP model (often a missing profile.db row)")?;
+    model.weights = Some(model_cfg.weight_layout(DenseWeightPlacement {
+        attn_tp: u32::from(tp_size),
+        attn_dp: 1,
+    }));
+    Ok(model)
 }
 
 /// Build the exact local TP1/EP1 Qwen3.6 heterogeneous model. The nested
@@ -843,8 +855,13 @@ pub fn dp_attn_tp_ffn(
     let resolved = llama3_dp_attn_tp_ffn::resolve_configs(&llama3_dp_attn_tp_ffn::build_configs(
         &model_cfg, &parallel,
     ));
-    llama3_dp_attn_tp_ffn::build(name.to_string(), resolved, bridge)
-        .context("building Llama3 DP-attn TP-ffn model (often a missing profile.db row)")
+    let mut model = llama3_dp_attn_tp_ffn::build(name.to_string(), resolved, bridge)
+        .context("building Llama3 DP-attn TP-ffn model (often a missing profile.db row)")?;
+    model.weights = Some(model_cfg.weight_layout(DenseWeightPlacement {
+        attn_tp: u32::from(attn_tp_size),
+        attn_dp: u32::from(ffn_tp_size / attn_tp_size),
+    }));
+    Ok(model)
 }
 
 /// Build the Qwen3-MoE DP-attention + EP-FFN model.
@@ -882,8 +899,10 @@ pub fn qwen3_moe(
     let resolved = qwen3_moe_dp_attn_ep_ffn::resolve_configs(
         &qwen3_moe_dp_attn_ep_ffn::build_configs(&model_cfg, &parallel, &routing),
     );
-    qwen3_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
-        .context("building native BF16 Qwen3-MoE model")
+    let mut model = qwen3_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
+        .context("building native BF16 Qwen3-MoE model")?;
+    model.weights = Some(model_cfg.weight_layout(u32::from(attn_tp_size), u32::from(ep_size)));
+    Ok(model)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -920,8 +939,10 @@ pub fn qwen3_moe_fp8(
     let resolved = qwen3_moe_fp8_dp_attn_ep_ffn::resolve_configs(
         &qwen3_moe_fp8_dp_attn_ep_ffn::build_configs(&model_cfg, &parallel, &routing),
     );
-    qwen3_moe_fp8_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
-        .context("building native FP8 Qwen3-MoE model")
+    let mut model = qwen3_moe_fp8_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
+        .context("building native FP8 Qwen3-MoE model")?;
+    model.weights = Some(model_cfg.weight_layout(u32::from(attn_tp_size), u32::from(ep_size)));
+    Ok(model)
 }
 
 /// Build the vLLM-alignment Qwen recipe while sharing model dimensions and
@@ -960,8 +981,10 @@ pub fn qwen3_vllm_moe(
     let resolved = qwen3_vllm_moe_dp_attn_ep_ffn::resolve_configs(
         &qwen3_vllm_moe_dp_attn_ep_ffn::build_configs(&model_cfg, &parallel, &routing),
     );
-    qwen3_vllm_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
-        .context("building vLLM-aligned FP8 Qwen3-MoE model")
+    let mut model = qwen3_vllm_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
+        .context("building vLLM-aligned FP8 Qwen3-MoE model")?;
+    model.weights = Some(model_cfg.weight_layout(u32::from(attn_tp_size), u32::from(ep_size)));
+    Ok(model)
 }
 
 /// The one expert-parallel width the DeepSeek V4 selectors model, over one
@@ -1701,8 +1724,15 @@ pub fn glm53_flash_vllm_fp8_kda_dsa_moe(
     let configs = glm53_flash_vllm_fp8_kda_dsa_moe::build_configs(&model_cfg, &parallel, &demand)
         .context("expanding GLM-5.3-Flash architecture configs")?;
     let resolved = glm53_flash_vllm_fp8_kda_dsa_moe::resolve_configs(&configs);
-    glm53_flash_vllm_fp8_kda_dsa_moe::build(name.to_string(), resolved, bridge)
-        .context("building GLM-5.3-Flash model (often a missing profile.db row)")
+    let mut model = glm53_flash_vllm_fp8_kda_dsa_moe::build(name.to_string(), resolved, bridge)
+        .context("building GLM-5.3-Flash model (often a missing profile.db row)")?;
+    model.weights = Some(
+        model_cfg.weight_layout(&Glm53FlashWeightPlacement::tensor_parallel(
+            u32::from(tp_size),
+            enable_expert_parallel,
+        )),
+    );
+    Ok(model)
 }
 
 /// The exact GLM-5.3-Flash config, which must declare the arch tag's
@@ -2038,8 +2068,21 @@ pub fn glm53_flash_vllm_fp8_pp_kda_dsa_moe(
         glm53_flash_vllm_fp8_pp_kda_dsa_moe::build_configs(&model_cfg, &parallel, &demand)
             .context("expanding GLM-5.3-Flash pipeline-parallel architecture configs")?;
     let resolved = glm53_flash_vllm_fp8_pp_kda_dsa_moe::resolve_configs(&configs);
-    glm53_flash_vllm_fp8_pp_kda_dsa_moe::build(name.to_string(), resolved, bridge)
-        .context("building GLM-5.3-Flash pipeline-parallel model (often a missing profile.db row)")
+    let mut model = glm53_flash_vllm_fp8_pp_kda_dsa_moe::build(name.to_string(), resolved, bridge)
+        .context(
+            "building GLM-5.3-Flash pipeline-parallel model (often a missing profile.db row)",
+        )?;
+    let mut layer_stages = Vec::new();
+    for (stage, (start, end)) in
+        glm53_flash_vllm_fp8_pp_kda_dsa_moe::stage_ranges(model_cfg.num_layers, &parallel)?
+            .into_iter()
+            .enumerate()
+    {
+        layer_stages.extend((start..end).map(|_| stage as u32));
+    }
+    model.weights =
+        Some(model_cfg.weight_layout(&Glm53FlashWeightPlacement::pipeline(layer_stages)));
+    Ok(model)
 }
 
 /// Build the B200 GLM-5.3-Flash FP8 model under data-parallel attention and
@@ -2090,8 +2133,15 @@ pub fn glm53_flash_vllm_fp8_dp_attn_ep_moe(
         glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &demand)
             .context("expanding GLM-5.3-Flash DP-attention/EP architecture configs")?;
     let resolved = glm53_flash_vllm_fp8_dp_attn_ep_moe::resolve_configs(&configs);
-    glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
-        .context("building GLM-5.3-Flash DP-attention/EP model (often a missing profile.db row)")
+    let mut model = glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
+        .context("building GLM-5.3-Flash DP-attention/EP model (often a missing profile.db row)")?;
+    model.weights = Some(
+        model_cfg.weight_layout(&Glm53FlashWeightPlacement::data_parallel(
+            u32::from(ep_size),
+            1,
+        )),
+    );
+    Ok(model)
 }
 
 /// GLM-5.3-Flash NVFP4 (DP-attention/EP graph) verifying the
@@ -2297,8 +2347,12 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     };
     dsa.front = front;
     let resolved = glm53_flash_vllm_fp8_dp_attn_ep_moe::resolve_configs(&configs);
-    let target = glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
+    let mut target = glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
         .context("building GLM-5.3-Flash DP-attention/EP model (often a missing profile.db row)")?;
+    target.weights = Some(model_cfg.weight_layout(&Glm53FlashWeightPlacement {
+        kda_state_dtype: kda_state_dtype.dtype().as_str(),
+        ..Glm53FlashWeightPlacement::data_parallel(u32::from(*ep_size), u32::from(*kda_tp_gpus))
+    }));
     // Each DP rank drafts its own requests at TP1; the query block's own K/V
     // goes through the same insert as the context rows.
     let draft = dflash2_draft_resolved(
@@ -2310,8 +2364,17 @@ pub fn glm53_flash_nvfp4_dflash2_on(
         &chain,
     )
     .context("expanding the DFlash2 draft configs")?;
-    glm53_flash_vllm_nvfp4_dflash2::build(name, target, *draft_tokens, &draft, bridge)
-        .context("building GLM-5.3-Flash NVFP4 DP + DFlash2 (often a missing profile.db row)")
+    let mut model =
+        glm53_flash_vllm_nvfp4_dflash2::build(name, target, *draft_tokens, &draft, bridge)
+            .context(
+                "building GLM-5.3-Flash NVFP4 DP + DFlash2 (often a missing profile.db row)",
+            )?;
+    model.draft_weights = Some(crate::arch::glm53_flash_weights::dflash2_draft_weights(
+        checkpoint,
+        u32::from(*ep_size),
+        "fp8_e4m3",
+    ));
+    Ok(model)
 }
 
 /// The `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2` design: the
@@ -3622,6 +3685,44 @@ impl PredictShape {
     }
 }
 
+/// Whether `selector` builds a [`SpeculativeUnifiedModel`] (the target's
+/// verify pass plus its draft passes) rather than an iter-wise model.
+pub fn builds_speculative_model(selector: &IterArchSel) -> bool {
+    matches!(
+        selector,
+        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
+            | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
+            | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
+            | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
+            | IterArchSel::DeepseekV41VllmDspark { .. }
+            | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
+            | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
+            | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
+            | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+    )
+}
+
+/// The weights an iter-wise arch selector keeps on one replica, built
+/// structure only (a [`PerfApiBridge::structure_only`] bridge), with its
+/// placement checked. `None`: the arch does not declare its weights yet.
+pub fn iter_weight_layout(
+    selector: &IterArchSel,
+    gpu: &str,
+    bridge: &PerfApiBridge,
+) -> Result<Option<WeightLayout>> {
+    let layout = if builds_speculative_model(selector) {
+        build_speculative_iter_model(selector, gpu, UNIFIED_MODEL_NAME, bridge)?
+            .0
+            .weight_layout()
+    } else {
+        build_iter_model(selector, gpu, UNIFIED_MODEL_NAME, bridge)?.weight_layout()
+    };
+    if let Some(layout) = &layout {
+        layout.check_placement()?;
+    }
+    Ok(layout)
+}
+
 /// The arch's half of a KV report: its declared layout and how many GPUs one
 /// partition spans. Budget, `kv_overhead`, prefix caching and tokens in flight
 /// come from the worker, so the concurrency is in a run's `raw/kv_cache.json`
@@ -3757,15 +3858,7 @@ fn build_arch(
                 // A speculative arch builds a different model type, with its
                 // own tree: the verify pass plus its draft passes.
                 let (gpus, shape, manifest, kv_cache) = match selector {
-                    IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
-                    | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
-                    | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
-                    | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
-                    | IterArchSel::DeepseekV41VllmDspark { .. }
-                    | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
-                    | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-                    | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-                    | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
+                    selector if builds_speculative_model(selector) => {
                         let (model, draft_tokens) = build_speculative_iter_model(
                             selector,
                             gpu,

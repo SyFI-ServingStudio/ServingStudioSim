@@ -130,6 +130,20 @@ def _build_argparse():
         help="As --kv-report, as one JSON document (`raw/kv_cache.json` per run).",
     )
     parser.add_argument(
+        "--weight-report",
+        action="store_true",
+        help="Print each pool group's weights per layer and component (params, "
+        "bytes at the served precision, active params, attention, per-GPU bytes, "
+        "decode weight-read inputs) for every distinct candidate — then exit. "
+        "Structure only: no profile.db, GPU or run.",
+    )
+    parser.add_argument(
+        "--weight-report-json",
+        action="store_true",
+        help="As --weight-report, as one JSON document "
+        "(`{schema_version, reports: [{log_dirs, weights}]}`).",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="Re-run every run, ignoring `.complete` markers (default: resume — "
@@ -675,7 +689,11 @@ def plan_simulation(args) -> SimulationPlan | int:
         return 2
 
     # A JSON report owns stdout; the plan line is a diagnostic there.
-    plan_stream = sys.stderr if getattr(args, "kv_report_json", False) else sys.stdout
+    plan_stream = (
+        sys.stderr
+        if getattr(args, "kv_report_json", False) or getattr(args, "weight_report_json", False)
+        else sys.stdout
+    )
     print(
         f"[plan] {len(all_candidates)} run(s) across {len(args.presets)} preset(s)",
         file=plan_stream,
@@ -758,6 +776,11 @@ def run_simulation(argv: list[str]) -> int:
         from .kv_report import report_kv_cache
 
         return report_kv_cache(all_candidates, args.build_type, as_json=args.kv_report_json)
+
+    if args.weight_report or args.weight_report_json:
+        from .weight_report import report_weights
+
+        return report_weights(all_candidates, args.build_type, as_json=args.weight_report_json)
 
     if args.profile:
         from .exec import perf_available

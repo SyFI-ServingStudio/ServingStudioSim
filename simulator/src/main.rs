@@ -84,6 +84,13 @@ enum Cmd {
     /// simulating. Builds the flow structure only (no Python, profile.db or
     /// GPU), with its logs redirected so the config's `log_dir` is untouched.
     KvCache(KvCacheArgs),
+    /// Print each pool group's weights — per layer and per component the
+    /// parameters and bytes at the served precision, active parameters per
+    /// token, each layer's attention and how it differs from the majority
+    /// layer, per-GPU bytes, and the inputs of per-step weight reads against
+    /// the decode batch — then exit. Built from the arch alone (no Python,
+    /// profile.db or GPU).
+    Weights(WeightsArgs),
     /// Print the deployment schema JSON consumed by the launcher (§1.2.7).
     ListParams,
     /// Enumerate the distinct kernels this config touches — one JSON record per
@@ -185,6 +192,15 @@ struct KvCacheArgs {
     #[command(flatten)]
     run: RunArgs,
     /// Print the `raw/kv_cache.json` document instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct WeightsArgs {
+    #[command(flatten)]
+    run: RunArgs,
+    /// Print the JSON document instead of text.
     #[arg(long)]
     json: bool,
 }
@@ -334,6 +350,7 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::DryRun(args) => cmd_dry_run(&args.run.config, args.report_json.as_deref()),
         Cmd::EmitBackends(args) => cmd_emit_backends(&args.config),
         Cmd::KvCache(args) => cmd_kv_cache(&args.run.config, args.json),
+        Cmd::Weights(args) => cmd_weights(&args.run.config, args.json),
         Cmd::ListParams => {
             // serde_json::Value serializes infallibly; pretty for `list-params`.
             println!(
@@ -541,6 +558,20 @@ fn cmd_kv_cache(config: &Path, json: bool) -> anyhow::Result<()> {
     print!("{}", printed?);
     if json {
         println!();
+    }
+    Ok(())
+}
+
+fn cmd_weights(config: &Path, json: bool) -> anyhow::Result<()> {
+    let cfg = load_config(config)?;
+    if json {
+        let document = simulator::log::weights_document(&cfg)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&document).expect("weights document serializes")
+        );
+    } else {
+        print!("{}", simulator::log::weights_text(&cfg)?);
     }
     Ok(())
 }

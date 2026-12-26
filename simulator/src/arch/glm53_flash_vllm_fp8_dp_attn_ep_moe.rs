@@ -78,6 +78,7 @@ use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::{
     SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
 };
 use crate::arch::kv_layout::KvCacheLayout;
+use crate::arch::weight_layout::WeightLayout;
 use crate::op::comm::{
     FixedExpertExchange, FixedExpertExchangeConfig, GroupGatherScatter, GroupGatherScatterConfig,
 };
@@ -992,6 +993,8 @@ impl MoeBlock {
 }
 
 pub struct Glm53FlashDpAttnEpModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     pub name: String,
     pub dp_size: u16,
     /// KDA-only attention TP group size; 1 is plain DP attention.
@@ -1072,6 +1075,7 @@ pub fn build(
         }
     };
     let mut model = Glm53FlashDpAttnEpModel {
+        weights: None,
         embedding: atomic(
             n,
             "embedding",
@@ -1474,6 +1478,10 @@ impl Glm53FlashDpAttnEpModel {
 }
 
 impl IterwiseUnifiedModel for Glm53FlashDpAttnEpModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
         normalize_input(
             batch,
