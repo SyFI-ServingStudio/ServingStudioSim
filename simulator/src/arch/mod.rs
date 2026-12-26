@@ -30,6 +30,7 @@ pub mod glm53_flash_vllm_fp8_dp_attn_ep_moe;
 pub mod glm53_flash_vllm_fp8_kda_dsa_moe;
 pub mod glm53_flash_vllm_fp8_pp_kda_dsa_moe;
 pub mod glm53_flash_vllm_nvfp4_dflash2;
+pub mod glm53_flash_weights;
 pub mod inkling_model_cfg;
 pub mod kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark;
 pub mod inkling_vllm_nvfp4_rel_attn_moe;
@@ -55,6 +56,8 @@ pub mod qwen3_fp8_ffn_moe_layerwise;
 pub mod qwen3_moe_dp_attn_ep_ffn;
 pub mod qwen3_moe_fp8_dp_attn_ep_ffn;
 pub mod qwen3_vllm_moe_dp_attn_ep_ffn;
+pub mod weight_layout;
+mod weight_crosscheck;
 
 pub use config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
 pub use contract::{

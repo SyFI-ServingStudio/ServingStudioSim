@@ -11,7 +11,7 @@ The canonical layer contract is
 
 1. `contract.rs` — the three L4↔L5 query contracts and their input types.
 2. `kv_layout.rs` — `KvCacheLayout`, the per-request KV state the contracts
-   report.
+   report. `weight_layout.rs` — `WeightLayout`, the weights they keep.
 3. `model_cfg.rs` / `moe_model_cfg.rs` — dense and MoE model dimensions.
 4. `config.rs` — serde selector surfaces.
 5. `build.rs` — shared selector-to-concrete-model builders.
@@ -40,7 +40,20 @@ Capacity/topology methods are:
   (`kv_layout.rs`), part by part, bytes summed over one KV partition's ranks;
 - `gpus_per_replica()` — physical extent of one replica;
 - `num_attn_dp_groups()` — independent attention-DP groups;
-- `num_attn_shards()` — GPUs in one attention shard.
+- `num_attn_shards()` — GPUs in one attention shard;
+- `weight_layout()` — the model's weights as a `WeightLayout`
+  (`weight_layout.rs`), `None` by default. Declared on `IterwiseUnifiedModel`
+  and `SpeculativeUnifiedModel`; the builder fills it from the same model
+  config and parallel layout it builds the tree from. Each layer lists
+  components with a role, tensors at their served format (`WeightFormat`
+  counts block scales), a `WeightPlacement {shards, replicas}` over one
+  replica's (or one pipeline stage's) GPUs, and an activity (dense, embedding
+  lookup, or top-k of an expert bank, optionally sliced for MoE TP), plus an
+  `AttentionDesc`. `report()` gives the `weights` subcommand's document
+  (`launcher <preset> --weight-report`). Llama3 and Qwen3 layouts come from
+  `ModelCfg::weight_layout` / `MoeModelCfg::weight_layout`, GLM-5.3-Flash's from
+  `glm53_flash_weights.rs` (with the DFlash2 draft). `weight_crosscheck.rs`
+  checks each wired arch's one-decode-step GEMM weight reads against its layout.
 
 `kv_cache_layout()` is required on all three KV-owning contracts
 (`IterwiseUnifiedModel`, `SpeculativeUnifiedModel`, `AttnLayerwiseModel`). Each

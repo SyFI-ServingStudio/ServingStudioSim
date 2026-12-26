@@ -54,6 +54,7 @@ use crate::arch::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
 use crate::arch::moe_model_cfg::MoeModelCfg;
+use crate::arch::weight_layout::WeightLayout;
 use crate::common::Fabric;
 use crate::op::moe::{MoeCombineOp, MoeDispatchOp, MoeNetConfig, MoeNetInput, Placement};
 use crate::op::Op;
@@ -161,6 +162,8 @@ pub struct Qwen3MoeDpAttnEpFfnResolved {
 }
 
 pub struct Qwen3MoeDpAttnEpFfnModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     pub name: String,
     pub num_layers: u32,
     pub attn_tp_size: u16,
@@ -511,6 +514,7 @@ pub fn build(
     );
 
     let mut model = Qwen3MoeDpAttnEpFfnModel {
+        weights: None,
         name: model_name,
         num_layers,
         attn_tp_size,
@@ -732,6 +736,10 @@ impl Qwen3MoeDpAttnEpFfnModel {
 }
 
 impl IterwiseUnifiedModel for Qwen3MoeDpAttnEpFfnModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn kv_cache_layout(&self) -> KvCacheLayout {
         KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }
