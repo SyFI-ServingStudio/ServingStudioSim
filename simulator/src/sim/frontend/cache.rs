@@ -11,8 +11,10 @@
 //! **What is cached**: per row, everything [`ScheduledRequest`] holds (release,
 //! SLO, priority, text definition) as one fixed-size little-endian record; the
 //! source request and session ids as string tables; the distinct accept-rate
-//! profiles; and the trace's release topology ([`super::graph`]: session
-//! chains). The file is memory-mapped read-only, so concurrent runs share one
+//! profiles; the cross-stream prefix sources of the rows that declare one (a
+//! sparse table the record indexes); and the trace's release topology ([`super::graph`]: session
+//! chains and, with the `dependency` tag, its resolved spawn and `depends_on`
+//! edges). The file is memory-mapped read-only, so concurrent runs share one
 //! copy in the page cache, a row is decoded into its [`ScheduledRequest`] only
 //! when replay releases it, and replay reads release facts and chains from the
 //! mapping: a cached load allocates nothing per row. Only this module reads or
@@ -58,7 +60,7 @@ use super::arrival::{
 };
 use super::schema::{InputFileSchema, SourceIdentities};
 use crate::common::{
-    AcceptanceProfile, DecodingStrategy, RequestId, SessionInput, SloContract,
+    AcceptanceProfile, DecodingStrategy, PrefixSource, RequestId, SessionInput, SloContract,
     TextGenerationDefinition, Time,
 };
 
@@ -70,9 +72,11 @@ pub(super) const FORMAT_VERSION: u32 = 1;
 const FINGERPRINT_SOURCES: &[&str] = &[
     include_str!("cache.rs"),
     include_str!("arrival.rs"),
+    include_str!("dependency.rs"),
     include_str!("graph.rs"),
     include_str!("schema.rs"),
     include_str!("pinned_prefix.rs"),
+    include_str!("cross_prefix.rs"),
     include_str!("../../common/time.rs"),
     include_str!("../../common/request.rs"),
     include_str!("../../common/request_family/autoregressive.rs"),
@@ -85,6 +89,7 @@ const FINGERPRINT_SOURCES: &[&str] = &[
     include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/slo.rs"),
     include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/priority.rs"),
     include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/speculative.rs"),
+    include_str!("../../../../alignment/load_generator/req-frontend/src/schema/tag/dependency.rs"),
 ];
 
 /// A hash of [`FINGERPRINT_SOURCES`]: any edit to the parse, the row types or
@@ -100,7 +105,7 @@ pub(super) fn layout_fingerprint() -> u64 {
 }
 
 const MAGIC: &[u8; 8] = b"VSTRACE\0";
-const HEADER_BYTES: usize = 72;
+const HEADER_BYTES: usize = 80;
 const ROW_BYTES: usize = 88;
 const NONE: u32 = u32::MAX;
 
@@ -236,6 +241,9 @@ pub(super) fn write(
 ) -> Result<()> {
     let mut profiles = ProfileTable::default();
     let mut records = Vec::with_capacity(rows.len() * ROW_BYTES);
+    // (source session, own prefix tokens) of each row with a cross-stream
+    // prefix, in row order; the record holds its index.
+    let mut prefix_sources: Vec<PrefixSource> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let request_id = row.release.request_id.0;
         ensure!(
@@ -257,7 +265,19 @@ pub(super) fn write(
                 session_id,
                 session_start_time,
                 declared_prefix_tokens,
+                ..
             } => (2, declared_prefix_tokens, session_id, session_start_time.0),
+        };
+        let prefix_source = match row.definition.session {
+            SessionInput::Session {
+                prefix_source: Some(source),
+                ..
+            } => {
+                prefix_sources.push(source);
+                u32::try_from(prefix_sources.len() - 1)
+                    .context("trace cache: more cross-stream prefixes than u32")?
+            }
+            _ => NONE,
         };
         flags |= kind << 1;
         let slo = [row.slo.ttft_slo, row.slo.tpot_slo, row.slo.e2e_slo];
@@ -286,7 +306,7 @@ pub(super) fn write(
             records.extend_from_slice(&value.to_le_bytes());
         }
         records.extend_from_slice(&row.scheduling.priority.to_le_bytes());
-        for value in [profile, flags, request_id, 0] {
+        for value in [profile, flags, request_id, prefix_source] {
             records.extend_from_slice(&value.to_le_bytes());
         }
     }
@@ -312,6 +332,13 @@ pub(super) fn write(
     );
     let off_profiles = out.len();
     profiles.write(&mut out);
+    pad8(&mut out);
+    let off_prefix_sources = out.len();
+    out.extend_from_slice(&(prefix_sources.len() as u64).to_le_bytes());
+    for source in &prefix_sources {
+        out.extend_from_slice(&source.session_id.to_le_bytes());
+        out.extend_from_slice(&source.own_prefix_tokens.to_le_bytes());
+    }
     let off_graph = out.len();
     out.extend_from_slice(graph);
     pad8(&mut out);
@@ -326,6 +353,7 @@ pub(super) fn write(
         off_requests as u64,
         off_sessions as u64,
         off_profiles as u64,
+        off_prefix_sources as u64,
         off_graph as u64,
         total as u64,
     ];
@@ -497,6 +525,9 @@ pub(crate) struct CachedTrace {
     profile_kinds: usize,
     profile_offsets: usize,
     profile_rates: usize,
+    /// Cross-stream prefix sources: count, then (session, own tokens) u32 pairs.
+    prefix_source_count: usize,
+    prefix_source_pairs: usize,
     /// The release topology section ([`super::graph`]): `off_graph..total`.
     off_graph: usize,
     graph_len: usize,
@@ -530,15 +561,9 @@ impl CachedTrace {
             return Ok(None);
         }
         let header = |slot: usize| u64_at(bytes, 16 + 8 * slot) as usize;
-        let (rows, off_rows, off_requests, off_sessions, off_profiles, off_graph, total) = (
-            header(0),
-            header(1),
-            header(2),
-            header(3),
-            header(4),
-            header(5),
-            header(6),
-        );
+        let (rows, off_rows, off_requests, off_sessions, off_profiles) =
+            (header(0), header(1), header(2), header(3), header(4));
+        let (off_prefix_sources, off_graph, total) = (header(5), header(6), header(7));
         if total != bytes.len() {
             return Ok(None);
         }
@@ -548,7 +573,8 @@ impl CachedTrace {
             .is_some_and(|end| end <= off_requests)
             && off_requests < off_sessions
             && off_sessions < off_profiles
-            && off_profiles + 8 <= off_graph
+            && off_profiles + 8 <= off_prefix_sources
+            && off_prefix_sources + 8 <= off_graph
             && off_graph <= total;
         ensure!(
             ordered,
@@ -572,8 +598,18 @@ impl CachedTrace {
         let profile_offsets = (profile_kinds + profile_count).div_ceil(8) * 8;
         let profile_rates = profile_offsets + 8 * (profile_count + 1);
         ensure!(
-            profile_rates <= off_graph,
+            profile_rates <= off_prefix_sources,
             "trace cache {}: profiles",
+            path.display()
+        );
+        let prefix_source_count = header_len(bytes, off_prefix_sources)?;
+        let prefix_source_pairs = off_prefix_sources + 8;
+        ensure!(
+            prefix_source_count
+                .checked_mul(8)
+                .and_then(|size| size.checked_add(prefix_source_pairs))
+                .is_some_and(|end| end <= off_graph),
+            "trace cache {}: prefix sources",
             path.display()
         );
         let trace = Self {
@@ -585,6 +621,8 @@ impl CachedTrace {
             profile_kinds,
             profile_offsets,
             profile_rates,
+            prefix_source_count,
+            prefix_source_pairs,
             off_graph,
             graph_len: total - off_graph,
             map,
@@ -648,6 +686,7 @@ impl CachedTrace {
                 session_id: u32_at(r, 64),
                 session_start_time: Time(u64_at(r, 16)),
                 declared_prefix_tokens: prefix,
+                prefix_source: self.prefix_source(u32_at(r, 84)),
             },
         };
         let profile = u32_at(r, 72);
@@ -691,6 +730,17 @@ impl CachedTrace {
         let by_position = (profile != NONE && self.map[self.profile_kinds + profile as usize] == 1)
             .then(|| self.profile_rates_of(profile as usize).1);
         (prefix, u32_at(r, 52), u32_at(r, 56), by_position)
+    }
+
+    /// The cross-stream prefix source a record's last word indexes.
+    fn prefix_source(&self, index: u32) -> Option<PrefixSource> {
+        (index != NONE).then(|| {
+            let at = self.prefix_source_pairs + 8 * index as usize;
+            PrefixSource {
+                session_id: u32_at(&self.map, at),
+                own_prefix_tokens: u32_at(&self.map, at + 4),
+            }
+        })
     }
 
     fn profile_rates_of(&self, index: usize) -> (usize, usize) {
@@ -753,7 +803,9 @@ impl CachedTrace {
             let bad = (flags >> 1) & 3 == 3
                 || flags >> 6 != 0
                 || u32_at(r, 80) as usize != index
-                || u32_at(r, 84) != 0
+                || (u32_at(r, 84) != NONE
+                    && ((flags >> 1) & 3 != 2
+                        || u32_at(r, 84) as usize >= self.prefix_source_count))
                 || (profile != NONE && profile as usize >= self.profile_count);
             if bad {
                 return Err(format!("row {index} is malformed"));
@@ -841,6 +893,52 @@ mod tests {
         )
     }
 
+    /// Sessions with cross-stream prefixes: a head sharing a prefix with an
+    /// earlier session, one whose source sits later in the file, and a later
+    /// round's prefix break.
+    fn cross_prefix(dir: &Path) -> (PathBuf, InputFileSchema) {
+        let path = dir.join("cross.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,prefix_from,prefix_from_len\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1.000000,session_x_round_000000,5\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,session_c_round_000001,14\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,4.000000,,\n\
+             session_c_round_000001,c,1,0.000000,10,8,2,2.000000,,\n\
+             session_x_round_000000,x,0,1.000000,0,8,2,0.000000,session_c_round_000000,6\n",
+        )
+        .unwrap();
+        (
+            path,
+            schema(InputFileFormat::TextGenerationSessionExecutionV2, &[]),
+        )
+    }
+
+    /// Sessions with `dependency` edges: two spawned children, a join, and a
+    /// cross-stream `depends_on` naming two rows.
+    fn dependency_tree(dir: &Path) -> (PathBuf, InputFileSchema) {
+        let path = dir.join("tree.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_c_round_000001\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,4.0,\n\
+             session_c_round_000001,c,1,0.000000,10,8,2,0.000000,,,\n\
+             session_d_round_000000,d,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_d_round_000001,d,1,0.000000,10,8,2,0.000000,,,session_c_round_000000;session_r_round_000000\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        (
+            path,
+            schema(
+                InputFileFormat::TextGenerationSessionExecutionV2,
+                &["dependency"],
+            ),
+        )
+    }
+
     /// Independent rows: standalone, pinned prefix, and session-tagged.
     fn independent(dir: &Path) -> (PathBuf, InputFileSchema) {
         let path = dir.join("independent.csv");
@@ -878,6 +976,8 @@ mod tests {
         vec![
             tagged_sessions(dir),
             plain_sessions(dir),
+            dependency_tree(dir),
+            cross_prefix(dir),
             independent(dir),
             pinned(dir),
         ]
@@ -898,7 +998,7 @@ mod tests {
                 &key,
                 &rows,
                 &ids,
-                &super::super::release_graph(&rows).unwrap(),
+                &super::super::release_graph(&rows, &ids).unwrap(),
             )
             .unwrap();
             let cached = CachedTrace::open(&cache, &key)
@@ -917,6 +1017,12 @@ mod tests {
             for (index, id) in ids.session_source_ids().iter().enumerate() {
                 assert_eq!(cached.session_source_id(index), id);
             }
+            assert_eq!(
+                CachedTrace::release_graph(&cached).has_edges(),
+                !ids.declared_dependencies().is_empty(),
+                "{}",
+                path.display()
+            );
         }
     }
 
@@ -1008,7 +1114,7 @@ mod tests {
             &key_,
             &rows,
             &ids,
-            &super::super::release_graph(&rows).unwrap(),
+            &super::super::release_graph(&rows, &ids).unwrap(),
         )
         .unwrap();
         // Another schema keys another file.
@@ -1065,7 +1171,11 @@ mod tests {
             }
             // The release topology the cache maps is the one the parse builds.
             let cached = reader.cached.as_ref().unwrap();
-            let graph = super::super::release_graph(parsed.scheduled_requests.parsed()).unwrap();
+            let graph = super::super::release_graph(
+                parsed.scheduled_requests.parsed(),
+                &parsed.source_identities,
+            )
+            .unwrap();
             assert_eq!(
                 &cached.bytes()[cached.off_graph..cached.off_graph + cached.graph_len],
                 &graph[..],
@@ -1164,7 +1274,7 @@ mod tests {
             &key_,
             &rows,
             &ids,
-            &super::super::release_graph(&rows).unwrap(),
+            &super::super::release_graph(&rows, &ids).unwrap(),
         )
         .unwrap();
         // A cache left by an older layout of the same trace.

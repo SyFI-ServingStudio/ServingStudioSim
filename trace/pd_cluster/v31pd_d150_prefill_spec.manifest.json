@@ -1,0 +1,13 @@
+{
+  "generator": "trace/pd_cluster/v31_for_sim.py",
+  "source": "v31pd_d150.csv",
+  "source_sha256": "6b1b6e8feddc01bc48c07a389feb4de4745b4caa0431833b1941cfb1c0d57ece",
+  "accept_rate": "[0.753741, 0.689062, 0.702976, 0.761511, 0.822258, 0.863517, 0.909175]",
+  "prefill_only": true,
+  "sessions": 8723,
+  "rounds": 994110,
+  "prefix_tokens": 193758752428,
+  "input_tokens": 2561487074,
+  "output_tokens": 994110,
+  "sha256": "78599e9b160fcb7d23c3992179c685f94bcaca34c46bed9d0b89508e4b455b22"
+}

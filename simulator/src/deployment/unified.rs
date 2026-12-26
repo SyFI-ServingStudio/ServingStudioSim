@@ -195,6 +195,13 @@ impl Deployment for UnifiedDeployment {
                 | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
                 _ => DpPlacement::RoundRobin,
             },
+            cross_prefix_affinity_slack: match &g.worker {
+                IterWorkerSel::ChunkedPrefill {
+                    cross_prefix_affinity_slack_tokens,
+                    ..
+                } => *cross_prefix_affinity_slack_tokens,
+                _ => None,
+            },
             back_batching: match &g.worker {
                 IterWorkerSel::ChunkedPrefill {
                     back_flush,
@@ -1564,6 +1571,7 @@ mod tests {
             gpu_time_multiplier: 1.0,
             prefill_gpu_time_multiplier: None,
             dp_placement: DpPlacement::RoundRobin,
+            cross_prefix_affinity_slack_tokens: None,
             back_flush: Default::default(),
             back_flush_k: 16,
             back_rows: Default::default(),

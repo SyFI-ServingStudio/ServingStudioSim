@@ -24,11 +24,11 @@ pub use request_family::{
     ImageExtent, ImageGenerationDefinition, ImageGenerationRequest, ImageTextGenerationDefinition,
     ImageTextGenerationRequest, ImageToTextDefinition, ImageToTextRequest, ImageToVideoDefinition,
     ImageToVideoRequest, OmniGenerationDefinition, OmniGenerationProgress, OmniGenerationRequest,
-    OmniInputSegment, OmniOutputSpec, RequestDefinition, SessionInput, SpeechGenerationDefinition,
-    SpeechGenerationRequest, TextGenerationDefinition, TextGenerationProgress,
-    TextGenerationRequest, TextToImageDefinition, TextToImageRequest, TextToSpeechDefinition,
-    TextToSpeechRequest, TextToVideoDefinition, TextToVideoRequest, VideoExtent,
-    VideoGenerationDefinition, VideoGenerationRequest, VideoTextGenerationDefinition,
+    OmniInputSegment, OmniOutputSpec, PrefixSource, RequestDefinition, SessionInput,
+    SpeechGenerationDefinition, SpeechGenerationRequest, TextGenerationDefinition,
+    TextGenerationProgress, TextGenerationRequest, TextToImageDefinition, TextToImageRequest,
+    TextToSpeechDefinition, TextToSpeechRequest, TextToVideoDefinition, TextToVideoRequest,
+    VideoExtent, VideoGenerationDefinition, VideoGenerationRequest, VideoTextGenerationDefinition,
     VideoTextGenerationRequest, VideoToTextDefinition, VideoToTextRequest,
 };
 pub use request_stage::{AfdStage, PdStage, PpStage, StageEvent, StageVocab, UnifiedStage};

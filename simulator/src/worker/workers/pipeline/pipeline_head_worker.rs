@@ -1394,6 +1394,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens: declared,
+            prefix_source: None,
         };
         request.core.arrival_time = Time::from_ms(arrival_ms);
     }
@@ -2030,6 +2031,7 @@ mod tests {
                     session_id: 7,
                     session_start_time: Time::ZERO,
                     declared_prefix_tokens: declared,
+                    prefix_source: None,
                 };
             }
         }

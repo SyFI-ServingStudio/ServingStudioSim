@@ -669,6 +669,9 @@ pub struct WorkerConfig {
     /// Attention-DP partition placement (from the chunked-prefill selector).
     /// Only multi-partition chunked-prefill workers read it.
     pub dp_placement: crate::worker::config::DpPlacement,
+    /// Soft affinity of cross-stream heads (`cross_prefix_affinity_slack_tokens`);
+    /// `None`: hard. Only the chunked-prefill recipe reads it.
+    pub cross_prefix_affinity_slack: Option<u64>,
 }
 
 impl Default for WorkerConfig {
@@ -717,6 +720,7 @@ impl Default for WorkerConfig {
             speculative_draft_tokens: 0,
             speculative_acceptance_seed: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
+            cross_prefix_affinity_slack: None,
         }
     }
 }

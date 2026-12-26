@@ -8,6 +8,8 @@
 
 mod arrival;
 mod cache;
+mod cross_prefix;
+mod dependency;
 mod graph;
 mod pinned_prefix;
 mod release;
@@ -398,7 +400,7 @@ fn load_typed<Definition: TraceDefinition>(
     capacity: CapacityLimit,
 ) -> Result<TraceFrontend<Definition>> {
     let (scheduled_requests, source_identities) = parse_rows(files, input_file_schema)?;
-    let graph = release_graph(&scheduled_requests)?;
+    let graph = release_graph(&scheduled_requests, &source_identities)?;
     assemble_parsed(
         scheduled_requests,
         ReleaseGraph::owned(graph),
@@ -409,16 +411,21 @@ fn load_typed<Definition: TraceDefinition>(
     )
 }
 
-/// Encode the parsed rows' release topology ([`graph`]): run-independent,
-/// so a cached trace stores it.
+/// Encode the parsed rows' release topology ([`graph`]), the `dependency`
+/// tag's edges resolved: run-independent, so a cached trace stores it.
 fn release_graph<Definition: RequestDefinition>(
     rows: &[ScheduledRequest<Definition>],
+    identities: &SourceIdentities,
 ) -> Result<Vec<u8>> {
     let releases = rows
         .iter()
         .map(|request| request.release)
         .collect::<Vec<_>>();
-    graph::build(&releases)
+    graph::build(
+        &releases,
+        identities.declared_dependencies(),
+        identities.request_source_ids(),
+    )
 }
 
 /// Parse and validate every row of `files`: the run-independent part of a
@@ -608,7 +615,7 @@ fn load_text(
         ),
     }
     let (rows, identities) = parse_rows::<TextGenerationDefinition>(files, input_file_schema)?;
-    let graph = release_graph(&rows)?;
+    let graph = release_graph(&rows, &identities)?;
     let parsed = started.elapsed().as_secs_f64();
     match cache::write(&path, &key, &rows, &identities, &graph) {
         Ok(()) => tracing::info!(
@@ -1222,6 +1229,259 @@ mod tests {
         assert!(frontend.exhausted());
     }
 
+    /// The `dependency` tag: a spawned child session starts its wait after its
+    /// spawner completes, a join round waits for its own tool wait *and* the
+    /// child's last round, a cross-stream `depends_on` holds a round that is
+    /// otherwise due, and the session tree (root + child) holds one capacity
+    /// slot until both have finished.
+    #[test]
+    fn dependency_edges_spawn_join_and_hold_the_tree_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tree.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_c_round_000001\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,4.0,\n\
+             session_c_round_000001,c,1,0.000000,10,8,2,0.000000,,,\n\
+             session_d_round_000000,d,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_d_round_000001,d,1,0.000000,10,8,2,0.000000,,,session_c_round_000000\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            capped(1),
+        )
+        .unwrap();
+        // Rows: r0=0 r1=1 c0=2 c1=3 d0=4 d1=5 x0=6. Only the root enters; x
+        // waits for the whole tree.
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        // r0 completes at 10: d (no wait) starts now, c after 4 ms; r1 is due
+        // at 11 (tool wait 1) but joins on c1.
+        frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+        assert_eq!(drain_pairs(&mut frontend, 10.0), vec![(RequestId(4), 10.0)]);
+        // d1 waits for c0 (cross-stream depends_on), not just for d0.
+        frontend.record_completion(RequestId(4), Time::from_ms(12.0));
+        assert_eq!(drain_pairs(&mut frontend, 12.0), vec![]);
+        assert_eq!(drain_pairs(&mut frontend, 14.0), vec![(RequestId(2), 14.0)]);
+        frontend.record_completion(RequestId(2), Time::from_ms(16.0));
+        assert_eq!(
+            drain_pairs(&mut frontend, 16.0),
+            vec![(RequestId(3), 16.0), (RequestId(5), 16.0)]
+        );
+        // r1 is past its tool wait but still waits for c1, the last round of c.
+        frontend.record_completion(RequestId(5), Time::from_ms(17.0));
+        assert_eq!(drain_pairs(&mut frontend, 17.0), vec![]);
+        frontend.record_completion(RequestId(3), Time::from_ms(20.0));
+        assert_eq!(drain_pairs(&mut frontend, 20.0), vec![(RequestId(1), 20.0)]);
+        // The root's last round completes; c and d are done, so the tree's
+        // slot frees and x enters.
+        frontend.record_completion(RequestId(1), Time::from_ms(30.0));
+        assert_eq!(drain_pairs(&mut frontend, 30.0), vec![(RequestId(6), 30.0)]);
+        assert!(frontend.exhausted());
+    }
+
+    /// A background child (never joined) keeps its tree's slot after the root
+    /// finishes: the lane recycles only when the whole tree has drained.
+    #[test]
+    fn a_background_child_keeps_the_tree_slot_after_the_root_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("background.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,0.000000,,,\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000000,,\n\
+             session_x_round_000000,x,0,0.000000,0,8,2,0.000000,,,\n",
+        )
+        .unwrap();
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            capped(1),
+        )
+        .unwrap();
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        frontend.record_completion(RequestId(0), Time::from_ms(5.0));
+        assert_eq!(drain_pairs(&mut frontend, 5.0), vec![(RequestId(1), 5.0)]);
+        frontend.record_completion(RequestId(1), Time::from_ms(9.0));
+        assert_eq!(drain_pairs(&mut frontend, 9.0), vec![(RequestId(2), 9.0)]);
+    }
+
+    #[test]
+    fn dependency_tag_rejects_an_edge_to_an_unknown_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.csv");
+        std::fs::write(
+            &path,
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,0.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,0.000000,,,session_q_round_000000\n",
+        )
+        .unwrap();
+        let error = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            ArrivalSchedule::saturated(),
+            uncapped(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a request of this trace"),
+            "{error}"
+        );
+    }
+
+    /// The cross-stream columns: a file without them loads as before (the
+    /// canonical v2 rows), blank cells are no shared prefix, and a head
+    /// naming an earlier request of another session declares that prefix and
+    /// computes only the rest.
+    #[test]
+    fn execution_v2_cross_stream_prefix_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms";
+        let rows = "session_b_round_000000,b,0,0.000000,0,512,64,100.000000\n\
+                    session_b_round_000001,b,1,0.000000,576,0,64,0.000000\n\
+                    session_a_round_000000,a,0,250.000000,0,400,48,0.000000\n";
+        let load = |name: &str, body: String| {
+            let path = write_csv(dir.path(), name, &body);
+            TraceFrontend::load(&[path], &declare_execution_v2(), open_loop(1.0), uncapped())
+        };
+        let definitions = |frontend: &TraceFrontend| -> Vec<(u32, SessionInput)> {
+            frontend
+                .scheduled_requests
+                .parsed()
+                .iter()
+                .map(|r| (r.definition.prompt_tokens, r.definition.session))
+                .collect()
+        };
+        let plain = load("plain.csv", format!("{header}\n{rows}")).unwrap();
+        let blank_rows = rows.replace("\n", ",,\n");
+        let blank = load(
+            "blank.csv",
+            format!("{header},prefix_from,prefix_from_len\n{blank_rows}"),
+        )
+        .unwrap();
+        assert_eq!(
+            definitions(&plain),
+            definitions(&blank),
+            "blank cells change nothing"
+        );
+        assert!(definitions(&plain)
+            .iter()
+            .all(|(_, s)| s.prefix_source().is_none()));
+
+        let shared = format!(
+            "{header},prefix_from,prefix_from_len\n\
+             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n\
+             session_b_round_000001,b,1,0.000000,576,0,64,0.000000,,\n\
+             session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_b_round_000000,300\n"
+        );
+        let frontend = load("shared.csv", shared).unwrap();
+        let defs = definitions(&frontend);
+        assert_eq!(defs[..2], definitions(&plain)[..2]);
+        assert_eq!(
+            defs[2],
+            (
+                100,
+                SessionInput::Session {
+                    session_id: 1,
+                    session_start_time: Time::from_ms(250.0),
+                    declared_prefix_tokens: 300,
+                    prefix_source: Some(crate::common::PrefixSource {
+                        session_id: 0,
+                        own_prefix_tokens: 0,
+                    }),
+                }
+            )
+        );
+
+        // A source later in the file (file order is not replay order): the
+        // same dense ids as without the columns.
+        let forward = format!(
+            "{header},prefix_from,prefix_from_len\n\
+             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,session_a_round_000000,100\n\
+             session_b_round_000001,b,1,0.000000,576,0,64,0.000000,,\n\
+             session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,\n"
+        );
+        let frontend = load("forward.csv", forward).unwrap();
+        let defs = definitions(&frontend);
+        assert_eq!(defs[0].0, 412);
+        assert_eq!(defs[0].1.prefix_source(), Some(1));
+        assert_eq!(defs[0].1.session_id(), Some(0));
+        assert_eq!(defs[1..], definitions(&plain)[1..]);
+
+        let reject = |name: &str, last: &str, needle: &str| {
+            let body = format!(
+                "{header},prefix_from,prefix_from_len\n\
+                 session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n{last}\n"
+            );
+            let error = load(name, body).unwrap_err();
+            assert!(format!("{error:#}").contains(needle), "{name}: {error:#}");
+        };
+        reject(
+            "later_round.csv",
+            "session_b_round_000001,b,1,0.000000,576,0,64,0.000000,session_b_round_000000,10",
+            "adds nothing to the prefix_len",
+        );
+        reject(
+            "too_long.csv",
+            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_b_round_000000,401",
+            "exceeds the round's prompt",
+        );
+        reject(
+            "unknown.csv",
+            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,session_z_round_000000,10",
+            "is not a row of this file",
+        );
+        reject(
+            "no_source.csv",
+            "session_a_round_000000,a,0,250.000000,0,400,48,0.000000,,10",
+            "without a prefix_from",
+        );
+        // A prefix break: a later round sharing 600 of its 576 + 100 prompt
+        // tokens with another session, 576 with its own previous context.
+        let brk = format!(
+            "{header},prefix_from,prefix_from_len\n\
+             session_b_round_000000,b,0,0.000000,0,512,64,100.000000,,\n\
+             session_b_round_000001,b,1,0.000000,576,100,64,0.000000,session_a_round_000000,600\n\
+             session_a_round_000000,a,0,250.000000,0,700,48,0.000000,,\n"
+        );
+        let defs = definitions(&load("break.csv", brk).unwrap());
+        assert_eq!(
+            defs[1],
+            (
+                76,
+                SessionInput::Session {
+                    session_id: 0,
+                    session_start_time: Time::ZERO,
+                    declared_prefix_tokens: 600,
+                    prefix_source: Some(crate::common::PrefixSource {
+                        session_id: 1,
+                        own_prefix_tokens: 576,
+                    }),
+                }
+            )
+        );
+        let one_column = format!("{header},prefix_from\n{}", rows.replace("\n", ",\n"));
+        assert!(load("one_column.csv", one_column).is_err());
+    }
+
+    fn declare_execution_v2_with(tags: &[&str]) -> InputFileSchema {
+        InputFileSchema::new(
+            InputFileFormat::TextGenerationSessionExecutionV2,
+            tags.iter()
+                .map(|tag| TraceTag::parse(tag).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
     /// The exit evidence named in the alignment plan: with a cap of two,
     /// sessions A and B hold both slots across their tool waits, and session C
     /// cannot start until one of them terminates entirely.
@@ -1511,6 +1771,7 @@ mod tests {
                 session_id: 0,
                 session_start_time: Time::from_ms(4.0),
                 declared_prefix_tokens: 512,
+                prefix_source: None,
             }
         );
         assert_eq!(
@@ -2151,7 +2412,7 @@ mod tests {
         // A session-execution file declares its own sessions: no `session` tag.
         assert_eq!(
             formats[1]["tags"],
-            serde_json::json!(["slo", "priority", "speculative"])
+            serde_json::json!(["slo", "priority", "speculative", "dependency"])
         );
         let speculative = described["tags"]
             .as_array()

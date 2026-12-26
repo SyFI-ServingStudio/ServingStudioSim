@@ -123,6 +123,9 @@ pub struct ChunkedPrefillAdmission<P: PendingOrderPolicy, D = SingleTokenDecodeC
     reads: FreshReads,
     /// The partition each session last ran on, when sessions are sticky.
     session_partitions: Option<HashMap<u32, usize>>,
+    /// Soft affinity of cross-stream heads ([`Self::with_soft_cross_affinity`]);
+    /// `None`: hard, as a session's own retained context.
+    cross_affinity_slack: Option<u64>,
     /// The decode runs elsewhere: a request completes at its first token.
     external_decode: Option<ExternalDecode>,
     /// Back-pass batching; `None` runs every step's rows through every layer.
@@ -228,6 +231,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
             drafting_slots,
             reads,
             session_partitions: None,
+            cross_affinity_slack: None,
             external_decode: None,
             back: None,
         }
@@ -354,6 +358,17 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
         self
     }
 
+    /// A cross-stream head (a session's first request sharing a prefix with
+    /// another session's context, `SessionInput::Session::prefix_source`)
+    /// goes to the rank holding its source unless that rank's prefill backlog
+    /// exceeds the least-backlogged rank's by more than the shared prefix
+    /// plus `slack_tokens`; it then goes there and recomputes the prefix
+    /// (each rank's tiers are its own). Not vLLM.
+    pub(crate) fn with_soft_cross_affinity(mut self, slack_tokens: u64) -> Self {
+        self.cross_affinity_slack = Some(slack_tokens);
+        self
+    }
+
     /// Start a host-tier read only within `read_wait` of its tier's channel.
     /// Not vLLM.
     pub(crate) fn with_read_wait(mut self, read_wait: ReadWait) -> Self {
@@ -453,15 +468,63 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D> {
         partition
     }
 
-    fn place<K: ChunkedPrefillKv>(&mut self, kv_store: &K, session_input: SessionInput) -> usize {
+    /// The partition retaining the session's (or a cross-stream prefix's
+    /// source's) context, else a sticky session's last partition, else a
+    /// cross-stream head's source session's, whose host-tier copy lives there.
+    fn affine_partition<K: ChunkedPrefillKv>(
+        &self,
+        kv_store: &K,
+        session_input: SessionInput,
+    ) -> Option<usize> {
         if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
-            return usize::from(partition);
+            return Some(usize::from(partition));
         }
-        if let Some(&partition) = session_input
-            .session_id()
-            .and_then(|session_id| self.session_partitions.as_ref()?.get(&session_id))
+        let sessions = self.session_partitions.as_ref()?;
+        [session_input.session_id(), session_input.prefix_source()]
+            .into_iter()
+            .flatten()
+            .find_map(|session_id| sessions.get(&session_id).copied())
+    }
+
+    /// `affine`, or under soft cross affinity, for a cross-stream head whose
+    /// affinity comes from its source alone, the least-backlogged rank when
+    /// `affine`'s backlog exceeds it by more than the shared prefix plus the
+    /// slack (ties to the lower rank).
+    fn soften_cross_affinity<K: ChunkedPrefillKv>(
+        &self,
+        kv_store: &K,
+        session_input: SessionInput,
+        affine: usize,
+    ) -> usize {
+        let Some(slack) = self.cross_affinity_slack else {
+            return affine;
+        };
+        if session_input.prefix_source().is_none()
+            || self
+                .affine_partition(kv_store, session_input.without_prefix_source())
+                .is_some()
         {
-            return partition;
+            return affine;
+        }
+        let backlogs: Vec<u64> = (0..self.partition_policies.len())
+            .map(|partition| self.partition_backlog_tokens(kv_store, partition))
+            .collect();
+        let (least, &min) = backlogs
+            .iter()
+            .enumerate()
+            .min_by_key(|&(partition, backlog)| (*backlog, partition))
+            .expect("at least one partition");
+        let shared = u64::from(session_input.declared_prefix_tokens());
+        if backlogs[affine] > min + shared + slack {
+            least
+        } else {
+            affine
+        }
+    }
+
+    fn place<K: ChunkedPrefillKv>(&mut self, kv_store: &K, session_input: SessionInput) -> usize {
+        if let Some(partition) = self.affine_partition(kv_store, session_input) {
+            return self.soften_cross_affinity(kv_store, session_input, partition);
         }
         if !self.balance.needs_load() {
             return self.balance.choose(self.partition_policies.len());

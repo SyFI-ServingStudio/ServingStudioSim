@@ -120,6 +120,9 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     if !config.prefix_tiers.is_empty() || config.external_decode {
         admission = admission.with_sticky_sessions();
     }
+    if let Some(slack) = config.cross_prefix_affinity_slack {
+        admission = admission.with_soft_cross_affinity(slack);
+    }
     if let Some(read_wait) = config.prefix_tier_read_wait {
         admission = admission.with_read_wait(read_wait);
     }
