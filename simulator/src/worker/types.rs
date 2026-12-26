@@ -705,10 +705,12 @@ pub struct WorkerConfig {
     pub pd_handoff: Option<crate::worker::config::PdRelease>,
     /// PD write-back (`writeback_target: sticky-prefill`): a PD decode sends
     /// each finished session round's whole context back to the prefill head
-    /// that prefilled it, which takes it in as the session's retained prefix.
-    /// Read by the PD speculative decode recipe and, with `pd_handoff`, the
-    /// pipeline recipe.
+    /// that prefilled it, which takes it into its DRAM tier. Read by the PD
+    /// speculative decode recipe and, with `pd_handoff`, the pipeline recipe.
     pub pd_writeback: bool,
+    /// What a PD prefill head's write-backs send (`writeback_payload`). Only
+    /// the pipeline recipe reads it.
+    pub pd_writeback_payload: crate::worker::config::WritebackPayload,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -800,6 +802,7 @@ impl Default for WorkerConfig {
             external_decode: false,
             pd_handoff: None,
             pd_writeback: false,
+            pd_writeback_payload: Default::default(),
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,

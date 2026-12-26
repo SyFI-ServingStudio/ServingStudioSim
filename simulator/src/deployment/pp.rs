@@ -74,13 +74,15 @@ impl Deployment for PpDeployment {
             );
         }
         if let IterWorkerSel::PipelineChunkedPrefill {
-            writeback_target: Some(_),
+            writeback_target,
+            writeback_payload,
             ..
         } = &g.worker
         {
-            bail!(
-                "pp: writeback_target applies to a pd deployment's pipeline prefill pool; a pp \
-                 pipeline decodes its own requests"
+            ensure!(
+                writeback_target.is_none() && writeback_payload.is_none(),
+                "pp: writeback_target and writeback_payload apply to a pd deployment's \
+                 pipeline prefill pool; a pp pipeline decodes its own requests"
             );
         }
         let worker_config = worker_config(&cfg.io, &g.worker, g.arch.max_model_len().ok())?;

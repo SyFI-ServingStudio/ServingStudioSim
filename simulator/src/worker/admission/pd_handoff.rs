@@ -34,12 +34,24 @@
 //! DRAM write itself is not priced, as an HBM eviction's write into DRAM is
 //! not. `pd_release: retain` still keeps the prompt at the pull: a next round
 //! arriving before the write-back lands hits the prompt.
+//!
+//! With `writeback_payload: delta` a write-back sends only what this head
+//! lacks: each stage's growth past the session's longest copy resident here
+//! when it starts (`HandoffKv::session_resident_tokens`: the prompt
+//! `pd_release: retain` kept, or a tier's entry), plus the per-request state
+//! ([`StageHandoffBytes::delta_bytes_at`]); with nothing resident, the whole
+//! context. That is what an append-only cache (per-token KV) needs; a cache
+//! whose state is not append-only (a recurrent state) still sends its state,
+//! its per-request part. Only the bytes on the wire change: the landing still
+//! makes the whole round the DRAM tier's entry, as if the head stitched its
+//! resident prefix to the delta, a host-side copy left unpriced as tier
+//! writes are.
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use crate::common::{RequestId, Time, WorkerId};
-use crate::worker::config::PdRelease;
+use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{HandBack, HandoffKv, StageHandoffBytes};
 use crate::worker::shared::advance_scope::PartitionId;
@@ -77,6 +89,7 @@ pub(crate) struct PdHandoff {
 /// The write-back side of [`PdHandoff`].
 struct PdWriteback {
     cluster: SharedGpuCluster,
+    payload: WritebackPayload,
     /// Each handed-off session request's round, until its write-back starts.
     rounds: HashMap<RequestId, HandBack>,
     /// Each session's latest handed-off request: only its write-back is the
@@ -109,10 +122,15 @@ impl PdHandoff {
     }
 
     /// Take each finished session round's context back from the decode,
-    /// scattered over `cluster` to the stages.
-    pub(crate) fn with_writeback(mut self, cluster: SharedGpuCluster) -> Self {
+    /// scattered over `cluster` to the stages, sending `payload`.
+    pub(crate) fn with_writeback(
+        mut self,
+        cluster: SharedGpuCluster,
+        payload: WritebackPayload,
+    ) -> Self {
         self.writeback = Some(PdWriteback {
             cluster,
+            payload,
             rounds: HashMap::new(),
             latest: HashMap::new(),
             arrived: VecDeque::new(),
@@ -203,7 +221,17 @@ impl PdHandoff {
                 });
                 continue;
             };
-            let stage_bytes = self.stage_bytes.bytes_at(front.kv_tokens);
+            let stage_bytes = match writeback.payload {
+                WritebackPayload::Full => self.stage_bytes.bytes_at(front.kv_tokens),
+                WritebackPayload::Delta => {
+                    let resident = kv_store.session_resident_tokens(
+                        partition,
+                        round.session_id(),
+                        front.kv_tokens,
+                    );
+                    self.stage_bytes.delta_bytes_at(front.kv_tokens, resident)
+                }
+            };
             assert_eq!(
                 stage_bytes.len(),
                 front.stage_groups.len(),

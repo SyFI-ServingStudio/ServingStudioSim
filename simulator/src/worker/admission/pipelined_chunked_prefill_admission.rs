@@ -74,7 +74,7 @@ use std::collections::{HashSet, VecDeque};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 
 use crate::common::{PdStage, RequestId, Time};
-use crate::worker::config::PdRelease;
+use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{
     BalancedRetention, ChunkedPrefillKv, HandoffKv, StageHandoffBytes, TieredPrefixKv,
@@ -365,13 +365,17 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
 
     /// Take each finished session round's context back from the PD decode
     /// (`writeback_target: sticky-prefill`), scattered over `cluster` to the
-    /// stages (`pd_handoff.rs`).
-    pub(crate) fn with_pd_writeback(mut self, cluster: SharedGpuCluster) -> Self {
+    /// stages, sending `payload` (`pd_handoff.rs`).
+    pub(crate) fn with_pd_writeback(
+        mut self,
+        cluster: SharedGpuCluster,
+        payload: WritebackPayload,
+    ) -> Self {
         let pd_handoff = self
             .pd_handoff
             .take()
             .expect("a write-back returns a context this head handed off");
-        self.pd_handoff = Some(pd_handoff.with_writeback(cluster));
+        self.pd_handoff = Some(pd_handoff.with_writeback(cluster, payload));
         self
     }
 

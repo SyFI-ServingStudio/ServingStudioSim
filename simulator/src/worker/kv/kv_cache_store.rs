@@ -285,6 +285,10 @@ impl HandoffKv for KvCacheStore {
         KvCacheStore::start_writeback(self, partition, request, round, tokens, ready);
     }
 
+    fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
+        KvCacheStore::session_resident_tokens(self, partition, session_id, limit)
+    }
+
     fn next_writeback_landing(&self) -> Option<Time> {
         self.writebacks.next_landing()
     }

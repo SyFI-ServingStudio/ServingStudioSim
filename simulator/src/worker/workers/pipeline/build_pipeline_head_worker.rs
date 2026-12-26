@@ -155,7 +155,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         );
         admission = admission.with_pd_handoff(release, stage_bytes);
         if config.pd_writeback {
-            admission = admission.with_pd_writeback(cluster.clone());
+            admission = admission.with_pd_writeback(cluster.clone(), config.pd_writeback_payload);
         }
     } else {
         assert!(

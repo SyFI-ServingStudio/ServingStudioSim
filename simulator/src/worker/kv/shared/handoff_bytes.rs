@@ -62,6 +62,32 @@ impl StageHandoffBytes {
             })
             .collect()
     }
+
+    /// The bytes each stage sends for a context of `context_tokens` of which
+    /// the receiver already holds the first `resident_tokens`: each part's
+    /// growth past the resident tokens, plus its per-request bytes (a part's
+    /// bytes at zero context). With nothing resident, [`Self::bytes_at`].
+    /// Exact for per-token parts; a sliding-window part sends what its window
+    /// grew by, not the window's turnover.
+    pub fn delta_bytes_at(&self, context_tokens: u64, resident_tokens: u64) -> Rc<[u64]> {
+        let resident = resident_tokens.min(context_tokens);
+        if resident == 0 {
+            return self.bytes_at(context_tokens);
+        }
+        self.stages
+            .iter()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .map(|part| {
+                        part.one_copy_bytes_at(context_tokens)
+                            .saturating_sub(part.one_copy_bytes_at(resident))
+                            + part.one_copy_bytes_at(0)
+                    })
+                    .sum()
+            })
+            .collect()
+    }
 }
 
 /// How a prefill pipeline's handed-off state compares with the decode rank
@@ -168,7 +194,12 @@ mod tests {
     fn stage(mla: u64, kda: u64) -> KvCacheLayout {
         KvCacheLayout::new()
             .with_part(KvCachePart::per_token("mla", mla, KvPrecision::FP8_E4M3))
-            .with_part(KvCachePart::compressed("indexer", 4, mla / 4, KvPrecision::FP8_E4M3))
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                mla / 4,
+                KvPrecision::FP8_E4M3,
+            ))
             .with_part(KvCachePart::per_request("kda", kda, KvPrecision::FP8_E4M3))
     }
 
@@ -196,10 +227,30 @@ mod tests {
     }
 
     #[test]
+    fn a_delta_sends_the_growth_past_the_resident_tokens_and_the_state() {
+        let stages = [stage(1_024, 300), stage(512, 200)];
+        let bytes = StageHandoffBytes::of_stages(&stages);
+        // Nothing resident: the whole context.
+        assert_eq!(bytes.delta_bytes_at(100, 0), bytes.bytes_at(100));
+        // 60 of 100 tokens resident: 40 tokens, 25 - 15 indexer rows, one state.
+        assert_eq!(
+            &*bytes.delta_bytes_at(100, 60),
+            &[40 * 1_024 + 10 * 256 + 300, 40 * 512 + 10 * 128 + 200][..]
+        );
+        // All resident (or more): the state alone.
+        assert_eq!(&*bytes.delta_bytes_at(100, 100), &[300, 200][..]);
+        assert_eq!(&*bytes.delta_bytes_at(100, 150), &[300, 200][..]);
+    }
+
+    #[test]
     fn a_decode_layout_must_cache_the_same_per_token_bytes() {
         let stages = [stage(1_024, 300), stage(512, 200)];
         // The decode keeps eight state copies and a drafter's state.
-        let decode = stage(1_536, 4_000).with_part(KvCachePart::per_request("draft", 64, KvPrecision::FP8_E4M3));
+        let decode = stage(1_536, 4_000).with_part(KvCachePart::per_request(
+            "draft",
+            64,
+            KvPrecision::FP8_E4M3,
+        ));
         let check = check_handoff_layouts(&stages, &decode).unwrap();
         assert_eq!(check.sent_state_bytes, 500);
         assert_eq!(check.received_state_bytes, 4_064);
@@ -207,11 +258,17 @@ mod tests {
         assert_eq!(check.per_token_bytes, 1_536 + 384 / 4);
 
         assert!(check_handoff_layouts(&stages, &stage(1_024, 500)).is_err());
-        let per_token_draft = stage(1_536, 500).with_part(KvCachePart::per_token("draft", 8, KvPrecision::FP8_E4M3));
+        let per_token_draft =
+            stage(1_536, 500).with_part(KvCachePart::per_token("draft", 8, KvPrecision::FP8_E4M3));
         assert!(check_handoff_layouts(&stages, &per_token_draft).is_err());
         let no_state = KvCacheLayout::new()
             .with_part(KvCachePart::per_token("mla", 1_536, KvPrecision::FP8_E4M3))
-            .with_part(KvCachePart::compressed("indexer", 4, 384, KvPrecision::FP8_E4M3));
+            .with_part(KvCachePart::compressed(
+                "indexer",
+                4,
+                384,
+                KvPrecision::FP8_E4M3,
+            ));
         assert!(check_handoff_layouts(&stages, &no_state).is_err());
     }
 }

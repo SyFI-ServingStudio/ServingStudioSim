@@ -304,6 +304,7 @@ fn build_pipeline_prefill(
     let IterWorkerSel::PipelineChunkedPrefill {
         pd_release,
         writeback_target,
+        writeback_payload,
         ..
     } = &pg.worker
     else {
@@ -319,6 +320,11 @@ fn build_pipeline_prefill(
     );
     prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
     prefill_wc.pd_writeback = writeback;
+    prefill_wc.pd_writeback_payload = writeback_payload.unwrap_or_default();
+    ensure!(
+        writeback || writeback_payload.is_none(),
+        "pd: writeback_payload shapes a write-back; set writeback_target: sticky-prefill"
+    );
     if writeback {
         ensure!(
             prefill_wc

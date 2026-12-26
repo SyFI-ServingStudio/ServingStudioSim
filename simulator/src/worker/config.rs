@@ -165,6 +165,24 @@ pub enum WritebackTarget {
 
 const WRITEBACK_TARGET_CHOICES: [&str; 2] = ["none", "sticky-prefill"];
 
+/// What a `writeback_target: sticky-prefill` write-back sends back to the
+/// prefill pipeline that prefilled the round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritebackPayload {
+    /// The round's whole context: every token's KV and the per-request state.
+    #[default]
+    Full,
+    /// Only what the pipeline does not hold: the tokens past the session's
+    /// longest copy still resident on the head (HBM's retained prefix or a
+    /// host tier's entry), plus the per-request state, as an append-only
+    /// cache (per-token KV) needs. With no copy resident, the whole context.
+    /// Where it lands is unchanged.
+    Delta,
+}
+
+const WRITEBACK_PAYLOAD_CHOICES: [&str; 2] = ["full", "delta"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -1460,6 +1478,13 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
         writeback_target: Option<WritebackTarget>,
+        /// With `writeback_target: sticky-prefill`, what the write-back
+        /// sends: `full` (default) the whole context, `delta` only the tokens
+        /// this pipeline does not still hold (see [`WritebackPayload`]). Only
+        /// a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_PAYLOAD_CHOICES)]
+        writeback_payload: Option<WritebackPayload>,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]

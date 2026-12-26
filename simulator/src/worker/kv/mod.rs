@@ -481,6 +481,10 @@ pub trait HandoffKv: IterWorkerKv {
         tokens: u64,
         ready: Time,
     );
+    /// Context tokens of `session_id`'s longest copy resident on
+    /// `partition` (HBM's retained prefix or a host tier's entry), at most
+    /// `limit`: what a delta write-back need not send.
+    fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64;
     /// When the next write-back lands.
     fn next_writeback_landing(&self) -> Option<Time>;
     /// The write-backs landed by `now`, in landing order, with their landing
