@@ -145,6 +145,15 @@ def _build_argparse():
         "(VIBESIM_MEM_GATE=off disables; launcher/README.md 'Memory gate').",
     )
     parser.add_argument(
+        "--order",
+        choices=("longest-first", "given"),
+        default="longest-first",
+        help="Launch order of a sweep's runs: longest-first by estimated cost "
+        "(duration_ms x max_concurrency; default), so the biggest runs do not "
+        "start last and form the batch's tail, or as expanded (given). "
+        "Outputs and the sweep manifest are the same either way.",
+    )
+    parser.add_argument(
         "--rebuild-trace-cache",
         action="store_true",
         help="Rewrite each trace's parsed-trace cache before the runs, even when "
@@ -792,6 +801,7 @@ def run_simulation(argv: list[str]) -> int:
         analyze=not args.no_analyze,
         analyze_subjects=analyze_subjects,
         plot=not args.no_plot,
+        order=args.order,
     )
 
 

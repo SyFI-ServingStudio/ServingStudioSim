@@ -234,6 +234,13 @@ gate. It runs wherever the sweep runs, so a `--remote` sweep is gated by the
 remote host's memory. A held sweep prints `[memory] holding runs: ...` at most
 once a minute.
 
+**Launch order** (`--order`). A sweep launches its pending runs
+`longest-first` (default): sorted by `duration_ms x max_concurrency`, largest
+first, ties in expansion order, so the biggest runs do not start last and form
+the batch's tail (replaying a 593-run batch's measured walls, makespan at
+`--parallelism 240` 2636 -> 2425 s). `--order given` keeps expansion order.
+Outputs and the sweep manifest do not depend on the order.
+
 Cross-launcher leases use `fcntl.flock`; lock-file presence is never treated as
 ownership, so kernel cleanup after a crash is authoritative. Per-holder JSON is
 diagnostic only. Cache prebuild re-runs the read-only missing-row probe *after*
