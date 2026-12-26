@@ -318,6 +318,12 @@ send comm group.
 
 A request enters the decode partition only after its prompt KV lands. Pull
 completion acks the exact prefill worker that still holds the source capacity.
+The prefill's first token reaches the client only at this takeover, through
+the decode (vLLM's disaggregated proxy discards the prefill's output; SGLang's
+decode streams the token the prefill handed over), so its time moves there
+(`record_decode_takeover`): TTFT includes the prefill-to-decode gap, TPOT does
+not, and the prefill end stays in the stage log as the start of
+`pending:kv_pull`. Any other PD decode worker calls it at its own takeover.
 
 ### 3. Layer-slot attention: `workers/afd_attention/`
 

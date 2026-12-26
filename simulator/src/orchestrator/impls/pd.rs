@@ -195,7 +195,7 @@ pub const PD_DECODE_POOL: PoolId = PoolId(1);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{RequestId, RequestStore};
+    use crate::common::{PdStage, RequestId, RequestRecord, RequestStore};
     use crate::orchestrator::DpPlacementPolicy;
     use crate::test_helpers::{text_request, FakeModel};
     use crate::worker::{
@@ -206,10 +206,15 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    fn build_flow() -> (
-        PdFlow<FakeModel, PdPrefillWorker<FakeModel>, FakeModel, PdDecodeWorker<FakeModel>>,
-        SharedRequests,
-    ) {
+    type TestFlow =
+        PdFlow<FakeModel, PdPrefillWorker<FakeModel>, FakeModel, PdDecodeWorker<FakeModel>>;
+
+    fn build_flow() -> (TestFlow, SharedRequests) {
+        build_flow_on(CostSource::analytic(100.0))
+    }
+
+    /// [`build_flow`] with the KV pulls priced by `network`.
+    fn build_flow_on(network: CostSource) -> (TestFlow, SharedRequests) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let prefill_factory = UnifiedWorkerFactory::new(
             Arc::new(FakeModel::for_ms(1.0)),
@@ -246,7 +251,7 @@ mod tests {
             &prefill_factory,
             &decode_cfg,
             &decode_factory,
-            CostSource::analytic(100.0),
+            network,
         );
         (flow, store)
     }
@@ -270,6 +275,37 @@ mod tests {
             r.progress.output_tokens_emitted, 3,
             "1 prefill token + 2 decode tokens"
         );
+    }
+
+    /// When `record` entered `stage`.
+    fn entered(record: &RequestRecord, stage: PdStage) -> Time {
+        record
+            .lifecycle
+            .stage_log
+            .iter()
+            .find(|event| event.code == stage as u16)
+            .map(|event| event.time)
+            .expect("stage logged")
+    }
+
+    #[test]
+    fn the_client_sees_the_first_token_when_the_decode_takes_over() {
+        // A slow link (1 kB/ms), so the pull outlasts the prefill's tick.
+        let (mut flow, store) = build_flow_on(CostSource::analytic(1e-3));
+        flow.on_arrival(text_request(RequestId(0), 16, 3, Time::ZERO));
+        for step in 0..5_000u64 {
+            flow.tick(Time::from_ms(step as f64));
+        }
+        let s = store.borrow();
+        let r = &s[RequestId(0)];
+        assert!(r.lifecycle.completed);
+        let prefill_end = entered(r, PdStage::PrefillDoneAwaitPull);
+        let takeover = entered(r, PdStage::Decode);
+        assert!(prefill_end < takeover, "the pull takes time");
+        // TTFT spans the hand-off; the decode span starts at the takeover.
+        assert_eq!(r.telemetry.first_output_time, Some(takeover));
+        assert!(r.telemetry.last_output_time.unwrap() > takeover);
+        assert_eq!(r.progress.output_tokens_emitted, 3);
     }
 
     #[test]
