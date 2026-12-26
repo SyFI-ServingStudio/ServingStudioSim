@@ -103,8 +103,9 @@ pub(crate) struct PdHandoff {
 struct PdWriteback {
     cluster: SharedGpuCluster,
     payload: WritebackPayload,
-    /// Each handed-off session request's round, until its write-back starts.
-    rounds: HashMap<RequestId, HandBack>,
+    /// Each handed-off session request's round and the partition holding it,
+    /// until its write-back starts: the write-back lands there.
+    rounds: HashMap<RequestId, (PartitionId, HandBack)>,
     /// Each session's latest handed-off request: only its write-back is the
     /// session's current context.
     latest: HashMap<u32, RequestId>,
@@ -193,7 +194,7 @@ impl PdHandoff {
     ) {
         if let Some(writeback) = &mut self.writeback {
             if let Some(round) = kv_store.writeback_round(request) {
-                writeback.rounds.insert(request, round);
+                writeback.rounds.insert(request, (partition, round));
                 writeback.latest.insert(round.session_id(), request);
             }
         }
@@ -228,11 +229,11 @@ impl PdHandoff {
     }
 
     /// Put back the write-backs landed by `now`, pushing each to `done`,
-    /// then start the ones that arrived, each at its arrival.
+    /// then start the ones that arrived, each at its arrival, on the
+    /// partition that held its round.
     pub(crate) fn advance_writebacks<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
-        partition: PartitionId,
         now: Time,
         done: &mut Vec<LandedWriteback>,
     ) {
@@ -257,7 +258,7 @@ impl PdHandoff {
         }
         while let Some(front) = writeback.arrived.pop_front() {
             // Not a session round handed off here: nothing to take back.
-            let Some(round) = writeback.rounds.remove(&front.req) else {
+            let Some((partition, round)) = writeback.rounds.remove(&front.req) else {
                 done.push(LandedWriteback {
                     request: front.req,
                     decode_worker: front.decode_worker,

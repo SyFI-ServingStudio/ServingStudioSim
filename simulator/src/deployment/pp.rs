@@ -1,7 +1,8 @@
 //! `pp` deployment — pipeline parallelism. One `stage` pool; each replica is one
-//! pipeline whose workers are its stages, one GPU each. Stage 0 admits requests
-//! and owns the pipeline's KV; later stages pull activations over NVLink and
-//! compute their layers.
+//! pipeline whose workers are its stages, each on the stage model's
+//! `gpus_per_replica` GPUs. Stage 0 admits requests and owns the pipeline's KV,
+//! one partition per attention-DP rank of the stage (`num_attn_dp_groups`);
+//! later stages pull activations over NVLink and compute their layers.
 //!
 //! Wired pairs: `glm52_vllm_nvfp4_pp_dsa_moe`, the hybrid
 //! `glm53_flash_vllm_fp8_pp_kda_dsa_moe` and `deepseek_v41_vllm_pp`, each with
@@ -438,6 +439,7 @@ pub(super) fn worker_config(
         back_cap,
         extra_in_flight_microbatches,
         back_dispatch,
+        dp_placement,
         ..
     } = worker
     else {
@@ -474,6 +476,7 @@ pub(super) fn worker_config(
         prefill_chunk_alignment: *prefill_chunk_alignment,
         external_decode: *external_decode,
         max_model_len,
+        dp_placement: *dp_placement,
         ..WorkerConfig::default()
     };
     worker.kv_accounting().apply("pp", &mut config)?;

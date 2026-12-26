@@ -58,6 +58,7 @@ use crate::worker::types::IterBatchPlan;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget, PrefillSplit};
+use super::placement::affine_partition;
 use super::policy::{ForceSchedule, Queued};
 use super::prefill_rank::{PrefillRank, Rank};
 use super::read_wait::ReadWait;
@@ -526,14 +527,7 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
         kv_store: &K,
         session_input: SessionInput,
     ) -> Option<usize> {
-        if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
-            return Some(usize::from(partition));
-        }
-        let sessions = self.session_partitions.as_ref()?;
-        [session_input.session_id(), session_input.prefix_source()]
-            .into_iter()
-            .flatten()
-            .find_map(|session_id| sessions.get(&session_id).copied())
+        affine_partition(kv_store, self.session_partitions.as_ref(), session_input)
     }
 
     /// `affine`, or under soft cross affinity, for a cross-stream head whose

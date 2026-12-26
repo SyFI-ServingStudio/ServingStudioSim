@@ -377,7 +377,10 @@ worker as the request's recorded location.
 
 ### 5. Pipeline stages: `workers/pipeline/`
 
-A pipeline-parallel replica is one head and `depth - 1` followers, one GPU each.
+A pipeline-parallel replica is one head and `depth - 1` followers, each on its
+stage model's `gpus_per_replica` GPUs. A stage with several attention-DP ranks
+(`num_attn_dp_groups`) gets one KV partition, queue and microbatch budget per
+rank in the head, each spread over the rank's `num_attn_shards` GPUs.
 `PipelineHeadWorker` owns admission and KV for the whole pipeline and stage 0's
 compute. It forms a microbatch whenever stage 0 is idle and fewer than `depth`
 microbatches are in flight, and starts it at the exact time that became true

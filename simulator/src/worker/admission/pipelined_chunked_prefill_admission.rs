@@ -52,14 +52,24 @@
 //! completion. A hybrid recurrent model with prefix caching ends every non-final
 //! chunk on a state-checkpoint boundary (vLLM's `_mamba_block_aligned_split`,
 //! which does not change under PP), via the same rule as unified chunked
-//! prefill. One attention partition only.
+//! prefill.
+//!
+//! A stage that spans several attention-DP ranks keeps one KV partition per
+//! rank, as the whole-iteration chunked prefill does for DP attention: a
+//! request is placed on one rank when it arrives (a retained prefix or a sticky
+//! session first, then the `LoadBalance` policy) and its KV stays there. Each
+//! rank has its own queue, started prompts and decodes, and its own
+//! `max_batch_tokens` budget and microbatch-budget rule in every microbatch, so
+//! a microbatch carries one group per rank and the stage's ranks run them side
+//! by side. Balanced retention and back-pass batching are one-partition only.
 //!
 //! As the prefill side of a PD deployment (`with_pd_handoff`) a request runs
-//! to its first token and is handed off: the pipeline holds its context until
-//! the decode side's pull lands, then retains or drops it (`pd_handoff.rs`).
-//! Its stages are logged in the PD vocabulary. With a write-back
-//! (`with_pd_writeback`) the decode returns each finished session round's
-//! whole context, which lands here as the session's retained prefix.
+//! to its first token and is handed off: the pipeline holds its context on the
+//! request's partition until the decode side's pull lands, then retains or
+//! drops it (`pd_handoff.rs`). Its stages are logged in the PD vocabulary.
+//! With a write-back (`with_pd_writeback`) the decode returns each finished
+//! session round's whole context, which lands on the partition that held it
+//! as the session's retained prefix.
 //!
 //! Under balanced retention (`with_balanced_retention`, not vLLM) a retained
 //! context lies once over the stages, and a hit first pulls each stage's
@@ -69,11 +79,11 @@
 //! Pulls run one after another on the pipeline's copy queue and overlap the
 //! stages' compute; a landed request joins the started prompts.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
 
-use crate::common::{PdStage, RequestId, Time};
+use crate::common::{PdStage, RequestId, SessionInput, Time};
 use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{
@@ -88,21 +98,27 @@ use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
 use super::pd_handoff::{EarlyHandoffNote, LandedWriteback, PdHandoff, PrefillHandoff};
+use super::placement::{affine_partition, PartitionLoad};
 use super::policy::{ForceSchedule, Queued};
-use super::read_wait::ReadWait;
 use super::prefill_rank::{PrefillRank, Rank};
+use super::read_wait::ReadWait;
 use super::request_ingress::{HandoffIngress, LifecycleStages, LocalIngress, RequestIngress};
 use super::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
 use super::{
-    AdmissionCandidate, Deadline, EnqueueSequence, MicrobatchAdmission, PendingOrderPolicy,
+    AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, MicrobatchAdmission,
+    PendingOrderPolicy,
 };
 
-/// The only attention partition of a pipeline head.
+/// The partition of a one-partition head (balanced retention, back batching).
 const PARTITION: u16 = 0;
 
 pub struct PipelinedChunkedPrefillAdmission<P: PendingOrderPolicy> {
-    policy: Deadline<P>,
-    policy_context: P::Context,
+    /// Per attention partition (rank): its queue of fresh requests.
+    partition_policies: Vec<(Deadline<P>, P::Context)>,
+    /// Where a new request goes when no retained prefix or session pins it.
+    balance: LoadBalance,
+    /// The partition each session last ran on, when sessions are sticky.
+    session_partitions: Option<HashMap<u32, usize>>,
     enqueue_sequence: EnqueueSequence,
     max_batch_tokens: u32,
     /// How much prefill each microbatch takes.
@@ -116,18 +132,20 @@ pub struct PipelinedChunkedPrefillAdmission<P: PendingOrderPolicy> {
     /// Where chunks may end, when the engine can only checkpoint recurrent
     /// state on block boundaries.
     chunk_end_alignment: Option<ChunkEndAlignment>,
-    /// Prompts that have started and still have prefill tokens to schedule, in
-    /// start order.
-    started_prefills: Vec<AdmissionCandidate>,
+    /// Per partition: prompts that have started and still have prefill tokens
+    /// to schedule, in start order.
+    started_prefills: Vec<Vec<AdmissionCandidate>>,
     /// Running requests whose decode step is in a microbatch still in flight.
     in_flight_decodes: HashSet<RequestId>,
-    /// The decodes the microbatch being formed carries, until it is committed.
-    scheduled_decodes: Vec<RequestId>,
+    /// Per partition: the decodes the microbatch being formed carries, until
+    /// it is committed.
+    scheduled_decodes: Vec<Vec<RequestId>>,
     /// Pipeline depth when decodes are balanced across microbatches; `None`
     /// schedules every ready decode (vLLM).
     balanced_depth: Option<u16>,
-    /// Prefill tokens of the committed microbatches that have not exited.
-    in_flight_prefill_tokens: u64,
+    /// Per partition: prefill tokens of the committed microbatches that have
+    /// not exited.
+    in_flight_prefill_tokens: Vec<u64>,
     /// Fresh requests out of their queue for a host-tier read.
     reads: FreshReads,
     /// The decode runs elsewhere: a request completes at its first token.
@@ -233,6 +251,7 @@ struct PipelineBack {
 /// One request's chunk in one microbatch, snapshotted when it was committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefillChunk {
+    partition: u16,
     request: RequestId,
     chunk_tokens: u32,
     /// This chunk carried the prompt's last prefill tokens.
@@ -243,7 +262,8 @@ pub struct PrefillChunk {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MicrobatchTicket {
     chunks: Vec<PrefillChunk>,
-    decodes: Vec<RequestId>,
+    /// Per partition: the decode steps.
+    decodes: Vec<Vec<RequestId>>,
     /// Back batching: the entries this microbatch's chunks leave, stashed
     /// when it exits.
     back_entries: Vec<BackEntry>,
@@ -260,17 +280,33 @@ impl MicrobatchTicket {
             .map(|chunk| u64::from(chunk.chunk_tokens))
             .sum()
     }
+
+    fn has_decodes(&self) -> bool {
+        self.decodes.iter().any(|decodes| !decodes.is_empty())
+    }
 }
 
 impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
-    pub(crate) fn new(policy: P, policy_context: P::Context, max_batch_tokens: u32) -> Self {
+    /// One queue per attention partition (`partition_policies`), each with its
+    /// own `max_batch_tokens` per microbatch; `balance` places new requests.
+    pub(crate) fn new(
+        partition_policies: Vec<(P, P::Context)>,
+        max_batch_tokens: u32,
+        balance: LoadBalance,
+    ) -> Self {
         assert!(
             max_batch_tokens > 0,
             "pipelined prefill cap must be positive"
         );
+        let partitions = partition_policies.len();
+        assert!(partitions > 0, "a pipeline head needs a partition");
         Self {
-            policy: Deadline::new(policy),
-            policy_context,
+            partition_policies: partition_policies
+                .into_iter()
+                .map(|(policy, context)| (Deadline::new(policy), context))
+                .collect(),
+            balance,
+            session_partitions: None,
             enqueue_sequence: EnqueueSequence::default(),
             max_batch_tokens,
             budget: MicrobatchBudget::default(),
@@ -278,12 +314,12 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
             tally: None,
             started_order: StartedOrder::default(),
             chunk_end_alignment: None,
-            started_prefills: Vec::new(),
+            started_prefills: vec![Vec::new(); partitions],
             in_flight_decodes: HashSet::new(),
-            scheduled_decodes: Vec::new(),
+            scheduled_decodes: vec![Vec::new(); partitions],
             balanced_depth: None,
-            in_flight_prefill_tokens: 0,
-            reads: FreshReads::new(1),
+            in_flight_prefill_tokens: vec![0; partitions],
+            reads: FreshReads::new(partitions),
             external_decode: None,
             pd_handoff: None,
             stages: LocalIngress::STAGES,
@@ -299,6 +335,11 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         balanced: BalancedRetention,
         worker: u16,
     ) -> Self {
+        assert_eq!(
+            self.partition_policies.len(),
+            1,
+            "balanced retention is one-partition only"
+        );
         self.copies = Some(PrefixCopies {
             balanced,
             free_at: Time::ZERO,
@@ -322,7 +363,7 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
             .is_some_and(|&(ready, _)| ready <= now)
         {
             let (_, candidate) = copies.copying.pop_front().unwrap();
-            self.started_prefills.push(candidate);
+            self.started_prefills[usize::from(PARTITION)].push(candidate);
         }
     }
 
@@ -422,12 +463,27 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
     /// other one, queued or started, in the cost classes `schedule` names.
     /// Not vLLM.
     pub(crate) fn with_force_schedule(mut self, schedule: ForceSchedule) -> Self {
-        self.policy = self.policy.with_force_schedule(schedule);
+        self.partition_policies = std::mem::take(&mut self.partition_policies)
+            .into_iter()
+            .map(|(policy, context)| (policy.with_force_schedule(schedule), context))
+            .collect();
+        self
+    }
+
+    /// Keep each session on the partition of its last request, as a router
+    /// that knows where the session's host-tier copy lives would.
+    pub(crate) fn with_sticky_sessions(mut self) -> Self {
+        self.session_partitions = Some(HashMap::new());
         self
     }
 
     /// Batch the back pass of a bounded-replay arch through `stash`.
     pub(crate) fn with_back_stash(mut self, stash: BackStash) -> Self {
+        assert_eq!(
+            self.partition_policies.len(),
+            1,
+            "pipeline back batching is one-partition only"
+        );
         self.back = Some(PipelineBack {
             stash,
             step: 0,
@@ -438,7 +494,10 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
 
     /// Order started and queued prompts by `rank`. Not vLLM.
     pub(crate) fn with_prefill_rank(mut self, rank: PrefillRank) -> Self {
-        self.policy = self.policy.with_rank(rank);
+        self.partition_policies = std::mem::take(&mut self.partition_policies)
+            .into_iter()
+            .map(|(policy, context)| (policy.with_rank(rank), context))
+            .collect();
         self.started_order = StartedOrder::Ranked;
         self
     }
@@ -457,11 +516,10 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
         self
     }
 
-    /// The prefill the pipeline holds: started prompts' unscheduled tokens,
-    /// queued prompts' tokens and the prefill tokens in flight.
-    fn prefill_round_tokens<K: ChunkedPrefillKv>(&self, kv_store: &K) -> u64 {
-        let started: u64 = self
-            .started_prefills
+    /// The prefill `partition` holds in the pipeline: its started prompts'
+    /// unscheduled tokens, queued prompts' tokens and prefill tokens in flight.
+    fn prefill_round_tokens<K: ChunkedPrefillKv>(&self, kv_store: &K, partition: usize) -> u64 {
+        let started: u64 = self.started_prefills[partition]
             .iter()
             .map(|candidate| {
                 u64::from(
@@ -471,6 +529,7 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
                 )
             })
             .sum();
+        // Balanced retention is one-partition only.
         let copying: u64 = self.copies.as_ref().map_or(0, |copies| {
             copies
                 .copying
@@ -484,7 +543,46 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
                 })
                 .sum()
         });
-        started + copying + self.policy.queued_prompt_tokens() + self.in_flight_prefill_tokens
+        started
+            + copying
+            + self.partition_policies[partition].0.queued_prompt_tokens()
+            + self.in_flight_prefill_tokens[partition]
+    }
+
+    /// The partition a new request goes to: its retained prefix's or sticky
+    /// session's ([`affine_partition`]), else the balance policy's.
+    fn choose_partition<K: ChunkedPrefillKv>(
+        &mut self,
+        kv_store: &K,
+        session_input: SessionInput,
+    ) -> usize {
+        let partition =
+            match affine_partition(kv_store, self.session_partitions.as_ref(), session_input) {
+                Some(partition) => partition,
+                None if !self.balance.needs_load() => {
+                    self.balance.choose(self.partition_policies.len())
+                }
+                None => {
+                    let loads: Vec<PartitionLoad> = self
+                        .partition_policies
+                        .iter()
+                        .enumerate()
+                        .map(|(partition, (policy, _))| PartitionLoad {
+                            waiting: u32::try_from(policy.len())
+                                .expect("pending queue exceeds u32"),
+                            running: kv_store.status_active(partition as u16),
+                            kv_usage: kv_store.kv_usage(partition as u16),
+                        })
+                        .collect();
+                    self.balance.choose_by_load(&loads)
+                }
+            };
+        if let (Some(sessions), Some(session_id)) =
+            (&mut self.session_partitions, session_input.session_id())
+        {
+            sessions.insert(session_id, partition);
+        }
+        partition
     }
 }
 
@@ -495,37 +593,43 @@ where
 {
     type Step = ();
 
-    fn is_overdue(&self, _partition: u16, arrival: Time, now: Time) -> bool {
-        self.policy.is_overdue(arrival, now)
+    fn is_overdue(&self, partition: u16, arrival: Time, now: Time) -> bool {
+        self.partition_policies[usize::from(partition)]
+            .0
+            .is_overdue(arrival, now)
     }
 
-    fn splits_by_class(&self, _partition: u16) -> bool {
-        self.policy.splits_by_class()
+    fn splits_by_class(&self, partition: u16) -> bool {
+        self.partition_policies[usize::from(partition)]
+            .0
+            .splits_by_class()
     }
 
     fn rank_of(
         &self,
-        _partition: u16,
+        partition: u16,
         request: RequestId,
         remaining: u32,
         now: Time,
     ) -> Option<Rank> {
-        self.policy.rank_of(request, remaining, now)
+        self.partition_policies[usize::from(partition)]
+            .0
+            .rank_of(request, remaining, now)
     }
 
-    fn pads(&self, _partition: u16) -> bool {
-        self.policy.pads()
+    fn pads(&self, partition: u16) -> bool {
+        self.partition_policies[usize::from(partition)].0.pads()
     }
 
-    fn started_prefills_mut(&mut self, _partition: u16) -> &mut Vec<AdmissionCandidate> {
-        &mut self.started_prefills
+    fn started_prefills_mut(&mut self, partition: u16) -> &mut Vec<AdmissionCandidate> {
+        &mut self.started_prefills[usize::from(partition)]
     }
 
     fn admit_fresh_prompts(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
-        _partition: u16,
+        partition: u16,
         _step: &mut (),
         budget: u32,
         now: Time,
@@ -534,16 +638,16 @@ where
         let mut finished = 0;
         let mut remaining_budget = budget;
         let mut passed_over = Vec::new();
-        let (policy, policy_context) = (&mut self.policy, &mut self.policy_context);
+        let (policy, policy_context) = &mut self.partition_policies[usize::from(partition)];
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
             self.reads
-                .start_staged_reads(PARTITION, policy, policy_context, kv_store, now);
+                .start_staged_reads(partition, policy, policy_context, kv_store, now);
         }
         // Set once an overdue-only pass goes on with the landed reads.
         let mut unblocking = false;
         while remaining_budget > 0 {
             let Some((source, candidate)) = self.reads.peek(
-                PARTITION,
+                partition,
                 policy,
                 policy_context,
                 kv_store,
@@ -553,7 +657,7 @@ where
                 break;
             };
             match self.reads.at_head(
-                PARTITION,
+                partition,
                 policy,
                 policy_context,
                 kv_store,
@@ -567,14 +671,14 @@ where
                 AtHead::Stop
                     if self
                         .reads
-                        .unblock_with_landed(PARTITION, gate.queues, &mut unblocking) =>
+                        .unblock_with_landed(partition, gate.queues, &mut unblocking) =>
                 {
                     continue
                 }
                 AtHead::Stop => break,
             }
             let resolved_prefill = kv_store.preview_prefill_context(
-                PARTITION,
+                partition,
                 candidate.fresh_prompt_tokens,
                 candidate.session_input,
             );
@@ -611,14 +715,14 @@ where
                 resolved_prefill.post_prefill_context_tokens(),
                 candidate.remaining_output_tokens,
             );
-            if !kv_store.fits(PARTITION, &footprint) {
+            if !kv_store.fits(partition, &footprint) {
                 break;
             }
             self.reads
-                .take(PARTITION, policy, policy_context, source, candidate);
+                .take(partition, policy, policy_context, source, candidate);
             kv_store.reserve_chunked_prefill_context(
                 candidate.request_id,
-                PARTITION,
+                partition,
                 resolved_prefill,
                 footprint,
                 now,
@@ -645,10 +749,10 @@ where
                 copies.tally.record(now, pull.bytes, ready - now);
                 continue;
             }
-            kv_store.schedule_prefill_chunk(candidate.request_id, PARTITION, chunk_tokens);
+            kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
             remaining_budget -= chunk_tokens;
             if chunk_tokens < resolved_prefill.remaining_prefill_tokens() {
-                self.started_prefills.push(candidate);
+                self.started_prefills[usize::from(partition)].push(candidate);
             } else {
                 finished += 1;
             }
@@ -663,7 +767,7 @@ where
     fn schedule_started_chunk(
         &mut self,
         kv_store: &mut K,
-        _partition: u16,
+        partition: u16,
         candidate: AdmissionCandidate,
         budget: u32,
     ) -> (u32, u32) {
@@ -674,7 +778,7 @@ where
             self.max_batch_tokens,
         );
         if chunk_tokens > 0 {
-            kv_store.schedule_prefill_chunk(candidate.request_id, PARTITION, chunk_tokens);
+            kv_store.schedule_prefill_chunk(candidate.request_id, partition, chunk_tokens);
         }
         (chunk_tokens, chunk_tokens)
     }
@@ -688,7 +792,7 @@ where
     type Ticket = MicrobatchTicket;
 
     fn accept_request(&mut self, kv_store: &mut K, request: RequestId, context: &WorkerContext) {
-        debug_assert_eq!(kv_store.num_partitions(), 1);
+        debug_assert_eq!(kv_store.num_partitions(), self.partition_policies.len());
         let (
             arrival_time,
             fresh_prompt_tokens,
@@ -721,17 +825,19 @@ where
                     .session_start_or(arrival_time),
             )
         };
+        // Placement is frozen when the request enters the head.
+        let partition = self.choose_partition(kv_store, session_input);
         let candidate = self.enqueue_sequence.freeze(
             request,
             fresh_prompt_tokens,
             target_output_tokens,
             session_input,
             conversation_start_time,
-            kv_store.reusable_prefix_tokens(PARTITION, fresh_prompt_tokens, session_input),
+            kv_store.reusable_prefix_tokens(partition as u16, fresh_prompt_tokens, session_input),
         );
-        debug_assert!(!self.policy.contains(request));
-        self.policy
-            .push_arrived(candidate, arrival_time, &mut self.policy_context);
+        let (policy, policy_context) = &mut self.partition_policies[partition];
+        debug_assert!(!policy.contains(request));
+        policy.push_arrived(candidate, arrival_time, policy_context);
     }
 
     fn form_microbatch(
@@ -742,79 +848,104 @@ where
         now: Time,
     ) -> bool {
         self.reads.land(kv_store, now);
+        let num_partitions = self.partition_policies.len();
         // A hit computes only its new tokens: its context is in HBM or a tier.
-        self.policy.promote(now, |candidate| {
-            kv_store.reusable_prefix_tokens(
-                PARTITION,
-                candidate.fresh_prompt_tokens,
-                candidate.session_input,
-            )
-        });
-        if let Some(horizon) = self.policy.at_risk_horizon() {
-            let at_risk = horizon > 0
-                && FreshReads::held_context_at_risk(PARTITION, &self.policy, kv_store, horizon);
-            self.policy.set_hits_first(at_risk);
+        for (partition, (policy, _)) in self.partition_policies.iter_mut().enumerate() {
+            let partition = partition as u16;
+            policy.promote(now, |candidate| {
+                kv_store.reusable_prefix_tokens(
+                    partition,
+                    candidate.fresh_prompt_tokens,
+                    candidate.session_input,
+                )
+            });
+            if let Some(horizon) = policy.at_risk_horizon() {
+                let at_risk = horizon > 0
+                    && FreshReads::held_context_at_risk(partition, policy, kv_store, horizon);
+                policy.set_hits_first(at_risk);
+            }
         }
         self.land_copies(now);
-        let mut remaining_budget = self.max_batch_tokens;
-        // Running decodes first, as vLLM schedules its running queue before
-        // waiting prompts. One whose previous step has not returned sits out.
-        let decode_cap = match self.balanced_depth {
-            None => usize::MAX,
-            Some(depth) => {
-                let mut resident_decodes = 0_usize;
-                kv_store.visit_decode_members(PARTITION, |_, _| resident_decodes += 1);
-                resident_decodes.div_ceil(usize::from(depth))
-            }
-        };
-        let (in_flight_decodes, scheduled_decodes) =
-            (&self.in_flight_decodes, &mut self.scheduled_decodes);
-        scheduled_decodes.clear();
-        kv_store.visit_decode_members(PARTITION, |request, _| {
-            if remaining_budget > 0
-                && scheduled_decodes.len() < decode_cap
-                && !in_flight_decodes.contains(&request)
-            {
-                scheduled_decodes.push(request);
-                remaining_budget -= 1;
-            }
-        });
-        batch_plan.reset_decode_participation(1, false);
-        batch_plan.select_partition_decodes(PARTITION, self.scheduled_decodes.clone());
-        if self.budget.varies() {
-            let round = if self.budget.reads_round() {
-                self.prefill_round_tokens(kv_store)
-            } else {
-                0
+        batch_plan.reset_decode_participation(num_partitions, false);
+        // Each rank's running decodes first, as vLLM schedules its running
+        // queue before waiting prompts, out of that rank's own budget. One
+        // whose previous step has not returned sits out.
+        let mut remaining_budgets = vec![self.max_batch_tokens; num_partitions];
+        for (partition, remaining_budget) in remaining_budgets.iter_mut().enumerate() {
+            let partition = partition as u16;
+            let decode_cap = match self.balanced_depth {
+                None => usize::MAX,
+                Some(depth) => {
+                    let mut resident_decodes = 0_usize;
+                    kv_store.visit_decode_members(partition, |_, _| resident_decodes += 1);
+                    resident_decodes.div_ceil(usize::from(depth))
+                }
             };
-            let rule = self.budget.rule_budget(
-                round,
-                self.depth,
-                self.policy.has_late(),
-                self.max_batch_tokens,
-            );
-            if let Some(tally) = self.tally.as_mut() {
-                tally.record(now, rule >= self.max_batch_tokens);
-            }
-            remaining_budget = remaining_budget.min(rule);
+            let in_flight_decodes = &self.in_flight_decodes;
+            let scheduled_decodes = &mut self.scheduled_decodes[usize::from(partition)];
+            scheduled_decodes.clear();
+            kv_store.visit_decode_members(partition, |request, _| {
+                if *remaining_budget > 0
+                    && scheduled_decodes.len() < decode_cap
+                    && !in_flight_decodes.contains(&request)
+                {
+                    scheduled_decodes.push(request);
+                    *remaining_budget -= 1;
+                }
+            });
+            batch_plan.select_partition_decodes(partition, scheduled_decodes.clone());
         }
-        self.fill_prefill(
-            self.started_order,
-            kv_store,
-            context,
-            PARTITION,
-            &mut (),
-            remaining_budget,
-            now,
-        );
-        let has_front = kv_store.has_prefill_admit(PARTITION) || !self.scheduled_decodes.is_empty();
+        if self.budget.varies() {
+            for (partition, remaining_budget) in remaining_budgets.iter_mut().enumerate() {
+                let round = if self.budget.reads_round() {
+                    self.prefill_round_tokens(kv_store, partition)
+                } else {
+                    0
+                };
+                // `late_budget_any_rank` is not a pipeline option: each rank
+                // follows its own late tier.
+                let rule = self.budget.rule_budget(
+                    round,
+                    self.depth,
+                    self.partition_policies[partition].0.has_late(),
+                    self.max_batch_tokens,
+                );
+                if let Some(tally) = self.tally.as_mut() {
+                    tally.record(now, rule >= self.max_batch_tokens);
+                }
+                *remaining_budget = (*remaining_budget).min(rule);
+            }
+        }
+        for (partition, &remaining_budget) in remaining_budgets.iter().enumerate() {
+            self.fill_prefill(
+                self.started_order,
+                kv_store,
+                context,
+                partition as u16,
+                &mut (),
+                remaining_budget,
+                now,
+            );
+        }
+        let has_front = (0..num_partitions as u16)
+            .any(|partition| kv_store.has_prefill_admit(partition))
+            || self
+                .scheduled_decodes
+                .iter()
+                .any(|decodes| !decodes.is_empty());
         // A front that cannot run this formation (every waiting prompt blocked,
         // e.g. on KV the stash's own requests hold) counts as not pending: the
         // stash flushes rather than wait for a formation that never comes.
         let front_pending = has_front
-            && (!self.started_prefills.is_empty()
+            && (self
+                .started_prefills
+                .iter()
+                .any(|started| !started.is_empty())
                 || self.reads.len() > self.reads.reading()
-                || self.policy.len() > 0);
+                || self
+                    .partition_policies
+                    .iter()
+                    .any(|(policy, _)| policy.len() > 0));
         let Some(back) = self.back.as_mut() else {
             return has_front;
         };
@@ -832,8 +963,13 @@ where
     }
 
     fn commit_microbatch(&mut self, kv_store: &mut K, now: Time) -> MicrobatchTicket {
+        let num_partitions = self.partition_policies.len() as u16;
         let mut ticket = MicrobatchTicket {
-            decodes: std::mem::take(&mut self.scheduled_decodes),
+            decodes: self
+                .scheduled_decodes
+                .iter_mut()
+                .map(std::mem::take)
+                .collect(),
             ..MicrobatchTicket::default()
         };
         if let Some(back) = self.back.as_mut() {
@@ -861,14 +997,17 @@ where
             });
         }
         self.in_flight_decodes
-            .extend(ticket.decodes.iter().copied());
-        kv_store.visit_prefill_admits(PARTITION, |request| {
-            ticket.chunks.push(PrefillChunk {
-                request,
-                chunk_tokens: 0,
-                finishes_prefill: false,
+            .extend(ticket.decodes.iter().flatten().copied());
+        for partition in 0..num_partitions {
+            kv_store.visit_prefill_admits(partition, |request| {
+                ticket.chunks.push(PrefillChunk {
+                    partition,
+                    request,
+                    chunk_tokens: 0,
+                    finishes_prefill: false,
+                });
             });
-        });
+        }
         for chunk in &mut ticket.chunks {
             chunk.chunk_tokens = kv_store
                 .resolved_prefill_context(chunk.request)
@@ -885,14 +1024,19 @@ where
                 }
             }
         }
-        kv_store.clear_prefill_admits(PARTITION);
-        kv_store.sample_submit(PARTITION, now);
-        self.in_flight_prefill_tokens += ticket.tokens();
+        for partition in 0..num_partitions {
+            kv_store.clear_prefill_admits(partition);
+            kv_store.sample_submit(partition, now);
+        }
+        for chunk in &ticket.chunks {
+            self.in_flight_prefill_tokens[usize::from(chunk.partition)] +=
+                u64::from(chunk.chunk_tokens);
+        }
         ticket
     }
 
     fn split_back(&mut self, ticket: &mut MicrobatchTicket) -> Option<MicrobatchTicket> {
-        if self.back.is_none() || !ticket.decodes.is_empty() {
+        if self.back.is_none() || ticket.has_decodes() {
             return None;
         }
         Some(MicrobatchTicket {
@@ -909,7 +1053,10 @@ where
         completed: &mut Vec<RequestId>,
         at: Time,
     ) {
-        self.in_flight_prefill_tokens -= ticket.tokens();
+        for chunk in &ticket.chunks {
+            self.in_flight_prefill_tokens[usize::from(chunk.partition)] -=
+                u64::from(chunk.chunk_tokens);
+        }
         let MicrobatchTicket {
             chunks,
             decodes,
@@ -918,33 +1065,36 @@ where
         } = ticket;
         let deferred = self.back.is_some();
         let stages = self.stages;
-        let mut finished_decodes = Vec::new();
-        {
-            let mut store = context.requests.borrow_mut();
-            for &request in &decodes {
-                let record = &mut store[request];
-                record.record_token(at, context.log_tokens());
-                if record.is_complete() {
-                    context.stamp_stage(record, at, stages.done);
-                    finished_decodes.push(request);
+        for (partition, decodes) in decodes.iter().enumerate() {
+            let partition = partition as u16;
+            let mut finished_decodes = Vec::new();
+            {
+                let mut store = context.requests.borrow_mut();
+                for &request in decodes {
+                    let record = &mut store[request];
+                    record.record_token(at, context.log_tokens());
+                    if record.is_complete() {
+                        context.stamp_stage(record, at, stages.done);
+                        finished_decodes.push(request);
+                    }
                 }
             }
-        }
-        if !decodes.is_empty() {
-            kv_store.advance(
-                AdvanceScope::RequestSubset {
-                    partition: PARTITION,
-                    request_ids: &decodes,
-                },
-                1,
-            );
-        }
-        for request in &decodes {
-            self.in_flight_decodes.remove(request);
-        }
-        for request in finished_decodes {
-            kv_store.release_retaining_prefix(request, PARTITION, at);
-            completed.push(request);
+            if !decodes.is_empty() {
+                kv_store.advance(
+                    AdvanceScope::RequestSubset {
+                        partition,
+                        request_ids: decodes,
+                    },
+                    1,
+                );
+            }
+            for request in decodes {
+                self.in_flight_decodes.remove(request);
+            }
+            for request in finished_decodes {
+                kv_store.release_retaining_prefix(request, partition, at);
+                completed.push(request);
+            }
         }
 
         for chunk in chunks {
@@ -980,16 +1130,20 @@ where
                         .resolved_prefill_context(chunk.request)
                         .post_prefill_context_tokens(),
                 );
-                pd_handoff.hand_off(kv_store, chunk.request, PARTITION, kv_tokens);
+                pd_handoff.hand_off(kv_store, chunk.request, chunk.partition, kv_tokens);
                 continue;
             }
-            kv_store.finish_chunked_prefill(chunk.request, PARTITION, remaining_output_tokens);
+            kv_store.finish_chunked_prefill(
+                chunk.request,
+                chunk.partition,
+                remaining_output_tokens,
+            );
             if remaining_output_tokens == 0 {
                 match &mut self.external_decode {
                     Some(external_decode) => {
-                        external_decode.release(kv_store, chunk.request, PARTITION, at);
+                        external_decode.release(kv_store, chunk.request, chunk.partition, at);
                     }
-                    None => kv_store.release_retaining_prefix(chunk.request, PARTITION, at),
+                    None => kv_store.release_retaining_prefix(chunk.request, chunk.partition, at),
                 }
                 completed.push(chunk.request);
             }
@@ -1023,9 +1177,11 @@ where
                 completed.push(request);
             }
         }
-        kv_store.sample_submit(PARTITION, at);
-        if let Some(external_decode) = &mut self.external_decode {
-            external_decode.hand_back(kv_store, PARTITION, at);
+        for partition in 0..self.partition_policies.len() as u16 {
+            kv_store.sample_submit(partition, at);
+            if let Some(external_decode) = &mut self.external_decode {
+                external_decode.hand_back(kv_store, partition, at);
+            }
         }
     }
 
@@ -1057,7 +1213,7 @@ where
 
     fn advance_writebacks(&mut self, kv_store: &mut K, now: Time, done: &mut Vec<LandedWriteback>) {
         if let Some(pd_handoff) = &mut self.pd_handoff {
-            pd_handoff.advance_writebacks(kv_store, PARTITION, now, done);
+            pd_handoff.advance_writebacks(kv_store, now, done);
         }
     }
 
@@ -1066,7 +1222,12 @@ where
     }
 
     fn queued_requests(&self) -> u32 {
-        (self.policy.len() + self.reads.len()) as u32
+        let queued: usize = self
+            .partition_policies
+            .iter()
+            .map(|(policy, _)| policy.len())
+            .sum();
+        (queued + self.reads.len()) as u32
     }
 
     fn land_reads(&mut self, kv_store: &mut K, now: Time) -> Option<Time> {

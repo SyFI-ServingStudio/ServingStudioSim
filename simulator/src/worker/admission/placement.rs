@@ -1,5 +1,10 @@
 //! Partition placement policy used by local admission lifecycles.
 
+use std::collections::HashMap;
+
+use crate::common::SessionInput;
+use crate::worker::kv::ChunkedPrefillKv;
+
 #[derive(Clone, Copy, Debug)]
 pub enum LoadBalance {
     Single,
@@ -96,6 +101,25 @@ impl LoadBalance {
         *next = ((start + 1) % num_partitions) as u16;
         best
     }
+}
+
+/// The partition a request has affinity to, before any balance policy: the
+/// partition retaining its session's (or its cross-stream prefix source's)
+/// context, else its session's last partition when `sessions` are sticky,
+/// else its prefix source session's, whose host-tier copy lives there.
+pub(super) fn affine_partition<K: ChunkedPrefillKv>(
+    kv_store: &K,
+    sessions: Option<&HashMap<u32, usize>>,
+    session_input: SessionInput,
+) -> Option<usize> {
+    if let Some(partition) = kv_store.retained_prefix_partition(session_input) {
+        return Some(usize::from(partition));
+    }
+    let sessions = sessions?;
+    [session_input.session_id(), session_input.prefix_source()]
+        .into_iter()
+        .flatten()
+        .find_map(|session_id| sessions.get(&session_id).copied())
 }
 
 #[cfg(test)]

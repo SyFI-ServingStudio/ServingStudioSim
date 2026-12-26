@@ -145,13 +145,8 @@ where
         send_gid: u16,
     ) -> Self {
         assert!(layout.depth > 0, "a pipeline needs at least one stage");
-        assert_eq!(
-            kv_store.num_partitions(),
-            1,
-            "a pipeline head owns one attention partition"
-        );
         let mut batch_plan = IterBatchPlan::default();
-        batch_plan.reset_decode_participation(1, false);
+        batch_plan.reset_decode_participation(kv_store.num_partitions(), false);
         Self {
             context,
             kv_store,
@@ -226,7 +221,9 @@ where
     fn status(&self) -> WorkerStatus {
         WorkerStatus {
             queued_requests: self.admission.queued_requests(),
-            active_requests: self.kv_store.status_active(0),
+            active_requests: (0..self.kv_store.num_partitions() as u16)
+                .map(|partition| self.kv_store.status_active(partition))
+                .sum(),
         }
     }
 
@@ -2596,6 +2593,179 @@ mod tests {
         assert_eq!(
             writebacks_landed(&events),
             vec![(RequestId(0), Time::from_ms(40.0))]
+        );
+    }
+
+    // ── Attention-DP ranks ───────────────────────────────────────────────────
+
+    /// A head whose stage spans two attention-DP ranks (one KV partition,
+    /// queue and budget each), `depth` stages deep.
+    fn dp2_head(
+        store: SharedRequests,
+        depth: u16,
+        config: WorkerConfig,
+    ) -> PipelineHead<FakeModel> {
+        build_pipeline_head_worker(
+            WorkerId(0),
+            "stage",
+            Arc::new(FakeModel::with_dp_groups(1.0, 2)),
+            PipelineLayout { depth, ..LAYOUT },
+            &kv_layout(),
+            &crate::arch::kv_layout::PipelineKvShares::without_copies(vec![
+                kv_layout();
+                usize::from(depth)
+            ]),
+            store,
+            config,
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+            None,
+        )
+    }
+
+    /// Each launched microbatch's chunk lengths per rank.
+    fn launched_rank_chunks(events: &[PipelineHeadEvent]) -> Vec<Vec<Vec<u32>>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PipelineHeadEvent::MicrobatchLaunched { microbatch, .. } => Some(
+                    microbatch
+                        .input
+                        .groups
+                        .iter()
+                        .map(|group| {
+                            group
+                                .prefill_chunk_pairs
+                                .iter()
+                                .map(|&(_, length)| length)
+                                .collect()
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_attention_dp_rank_fills_its_own_token_budget() {
+        // Round robin: prompts 0 and 2 on rank 0, prompt 1 on rank 1. Each
+        // rank fills its own 2048 tokens, so the microbatch carries 3048.
+        let store = shared_with(&[(0, 3000, 1), (1, 1000, 1), (2, 1000, 1)]);
+        let mut worker = dp2_head(
+            store,
+            4,
+            WorkerConfig {
+                max_batch_tokens: Some(2048),
+                attn_kv_bytes: 1_000_000,
+                ..WorkerConfig::default()
+            },
+        );
+        for id in 0..3 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        let mut events = Vec::new();
+        worker.tick(Time::ZERO, &mut events);
+        assert_eq!(worker.status().queued_requests, 1);
+        worker.tick(Time::from_ms(1.0), &mut events);
+        worker.tick(Time::from_ms(2.0), &mut events);
+        assert_eq!(
+            launched_rank_chunks(&events)[0],
+            vec![vec![2048], vec![1000]]
+        );
+        // Rank 0 finishes its long prompt before it reaches prompt 2.
+        assert_eq!(
+            launched_rank_chunks(&events)[1],
+            vec![vec![952, 1000], vec![]]
+        );
+    }
+
+    #[test]
+    fn an_external_decode_hands_the_context_back_to_the_rank_that_released_it() {
+        // Request 0 (standalone) lands on rank 0, session 7's round 0 on rank
+        // 1. Its hand-back extends rank 1's retained prefix, so round 1 goes
+        // there and hits all but the last output.
+        let store = shared_with(&[(0, 30, 1), (1, 50, 5), (2, 4, 5)]);
+        as_session(&store, 1, 7, 0, 0.0);
+        as_session(&store, 2, 7, 55, 10.0);
+        let mut worker = dp2_head(
+            Rc::clone(&store),
+            2,
+            WorkerConfig {
+                external_decode: true,
+                ..tiered_config()
+            },
+        );
+        let mut events = Vec::new();
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        run_until(&mut worker, Time::ZERO, Time::from_ms(9.0), &mut events);
+        assert_eq!(completed(&events), vec![RequestId(0), RequestId(1)]);
+        let round_1 = store.borrow()[RequestId(2)].request.definition.session;
+        assert_eq!(worker.kv_store.retained_prefix_partition(round_1), Some(1));
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(2)));
+        run_until(
+            &mut worker,
+            Time::from_ms(10.0),
+            Time::from_ms(20.0),
+            &mut events,
+        );
+        assert_eq!(hit_tokens(&store, 2), Some(54));
+    }
+
+    #[test]
+    fn a_pd_hold_takes_the_capacity_of_the_rank_that_prefilled_the_request() {
+        // 120 tokens per rank. Requests 0 and 2 go to rank 0, request 1 to
+        // rank 1: 0 and 1 are held at once, each on its own rank, and 2 waits
+        // for rank 0's hold, not rank 1's.
+        let store = shared_with(&[(0, 100, 5), (1, 100, 5), (2, 50, 5)]);
+        let mut worker = dp2_head(
+            Rc::clone(&store),
+            2,
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                attn_kv_bytes: 240,
+                pd_handoff: Some(PdRelease::Retain),
+                ..WorkerConfig::default()
+            },
+        );
+        let mut events = Vec::new();
+        for id in 0..3 {
+            worker.enqueue(PipelineHeadMsg::Request(RequestId(id)));
+        }
+        run_until(&mut worker, Time::ZERO, Time::from_ms(30.0), &mut events);
+        let handed: Vec<RequestId> = handed_off(&events).iter().map(|(req, ..)| *req).collect();
+        assert_eq!(handed, vec![RequestId(0), RequestId(1)]);
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(1),
+            at: Time::from_ms(40.0),
+        });
+        run_until(
+            &mut worker,
+            Time::from_ms(40.0),
+            Time::from_ms(60.0),
+            &mut events,
+        );
+        assert_eq!(
+            handed_off(&events).len(),
+            2,
+            "rank 1's release frees rank 1"
+        );
+        worker.enqueue(PipelineHeadMsg::ReleaseKv {
+            req: RequestId(0),
+            at: Time::from_ms(70.0),
+        });
+        run_until(
+            &mut worker,
+            Time::from_ms(70.0),
+            Time::from_ms(100.0),
+            &mut events,
+        );
+        assert_eq!(
+            handed_off(&events).last().map(|(req, ..)| *req),
+            Some(RequestId(2))
         );
     }
 }
