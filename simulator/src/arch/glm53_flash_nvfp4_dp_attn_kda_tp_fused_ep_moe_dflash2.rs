@@ -34,7 +34,8 @@
 //!   quantized all-gather dispatch and reduce-scatter combine, each its own
 //!   launch, the dispatch quant separate.
 //! * **Fused routed MoE.** The routed experts run FC1 and FC2 in one CuTe DSL
-//!   kernel (`cutedsl_routed_fused_fc1_fc2_sm100`).
+//!   kernel (`cutedsl_routed_fused_fc1_fc2_sm100`), or FlashInfer's TRT-LLM
+//!   routed kernel at the few tokens where that is faster.
 //! * **Shared expert capped, dispatch triggered.** The aux-stream shared
 //!   expert's GEMMs run on 64 SMs and the dispatch releases its consumers
 //!   early; the shared expert runs beside the routed chain at the overlap
@@ -42,14 +43,14 @@
 //! * **KDA in_proj / o_proj.** FlashInfer's CuTe DSL bf16 GEMM, or vLLM's
 //!   linear where that is faster at the shape.
 //! * **Fused conv + verify, commit v4.** The RecoverSSM conv + verify and the
-//!   commit on the persistent CUDA kernels (`cuda_persistent_wy_mma`,
-//!   `cuda_persistent_ws`).
+//!   commit on the persistent CUDA kernels (`cuda_persistent_wy_mma`;
+//!   `cuda_persistent_ws` or its 3xTF32 fold, the faster at the shape).
 //! * **DSA fused chain.** The hidden GEMM writes the fp32 split state in its
 //!   epilogue, the q-LoRA GEMM concatenates and Hadamard-quantizes in its
 //!   epilogue, `q_absorb` quantizes to fp8 in its epilogue, and the decode
 //!   top-k writes the final page table in one launch.
-//! * **DSA decode top-k.** DeepSelect's long-row kernel behind the fork's
-//!   cooperative kernel.
+//! * **DSA decode top-k.** DeepSelect's long-row kernel or vLLM's persistent
+//!   top-k, the faster at the shape, behind the fork's cooperative kernel.
 //! * **Draft chain.** FA4 without splits from 16 requests per launch,
 //!   threshold top-k at small row counts, one launch for the context K/V
 //!   store, one for q/k norm + RoPE + the block's K/V write, and each conv
@@ -63,8 +64,10 @@
 //!   below). The after-MoE boundary is one kernel either way: the add is
 //!   inside it, priced once, by whichever kernel's row is faster.
 //! * **Router gate.** Once per MoE layer, on the fork's GateLinear.
-//! * **KDA prefill.** FlashInfer's CuTe persistent chunked prefill and Dao's
-//!   channel-last short conv.
+//! * **Prefill kernels.** The prefill-only kernels are the PD prefill head's
+//!   (SSEngine's, [`SSENGINE_PREFILL_KERNELS`]): FlashInfer's CuTe persistent
+//!   chunked prefill, Dao's channel-last short conv and the faster of
+//!   DeepSelect and vLLM for the DSA prefill top-k.
 //!
 //! # Where each component's time comes from
 //!
@@ -78,7 +81,7 @@
 //! | exchange dispatch + combine | measured (`moe_ep_quantized_all_gather` / `moe_ep_reduce_scatter` `mnnvl_lamport`, B200, rows at the EP size) |
 //! | aux-stream shared expert beside the routed chain | measured leaves; one `Parallel` overlap fitted to the measured block (`model/fit_glm53_flash_moe_shared_overlap.py`) |
 //! | DFlash2 draft (TP1 per rank) | measured |
-//! | mHC boundaries | measured, faster of `vllm_tilelang(_post_addend)` and `cuda_one_launch` per row count |
+//! | mHC boundaries | measured, fastest of `vllm_tilelang`, `cuda_one_launch` and `deepgemm_mega_nonshifted` (post + pre), of `vllm_tilelang_post_addend` and `cuda_one_launch` (after-MoE sum) per row count |
 
 use anyhow::{bail, ensure, Result};
 
@@ -86,6 +89,7 @@ use crate::arch::config::{
     DsaGluePricing, DsaHiddenGemmMode, DsaQLoraGemmMode, IterArchSel, KdaStateDtype,
 };
 use crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::ExpertExchange;
+use crate::arch::glm53_flash_vllm_fp8_kda_dsa_moe::SSENGINE_PREFILL_KERNELS;
 use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{DraftAttention, DraftTopk};
 use crate::worklet::KdaSpecVerify;
@@ -96,16 +100,31 @@ pub const ARCH_TAG: &str = "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash
 /// The design's kernels where the worklets take a choice (module doc).
 pub const DESIGN_KERNELS: Glm53FlashDflash2Kernels = Glm53FlashDflash2Kernels {
     router_gate: &["vllm_gate_linear"],
-    kda_chunk_prefill: &["flashinfer_cute_persistent"],
-    kda_conv_prefill: &["dao_channellast"],
+    // Prefill-only roles run the PD prefill head's kernels (SSEngine's).
+    kda_chunk_prefill: SSENGINE_PREFILL_KERNELS.kda_chunk_prefill,
+    kda_conv_prefill: SSENGINE_PREFILL_KERNELS.kda_conv_prefill,
     kda_in_out_proj: &["flashinfer_cutedsl_bf16", "torch_linear_vllm"],
     kda_conv_verify: &["cuda_persistent_wy_mma"],
-    kda_commit: &["cuda_persistent_ws"],
-    routed_moe: &["cutedsl_routed_fused_fc1_fc2_sm100"],
-    dsa_topk_decode: &["deep_select"],
-    // Each boundary prices at the faster measured row of the TileLang kernel
-    // and the one-launch CUDA kernel at its rows per rank.
-    mhc_post_pre: &["vllm_tilelang", "cuda_one_launch"],
+    // The 3xTF32 tensor-core fold (checked against the fork's commit before
+    // timing) is faster from a mean commit length of about 4.
+    kda_commit: &["cuda_persistent_ws", "cuda_persistent_ws_tf32_mma"],
+    // FlashInfer's TRT-LLM routed kernel is faster at a few dozen tokens and
+    // below (the vLLM fork's choice on this layout).
+    routed_moe: &[
+        "cutedsl_routed_fused_fc1_fc2_sm100",
+        "flashinfer_trtllm_routed_sm100",
+    ],
+    // DeepSelect wins past 32K contexts, vLLM's persistent top-k below.
+    dsa_topk_decode: &["deep_select", "vllm_cuda"],
+    dsa_topk_prefill: SSENGINE_PREFILL_KERNELS.dsa_topk_prefill,
+    // Each boundary prices at the fastest measured row of the TileLang
+    // kernel, the one-launch CUDA kernel and DeepGEMM's mega mHC kernel
+    // (SSEngine's prefill boundary) at its rows per rank.
+    mhc_post_pre: &[
+        "vllm_tilelang",
+        "cuda_one_launch",
+        "deepgemm_mega_nonshifted",
+    ],
     mhc_sum_post_pre: &["vllm_tilelang_post_addend", "cuda_one_launch"],
     // The fork's eager torch glue, as the vLLM tag.
     dsa_fork_glue: &["torch_vllm"],
