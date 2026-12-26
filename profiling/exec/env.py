@@ -164,6 +164,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _profile_env_python("flashinfer_kda"),
         isolated_site_packages=True,
     ),
+    # MiniMax's official MSA v2 kernels (github.com/MiniMax-AI/MSA nv_dev): CUDA 13.4
+    # nvcc, Torch 2.10 cu130 and CuTe DSL >= 4.8.1, which the project venv (cu128)
+    # cannot take. Runs in the `msa2` profiler image.
+    "msa2_env": ProfileEnv(
+        "msa2_env",
+        _profile_env_python("msa2"),
+        isolated_site_packages=True,
+    ),
     # SGLang's CUDA extensions are built against the tree-local Torch and
     # FlashInfer stack. Keep the interpreter and source tree from the same
     # materialized tree so profiling cannot silently import a globally

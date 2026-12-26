@@ -204,6 +204,12 @@ IMAGES = {
             ("flashinfer_kda_env",),
             inputs=("profiling/container/requirements/flashinfer_kda.txt",),
         ),
+        Image(
+            "msa2",
+            "profiling/container/msa2.Dockerfile",
+            ("msa2_env",),
+            inputs=("profiling/container/requirements/msa2.txt",),
+        ),
     )
 }
 

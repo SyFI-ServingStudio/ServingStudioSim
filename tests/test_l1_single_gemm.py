@@ -1614,6 +1614,7 @@ def test_documented_profile_env_registry_complete():
         "default_env",
         "flashinfer_pip_env",
         "flashinfer_kda_env",
+        "msa2_env",
         "sglang_env",
         "vllm_env",
     }

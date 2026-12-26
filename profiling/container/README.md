@@ -10,6 +10,7 @@ names their tags:
 | `vllm` | `vllm_env` | the vLLM reference engine (`reference_engines/vllm`): vLLM's official image pinned by digest, with the patches applied to its installed vLLM. Also runs vLLM alignment captures |
 | `sglang` | `sglang_env` | the SGLang reference engine (`reference_engines/sglang`): SGLang's official image pinned by digest, with the patches applied to its checkout, plus `nvtx`. Also runs SGLang alignment captures |
 | `flashinfer-kda` | `flashinfer_kda_env` | FlashInfer's KDA nightly, Torch 2.11 cu130, TVM/TIRx (`requirements/flashinfer_kda.txt`) |
+| `msa2` | `msa2_env` | MiniMax's official MSA v2 kernels (github.com/MiniMax-AI/MSA `nv_dev` at a pinned commit, in `/opt/msa`), CUDA 13.4, Torch 2.10 cu130, CuTe DSL 4.9 (`requirements/msa2.txt`) |
 
 ```bash
 just profile-container-build              # every image
