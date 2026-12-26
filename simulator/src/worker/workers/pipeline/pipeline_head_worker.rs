@@ -53,7 +53,9 @@ use std::rc::Rc;
 
 use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
-use crate::worker::admission::{LandedWriteback, MicrobatchAdmission, PrefillHandoff};
+use crate::worker::admission::{
+    EarlyHandoffNote, LandedWriteback, MicrobatchAdmission, PrefillHandoff,
+};
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{IterWorkerKv, TierBytes};
@@ -119,6 +121,10 @@ where
     state_changed_at: Time,
     completed: Vec<RequestId>,
     handed_off: Vec<PrefillHandoff>,
+    /// `pd_early_handoff`: last chunks of the microbatches formed this tick,
+    /// and their events, emitted at the tick's end.
+    early_notes: Vec<EarlyHandoffNote>,
+    early_events: Vec<PipelineHeadEvent>,
     /// PD write-back: whether a decode's write-back arrived since the last tick.
     writeback_arrived: bool,
     landed_writebacks: Vec<LandedWriteback>,
@@ -165,6 +171,8 @@ where
             state_changed_at: Time::ZERO,
             completed: Vec::new(),
             handed_off: Vec::new(),
+            early_notes: Vec::new(),
+            early_events: Vec::new(),
             writeback_arrived: false,
             landed_writebacks: Vec::new(),
         }
@@ -311,6 +319,7 @@ where
                 break;
             }
         }
+        events.append(&mut self.early_events);
         self.next_wakeup(now)
     }
 
@@ -349,6 +358,33 @@ where
                     stage_bytes: handoff.stage_bytes,
                 }
             }));
+        }
+    }
+
+    /// `pd_early_handoff`: an `EarlyHandoff` event for each request whose
+    /// last prefill chunk microbatch `id`, formed at `start`, carries, unless
+    /// it completes here (one output token).
+    fn note_early_handoffs(&mut self, id: u64, start: Time) {
+        self.admission.take_early_handoffs(&mut self.early_notes);
+        if self.early_notes.is_empty() {
+            return;
+        }
+        let store = self.context.requests.borrow();
+        for note in self.early_notes.drain(..) {
+            let record = &store[note.request];
+            if record.request.definition.target_output_tokens
+                <= record.progress.output_tokens_emitted + 1
+            {
+                continue;
+            }
+            self.early_events.push(PipelineHeadEvent::EarlyHandoff {
+                worker: self.context.id,
+                microbatch: id,
+                at: start,
+                req: note.request,
+                kv_tokens: note.kv_tokens,
+                ready_stage_bytes: note.ready_stage_bytes,
+            });
         }
     }
 
@@ -395,6 +431,7 @@ where
         let id = self.next_microbatch;
         self.next_microbatch += 1;
         let mut ticket = self.admission.commit_microbatch(&mut self.kv_store, start);
+        self.note_early_handoffs(id, start);
         let back_rows = input
             .back_pass
             .as_ref()

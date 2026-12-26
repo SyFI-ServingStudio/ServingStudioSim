@@ -146,6 +146,9 @@ where
             PdDecodeMsg::WritebackLanded { .. } => {
                 unreachable!("a pd_decode worker writes no context back")
             }
+            PdDecodeMsg::EarlyHandoff { .. } => {
+                unreachable!("pd_early_handoff needs a speculative decode pool")
+            }
         }
     }
 

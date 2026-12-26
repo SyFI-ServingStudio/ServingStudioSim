@@ -87,7 +87,7 @@ use super::chunked_prefill_admission::ChunkEndAlignment;
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{AtHead, FreshReads, FreshSource};
 use super::microbatch_budget::{BudgetTally, MicrobatchBudget};
-use super::pd_handoff::{LandedWriteback, PdHandoff, PrefillHandoff};
+use super::pd_handoff::{EarlyHandoffNote, LandedWriteback, PdHandoff, PrefillHandoff};
 use super::policy::{ForceSchedule, Queued};
 use super::read_wait::ReadWait;
 use super::prefill_rank::{PrefillRank, Rank};
@@ -340,6 +340,17 @@ impl<P: PendingOrderPolicy> PipelinedChunkedPrefillAdmission<P> {
              context back"
         );
         self.external_decode = Some(ExternalDecode::default());
+        self
+    }
+
+    /// Note each request's last prefill chunk for an early hand-off
+    /// (`pd_early_handoff`); needs `with_pd_handoff` first.
+    pub(crate) fn with_pd_early_handoff(mut self) -> Self {
+        let pd_handoff = self
+            .pd_handoff
+            .take()
+            .expect("an early hand-off is a PD prefill head's");
+        self.pd_handoff = Some(pd_handoff.with_early());
         self
     }
 
@@ -864,10 +875,15 @@ where
                 .active_chunk()
                 .1;
             kv_store.complete_prefill_chunk(chunk.request);
-            chunk.finishes_prefill = kv_store
-                .resolved_prefill_context(chunk.request)
-                .remaining_prefill_tokens()
-                == 0;
+            let resolved = kv_store.resolved_prefill_context(chunk.request);
+            chunk.finishes_prefill = resolved.remaining_prefill_tokens() == 0;
+            if chunk.finishes_prefill {
+                if let Some(pd_handoff) = &mut self.pd_handoff {
+                    let kv_tokens = u64::from(resolved.post_prefill_context_tokens());
+                    let ready = kv_tokens.saturating_sub(u64::from(chunk.chunk_tokens));
+                    pd_handoff.note_last_chunk(chunk.request, kv_tokens, ready);
+                }
+            }
         }
         kv_store.clear_prefill_admits(PARTITION);
         kv_store.sample_submit(PARTITION, now);
@@ -1016,6 +1032,12 @@ where
     fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>) {
         if let Some(pd_handoff) = &mut self.pd_handoff {
             handed_off.extend(pd_handoff.take_handed_off());
+        }
+    }
+
+    fn take_early_handoffs(&mut self, out: &mut Vec<EarlyHandoffNote>) {
+        if let Some(pd_handoff) = &mut self.pd_handoff {
+            pd_handoff.take_early(out);
         }
     }
 

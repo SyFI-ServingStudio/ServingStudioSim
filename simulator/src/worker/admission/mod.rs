@@ -32,7 +32,7 @@ pub use decode_completion::{
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
 pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSplit};
-pub use pd_handoff::{LandedWriteback, PrefillHandoff};
+pub use pd_handoff::{EarlyHandoffNote, LandedWriteback, PrefillHandoff};
 pub use pipelined_chunked_prefill_admission::PipelinedChunkedPrefillAdmission;
 pub use placement::LoadBalance;
 pub(crate) use placement::PartitionLoad;
@@ -132,6 +132,9 @@ pub trait MicrobatchAdmission<K: KvStore> {
     /// `handed_off`. A lifecycle that completes every request here hands
     /// nothing off.
     fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>);
+    /// PD prefill with `pd_early_handoff`: the requests whose last prefill
+    /// chunk the microbatches committed since the last call carry.
+    fn take_early_handoffs(&mut self, _out: &mut Vec<EarlyHandoffNote>) {}
     /// PD prefill: the decode side's pull of `request` landed at `at`;
     /// release the context held for it.
     fn release_handoff(&mut self, kv_store: &mut K, request: RequestId, at: Time);

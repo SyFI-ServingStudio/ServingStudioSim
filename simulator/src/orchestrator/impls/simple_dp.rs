@@ -115,7 +115,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
     /// plain `Request` (via [`Self::admit`] convenience); a PD flow uses this
     /// to enqueue a `Handoff` whose content does not depend on the chosen
     /// worker — the receiver fills in its own destination block.
-    pub fn admit_msg(&mut self, msg: W::Msg) {
+    pub fn admit_msg(&mut self, msg: W::Msg) -> WorkerId {
         let idx = self.choose_worker_idx();
         self.workers[idx].enqueue(msg);
         // An idle worker has no scheduled wakeup; new work must make it due
@@ -124,6 +124,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
         if self.worker_wakeup_times[idx] == NO_WAKEUP_TIME {
             self.worker_wakeup_times[idx] = Time::ZERO;
         }
+        WorkerId(idx as u16)
     }
 
     /// Route `msg` to a *specific* worker (bypasses placement). Used for

@@ -76,6 +76,16 @@ pub struct LandedWriteback {
     pub at: Time,
 }
 
+/// A request whose last prefill chunk a microbatch carries
+/// (`pd_early_handoff`): the whole context the pipeline will hand off, and
+/// each stage's slice of what it holds already (all but that chunk).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlyHandoffNote {
+    pub request: RequestId,
+    pub kv_tokens: u64,
+    pub ready_stage_bytes: Rc<[u64]>,
+}
+
 #[derive(Debug)]
 pub(crate) struct PdHandoff {
     release: PdRelease,
@@ -84,6 +94,9 @@ pub(crate) struct PdHandoff {
     handed_off: Vec<PrefillHandoff>,
     /// Taking the decode's write-backs back in; `None` without.
     writeback: Option<PdWriteback>,
+    /// Last chunks noted at commit, not yet taken; `None`: no early
+    /// hand-off.
+    early: Option<Vec<EarlyHandoffNote>>,
 }
 
 /// The write-back side of [`PdHandoff`].
@@ -118,6 +131,7 @@ impl PdHandoff {
             stage_bytes,
             handed_off: Vec::new(),
             writeback: None,
+            early: None,
         }
     }
 
@@ -137,6 +151,36 @@ impl PdHandoff {
             in_flight: HashMap::new(),
         });
         self
+    }
+
+    /// Note each request's last prefill chunk when its microbatch is
+    /// committed (`pd_early_handoff`).
+    pub(crate) fn with_early(mut self) -> Self {
+        self.early = Some(Vec::new());
+        self
+    }
+
+    /// A committed microbatch carries `request`'s last chunk: the pipeline
+    /// will hold `kv_tokens`, of which `ready_tokens` now.
+    pub(crate) fn note_last_chunk(
+        &mut self,
+        request: RequestId,
+        kv_tokens: u64,
+        ready_tokens: u64,
+    ) {
+        if let Some(early) = &mut self.early {
+            early.push(EarlyHandoffNote {
+                request,
+                kv_tokens,
+                ready_stage_bytes: self.stage_bytes.bytes_at(ready_tokens),
+            });
+        }
+    }
+
+    pub(crate) fn take_early(&mut self, out: &mut Vec<EarlyHandoffNote>) {
+        if let Some(early) = &mut self.early {
+            out.append(early);
+        }
     }
 
     /// Hold `request`'s `kv_tokens` of context for the decode side's pull.

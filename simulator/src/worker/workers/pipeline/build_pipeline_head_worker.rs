@@ -154,6 +154,9 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
             "a PD prefill head needs every stage's KV layout"
         );
         admission = admission.with_pd_handoff(release, stage_bytes);
+        if config.pd_early_handoff {
+            admission = admission.with_pd_early_handoff();
+        }
         if config.pd_writeback {
             admission = admission.with_pd_writeback(cluster.clone(), config.pd_writeback_payload);
         }

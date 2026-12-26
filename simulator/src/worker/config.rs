@@ -183,6 +183,61 @@ pub enum WritebackPayload {
 
 const WRITEBACK_PAYLOAD_CHOICES: [&str; 2] = ["full", "delta"];
 
+/// When a PD decode reserves a request's whole context on a rank before the
+/// pipeline prefill ends (`pd_early_handoff`), relative to the microbatch
+/// carrying its last prefill chunk. From the reservation on, the rank pulls
+/// what the pipeline holds (all but that chunk) as soon as the microbatch is
+/// formed, and the rest when the prefill ends; the pull lands then, so the
+/// decode starts sooner after the first token, at the price of the
+/// reservation held meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum PdEarlyHandoff {
+    /// When the request arrives at the prefill pool, before the pipeline
+    /// holds any of it.
+    Arrival,
+    /// When stage 0 forms that microbatch.
+    Formation,
+    /// When stage `S` finishes it (`S` < depth - 1; the last stage's finish
+    /// is the ordinary hand-off).
+    AfterStage(u16),
+}
+
+impl TryFrom<String> for PdEarlyHandoff {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        match name.as_str() {
+            "arrival" => Ok(Self::Arrival),
+            "formation" => Ok(Self::Formation),
+            _ => name
+                .strip_prefix("after-stage:")
+                .and_then(|stage| stage.parse().ok())
+                .map(Self::AfterStage)
+                .ok_or_else(|| {
+                    format!(
+                        "pd_early_handoff must be `arrival`, `formation` or `after-stage:S`, \
+                         got {name:?}"
+                    )
+                }),
+        }
+    }
+}
+
+/// When a PD decode worker is chosen for an early hand-off
+/// (`pd_decode_select`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdDecodeSelect {
+    /// At the reservation (`pd_early_handoff`).
+    #[default]
+    Reserve,
+    /// When the request arrives at the prefill pool.
+    Arrival,
+}
+
+const PD_DECODE_SELECT_CHOICES: [&str; 2] = ["reserve", "arrival"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -1414,6 +1469,20 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, choices = crate::worker::admission::HANDOFF_QUEUE_CHOICES)]
         pd_handoff_queue: Option<crate::worker::admission::HandoffQueue>,
+        /// As the decode pool of a `pd` deployment with a pipeline prefill:
+        /// reserve each request's context on a decode rank before its prefill
+        /// ends (see [`PdEarlyHandoff`]): `arrival`, `formation` or
+        /// `after-stage:S`. Unset: at the prefill's end. Not vLLM.
+        #[serde(default)]
+        #[param(string)]
+        pd_early_handoff: Option<PdEarlyHandoff>,
+        /// With `pd_early_handoff`: when the decode worker is chosen.
+        /// `reserve` (default): at the reservation; `arrival`: when the
+        /// request arrives at the prefill pool (it then waits there for the
+        /// reservation).
+        #[serde(default)]
+        #[param(string, choices = PD_DECODE_SELECT_CHOICES)]
+        pd_decode_select: Option<PdDecodeSelect>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1861,6 +1930,17 @@ pub(crate) fn resolve_prefix_cache_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pd_early_handoff_names_a_trigger() {
+        let parse = |name: &str| PdEarlyHandoff::try_from(name.to_string());
+        assert_eq!(parse("arrival"), Ok(PdEarlyHandoff::Arrival));
+        assert_eq!(parse("formation"), Ok(PdEarlyHandoff::Formation));
+        assert_eq!(parse("after-stage:2"), Ok(PdEarlyHandoff::AfterStage(2)));
+        for bad in ["after-stage:", "after-stage:x", "prefill-end"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     /// Parse a chunked selector of `kind` with `max_batch_tokens` 8192 plus
     /// `keys`, and resolve its scheduling options.

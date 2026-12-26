@@ -196,6 +196,20 @@ pub enum PdDecodeMsg {
         /// (`PdPrefillMsg::ReleaseKv`) and let it free its held capacity.
         prefill_worker: WorkerId,
     },
+    /// Early hand-off (`pd_early_handoff`): `req`'s prefill is still
+    /// running. The decode reserves the whole context (`tokens`) when a rank
+    /// fits it, if `reservable` (the reservation trigger came), and pulls
+    /// what the prefill already holds (`source`: each stage's slice of all
+    /// but the last chunk; `None` before it holds any) at once; the `Handoff`
+    /// at the prefill's end brings the rest. Routed to the worker the first
+    /// one went to.
+    EarlyHandoff {
+        req: RequestId,
+        source: Option<KvSource>,
+        tokens: u64,
+        prefill_worker: WorkerId,
+        reservable: bool,
+    },
     /// Write-back (`writeback_target: sticky-prefill`): the prefill side took
     /// in `req`'s write-back at `at`, so the decode may free the context it
     /// held for it. Routed by L6 from `PipelineHeadEvent::WritebackLanded`.
@@ -568,6 +582,18 @@ pub enum PipelineHeadEvent {
         decode_worker: WorkerId,
         at: Time,
     },
+    /// PD prefill head with `pd_early_handoff`: microbatch `microbatch`,
+    /// formed at `at`, carries `req`'s last prefill chunk. The pipeline will
+    /// hand off `kv_tokens`; stage `s` already holds `ready_stage_bytes[s]`
+    /// of it (all but that chunk). L6 forwards it to the decode pool.
+    EarlyHandoff {
+        worker: WorkerId,
+        microbatch: u64,
+        at: Time,
+        req: RequestId,
+        kv_tokens: u64,
+        ready_stage_bytes: Rc<[u64]>,
+    },
 }
 
 /// Pipeline follower stage message set.
@@ -716,6 +742,10 @@ pub struct WorkerConfig {
     pub pd_decode_rank_cap: Option<u32>,
     /// `pd_handoff_queue`: how a PD decode worker queues hand-offs.
     pub pd_handoff_queue: crate::worker::admission::HandoffQueue,
+    /// PD prefill head: report each request's last prefill chunk at its
+    /// microbatch's formation (`pd_early_handoff`). Only the pipeline recipe
+    /// reads it.
+    pub pd_early_handoff: bool,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -810,6 +840,7 @@ impl Default for WorkerConfig {
             pd_writeback_payload: Default::default(),
             pd_decode_rank_cap: None,
             pd_handoff_queue: Default::default(),
+            pd_early_handoff: false,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,

@@ -186,12 +186,21 @@ impl RequestIngress for LocalIngress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     request: RequestId,
-    /// Where the prefill instance holds the context.
-    source: KvSource,
-    /// Context tokens the prefill computed: the decode's resident KV.
+    /// Where the prefill instance holds the context; `None`: an early
+    /// hand-off before the prefill holds any of it.
+    source: Option<KvSource>,
+    /// Context tokens the prefill computed (or, early, will have): the
+    /// decode's resident KV.
     context_tokens: u64,
     /// The prefill worker holding the source KV until the pull lands.
     prefill_worker: WorkerId,
+    /// An early hand-off (`pd_early_handoff`): the prefill is still running
+    /// and `source` holds all but its last chunk. `false`: the hand-off at
+    /// the prefill's end.
+    early: bool,
+    /// The reservation may be made (an early hand-off before its trigger
+    /// waits in the queue without reserving).
+    reservable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +208,36 @@ struct InFlightPull {
     handoff: Handoff,
     partition: u16,
     pull_end: Time,
+    /// An early reservation still waiting for the prefill's end, which
+    /// brings the rest of the context; it cannot land before.
+    awaiting_final: bool,
+    /// What an early reservation has pulled; `None`: nothing yet.
+    pulled: Option<KvSource>,
+}
+
+/// The per-stage bytes `full` holds beyond `part`, each stage's remainder on
+/// its own group; a single-group source has no parts, so its remainder is
+/// `full` itself.
+fn remainder_source(full: &KvSource, part: &KvSource) -> KvSource {
+    match (full, part) {
+        (KvSource::Slices(full), KvSource::Slices(part)) => {
+            assert_eq!(
+                full.len(),
+                part.len(),
+                "early and final hand-offs list the same stages"
+            );
+            KvSource::Slices(
+                full.iter()
+                    .zip(part.iter())
+                    .map(|(&(group, all), &(part_group, some))| {
+                        debug_assert_eq!(group, part_group, "a stage's slice keeps its group");
+                        (group, all.saturating_sub(some))
+                    })
+                    .collect(),
+            )
+        }
+        _ => full.clone(),
+    }
 }
 
 /// How a PD decode worker queues hand-offs before their pull
@@ -259,6 +298,11 @@ pub struct HandoffIngress {
     /// With a per-worker queue: hand-offs not yet bound to a rank, in
     /// arrival order.
     shared: VecDeque<Handoff>,
+    /// Hand-offs for reserved early requests, applied at the next formation.
+    updates: Vec<Handoff>,
+    /// An early hand-off came: later hand-offs may update a queued or
+    /// reserved one.
+    has_early: bool,
 }
 
 impl HandoffIngress {
@@ -282,6 +326,8 @@ impl HandoffIngress {
             rank_cap: None,
             queue: HandoffQueue::RankFifo,
             shared: VecDeque::new(),
+            updates: Vec::new(),
+            has_early: false,
         }
     }
 
@@ -316,7 +362,7 @@ impl HandoffIngress {
         self.landed.clear();
         let landed = &mut self.landed;
         self.in_flight.retain(|pull| {
-            let due = pull.pull_end <= now;
+            let due = pull.pull_end <= now && !pull.awaiting_final;
             if due {
                 landed.push(pull.clone());
             }
@@ -397,20 +443,93 @@ impl HandoffIngress {
         now: Time,
     ) {
         kv_store.reserve(handoff.request, partition, footprint, now);
-        let pull_end = self.cluster.borrow_mut().submit_kv_pull(
-            now,
-            &handoff.source,
-            self.receive_group_ids[usize::from(partition)],
-            || self.kv_accounting.transfer_bytes(handoff.context_tokens),
-            "pd_kv_pull",
-            "",
-        );
+        // Reserved before the prefill holds anything: nothing to pull yet.
+        let pull_end = match &handoff.source {
+            Some(source) => self.pull(now, source, partition, handoff.context_tokens, ""),
+            None => Time(u64::MAX),
+        };
         let request = handoff.request;
         self.in_flight.push(InFlightPull {
+            awaiting_final: handoff.early,
+            pulled: handoff.source.clone().filter(|_| handoff.early),
             handoff,
             partition,
             pull_end,
         });
+        // An early reservation is stamped `transfer` too, at the reservation.
+        let mut store = context.requests.borrow_mut();
+        context.stamp_stage(&mut store[request], now, PdStage::Transfer as u16);
+    }
+
+    /// Pull `source` into `partition`'s receive group from `at`.
+    fn pull(
+        &self,
+        at: Time,
+        source: &KvSource,
+        partition: u16,
+        context_tokens: u64,
+        tag: &str,
+    ) -> Time {
+        self.cluster.borrow_mut().submit_kv_pull(
+            at,
+            source,
+            self.receive_group_ids[usize::from(partition)],
+            || self.kv_accounting.transfer_bytes(context_tokens),
+            "pd_kv_pull",
+            tag,
+        )
+    }
+
+    /// A hand-off for a reserved early request: an early one bringing what
+    /// the prefill now holds starts that pull if none has; the final one (at
+    /// the prefill's end) pulls the rest, after which the pull may land.
+    fn update_reserved(&mut self, handoff: Handoff, context: &WorkerContext, now: Time) {
+        let position = self
+            .in_flight
+            .iter()
+            .position(|pull| pull.handoff.request == handoff.request && pull.awaiting_final)
+            .expect("an update for a reserved early hand-off");
+        let partition = self.in_flight[position].partition;
+        if handoff.early {
+            if let Some(source) = handoff
+                .source
+                .filter(|_| self.in_flight[position].pulled.is_none())
+            {
+                let end = self.pull(now, &source, partition, handoff.context_tokens, "");
+                let pull = &mut self.in_flight[position];
+                pull.pull_end = end;
+                pull.pulled = Some(source);
+            }
+            return;
+        }
+        let source = handoff
+            .source
+            .clone()
+            .expect("the hand-off at the prefill's end names the context");
+        let pulled = self.in_flight[position].pulled.clone();
+        let rest_end = match &pulled {
+            // The prefill pushes its last chunk's KV as it leaves the
+            // pipeline (each stage its own layers), not on this worker's
+            // step: the rest starts at the prefill's end, the first token.
+            Some(part) => {
+                let pushed_at = context.requests.borrow()[handoff.request]
+                    .telemetry
+                    .first_output_time
+                    .map_or(now, |at| at.min(now));
+                let rest = remainder_source(&source, part);
+                let end = self.pull(pushed_at, &rest, partition, handoff.context_tokens, "final");
+                self.in_flight[position].pull_end.max(end)
+            }
+            // Reserved, nothing pulled: the whole context, from now.
+            None => self.pull(now, &source, partition, handoff.context_tokens, ""),
+        };
+        let request = handoff.request;
+        let pull = &mut self.in_flight[position];
+        pull.pull_end = rest_end;
+        pull.awaiting_final = false;
+        pull.handoff = handoff;
+        // The prefill side stamped `pending:kv_pull` at its end, after the
+        // reservation's `transfer`: the rest is in transfer again.
         let mut store = context.requests.borrow_mut();
         context.stamp_stage(&mut store[request], now, PdStage::Transfer as u16);
     }
@@ -429,6 +548,10 @@ impl HandoffIngress {
             let p = partition as u16;
             let mut i = 0;
             while i < self.waiting[partition].len() && self.rank_open(kv_store, p) {
+                if !self.waiting[partition][i].reservable {
+                    i += 1;
+                    continue;
+                }
                 let footprint = Self::footprint_of(kv_store, context, &self.waiting[partition][i]);
                 if !kv_store.fits(p, &footprint) {
                     if !backfill {
@@ -454,6 +577,10 @@ impl HandoffIngress {
         let backfill = self.queue.backfill();
         let mut i = 0;
         while i < self.shared.len() {
+            if !self.shared[i].reservable {
+                i += 1;
+                continue;
+            }
             let footprint = Self::footprint_of(kv_store, context, &self.shared[i]);
             let best = (0..self.waiting.len() as u16)
                 .filter(|&p| self.rank_open(kv_store, p) && kv_store.fits(p, &footprint))
@@ -493,9 +620,25 @@ impl RequestIngress for HandoffIngress {
                 prefill_worker,
             } => Inbound::Handoff(Handoff {
                 request: req,
+                source: Some(source),
+                context_tokens: tokens,
+                prefill_worker,
+                early: false,
+                reservable: true,
+            }),
+            PdDecodeMsg::EarlyHandoff {
+                req,
+                source,
+                tokens,
+                prefill_worker,
+                reservable,
+            } => Inbound::Handoff(Handoff {
+                request: req,
                 source,
                 context_tokens: tokens,
                 prefill_worker,
+                early: true,
+                reservable,
             }),
             PdDecodeMsg::WritebackLanded { req, at } => Inbound::WritebackLanded(req, at),
         }
@@ -513,6 +656,41 @@ impl RequestIngress for HandoffIngress {
             "request {} was handed off with no output left to decode",
             handoff.request.0
         );
+        drop(store);
+        // A later hand-off of an early request: merged into its queued entry
+        // (the final one replaces it, pulled whole when it starts), or, once
+        // reserved, applied at the next formation.
+        self.has_early |= handoff.early;
+        if !self.has_early {
+            // No early hand-offs: every hand-off is a new request.
+        } else if let Some(queued) = self
+            .shared
+            .iter_mut()
+            .chain(self.waiting.iter_mut().flatten())
+            .find(|queued| queued.request == handoff.request)
+        {
+            debug_assert!(
+                queued.early,
+                "only an early hand-off is followed by another"
+            );
+            if handoff.early {
+                queued.source = handoff.source.or(queued.source.take());
+                queued.reservable |= handoff.reservable;
+                queued.context_tokens = handoff.context_tokens;
+            } else {
+                *queued = handoff;
+            }
+            return;
+        }
+        if self.has_early
+            && self
+                .in_flight
+                .iter()
+                .any(|pull| pull.handoff.request == handoff.request && pull.awaiting_final)
+        {
+            self.updates.push(handoff);
+            return;
+        }
         if self.queue.per_worker() {
             self.shared.push_back(handoff);
         } else {
@@ -557,6 +735,9 @@ impl RequestIngress for HandoffIngress {
         entered_decode: &mut Vec<RequestId>,
         now: Time,
     ) {
+        for handoff in std::mem::take(&mut self.updates) {
+            self.update_reserved(handoff, context, now);
+        }
         self.land_pulls(kv_store, context, events, entered_decode, now);
         self.start_pulls(kv_store, context, now);
     }

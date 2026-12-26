@@ -936,13 +936,18 @@ pub(super) fn colocated_worker_config(
         IterWorkerSel::Speculative {
             pd_decode_rank_cap,
             pd_handoff_queue,
+            pd_early_handoff,
+            pd_decode_select,
             ..
         } if owner != "pd decode"
-            && (pd_decode_rank_cap.is_some() || pd_handoff_queue.is_some()) =>
+            && (pd_decode_rank_cap.is_some()
+                || pd_handoff_queue.is_some()
+                || pd_early_handoff.is_some()
+                || pd_decode_select.is_some()) =>
         {
             bail!(
-                "{owner}: pd_decode_rank_cap and pd_handoff_queue apply to a pd deployment's \
-                 decode pool"
+                "{owner}: pd_decode_rank_cap, pd_handoff_queue, pd_early_handoff and \
+                 pd_decode_select apply to a pd deployment's decode pool"
             )
         }
         IterWorkerSel::Barebone {
@@ -1844,6 +1849,8 @@ pools:
             square_cost: Default::default(),
             pd_decode_rank_cap: None,
             pd_handoff_queue: None,
+            pd_early_handoff: None,
+            pd_decode_select: None,
         }
     }
 

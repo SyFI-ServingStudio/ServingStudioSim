@@ -36,7 +36,7 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
-use crate::worker::config::WritebackTarget;
+use crate::worker::config::{PdDecodeSelect, PdEarlyHandoff, WritebackTarget};
 use crate::worker::kv::{check_handoff_layouts, DRAM_TIER};
 use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
@@ -349,12 +349,22 @@ fn build_pipeline_prefill(
         &cfg.io,
     )?;
     decode_wc.pd_writeback = writeback;
+    let mut early = None;
     if let IterWorkerSel::Speculative {
         pd_decode_rank_cap,
         pd_handoff_queue,
+        pd_early_handoff,
+        pd_decode_select,
         ..
     } = &dg.worker
     {
+        ensure!(
+            pd_early_handoff.is_some() || pd_decode_select.is_none(),
+            "pd: pd_decode_select chooses the decode worker of an early hand-off; set \
+             pd_early_handoff"
+        );
+        early = pd_early_handoff.map(|trigger| (trigger, pd_decode_select.unwrap_or_default()));
+        prefill_wc.pd_early_handoff = early.is_some();
         decode_wc.pd_handoff_queue = pd_handoff_queue.unwrap_or_default();
         ensure!(
             pd_decode_rank_cap.is_none_or(|cap| cap > 0),
@@ -382,6 +392,7 @@ fn build_pipeline_prefill(
         store,
         prefill_wc,
         decode_wc,
+        early,
     };
     // The stages' host-tier bytes follow the prefill config's tier options.
     let stage_config = side.prefill_wc.clone();
@@ -406,6 +417,8 @@ struct PipelinePdSide<'a> {
     store: SharedRequests,
     prefill_wc: WorkerConfig,
     decode_wc: WorkerConfig,
+    /// `pd_early_handoff` and `pd_decode_select`, if on.
+    early: Option<(PdEarlyHandoff, PdDecodeSelect)>,
 }
 
 /// With the prefill pipeline built, build the decode pool's speculative model.
@@ -474,6 +487,7 @@ where
         store,
         prefill_wc,
         decode_wc,
+        early,
     } = side;
     let BuiltPipeline {
         stages,
@@ -527,7 +541,7 @@ where
             DECODE_POOL_TAG,
             build_pd_speculative_decode_worker as WorkerBuildFn<_, _>,
         );
-    let flow = PpPdFlow::new(
+    let mut flow = PpPdFlow::new(
         std::rc::Rc::clone(&store),
         &prefill_cfg,
         |id, cluster| {
@@ -564,6 +578,17 @@ where
         &decode_factory,
         network,
     );
+    if let Some((trigger, select)) = early {
+        if let PdEarlyHandoff::AfterStage(stage) = trigger {
+            ensure!(
+                stage + 1 < layout.depth,
+                "pd: pd_early_handoff after-stage:{stage} must name a stage before the \
+                 pipeline's last (depth {})",
+                layout.depth
+            );
+        }
+        flow = flow.with_early_handoff(trigger, select);
+    }
     // Stage activations and KV pulls both go to `raw/gpu_cluster.parquet`.
     if let Some(dir) = log_dir.as_deref() {
         flow.cluster().borrow_mut().attach_logger(dir);

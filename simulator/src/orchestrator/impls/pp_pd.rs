@@ -25,18 +25,35 @@
 //! session's next round is placed on that head, where it hits its prompt and
 //! outputs.
 //!
+//! With `pd_early_handoff` the decode reserves a request's context before
+//! its prefill ends: at its arrival, at the formation of the microbatch
+//! carrying its last chunk, or when that microbatch finishes stage `S`. The
+//! head reports the last chunk at formation (`PipelineHeadEvent::
+//! EarlyHandoff`, with what each stage holds: all but that chunk); this flow
+//! sends `PdDecodeMsg::EarlyHandoff`s to one decode worker, chosen at the
+//! reservation (or at arrival, `pd_decode_select: arrival`), and the final
+//! `Handoff` follows to it. The rank pulls what the pipeline holds once both
+//! the reservation and the formation came, and the rest at the prefill's end
+//! (`request_ingress.rs`).
+//!
 //! Stage-to-stage activations and the KV pulls share the cluster, so one
 //! `ClusterNetwork` prices both: NVLink inside a domain, the inter fabric
 //! across domains.
 
+use std::collections::HashMap;
+
 use crate::common::{Request, RequestId, SharedRequests, Time, WorkerId};
+use crate::worker::config::{PdDecodeSelect, PdEarlyHandoff};
 use crate::worker::{
-    ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
-    PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg, SharedGpuCluster,
+    ClusterNetwork, GpuCluster, IterWorker, KvSource, PdDecodeEvent, PdDecodeMsg,
+    PipelineHeadEvent, PipelineHeadMsg, PipelineSendGroup, PipelineStageEvent, PipelineStageMsg,
+    SharedGpuCluster,
 };
 
 use super::super::{Flow, OrchAction, WorkerFactory};
-use super::pp::{PipelineHandoff, PpStagePoolConfig, PpStagePoolController, WritebackAck};
+use super::pp::{
+    EarlyPipelineHandoff, PipelineHandoff, PpStagePoolConfig, PpStagePoolController, WritebackAck,
+};
 use super::simple_dp::{SimpleDpPoolConfig, SimpleDpPoolController};
 
 /// Prefill pipelines (`H` heads, `S` later stages) feeding a decode pool of
@@ -56,6 +73,15 @@ where
     handed_off: Vec<PipelineHandoff>,
     decode_events: Vec<PdDecodeEvent>,
     writeback_acks: Vec<WritebackAck>,
+    /// `pd_early_handoff`: the early hand-offs taken this tick, the decode
+    /// worker each request went to (its later hand-offs follow), and what
+    /// the pipeline holds of a request whose worker is not chosen yet.
+    early: Vec<EarlyPipelineHandoff>,
+    early_route: HashMap<RequestId, WorkerId>,
+    held_source: HashMap<RequestId, KvSource>,
+    /// `pd_decode_select: arrival`: choose the decode worker at the
+    /// request's arrival on the prefill pool.
+    select_at_arrival: bool,
 }
 
 impl<H, S, WD> PpPdFlow<H, S, WD>
@@ -97,7 +123,20 @@ where
             handed_off: Vec::new(),
             decode_events: Vec::new(),
             writeback_acks: Vec::new(),
+            early: Vec::new(),
+            early_route: HashMap::new(),
+            held_source: HashMap::new(),
+            select_at_arrival: false,
         }
+    }
+
+    /// Reserve each request's context on a decode rank before its prefill
+    /// ends (`pd_early_handoff`), the decode worker chosen at the reservation
+    /// or, with `pd_decode_select: arrival`, at the request's arrival.
+    pub fn with_early_handoff(mut self, trigger: PdEarlyHandoff, select: PdDecodeSelect) -> Self {
+        self.prefill_pool = self.prefill_pool.with_early_trigger(trigger);
+        self.select_at_arrival = select == PdDecodeSelect::Arrival;
+        self
     }
 }
 
@@ -111,8 +150,29 @@ where
         let id = req.core.id;
         let prompt_tokens = u64::from(req.definition.prompt_tokens);
         let session = req.definition.session;
+        // A request with one output token completes on the prefill; the
+        // context handed off is its session's prefix and its prompt.
+        let handed_off = req.definition.target_output_tokens > 1;
+        let context_tokens = prompt_tokens + u64::from(session.declared_prefix_tokens());
         self.requests.borrow_mut().insert(req);
         self.prefill_pool.admit(id, prompt_tokens, session);
+        // `pd_early_handoff: arrival` reserves now; `pd_decode_select:
+        // arrival` chooses the decode worker now.
+        let reserve_now = self.prefill_pool.early_trigger() == Some(PdEarlyHandoff::Arrival);
+        if handed_off && (reserve_now || self.select_at_arrival) {
+            let head = self
+                .prefill_pool
+                .head_of(id)
+                .expect("an arrival is admitted to a pipeline");
+            let worker = self.decode_pool.admit_msg(PdDecodeMsg::EarlyHandoff {
+                req: id,
+                source: None,
+                tokens: context_tokens,
+                prefill_worker: head,
+                reservable: reserve_now,
+            });
+            self.early_route.insert(id, worker);
+        }
     }
 
     fn tick(&mut self, now: Time) -> Vec<OrchAction> {
@@ -120,13 +180,45 @@ where
         // the decode pool in the same tick.
         self.prefill_pool
             .tick_collect(now, &mut self.completed, &mut self.handed_off);
+        self.prefill_pool.take_early_handoffs(&mut self.early);
+        for early in std::mem::take(&mut self.early) {
+            let route = self.early_route.get(&early.req).copied();
+            if route.is_none() && !early.reservable {
+                // Held until the reservation chooses the decode worker.
+                if let Some(ready) = early.ready {
+                    self.held_source.insert(early.req, ready);
+                }
+                continue;
+            }
+            let msg = PdDecodeMsg::EarlyHandoff {
+                req: early.req,
+                source: early.ready.or_else(|| self.held_source.remove(&early.req)),
+                tokens: early.kv_tokens,
+                prefill_worker: early.head,
+                reservable: early.reservable,
+            };
+            match route {
+                Some(worker) => self.decode_pool.route_msg_to(worker, msg),
+                None => {
+                    let worker = self.decode_pool.admit_msg(msg);
+                    self.early_route.insert(early.req, worker);
+                }
+            }
+        }
         for handoff in self.handed_off.drain(..) {
-            self.decode_pool.admit_msg(PdDecodeMsg::Handoff {
+            self.held_source.remove(&handoff.req);
+            let msg = PdDecodeMsg::Handoff {
                 req: handoff.req,
                 source: handoff.source,
                 tokens: handoff.kv_tokens,
                 prefill_worker: handoff.head,
-            });
+            };
+            match self.early_route.remove(&handoff.req) {
+                Some(worker) => self.decode_pool.route_msg_to(worker, msg),
+                None => {
+                    self.decode_pool.admit_msg(msg);
+                }
+            }
         }
         // Write-backs the heads took in: the decodes holding them free them
         // in this tick.
@@ -198,7 +290,7 @@ mod tests {
     };
     use crate::orchestrator::{DpPlacementPolicy, UnifiedWorkerFactory};
     use crate::test_helpers::{text_request, FakeModel, FakeSpeculativeModel};
-    use crate::worker::config::PdRelease;
+    use crate::worker::config::{PdDecodeSelect, PdEarlyHandoff, PdRelease};
     use crate::worker::workers::iter::build_pd_speculative_decode_worker;
     use crate::worker::{
         build_pipeline_head_worker, build_pipeline_stage_worker, CostSource,
@@ -227,6 +319,23 @@ mod tests {
         release: PdRelease,
         writeback: bool,
         replicas: u16,
+    ) -> (Flow2, SharedRequests) {
+        build_flow_on(
+            release,
+            writeback,
+            replicas,
+            CostSource::analytic(100.0),
+            None,
+        )
+    }
+
+    /// [`build_flow_with`] on `network`, handing off `early`.
+    fn build_flow_on(
+        release: PdRelease,
+        writeback: bool,
+        replicas: u16,
+        network: CostSource,
+        early: Option<(PdEarlyHandoff, PdDecodeSelect)>,
     ) -> (Flow2, SharedRequests) {
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let model = Arc::new(FakeModel::for_ms(1.0));
@@ -257,6 +366,7 @@ mod tests {
             attn_kv_bytes: 1_000,
             pd_handoff: Some(release),
             pd_writeback: writeback,
+            pd_early_handoff: early.is_some(),
             prefix_tiers,
             ..WorkerConfig::default()
         };
@@ -279,7 +389,7 @@ mod tests {
             "decode",
             build_pd_speculative_decode_worker::<FakeSpeculativeModel>,
         );
-        let flow = PpPdFlow::new(
+        let mut flow = PpPdFlow::new(
             Rc::clone(&store),
             &PpStagePoolConfig {
                 replicas,
@@ -323,8 +433,11 @@ mod tests {
                 sticky_sessions: false,
             },
             &decode_factory,
-            CostSource::analytic(100.0),
+            network,
         );
+        if let Some((trigger, select)) = early {
+            flow = flow.with_early_handoff(trigger, select);
+        }
         (flow, store)
     }
 
@@ -504,6 +617,71 @@ mod tests {
             Some(32 + OUTPUT - 1),
             "round 1 ran on the pipeline holding round 0's write-back"
         );
+    }
+
+    /// One 256-token prompt (four 64-token chunks) on a slow fabric (100 B
+    /// per ms: each stage's 256-byte slice takes 2.56 ms), handed off early
+    /// as `early`; returns (prefill end, decode takeover) in ms.
+    fn early_run(early: Option<(PdEarlyHandoff, PdDecodeSelect)>) -> (f64, f64) {
+        let (mut flow, store) =
+            build_flow_on(PdRelease::Drop, false, 1, CostSource::analytic(1e-4), early);
+        let mut request = round(0, 256, 0, Time::ZERO);
+        request.definition.session = SessionInput::Standalone;
+        flow.on_arrival(request);
+        let mut completed = Vec::new();
+        for step in 0..1_000u64 {
+            for OrchAction::Complete { req } in flow.tick(Time::from_ms(step as f64 * 0.1)) {
+                completed.push(req);
+            }
+        }
+        assert_eq!(completed, vec![RequestId(0)], "{early:?}");
+        let s = store.borrow();
+        let r = &s[RequestId(0)];
+        assert_eq!(r.progress.output_tokens_emitted, OUTPUT, "{early:?}");
+        let at = |stage: PdStage| {
+            r.lifecycle
+                .stage_log
+                .iter()
+                .find(|event| event.code == stage as u16)
+                .map(|event| event.time.as_ms())
+                .expect("stage logged")
+        };
+        let takeover = at(PdStage::Decode);
+        assert_eq!(
+            r.telemetry.first_output_time.map(Time::as_ms),
+            Some(takeover)
+        );
+        (at(PdStage::PrefillDoneAwaitPull), takeover)
+    }
+
+    #[test]
+    fn an_early_hand_off_pulls_all_but_the_last_chunk_before_the_prefill_ends() {
+        let (end, takeover) = early_run(None);
+        // At the prefill's end the whole context: two 2.56 ms slices into one
+        // receive group.
+        assert!(takeover - end >= 5.0, "{end} {takeover}");
+        for select in [PdDecodeSelect::Reserve, PdDecodeSelect::Arrival] {
+            for trigger in [
+                PdEarlyHandoff::Arrival,
+                PdEarlyHandoff::Formation,
+                PdEarlyHandoff::AfterStage(0),
+            ] {
+                let (early_end, early_takeover) = early_run(Some((trigger, select)));
+                // The decode takes over sooner; the early pull shares the
+                // stages' send links with their activations, so the prefill
+                // itself may end a little later.
+                assert!(early_takeover < takeover, "{trigger:?} {select:?}");
+                assert!(early_end >= end, "{trigger:?} {select:?}");
+                // Pulled from formation on: only the last chunk's slices (64 B
+                // a stage, 1.28 ms) and a decode step are left at the end.
+                if trigger != PdEarlyHandoff::AfterStage(0) {
+                    assert!(
+                        early_takeover - early_end < 2.5,
+                        "{trigger:?} {select:?}: {early_end} {early_takeover}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
