@@ -37,10 +37,12 @@
 
 use std::sync::Arc;
 
+use crate::op::moe::MegaMoeBalancedReference;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
+use crate::timing::kernels::mega_moe::profiled_ep_size;
 use crate::timing::kernels::{
     MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaMoeKernel, MegaMoeKernelConfig,
     MegaMoeKernelInput, RmsNormMxfp8Kernel, RmsNormMxfp8KernelConfig, RmsNormMxfp8KernelInput,
@@ -111,6 +113,7 @@ pub struct MinimaxM4MegaMoeEpWorklet {
     post_norm: Op<RmsNormMxfp8Kernel>,
     gate: Op<MegaGateKernel>,
     mega_moe: Op<MegaMoeKernel>,
+    mega_moe_balanced: MegaMoeBalancedReference,
     shared: (
         Op<SingleGemmKernel>,
         Op<SiluAndMulKernel>,
@@ -118,6 +121,7 @@ pub struct MinimaxM4MegaMoeEpWorklet {
     ),
     post_norm_fused: Op<RmsNormMxfp8Kernel>,
     mega_moe_fused: Op<MegaMoeKernel>,
+    mega_moe_fused_balanced: MegaMoeBalancedReference,
 }
 
 impl MinimaxM4MegaMoeEpWorklet {
@@ -171,6 +175,7 @@ impl MinimaxM4MegaMoeEpWorklet {
             // path (the released shared expert is MXFP8).
             shared_dtype: DType::Mxfp8E4m3,
             max_tokens_per_rank: cfg.max_tokens_per_rank,
+            profiled_ep_size: profiled_ep_size(cfg.ep_size),
             expert_demand: cfg.expert_demand.clone(),
             placement: cfg.placement,
             skew_demand: None,
@@ -224,7 +229,16 @@ impl MinimaxM4MegaMoeEpWorklet {
             Ok(Op::new(name.clone(), Arc::new(build(name, cfg, bridge)?)))
         }
         let (gate_up, act, down) = r.shared;
+        let mega_moe_balanced =
+            MegaMoeBalancedReference::build(&mk("mega_moe"), [&r.mega_moe], bridge)?;
+        let mega_moe_fused_balanced = MegaMoeBalancedReference::build(
+            &mk("mega_moe_fused_shared"),
+            [&r.mega_moe_fused],
+            bridge,
+        )?;
         Ok(Self {
+            mega_moe_balanced,
+            mega_moe_fused_balanced,
             ep_size: r.ep_size,
             post_norm: op(
                 mk("post_norm"),
@@ -299,14 +313,23 @@ impl MinimaxM4MegaMoeEpWorklet {
         let (gate_up, act, down) = &self.shared;
         let mut norm = eval(&|| self.post_norm.kernel.eval(&norm_in));
         let gate = eval(&|| self.gate.kernel.eval(&gate_in));
-        let mut routed = eval(&|| self.mega_moe.kernel.eval(&group));
+        // A routed call reports its time above the forced-balance reference
+        // (routing_imbalance_ms); its own time is unchanged.
+        let routed_call = |op: &Op<MegaMoeKernel>, balanced: &MegaMoeBalancedReference| {
+            eval(&|| {
+                let mut metrics = op.kernel.eval(&group);
+                balanced.apply(&mut metrics, &group);
+                metrics
+            })
+        };
+        let mut routed = routed_call(&self.mega_moe, &self.mega_moe_balanced);
         let mut shared = [
             eval(&|| gate_up.kernel.eval(&gemm_in)),
             eval(&|| act.kernel.eval(&act_in)),
             eval(&|| down.kernel.eval(&gemm_in)),
         ];
         let mut fused_norm = eval(&|| self.post_norm_fused.kernel.eval(&norm_in));
-        let mut fused = eval(&|| self.mega_moe_fused.kernel.eval(&group));
+        let mut fused = routed_call(&self.mega_moe_fused, &self.mega_moe_fused_balanced);
         if fused_wins(
             &[fused_norm, fused],
             &[norm, routed, shared[0], shared[1], shared[2]],

@@ -1715,6 +1715,8 @@ pub(crate) mod tests {
                     "ep {ep} tp {tp}"
                 );
                 assert_eq!(expert.kernel_config["ep_size"], u32::from(ep));
+                // Wider than one profiling node: measured on an 8-rank rig.
+                assert_eq!(expert.kernel_config["profiled_ep_size"], 8);
             }
         }
     }
