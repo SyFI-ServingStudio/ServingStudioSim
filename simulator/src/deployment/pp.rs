@@ -21,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context};
 
 use crate::arch::build as arch_build;
-use crate::arch::contract::IterwiseUnifiedModel;
+use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
 use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::arch::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
@@ -134,6 +134,48 @@ pub(super) struct BuiltPipeline<S> {
     pub(super) kv_shares: PipelineKvShares,
     /// The whole pipeline's back-pass probe, when the arch batches it.
     pub(super) back_probe: Option<BackProbe>,
+    /// The most one link carries in a stage-to-stage hop ([`max_hop_bytes`]).
+    pub(super) max_hop_bytes: Option<u64>,
+}
+
+/// The bytes one link carries when a stage sends on the largest microbatch the
+/// worker forms: every attention-DP rank's `max_batch_tokens` filled by one
+/// fresh prompt, over the busiest hop. A stage sizes its own transfer
+/// (`pipeline_send_bytes`), else it sends `activation_bytes_per_token` a row,
+/// and the cluster spreads it evenly over the stage's GPUs, as at run time.
+/// `None` without a hop or a budget.
+fn max_hop_bytes<S: IterwiseUnifiedModel>(
+    stages: &[Arc<S>],
+    activation_bytes_per_token: u64,
+    max_batch_tokens: Option<u32>,
+) -> Option<u64> {
+    let tokens = max_batch_tokens?;
+    let (_, senders) = stages.split_last()?;
+    senders
+        .iter()
+        .map(|stage| {
+            let ranks = usize::from(stage.num_attn_dp_groups().max(1));
+            let batch = UnifiedArchInput {
+                groups: vec![
+                    ArchGroupInput {
+                        batch_tokens: tokens,
+                        prefill_tokens: tokens,
+                        prefill_chunk_pairs: vec![(0, tokens)],
+                        total_kv_len: tokens,
+                        ..ArchGroupInput::default()
+                    };
+                    ranks
+                ],
+                ..UnifiedArchInput::default()
+            };
+            let bytes = stage
+                .check_input(&batch)
+                .ok()
+                .and_then(|()| stage.pipeline_send_bytes(&batch))
+                .unwrap_or(u64::from(tokens) * ranks as u64 * activation_bytes_per_token);
+            bytes.div_ceil(u64::from(stage.gpus_per_replica().max(1)))
+        })
+        .max()
 }
 
 /// What to do with a [`BuiltPipeline`]: generic over the stage model, so a pp
@@ -170,6 +212,11 @@ pub(super) fn build_pipeline<V: PipelineVisitor, G>(
             let kv_shares = pipeline.pipeline_kv_shares();
             drop(guard);
             visitor.visit(BuiltPipeline {
+                max_hop_bytes: max_hop_bytes(
+                    pipeline.stages(),
+                    pipeline.activation_bytes_per_token(),
+                    worker_config.max_batch_tokens,
+                ),
                 stages: pipeline.stages().to_vec(),
                 layout: PipelineLayout {
                     depth: pipeline.pp_size(),
@@ -312,6 +359,11 @@ pub(super) fn build_pipeline<V: PipelineVisitor, G>(
             let kv_shares = pipeline.pipeline_kv_shares();
             drop(guard);
             visitor.visit(BuiltPipeline {
+                max_hop_bytes: max_hop_bytes(
+                    pipeline.stages(),
+                    pipeline.activation_bytes_per_token(),
+                    worker_config.max_batch_tokens,
+                ),
                 stages: pipeline.stages().to_vec(),
                 layout: PipelineLayout {
                     depth: pipeline.pp_size(),
@@ -359,6 +411,7 @@ impl PipelineVisitor for AssemblePipelines<'_> {
             kv_cache_layout,
             kv_shares,
             back_probe,
+            max_hop_bytes,
             ..
         } = pipeline;
         let head_model = Arc::clone(&stages[0]);
@@ -377,7 +430,7 @@ impl PipelineVisitor for AssemblePipelines<'_> {
                 depth: layout.depth,
                 placement: self.placement,
             },
-            build_activation_cost(&self.gpu_name, self.bridge)?,
+            build_activation_cost(&self.gpu_name, max_hop_bytes, self.bridge)?,
             move |id, cluster| {
                 build_pipeline_head_worker(
                     id,
@@ -550,14 +603,19 @@ pub(crate) fn validate_late_binding(owner: &str, config: &WorkerConfig) -> anyho
 }
 
 /// Stages of one pipeline share an NVLink domain, so activations move on the
-/// profiled `p2p_intra` curve.
-fn build_activation_cost(gpu_name: &str, bridge: &PerfApiBridge) -> anyhow::Result<CostSource> {
+/// profiled `p2p_intra` curve, measured up to their largest hop.
+fn build_activation_cost(
+    gpu_name: &str,
+    max_message_bytes: Option<u64>,
+    bridge: &PerfApiBridge,
+) -> anyhow::Result<CostSource> {
     let kernel = P2pIntraKernel::build(
         "pp_activation_transfer".to_string(),
         P2pIntraKernelConfig {
             backends: vec!["nccl"],
             gpu_name: gpu_name.to_string(),
             fabric: Fabric::Nvlink,
+            max_message_bytes,
         },
         bridge,
     )
@@ -740,5 +798,25 @@ mod tests {
             ..WorkerConfig::default()
         })
         .is_ok());
+    }
+
+    #[test]
+    fn the_largest_hop_is_a_full_microbatch_of_the_stage_before() {
+        use crate::test_helpers::FakeModel;
+        let stages = |n: usize| vec![Arc::new(FakeModel::for_ms(1.0)); n];
+        // One GPU a stage: GLM-5.3-Flash's 32 KiB a row at a 32768-row budget.
+        assert_eq!(
+            max_hop_bytes(&stages(4), 32_768, Some(32_768)),
+            Some(1 << 30)
+        );
+        // Four ranks fill their own budgets and send over a link each.
+        let dp4 = vec![Arc::new(FakeModel::with_dp_groups(1.0, 4)); 2];
+        assert_eq!(
+            max_hop_bytes(&dp4, 3 * 2 * 7168, Some(8192)),
+            Some(352_321_536)
+        );
+        // Nothing to size: no next stage, or no budget.
+        assert_eq!(max_hop_bytes(&stages(1), 32_768, Some(32_768)), None);
+        assert_eq!(max_hop_bytes(&stages(4), 32_768, None), None);
     }
 }

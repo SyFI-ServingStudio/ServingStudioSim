@@ -1,0 +1,84 @@
+# MiniMax-M4 study (B300, report deployment): colo_ep64/v31_ep64_m384. Source runs: /home/kanzhu/m4_runs/20261209_colo/runs/v31_ep64_m384_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 14400000.0
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags:
+  - speculative
+  request_rate: 1.0
+  run_to_end: false
+  system_idle_cap_s: 10.0
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/v31w300r10_k7.csv
+  trace_repeat: 1
+  tree_idle_cap_s: 300.0
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/colo_ep64/v31_ep64_m384/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 17
+  force_cache_build: false
+  kv_log_stride: 1024
+  log_level: warn
+  log_output_token_times: true
+  log_stage_transitions: false
+  quiet: false
+pools:
+  main:
+    groups:
+    - arch:
+        dp_size: 64
+        draft_tokens: 7
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        force_load_balance: false
+        fp8: true
+        max_batch_tokens: 384
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        num_redundant_experts: 64
+        routing: popularity
+        type: minimax_m4_dp_attn_ep_moe_dspark
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 178.8
+        batch_policy: mix
+        dp_placement: vllm-least-loaded
+        draft_tokens: 7
+        dram_tier_gb: 600.0
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        gpu_time_multiplier: 1.0
+        kv_admission_policy: full-footprint
+        kv_overhead: vllm
+        max_batch_tokens: 384
+        prefix_tier_balanced_load: false
+        prefix_tier_loading_area: 0.0
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        prefix_tier_unique_bytes: false
+        prefix_tier_warm_start: false
+        srpt: true
+        ssd_tier_gb: 2000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        tier_state_compression_ratio: 1.0
+        type: speculative
+        pending_order: shortest-prefill-first
+    placement: least-queued
+sweep:
+  concurrency:
+  - 128
+  - 256
+  - 512
+  - 1024
+  - 1536
+  - 2048
+  - 3072
+  - 4096
+  - 6144
+  - 8192
+  - 12288

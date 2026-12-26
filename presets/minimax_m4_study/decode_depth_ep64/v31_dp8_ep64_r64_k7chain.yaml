@@ -1,0 +1,70 @@
+# MiniMax-M4 study (B300, report deployment): decode_depth_ep64/v31_dp8_ep64_r64_k7chain. Source runs: /home/kanzhu/m4_runs/20261209_depth/b300/eplb/v31_dp8_ep64_r64_k7chain_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 1200000
+  input_file_format: text-generation-independent
+  input_file_tags:
+  - speculative
+  request_rate: 10.0
+  run_to_end: false
+  trace_files:
+  - trace/m4/decode/v31_full_chain_k7_x8.csv
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k7chain/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 71
+  force_cache_build: false
+  kv_log_stride: 1024
+  log_level: info
+  log_output_token_times: true
+  log_stage_transitions: false
+  quiet: false
+pools:
+  main:
+    groups:
+    - arch:
+        dp_size: 64
+        draft_tokens: 7
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        force_load_balance: false
+        fp8: true
+        max_batch_tokens: 8192
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        num_redundant_experts: 64
+        routing: popularity
+        type: minimax_m4_dp_attn_ep_moe_dspark
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 178.8
+        batch_policy: mix
+        dp_placement: vllm-least-loaded
+        draft_tokens: 7
+        dram_tier_gb: 150
+        dram_tier_gb_per_s: 50
+        dram_tier_writes: hbm-evictions-exclusive
+        kv_admission_policy: full-footprint
+        max_batch_tokens: 8192
+        ssd_tier_gb: 2000
+        ssd_tier_gb_per_s: 10
+        ssd_tier_writes: dram-evictions
+        type: speculative
+    placement: least-queued
+sweep:
+  concurrency:
+  - 64
+  - 128
+  - 256
+  - 384
+  - 512
+  - 768
+  - 1024
+  - 1536
+  - 2048
+  - 3072
+  - 4096
+  - 6144

@@ -1,0 +1,104 @@
+# MiniMax-M4 study (B300, report deployment): colo/pflay_v31_dp8_m8192. Source runs: /home/kanzhu/m4_runs/20261226_colo2/runs/pflay_v31_dp8_m8192_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 14400000.0
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: []
+  request_rate: 1.0
+  run_to_end: false
+  system_idle_cap_s: 10.0
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/v31w300r10.csv
+  trace_repeat: 1
+  tree_idle_cap_s: 300.0
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/colo/pflay_v31_dp8_m8192/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 17
+  force_cache_build: false
+  kv_log_stride: 256
+  log_level: warn
+  log_output_token_times: true
+  log_stage_transitions: false
+  quiet: false
+pools:
+  main:
+    groups:
+    - arch:
+        dp_size: 8
+        draft_tokens: 0
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        force_load_balance: false
+        fp8: true
+        max_batch_tokens: 8192
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        num_redundant_experts: 0
+        routing: popularity
+        type: minimax_m4_dp_attn_ep_moe_dspark
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        attn_gpu_memory_gb: 16.3
+        back_cap: none
+        back_flush: 'off'
+        back_flush_k: 16
+        back_rows: vllm-chunk
+        batch_policy: mix
+        dp_placement: vllm-least-loaded
+        dram_tier_gb: 100000.0
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: every-context
+        external_decode: true
+        force_schedule_after_ms: 10000.0
+        force_schedule_hits_first: false
+        force_schedule_hits_first_when_at_risk: false
+        gpu_time_multiplier: 1.0
+        kv_admission_policy: full-footprint
+        kv_overhead: vllm
+        late_budget_any_rank: false
+        late_budget_base_tokens: 0
+        load_budget_backlog_hi_tokens: 131072
+        load_budget_backlog_lo_tokens: 16384
+        load_budget_low_tokens: 2048
+        long_prefill_token_threshold: 0
+        max_batch_tokens: 8192
+        microbatch_split: greedy
+        min_microbatch_tokens: 0
+        pending_order: shortest-prefill-first
+        prefix_tier_balanced_load: false
+        prefix_tier_loading_area: 0.0
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        prefix_tier_unique_bytes: false
+        prefix_tier_warm_start: false
+        recurrent_state_anchor_stride: 1
+        recurrent_state_anchors: 0
+        recurrent_state_anchors_in_place: false
+        recurrent_state_checkpoints: 1
+        square_d0_ms: 10000.0
+        square_k: 3.0
+        square_lambda_per_s: 0.0
+        square_pad: false
+        square_tokens_per_s: 0.0
+        srpt: true
+        ssd_tier_gb: 0.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: every-context
+        tier_state_compression_ratio: 1.0
+        type: chunked_prefill
+    placement: least-queued
+sweep:
+  concurrency:
+  - 32
+  - 64
+  - 96
+  - 128
+  - 192
+  - 256
+  - 384
+  - 512
+  - 768

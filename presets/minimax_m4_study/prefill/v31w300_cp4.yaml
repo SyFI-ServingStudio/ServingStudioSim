@@ -1,0 +1,79 @@
+# MiniMax-M4 study (B300, report deployment): prefill/v31w300_cp4. Source runs: /home/kanzhu/m4_runs/20261209_norm/b300/prefill/runs/v31w300_cp4_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 14400000
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: []
+  request_rate: 1.0
+  run_to_end: false
+  system_idle_cap_s: 10.0
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/v31w300r10.csv
+  tree_idle_cap_s: 300.0
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/prefill/v31w300_cp4/c{concurrency}
+  cost_log_mode: full
+  force_cache_build: false
+  kv_log_stride: 256
+  log_level: warn
+  log_output_token_times: true
+  log_stage_transitions: false
+  quiet: false
+pools:
+  main:
+    groups:
+    - arch:
+        attention_prologue: fused
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        fp8: true
+        max_batch_tokens: 8192
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        routing: popularity
+        tp_size: 4
+        type: minimax_m4_cp_prefill_ep_moe
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        attn_gpu_memory_gb: 49.7
+        batch_policy: mix
+        dp_placement: vllm-least-loaded
+        dram_tier_gb: 4800
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        external_decode: true
+        force_schedule_after_ms: 10000.0
+        gpu_time_multiplier: 1.0
+        kv_admission_policy: full-footprint
+        kv_overhead: vllm
+        load_budget_backlog_hi_tokens: 131072
+        load_budget_backlog_lo_tokens: 16384
+        load_budget_low_tokens: 2048
+        max_batch_tokens: 8192
+        pending_order: shortest-prefill-first
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        srpt: true
+        ssd_tier_gb: 16000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        type: chunked_prefill
+    placement: least-queued
+sweep:
+  concurrency:
+  - 64
+  - 96
+  - 128
+  - 192
+  - 256
+  - 320
+  - 384
+  - 448
+  - 512
+  - 640
+  - 768
+  - 1024
+  - 1536

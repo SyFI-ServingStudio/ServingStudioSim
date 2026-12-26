@@ -504,6 +504,7 @@ where
         kv_cache_layout,
         kv_shares,
         back_probe,
+        max_hop_bytes,
     } = pipeline;
     // What crosses the wire is the stages' own cache; the decode must keep the
     // same per-token bytes and every state sent.
@@ -527,6 +528,7 @@ where
         "pd_kv_transfer",
         &dg.gpu,
         gpus,
+        max_hop_bytes,
         bridge,
     )?;
     let prefill_cfg = PpStagePoolConfig {

@@ -65,6 +65,15 @@ def test_nvfp4_quant_round_trips_representable_values() -> None:
     assert torch.equal(nv.nvfp4_dequant(q, sf, scale), x * 0.25)
 
 
+def test_the_reference_takes_a_rank_without_tokens() -> None:
+    # A ragged split may leave a rank with no rows; its reference still joins the collectives.
+    from profiling.runners.moe.mxfp4_fused_moe_reference import quantize_dequantize_mxfp8
+
+    codes, sf = nv.nvfp4_quant(torch.empty((0, 64)), torch.empty((0,)))
+    assert nv.nvfp4_dequant(codes, sf, torch.empty((0,))).shape == (0, 64)
+    assert quantize_dequantize_mxfp8(torch, torch.empty((0, 64))).shape == (0, 64)
+
+
 def test_derived_images_resolve_through_their_base_env() -> None:
     from profiling.container.images import (
         DERIVED_IMAGES,
