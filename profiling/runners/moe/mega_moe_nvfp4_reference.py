@@ -66,7 +66,7 @@ def nvfp4_dequant(packed: Any, sf: Any, scale: Any) -> Any:
     codes = torch.empty((m, k2 * 2), dtype=torch.int8, device=packed.device)
     codes[:, 0::2] = packed & 0x0F
     codes[:, 1::2] = (packed >> 4) & 0x0F
-    v = e2m1_values(codes).view(m, k2 * 2 // 16, 16) * sf.float().view(m, -1, 1)
+    v = e2m1_values(codes).view(m, k2 * 2 // 16, 16) * sf.float().view(m, k2 * 2 // 16, 1)
     return (v * scale.float().reshape(-1, 1, 1)).view(m, k2 * 2)
 
 

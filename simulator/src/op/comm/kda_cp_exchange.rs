@@ -63,6 +63,7 @@ impl KdaCpExchangeConfig {
                 backends: P2P_BACKENDS.to_vec(),
                 gpu_name: gpu_name.to_string(),
                 fabric: Fabric::Nvlink,
+                max_message_bytes: None,
             },
             num_heads,
             state_bytes,
