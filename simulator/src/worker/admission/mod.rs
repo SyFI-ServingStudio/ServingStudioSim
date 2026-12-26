@@ -157,7 +157,7 @@ pub trait MicrobatchAdmission<K: KvStore> {
     ) {
     }
     /// When the next write-back lands.
-    fn next_writeback_landing(&self, _kv_store: &K) -> Option<Time> {
+    fn next_writeback_landing(&self) -> Option<Time> {
         None
     }
     fn queued_requests(&self) -> u32;

@@ -174,6 +174,7 @@ mod tests {
                 tag: "req=42".to_string(),
                 send_end_ms: 9.0,
                 fabric: "infiniband",
+                solo_ms: 1.0,
             })
             .unwrap();
         logger.flush_all().unwrap();

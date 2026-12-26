@@ -7,19 +7,22 @@
 //!      [`GpuCluster::allocate`]; the resulting list is what L7 serializes into
 //!      `raw/run_meta.json` (the reporting subset is the `gpus` field; `groups`
 //!      / `cost` are `#[serde(skip)]`).
-//!   2. **Timing oracle** — per-**comm-group** send/recv free-times, fed by a
-//!      [`CostSource`] (profiled `p2p_inter` kernel or analytic bandwidth).
-//!      [`submit_transfer`](GpuCluster::submit_transfer) is called by PD decode
-//!      workers each handoff; compute is NOT modeled here (it lives in each
+//!   2. **Timing oracle** — the transfers in flight, priced by a [`CostSource`]
+//!      (profiled `p2p_inter` kernel or analytic bandwidth) and sharing the
+//!      comm groups' links. Compute is NOT modeled here (it lives in each
 //!      worker's iteration FSM via `start_iter → compute_end`).
 //!
-//! Why per-group state (not per-GPU): the members of a comm group always sync —
-//! every transfer using a group writes the same `send_free` (or `recv_free`) to
-//! every GPU in the range. Per-GPU storage duplicated that one value across the
-//! range and forced a O(count) loop on every submit; per-group state is O(1).
-//! Workers register their group once at construction ([`register_comm_group`])
-//! and receive a `u16` id that flows through `PrefillDone` / `Handoff` /
-//! `TransferPlan` — no `(base, count)` plumbing anymore.
+//! Transfers that share a link share its bandwidth max-min fairly
+//! (`gpu_cluster/flow_engine.rs`), so a transfer's landing moves when others
+//! start or end. A `submit_*` call therefore returns a [`TransferId`], not a
+//! time: the caller polls [`GpuCluster::landed`] and may sleep until
+//! [`GpuCluster::earliest_landing`].
+//!
+//! Why per-group state (not per-GPU): the members of a comm group always sync,
+//! so a group's links fill and drain together. Workers register their group
+//! once at construction ([`GpuCluster::register_comm_group`]) and receive a
+//! `u16` id that flows through `PrefillDone` / `Handoff` / `TransferPlan` — no
+//! `(base, count)` plumbing anymore.
 //!
 //! Why merge registry + timing: the two grow together as workers come online.
 //! Keeping them apart forced a two-phase "build inventory first, then build
@@ -50,7 +53,7 @@
 //! was built for, with each side's links capped by the NICs of the domains it
 //! spans. A deployment that fits one domain builds no inter curve
 //! ([`ClusterNetwork::within_domain`]). Each `gpu_cluster` log row records the
-//! chosen source's fabric. A group keeps separate send/recv free-times for the
+//! chosen source's fabric. A group has separate send/recv ports for the
 //! two hops: its NVLink ports and its NICs are different engines, so an
 //! inter-node KV pull does not delay the same GPUs' NVLink traffic (a
 //! pipeline's stage activations). With one NIC per GPU (the default; B200 and
@@ -70,22 +73,14 @@
 //! source is [`CostSource::ProxyKernel`] and its log rows read
 //! `<fabric>@<proxy gpu>`.
 //!
-//! Send/recv coupling: the two legs share a single `start` time =
-//! `max(now, all src.send_free, all dst.recv_free)`. A receiver cannot start
-//! pulling before the sender has a free send link to push from; a sender cannot
-//! start pushing before the receiver has a free recv link to drain into.
-//! Modeling them as independent legs (the previous shape) under-counted
-//! contention: a `dst.recv_free` could be written ahead of the actual byte
-//! arrival when the sender was the bottleneck, letting a subsequent transfer to
-//! the same dst start too early. Within the shared `start`, send/recv durations
-//! still differ when link counts differ (each side's `bytes/count` × link cost),
-//! and each side's free-time advances by its own duration — so the slower side
-//! still bounds `pull_end` = `max(send_end, recv_end)`. The whole object is
-//! shared (`Rc<RefCell<>>`, like `SharedRequests`) across the PD pools because a
-//! transfer touches GPUs owned by two different workers/pools.
+//! Send/recv coupling: a transfer moves at one speed on both sides. The side
+//! with fewer links bounds it, and the other side's links carry only what that
+//! speed needs, leaving the rest to other transfers. A gather or scatter is one
+//! such flow over all its groups, so alone it takes the latency once plus the
+//! slowest side's link time. The whole object is shared (`Rc<RefCell<>>`, like
+//! `SharedRequests`) across the PD pools because a transfer touches GPUs owned
+//! by two different workers/pools.
 
-// Connected to the cluster by the next change; its own tests drive it here.
-#[cfg_attr(not(test), allow(dead_code))]
 mod flow_engine;
 
 use std::cell::{OnceCell, RefCell};
@@ -104,6 +99,8 @@ use crate::timing::kernels::{
 };
 use crate::timing::PerfApiBridge;
 use crate::worker::kv::{KvAccounting, KvCacheReport, KvOverhead, SharedTiersReports};
+
+use flow_engine::{FlowEngine, FlowId, FlowSpec};
 
 /// One physical GPU and who owns it. The cluster's `gpus` field is a flat list
 /// of these (the reporting / `run_meta.json` subset); `pool` + `worker_id` make
@@ -149,6 +146,9 @@ pub enum CostSource {
         bytes_per_ms: f64,
         fabric: Option<Fabric>,
     },
+    /// A measured-like curve, `bytes -> ms`, with a latency floor.
+    #[cfg(test)]
+    Curve(fn(u64) -> f64),
 }
 
 impl CostSource {
@@ -176,6 +176,8 @@ impl CostSource {
             CostSource::ProxyKernel { label, .. } => label,
             CostSource::IntraKernel(k) => k.config.fabric.as_str(),
             CostSource::Analytic { fabric, .. } => fabric.map_or("analytic", Fabric::as_str),
+            #[cfg(test)]
+            CostSource::Curve(_) => "curve",
         }
     }
 
@@ -193,6 +195,8 @@ impl CostSource {
             CostSource::Analytic { bytes_per_ms, .. } => {
                 Time::from_ms(message_size_bytes as f64 / bytes_per_ms)
             }
+            #[cfg(test)]
+            CostSource::Curve(time_ms) => Time::from_ms(time_ms(message_size_bytes)),
         }
     }
 
@@ -201,11 +205,11 @@ impl CostSource {
     /// linearly to 0 bytes from the two smallest profiled sweep points (both deep
     /// in the latency-bound floor, so the extrapolation is ≈ the floor value):
     /// `α = 2·t(b0) − t(2·b0)`. `Analytic` is a pure bandwidth line with no floor
-    /// (α = 0). This is the cost a gather pays **once**, not per source.
+    /// (α = 0). A transfer pays it once, after its bytes, and it occupies no link.
     fn latency(&self) -> Time {
         match self {
             CostSource::Analytic { .. } => Time::ZERO,
-            CostSource::Kernel(_) | CostSource::ProxyKernel { .. } | CostSource::IntraKernel(_) => {
+            _ => {
                 // 2^10 = the p2p sweep floor (see p2p_inter.rs / p2p_intra.rs
                 // sweep_grid).
                 let b0 = 1024u64;
@@ -249,6 +253,77 @@ impl TransferCost {
                  (ClusterNetwork::within_domain)",
             ),
         }
+    }
+}
+
+/// A submitted transfer, until [`GpuCluster::landed`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransferId(u32);
+
+/// One flow's groups and bytes.
+#[derive(Clone, Debug)]
+enum Leg {
+    Transfer {
+        send_gid: u16,
+        recv_gid: u16,
+        bytes: u64,
+    },
+    Gather {
+        sources: Vec<(u16, u64)>,
+        recv_gid: u16,
+    },
+    Scatter {
+        send_gid: u16,
+        destinations: Vec<(u16, u64)>,
+    },
+}
+
+/// An engine flow: the transfer it belongs to, what it logs when it lands, and
+/// the legs that start then.
+struct FlowRecord {
+    transfer: TransferId,
+    submitted: Time,
+    solo: Time,
+    kind: &'static str,
+    tag: String,
+    /// `(send_gid, recv_gid, bytes, fabric)` per log row; empty without a log.
+    rows: Vec<(u16, u16, u64, &'static str)>,
+    then: Vec<(Leg, String)>,
+}
+
+/// A transfer's flows still moving, and its latest landing so far.
+struct TransferState {
+    open: Vec<FlowId>,
+    landed: Time,
+}
+
+/// One priced leg, before it is submitted to the engine.
+struct PricedLeg {
+    latency: Time,
+    work: Time,
+    ports: Vec<(u32, Time)>,
+    rows: Vec<(u16, u16, u64, &'static str)>,
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Send,
+    Recv,
+}
+
+/// The engine's port for one direction of a group's links on `hop`: its NVLink
+/// ports (`Intra`) and its NICs (`Inter`) are separate engines, so an
+/// inter-node pull does not slow the group's NVLink traffic.
+fn port(gid: u16, hop: Hop, direction: Direction) -> u32 {
+    u32::from(gid) * 4 + hop as u32 * 2 + direction as u32
+}
+
+/// Load `port` by `load` more, at most `work`: a group listed twice in one
+/// gather keeps the gather's uncontended time.
+fn add_load(ports: &mut Vec<(u32, Time)>, port: u32, load: Time, work: Time) {
+    match ports.iter_mut().find(|(other, _)| *other == port) {
+        Some((_, total)) => *total = (*total + load).min(work),
+        None => ports.push((port, load.min(work))),
     }
 }
 
@@ -460,11 +535,9 @@ struct PackCursor {
 
 /// One NCCL-style communication group: the contiguous block of GPU ids whose
 /// streams move data as a unit (an attention-shard set for a PD worker, an
-/// all-to-all group elsewhere). Each group carries both directional free-times
-/// — `send_free` for when it's acting as a transfer's src side, `recv_free` for
-/// when it's acting as the dst side — so one register-once group covers both
-/// directions a worker may operate in. Members of a group always sync; per-GPU
-/// stream state would duplicate the same value across the range.
+/// all-to-all group elsewhere). Each group has a send and a receive port per
+/// [`Hop`] ([`port`]), so one register-once group covers both directions a
+/// worker may operate in.
 #[derive(Clone, Copy, Debug)]
 struct CommGroup {
     /// First GPU id in this group; members are the contiguous block
@@ -473,14 +546,6 @@ struct CommGroup {
     base: u16,
     /// Number of GPUs = link count for aggregate-bandwidth math.
     count: u16,
-    /// Earliest time this group's send streams are idle, per [`Hop`]: the
-    /// NVLink ports (`Intra`) and the NICs (`Inter`) are separate engines, so
-    /// an inter-node pull does not hold the group's NVLink sends (stage
-    /// activations) and vice versa. A uniform or single-domain cluster routes
-    /// every transfer as `Intra`, so only slot 0 is ever used there.
-    send_free: [Time; 2],
-    /// Earliest time this group's recv streams are idle, per [`Hop`].
-    recv_free: [Time; 2],
     /// The worker that owns this group, supplied at registration. Lets
     /// `submit_transfer` resolve *both* endpoints of a transfer (sender = the
     /// `send_gid` group's owner, receiver = the `recv_gid` group's) into the
@@ -533,15 +598,14 @@ pub struct GpuCluster {
     /// `raw/run_meta.json` (the other two are runtime state).
     pub gpus: Vec<GpuInfo>,
     /// Comm groups registered by workers via [`register_comm_group`]. Indexed
-    /// by the `u16` id returned at registration time; each `submit_transfer`
-    /// touches exactly one src group + one dst group, no per-GPU loop.
+    /// by the `u16` id returned at registration time.
     #[serde(skip)]
     groups: Vec<CommGroup>,
     /// Per-link transfer cost per (src, dst) pair (see [`TransferCost`]).
     #[serde(skip)]
     cost: TransferCost,
     /// One-time per-link latency α of the intra / inter source (equal for a
-    /// uniform cost), evaluated on a hop's first gather and kept: α is a pure
+    /// uniform cost), evaluated on a hop's first transfer and kept: α is a pure
     /// function of the fixed curve. Lazy because a dry-run build constructs the
     /// cluster before any kernel cache exists.
     #[serde(skip)]
@@ -558,6 +622,17 @@ pub struct GpuCluster {
     /// every group is registered before the first transfer.
     #[serde(skip)]
     rail_peers: Vec<Option<Rc<[u16]>>>,
+    /// The bandwidth sharing between the transfers in flight.
+    #[serde(skip)]
+    engine: FlowEngine,
+    /// What each engine flow is for, by its id.
+    #[serde(skip)]
+    flows: Vec<Option<FlowRecord>>,
+    /// Submitted transfers not taken by [`Self::landed`] yet, by [`TransferId`].
+    #[serde(skip)]
+    transfers: Vec<Option<TransferState>>,
+    #[serde(skip)]
+    free_transfers: Vec<u32>,
     /// The `gpu_cluster` stream writer, attached once a log dir is available
     /// ([`attach_logger`](GpuCluster::attach_logger)). `None` for tests and
     /// no-log runs — `submit_transfer` then records nothing. One writer for the
@@ -601,6 +676,10 @@ impl GpuCluster {
             pack: PackCursor::default(),
             pd_transfer,
             rail_peers: Vec::new(),
+            engine: FlowEngine::new(),
+            flows: Vec::new(),
+            transfers: Vec::new(),
+            free_transfers: Vec::new(),
             logger: None,
             kv_caps: Vec::new(),
         }
@@ -687,8 +766,8 @@ impl GpuCluster {
 
     /// Attach the `gpu_cluster` log writer for this run, opening
     /// `<log_dir>/raw/gpu_cluster.parquet`. Called by the flow after building the
-    /// cluster (PD / AFD) when `cfg.io.log_dir` is set; every subsequent
-    /// [`submit_transfer`](GpuCluster::submit_transfer) then records one row. A
+    /// cluster (PD / AFD) when `cfg.io.log_dir` is set; every subsequent transfer
+    /// then records its rows when it lands. A
     /// failed open is logged and left as `None` (transfer timing still runs; only
     /// the log is absent) so a logging problem never aborts the sim.
     pub fn attach_logger(&mut self, log_dir: &Path) {
@@ -765,8 +844,6 @@ impl GpuCluster {
         self.groups.push(CommGroup {
             base,
             count,
-            send_free: [Time::ZERO; 2],
-            recv_free: [Time::ZERO; 2],
             owner_pool_tag: pool_tag,
             owner_worker_id: worker_id,
             nvl_domain,
@@ -816,60 +893,414 @@ impl GpuCluster {
             })
     }
 
-    /// Submit `bytes` from `send_gid` (acting as src) to `recv_gid` (acting as
-    /// dst), starting no earlier than `now`. Modeled as one **synchronized**
-    /// collective: the transfer begins only once both the src group's send
-    /// streams and the dst group's recv streams are idle, and both sides remain
-    /// busy until the **bottleneck** side finishes. So the duration is
-    /// `max(send_dur, recv_dur)` where each leg's hypothetical-at-full-bw time
-    /// is `bytes / side_count / per_link_bw`; the faster side is throttled
-    /// (buffers fill / drain at the slower side's pace) and its link is busy
-    /// for the full collective duration, not just its own. Returns the time
-    /// the KV is resident at the destination = `start + transfer_dur`.
-    /// `send_gid` and `recv_gid` may refer to the same group (a self-loop is a
-    /// no-op in practice but the API accepts it).
+    /// Submit `bytes` from `send_gid` to `recv_gid`, starting at `at` (later
+    /// than now is fine: it is queued until then). Alone it takes the slower
+    /// side's `link_time(bytes / links)`; sharing links, longer. `send_gid` and
+    /// `recv_gid` may be the same group.
     ///
     /// `kind` (a stable category literal, e.g. `pd_kv_pull`) and `tag` (a
-    /// free-form per-deployment identifier, often `""`) are recorded verbatim into
-    /// the `gpu_cluster` log alongside the resolved `start`/`end` window and both
-    /// endpoints' worker identity — but only when a [`NetworkLogger`] is attached;
-    /// otherwise they are ignored and `tag` is never cloned.
+    /// free-form per-deployment identifier, often `""`) label its
+    /// `gpu_cluster` log row, written when it lands.
     pub fn submit_transfer(
         &mut self,
-        now: Time,
+        at: Time,
         send_gid: u16,
         recv_gid: u16,
         bytes: u64,
         kind: &'static str,
         tag: &str,
-    ) -> Time {
+    ) -> TransferId {
+        let leg = Leg::Transfer {
+            send_gid,
+            recv_gid,
+            bytes,
+        };
+        self.submit_legs(at, kind, vec![(leg, tag.to_string(), Vec::new())])
+    }
+
+    /// Submit a **fan-in gather**: every `(send_gid, bytes)` in `sources`
+    /// delivers to `recv_gid` as ONE concurrent collective (e.g. the AFD ffn
+    /// side pulling each layer's input from all attn workers at once). Alone it
+    /// takes the per-link latency once, plus the longer of the slowest sender's
+    /// own transmission and the receiver's drain of the aggregate. Every sender
+    /// progresses at the collective's pace. A single-source gather takes the
+    /// same time as [`Self::submit_transfer`]. It logs one row per source.
+    pub fn submit_gather(
+        &mut self,
+        at: Time,
+        sources: &[(u16, u64)],
+        recv_gid: u16,
+        kind: &'static str,
+        tag: &str,
+    ) -> TransferId {
+        let leg = Leg::Gather {
+            sources: sources.to_vec(),
+            recv_gid,
+        };
+        self.submit_legs(at, kind, vec![(leg, tag.to_string(), Vec::new())])
+    }
+
+    /// Submit a **fan-out scatter**, the reverse of [`Self::submit_gather`]:
+    /// `send_gid` delivers each `(recv_gid, bytes)` slice in `destinations` as
+    /// ONE concurrent collective (a PD decode rank writing a session's context
+    /// back to a prefill pipeline, each stage receiving its own layers' slice).
+    /// It lands when every slice is resident, and logs one row per destination.
+    pub fn submit_scatter(
+        &mut self,
+        at: Time,
+        send_gid: u16,
+        destinations: &[(u16, u64)],
+        kind: &'static str,
+        tag: &str,
+    ) -> TransferId {
+        let leg = Leg::Scatter {
+            send_gid,
+            destinations: destinations.to_vec(),
+        };
+        self.submit_legs(at, kind, vec![(leg, tag.to_string(), Vec::new())])
+    }
+
+    /// Pull a handed-off request's KV from `source` into `recv_gid`: one
+    /// transfer of `receiver_bytes` from a single sender group, or the slices a
+    /// pipeline's stages each hold. It lands when every byte is resident at
+    /// `recv_gid`.
+    ///
+    /// Slices that stay inside `recv_gid`'s NVLink domain, or any pull under
+    /// [`PdTransfer::Owner`] / a NIC cap / a receiver with no rail peers, are one
+    /// gather into `recv_gid`. Otherwise the pull is **rail-balanced** across
+    /// the receiver's peers `P[0..D)` (the receiving worker's other groups of
+    /// the same size in its domain, by GPU id; the owner is `P[o]`): stage
+    /// `i`'s slice crosses the inter fabric into `P[(o + i) mod D]` over that
+    /// rank's own NIC (a same-domain stage goes to the owner), one gather per
+    /// peer with its stages; then each non-owner peer forwards what it received
+    /// to the owner over NVLink, starting when its gather has landed. Inter
+    /// legs log tag `rail`, NVLink hops `rail-nvlink`.
+    pub fn submit_kv_pull(
+        &mut self,
+        at: Time,
+        source: &KvSource,
+        recv_gid: u16,
+        receiver_bytes: impl FnOnce() -> u64,
+        kind: &'static str,
+        tag: &str,
+    ) -> TransferId {
+        let slices = match source {
+            KvSource::Group(send_gid) => {
+                return self.submit_transfer(at, *send_gid, recv_gid, receiver_bytes(), kind, tag)
+            }
+            KvSource::Slices(slices) => slices,
+        };
+        let Some((peers, owner, buckets)) = self.rail_buckets(recv_gid, slices) else {
+            return self.submit_gather(at, slices, recv_gid, kind, tag);
+        };
+        let mut legs = Vec::with_capacity(buckets.len());
+        for (p, bucket) in buckets.into_iter().enumerate() {
+            let bytes = self.live_bytes(&bucket);
+            if bytes == 0 {
+                continue;
+            }
+            let forward = Leg::Transfer {
+                send_gid: peers[p],
+                recv_gid,
+                bytes,
+            };
+            let leg = Leg::Gather {
+                sources: bucket,
+                recv_gid: peers[p],
+            };
+            let then = match p == owner {
+                true => Vec::new(),
+                false => vec![(forward, rail_tag(tag, RAIL_NVLINK_TAG))],
+            };
+            legs.push((leg, rail_tag(tag, RAIL_TAG), then));
+        }
+        self.submit_legs(at, kind, legs)
+    }
+
+    /// Write a decode rank's context back to a pipeline's stages: each
+    /// `(stage group, bytes)` slice of `destinations` from `source_gid`. The
+    /// reverse of [`Self::submit_kv_pull`]'s slices: one scatter when no slice
+    /// leaves the rank's NVLink domain (or under [`PdTransfer::Owner`], a NIC
+    /// cap, or no rail peers); otherwise rail-balanced: the owner scatters each
+    /// non-owner peer's pieces to it over NVLink, and each peer, once that
+    /// scatter has landed (the owner at once), scatters them to its stages over
+    /// its own NIC. Stage `i` maps to peer `P[(o + i) mod D]` as in the pull.
+    /// It lands when every stage holds its slice.
+    pub fn submit_kv_writeback(
+        &mut self,
+        at: Time,
+        source_gid: u16,
+        destinations: &[(u16, u64)],
+        kind: &'static str,
+        tag: &str,
+    ) -> TransferId {
+        let Some((peers, owner, buckets)) = self.rail_buckets(source_gid, destinations) else {
+            return self.submit_scatter(at, source_gid, destinations, kind, tag);
+        };
+        let mut staged: Vec<(u16, u64)> = Vec::new();
+        let mut from_peers = Vec::new();
+        let mut legs = Vec::new();
+        for (p, bucket) in buckets.into_iter().enumerate() {
+            let bytes = self.live_bytes(&bucket);
+            if bytes == 0 {
+                continue;
+            }
+            let leg = Leg::Scatter {
+                send_gid: peers[p],
+                destinations: bucket,
+            };
+            let leg_tag = rail_tag(tag, RAIL_TAG);
+            if p == owner {
+                legs.push((leg, leg_tag, Vec::new()));
+            } else {
+                staged.push((peers[p], bytes));
+                from_peers.push((leg, leg_tag));
+            }
+        }
+        if !staged.is_empty() {
+            let to_peers = Leg::Scatter {
+                send_gid: source_gid,
+                destinations: staged,
+            };
+            legs.push((to_peers, rail_tag(tag, RAIL_NVLINK_TAG), from_peers));
+        }
+        self.submit_legs(at, kind, legs)
+    }
+
+    /// When `id` landed, once: `None` while bytes are still moving at `now`,
+    /// and `id` is spent after `Some`. `now` must not go back between calls.
+    pub fn landed(&mut self, id: TransferId, now: Time) -> Option<Time> {
+        self.advance(now);
+        let state = self.transfers[id.0 as usize]
+            .as_ref()
+            .expect("a transfer is polled until it lands");
+        if !state.open.is_empty() || state.landed > now {
+            return None;
+        }
+        let landed = state.landed;
+        self.transfers[id.0 as usize] = None;
+        self.free_transfers.push(id.0);
+        Some(landed)
+    }
+
+    /// `id` cannot land before this. Exact while it runs at full speed with no
+    /// leg to follow; otherwise the caller asks again when it gets there.
+    pub fn earliest_landing(&self, id: TransferId) -> Time {
+        let state = self.transfers[id.0 as usize]
+            .as_ref()
+            .expect("a transfer is polled until it lands");
+        let flows = state.open.iter();
+        flows
+            .map(|&flow| self.engine.earliest_landing(flow))
+            .fold(state.landed, Time::max)
+    }
+
+    /// Take in every landing up to `now`, starting the legs that follow it.
+    fn advance(&mut self, now: Time) {
+        while let Some(flow) = self.engine.step(now) {
+            let record = self.flows[flow.id.index()].take().expect("a live flow");
+            let state = self.transfers[record.transfer.0 as usize]
+                .as_mut()
+                .expect("a transfer outlives its flows");
+            state.open.retain(|&open| open != flow.id);
+            state.landed = state.landed.max(flow.landed);
+            self.log(&record, flow.work_end, flow.landed);
+            for (leg, tag) in record.then {
+                let id = record.transfer;
+                self.start_leg(id, flow.landed, leg, record.kind, tag, Vec::new());
+            }
+        }
+    }
+
+    /// A transfer of `(leg, tag, legs that start when it lands)`, all from `at`.
+    fn submit_legs(
+        &mut self,
+        at: Time,
+        kind: &'static str,
+        legs: Vec<(Leg, String, Vec<(Leg, String)>)>,
+    ) -> TransferId {
+        let state = TransferState {
+            open: Vec::with_capacity(legs.len()),
+            landed: at,
+        };
+        let id = match self.free_transfers.pop() {
+            Some(slot) => {
+                self.transfers[slot as usize] = Some(state);
+                TransferId(slot)
+            }
+            None => {
+                self.transfers.push(Some(state));
+                TransferId(self.transfers.len() as u32 - 1)
+            }
+        };
+        for (leg, tag, then) in legs {
+            self.start_leg(id, at, leg, kind, tag, then);
+        }
+        id
+    }
+
+    fn start_leg(
+        &mut self,
+        id: TransferId,
+        at: Time,
+        leg: Leg,
+        kind: &'static str,
+        tag: String,
+        then: Vec<(Leg, String)>,
+    ) {
+        let Some(priced) = self.price(&leg) else {
+            debug_assert!(then.is_empty(), "a leg without bytes has none to pass on");
+            return;
+        };
+        let spec = FlowSpec {
+            at,
+            latency: priced.latency,
+            work: priced.work,
+            ports: priced.ports,
+        };
+        let record = FlowRecord {
+            transfer: id,
+            submitted: at,
+            solo: spec.solo(),
+            kind,
+            tag,
+            rows: priced.rows,
+            then,
+        };
+        let flow = self.engine.submit(spec);
+        if flow.index() >= self.flows.len() {
+            self.flows.resize_with(flow.index() + 1, || None);
+        }
+        self.flows[flow.index()] = Some(record);
+        let state = self.transfers[id.0 as usize].as_mut();
+        state.expect("an open transfer").open.push(flow);
+    }
+
+    /// The leg's uncontended time, split at the curve's latency, and the link
+    /// time it needs on each port. `None` when nothing moves.
+    fn price(&self, leg: &Leg) -> Option<PricedLeg> {
+        let (center, slices, center_side) = match leg {
+            Leg::Transfer {
+                send_gid,
+                recv_gid,
+                bytes,
+            } => return self.price_transfer(*send_gid, *recv_gid, *bytes),
+            Leg::Gather { sources, recv_gid } => (*recv_gid, sources, Direction::Recv),
+            Leg::Scatter {
+                send_gid,
+                destinations,
+            } => (*send_gid, destinations, Direction::Send),
+        };
+        let one = self.groups[center as usize];
+        if one.count == 0 {
+            return None;
+        }
+        // The one side carries the aggregate over the inter hop when any slice
+        // is off-domain, otherwise over the intra hop.
+        let mut one_hop = Hop::Intra;
+        let mut one_links = one.count;
+        let mut total_bytes = 0;
+        let mut latency = Time::ZERO;
+        let mut slowest = Time::ZERO;
+        let mut many: Vec<(u32, Time)> = Vec::with_capacity(slices.len() + 1);
+        let mut rows = Vec::new();
+        for &(gid, bytes) in slices {
+            let other = self.groups[gid as usize];
+            if bytes == 0 || other.count == 0 {
+                continue;
+            }
+            total_bytes += bytes;
+            let (hop, links, side, center_links) = match center_side {
+                Direction::Recv => {
+                    let (hop, send_links, recv_links) = self.route(&other, &one);
+                    (hop, send_links, Direction::Send, recv_links)
+                }
+                Direction::Send => {
+                    let (hop, send_links, recv_links) = self.route(&one, &other);
+                    (hop, recv_links, Direction::Recv, send_links)
+                }
+            };
+            if hop == Hop::Inter && one_hop == Hop::Intra {
+                one_hop = Hop::Inter;
+                one_links = center_links;
+            }
+            latency = latency.max(self.hop_latency(hop));
+            let link_work = self.link_work(hop, bytes, links);
+            slowest = slowest.max(link_work);
+            many.push((port(gid, hop, side), link_work));
+            if self.logger.is_some() {
+                let (send, recv) = match center_side {
+                    Direction::Recv => (gid, center),
+                    Direction::Send => (center, gid),
+                };
+                rows.push((send, recv, bytes, self.cost.source(hop).fabric_label()));
+            }
+        }
+        if many.is_empty() {
+            return None;
+        }
+        let aggregate = self.link_work(one_hop, total_bytes, one_links);
+        let work = slowest.max(aggregate);
+        let mut ports = Vec::with_capacity(many.len() + 1);
+        for (port, load) in many {
+            add_load(&mut ports, port, load, work);
+        }
+        ports.push((port(center, one_hop, center_side), aggregate));
+        Some(PricedLeg {
+            latency,
+            work,
+            ports,
+            rows,
+        })
+    }
+
+    fn price_transfer(&self, send_gid: u16, recv_gid: u16, bytes: u64) -> Option<PricedLeg> {
         let s = self.groups[send_gid as usize];
         let r = self.groups[recv_gid as usize];
         if s.count == 0 || r.count == 0 {
-            return now;
+            return None;
         }
         let (hop, send_links, recv_links) = self.route(&s, &r);
         let cost = self.cost.source(hop);
-        let send_per_link = (bytes as f64 / send_links as f64).round() as u64;
-        let recv_per_link = (bytes as f64 / recv_links as f64).round() as u64;
-        let send_dur = cost.link_time(send_per_link);
-        let recv_dur = cost.link_time(recv_per_link);
-        let fabric = cost.fabric_label();
-        // Slower side bounds the collective; faster side is held throttled at
-        // the bottleneck pace, so both links stay busy for the same window.
-        let transfer_dur = send_dur.max(recv_dur);
-        let h = hop as usize;
-        let start = now.max(s.send_free[h]).max(r.recv_free[h]);
-        let end = start + transfer_dur;
-        self.groups[send_gid as usize].send_free[h] = end;
-        self.groups[recv_gid as usize].recv_free[h] = end;
-        // Record the on-wire window (incl. queueing) with both endpoints resolved
-        // from the two groups' owners. A logging failure warns but never aborts
-        // the transfer — the timing above is already committed.
-        if let Some(logger) = self.logger.as_mut() {
-            if let Err(e) = logger.record(GpuClusterEntry {
-                net_start_ms: start.as_ms(),
-                net_end_ms: end.as_ms(),
+        let send = cost.link_time(per_link(bytes, send_links));
+        let recv = cost.link_time(per_link(bytes, recv_links));
+        let solo = send.max(recv);
+        // A measured point may lie below the extrapolated latency.
+        let latency = self.hop_latency(hop).min(solo);
+        let work = |link_time: Time| link_time.max(latency) - latency;
+        let rows = match self.logger {
+            Some(_) => vec![(send_gid, recv_gid, bytes, cost.fabric_label())],
+            None => Vec::new(),
+        };
+        Some(PricedLeg {
+            latency,
+            work: solo - latency,
+            ports: vec![
+                (port(send_gid, hop, Direction::Send), work(send)),
+                (port(recv_gid, hop, Direction::Recv), work(recv)),
+            ],
+            rows,
+        })
+    }
+
+    /// Link time of `bytes` spread over `links`, without the latency.
+    fn link_work(&self, hop: Hop, bytes: u64, links: u16) -> Time {
+        let link_time = self.cost.source(hop).link_time(per_link(bytes, links));
+        Time::from_ms((link_time.as_ms() - self.hop_latency(hop).as_ms()).max(0.0))
+    }
+
+    /// One `gpu_cluster` row per endpoint pair of a landed flow. A logging
+    /// failure warns but never aborts the run.
+    fn log(&mut self, record: &FlowRecord, work_end: Time, landed: Time) {
+        let Some(logger) = self.logger.as_mut() else {
+            return;
+        };
+        for &(send_gid, recv_gid, bytes, fabric) in &record.rows {
+            let s = self.groups[send_gid as usize];
+            let r = self.groups[recv_gid as usize];
+            let entry = GpuClusterEntry {
+                net_start_ms: record.submitted.as_ms(),
+                net_end_ms: landed.as_ms(),
                 src_pool_tag: s.owner_pool_tag,
                 src_worker_id: s.owner_worker_id,
                 dst_pool_tag: r.owner_pool_tag,
@@ -879,124 +1310,16 @@ impl GpuCluster {
                 send_count: s.count,
                 recv_count: r.count,
                 bytes,
-                kind,
-                tag: tag.to_string(),
-                // Coupled transfer: the sender is held for the whole collective,
-                // so its link frees at `end` (no early release, unlike a gather).
-                send_end_ms: end.as_ms(),
+                kind: record.kind,
+                tag: record.tag.clone(),
+                send_end_ms: work_end.as_ms(),
                 fabric,
-            }) {
+                solo_ms: record.solo.as_ms(),
+            };
+            if let Err(e) = logger.record(entry) {
                 tracing::warn!("gpu_cluster log record failed: {e:#}");
             }
         }
-        end
-    }
-
-    /// Pull a handed-off request's KV from `source` into `recv_gid`: one
-    /// [`Self::submit_transfer`] of `receiver_bytes` from a single sender group,
-    /// or the slices a pipeline's stages each hold. Returns when every byte is
-    /// resident at `recv_gid`.
-    ///
-    /// Slices that stay inside `recv_gid`'s NVLink domain, or any pull under
-    /// [`PdTransfer::Owner`] / a NIC cap / a receiver with no rail peers, are one
-    /// [`Self::submit_gather`] into `recv_gid`. Otherwise the pull is
-    /// **rail-balanced** across the receiver's peers `P[0..D)` (the receiving
-    /// worker's other groups of the same size in its domain, by GPU id; the
-    /// owner is `P[o]`): stage `i`'s slice crosses the inter fabric into
-    /// `P[(o + i) mod D]` over that rank's own NIC (a same-domain stage goes to
-    /// the owner), one [`Self::submit_gather`] per peer with its stages; then
-    /// each non-owner peer forwards what it received to the owner over NVLink
-    /// (one [`Self::submit_transfer`] on the intra source, starting when that
-    /// peer's gather has landed, submitted in landing order so they queue on
-    /// the owner's NVLink receive). The pull completes when the last piece is
-    /// on the owner. Inter legs log tag `rail`, NVLink hops `rail-nvlink`.
-    pub fn submit_kv_pull(
-        &mut self,
-        now: Time,
-        source: &KvSource,
-        recv_gid: u16,
-        receiver_bytes: impl FnOnce() -> u64,
-        kind: &'static str,
-        tag: &str,
-    ) -> Time {
-        match source {
-            KvSource::Group(send_gid) => {
-                self.submit_transfer(now, *send_gid, recv_gid, receiver_bytes(), kind, tag)
-            }
-            KvSource::Slices(slices) => match self.rail_buckets(recv_gid, slices) {
-                None => self.submit_gather(now, slices, recv_gid, kind, tag),
-                Some((peers, owner, buckets)) => {
-                    let leg_tag = rail_tag(tag, RAIL_TAG);
-                    let hop_tag = rail_tag(tag, RAIL_NVLINK_TAG);
-                    let mut done = now;
-                    let mut forwards: Vec<(Time, u16, u64)> = Vec::new();
-                    for (p, bucket) in buckets.iter().enumerate() {
-                        if bucket.is_empty() {
-                            continue;
-                        }
-                        let landed = self.submit_gather(now, bucket, peers[p], kind, &leg_tag);
-                        let bytes = self.live_bytes(bucket);
-                        if p == owner {
-                            done = done.max(landed);
-                        } else if bytes > 0 {
-                            forwards.push((landed, peers[p], bytes));
-                        }
-                    }
-                    forwards.sort_by_key(|&(landed, peer, _)| (landed, peer));
-                    for (landed, peer, bytes) in forwards {
-                        let on_owner =
-                            self.submit_transfer(landed, peer, recv_gid, bytes, kind, &hop_tag);
-                        done = done.max(on_owner);
-                    }
-                    done
-                }
-            },
-        }
-    }
-
-    /// Write a decode rank's context back to a pipeline's stages: each
-    /// `(stage group, bytes)` slice of `destinations` from `source_gid`. The
-    /// reverse of [`Self::submit_kv_pull`]'s slices: one [`Self::submit_scatter`]
-    /// when no slice leaves the rank's NVLink domain (or under
-    /// [`PdTransfer::Owner`], a NIC cap, or no rail peers); otherwise
-    /// rail-balanced: the owner scatters each non-owner peer's pieces to it
-    /// over NVLink (one [`Self::submit_scatter`] on the intra source), and each
-    /// peer, once its pieces are there (the owner at once), scatters them to
-    /// its stages over its own NIC. Stage `i` maps to peer `P[(o + i) mod D]`
-    /// as in the pull. Returns when every stage holds its slice.
-    pub fn submit_kv_writeback(
-        &mut self,
-        now: Time,
-        source_gid: u16,
-        destinations: &[(u16, u64)],
-        kind: &'static str,
-        tag: &str,
-    ) -> Time {
-        let Some((peers, owner, buckets)) = self.rail_buckets(source_gid, destinations) else {
-            return self.submit_scatter(now, source_gid, destinations, kind, tag);
-        };
-        let leg_tag = rail_tag(tag, RAIL_TAG);
-        let hop_tag = rail_tag(tag, RAIL_NVLINK_TAG);
-        let staged: Vec<(u16, u64)> = buckets
-            .iter()
-            .enumerate()
-            .filter(|&(p, _)| p != owner)
-            .map(|(p, bucket)| (peers[p], self.live_bytes(bucket)))
-            .filter(|&(_, bytes)| bytes > 0)
-            .collect();
-        let on_peers = match staged.is_empty() {
-            true => now,
-            false => self.submit_scatter(now, source_gid, &staged, kind, &hop_tag),
-        };
-        let mut done = now;
-        for (p, bucket) in buckets.iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let at = if p == owner { now } else { on_peers };
-            done = done.max(self.submit_scatter(at, peers[p], bucket, kind, &leg_tag));
-        }
-        done
     }
 
     /// Bytes of `slices` that move: non-empty slices on non-empty groups.
@@ -1100,246 +1423,11 @@ impl GpuCluster {
         self.rail_peers[gid as usize] = Some(Rc::clone(&peers));
         peers
     }
-
-    /// Submit a **fan-in gather**: every `(send_gid, bytes)` in `sources` delivers
-    /// to `recv_gid` as ONE concurrent collective (e.g. the AFD ffn side pulling
-    /// each layer's input from all attn workers at once). Unlike N separate
-    /// [`submit_transfer`](Self::submit_transfer) calls — which serialize on the
-    /// shared `recv_gid` and pay the wire latency once per source — a gather:
-    ///   - pays the per-link latency **once** (`α`, overlapped across all sources);
-    ///   - runs the senders **in parallel**, each holding its own send links only
-    ///     for its transmission slice (`transfer_time`, latency-stripped), so a
-    ///     sender is free for its next push as soon as its bytes are on the wire;
-    ///   - drains the **aggregate** byte total across the receiver's links.
-    /// Duration = `α + max(slowest sender transmission, receiver aggregate drain)`;
-    /// returns the time all bytes are resident at `recv_gid`. A single-source
-    /// gather has the same arrival as `submit_transfer` (α + max ≡ link_time), but
-    /// frees the sender after its own slice rather than the coupled collective.
-    ///
-    /// `kind`/`tag` are logged per source over the shared `[start, arrival]` window
-    /// (only when a [`NetworkLogger`] is attached; `tag` is cloned per source then).
-    pub fn submit_gather(
-        &mut self,
-        now: Time,
-        sources: &[(u16, u64)],
-        recv_gid: u16,
-        kind: &'static str,
-        tag: &str,
-    ) -> Time {
-        let r = self.groups[recv_gid as usize];
-        if r.count == 0 {
-            return now;
-        }
-        // Live sources only: non-empty bytes over a non-empty sender group. The
-        // collective can't start until every involved send link AND the recv link
-        // is idle. Each source routes on its own (src, recv) hop; `live` carries
-        // (send_gid, bytes, send_links, xfer, fabric).
-        //
-        // `xfer` = each sender's bandwidth-only transmission slice `link_time −
-        // α`: the time it actively pushes bits, latency stripped (the collective
-        // pays α once, not per sender). It is reused three times below — the
-        // send-side bound, `send_free`, and the log row — so it is evaluated ONCE
-        // per source. α itself is the precomputed per-hop latency.
-        let mut live: Vec<(u16, u64, u16, Time, &'static str)> = Vec::with_capacity(sources.len());
-        let mut total_bytes: u64 = 0;
-        // Each sender's link (its hop's free-time) must be idle; the receiver's
-        // is added once its hop is known.
-        let mut start = now;
-        // The receiver drains over the inter hop when any source is off-domain
-        // (those bytes arrive through its NICs); otherwise over the intra hop.
-        let mut recv_hop = Hop::Intra;
-        let mut recv_links = r.count;
-        let mut alpha = Time::ZERO;
-        let mut send_hops: Vec<Hop> = Vec::with_capacity(sources.len());
-        for &(sg, bytes) in sources {
-            let s = self.groups[sg as usize];
-            if bytes == 0 || s.count == 0 {
-                continue;
-            }
-            total_bytes += bytes;
-            let (hop, send_links, hop_recv_links) = self.route(&s, &r);
-            start = start.max(s.send_free[hop as usize]);
-            if hop == Hop::Inter && recv_hop == Hop::Intra {
-                recv_hop = Hop::Inter;
-                recv_links = hop_recv_links;
-            }
-            let cost = self.cost.source(hop);
-            let hop_alpha = self.hop_latency(hop);
-            alpha = alpha.max(hop_alpha);
-            let per_link = (bytes as f64 / send_links as f64).round() as u64;
-            let xfer =
-                Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
-            live.push((sg, bytes, s.count, xfer, cost.fabric_label()));
-            send_hops.push(hop);
-        }
-        if live.is_empty() {
-            return now;
-        }
-        let start = start.max(r.recv_free[recv_hop as usize]);
-        // Senders push in parallel: the send-side bound is the slowest single
-        // sender's transmission slice (each over its own links), NOT the sum.
-        let mut send_xfer_max = Time::ZERO;
-        for &(_, _, _, xfer, _) in &live {
-            send_xfer_max = send_xfer_max.max(xfer);
-        }
-        // The receiver drains the aggregate byte total across its links.
-        let recv_per_link = (total_bytes as f64 / recv_links as f64).round() as u64;
-        let recv_xfer = Time::from_ms(
-            (self.cost.source(recv_hop).link_time(recv_per_link).as_ms()
-                - self.hop_latency(recv_hop).as_ms())
-            .max(0.0),
-        );
-        // Latency paid ONCE for the whole gather (overlapped across sources).
-        let arrival = start + alpha + send_xfer_max.max(recv_xfer);
-        // Bookkeeping: each sender frees after its own transmission slice (no
-        // latency, no coupling to the collective); the receiver is busy until
-        // every byte lands (preserves the "recv_free tracks resident time" rule).
-        for (&(sg, _, _, xfer, _), &hop) in live.iter().zip(&send_hops) {
-            self.groups[sg as usize].send_free[hop as usize] = start + xfer;
-        }
-        self.groups[recv_gid as usize].recv_free[recv_hop as usize] = arrival;
-        // One log row per source over the shared window (resolved endpoints).
-        if self.logger.is_some() {
-            for &(sg, bytes, count, xfer, fabric) in &live {
-                let s = self.groups[sg as usize];
-                // Sender frees after its own transmission slice (latency-stripped) —
-                // strictly before `arrival`, so the send slice ends inside the
-                // collective's window (the overlap `analyze trace` visualizes).
-                let send_end = start + xfer;
-                let entry = GpuClusterEntry {
-                    net_start_ms: start.as_ms(),
-                    net_end_ms: arrival.as_ms(),
-                    src_pool_tag: s.owner_pool_tag,
-                    src_worker_id: s.owner_worker_id,
-                    dst_pool_tag: r.owner_pool_tag,
-                    dst_worker_id: r.owner_worker_id,
-                    send_gid: sg,
-                    recv_gid,
-                    send_count: count,
-                    recv_count: r.count,
-                    bytes,
-                    kind,
-                    tag: tag.to_string(),
-                    send_end_ms: send_end.as_ms(),
-                    fabric,
-                };
-                if let Some(logger) = self.logger.as_mut() {
-                    if let Err(e) = logger.record(entry) {
-                        tracing::warn!("gpu_cluster gather log record failed: {e:#}");
-                    }
-                }
-            }
-        }
-        arrival
-    }
 }
 
-impl GpuCluster {
-    /// Submit a **fan-out scatter**, the reverse of [`Self::submit_gather`]:
-    /// `send_gid` delivers each `(recv_gid, bytes)` slice in `destinations` as
-    /// ONE concurrent collective (a PD decode rank writing a session's context
-    /// back to a prefill pipeline, each stage receiving its own layers' slice).
-    /// Each slice routes on its own (sender, receiver) hop. The collective
-    /// starts once the sender and every receiver are idle, pays the per-link
-    /// latency once, and lasts `α + max(sender aggregate drain, slowest
-    /// receiver's slice)`; returns when every slice is resident. The sender is
-    /// busy until then; each receiver only until its own slice has arrived.
-    ///
-    /// `kind`/`tag` are logged per destination over the shared `[start,
-    /// arrival]` window (only when a [`NetworkLogger`] is attached).
-    pub fn submit_scatter(
-        &mut self,
-        now: Time,
-        send_gid: u16,
-        destinations: &[(u16, u64)],
-        kind: &'static str,
-        tag: &str,
-    ) -> Time {
-        let s = self.groups[send_gid as usize];
-        if s.count == 0 {
-            return now;
-        }
-        // Live destinations: (recv_gid, bytes, recv_count, xfer, fabric),
-        // `xfer` each receiver's latency-stripped ingest of its slice.
-        let mut live: Vec<(u16, u64, u16, Time, &'static str)> =
-            Vec::with_capacity(destinations.len());
-        let mut total_bytes: u64 = 0;
-        let mut start = now;
-        // The sender drains over the inter hop when any destination is
-        // off-domain; otherwise over the intra hop.
-        let mut send_hop = Hop::Intra;
-        let mut send_links = s.count;
-        let mut alpha = Time::ZERO;
-        let mut recv_hops: Vec<Hop> = Vec::with_capacity(destinations.len());
-        for &(rg, bytes) in destinations {
-            let r = self.groups[rg as usize];
-            if bytes == 0 || r.count == 0 {
-                continue;
-            }
-            total_bytes += bytes;
-            let (hop, hop_send_links, recv_links) = self.route(&s, &r);
-            start = start.max(r.recv_free[hop as usize]);
-            if hop == Hop::Inter && send_hop == Hop::Intra {
-                send_hop = Hop::Inter;
-                send_links = hop_send_links;
-            }
-            let cost = self.cost.source(hop);
-            let hop_alpha = self.hop_latency(hop);
-            alpha = alpha.max(hop_alpha);
-            let per_link = (bytes as f64 / recv_links as f64).round() as u64;
-            let xfer =
-                Time::from_ms((cost.link_time(per_link).as_ms() - hop_alpha.as_ms()).max(0.0));
-            live.push((rg, bytes, r.count, xfer, cost.fabric_label()));
-            recv_hops.push(hop);
-        }
-        if live.is_empty() {
-            return now;
-        }
-        let start = start.max(s.send_free[send_hop as usize]);
-        let recv_xfer_max = live
-            .iter()
-            .map(|&(_, _, _, xfer, _)| xfer)
-            .fold(Time::ZERO, Time::max);
-        let send_per_link = (total_bytes as f64 / send_links as f64).round() as u64;
-        let send_xfer = Time::from_ms(
-            (self.cost.source(send_hop).link_time(send_per_link).as_ms()
-                - self.hop_latency(send_hop).as_ms())
-            .max(0.0),
-        );
-        let arrival = start + alpha + send_xfer.max(recv_xfer_max);
-        self.groups[send_gid as usize].send_free[send_hop as usize] = arrival;
-        for (&(rg, _, _, xfer, _), &hop) in live.iter().zip(&recv_hops) {
-            self.groups[rg as usize].recv_free[hop as usize] = start + alpha + xfer;
-        }
-        if self.logger.is_some() {
-            for &(rg, bytes, count, _, fabric) in &live {
-                let r = self.groups[rg as usize];
-                let entry = GpuClusterEntry {
-                    net_start_ms: start.as_ms(),
-                    net_end_ms: arrival.as_ms(),
-                    src_pool_tag: s.owner_pool_tag,
-                    src_worker_id: s.owner_worker_id,
-                    dst_pool_tag: r.owner_pool_tag,
-                    dst_worker_id: r.owner_worker_id,
-                    send_gid,
-                    recv_gid: rg,
-                    send_count: s.count,
-                    recv_count: count,
-                    bytes,
-                    kind,
-                    tag: tag.to_string(),
-                    send_end_ms: arrival.as_ms(),
-                    fabric,
-                };
-                if let Some(logger) = self.logger.as_mut() {
-                    if let Err(e) = logger.record(entry) {
-                        tracing::warn!("gpu_cluster scatter log record failed: {e:#}");
-                    }
-                }
-            }
-        }
-        arrival
-    }
+/// Each link's share of `bytes`.
+fn per_link(bytes: u64, links: u16) -> u64 {
+    (bytes as f64 / links as f64).round() as u64
 }
 
 /// Where a handed-off request's KV sits on the prefill side, as a PD hand-off
@@ -1388,9 +1476,28 @@ mod tests {
         c.register_comm_group(base, count, "test", 0)
     }
 
-    /// Submit a transfer with a throwaway `kind`/`tag` (no logger attached).
-    fn xfer(c: &mut GpuCluster, now: Time, s: u16, d: u16, bytes: u64) -> Time {
-        c.submit_transfer(now, s, d, bytes, "test", "")
+    /// Start a transfer with a throwaway `kind`/`tag` (no logger attached).
+    fn start(c: &mut GpuCluster, s: u16, d: u16, bytes: u64) -> TransferId {
+        c.submit_transfer(Time::ZERO, s, d, bytes, "test", "")
+    }
+
+    /// When `id` lands with nothing further submitted.
+    fn land(c: &mut GpuCluster, id: TransferId) -> Time {
+        c.landed(id, Time::from_ms(1e6)).expect("landed by now")
+    }
+
+    /// A transfer from 0, run to its landing: groups used one after another
+    /// here never share.
+    fn xfer(c: &mut GpuCluster, s: u16, d: u16, bytes: u64) -> Time {
+        let id = start(c, s, d, bytes);
+        land(c, id)
+    }
+
+    /// A curve like the measured ones: a 30 µs floor, then a bandwidth that
+    /// grows with the message.
+    fn curve_ms(bytes: u64) -> f64 {
+        let bytes = bytes as f64;
+        0.030_617 + bytes / 48.7e6 + 1e-6 * bytes.sqrt()
     }
 
     #[test]
@@ -1400,7 +1507,7 @@ mod tests {
         let s = reg(&mut c, 0, 8);
         let d = reg(&mut c, 8, 2);
         let bytes = 8_000_000u64; // 8 MB
-        let end = xfer(&mut c, Time::ZERO, s, d, bytes);
+        let end = xfer(&mut c, s, d, bytes);
         // send: (8e6/8)/1e6 = 1ms; recv: (8e6/2)/1e6 = 4ms → resident at 4ms.
         assert!((end.as_ms() - 4.0).abs() < 1e-6, "got {}", end.as_ms());
     }
@@ -1411,11 +1518,11 @@ mod tests {
         let mut c4 = cluster();
         let s4 = reg(&mut c4, 0, 4);
         let d4 = reg(&mut c4, 4, 4);
-        let e4 = xfer(&mut c4, Time::ZERO, s4, d4, bytes);
+        let e4 = xfer(&mut c4, s4, d4, bytes);
         let mut c8 = cluster();
         let s8 = reg(&mut c8, 0, 8);
         let d8 = reg(&mut c8, 8, 8);
-        let e8 = xfer(&mut c8, Time::ZERO, s8, d8, bytes);
+        let e8 = xfer(&mut c8, s8, d8, bytes);
         assert!(
             e8.as_ms() < e4.as_ms(),
             "8 links should beat 4: {} vs {}",
@@ -1425,28 +1532,72 @@ mod tests {
     }
 
     #[test]
-    fn same_group_serializes() {
-        // Two back-to-back transfers re-using the same src+dst groups queue up.
-        let mut c = cluster();
-        let s = reg(&mut c, 0, 1);
-        let d = reg(&mut c, 1, 1);
-        let bytes = 1_000_000u64; // 1 MB → 1ms on a single link
-        let e1 = xfer(&mut c, Time::ZERO, s, d, bytes);
-        let e2 = xfer(&mut c, Time::ZERO, s, d, bytes);
-        assert!((e1.as_ms() - 1.0).abs() < 1e-6, "first {}", e1.as_ms());
-        assert!((e2.as_ms() - 2.0).abs() < 1e-6, "second {}", e2.as_ms());
+    fn a_transfer_alone_takes_the_curves_time_to_the_nanosecond() {
+        for bytes in [0, 1, 1024, 4096, 1 << 20, 803_456_000, 2_474_925_824] {
+            for (send, recv) in [(1u16, 1u16), (8, 1), (2, 4)] {
+                let mut c = GpuCluster::new(CostSource::Curve(curve_ms));
+                let s = reg(&mut c, 0, send);
+                let d = reg(&mut c, 8, recv);
+                let slower = per_link(bytes, send).max(per_link(bytes, recv));
+                let expected = Time::from_ms(curve_ms(slower));
+                assert_eq!(xfer(&mut c, s, d, bytes), expected);
+                // Again on links idle since: the same, from its own start.
+                let at = Time::from_ms(2e6);
+                let id = c.submit_transfer(at, s, d, bytes, "test", "");
+                assert_eq!(c.earliest_landing(id), at + expected);
+                assert_eq!(c.landed(id, at + expected), Some(at + expected));
+            }
+        }
     }
 
     #[test]
-    fn disjoint_groups_do_not_serialize() {
+    fn a_gather_alone_takes_the_latency_once_plus_its_slowest_side() {
+        let latency =
+            2.0 * Time::from_ms(curve_ms(1024)).as_ms() - Time::from_ms(curve_ms(2048)).as_ms();
+        let latency = Time::from_ms(latency);
+        let work =
+            |bytes: u64| Time::from_ms(Time::from_ms(curve_ms(bytes)).as_ms() - latency.as_ms());
+        // One receive link drains the aggregate; with four, the 90 MB sender bounds.
+        for (links, bytes) in [(1, 100_000_000), (4, 90_000_000)] {
+            let mut c = GpuCluster::new(CostSource::Curve(curve_ms));
+            let sources: Vec<(u16, u64)> = [3_000_000u64, 90_000_000, 7_000_000]
+                .iter()
+                .enumerate()
+                .map(|(i, &bytes)| (reg(&mut c, i as u16, 1), bytes))
+                .collect();
+            let d = reg(&mut c, 10, links);
+            assert_eq!(
+                gather(&mut c, &sources, d),
+                latency + work(bytes),
+                "{links} receive links"
+            );
+        }
+    }
+
+    #[test]
+    fn transfers_on_one_link_share_it() {
+        // Two 1 MB transfers between the same groups at once: 1 ms of link
+        // time each, so both land at 2 ms.
+        let mut c = cluster();
+        let s = reg(&mut c, 0, 1);
+        let d = reg(&mut c, 1, 1);
+        let ids = [
+            start(&mut c, s, d, 1_000_000),
+            start(&mut c, s, d, 1_000_000),
+        ];
+        assert_eq!(ids.map(|id| land(&mut c, id)), [Time::from_ms(2.0); 2]);
+    }
+
+    #[test]
+    fn disjoint_groups_do_not_share() {
         let mut c = cluster();
         let s1 = reg(&mut c, 0, 1);
         let d1 = reg(&mut c, 1, 1);
         let s2 = reg(&mut c, 2, 1);
         let d2 = reg(&mut c, 3, 1);
         let bytes = 1_000_000u64;
-        let e1 = xfer(&mut c, Time::ZERO, s1, d1, bytes);
-        let e2 = xfer(&mut c, Time::ZERO, s2, d2, bytes);
+        let ids = [start(&mut c, s1, d1, bytes), start(&mut c, s2, d2, bytes)];
+        let [e1, e2] = ids.map(|id| land(&mut c, id));
         assert!((e1.as_ms() - 1.0).abs() < 1e-6);
         assert!(
             (e2.as_ms() - 1.0).abs() < 1e-6,
@@ -1455,64 +1606,28 @@ mod tests {
         );
     }
 
-    /// Regression for "fast side held by bottleneck": when the recv side is
-    /// slower (fewer links), the sender is throttled to the recv pace and its
-    /// `send_free` must reflect the full `max(send_dur, recv_dur)` collective
-    /// duration, not just `send_dur`. A subsequent transfer reusing that sender
-    /// to a fast receiver must wait for the full collective to finish.
     #[test]
-    fn recv_bottleneck_holds_sender_too() {
+    fn a_slow_receiver_leaves_the_rest_of_the_senders_links() {
+        // 8 MB from 8 links into 2: 4 ms alone, using a quarter of the sender.
+        // 8 MB to a fast receiver needs the whole sender for 1 ms. Together
+        // both run at 1 / 1.25 = 0.8 until the second lands at 1.25 ms; the
+        // first has 3 of its 4 ms left then.
         let mut c = cluster();
-        let s = reg(&mut c, 0, 8); // 8-link sender
-        let r_slow = reg(&mut c, 8, 2); // 2-link receiver — bottleneck
-        let r_fast = reg(&mut c, 10, 8); // 8-link receiver — fast
-                                         // 8MB: send_dur=1ms (8 links), recv_dur=4ms (2 links). collective=4ms.
-        let e1 = xfer(&mut c, Time::ZERO, s, r_slow, 8_000_000);
-        assert!((e1.as_ms() - 4.0).abs() < 1e-6, "got {}", e1.as_ms());
-        // 1MB, symmetric 8-link both sides: send_dur=recv_dur=0.125ms. But the
-        // sender was held for the prior collective until t=4. start=4, end=4.125.
-        // The previously-decoupled bookkeeping would have set s.send_free to 1
-        // (just send_dur of T1), letting T2 start at t=1 — wrong.
-        let e2 = xfer(&mut c, Time::ZERO, s, r_fast, 1_000_000);
-        assert!(
-            (e2.as_ms() - 4.125).abs() < 1e-6,
-            "sender should be held by recv bottleneck of T1, got {}",
-            e2.as_ms()
-        );
-    }
-
-    /// Regression for the previously-decoupled legs bug: a sender that's busy
-    /// for the next 10 ms must push back the recv side's start (and thus its
-    /// bookkeeping), even when the receiver's recv link was free at `now`.
-    #[test]
-    fn send_busy_blocks_recv_start_and_bookkeeping() {
-        let mut c = cluster();
-        // Three sender groups (each 1 link) + one receiver group (1 link); the
-        // sender groups are disjoint, the receiver is shared so we can probe
-        // its recv_free bookkeeping.
-        let s_busy = reg(&mut c, 0, 1);
-        let d_far = reg(&mut c, 5, 1);
-        let d_probe = reg(&mut c, 4, 1);
-        let s_disjoint = reg(&mut c, 2, 1);
-        // Pre-occupy the busy sender out to t=10ms via a 10MB transfer.
-        let _pre = xfer(&mut c, Time::ZERO, s_busy, d_far, 10_000_000);
-        // 1MB transfer from the busy sender to d_probe. Receiver was idle but
-        // sender's send_free=10 → start=10, end=11.
-        let end = xfer(&mut c, Time::ZERO, s_busy, d_probe, 1_000_000);
-        assert!((end.as_ms() - 11.0).abs() < 1e-6, "got {}", end.as_ms());
-        // d_probe.recv_free should now be 11. A subsequent transfer from a
-        // disjoint sender into d_probe must therefore wait until t=11, not t=0.
-        let end2 = xfer(&mut c, Time::ZERO, s_disjoint, d_probe, 1_000_000);
-        assert!(
-            (end2.as_ms() - 12.0).abs() < 1e-6,
-            "recv group's recv_free should track the coupled end, got {}",
-            end2.as_ms()
-        );
+        let s = reg(&mut c, 0, 8);
+        let slow = reg(&mut c, 8, 2);
+        let fast = reg(&mut c, 10, 8);
+        let ids = [
+            start(&mut c, s, slow, 8_000_000),
+            start(&mut c, s, fast, 8_000_000),
+        ];
+        let landed = ids.map(|id| land(&mut c, id));
+        assert_eq!(landed, [Time::from_ms(4.25), Time::from_ms(1.25)]);
     }
 
     /// Multi-source gather with a throwaway kind/tag (no logger).
-    fn gather(c: &mut GpuCluster, now: Time, sources: &[(u16, u64)], d: u16) -> Time {
-        c.submit_gather(now, sources, d, "test", "")
+    fn gather(c: &mut GpuCluster, sources: &[(u16, u64)], d: u16) -> Time {
+        let id = c.submit_gather(Time::ZERO, sources, d, "test", "");
+        land(c, id)
     }
 
     #[test]
@@ -1525,7 +1640,7 @@ mod tests {
         let sa = reg(&mut c, 0, 1);
         let sb = reg(&mut c, 1, 1);
         let d = reg(&mut c, 2, 2);
-        let end = gather(&mut c, Time::ZERO, &[(sa, 2_000_000), (sb, 6_000_000)], d);
+        let end = gather(&mut c, &[(sa, 2_000_000), (sb, 6_000_000)], d);
         assert!((end.as_ms() - 6.0).abs() < 1e-6, "got {}", end.as_ms());
     }
 
@@ -1539,28 +1654,26 @@ mod tests {
         let srcs: Vec<(u16, u64)> = (0..4)
             .map(|i| (reg(&mut c, 10 + i, 1), 1_000_000))
             .collect();
-        let end = gather(&mut c, Time::ZERO, &srcs, d);
+        let end = gather(&mut c, &srcs, d);
         assert!((end.as_ms() - 2.0).abs() < 1e-6, "got {}", end.as_ms());
     }
 
     #[test]
-    fn gather_frees_each_sender_after_its_own_slice() {
-        // A=2MB, B=6MB, 1-link each, into a 2-link receiver (collective ends at
-        // 6ms). A's send link must free after its OWN 2ms transmission, not the
-        // 6ms collective: a follow-up 1MB transfer from A (1-link → 1ms) to a
-        // fast idle receiver therefore starts at t=2 and ends at t=3.
+    fn a_gather_loads_each_sender_by_its_own_slice() {
+        // 2 MB and 6 MB from 1-link senders: 6 ms alone, a third of A's link.
+        // A's own 1 MB transfer needs its whole link for 1 ms: both run at
+        // 1 / (1 + 1/3) = 0.75 to 4/3 ms, the gather then has 5 ms left.
         let mut c = cluster();
         let sa = reg(&mut c, 0, 1);
         let sb = reg(&mut c, 1, 1);
         let d = reg(&mut c, 2, 2);
-        let fast = reg(&mut c, 4, 1);
-        let _ = gather(&mut c, Time::ZERO, &[(sa, 2_000_000), (sb, 6_000_000)], d);
-        let end = xfer(&mut c, Time::ZERO, sa, fast, 1_000_000);
-        assert!(
-            (end.as_ms() - 3.0).abs() < 1e-6,
-            "A should free at 2ms, got end {}",
-            end.as_ms()
-        );
+        let other = reg(&mut c, 4, 1);
+        let sources = [(sa, 2_000_000), (sb, 6_000_000)];
+        let gathered = c.submit_gather(Time::ZERO, &sources, d, "test", "");
+        let sent = start(&mut c, sa, other, 1_000_000);
+        let landed = [gathered, sent].map(|id| land(&mut c, id).as_ns());
+        assert!(landed[0].abs_diff(6_333_333) <= 1, "{landed:?}");
+        assert!(landed[1].abs_diff(1_333_333) <= 1, "{landed:?}");
     }
 
     #[test]
@@ -1571,42 +1684,22 @@ mod tests {
         let mut c = cluster();
         let s = reg(&mut c, 0, 4);
         let d = reg(&mut c, 4, 2);
-        let g = gather(&mut c, Time::ZERO, &[(s, 8_000_000)], d);
+        let g = gather(&mut c, &[(s, 8_000_000)], d);
         assert!((g.as_ms() - 4.0).abs() < 1e-6, "got {}", g.as_ms());
     }
 
     #[test]
-    fn scatter_drains_the_sender_and_frees_each_receiver_after_its_slice() {
-        // A 2-link sender scatters 2MB and 6MB to two 1-link receivers. Each
-        // receiver ingests its slice in parallel (2ms, 6ms); the sender drains
-        // the 8MB aggregate over 2 links = 4ms → arrival = max(4, 6) = 6ms.
-        // Receiver A frees at 2ms: a follow-up 1MB transfer into it from an idle
-        // sender ends at 3ms; the sender stays busy until 6ms.
+    fn scatter_lands_after_its_slowest_side() {
+        // A 2-link sender scatters 2 MB and 6 MB to two 1-link receivers: they
+        // ingest in parallel (2 ms, 6 ms) while the sender drains 8 MB over 2
+        // links (4 ms).
         let mut c = cluster();
         let s = reg(&mut c, 0, 2);
         let ra = reg(&mut c, 2, 1);
         let rb = reg(&mut c, 3, 1);
-        let other = reg(&mut c, 4, 1);
-        let end = c.submit_scatter(
-            Time::ZERO,
-            s,
-            &[(ra, 2_000_000), (rb, 6_000_000)],
-            "test",
-            "",
-        );
-        assert!((end.as_ms() - 6.0).abs() < 1e-6, "got {}", end.as_ms());
-        let into_a = xfer(&mut c, Time::ZERO, other, ra, 1_000_000);
-        assert!(
-            (into_a.as_ms() - 3.0).abs() < 1e-6,
-            "got {}",
-            into_a.as_ms()
-        );
-        let from_s = xfer(&mut c, Time::ZERO, s, other, 2_000_000);
-        assert!(
-            (from_s.as_ms() - 8.0).abs() < 1e-6,
-            "got {}",
-            from_s.as_ms()
-        );
+        let slices = [(ra, 2_000_000), (rb, 6_000_000)];
+        let id = c.submit_scatter(Time::ZERO, s, &slices, "test", "");
+        assert_eq!(land(&mut c, id), Time::from_ms(6.0));
     }
 
     // ── NVLink domains and per-pair cost selection ──────────────────────────
@@ -1665,7 +1758,7 @@ mod tests {
         let d = reg(&mut c, 8, 4); // domain 1
         let bytes = 4_000_000u64; // 1 MB per link on 4 links
                                   // Same domain: 1 MB / 10 GB/s = 0.1 ms.
-        let intra = xfer(&mut c, Time::ZERO, a, b, bytes);
+        let intra = xfer(&mut c, a, b, bytes);
         assert!(
             (intra.as_ms() - 0.1).abs() < 1e-9,
             "intra {}",
@@ -1673,7 +1766,7 @@ mod tests {
         );
         // Cross domain on a's NICs, which the NVLink send did not occupy:
         // 1 MB / 1 GB/s = 1 ms from t=0.
-        let inter = xfer(&mut c, Time::ZERO, a, d, bytes);
+        let inter = xfer(&mut c, a, d, bytes);
         assert!(
             (inter.as_ms() - 1.0).abs() < 1e-9,
             "inter {}",
@@ -1690,9 +1783,9 @@ mod tests {
         let ghost_a = reg(&mut c, 100, 1); // never allocated
         let ghost_b = reg(&mut c, 101, 1);
         // 8 MB over the 4-link side = 2 MB per link at 1 GB/s = 2 ms.
-        let e = xfer(&mut c, Time::ZERO, span, inside, 8_000_000);
+        let e = xfer(&mut c, span, inside, 8_000_000);
         assert!((e.as_ms() - 2.0).abs() < 1e-9, "span {}", e.as_ms());
-        let g = xfer(&mut c, Time::ZERO, ghost_a, ghost_b, 1_000_000);
+        let g = xfer(&mut c, ghost_a, ghost_b, 1_000_000);
         assert!((g.as_ms() - 1.0).abs() < 1e-9, "unallocated {}", g.as_ms());
     }
 
@@ -1703,7 +1796,7 @@ mod tests {
         c.allocate(0, 0, 8, "NVIDIA B200", "x");
         let a = reg(&mut c, 0, 4);
         let b = reg(&mut c, 4, 4);
-        let e = xfer(&mut c, Time::ZERO, a, b, 4_000_000);
+        let e = xfer(&mut c, a, b, 4_000_000);
         assert!((e.as_ms() - 1.0).abs() < 1e-9, "got {}", e.as_ms());
     }
 
@@ -1718,11 +1811,11 @@ mod tests {
         let wide = reg(&mut c, 4, 16); // spans domains 0..=2 → 3 domains, 6 NICs
         let c2 = reg(&mut c, 16, 8); // domain 2
                                      // Inter: 8 MB / 2 links = 4 MB at 1 GB/s = 4 ms.
-        let e = xfer(&mut c, Time::ZERO, a, b, 8_000_000);
+        let e = xfer(&mut c, a, b, 8_000_000);
         assert!((e.as_ms() - 4.0).abs() < 1e-9, "inter {}", e.as_ms());
         // Spanning sender has min(16, 2×3) = 6 links, receiver 2: 12 MB / 2 = 6 ms
         // (both groups are fresh, so it starts at 0).
-        let w = xfer(&mut c, Time::ZERO, wide, c2, 12_000_000);
+        let w = xfer(&mut c, wide, c2, 12_000_000);
         assert!((w.as_ms() - 6.0).abs() < 1e-9, "wide {}", w.as_ms());
     }
 
@@ -1736,23 +1829,13 @@ mod tests {
         let near = reg(&mut c, 1, 1);
         let far = reg(&mut c, 8, 1);
         // near: 0.1 ms; far: 1 ms; receiver drains 2 MB over inter = 2 ms.
-        let end = gather(
-            &mut c,
-            Time::ZERO,
-            &[(near, 1_000_000), (far, 1_000_000)],
-            d,
-        );
+        let end = gather(&mut c, &[(near, 1_000_000), (far, 1_000_000)], d);
         assert!((end.as_ms() - 2.0).abs() < 1e-9, "got {}", end.as_ms());
         // All-near gather drains intra: two near sources into a fresh receiver.
         let d2 = reg(&mut c, 2, 1);
         let near2 = reg(&mut c, 3, 1);
         let near3 = reg(&mut c, 4, 1);
-        let end2 = gather(
-            &mut c,
-            Time::ZERO,
-            &[(near2, 1_000_000), (near3, 1_000_000)],
-            d2,
-        );
+        let end2 = gather(&mut c, &[(near2, 1_000_000), (near3, 1_000_000)], d2);
         assert!((end2.as_ms() - 0.2).abs() < 1e-9, "got {}", end2.as_ms());
     }
 
@@ -1771,8 +1854,11 @@ mod tests {
         let a = reg(&mut c, 0, 4);
         let b = reg(&mut c, 4, 4);
         let d = reg(&mut c, 8, 4);
-        xfer(&mut c, Time::ZERO, a, b, 1_000);
-        xfer(&mut c, Time::ZERO, a, d, 1_000);
+        // Both at once: the shorter NVLink transfer lands, and logs, first.
+        let ids = [start(&mut c, a, b, 1_000), start(&mut c, a, d, 1_000)];
+        for id in ids {
+            land(&mut c, id);
+        }
         drop(c); // flushes the logger
         let file = std::fs::File::open(dir.path().join("raw/gpu_cluster.parquet")).unwrap();
         let batch = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -1794,7 +1880,7 @@ mod tests {
         assert_eq!(fabric.value(1), "roce");
     }
     #[test]
-    fn nvlink_and_nic_queues_are_independent() {
+    fn nvlink_and_nics_are_shared_apart() {
         // A long inter-domain send from `a` must not delay `a`'s NVLink send to
         // a same-domain peer started at the same time, and vice versa.
         let mut c = fabric_cluster(by_domain());
@@ -1803,27 +1889,16 @@ mod tests {
         let near = reg(&mut c, 1, 1); // domain 0
         let far = reg(&mut c, 8, 1); // domain 1
 
-        // Inter at 1 GB/s: 10 MB = 10 ms.
-        let inter = xfer(&mut c, Time::ZERO, a, far, 10_000_000);
-        assert!(
-            (inter.as_ms() - 10.0).abs() < 1e-9,
-            "inter {}",
-            inter.as_ms()
-        );
-        // Intra at 10 GB/s: 1 MB = 0.1 ms, starting at 0, not after 10 ms.
-        let intra = xfer(&mut c, Time::ZERO, a, near, 1_000_000);
-        assert!(
-            (intra.as_ms() - 0.1).abs() < 1e-9,
-            "intra {}",
-            intra.as_ms()
-        );
-        // A second inter send from `a` still queues behind the first.
-        let inter2 = xfer(&mut c, Time::ZERO, a, far, 1_000_000);
-        assert!(
-            (inter2.as_ms() - 11.0).abs() < 1e-9,
-            "inter2 {}",
-            inter2.as_ms()
-        );
+        // Inter at 1 GB/s: 10 MB and 1 MB share the NIC, 2 ms to the short
+        // one's end and 11 ms to the long one's. Intra at 10 GB/s: 1 MB alone
+        // on the NVLink port.
+        let ids = [
+            start(&mut c, a, far, 10_000_000),
+            start(&mut c, a, far, 1_000_000),
+            start(&mut c, a, near, 1_000_000),
+        ];
+        let landed = ids.map(|id| land(&mut c, id));
+        assert_eq!(landed, [11.0, 2.0, 0.1].map(Time::from_ms));
     }
 
     // ── Rail-balanced PD transfers ──────────────────────────────────────────
@@ -1851,7 +1926,8 @@ mod tests {
     }
 
     fn pull(c: &mut GpuCluster, source: &KvSource, owner: u16) -> Time {
-        c.submit_kv_pull(Time::ZERO, source, owner, || 0, "pd_kv_pull", "")
+        let id = c.submit_kv_pull(Time::ZERO, source, owner, || 0, "pd_kv_pull", "");
+        land(c, id)
     }
 
     #[test]
@@ -1870,8 +1946,8 @@ mod tests {
         let (mut c, stages, ranks) = pp_pd(1e9, PdTransfer::RailBalanced);
         let rail = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
         assert!((rail.as_ms() - 1.0).abs() < 1e-6, "rail {}", rail.as_ms());
-        // At 10 GB/s NVLink the three forwarded pieces land at 1 ms and queue
-        // on the owner's NVLink receive: 1 + 3 × 0.1 ms.
+        // At 10 GB/s NVLink the three forwarded pieces start at 1 ms and share
+        // the owner's NVLink receive: 1 + 3 × 0.1 ms.
         let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
         let rail = pull(&mut c, &slices(&stages, 1_000_000), ranks[2]);
         assert!(
@@ -1879,13 +1955,15 @@ mod tests {
             "rail+nvlink {}",
             rail.as_ms()
         );
-        // Each rank's NIC is busy for its own leg only.
-        for &rank in &ranks {
-            assert_eq!(
-                c.groups[rank as usize].recv_free[Hop::Inter as usize],
-                Time::from_ms(1.0)
-            );
-        }
+        // Two pulls into different ranks at once: every NIC carries two
+        // slices, and the forwards of both start at 2 ms.
+        let (mut c, stages, ranks) = pp_pd(10.0, PdTransfer::RailBalanced);
+        let source = slices(&stages, 1_000_000);
+        let ids = [0, 2].map(|owner| {
+            let owner = ranks[owner];
+            c.submit_kv_pull(Time::ZERO, &source, owner, || 0, "pd_kv_pull", "")
+        });
+        assert_eq!(ids.map(|id| land(&mut c, id)), [Time::from_ms(2.3); 2]);
     }
 
     #[test]
@@ -1908,22 +1986,25 @@ mod tests {
         assert_eq!(c.groups[owner as usize].nvl_domain, Some(4));
         assert_eq!(&*c.rail_peers(owner), &ranks[24..32]);
         // The owner is peer 3: stage i crosses on rank 27 + i's NIC, 1 MB
-        // each at 1 GB/s; the three forwards then queue on the owner's NVLink
+        // each at 1 GB/s; the three forwards then share the owner's NVLink
         // receive at 10 GB/s.
         let done = pull(&mut c, &slices(&stages, 1_000_000), owner);
         assert!((done.as_ms() - 1.3).abs() < 1e-9, "rail {}", done.as_ms());
-        for (r, &rank) in ranks.iter().enumerate() {
-            let nic = c.groups[rank as usize].recv_free[Hop::Inter as usize];
-            let expected = match r {
-                27..=30 => Time::from_ms(1.0),
-                _ => Time::ZERO,
+        let stage_slices: Vec<(u16, u64)> = stages.iter().map(|&s| (s, 1_000_000)).collect();
+        let (_, o, buckets) = c.rail_buckets(owner, &stage_slices).unwrap();
+        assert_eq!(o, 3);
+        for (p, bucket) in buckets.iter().enumerate() {
+            let expected: Vec<(u16, u64)> = match p {
+                3..=6 => vec![stage_slices[p - 3]],
+                _ => Vec::new(),
             };
-            assert_eq!(nic, expected, "rank {r}");
+            assert_eq!(*bucket, expected, "peer {p}");
         }
         // A pull into the replica's whole group (no single domain) is the
         // owner gather: 4 MB over its 64 NICs.
+        let at = Time::from_ms(2e6);
         let whole = c.submit_kv_pull(
-            Time::from_ms(10.0),
+            at,
             &slices(&stages, 1_000_000),
             replica,
             || 0,
@@ -1931,7 +2012,7 @@ mod tests {
             "",
         );
         assert!(c.rail_buckets(replica, &[(stages[0], 1)]).is_none());
-        assert!(whole > Time::from_ms(10.0));
+        assert_eq!(c.earliest_landing(whole), at + Time::from_ms(1.0));
     }
 
     #[test]
@@ -1956,11 +2037,6 @@ mod tests {
         assert_eq!(a, b);
         // 4 MB over the owner's one NVLink receive at 10 GB/s.
         assert!((a.as_ms() - 0.4).abs() < 1e-9, "intra {}", a.as_ms());
-        for &rank in &ranks {
-            if rank != ranks[1] {
-                assert_eq!(rail.groups[rank as usize].recv_free, [Time::ZERO; 2]);
-            }
-        }
     }
 
     #[test]
@@ -1977,6 +2053,7 @@ mod tests {
             "pd_kv_writeback",
             "",
         );
+        let owner_only = land(&mut c, owner_only);
         assert!(
             (owner_only.as_ms() - 4.0).abs() < 1e-9,
             "owner {}",
@@ -1992,11 +2069,8 @@ mod tests {
             "pd_kv_writeback",
             "",
         );
+        let rail = land(&mut c, rail);
         assert!((rail.as_ms() - 1.3).abs() < 1e-9, "rail {}", rail.as_ms());
-        for &stage in &stages {
-            let landed = c.groups[stage as usize].recv_free[Hop::Inter as usize];
-            assert!(landed <= rail, "stage {stage} landed after the write-back");
-        }
     }
 
     #[test]

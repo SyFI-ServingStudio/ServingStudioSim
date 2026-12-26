@@ -668,19 +668,21 @@ mod tests {
                 PdEarlyHandoff::AfterStage(0),
             ] {
                 let (early_end, early_takeover) = early_run(Some((trigger, select)));
-                // The decode takes over sooner; the early pull shares the
-                // stages' send links with their activations, so the prefill
-                // itself may end a little later.
-                assert!(early_takeover < takeover, "{trigger:?} {select:?}");
-                assert!(early_end >= end, "{trigger:?} {select:?}");
-                // Pulled from formation on: only the last chunk's slices (64 B
-                // a stage, 1.28 ms) and a decode step are left at the end.
-                if trigger != PdEarlyHandoff::AfterStage(0) {
-                    assert!(
-                        early_takeover - early_end < 2.5,
-                        "{trigger:?} {select:?}: {early_end} {early_takeover}"
-                    );
-                }
+                // The activations are empty here, so the early pull does not
+                // delay the prefill.
+                assert_eq!(early_end, end, "{trigger:?} {select:?}");
+                // The receive link is the bottleneck, so the decode takes over
+                // sooner by the early pull's head start: the last chunk's 1 ms
+                // on each of the two stages, or on the second alone.
+                let head_start = match trigger {
+                    PdEarlyHandoff::AfterStage(0) => 1.0,
+                    _ => 2.0,
+                };
+                let sooner = takeover - early_takeover;
+                assert!(
+                    (sooner - head_start).abs() < 0.05,
+                    "{trigger:?} {select:?}: {early_takeover} against {takeover}"
+                );
             }
         }
     }

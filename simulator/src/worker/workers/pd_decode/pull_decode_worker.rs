@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use crate::common::{PdStage, RequestId, Time, WorkerId};
 use crate::worker::admission::LoadBalance;
 use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
-use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster};
+use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster, TransferId};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{IterWorkerKv, KvCacheStore, SharedKvAccounting};
 use crate::worker::shared::advance_scope::AdvanceScope;
@@ -32,7 +32,7 @@ pub(super) const PULL_BUDGET_FRACTION: f64 = 0.05;
 #[derive(Clone, Copy, Debug)]
 struct InFlightPull {
     request: RequestId,
-    pull_end: Time,
+    transfer: TransferId,
     prefill_worker: WorkerId,
     tokens: u64,
 }
@@ -237,7 +237,8 @@ where
     fn advance_pulls(&mut self, now: Time, events: &mut Vec<PdDecodeEvent>) {
         loop {
             if let Some(pull) = self.pull_pipeline.in_flight {
-                if now < pull.pull_end {
+                let cluster = &self.pull_pipeline.cluster;
+                if cluster.borrow_mut().landed(pull.transfer, now).is_none() {
                     return;
                 }
                 self.pull_pipeline
@@ -276,7 +277,7 @@ where
 
             let (request, transfer) = self.pull_pipeline.pending_pulls.pop_front().unwrap();
             let kv_accounting = &self.pull_pipeline.kv_accounting;
-            let pull_end = self.pull_pipeline.cluster.borrow_mut().submit_kv_pull(
+            let pull = self.pull_pipeline.cluster.borrow_mut().submit_kv_pull(
                 now,
                 &transfer.source,
                 transfer.recv_gid,
@@ -286,7 +287,7 @@ where
             );
             self.pull_pipeline.in_flight = Some(InFlightPull {
                 request,
-                pull_end,
+                transfer: pull,
                 prefill_worker: transfer.prefill_worker,
                 tokens: transfer.tokens,
             });
@@ -436,7 +437,9 @@ where
     }
 
     fn next_wakeup(&self, now: Time) -> Option<Time> {
-        let pull_wakeup = self.pull_pipeline.in_flight.map(|pull| pull.pull_end);
+        let cluster = self.pull_pipeline.cluster.borrow();
+        let in_flight = self.pull_pipeline.in_flight;
+        let pull_wakeup = in_flight.map(|pull| cluster.earliest_landing(pull.transfer));
         let compute_wakeup = match self.decode_fsm.worker_state {
             WorkerFsmState::Idle => {
                 if self.pull_pipeline.pending_decodes.is_empty() {

@@ -7,8 +7,9 @@
 //! Cadence. Microbatches arrive in formation order and run FIFO. The stage
 //! double-buffers: it pulls the next microbatch's activations while computing
 //! the current one, so one pull can start only when the previous microbatch has
-//! left the receive buffer for compute. All times are exact (computed from the
-//! previous stage's `ready_at`), not rounded to the simulator tick:
+//! left the receive buffer for compute. A microbatch's compute is scheduled when
+//! its pull lands. All times are exact (computed from the previous stage's
+//! `ready_at` and the pull's landing), not rounded to the simulator tick:
 //!
 //! ```text
 //! pull_start(k)    = max(ready_at(k), compute_start(k-1))
@@ -18,13 +19,13 @@
 //! A microbatch is reported (`StageDone`) once `now` reaches its compute end.
 //!
 //! Reading order: state types → struct → construction → `IterWorker` → message
-//! handler → tick (schedule arrivals, report finished) → tests.
+//! handler → tick (pull arrivals, schedule landed, report finished) → tests.
 
 use std::collections::VecDeque;
 
 use crate::common::{Time, WorkerId};
 use crate::worker::execution::PipelineStageExecution;
-use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
@@ -42,6 +43,8 @@ pub struct PipelineStageWorker<E: PipelineStageExecution> {
     cluster: SharedGpuCluster,
     communication_group_id: u16,
     incoming: VecDeque<PipelineMicrobatch>,
+    /// The one activation pull in flight.
+    pulling: Option<(PipelineMicrobatch, TransferId)>,
     scheduled: VecDeque<ScheduledMicrobatch>,
     /// Start and end of the last scheduled compute.
     last_compute_start: Time,
@@ -61,6 +64,7 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
             cluster,
             communication_group_id,
             incoming: VecDeque::new(),
+            pulling: None,
             scheduled: VecDeque::new(),
             last_compute_start: Time::ZERO,
             last_compute_end: Time::ZERO,
@@ -92,10 +96,10 @@ impl<E: PipelineStageExecution> IterWorker for PipelineStageWorker<E> {
     }
 
     fn status(&self) -> WorkerStatus {
-        let started = !self.scheduled.is_empty();
+        let taken = usize::from(self.pulling.is_some()) + self.scheduled.len();
+        let started = taken > 0;
         WorkerStatus {
-            queued_requests: (self.incoming.len() + self.scheduled.len() - usize::from(started))
-                as u32,
+            queued_requests: (self.incoming.len() + taken - usize::from(started)) as u32,
             active_requests: u32::from(started),
         }
     }
@@ -107,8 +111,20 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
     }
 
     fn tick_inner(&mut self, now: Time, events: &mut Vec<PipelineStageEvent>) -> Option<Time> {
-        while let Some(microbatch) = self.incoming.pop_front() {
-            let scheduled = self.schedule_microbatch(microbatch);
+        loop {
+            if self.pulling.is_none() {
+                let Some(microbatch) = self.incoming.pop_front() else {
+                    break;
+                };
+                let transfer = self.start_pull(&microbatch);
+                self.pulling = Some((microbatch, transfer));
+            }
+            let transfer = self.pulling.as_ref().unwrap().1;
+            let Some(landed) = self.cluster.borrow_mut().landed(transfer, now) else {
+                break;
+            };
+            let (microbatch, _) = self.pulling.take().unwrap();
+            let scheduled = self.schedule_compute(microbatch, landed);
             self.scheduled.push_back(scheduled);
         }
         while self
@@ -130,23 +146,37 @@ impl<E: PipelineStageExecution> PipelineStageWorker<E> {
                 microbatch,
             });
         }
-        self.scheduled
+        let compute_end = self
+            .scheduled
             .front()
-            .map(|scheduled| scheduled.compute_end)
+            .map(|scheduled| scheduled.compute_end);
+        let landing = self
+            .pulling
+            .as_ref()
+            .map(|&(_, transfer)| self.cluster.borrow().earliest_landing(transfer));
+        compute_end.into_iter().chain(landing).min()
     }
 
-    /// Fix this microbatch's pull and compute windows behind the previous one.
-    fn schedule_microbatch(&mut self, microbatch: PipelineMicrobatch) -> ScheduledMicrobatch {
-        let pull_start = microbatch.ready_at.max(self.last_compute_start);
-        let pull_end = self.cluster.borrow_mut().submit_transfer(
-            pull_start,
+    /// Pull this microbatch's activations once the previous one computes.
+    fn start_pull(&self, microbatch: &PipelineMicrobatch) -> TransferId {
+        self.cluster.borrow_mut().submit_transfer(
+            microbatch.ready_at.max(self.last_compute_start),
             microbatch.send_gid,
             self.communication_group_id,
             microbatch.activation_bytes,
             "pp_activation",
             "",
-        );
-        let compute_start = pull_end.max(self.last_compute_end);
+        )
+    }
+
+    /// Fix the compute window of a microbatch whose pull landed at `landed`,
+    /// behind the previous one.
+    fn schedule_compute(
+        &mut self,
+        microbatch: PipelineMicrobatch,
+        landed: Time,
+    ) -> ScheduledMicrobatch {
+        let compute_start = landed.max(self.last_compute_end);
         let cost = self
             .execution
             .evaluate_stage(&microbatch.input, microbatch.id, compute_start);

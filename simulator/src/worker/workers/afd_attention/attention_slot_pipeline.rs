@@ -7,7 +7,7 @@
 
 use crate::common::{IdMap, RequestId, Time};
 use crate::worker::execution::AttentionLayerExecution;
-use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::kv::{PrefixKv, SlotPipelineKv};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
@@ -34,7 +34,8 @@ struct AttentionSlot {
     notified: bool,
     pull_send_group_id: u16,
     pull_bytes: u64,
-    pull_end: Time,
+    /// The input pull of a slot in `Pull`; `None`: nothing to pull.
+    pull: Option<TransferId>,
     compute_end: Time,
     iteration: u64,
     input_valid: bool,
@@ -52,7 +53,7 @@ impl AttentionSlot {
             notified: false,
             pull_send_group_id: 0,
             pull_bytes: 0,
-            pull_end: Time::ZERO,
+            pull: None,
             compute_end: Time::ZERO,
             iteration: 0,
             input_valid: false,
@@ -312,7 +313,7 @@ where
                     self.slots[slot].state = AttentionSlotState::WaitComplete;
                     progressed = true;
                 }
-                AttentionSlotState::Pull if now >= self.slots[slot].pull_end => {
+                AttentionSlotState::Pull if self.pull_landed(slot, now) => {
                     self.slots[slot].state = AttentionSlotState::PullComplete;
                     progressed = true;
                 }
@@ -408,21 +409,27 @@ where
         (0..NUM_SLOTS).find(|&slot| self.slots[slot].state == state)
     }
 
+    fn pull_landed(&self, slot: usize, now: Time) -> bool {
+        self.slots[slot]
+            .pull
+            .is_none_or(|pull| self.cluster.borrow_mut().landed(pull, now).is_some())
+    }
+
     fn start_pull(&mut self, slot: usize, now: Time) {
         self.slots[slot].state = AttentionSlotState::Pull;
         let bytes = self.slots[slot].pull_bytes;
         if bytes == 0 {
-            self.slots[slot].pull_end = now;
+            self.slots[slot].pull = None;
             return;
         }
         let send_group_id = self.slots[slot].pull_send_group_id;
-        self.slots[slot].pull_end = self.cluster.borrow_mut().submit_gather(
+        self.slots[slot].pull = Some(self.cluster.borrow_mut().submit_gather(
             now,
             &[(send_group_id, bytes)],
             self.receive_group_id,
             "afd_attn_pull",
             "",
-        );
+        ));
     }
 
     fn start_compute(&mut self, context: &WorkerContext, slot: usize, now: Time) {
@@ -464,7 +471,10 @@ where
         for slot in &self.slots {
             let candidate = match slot.state {
                 AttentionSlotState::Compute => slot.compute_end,
-                AttentionSlotState::Pull => slot.pull_end,
+                AttentionSlotState::Pull => match slot.pull {
+                    Some(pull) => self.cluster.borrow().earliest_landing(pull),
+                    None => continue,
+                },
                 _ => continue,
             };
             if candidate > now {

@@ -426,6 +426,39 @@ double-buffering one activation pull against one compute, at exact times derived
 from the previous stage's `ready_at`. It stamps no request stage, so requests stay
 located on their head.
 
+## Transfers between workers
+
+`gpu_cluster.rs` prices and times every byte that moves between workers: PD
+pulls and write-backs, AFD gathers, pipeline activations. (Host-tier reads and
+writes do not: each tier has its own FIFO channel, `kv/shared/tier_chain.rs`.)
+
+**What it stands for.** Every transfer is posted at once, and the network shares
+each link equally between the transfers on it. That is how vLLM's NIXL connector
+posts KV reads: one non-blocking transfer per request, with no order or
+reservation between requests. Concretely (`gpu_cluster/flow_engine.rs`):
+
+- A port is one direction of a comm group's links on one hop (NVLink or NIC).
+- A transfer, gather or scatter is one flow with one speed. Speeds are the
+  max-min fair allocation over the ports, recomputed when a flow starts or its
+  last byte leaves. Nothing is tuned.
+- Alone, a flow takes the measured `p2p` time to the nanosecond. That time is
+  split at the curve's latency (its extrapolation to 0 bytes): the rest is link
+  time and is shared; the latency follows it and occupies no link.
+- `submit_*` returns a `TransferId`. A worker polls `landed(id, now)` and sleeps
+  until `earliest_landing(id)`, a lower bound, because the landing moves as other
+  transfers start and end.
+- A `gpu_cluster` row covers submission to landing. `solo_ms` is the time on
+  idle links, so `net_end_ms - net_start_ms - solo_ms` is what sharing cost.
+
+**Equal sharing is an assumption.** The engines' sources show that transfers are
+posted together, not how NICs and switches divide a link between them. It has
+not been measured; a many-to-one RDMA test would.
+
+**Not modeled:** congestion control and its losses, switch oversubscription, two
+rails per operation (NIXL sets UCX `MAX_RMA_RAILS=2`; it matters with more than
+one NIC per GPU), and the limit of Mooncake's pull connector (10 transfers at a
+time per worker by default).
+
 ## Construction and deployment wiring
 
 Every concrete recipe is isolated in a `build_*_worker.rs` file. Repeated
