@@ -234,12 +234,12 @@
       "dollar_per_hour": 6.73,
       "sustained": {
         "tflops": {
-          "bf16": 1440,
-          "fp8_e4m3": 2778,
-          "mxfp8_e4m3": 2495,
-          "nvfp4_e2m1": 5186
+          "bf16": 1463,
+          "fp8_e4m3": 2816,
+          "mxfp8_e4m3": 2513,
+          "nvfp4_e2m1": 5360
         },
-        "copy_gbps": 6986
+        "copy_gbps": 6984
       }
     },
     {
@@ -268,6 +268,15 @@
       "interconnect_bandwidth_gbps": 1800,
       "nvl_domain_size": 8,
       "dollar_per_hour": 8.63,
+      "sustained": {
+        "tflops": {
+          "bf16": 1431,
+          "fp8_e4m3": 2625,
+          "mxfp8_e4m3": 2537,
+          "nvfp4_e2m1": 5012
+        },
+        "copy_gbps": 6963
+      },
       "notes": "Blackwell Ultra - optimized for FP4 inference, reduced FP64 (1.25 TFLOPS)"
     },
     {
