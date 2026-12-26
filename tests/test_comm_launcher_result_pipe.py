@@ -7,6 +7,7 @@ the ranks before reading it.
 
 from __future__ import annotations
 
+import socket
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -71,3 +72,12 @@ def test_a_failing_rank_raises_instead_of_hanging(bad_rank: int) -> None:
         _within(
             _LIMIT_S, lambda: TorchMpLauncher(2, backend="gloo").run(_fail_on, bad_rank=bad_rank)
         )
+
+
+def test_a_launcher_keeps_its_port_until_its_ranks_listen() -> None:
+    launcher = TorchMpLauncher(2, backend="gloo")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
+        with pytest.raises(OSError, match="Address already in use"):
+            other.bind(("127.0.0.1", launcher.master_port))
+    rows = _within(_LIMIT_S, lambda: launcher.run(_rows, n=1))
+    assert len(rows) == 1
