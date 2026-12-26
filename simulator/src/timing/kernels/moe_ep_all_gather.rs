@@ -6,7 +6,7 @@
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
-use crate::timing::kernels::engine::{register_kernel, KernelSpec};
+use crate::timing::kernels::engine::{register_kernel, KernelSpec, RefinedGrid};
 use crate::timing::sweep::{Axis, Coords, SweepGrid};
 use crate::timing::{Dim, KernelConfig, SweepCoords};
 
@@ -168,6 +168,71 @@ pub(crate) fn canonical_tokens(
     (remaining == 0).then_some(tokens)
 }
 
+/// max/mean lines of [`split_ratio_grid`] besides the even split (1) and all
+/// rows on one rank (the group size). The reduce-scatter turns from its send
+/// side to its busiest receiver between 1.25 and 2.
+const SPLIT_RATIOS: [f64; 3] = [1.25, 1.5, 2.0];
+
+/// The (total rows, max/mean rows) grid of the fixed MNNVL exchange kernels
+/// (`profiling/runners/comm/csrc/mnnvl_fixed_exchange.cuh`). They are one
+/// launch whose work follows the ranks' counts, with no separate path for equal
+/// ones (unlike vLLM's NCCL calls, see [`MoeEpCollectiveKernelInput`]), so the
+/// even split is the ratio-1 end of the axis and a nearly even one is priced
+/// next to it. `None` for other backends, for group sizes the totals do not
+/// divide by, and for a config with its own equal-split totals.
+pub(crate) fn split_ratio_grid(
+    backend: &'static str,
+    num_gpus: u32,
+    max_total_tokens: u32,
+    extra_total_tokens: &[u32],
+    spec: impl Fn(Vec<u32>) -> ArgsPayload,
+) -> Option<RefinedGrid> {
+    if !backend.starts_with("mnnvl_")
+        || !num_gpus.is_power_of_two()
+        || num_gpus < 2
+        || !extra_total_tokens.is_empty()
+    {
+        return None;
+    }
+    let mut totals: Vec<u32> = TOTAL_TOKEN_POINTS
+        .into_iter()
+        .chain([512, 2048])
+        .filter(|&total| total <= max_total_tokens)
+        .collect();
+    totals.sort_unstable();
+    let mut ratios = vec![1.0];
+    ratios.extend(SPLIT_RATIOS.into_iter().filter(|&r| r < f64::from(num_gpus)));
+    ratios.push(f64::from(num_gpus));
+    let grid = SweepGrid::new(vec![totals.into_iter().map(f64::from).collect(), ratios]);
+    let specs = grid.expand_2d(|total, ratio| {
+        let largest = total * ratio / f64::from(num_gpus);
+        if largest.fract() != 0.0 {
+            return None;
+        }
+        let ragged_max = if ratio == 1.0 { 0 } else { largest as u32 };
+        canonical_tokens(num_gpus, total as u32, ragged_max).map(&spec)
+    });
+    Some(RefinedGrid {
+        grid,
+        axis_names: &["total_tokens", "max_over_mean_rank_tokens"],
+        // At one ratio the time grows linearly with the rows.
+        cache_kind: CacheKind::Cache2DLinear(Extrapolation::Product),
+        specs,
+    })
+}
+
+/// [`MoeEpCollectiveKernelInput`]'s coordinates on [`split_ratio_grid`]'s axes.
+pub(crate) fn split_ratio_coords(num_gpus: u32, shipped: &Coords) -> Coords {
+    let (total, ragged_max) = (shipped[0], shipped[1]);
+    let ranks = f64::from(num_gpus);
+    let ratio = if ragged_max == 0.0 {
+        1.0
+    } else {
+        (ragged_max * ranks / total).clamp(1.0, ranks)
+    };
+    Coords::new([total, ratio])
+}
+
 fn validate_config(config: &MoeEpAllGatherKernelConfig) {
     // PyNcclCommunicator accepts any world size but disables itself at one
     // rank, where no collective runs.
@@ -277,5 +342,45 @@ mod tests {
         assert_eq!(large.axes()[0].last(), Some(&65536.0));
         assert_eq!(large.axes()[1].first(), Some(&0.0));
         assert_eq!(large.axes()[1].last(), Some(&8192.0));
+    }
+
+    fn split_grid(backend: &'static str, num_gpus: u32, extra: &[u32]) -> Option<RefinedGrid> {
+        split_ratio_grid(backend, num_gpus, 8192, extra, |tokens| {
+            ArgsPayload::new().with("per_rank_tokens", tokens)
+        })
+    }
+
+    #[test]
+    fn only_the_mnnvl_exchange_prices_even_and_uneven_splits_on_one_axis() {
+        assert!(split_grid("vllm_pynccl", 8, &[]).is_none());
+        assert!(split_grid("mnnvl_lamport", 8, &[48]).is_none());
+        assert!(split_grid("mnnvl_pull", 6, &[]).is_none());
+        let grid = split_grid("mnnvl_lamport", 8, &[]).unwrap();
+        assert_eq!(grid.grid.axes()[1], vec![1.0, 1.25, 1.5, 2.0, 8.0]);
+        assert_eq!(split_grid("mnnvl_pull", 2, &[]).unwrap().grid.axes()[1], vec![1.0, 1.25, 1.5, 2.0]);
+        // Row-major cells: the 4096-row line, one split per ratio.
+        let row = grid.grid.axes()[0].iter().position(|&t| t == 4096.0).unwrap();
+        let largest: Vec<u64> = grid.specs[row * 5..row * 5 + 5]
+            .iter()
+            .map(|spec| spec.as_ref().unwrap().fields()["per_rank_tokens"][0].as_u64().unwrap())
+            .collect();
+        assert_eq!(largest, [512, 640, 768, 1024, 4096]);
+        // 16 rows over 8 ranks have no 1.25 split.
+        let row = grid.grid.axes()[0].iter().position(|&t| t == 16.0).unwrap();
+        assert!(grid.specs[row * 5].is_some() && grid.specs[row * 5 + 1].is_none());
+    }
+
+    #[test]
+    fn a_split_one_row_short_of_even_sits_next_to_the_even_line() {
+        let ratio = |per_rank_tokens: Vec<u32>| {
+            let ranks = per_rank_tokens.len() as u32;
+            let shipped = MoeEpCollectiveKernelInput { per_rank_tokens }.coords();
+            split_ratio_coords(ranks, &shipped).as_slice().to_vec()
+        };
+        assert_eq!(ratio(vec![512; 8]), [4096.0, 1.0]);
+        let short = ratio(vec![512, 512, 512, 512, 512, 512, 512, 511]);
+        assert_eq!(short[0], 4095.0);
+        assert!(short[1] > 1.0 && short[1] < 1.001);
+        assert_eq!(ratio(vec![0, 0, 7, 0]), [7.0, 4.0]);
     }
 }

@@ -2,12 +2,12 @@
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
-use crate::timing::kernels::engine::{register_kernel, KernelSpec};
+use crate::timing::kernels::engine::{register_kernel, KernelSpec, RefinedGrid};
 use crate::timing::kernels::moe_ep_all_gather::{
     canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line,
-    MoeEpCollectiveKernelInput,
+    split_ratio_coords, split_ratio_grid, MoeEpCollectiveKernelInput,
 };
-use crate::timing::sweep::SweepGrid;
+use crate::timing::sweep::{Coords, SweepGrid};
 use crate::timing::{Dim, KernelConfig};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -35,6 +35,20 @@ pub struct MoeEpReduceScatterKernelConfig {
 
 pub struct MoeEpReduceScatterSpec;
 
+fn spec(
+    config: &MoeEpReduceScatterKernelConfig,
+    backend: &'static str,
+    per_rank_tokens: Vec<u32>,
+) -> ArgsPayload {
+    ArgsPayload::new()
+        .with("backend", backend)
+        .with("num_gpus", config.num_gpus)
+        .with("per_rank_tokens", per_rank_tokens)
+        .with("hidden_size", config.hidden_size.get())
+        .with("dtype", config.dtype.as_str())
+        .with("fabric", config.fabric.clone())
+}
+
 impl KernelSpec for MoeEpReduceScatterSpec {
     type Config = MoeEpReduceScatterKernelConfig;
     type Input = MoeEpCollectiveKernelInput;
@@ -56,6 +70,20 @@ impl KernelSpec for MoeEpReduceScatterSpec {
         })
     }
 
+    fn refined_grid(config: &Self::Config, backend: &'static str) -> Option<RefinedGrid> {
+        split_ratio_grid(
+            backend,
+            config.num_gpus,
+            config.max_total_tokens,
+            &config.extra_total_tokens,
+            |per_rank_tokens| spec(config, backend, per_rank_tokens),
+        )
+    }
+
+    fn refined_coords(config: &Self::Config, shipped: &Coords) -> Coords {
+        split_ratio_coords(config.num_gpus, shipped)
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -71,13 +99,7 @@ impl KernelSpec for MoeEpReduceScatterSpec {
             let per_rank_tokens =
                 canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)
                     .unwrap_or_else(|| vec![total as u32; config.num_gpus as usize]);
-            ArgsPayload::new()
-                .with("backend", backend)
-                .with("num_gpus", config.num_gpus)
-                .with("per_rank_tokens", per_rank_tokens)
-                .with("hidden_size", config.hidden_size.get())
-                .with("dtype", config.dtype.as_str())
-                .with("fabric", config.fabric.clone())
+            spec(config, backend, per_rank_tokens)
         })
     }
 }
