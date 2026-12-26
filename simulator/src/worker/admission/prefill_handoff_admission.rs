@@ -108,6 +108,7 @@ where
         kv_store: &mut K,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
+        _events: &mut Vec<Self::Event>,
         now: Time,
     ) -> bool {
         batch_plan.reset_decode_participation(kv_store.num_partitions(), false);

@@ -1318,6 +1318,33 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "round-robin", choices = DP_PLACEMENT_CHOICES)]
         dp_placement: DpPlacement,
+        /// Order of each attention DP rank's waiting queue. See
+        /// [`IterWorkerSel::ChunkedPrefill`]'s field of the same name.
+        #[serde(default = "default_fifo_pending_order")]
+        #[param(string, default = "fifo", choices = PENDING_ORDER_CHOICES)]
+        pending_order: PendingOrderKind,
+        /// Shortest remaining prefill first. See
+        /// [`IterWorkerSel::ChunkedPrefill`]'s field of the same name. Not vLLM.
+        #[serde(default)]
+        #[param(default = false)]
+        srpt: bool,
+        /// Per-rank prefill budget; see [`MicrobatchBudgetSpec`].
+        #[serde(flatten)]
+        microbatch_budget: MicrobatchBudgetSpec,
+        /// Per-rank force-schedule bound; see [`ForceScheduleSpec`].
+        #[serde(flatten)]
+        force_schedule: ForceScheduleSpec,
+        /// Round-end states a retained context keeps; see
+        /// [`StateRetentionSpec`].
+        #[serde(flatten)]
+        state_retention: StateRetentionSpec,
+        /// Host tiers behind each attention DP rank's prefix cache, sessions
+        /// sticky to their rank; see [`PrefixTierSpec`].
+        #[serde(flatten)]
+        prefix_tiers: PrefixTierSpec,
+        /// Per-rank squared-lateness order; see [`SquareCostSpec`].
+        #[serde(flatten)]
+        square_cost: SquareCostSpec,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1558,6 +1585,15 @@ impl IterWorkerSel {
             pipelined,
         ) = match self {
             Self::ChunkedPrefill {
+                max_batch_tokens,
+                srpt,
+                microbatch_budget,
+                force_schedule,
+                state_retention,
+                square_cost,
+                ..
+            }
+            | Self::Speculative {
                 max_batch_tokens,
                 srpt,
                 microbatch_budget,

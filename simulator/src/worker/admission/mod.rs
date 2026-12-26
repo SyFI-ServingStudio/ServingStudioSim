@@ -18,12 +18,13 @@ mod policy;
 mod prefill_handoff_admission;
 mod prefill_rank;
 mod read_wait;
+mod request_ingress;
 mod started_order;
 mod token_budget;
 
 pub(crate) use chunked_prefill_admission::ChunkEndAlignment;
-pub(crate) use decode_completion::speculative_accepted_length;
 pub use chunked_prefill_admission::ChunkedPrefillAdmission;
+pub(crate) use decode_completion::speculative_accepted_length;
 pub use decode_completion::{
     DecodeCompletion, SingleTokenDecodeCompletion, SpeculativeDecodeCompletion,
 };
@@ -41,6 +42,7 @@ pub use policy::{
 pub use prefill_handoff_admission::PrefillHandoffAdmission;
 pub use prefill_rank::{PrefillRank, SquareCost};
 pub use read_wait::{ReadWait, ReadWaitPolicy};
+pub use request_ingress::HandoffIngress;
 pub use started_order::StartedOrder;
 pub(crate) use token_budget::prefill_fits_budget;
 
@@ -49,11 +51,15 @@ pub trait IterAdmission<K: KvStore> {
     type Event;
 
     fn accept_message(&mut self, kv_store: &mut K, msg: Self::Msg, context: &WorkerContext);
+    /// Plan the next iteration into `batch_plan`; `false` when nothing runs.
+    /// Formation is a step boundary, so it may emit protocol events too (a
+    /// hand-off ingress acknowledges the pulls that landed).
     fn form_batch(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
+        events: &mut Vec<Self::Event>,
         now: Time,
     ) -> bool;
     fn complete_iteration(
