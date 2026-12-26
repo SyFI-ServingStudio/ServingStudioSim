@@ -263,6 +263,7 @@ class Timer:
         max_rep: int | None = None,
         kernel_name: str | None = None,
         clear_l2: bool = True,
+        clear_l2_bytes: int | None = None,
         interval_union: bool = False,
         include_memcpy: bool = False,
     ) -> float:
@@ -280,8 +281,9 @@ class Timer:
         so it starts from the board state the probe left behind. An explicit
         ``min_duration_ms`` skips the probe and is used as given. With
         ``clear_l2=True`` (default),
-        a read-only 64 MiB reduction displaces L2 before every logical launch;
-        its CUPTI records are excluded from the returned callable time.
+        a read-only reduction displaces L2 before every logical launch. Its size
+        defaults to max(64 MiB, twice the device L2) and can be set with
+        ``clear_l2_bytes``. Its CUPTI records are excluded from the returned callable time.
         ``min_rep`` is a launch-count floor and ``max_rep`` caps the formal
         launch count when the active-time estimate asks for more repetitions.
         Pass ``rep`` for the fixed-count median-of-three path instead.
@@ -300,7 +302,7 @@ class Timer:
             measure_context.consumed = True
             from profiling.profilers.trend import run_measure_capture
 
-            return run_measure_capture(fn, measure_context)
+            return run_measure_capture(fn, measure_context, clear_l2_bytes=clear_l2_bytes)
 
         _validate_warmup("Timer.cupti", warmup)
         if rep is not None and (
@@ -310,7 +312,9 @@ class Timer:
                 "Timer.cupti: rep is mutually exclusive with min_duration_ms / min_rep / max_rep"
             )
         cupti = _load_cupti_module()
-        duration_kwargs = {"interval_union": True} if interval_union else {}
+        duration_kwargs: dict[str, Any] = {"interval_union": True} if interval_union else {}
+        if clear_l2_bytes is not None:
+            duration_kwargs["clear_l2_bytes"] = clear_l2_bytes
         if include_memcpy:
             duration_kwargs["include_memcpy"] = True
 

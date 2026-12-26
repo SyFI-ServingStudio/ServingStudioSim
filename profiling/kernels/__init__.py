@@ -59,6 +59,8 @@ from profiling.kernels import (
     fp8_per_token_group_quant,  # noqa: F401
     fp32_row_split_layer_norm,  # noqa: F401
     fused_ag_gemm,  # noqa: F401
+    fused_block_indexer_decode,  # noqa: F401
+    fused_block_indexer_prefill,  # noqa: F401
     fused_norm_rope_cast,  # noqa: F401
     fused_sample,  # noqa: F401
     gdn_causal_conv_decode,  # noqa: F401
@@ -164,6 +166,7 @@ from profiling.kernels import (
     sparse_mqa_logits_decode_metadata,  # noqa: F401
     sparse_mqa_logits_metadata,  # noqa: F401
     sparse_mqa_logits_prefill,  # noqa: F401
+    sparse_shared_kv_mqa_attention,  # noqa: F401
     static_fp8_quant,  # noqa: F401
     vllm_fused_moe,  # noqa: F401
     vllm_mla_rope,  # noqa: F401
