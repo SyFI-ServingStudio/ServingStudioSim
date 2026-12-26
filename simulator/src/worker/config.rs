@@ -1532,6 +1532,13 @@ pub enum IterWorkerSel {
         /// Per-rank force-schedule bound; see [`ForceScheduleSpec`].
         #[serde(flatten)]
         force_schedule: ForceScheduleSpec,
+        /// Decode runs elsewhere, as `chunked_prefill`'s `external_decode`: a
+        /// request completes at its first token and its decode hands the
+        /// context back to its rank's HBM and tiers. For prefill-only runs of
+        /// a speculative arch (whose worker must be `speculative`). Not vLLM.
+        #[serde(default)]
+        #[param(default = false)]
+        external_decode: bool,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]

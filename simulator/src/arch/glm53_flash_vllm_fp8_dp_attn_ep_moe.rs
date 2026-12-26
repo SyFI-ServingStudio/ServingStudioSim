@@ -315,10 +315,22 @@ pub fn build_configs(
     demand: &ExpertDemand,
 ) -> std::result::Result<Glm53FlashDpAttnEpConfigs, BuildError> {
     let dp = parallel.dp_size;
-    if dp < 2 || model.n_routed_experts % u32::from(dp) != 0 {
+    if dp == 0 || model.n_routed_experts % u32::from(dp) != 0 {
         return Err(fit_failed(format!(
-            "DP {dp} must be at least 2 and divide {} routed experts",
+            "DP {dp} must be positive and divide {} routed experts",
             model.n_routed_experts
+        )));
+    }
+    // One rank exchanges nothing: the mega MoE runs every expert on its GPU in
+    // one launch (DeepGEMM's single-process mode), the other exchanges are
+    // collectives a one-GPU group does not run.
+    if dp == 1
+        && (parallel.expert_exchange != ExpertExchange::MegaMoe || parallel.dsa_context_parallel)
+    {
+        return Err(fit_failed(format!(
+            "DP 1 builds only the mega MoE exchange without context parallelism, got {:?}{}",
+            parallel.expert_exchange,
+            if parallel.dsa_context_parallel { " with dsa_context_parallel" } else { "" }
         )));
     }
     if parallel.layer_context_parallel && !parallel.dsa_context_parallel {
@@ -2095,10 +2107,18 @@ fn normalize_input(
             input.groups.len()
         ));
     }
-    if input.tokens_per_source_rank.len() != dp {
+    // A one-partition worker sends no per-source-rank counts (contract
+    // `UnifiedArchInput`): at DP 1 the one group is the one source rank.
+    let one_rank = [input.groups[0].batch_tokens];
+    let source_tokens: &[u32] = if dp == 1 && input.tokens_per_source_rank.is_empty() {
+        &one_rank
+    } else {
+        &input.tokens_per_source_rank
+    };
+    if source_tokens.len() != dp {
         return Err(format!(
             "expected {dp} EP source-rank token counts, got {}",
-            input.tokens_per_source_rank.len()
+            source_tokens.len()
         ));
     }
     let mut ranks = Vec::with_capacity(dp);
@@ -2146,11 +2166,11 @@ fn normalize_input(
             ));
         }
         let total = prefill_tokens + decode_tokens;
-        if group.batch_tokens != total || input.tokens_per_source_rank[rank] != total {
+        if group.batch_tokens != total || source_tokens[rank] != total {
             return Err(format!(
                 "rank {rank} batch_tokens {} and source-rank tokens {} must equal \
                  prefill+decode {total}",
-                group.batch_tokens, input.tokens_per_source_rank[rank]
+                group.batch_tokens, source_tokens[rank]
             ));
         }
         // Whole-layer chunks leave their owner's rows and KDA; their
@@ -2633,6 +2653,42 @@ mod tests {
             ["flashinfer_trtllm_routed_sm100"]
         );
         assert_eq!(resolved.routed[0].fused_moe.routing_method, "deepseek_v3");
+    }
+
+    #[test]
+    fn dp1_is_one_gpu_running_every_expert_in_one_mega_moe_launch() {
+        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
+        let model = config("glm53_flash_nvfp4");
+        let mut single = parallel(1);
+        single.expert_exchange = ExpertExchange::MegaMoe;
+        let configs = build_configs(&model, &single, &demand).unwrap();
+        assert_eq!(configs.mega_moe.as_ref().unwrap().ep_size, 1);
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let built = build("unified".into(), resolve_configs(&configs), &bridge).unwrap();
+        assert_eq!(built.gpus_per_replica(), 1);
+        // A one-partition worker sends no per-source-rank token counts.
+        let mut batch = input(vec![prefill(0, 4096)]);
+        batch.tokens_per_source_rank.clear();
+        built.check_input(&batch).unwrap();
+        for slot in &built.cost_log_manifest().slots {
+            assert!(
+                !slot.kind.starts_with("moe_ep_") && !slot.kind.starts_with("row_all_gather"),
+                "{} ({}) is a collective",
+                slot.name,
+                slot.kind
+            );
+        }
+        // Every other exchange is a collective, which one GPU does not run.
+        for exchange in [ExpertExchange::MeasuredAllgather, ExpertExchange::FixedPattern] {
+            let mut other = parallel(1);
+            other.expert_exchange = exchange;
+            let error = build_configs(&model, &other, &demand).unwrap_err();
+            assert!(error.to_string().contains("DP 1"), "{error}");
+        }
+        single.dsa_context_parallel = true;
+        let error = build_configs(&model, &single, &demand).unwrap_err();
+        assert!(error.to_string().contains("dsa_context_parallel"), "{error}");
     }
 
     fn leaf_order(node: &CostNode, out: &mut Vec<usize>) {

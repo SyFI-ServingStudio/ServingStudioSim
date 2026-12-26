@@ -1781,6 +1781,7 @@ pub enum IterArchSel {
         #[serde(flatten)]
         model: ModelSpec,
         /// Attention DP ranks, which are also the EP group: one GPU each.
+        /// 1 is one GPU running every expert: `expert_exchange: mega_moe` only.
         #[serde(default = "default_kda_tp_fused_ep_size")]
         #[param(default = 8, cache_key)]
         ep_size: u16,
