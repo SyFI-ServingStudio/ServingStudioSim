@@ -165,6 +165,7 @@ from profiling.kernels import (
     sparse_mqa_logits_decode_metadata,  # noqa: F401
     sparse_mqa_logits_metadata,  # noqa: F401
     sparse_mqa_logits_prefill,  # noqa: F401
+    sparse_shared_kv_mqa_attention,  # noqa: F401
     static_fp8_quant,  # noqa: F401
     vllm_fused_moe,  # noqa: F401
     vllm_mla_rope,  # noqa: F401
