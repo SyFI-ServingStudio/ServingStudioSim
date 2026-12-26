@@ -1,5 +1,7 @@
 //! `op/attention` — compound attention ops. See doc/detailed_design/L2.md.
 
+pub mod attention_prologue;
+pub mod compressed_block_indexer;
 pub mod deepseek_v41_deepinfer_indexer;
 pub mod deepseek_v41_indexer;
 pub mod deepseek_v41_mega_attn;
@@ -10,6 +12,14 @@ pub mod glm53_kpool_sparse_mla;
 pub mod sparse_gqa;
 pub mod sparse_gqa_indexer;
 
+pub use attention_prologue::{
+    pooled_index_prologue_config, shared_kv_norm_rope_write_config, AttentionPrologueConfig,
+    AttentionPrologueOp, PooledIndexKeys,
+};
+pub use compressed_block_indexer::{
+    CompressedBlockIndexerOp, CompressedBlockIndexerOpConfig, CompressedBlockIndexerOpInput,
+    CompressedBlockIndexerOpResolved,
+};
 pub use deepseek_v41_deepinfer_indexer::{
     DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig,
     DeepseekV41DeepInferIndexerOpInput, DeepseekV41DeepInferIndexerOpResolved,

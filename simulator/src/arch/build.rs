@@ -3262,6 +3262,15 @@ pub fn build_iter_model(
         sel @ IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
             Box::new(ergo_vllm_mxfp4_tp_attn_ep_moe(sel, gpu, name, bridge)?)
         }
+        sel @ IterArchSel::MinimaxM4Pp { .. } => {
+            Box::new(minimax_m4_pp(sel, gpu, name, bridge)?.whole)
+        }
+        sel @ (IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+            draft_tokens: 0, ..
+        }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+            draft_tokens: 0, ..
+        }) => Box::new(minimax_m4_target(sel, gpu, name, bridge)?),
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
@@ -3270,7 +3279,9 @@ pub fn build_iter_model(
         | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
         | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
+        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
             bail!("timing-predict: use arch.speculative_iter for a speculative model")
         }
     })
@@ -3484,6 +3495,15 @@ pub fn build_speculative_iter_model(
             )?),
             *draft_tokens,
         )),
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
+            if *draft_tokens > 0 =>
+        {
+            Ok((
+                Box::new(minimax_m4_ep_moe_dspark(selector, gpu, name, bridge)?),
+                *draft_tokens,
+            ))
+        }
         _ => bail!("timing-predict speculative_iter requires a speculative architecture"),
     }
 }
@@ -3765,7 +3785,13 @@ fn build_arch(
                     | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
                     | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
                     | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-                    | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
+                    | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+                    | IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+                        draft_tokens: 1.., ..
+                    }
+                    | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+                        draft_tokens: 1.., ..
+                    } => {
                         let (model, draft_tokens) = build_speculative_iter_model(
                             selector,
                             gpu,
@@ -5361,4 +5387,200 @@ pub fn ergo_vllm_mxfp4_pp(
     };
     ergo_pp::build(name.to_string(), &model, parallel, &demand, bridge)
         .context("building Ergo MXFP4 PP (often a missing profile.db row)")
+}
+
+/// MiniMax-M4 verifying its DSpark block proposer
+/// (`arch::minimax_m4_ep_moe_dspark`): `minimax_m4_tp_attn_ep_moe_dspark`
+/// (TP attention over `dp_size` groups, EP = TP x DP),
+/// `minimax_m4_dp_attn_ep_moe_dspark` (DP attention, EP = DP), or the target
+/// graph a `minimax_m4_pp` stage runs (DP attention, no draft).
+pub fn minimax_m4_ep_moe_dspark(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4Model> {
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg;
+    use crate::arch::minimax_m4_ep_moe_dspark as m4;
+    use crate::worklet::minimax_m4_attn_tp::IndexerSplit;
+    let mut parallel = m4::MinimaxM4Parallel {
+        tp_size: 1,
+        dp_size: 1,
+        gpu_name: gpu.to_string(),
+        max_model_len: 0,
+        max_batch_tokens: 0,
+        cudagraph_capture_sizes: Vec::new(),
+        draft_tokens: 0,
+        fused_ag_min_rows: u32::MAX,
+        fused_rs_min_rows: u32::MAX,
+        attention_prologue: m4::AttentionPrologue::Fused,
+        indexer_split: IndexerSplit::Replicated,
+        expert_placement: m4::expert_placement(0, false),
+        backends: Default::default(),
+    };
+    let (model_spec, draft_config, routing, routing_seed, expert_popularity_file) = match sel {
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+            model,
+            draft_config,
+            tp_size,
+            dp_size,
+            fused_ag_min_rows,
+            fused_rs_min_rows,
+            indexer_split,
+            attention_prologue,
+            max_model_len,
+            max_batch_tokens,
+            draft_tokens,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            num_redundant_experts,
+            force_load_balance,
+            cudagraph_capture_sizes,
+        } => {
+            parallel = m4::MinimaxM4Parallel {
+                tp_size: *tp_size,
+                dp_size: *dp_size,
+                max_model_len: *max_model_len,
+                max_batch_tokens: *max_batch_tokens,
+                cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+                draft_tokens: *draft_tokens,
+                fused_ag_min_rows: *fused_ag_min_rows,
+                fused_rs_min_rows: *fused_rs_min_rows,
+                attention_prologue: m4::AttentionPrologue::parse(attention_prologue)?,
+                indexer_split: IndexerSplit::parse(indexer_split)?,
+                expert_placement: m4::expert_placement(*num_redundant_experts, *force_load_balance),
+                ..parallel
+            };
+            (
+                model,
+                draft_config,
+                routing,
+                routing_seed,
+                expert_popularity_file,
+            )
+        }
+        IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+            model,
+            draft_config,
+            dp_size,
+            max_model_len,
+            max_batch_tokens,
+            draft_tokens,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            num_redundant_experts,
+            force_load_balance,
+            cudagraph_capture_sizes,
+        } => {
+            parallel = m4::MinimaxM4Parallel {
+                dp_size: *dp_size,
+                max_model_len: *max_model_len,
+                max_batch_tokens: *max_batch_tokens,
+                cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+                draft_tokens: *draft_tokens,
+                expert_placement: m4::expert_placement(*num_redundant_experts, *force_load_balance),
+                ..parallel
+            };
+            (
+                model,
+                draft_config,
+                routing,
+                routing_seed,
+                expert_popularity_file,
+            )
+        }
+        IterArchSel::MinimaxM4Pp {
+            model,
+            dp_size,
+            max_model_len,
+            max_batch_tokens,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            num_redundant_experts,
+            force_load_balance,
+            ..
+        } => {
+            parallel = m4::MinimaxM4Parallel {
+                dp_size: *dp_size,
+                max_model_len: *max_model_len,
+                max_batch_tokens: *max_batch_tokens,
+                expert_placement: m4::expert_placement(*num_redundant_experts, *force_load_balance),
+                ..parallel
+            };
+            (model, &None, routing, routing_seed, expert_popularity_file)
+        }
+        other => bail!("{other:?} is not a MiniMax-M4 arch"),
+    };
+    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
+        bail!("MiniMax-M4 rejects num_layers/sim_num_layers overrides: the dense/MoE schedule is fixed");
+    }
+    let model = m4::MinimaxM4ModelCfg::from_json(Path::new(&model_spec.model_config))?;
+    let draft = ErgoDsparkCfg::from_json(Path::new(
+        draft_config
+            .as_deref()
+            .unwrap_or("model/config/minimax_m4_dspark.json"),
+    ))?;
+    let routed_layers = model.num_moe_layers();
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.n_routed_experts,
+        experts_per_token: model.num_experts_per_tok,
+        ep_size: parallel.ep_size(),
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: None,
+        num_routed_layers: routed_layers,
+    };
+    let demand = source.demand(0..routed_layers as usize, parallel.draft_tokens + 1)?;
+    m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
+        "building MiniMax-M4 TP/DP-attention + EP-MegaMoE + DSpark (often a missing profile.db row)",
+    )
+}
+
+/// `minimax_m4_pp`: `pp_size` stages of the DP-attention target graph.
+pub fn minimax_m4_pp(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::minimax_m4_ep_moe_dspark::pp::Pipeline> {
+    use crate::arch::minimax_m4_ep_moe_dspark::{pp::Pipeline, MinimaxM4ModelCfg};
+    let IterArchSel::MinimaxM4Pp { pp_size, model, .. } = sel else {
+        bail!("{sel:?} is not minimax_m4_pp");
+    };
+    let cfg = MinimaxM4ModelCfg::from_json(Path::new(&model.model_config))?;
+    Pipeline::new(
+        minimax_m4_ep_moe_dspark(sel, gpu, name, bridge)?,
+        &cfg,
+        *pp_size,
+    )
+}
+
+/// The TP/DP arch at `draft_tokens: 0`: the target alone, one decode row per
+/// request (the chunked-prefill worker's model).
+pub fn minimax_m4_target(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel> {
+    anyhow::ensure!(
+        matches!(
+            sel,
+            IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+                draft_tokens: 0,
+                ..
+            } | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+                draft_tokens: 0,
+                ..
+            }
+        ),
+        "the MiniMax-M4 target alone is the TP/DP arch at draft_tokens 0"
+    );
+    Ok(crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel(
+        minimax_m4_ep_moe_dspark(sel, gpu, name, bridge)?,
+    ))
 }

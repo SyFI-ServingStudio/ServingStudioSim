@@ -39,46 +39,17 @@
       ]
     },
     {
-      "location": "pp.layer_0.attn.indexer.q_quant",
+      "location": "pp.layer_0.attn.indexer.prefill_fused",
       "semantics": [
-        "first.index_q_norm"
-      ]
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.logits",
-      "semantics": [
+        "first.index_q_norm",
         "first.indexer.prefill"
       ]
     },
     {
-      "location": "pp.layer_0.attn.indexer.block_max",
-      "semantics": []
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.block_topk",
-      "semantics": []
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.prefill_fused",
-      "semantics": []
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.decode_logits",
+      "location": "pp.layer_0.attn.indexer.decode_fused",
       "semantics": [
         "first.indexer.decode"
       ]
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.decode_block_max",
-      "semantics": []
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.decode_topk",
-      "semantics": []
-    },
-    {
-      "location": "pp.layer_0.attn.indexer.decode_fused",
-      "semantics": []
     },
     {
       "location": "pp.layer_0.attn.indexer.decode_stream",
@@ -154,46 +125,17 @@
       ]
     },
     {
-      "location": "pp.dense_layers.attn.indexer.q_quant",
+      "location": "pp.dense_layers.attn.indexer.prefill_fused",
       "semantics": [
-        "dense.index_q_norm"
-      ]
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.logits",
-      "semantics": [
+        "dense.index_q_norm",
         "dense.indexer.prefill"
       ]
     },
     {
-      "location": "pp.dense_layers.attn.indexer.block_max",
-      "semantics": []
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.block_topk",
-      "semantics": []
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.prefill_fused",
-      "semantics": []
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.decode_logits",
+      "location": "pp.dense_layers.attn.indexer.decode_fused",
       "semantics": [
         "dense.indexer.decode"
       ]
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.decode_block_max",
-      "semantics": []
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.decode_topk",
-      "semantics": []
-    },
-    {
-      "location": "pp.dense_layers.attn.indexer.decode_fused",
-      "semantics": []
     },
     {
       "location": "pp.dense_layers.attn.indexer.decode_stream",
@@ -251,46 +193,17 @@
       ]
     },
     {
-      "location": "pp.moe_layers.attn.indexer.q_quant",
+      "location": "pp.moe_layers.attn.indexer.prefill_fused",
       "semantics": [
-        "moe.index_q_norm"
-      ]
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.logits",
-      "semantics": [
+        "moe.index_q_norm",
         "moe.indexer.prefill"
       ]
     },
     {
-      "location": "pp.moe_layers.attn.indexer.block_max",
-      "semantics": []
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.block_topk",
-      "semantics": []
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.prefill_fused",
-      "semantics": []
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.decode_logits",
+      "location": "pp.moe_layers.attn.indexer.decode_fused",
       "semantics": [
         "moe.indexer.decode"
       ]
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.decode_block_max",
-      "semantics": []
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.decode_topk",
-      "semantics": []
-    },
-    {
-      "location": "pp.moe_layers.attn.indexer.decode_fused",
-      "semantics": []
     },
     {
       "location": "pp.moe_layers.attn.indexer.decode_stream",

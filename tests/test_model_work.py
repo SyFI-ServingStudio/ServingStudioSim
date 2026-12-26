@@ -5243,6 +5243,8 @@ def test_minimax_m4_floors_target_only_and_fused_shared_expert():
     work_floors._validate_speculative_totals(spec, {})
     with pytest.raises(ValueError, match="requires a speculative architecture"):
         work_floors._validate_speculative_totals(spec, {"speculative_geometry": {"{}": 1}})
+    with pytest.raises(ValueError, match="per-stage workload geometry"):
+        work_floors._validate_speculative_totals(dict(spec, draft_tokens=7), {})
     workload = Workload.causal_lm(decode=[5000], sampled=1)
     shared = {"moe.shared_gate_up", "moe.shared_down"}
     mega = work_floors._floor_label(work_floors._model_for_spec(spec), workload)
@@ -5263,11 +5265,11 @@ def test_minimax_m4_floors_target_only_and_fused_shared_expert():
 
 _M4_MAPS = {
     # mapping file: (arch type, location count, speculative)
-    "minimax_m4_tp_attn_ep_moe_dspark": ("minimax_m4_tp_attn_ep_moe_dspark", 85, True),
-    "minimax_m4_tp_attn_ep_moe_target": ("minimax_m4_tp_attn_ep_moe_dspark", 65, False),
-    "minimax_m4_dp_attn_ep_moe_dspark": ("minimax_m4_dp_attn_ep_moe_dspark", 85, True),
-    "minimax_m4_dp_attn_ep_moe_target": ("minimax_m4_dp_attn_ep_moe_dspark", 65, False),
-    "minimax_m4_pp": ("minimax_m4_pp", 65, False),
+    "minimax_m4_tp_attn_ep_moe_dspark": ("minimax_m4_tp_attn_ep_moe_dspark", 64, True),
+    "minimax_m4_tp_attn_ep_moe_target": ("minimax_m4_tp_attn_ep_moe_dspark", 44, False),
+    "minimax_m4_dp_attn_ep_moe_dspark": ("minimax_m4_dp_attn_ep_moe_dspark", 64, True),
+    "minimax_m4_dp_attn_ep_moe_target": ("minimax_m4_dp_attn_ep_moe_dspark", 44, False),
+    "minimax_m4_pp": ("minimax_m4_pp", 44, False),
 }
 
 

@@ -703,6 +703,26 @@ impl Deployment for UnifiedDeployment {
                     &g.worker,
                 )
             }
+            sel @ (IterArchSel::MinimaxM4TpAttnEpMoeDspark {
+                draft_tokens: 0, ..
+            }
+            | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
+                draft_tokens: 0, ..
+            }) => {
+                ensure_chunked_prefill_worker("MiniMax-M4 target", &g.worker)?;
+                let model = Arc::new(arch_build::minimax_m4_target(
+                    sel, &gpu_name, MODEL_NAME, bridge,
+                )?);
+                Ok(assemble_flow(
+                    model,
+                    store,
+                    worker_config,
+                    log_dir,
+                    gpu_name,
+                    dp_cfg,
+                    build_chunked_prefill_worker,
+                ))
+            }
             IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. }
             | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
@@ -711,7 +731,9 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
-            | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => {
+            | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
+            | IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
+            | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
                 build_speculative_model(
                     &g.arch,
@@ -791,6 +813,9 @@ impl Deployment for UnifiedDeployment {
             }
             IterArchSel::DeepseekV41VllmPp { .. } => {
                 bail!("unified: deepseek_v41_vllm_pp runs only under deployment `pp`")
+            }
+            IterArchSel::MinimaxM4Pp { .. } => {
+                bail!("unified: minimax_m4_pp runs only under deployment `pp`")
             }
             IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
             | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
@@ -1295,6 +1320,11 @@ pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
         | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => Some(*draft_tokens),
+        // At draft_tokens 0 the M4 archs run the target alone on the chunked worker.
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. } => {
+            (*draft_tokens > 0).then_some(*draft_tokens)
+        }
         _ => None,
     }
 }
@@ -1351,6 +1381,16 @@ pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
         }
         IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. } => {
             let model = Arc::new(arch_build::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
+                arch, gpu_name, model_name, bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::MinimaxM4TpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4DpAttnEpMoeDspark { .. } => {
+            let model = Arc::new(arch_build::minimax_m4_ep_moe_dspark(
                 arch, gpu_name, model_name, bridge,
             )?);
             {

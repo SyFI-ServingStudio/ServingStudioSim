@@ -39,46 +39,17 @@
       ]
     },
     {
-      "location": "unified.layer_0.attn.indexer.q_quant",
+      "location": "unified.layer_0.attn.indexer.prefill_fused",
       "semantics": [
-        "first.index_q_norm"
-      ]
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.logits",
-      "semantics": [
+        "first.index_q_norm",
         "first.indexer.prefill"
       ]
     },
     {
-      "location": "unified.layer_0.attn.indexer.block_max",
-      "semantics": []
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.block_topk",
-      "semantics": []
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.prefill_fused",
-      "semantics": []
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.decode_logits",
+      "location": "unified.layer_0.attn.indexer.decode_fused",
       "semantics": [
         "first.indexer.decode"
       ]
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.decode_block_max",
-      "semantics": []
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.decode_topk",
-      "semantics": []
-    },
-    {
-      "location": "unified.layer_0.attn.indexer.decode_fused",
-      "semantics": []
     },
     {
       "location": "unified.layer_0.attn.indexer.decode_stream",
@@ -154,46 +125,17 @@
       ]
     },
     {
-      "location": "unified.dense_layers.attn.indexer.q_quant",
+      "location": "unified.dense_layers.attn.indexer.prefill_fused",
       "semantics": [
-        "dense.index_q_norm"
-      ]
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.logits",
-      "semantics": [
+        "dense.index_q_norm",
         "dense.indexer.prefill"
       ]
     },
     {
-      "location": "unified.dense_layers.attn.indexer.block_max",
-      "semantics": []
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.block_topk",
-      "semantics": []
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.prefill_fused",
-      "semantics": []
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.decode_logits",
+      "location": "unified.dense_layers.attn.indexer.decode_fused",
       "semantics": [
         "dense.indexer.decode"
       ]
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.decode_block_max",
-      "semantics": []
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.decode_topk",
-      "semantics": []
-    },
-    {
-      "location": "unified.dense_layers.attn.indexer.decode_fused",
-      "semantics": []
     },
     {
       "location": "unified.dense_layers.attn.indexer.decode_stream",
@@ -251,46 +193,17 @@
       ]
     },
     {
-      "location": "unified.moe_layers.attn.indexer.q_quant",
+      "location": "unified.moe_layers.attn.indexer.prefill_fused",
       "semantics": [
-        "moe.index_q_norm"
-      ]
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.logits",
-      "semantics": [
+        "moe.index_q_norm",
         "moe.indexer.prefill"
       ]
     },
     {
-      "location": "unified.moe_layers.attn.indexer.block_max",
-      "semantics": []
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.block_topk",
-      "semantics": []
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.prefill_fused",
-      "semantics": []
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.decode_logits",
+      "location": "unified.moe_layers.attn.indexer.decode_fused",
       "semantics": [
         "moe.indexer.decode"
       ]
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.decode_block_max",
-      "semantics": []
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.decode_topk",
-      "semantics": []
-    },
-    {
-      "location": "unified.moe_layers.attn.indexer.decode_fused",
-      "semantics": []
     },
     {
       "location": "unified.moe_layers.attn.indexer.decode_stream",

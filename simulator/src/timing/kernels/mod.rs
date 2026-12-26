@@ -48,6 +48,7 @@ pub mod flashinfer_attn_decode;
 pub mod flashinfer_attn_prefill;
 pub mod flashinfer_attn_rect;
 pub mod fp32_row_split_layer_norm;
+pub mod fixed_collective;
 pub mod fp8_block_quant;
 pub mod fp8_blockscale_grouped_gemm;
 pub mod fp8_per_token_group_quant;
@@ -312,6 +313,10 @@ pub use expand_swa_index::{
 pub use fa4_varlen_attention::{
     Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput,
     Fa4VarlenAttentionSpec,
+};
+pub use fixed_collective::{
+    FixedCollectiveKernel, FixedCollectiveKernelConfig, FixedCollectiveKernelInput, FixedCollectiveOp,
+    FixedCollectiveSpec,
 };
 pub use flashinfer_attn_decode::{
     FlashinferAttnDecodeKernel, FlashinferAttnDecodeKernelConfig, FlashinferAttnDecodeKernelInput,

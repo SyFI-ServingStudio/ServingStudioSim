@@ -85,9 +85,9 @@ use crate::timing::kernels::{
     RmsNormMxfp8KernelInput,
 };
 use crate::timing::kernels::{
-    CandidateBlockMaxKernelInput, DeepSelectTopkKernelInput, FusedBlockIndexerDecodeKernelInput,
-    FusedBlockIndexerPrefillKernelInput, MqaLogitsPrefillChunkKernelInput,
-    SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
+    CandidateBlockMaxKernelInput, DeepSelectTopkKernelInput, FixedCollectiveKernelInput,
+    FusedBlockIndexerDecodeKernelInput, FusedBlockIndexerPrefillKernelInput,
+    MqaLogitsPrefillChunkKernelInput, SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
     SparseSharedKvMqaAttentionKernelInput,
 };
 use crate::timing::kernels::{
@@ -242,6 +242,7 @@ log_inputs! {
     GemmFp32Accumulate => GemmFp32AccumulateKernelInput,
     CandidateBlockMax => CandidateBlockMaxKernelInput,
     DeepSelectTopk => DeepSelectTopkKernelInput,
+    FixedCollective => FixedCollectiveKernelInput,
     FusedBlockIndexerDecode => FusedBlockIndexerDecodeKernelInput,
     FusedBlockIndexerPrefill => FusedBlockIndexerPrefillKernelInput,
     SparseSharedKvMqaAttention => SparseSharedKvMqaAttentionKernelInput,
