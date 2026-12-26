@@ -12,6 +12,7 @@ use std::rc::Rc;
 use crate::arch::contract::UnifiedArchInput;
 use crate::common::{RequestId, Time, WorkerId};
 use crate::worker::admission::LoadBalance;
+use crate::worker::gpu_cluster::KvSource;
 
 // ── FSM types ────────────────────────────────────────────────────────────────
 
@@ -166,7 +167,7 @@ pub enum PdPrefillEvent {
 /// PD decode worker's full message set: the universal `Request` (inlined) plus
 /// the prefill-side handoff that admits an already-prefilled request and
 /// triggers the KV pull from the sender's comm group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdDecodeMsg {
     /// Admit a new request — same shape as the universal `Request` (kept
     /// flat so call sites are single-level).
@@ -178,11 +179,16 @@ pub enum PdDecodeMsg {
     /// `recv_gid` in when assembling the internal `TransferPlan`.
     Handoff {
         req: RequestId,
-        /// Sender's comm-group id (registered at prefill worker construction).
-        send_gid: u16,
+        /// Where the prefill side holds the KV: one sender comm group
+        /// (registered at prefill worker construction), or a pipeline's
+        /// per-stage slices with their bytes.
+        source: KvSource,
         /// Total KV **tokens** produced by prefill and transferred for this
-        /// request. The decode side converts them to wire bytes with its KV
-        /// accounting's `transfer_bytes` when calling `cluster.submit_transfer`.
+        /// request. From a single sender group the decode side converts them
+        /// to wire bytes with its KV accounting's `transfer_bytes`; slices
+        /// carry the sender's bytes ([`GpuCluster::submit_kv_pull`]).
+        ///
+        /// [`GpuCluster::submit_kv_pull`]: crate::worker::GpuCluster::submit_kv_pull
         tokens: u64,
         /// The prefill worker that holds this request's KV until the pull
         /// completes. Carried through the decode worker's pending-pull → in-
@@ -190,6 +196,24 @@ pub enum PdDecodeMsg {
         /// (`PdPrefillMsg::ReleaseKv`) and let it free its held capacity.
         prefill_worker: WorkerId,
     },
+    /// Early hand-off (`pd_early_handoff`): `req`'s prefill is still
+    /// running. The decode reserves the whole context (`tokens`) when a rank
+    /// fits it, if `reservable` (the reservation trigger came), and pulls
+    /// what the prefill already holds (`source`: each stage's slice of all
+    /// but the last chunk; `None` before it holds any) at once; the `Handoff`
+    /// at the prefill's end brings the rest. Routed to the worker the first
+    /// one went to.
+    EarlyHandoff {
+        req: RequestId,
+        source: Option<KvSource>,
+        tokens: u64,
+        prefill_worker: WorkerId,
+        reservable: bool,
+    },
+    /// Write-back (`writeback_target: sticky-prefill`): the prefill side took
+    /// in `req`'s write-back at `at`, so the decode may free the context it
+    /// held for it. Routed by L6 from `PipelineHeadEvent::WritebackLanded`.
+    WritebackLanded { req: RequestId, at: Time },
 }
 
 /// PD decode worker's full event set: the universal `RequestComplete` (inlined)
@@ -208,6 +232,20 @@ pub enum PdDecodeEvent {
         worker: WorkerId,
         req: RequestId,
         prefill_worker: WorkerId,
+    },
+    /// Write-back (`writeback_target: sticky-prefill`): `req` finished
+    /// decoding and the decode holds its whole context, `kv_tokens` (its
+    /// prompt and every output but the last) with the round-end state, until
+    /// `prefill_worker`, which prefilled it, has taken it back from the
+    /// decode rank's group `source_gid` (`PdDecodeMsg::WritebackLanded`).
+    /// `at`: when the decode finished it.
+    WritebackReady {
+        worker: WorkerId,
+        req: RequestId,
+        prefill_worker: WorkerId,
+        kv_tokens: u64,
+        source_gid: u16,
+        at: Time,
     },
 }
 
@@ -238,14 +276,13 @@ impl From<RequestId> for PdDecodeMsg {
 /// Fully-resolved transfer plan used inside a decode worker's pending-pull
 /// queue. Sender side comes off the incoming `Handoff` message; destination
 /// side is the receiving decode worker's own comm-group id (pre-resolved at
-/// construction). Both are cluster-internal `u16` indices, so the whole plan
-/// is `Copy` and no allocation is needed per handoff. `prefill_worker` is the
-/// owner of the held KV at the source side, threaded through so the decode
-/// worker can ack the prefill side once the pull lands. `tokens` is the wire
-/// KV count; `cluster.submit_transfer` is called with its `transfer_bytes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// construction). `prefill_worker` is the owner of the held KV at the source
+/// side, threaded through so the decode worker can ack the prefill side once
+/// the pull lands. `tokens` is the wire KV count; from a single sender group
+/// `cluster.submit_kv_pull` sends its `transfer_bytes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferPlan {
-    pub send_gid: u16,
+    pub source: KvSource,
     pub recv_gid: u16,
     pub tokens: u64,
     pub prefill_worker: WorkerId,
@@ -473,8 +510,26 @@ pub struct PipelineMicrobatch {
     pub ready_at: Time,
 }
 
+/// A PD decode's write-back of one finished round, as L6 routes it to the
+/// pipeline head that prefilled the round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeWriteback {
+    pub req: RequestId,
+    /// Context tokens written back: the prompt and every output but the last.
+    pub kv_tokens: u64,
+    /// The decode rank's comm group the context is sent from.
+    pub source_gid: u16,
+    /// Each stage's comm group, stage 0 first: stage `s` receives its own
+    /// layers' slice.
+    pub stage_groups: Rc<[u16]>,
+    /// The decode worker holding the context until the write-back lands.
+    pub decode_worker: WorkerId,
+    /// When the decode finished the round.
+    pub at: Time,
+}
+
 /// Pipeline head (stage 0) message set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineHeadMsg {
     Request(RequestId),
     /// Microbatch `microbatch` left the last stage at `at`.
@@ -482,6 +537,17 @@ pub enum PipelineHeadMsg {
         microbatch: u64,
         at: Time,
     },
+    /// PD prefill head: the decode side's pull of `req` landed at `at`, so the
+    /// pipeline may release the context it held for it. Routed by L6 from a
+    /// `PdDecodeEvent::PullComplete` to the head that emitted `PrefillDone`.
+    ReleaseKv {
+        req: RequestId,
+        at: Time,
+    },
+    /// PD prefill head with a write-back: the decode finished a round it
+    /// prefilled and sends its whole context back to the stages. Routed by
+    /// L6 from `PdDecodeEvent::WritebackReady`.
+    Writeback(DecodeWriteback),
 }
 
 /// Pipeline head event set.
@@ -495,6 +561,38 @@ pub enum PipelineHeadEvent {
     RequestComplete {
         worker: WorkerId,
         req: RequestId,
+    },
+    /// PD prefill head: `req`'s prompt left the last stage with its first
+    /// token, and the pipeline holds its `kv_tokens` of context until the
+    /// decode side acknowledges the pull (`PipelineHeadMsg::ReleaseKv`). Each
+    /// stage holds only its own layers: `stage_bytes[s]` is what stage `s`
+    /// sends, so L6 pairs it with that stage's send group.
+    PrefillDone {
+        worker: WorkerId,
+        req: RequestId,
+        kv_tokens: u64,
+        stage_bytes: Rc<[u64]>,
+    },
+    /// PD prefill head with a write-back: `req`'s write-back landed at `at`
+    /// and the decode worker holding its context may free it
+    /// (`PdDecodeMsg::WritebackLanded`).
+    WritebackLanded {
+        worker: WorkerId,
+        req: RequestId,
+        decode_worker: WorkerId,
+        at: Time,
+    },
+    /// PD prefill head with `pd_early_handoff`: microbatch `microbatch`,
+    /// formed at `at`, carries `req`'s last prefill chunk. The pipeline will
+    /// hand off `kv_tokens`; stage `s` already holds `ready_stage_bytes[s]`
+    /// of it (all but that chunk). L6 forwards it to the decode pool.
+    EarlyHandoff {
+        worker: WorkerId,
+        microbatch: u64,
+        at: Time,
+        req: RequestId,
+        kv_tokens: u64,
+        ready_stage_bytes: Rc<[u64]>,
     },
 }
 
@@ -627,6 +725,27 @@ pub struct WorkerConfig {
     /// Decode runs elsewhere: the pipeline head completes a request at its
     /// first token and takes its context back from the decode.
     pub external_decode: bool,
+    /// PD prefill: the pipeline head holds each request's context after its
+    /// first token until the decode side's pull lands, then retains or drops
+    /// it. `None`: not a PD prefill. Only the pipeline recipe reads it.
+    pub pd_handoff: Option<crate::worker::config::PdRelease>,
+    /// PD write-back (`writeback_target: sticky-prefill`): a PD decode sends
+    /// each finished session round's whole context back to the prefill head
+    /// that prefilled it, which takes it into its DRAM tier. Read by the PD
+    /// speculative decode recipe and, with `pd_handoff`, the pipeline recipe.
+    pub pd_writeback: bool,
+    /// What a PD prefill head's write-backs send (`writeback_payload`). Only
+    /// the pipeline recipe reads it.
+    pub pd_writeback_payload: crate::worker::config::WritebackPayload,
+    /// PD decode: the most requests a rank decodes or pulls at once
+    /// (`pd_decode_rank_cap`); `None`: KV capacity only.
+    pub pd_decode_rank_cap: Option<u32>,
+    /// `pd_handoff_queue`: how a PD decode worker queues hand-offs.
+    pub pd_handoff_queue: crate::worker::admission::HandoffQueue,
+    /// PD prefill head: report each request's last prefill chunk at its
+    /// microbatch's formation (`pd_early_handoff`). Only the pipeline recipe
+    /// reads it.
+    pub pd_early_handoff: bool,
     /// Host tiers behind the prefix cache, fastest first. Only the pipeline
     /// recipe reads them.
     pub prefix_tiers: Vec<crate::worker::kv::TierSpec>,
@@ -644,6 +763,9 @@ pub struct WorkerConfig {
     pub prefix_tier_loading_area: f64,
     /// Tiers store each recurrent state over this ratio; `1`: uncompressed.
     pub tier_state_compression_ratio: f64,
+    /// A PD write-back landing keeps shorter (prefix) copies in the host
+    /// tiers (`prefix_tier_keep_prefix_copies`).
+    pub prefix_tier_keep_prefix_copies: bool,
     /// Tokens one step may have in flight, which caps what admission charges a
     /// sliding window. `None` is two steps of `max_batch_tokens` (vLLM's async
     /// scheduling), or the whole prompt without a token budget.
@@ -672,6 +794,18 @@ pub struct WorkerConfig {
     /// Soft affinity of cross-stream heads (`cross_prefix_affinity_slack_tokens`);
     /// `None`: hard. Only the chunked-prefill recipe reads it.
     pub cross_prefix_affinity_slack: Option<u64>,
+}
+
+impl WorkerConfig {
+    /// Whether a session's later requests follow its last placement when no
+    /// HBM prefix pins them: its context may sit in this worker's host tiers
+    /// (`prefix_tiers`), which no other worker or partition can read, or come
+    /// back from an external decode to where it was prefilled
+    /// (`external_decode`). Read by the chunked recipe's in-worker partition
+    /// rule and by the unified DP pool's replica rule.
+    pub fn sticky_sessions(&self) -> bool {
+        !self.prefix_tiers.is_empty() || self.external_decode
+    }
 }
 
 impl Default for WorkerConfig {
@@ -707,6 +841,12 @@ impl Default for WorkerConfig {
             state_retention: crate::worker::kv::StateRetention::Latest { k: 1 },
             recurrent_state_anchors_in_place: false,
             external_decode: false,
+            pd_handoff: None,
+            pd_writeback: false,
+            pd_writeback_payload: Default::default(),
+            pd_decode_rank_cap: None,
+            pd_handoff_queue: Default::default(),
+            pd_early_handoff: false,
             prefix_tiers: Vec::new(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,
@@ -714,6 +854,7 @@ impl Default for WorkerConfig {
             prefix_tier_warm_start: false,
             prefix_tier_loading_area: 0.0,
             tier_state_compression_ratio: 1.0,
+            prefix_tier_keep_prefix_copies: false,
             kv_max_in_flight_tokens: None,
             max_model_len: None,
             prefill_chunk_alignment: None,

@@ -27,15 +27,18 @@ pub use config::{
     KvAdmissionConfig, KvAdmissionPolicy, PrefillChunkAlignment,
 };
 pub use cost_buffers::CostBuffers;
-pub use gpu_cluster::{CostSource, GpuCluster, GpuInfo, SharedGpuCluster};
+pub use gpu_cluster::{
+    ClusterNetwork, CostSource, GpuCluster, GpuInfo, KvSource, NvlPlacement, PdTransfer,
+    SharedGpuCluster, TransferCost,
+};
 pub use iter_worker::{AfdAttnWorker, AfdFfnWorker, IterWorker};
 pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use types::{
-    AttnWorkerEvent, AttnWorkerMsg, BatchFsmState, FfnPullSource, FfnTask, FfnTaskKind,
-    FfnWorkerEvent, FfnWorkerMsg, IterCursor, IterEndState, PdDecodeEvent, PdDecodeMsg,
-    PdPrefillEvent, PdPrefillMsg, PipelineHeadEvent, PipelineHeadMsg, PipelineMicrobatch,
-    PipelineStageEvent, PipelineStageMsg, TransferPlan, WorkerConfig, WorkerEventCommon,
-    WorkerFsmState, WorkerMsgCommon, WorkerStatus,
+    AttnWorkerEvent, AttnWorkerMsg, BatchFsmState, DecodeWriteback, FfnPullSource, FfnTask,
+    FfnTaskKind, FfnWorkerEvent, FfnWorkerMsg, IterCursor, IterEndState, PdDecodeEvent,
+    PdDecodeMsg, PdPrefillEvent, PdPrefillMsg, PipelineHeadEvent, PipelineHeadMsg,
+    PipelineMicrobatch, PipelineStageEvent, PipelineStageMsg, TransferPlan, WorkerConfig,
+    WorkerEventCommon, WorkerFsmState, WorkerMsgCommon, WorkerStatus,
 };
 pub(crate) use workers::afd_attention::build_afd_attention_worker;
 pub use workers::afd_attention::DisaggAttnWorker;
@@ -46,11 +49,10 @@ pub(crate) use workers::iter::{
     build_speculative_worker,
 };
 pub use workers::iter::{
-    BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, PdPrefillWorker, SpeculativeWorker,
+    BareboneWorker, ChunkedPrefillWorker, HpUnifiedWorker, PdPrefillWorker,
+    PdSpeculativeDecodeWorker, SpeculativeWorker,
 };
 pub(crate) use workers::pd_decode::build_pd_decode_worker;
 pub use workers::pd_decode::PdDecodeWorker;
-pub(crate) use workers::pipeline::{
-    build_pipeline_head_worker, build_pipeline_head_worker_with_back, build_pipeline_stage_worker,
-};
-pub use workers::pipeline::{PipelineHead, PipelineLayout, PipelineStage};
+pub(crate) use workers::pipeline::{build_pipeline_head_worker, build_pipeline_stage_worker};
+pub use workers::pipeline::{PipelineHead, PipelineLayout, PipelineSendGroup, PipelineStage};

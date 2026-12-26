@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use crate::common::{PdStage, RequestId, Time, WorkerId};
 use crate::worker::admission::LoadBalance;
 use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
-use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::kv::{IterWorkerKv, KvCacheStore, SharedKvAccounting};
 use crate::worker::shared::advance_scope::AdvanceScope;
@@ -139,10 +139,16 @@ where
             PdDecodeMsg::Request(request) => self.on_msg_request(request),
             PdDecodeMsg::Handoff {
                 req,
-                send_gid,
+                source,
                 tokens,
                 prefill_worker,
-            } => self.on_msg_handoff(req, send_gid, tokens, prefill_worker),
+            } => self.on_msg_handoff(req, source, tokens, prefill_worker),
+            PdDecodeMsg::WritebackLanded { .. } => {
+                unreachable!("a pd_decode worker writes no context back")
+            }
+            PdDecodeMsg::EarlyHandoff { .. } => {
+                unreachable!("pd_early_handoff needs a speculative decode pool")
+            }
         }
     }
 
@@ -191,14 +197,14 @@ where
     fn on_msg_handoff(
         &mut self,
         request: RequestId,
-        send_group_id: u16,
+        source: KvSource,
         tokens: u64,
         prefill_worker: WorkerId,
     ) {
         self.pull_pipeline.pending_pulls.push_back((
             request,
             TransferPlan {
-                send_gid: send_group_id,
+                source,
                 recv_gid: self.pull_pipeline.receive_group_id,
                 tokens,
                 prefill_worker,
@@ -269,15 +275,12 @@ where
             }
 
             let (request, transfer) = self.pull_pipeline.pending_pulls.pop_front().unwrap();
-            let bytes = self
-                .pull_pipeline
-                .kv_accounting
-                .transfer_bytes(transfer.tokens);
-            let pull_end = self.pull_pipeline.cluster.borrow_mut().submit_transfer(
+            let kv_accounting = &self.pull_pipeline.kv_accounting;
+            let pull_end = self.pull_pipeline.cluster.borrow_mut().submit_kv_pull(
                 now,
-                transfer.send_gid,
+                &transfer.source,
                 transfer.recv_gid,
-                bytes,
+                || kv_accounting.transfer_bytes(transfer.tokens),
                 "pd_kv_pull",
                 "",
             );
@@ -349,8 +352,14 @@ where
                     .commit_resident(request, partition, prompt_kv, remaining);
 
                 let mut store = self.context.requests.borrow_mut();
+                let record = &mut store[request];
                 self.context
-                    .stamp_stage(&mut store[request], now, PdStage::Decode as u16);
+                    .stamp_stage(record, now, PdStage::Decode as u16);
+                // A handed-off request carries the prefill's first token; a
+                // direct admit (`PdDecodeMsg::Request`) has emitted nothing.
+                if record.telemetry.first_output_time.is_some() {
+                    record.record_decode_takeover(now);
+                }
             }
         }
 
@@ -621,7 +630,7 @@ mod tests {
         for request in [0u32, 1] {
             worker.enqueue(PdDecodeMsg::Handoff {
                 req: RequestId(request),
-                send_gid: sender_group_id,
+                source: KvSource::Group(sender_group_id),
                 tokens: if request == 0 { 40 } else { 20 },
                 prefill_worker: WorkerId(99),
             });
@@ -656,7 +665,7 @@ mod tests {
         );
         worker.enqueue(PdDecodeMsg::Handoff {
             req: RequestId(0),
-            send_gid: sender_group_id,
+            source: KvSource::Group(sender_group_id),
             tokens: 200,
             prefill_worker: WorkerId(99),
         });

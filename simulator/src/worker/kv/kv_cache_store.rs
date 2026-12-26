@@ -55,6 +55,10 @@ use crate::worker::kv::{
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
+mod writeback;
+
+use writeback::InboundWritebacks;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservationBasis {
     FullFootprint,
@@ -85,6 +89,8 @@ pub struct KvCacheStore {
     tier_chains: Vec<TierChain>,
     /// Reads from those tiers; `None` without tiers.
     tier_reads: Option<TierReads>,
+    /// A PD prefill's inbound decode write-backs (`kv_cache_store/writeback.rs`).
+    writebacks: InboundWritebacks,
     /// Whether a declared prefix longer than anything the run stored for the
     /// session is a pre-run context, read from the slowest tier.
     tier_warm_start: bool,
@@ -281,6 +287,41 @@ impl HandoffKv for KvCacheStore {
 
     fn complete_handoff(&mut self, request: RequestId, now: Time) {
         KvCacheStore::complete_handoff(self, request, now);
+    }
+
+    fn drop_handoff(&mut self, request: RequestId, now: Time) {
+        KvCacheStore::drop_handoff(self, request, now);
+    }
+
+    fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
+        KvCacheStore::writeback_round(self, request)
+    }
+
+    fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+        ready: Time,
+    ) {
+        KvCacheStore::start_writeback(self, partition, request, round, tokens, ready);
+    }
+
+    fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
+        KvCacheStore::session_resident_tokens(self, partition, session_id, limit)
+    }
+
+    fn next_writeback_landing(&self) -> Option<Time> {
+        self.writebacks.next_landing()
+    }
+
+    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)> {
+        self.writebacks.land(now)
+    }
+
+    fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
+        KvCacheStore::restore_writeback(self, request, current, now);
     }
 }
 
@@ -645,8 +686,13 @@ impl TieredPrefixKv for KvCacheStore {
         if let Some(staged) = record.staged {
             self.tier_chains[partition as usize].release_area(LoadingQueue::Hbm, staged);
         }
+        // Dropping the read's hold frees no room under staged loading (the
+        // loading area is a floor of what the partition holds), and the
+        // physical limit, which decode KV can drive to zero, would bounce the
+        // context back to the tiers for the request to recompute: keep the
+        // landed context whole.
         let physical_limit = self.prefix_cache_physical_limit(partition);
-        let insert_result = self.prefix_caches[partition as usize].restore(
+        let insert_result = self.prefix_caches[partition as usize].restore_landed(
             record.session_id,
             record.read.positions,
             record.read.end,
@@ -910,6 +956,7 @@ impl KvCacheStore {
                 .collect(),
             tier_chains: Vec::new(),
             tier_reads: None,
+            writebacks: InboundWritebacks::default(),
             tier_warm_start: false,
             tiers_reports: None,
             journal: PrefixCacheJournal::new(prefix_cache_logger),
@@ -1035,6 +1082,7 @@ impl KvCacheStore {
                 session_id: id,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
             let resolved = kv_store.preview_prefill_context(0, tokens, session_input);
             let request = RequestId(100 + id);
@@ -1468,11 +1516,19 @@ impl KvCacheStore {
         Some(partition)
     }
 
+    /// Hold `request`'s `kv_tokens` of prefilled context for a decode pull.
+    /// A chunked prefill's reservation, still open at its last chunk, becomes
+    /// the hold; a whole-prompt prefill drained its promise at admission.
     pub(crate) fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64) {
+        self.ledger.forget_chunked_prefill(request);
         let units = self.accounting.held_while_running(kv_tokens, 1);
         self.ledger.hold(request, partition, units, kv_tokens);
     }
 
+    /// The decode side has pulled `request`'s held context: release the hold
+    /// and keep the context as the session's retained prefix, written through
+    /// to the host tiers as a finished round (a store without tiers writes
+    /// nothing).
     pub(crate) fn complete_handoff(&mut self, request: RequestId, now: Time) {
         let Some((partition, kv_tokens)) = self.ledger.take_held(request) else {
             return;
@@ -1500,10 +1556,32 @@ impl KvCacheStore {
                 now,
                 PrefixCacheRetentionReason::HandoffComplete,
             );
+            self.store_round(
+                partition,
+                request,
+                FinishedRound {
+                    session_id,
+                    prompt_end: prompt_tokens,
+                    tokens: kv_tokens,
+                    shared: shared_tokens,
+                },
+                now,
+            );
         }
         // A pull acknowledgement can be the prefill worker's final activity.
         // Submit here so `kv_snapshot` observes both the held-KV release and any
         // retained-prefix insertion instead of ending at the pre-ack state.
+        self.sample_submit(partition, now);
+    }
+
+    /// The decode side has pulled `request`'s held context: release the hold
+    /// without retaining anything, and with it the states the request carried
+    /// from its session's entry.
+    pub(crate) fn drop_handoff(&mut self, request: RequestId, now: Time) {
+        let Some((partition, _)) = self.ledger.take_held(request) else {
+            return;
+        };
+        self.drop_carried_states(request, partition);
         self.sample_submit(partition, now);
     }
 

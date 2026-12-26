@@ -28,7 +28,7 @@ use std::sync::Arc;
 use anyhow::{bail, ensure};
 
 use crate::arch::build as arch_build;
-use crate::arch::contract::IterwiseUnifiedModel;
+use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::arch::{Glm52MtpMode, IterArchSel};
 use crate::common::{PoolId, SharedRequests};
 use crate::deployment::UnifiedConfig;
@@ -42,7 +42,7 @@ use crate::worker::config::PrefixTierSpec;
 use crate::worker::{
     build_barebone_worker, build_chunked_prefill_worker, build_hp_worker, build_speculative_worker,
     resolve_prefix_cache_config, BatchPolicy, DpPlacement, IterWorker, IterWorkerSel,
-    KvAdmissionConfig, PendingOrderKind, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
+    KvAdmissionConfig, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
 use super::Deployment;
@@ -73,171 +73,15 @@ impl Deployment for UnifiedDeployment {
         // archs read `ModelCfg`, the MoE arch reads `MoeModelCfg`.
         let model_spec = g.arch.model();
 
-        // L5 worker env: `attn_kv_bytes` sizes the worker's KV partitions, and
-        // `log_output_token_times` controls request_slo detail logging. The
-        // worker *type* is matched against the arch in the arms below.
-        let (
-            attn_gpu_memory_gb,
-            gpu_time_multiplier,
-            max_batch_tokens,
-            pending_order,
-            prefix_cache_mode,
-            prefix_cache_policy,
-            prefix_cache_max_gpu_memory_gb,
-            batch_policy,
-            kv_admission,
-        ) = match &g.worker {
-            IterWorkerSel::Barebone {
-                attn_gpu_memory_gb,
-                gpu_time_multiplier,
-                max_batch_tokens,
-                pending_order,
-                prefix_cache_mode,
-                prefix_cache_policy,
-                prefix_cache_max_gpu_memory_gb,
-                // Read by `prefill_gpu_time_multiplier` below, so the two arms
-                // keep the same bindings.
-                ..
-            }
-            | IterWorkerSel::HpUnified {
-                attn_gpu_memory_gb,
-                gpu_time_multiplier,
-                max_batch_tokens,
-                pending_order,
-                prefix_cache_mode,
-                prefix_cache_policy,
-                prefix_cache_max_gpu_memory_gb,
-                ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                *max_batch_tokens,
-                *pending_order,
-                *prefix_cache_mode,
-                *prefix_cache_policy,
-                *prefix_cache_max_gpu_memory_gb,
-                BatchPolicy::Mix,
-                KvAdmissionConfig::FullFootprint,
-            ),
-            IterWorkerSel::ChunkedPrefill {
-                attn_gpu_memory_gb,
-                max_batch_tokens,
-                batch_policy,
-                kv_admission,
-                gpu_time_multiplier,
-                pending_order,
-                // Read by `prefill_gpu_time_multiplier` below.
-                ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                Some(*max_batch_tokens),
-                *pending_order,
-                PrefixCacheMode::Opportunistic,
-                PrefixCachePolicy::Lru,
-                None,
-                *batch_policy,
-                kv_admission.resolve()?,
-            ),
-            IterWorkerSel::Speculative {
-                attn_gpu_memory_gb,
-                max_batch_tokens,
-                batch_policy,
-                kv_admission,
-                gpu_time_multiplier,
-                // Read by the two helpers below so this arm keeps the same
-                // bindings as its siblings.
-                ..
-            } => (
-                *attn_gpu_memory_gb,
-                *gpu_time_multiplier,
-                Some(*max_batch_tokens),
-                PendingOrderKind::Fifo,
-                PrefixCacheMode::Opportunistic,
-                PrefixCachePolicy::Lru,
-                None,
-                *batch_policy,
-                kv_admission.resolve()?,
-            ),
-            IterWorkerSel::PdPrefill { .. } | IterWorkerSel::PdDecode { .. } => {
-                bail!("unified: pd_prefill / pd_decode workers belong to the `pd` deployment")
-            }
-            IterWorkerSel::PipelineChunkedPrefill { .. } => {
-                bail!("unified: the pipeline_chunked_prefill worker belongs to the `pp` deployment")
-            }
-        };
-        let prefix_cache = resolve_prefix_cache_config(
-            "unified",
-            prefix_cache_mode,
-            prefix_cache_policy,
-            prefix_cache_max_gpu_memory_gb,
-            attn_gpu_memory_gb,
-        )?;
-        let mut worker_config = WorkerConfig {
-            attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
-            log_output_token_times: cfg.io.log_output_token_times,
-            log_stage_transitions: cfg.io.log_stage_transitions,
-            kv_log_stride: cfg.io.kv_log_stride,
-            cost_log: cfg.io.cost_log_policy()?,
-            gpu_time_multiplier,
-            prefill_gpu_time_multiplier: prefill_gpu_time_multiplier(&g.worker)?,
-            max_batch_tokens,
-            pending_order,
-            batch_policy,
-            kv_admission,
-            prefix_cache,
-            prefill_chunk_alignment: g.worker.prefill_chunk_alignment(),
-            max_model_len: g.arch.max_model_len().ok(),
-            speculative_draft_tokens: speculative_draft_tokens(&g.worker),
-            speculative_acceptance_seed: speculative_acceptance_seed(&g.worker),
-            dp_placement: match &g.worker {
-                IterWorkerSel::ChunkedPrefill { dp_placement, .. }
-                | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
-                _ => DpPlacement::RoundRobin,
-            },
-            cross_prefix_affinity_slack: match &g.worker {
-                IterWorkerSel::ChunkedPrefill {
-                    cross_prefix_affinity_slack_tokens,
-                    ..
-                } => *cross_prefix_affinity_slack_tokens,
-                _ => None,
-            },
-            back_batching: match &g.worker {
-                IterWorkerSel::ChunkedPrefill {
-                    back_flush,
-                    back_flush_k,
-                    back_rows,
-                    back_cap,
-                    ..
-                } => crate::worker::config::back_batching_spec(
-                    *back_flush,
-                    *back_flush_k,
-                    *back_rows,
-                    *back_cap,
-                ),
-                _ => None,
-            },
-            ..WorkerConfig::default()
-        };
-        g.worker
-            .kv_accounting()
-            .apply("unified", &mut worker_config)?;
-        g.worker
-            .apply_chunked_scheduling("unified", &mut worker_config)?;
-        if let IterWorkerSel::ChunkedPrefill {
-            external_decode,
-            prefix_tiers,
-            ..
-        } = &g.worker
-        {
-            apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?;
-        }
+        let worker_config =
+            colocated_worker_config("unified", &g.worker, g.arch.max_model_len().ok(), &cfg.io)?;
 
         let dp_cfg = SimpleDpConfig {
             dp_pool: SimpleDpPoolConfig {
                 pool: PoolId(0),
                 num_workers: g.replicas,
                 placement: placement_into(pool.placement)?,
+                sticky_sessions: worker_config.sticky_sessions(),
             },
         };
         let log_dir: Option<PathBuf> = Some(cfg.io.log_dir.clone());
@@ -859,63 +703,30 @@ impl Deployment for UnifiedDeployment {
                     &g.worker,
                 )
             }
-            IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
-                ep_size,
-                nvl_num_gpu,
-                max_model_len,
-                routing,
-                routing_seed,
-                mtp_mode,
-                draft_tokens,
-                expert_popularity_file,
-                token_corpus_file,
-                ..
-            } => {
+            IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. }
+            | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
+            | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
+            | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
+            | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+            | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
+            | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
+            | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
+            | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => {
                 ensure_speculative(&g.worker, *draft_tokens)?;
-                ensure!(
-                    *mtp_mode != Glm52MtpMode::Off,
-                    "unified: a speculative GLM must run its MTP layer; mtp_mode=off \
-                     leaves it with nothing to draft with"
-                );
-                let model = Arc::new(arch_build::glm52_vllm_nvfp4_dsa_moe_speculative(
-                    model_spec,
-                    *ep_size,
-                    *nvl_num_gpu,
-                    *max_model_len,
-                    *routing,
-                    *routing_seed,
-                    *mtp_mode,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    *draft_tokens,
+                build_speculative_model(
+                    &g.arch,
                     &gpu_name,
                     MODEL_NAME,
                     bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
-            }
-            IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(arch_build::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
+                    || (),
+                    AssembleSpeculative {
+                        store,
+                        worker_config,
+                        log_dir,
+                        gpu_name: gpu_name.clone(),
+                        dp_cfg,
+                    },
+                )
             }
             IterArchSel::ErgoVllmMxfp4TpAttnEpMoe { .. } => {
                 ensure_chunked_prefill_worker("Ergo MXFP4 vLLM TP/DP/EP", &g.worker)?;
@@ -932,227 +743,6 @@ impl Deployment for UnifiedDeployment {
                     dp_cfg,
                     &g.worker,
                 )
-            }
-            IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
-                    &g.arch, &gpu_name, MODEL_NAME, bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
-            }
-            IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
-                max_model_len,
-                draft_tokens,
-                kv_cache_dtype,
-                indexer_kv_dtype,
-                ple_table_residency,
-                routing,
-                routing_seed,
-                expert_popularity_file,
-                token_corpus_file,
-                cudagraph_capture_sizes,
-                ..
-            } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(arch_build::qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
-                    model_spec,
-                    *max_model_len,
-                    *draft_tokens,
-                    *kv_cache_dtype,
-                    *indexer_kv_dtype,
-                    *ple_table_residency,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    cudagraph_capture_sizes,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
-            }
-            IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
-                ep_size,
-                nvl_num_gpu,
-                max_model_len,
-                routing,
-                routing_seed,
-                draft_tokens,
-                draft_sliding_window,
-                expert_popularity_file,
-                token_corpus_file,
-                ..
-            } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(arch_build::glm53_vllm_nvfp4_dsa_moe_dflash2(
-                    model_spec,
-                    *ep_size,
-                    *nvl_num_gpu,
-                    *max_model_len,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    *draft_tokens,
-                    *draft_sliding_window,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
-            }
-            IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
-            | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(match &g.arch {
-                    IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } => {
-                        arch_build::glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2(
-                            &g.arch, &gpu_name, MODEL_NAME, bridge,
-                        )?
-                    }
-                    _ => arch_build::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
-                        &g.arch, &gpu_name, MODEL_NAME, bridge,
-                    )?,
-                });
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
-            }
-            IterArchSel::DeepseekV41VllmDspark {
-                routing,
-                routing_seed,
-                expert_popularity_file,
-                token_corpus_file,
-                max_model_len,
-                draft_tokens,
-                decoder_swa_bounded_replay,
-                max_num_batched_tokens,
-                cudagraph_capture_sizes,
-                ..
-            } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(arch_build::deepseek_v41_vllm_dspark(
-                    model_spec,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    *max_model_len,
-                    *draft_tokens,
-                    *decoder_swa_bounded_replay,
-                    *max_num_batched_tokens,
-                    cudagraph_capture_sizes,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
-            }
-            IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark {
-                routing,
-                routing_seed,
-                expert_popularity_file,
-                token_corpus_file,
-                max_model_len,
-                draft_tokens,
-                decoder_swa_bounded_replay,
-                max_num_batched_tokens,
-                cudagraph_capture_sizes,
-                engine,
-                num_redundant_experts,
-                draft_num_redundant_experts,
-                yoco_keep_tokens,
-                engram_fetch,
-                deepinfer_max_num_seqs,
-                deepinfer_graph_interval,
-                deepinfer_draft_graph_interval,
-                force_load_balance,
-                sampler_top_p,
-                sampler_top_k,
-                sampler_top_logprobs,
-                ..
-            } => {
-                ensure_speculative(&g.worker, *draft_tokens)?;
-                let model = Arc::new(arch_build::deepseek_v41_vllm_dp_attn_ep_moe_dspark(
-                    model_spec,
-                    *routing,
-                    *routing_seed,
-                    expert_popularity_file.as_deref(),
-                    token_corpus_file.as_deref(),
-                    *max_model_len,
-                    *draft_tokens,
-                    *decoder_swa_bounded_replay,
-                    *max_num_batched_tokens,
-                    cudagraph_capture_sizes,
-                    crate::arch::config::deepseek_v41_dp_dspark_engine(
-                        *engine,
-                        *num_redundant_experts,
-                        *draft_num_redundant_experts,
-                        *yoco_keep_tokens,
-                        *engram_fetch,
-                        *force_load_balance,
-                        *deepinfer_max_num_seqs,
-                        *deepinfer_graph_interval,
-                        *deepinfer_draft_graph_interval,
-                        crate::arch::deepseek_v41_deepinfer_dflash::DeepInferSampling {
-                            top_p: *sampler_top_p,
-                            top_k: *sampler_top_k,
-                            top_logprobs: *sampler_top_logprobs,
-                        },
-                    )?,
-                    *engram_fetch,
-                    &gpu_name,
-                    MODEL_NAME,
-                    bridge,
-                )?);
-                Ok(assemble_flow(
-                    model,
-                    store,
-                    worker_config,
-                    log_dir,
-                    gpu_name,
-                    dp_cfg,
-                    build_speculative_worker,
-                ))
             }
             IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
                 ep_size,
@@ -1320,6 +910,195 @@ where
 /// reserve every request's whole footprint, a loading area needs a resumable
 /// recurrent state (checked against the layout at build), and the stages'
 /// balanced load is a pipeline what-if.
+/// The worker config of a co-located selector (`barebone`, `hp_unified`,
+/// `chunked_prefill`, `speculative`) under `owner`'s name: the unified
+/// deployment's pool, or a PD decode pool running the speculative worker.
+pub(super) fn colocated_worker_config(
+    owner: &str,
+    worker: &IterWorkerSel,
+    max_model_len: Option<u32>,
+    io: &crate::deployment::config::IoSpec,
+) -> anyhow::Result<WorkerConfig> {
+    // L5 worker env: `attn_kv_bytes` sizes the worker's KV partitions, and
+    // `log_output_token_times` controls request_slo detail logging. The
+    // worker *type* is matched against the arch in the arms below.
+    let (
+        attn_gpu_memory_gb,
+        gpu_time_multiplier,
+        max_batch_tokens,
+        pending_order,
+        prefix_cache_mode,
+        prefix_cache_policy,
+        prefix_cache_max_gpu_memory_gb,
+        batch_policy,
+        kv_admission,
+    ) = match worker {
+        IterWorkerSel::Speculative {
+            pd_decode_rank_cap,
+            pd_handoff_queue,
+            pd_early_handoff,
+            pd_decode_select,
+            ..
+        } if owner != "pd decode"
+            && (pd_decode_rank_cap.is_some()
+                || pd_handoff_queue.is_some()
+                || pd_early_handoff.is_some()
+                || pd_decode_select.is_some()) =>
+        {
+            bail!(
+                "{owner}: pd_decode_rank_cap, pd_handoff_queue, pd_early_handoff and \
+                 pd_decode_select apply to a pd deployment's decode pool"
+            )
+        }
+        IterWorkerSel::Barebone {
+            attn_gpu_memory_gb,
+            gpu_time_multiplier,
+            max_batch_tokens,
+            pending_order,
+            prefix_cache_mode,
+            prefix_cache_policy,
+            prefix_cache_max_gpu_memory_gb,
+            // Read by `prefill_gpu_time_multiplier` below, so the two arms
+            // keep the same bindings.
+            ..
+        }
+        | IterWorkerSel::HpUnified {
+            attn_gpu_memory_gb,
+            gpu_time_multiplier,
+            max_batch_tokens,
+            pending_order,
+            prefix_cache_mode,
+            prefix_cache_policy,
+            prefix_cache_max_gpu_memory_gb,
+            ..
+        } => (
+            *attn_gpu_memory_gb,
+            *gpu_time_multiplier,
+            *max_batch_tokens,
+            *pending_order,
+            *prefix_cache_mode,
+            *prefix_cache_policy,
+            *prefix_cache_max_gpu_memory_gb,
+            BatchPolicy::Mix,
+            KvAdmissionConfig::FullFootprint,
+        ),
+        IterWorkerSel::ChunkedPrefill {
+            attn_gpu_memory_gb,
+            max_batch_tokens,
+            batch_policy,
+            kv_admission,
+            gpu_time_multiplier,
+            pending_order,
+            // Read by `prefill_gpu_time_multiplier` below.
+            ..
+        } => (
+            *attn_gpu_memory_gb,
+            *gpu_time_multiplier,
+            Some(*max_batch_tokens),
+            *pending_order,
+            PrefixCacheMode::Opportunistic,
+            PrefixCachePolicy::Lru,
+            None,
+            *batch_policy,
+            kv_admission.resolve()?,
+        ),
+        IterWorkerSel::Speculative {
+            attn_gpu_memory_gb,
+            max_batch_tokens,
+            batch_policy,
+            kv_admission,
+            gpu_time_multiplier,
+            pending_order,
+            // Read by the two helpers below so this arm keeps the same
+            // bindings as its siblings.
+            ..
+        } => (
+            *attn_gpu_memory_gb,
+            *gpu_time_multiplier,
+            Some(*max_batch_tokens),
+            *pending_order,
+            PrefixCacheMode::Opportunistic,
+            PrefixCachePolicy::Lru,
+            None,
+            *batch_policy,
+            kv_admission.resolve()?,
+        ),
+        IterWorkerSel::PdPrefill { .. } | IterWorkerSel::PdDecode { .. } => {
+            bail!("unified: pd_prefill / pd_decode workers belong to the `pd` deployment")
+        }
+        IterWorkerSel::PipelineChunkedPrefill { .. } => {
+            bail!("unified: the pipeline_chunked_prefill worker belongs to the `pp` deployment")
+        }
+    };
+    let prefix_cache = resolve_prefix_cache_config(
+        owner,
+        prefix_cache_mode,
+        prefix_cache_policy,
+        prefix_cache_max_gpu_memory_gb,
+        attn_gpu_memory_gb,
+    )?;
+    let mut worker_config = WorkerConfig {
+        attn_kv_bytes: (attn_gpu_memory_gb * 1e9) as u64,
+        log_output_token_times: io.log_output_token_times,
+        log_stage_transitions: io.log_stage_transitions,
+        kv_log_stride: io.kv_log_stride,
+        cost_log: io.cost_log_policy()?,
+        gpu_time_multiplier,
+        prefill_gpu_time_multiplier: prefill_gpu_time_multiplier(worker)?,
+        max_batch_tokens,
+        pending_order,
+        batch_policy,
+        kv_admission,
+        prefix_cache,
+        prefill_chunk_alignment: worker.prefill_chunk_alignment(),
+        max_model_len,
+        speculative_draft_tokens: speculative_draft_tokens(worker),
+        speculative_acceptance_seed: speculative_acceptance_seed(worker),
+        dp_placement: match worker {
+            IterWorkerSel::ChunkedPrefill { dp_placement, .. }
+            | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
+            _ => DpPlacement::RoundRobin,
+        },
+        cross_prefix_affinity_slack: match worker {
+            IterWorkerSel::ChunkedPrefill {
+                cross_prefix_affinity_slack_tokens,
+                ..
+            } => *cross_prefix_affinity_slack_tokens,
+            _ => None,
+        },
+        back_batching: match worker {
+            IterWorkerSel::ChunkedPrefill {
+                back_flush,
+                back_flush_k,
+                back_rows,
+                back_cap,
+                ..
+            } => crate::worker::config::back_batching_spec(
+                *back_flush,
+                *back_flush_k,
+                *back_rows,
+                *back_cap,
+            ),
+            _ => None,
+        },
+        ..WorkerConfig::default()
+    };
+    worker.kv_accounting().apply(owner, &mut worker_config)?;
+    worker.apply_chunked_scheduling(owner, &mut worker_config)?;
+    match worker {
+        IterWorkerSel::ChunkedPrefill {
+            external_decode,
+            prefix_tiers,
+            ..
+        } => apply_rank_tiers(*external_decode, prefix_tiers, &mut worker_config)?,
+        IterWorkerSel::Speculative { prefix_tiers, .. } => {
+            apply_rank_tiers(false, prefix_tiers, &mut worker_config)?
+        }
+        _ => {}
+    }
+    Ok(worker_config)
+}
+
 fn apply_rank_tiers(
     external_decode: bool,
     prefix_tiers: &PrefixTierSpec,
@@ -1480,6 +1259,312 @@ where
             build_chunked_prefill_worker,
         )),
         other => bail!("unified: unsupported {arch_name} worker {other:?}"),
+    }
+}
+
+// ── speculative archs ──────────────────────────────────────────────────────────
+
+/// What to do with a built speculative model: generic over it, so a unified
+/// deployment's colocated pool and a pd deployment's decode pool take any
+/// speculative arch alike.
+pub(super) trait SpeculativeVisitor {
+    type Out;
+    fn visit<M: SpeculativeUnifiedModel + 'static>(
+        self,
+        model: Arc<M>,
+    ) -> anyhow::Result<Self::Out>;
+}
+
+/// The verify width of an arch that runs on the `speculative` worker; `None`
+/// for any other arch.
+pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
+    match arch {
+        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. }
+        | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
+        | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
+        | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
+        | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => Some(*draft_tokens),
+        _ => None,
+    }
+}
+
+/// Build the speculative model of `arch` (one [`arch_draft_tokens`]
+/// recognizes) and hand it to `visitor`. `scope` is held while the model is
+/// built (a pool's backend overrides) and dropped before `visitor` runs.
+pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
+    arch: &IterArchSel,
+    gpu_name: &str,
+    model_name: &str,
+    bridge: &PerfApiBridge,
+    scope: impl FnOnce() -> G,
+    visitor: V,
+) -> anyhow::Result<V::Out> {
+    let guard = scope();
+    match arch {
+        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
+            ep_size,
+            nvl_num_gpu,
+            max_model_len,
+            routing,
+            routing_seed,
+            mtp_mode,
+            draft_tokens,
+            expert_popularity_file,
+            token_corpus_file,
+            ..
+        } => {
+            ensure!(
+                *mtp_mode != Glm52MtpMode::Off,
+                "unified: a speculative GLM must run its MTP layer; mtp_mode=off \
+                 leaves it with nothing to draft with"
+            );
+            let model = Arc::new(arch_build::glm52_vllm_nvfp4_dsa_moe_speculative(
+                arch.model(),
+                *ep_size,
+                *nvl_num_gpu,
+                *max_model_len,
+                *routing,
+                *routing_seed,
+                *mtp_mode,
+                expert_popularity_file.as_deref(),
+                token_corpus_file.as_deref(),
+                *draft_tokens,
+                gpu_name,
+                model_name,
+                bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. } => {
+            let model = Arc::new(arch_build::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
+                arch, gpu_name, model_name, bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. } => {
+            let model = Arc::new(arch_build::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
+                arch, gpu_name, model_name, bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
+            max_model_len,
+            draft_tokens,
+            kv_cache_dtype,
+            indexer_kv_dtype,
+            ple_table_residency,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            token_corpus_file,
+            cudagraph_capture_sizes,
+            ..
+        } => {
+            let model = Arc::new(arch_build::qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
+                arch.model(),
+                *max_model_len,
+                *draft_tokens,
+                *kv_cache_dtype,
+                *indexer_kv_dtype,
+                *ple_table_residency,
+                *routing,
+                *routing_seed,
+                expert_popularity_file.as_deref(),
+                token_corpus_file.as_deref(),
+                cudagraph_capture_sizes,
+                gpu_name,
+                model_name,
+                bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
+            ep_size,
+            nvl_num_gpu,
+            max_model_len,
+            routing,
+            routing_seed,
+            draft_tokens,
+            draft_sliding_window,
+            expert_popularity_file,
+            token_corpus_file,
+            ..
+        } => {
+            let model = Arc::new(arch_build::glm53_vllm_nvfp4_dsa_moe_dflash2(
+                arch.model(),
+                *ep_size,
+                *nvl_num_gpu,
+                *max_model_len,
+                *routing,
+                *routing_seed,
+                expert_popularity_file.as_deref(),
+                token_corpus_file.as_deref(),
+                *draft_tokens,
+                *draft_sliding_window,
+                gpu_name,
+                model_name,
+                bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
+        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. } => {
+            let model = Arc::new(match arch {
+                IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. } => {
+                    arch_build::glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                        arch, gpu_name, model_name, bridge,
+                    )?
+                }
+                _ => arch_build::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
+                    arch, gpu_name, model_name, bridge,
+                )?,
+            });
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::DeepseekV41VllmDspark {
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            token_corpus_file,
+            max_model_len,
+            draft_tokens,
+            decoder_swa_bounded_replay,
+            max_num_batched_tokens,
+            cudagraph_capture_sizes,
+            ..
+        } => {
+            let model = Arc::new(arch_build::deepseek_v41_vllm_dspark(
+                arch.model(),
+                *routing,
+                *routing_seed,
+                expert_popularity_file.as_deref(),
+                token_corpus_file.as_deref(),
+                *max_model_len,
+                *draft_tokens,
+                *decoder_swa_bounded_replay,
+                *max_num_batched_tokens,
+                cudagraph_capture_sizes,
+                gpu_name,
+                model_name,
+                bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark {
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            token_corpus_file,
+            max_model_len,
+            draft_tokens,
+            decoder_swa_bounded_replay,
+            max_num_batched_tokens,
+            cudagraph_capture_sizes,
+            engine,
+            num_redundant_experts,
+            draft_num_redundant_experts,
+            yoco_keep_tokens,
+            engram_fetch,
+            deepinfer_max_num_seqs,
+            deepinfer_graph_interval,
+            deepinfer_draft_graph_interval,
+            force_load_balance,
+            sampler_top_p,
+            sampler_top_k,
+            sampler_top_logprobs,
+            ..
+        } => {
+            let model = Arc::new(arch_build::deepseek_v41_vllm_dp_attn_ep_moe_dspark(
+                arch.model(),
+                *routing,
+                *routing_seed,
+                expert_popularity_file.as_deref(),
+                token_corpus_file.as_deref(),
+                *max_model_len,
+                *draft_tokens,
+                *decoder_swa_bounded_replay,
+                *max_num_batched_tokens,
+                cudagraph_capture_sizes,
+                crate::arch::config::deepseek_v41_dp_dspark_engine(
+                    *engine,
+                    *num_redundant_experts,
+                    *draft_num_redundant_experts,
+                    *yoco_keep_tokens,
+                    *engram_fetch,
+                    *force_load_balance,
+                    *deepinfer_max_num_seqs,
+                    *deepinfer_graph_interval,
+                    *deepinfer_draft_graph_interval,
+                    crate::arch::deepseek_v41_deepinfer_dflash::DeepInferSampling {
+                        top_p: *sampler_top_p,
+                        top_k: *sampler_top_k,
+                        top_logprobs: *sampler_top_logprobs,
+                    },
+                )?,
+                *engram_fetch,
+                gpu_name,
+                model_name,
+                bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        other => bail!("arch {other:?} has no speculative model"),
+    }
+}
+
+/// A unified deployment's colocated pool on a speculative model.
+struct AssembleSpeculative {
+    store: SharedRequests,
+    worker_config: WorkerConfig,
+    log_dir: Option<PathBuf>,
+    gpu_name: String,
+    dp_cfg: SimpleDpConfig,
+}
+
+impl SpeculativeVisitor for AssembleSpeculative {
+    type Out = Box<dyn Flow>;
+
+    fn visit<M: SpeculativeUnifiedModel + 'static>(
+        self,
+        model: Arc<M>,
+    ) -> anyhow::Result<Box<dyn Flow>> {
+        Ok(assemble_flow(
+            model,
+            self.store,
+            self.worker_config,
+            self.log_dir,
+            self.gpu_name,
+            self.dp_cfg,
+            build_speculative_worker,
+        ))
     }
 }
 
@@ -1763,6 +1848,17 @@ pools:
             kv_accounting: Default::default(),
             prefill_chunk_alignment: None,
             dp_placement: DpPlacement::RoundRobin,
+            pending_order: crate::worker::PendingOrderKind::Fifo,
+            srpt: false,
+            microbatch_budget: Default::default(),
+            force_schedule: Default::default(),
+            state_retention: Default::default(),
+            prefix_tiers: Default::default(),
+            square_cost: Default::default(),
+            pd_decode_rank_cap: None,
+            pd_handoff_queue: None,
+            pd_early_handoff: None,
+            pd_decode_select: None,
         }
     }
 
@@ -1845,6 +1941,28 @@ pools:
     }
 
     #[test]
+    fn a_colocated_speculative_pool_refuses_the_pd_decode_rank_cap() {
+        let mut worker = speculative_worker(3);
+        let IterWorkerSel::Speculative {
+            pd_decode_rank_cap, ..
+        } = &mut worker
+        else {
+            unreachable!()
+        };
+        *pd_decode_rank_cap = Some(8);
+        let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
+            "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
+                 log_output_token_times: false }",
+        )
+        .expect("io parses");
+        let error = colocated_worker_config("unified", &worker, None, &io)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pd_decode_rank_cap"), "{error}");
+        assert!(colocated_worker_config("pd decode", &worker, None, &io).is_ok());
+    }
+
+    #[test]
     fn only_the_speculative_selector_carries_a_verify_width_or_an_acceptance_seed() {
         // Every other worker must read as "not speculating"; a nonzero default
         // would silently turn an ordinary recipe's assertion into a live width.
@@ -1889,5 +2007,47 @@ pools:
         assert!(error.to_string().contains("full-footprint"), "{error}");
         // Without tiers bounded-future admission stays legal.
         apply_rank_tiers(false, &tiers("{}"), &mut bounded).unwrap();
+    }
+
+    #[test]
+    fn a_speculative_selector_without_the_new_keys_resolves_to_todays_scheduler() {
+        // The deployment path the `speculative` arm takes. With none of the
+        // chunked scheduling or tier keys set, the worker must get the
+        // defaults it was built with before the selector carried them.
+        let worker: IterWorkerSel = serde_yaml::from_str(
+            "type: speculative\nattn_gpu_memory_gb: 80.0\nmax_batch_tokens: 8192\n\
+             draft_tokens: 3\nbatch_policy: mix\n",
+        )
+        .expect("parse speculative worker");
+        let IterWorkerSel::Speculative {
+            pending_order,
+            prefix_tiers,
+            ..
+        } = &worker
+        else {
+            unreachable!()
+        };
+        assert_eq!(*pending_order, crate::worker::PendingOrderKind::Fifo);
+        let mut config = WorkerConfig::default();
+        worker
+            .apply_chunked_scheduling("unified", &mut config)
+            .unwrap();
+        apply_rank_tiers(false, prefix_tiers, &mut config).unwrap();
+        let resolved = |c: &WorkerConfig| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                c.microbatch_budget,
+                c.started_order,
+                c.force_schedule,
+                c.prefill_rank,
+                c.state_retention,
+                c.recurrent_state_anchors_in_place,
+                c.prefix_tiers,
+                c.prefix_tier_read_wait,
+                c.prefix_tier_warm_start,
+                c.external_decode,
+            )
+        };
+        assert_eq!(resolved(&config), resolved(&WorkerConfig::default()));
     }
 }

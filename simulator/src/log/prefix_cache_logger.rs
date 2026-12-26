@@ -39,6 +39,9 @@ pub enum PrefixCacheEvictionReason {
     SameSessionReplacement,
     /// A host tier's entry cut to what the session's next request shares.
     TierCut,
+    /// A stale copy of the session's context dropped because a newer one
+    /// (a PD decode's write-back) superseded it.
+    Invalidated,
 }
 
 /// Why an active request returned its context to the retained cache.
@@ -59,6 +62,9 @@ pub enum PrefixCacheRetentionReason {
     TierReadCopy,
     /// A context older than the run put into the slowest tier.
     TierWarmStart,
+    /// A PD decode's write-back of the session's whole round (prompt and
+    /// output KV, round-end state) landed in the prefill's HBM.
+    Writeback,
 }
 
 /// One valid prefix-cache operation/reason pair.
@@ -94,6 +100,7 @@ impl PrefixCacheEventKind {
                 "same-session-replacement"
             }
             Self::Evict(PrefixCacheEvictionReason::TierCut) => "cut",
+            Self::Evict(PrefixCacheEvictionReason::Invalidated) => "invalidated",
             Self::Retain(PrefixCacheRetentionReason::RequestComplete) => "request-complete",
             Self::Retain(PrefixCacheRetentionReason::HandoffComplete) => "handoff-complete",
             Self::Retain(PrefixCacheRetentionReason::NoCacheCapacity) => "no-cache-capacity",
@@ -103,6 +110,7 @@ impl PrefixCacheEventKind {
             Self::Retain(PrefixCacheRetentionReason::TierVictim) => "victim",
             Self::Retain(PrefixCacheRetentionReason::TierReadCopy) => "read-copy",
             Self::Retain(PrefixCacheRetentionReason::TierWarmStart) => "warm-start",
+            Self::Retain(PrefixCacheRetentionReason::Writeback) => "writeback",
         }
     }
 }

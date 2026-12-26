@@ -115,36 +115,35 @@ pub(crate) fn kv_cache_store_with_retained_scale(
         sampler,
         prefix_cache_logger,
     )
-    .with_external_decode(config.external_decode)
+    // A decode run elsewhere hands each round's output back: under
+    // `external_decode`, or as a PD decode's write-back to the prefill head.
+    // Either way a round adds its pass's end and the decode's end. (A decode
+    // worker with a write-back holds its rounds for the head instead of
+    // retaining them, so the count acts on nothing there.)
+    .with_external_decode(config.external_decode || config.pd_writeback)
 }
 
 /// `kv_store` with the config's host tiers behind each partition's prefix
 /// cache, each GPU storing and reading `tier_bytes`, reads staged through
 /// loading areas when the config has one, and the tiers' end-of-run report
 /// left in `tiers_reports`. Without tiers the store is unchanged but for the
-/// report. A loading area stages reads of recurrent state, so a layout whose
-/// tiers store none (full attention) cannot take one.
+/// report. A loading area stages a read's KV tokens and, for a hybrid layout,
+/// its recurrent states (`kv + states x state_tokens`): a full-attention layout
+/// stages its KV alone.
 pub(crate) fn with_host_tiers(
     kv_store: KvCacheStore,
     tier_bytes: TierBytes,
     config: &WorkerConfig,
     tiers_reports: SharedTiersReports,
-    pool_tag: &str,
-    id: WorkerId,
 ) -> KvCacheStore {
     let area = config.prefix_tier_loading_area;
-    assert!(
-        area == 0.0 || tier_bytes.state > 0,
-        "{pool_tag} worker {}: prefix_tier_loading_area ({area}) needs an arch with recurrent \
-         state in its host tiers; this one stores none per GPU (full attention)",
-        id.0
-    );
     let kv_store = kv_store.with_prefix_tiers(
         &config.prefix_tiers,
         tier_bytes,
         TierStateOptions {
             compression_ratio: config.tier_state_compression_ratio,
             anchors_in_place: config.recurrent_state_anchors_in_place,
+            keep_prefix_copies: config.prefix_tier_keep_prefix_copies,
         },
     );
     let kv_store = if area > 0.0 {
@@ -276,24 +275,14 @@ mod tests {
             },
             &config,
             SharedTiersReports::default(),
-            "stage",
-            WorkerId(3),
         )
     }
 
     #[test]
-    fn a_loading_area_needs_an_arch_with_recurrent_state() {
+    fn a_loading_area_stages_reads_with_or_without_recurrent_state() {
         assert!(staged(0.1, 1_000).stages_tier_reads());
+        // Full attention: the tiers store KV alone, and its reads stage the same way.
+        assert!(staged(0.1, 0).stages_tier_reads());
         assert!(!staged(0.0, 0).stages_tier_reads());
-        let Err(full_attention) = std::panic::catch_unwind(|| staged(0.1, 0)) else {
-            panic!("a full-attention layout cannot take a loading area");
-        };
-        let message = full_attention
-            .downcast_ref::<String>()
-            .expect("a formatted panic");
-        assert!(
-            message.starts_with("stage worker 3: prefix_tier_loading_area (0.1)"),
-            "{message}"
-        );
     }
 }

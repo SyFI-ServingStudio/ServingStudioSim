@@ -276,6 +276,11 @@ pub fn gpu_cluster_schema() -> Arc<Schema> {
         // Lets `analyze trace` draw the send occupancy separately from the full
         // on-wire window. Appended last: append-only.
         Field::new("send_end_ms", DataType::Float64, false),
+        // The fabric of the per-link cost that priced this transfer (`nvlink` /
+        // `infiniband` / ... from the profiled kernel's config, or `analytic`).
+        // A fabric-aware cluster picks it per (src, dst) pair by NVLink domain.
+        // Appended last: append-only.
+        Field::new("fabric", DataType::Utf8, false),
     ]))
 }
 

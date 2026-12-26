@@ -305,6 +305,133 @@ pub struct PdConfig {
     /// Per-kernel backend overrides (see [`BackendOverrides`]); absent = none.
     #[serde(default)]
     pub backends: BackendOverrides,
+    /// Where the GPUs sit and what links them. Absent = the KV transfer is
+    /// priced on one inter-node curve for every pair; present = per pair by
+    /// NVLink domain. Wired for a pipeline prefill pool only.
+    #[serde(default)]
+    pub network: Option<NetworkSpec>,
+}
+
+/// A deployment's cluster network: GPUs in one NVLink domain move data on the
+/// profiled NVLink curve, GPUs in different domains on `inter_fabric`'s.
+#[derive(Debug, Clone, Deserialize, ParamStruct)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSpec {
+    /// The fabric between NVLink domains.
+    #[serde(default = "default_inter_fabric")]
+    #[param(string, default = "infiniband", choices = INTER_FABRIC_CHOICES)]
+    pub inter_fabric: crate::common::Fabric,
+    /// NICs per NVLink domain for inter-domain traffic. Absent = one per GPU.
+    #[serde(default)]
+    pub nics_per_domain: Option<u16>,
+    /// The NVLink domain of each GPU, by global id (the prefill pool's GPUs
+    /// first, then the decode pool's). Empty = packed: GPUs fill domains of the
+    /// GPU type's `nvl_domain_size` in id order.
+    #[serde(default)]
+    pub nvl_domains: Vec<u16>,
+    /// The GPU type whose measured `p2p_inter` rows price the link between
+    /// NVLink domains. Absent = the deployment's own GPU. Another GPU is an
+    /// explicit proxy for a GPU type whose inter-node link has no measurement
+    /// but whose nodes carry the same NICs (e.g. `NVIDIA H200` for B200 nodes
+    /// with the same one 400G ConnectX-7 per GPU); every proxied transfer row
+    /// in `raw/gpu_cluster.parquet` reads `<inter_fabric>@<this GPU>`.
+    #[serde(default)]
+    pub inter_profile_gpu: Option<String>,
+    /// How a PD pull / write-back between a pipeline's stages and a decode
+    /// rank in another NVLink domain crosses it: `rail-balanced` (default;
+    /// stage `i` on the decode replica's rank `(owner + i) mod D`'s own NIC,
+    /// plus an NVLink hop to the owner rank) or `owner` (every stage on the
+    /// owner rank's NIC). Same-domain transfers are unaffected.
+    #[serde(default)]
+    #[param(string, default = "rail-balanced", choices = crate::worker::gpu_cluster::PD_TRANSFER_CHOICES)]
+    pub pd_transfer: crate::worker::PdTransfer,
+}
+
+fn default_inter_fabric() -> crate::common::Fabric {
+    crate::common::Fabric::Infiniband
+}
+
+impl Default for NetworkSpec {
+    fn default() -> Self {
+        Self {
+            inter_fabric: default_inter_fabric(),
+            nics_per_domain: None,
+            nvl_domains: Vec::new(),
+            inter_profile_gpu: None,
+            pd_transfer: crate::worker::PdTransfer::default(),
+        }
+    }
+}
+
+impl NetworkSpec {
+    /// How many NVLink domains `gpus` GPUs of `gpu_name` span under this
+    /// placement.
+    pub fn domains(&self, gpu_name: &str, gpus: usize) -> anyhow::Result<usize> {
+        if self.nvl_domains.is_empty() {
+            let size = crate::common::gpu::nvl_domain_size(gpu_name)
+                .unwrap_or(1)
+                .max(1) as usize;
+            return Ok(gpus.div_ceil(size));
+        }
+        anyhow::ensure!(
+            self.nvl_domains.len() == gpus,
+            "network.nvl_domains lists {} GPUs; the deployment allocates {gpus}",
+            self.nvl_domains.len()
+        );
+        let mut domains = self.nvl_domains.clone();
+        domains.sort_unstable();
+        domains.dedup();
+        Ok(domains.len())
+    }
+
+    /// The cluster network for `gpus` GPUs of `gpu_name`, on its profiled
+    /// transfer curves: NVLink inside a domain, `inter_fabric` across domains.
+    /// GPUs that all fit one domain need no inter curve, so none is built.
+    pub fn cluster_network(
+        &self,
+        name: &str,
+        gpu_name: &str,
+        gpus: usize,
+        bridge: &crate::timing::PerfApiBridge,
+    ) -> anyhow::Result<crate::worker::ClusterNetwork> {
+        if let Some(nics) = self.nics_per_domain {
+            anyhow::ensure!(nics > 0, "network.nics_per_domain must be at least 1");
+        }
+        if let Some(proxy) = self.inter_profile_gpu.as_deref() {
+            anyhow::ensure!(
+                crate::common::gpu::compute_capability(proxy).is_some(),
+                "network.inter_profile_gpu {proxy:?} is not a GPU in gpu/spec.json"
+            );
+        }
+        let mut network = if self.domains(gpu_name, gpus)? <= 1 {
+            crate::worker::ClusterNetwork::profiled_within_domain(name, gpu_name, bridge)?
+        } else {
+            if let Some(proxy) = self.inter_profile_gpu.as_deref().filter(|p| *p != gpu_name) {
+                tracing::info!(
+                    "network: inter-domain link of {gpu_name} priced on {proxy}'s measured \
+                     p2p_inter ({}) curve (explicit proxy, network.inter_profile_gpu)",
+                    self.inter_fabric.as_str()
+                );
+            }
+            crate::worker::ClusterNetwork::profiled(
+                name,
+                gpu_name,
+                self.inter_fabric,
+                self.inter_profile_gpu.as_deref(),
+                bridge,
+            )?
+        };
+        if let Some(nics) = self.nics_per_domain {
+            network = network.with_nics_per_domain(nics);
+        }
+        network = network.with_pd_transfer(self.pd_transfer);
+        if !self.nvl_domains.is_empty() {
+            network = network.with_placement(crate::worker::NvlPlacement::Explicit(
+                self.nvl_domains.clone(),
+            ));
+        }
+        Ok(network)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -352,6 +479,7 @@ pub struct AfdPools {
 
 const LOG_LEVEL_CHOICES: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 const COST_LOG_MODE_CHOICES: [&str; 3] = ["full", "stride", "off"];
+const INTER_FABRIC_CHOICES: [&str; 4] = ["infiniband", "roce", "ethernet", "pcie"];
 
 #[cfg(test)]
 mod tests {
@@ -640,5 +768,19 @@ pools:
             g.worker,
             IterWorkerSel::HpUnified { attn_gpu_memory_gb, .. } if attn_gpu_memory_gb == 80.0
         ));
+    }
+
+    #[test]
+    fn a_network_block_parses_and_counts_the_domains_its_gpus_span() {
+        let network: NetworkSpec = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(network.inter_fabric, crate::common::Fabric::Infiniband);
+        // Packed: a B200 domain holds eight GPUs.
+        assert_eq!(network.domains("NVIDIA B200", 8).unwrap(), 1);
+        assert_eq!(network.domains("NVIDIA B200", 12).unwrap(), 2);
+        let explicit: NetworkSpec =
+            serde_yaml::from_str("{inter_fabric: roce, nvl_domains: [0, 0, 1, 1]}").unwrap();
+        assert_eq!(explicit.domains("NVIDIA B200", 4).unwrap(), 2);
+        assert!(explicit.domains("NVIDIA B200", 5).is_err());
+        assert!(serde_yaml::from_str::<NetworkSpec>("{nic_per_domain: 2}").is_err());
     }
 }

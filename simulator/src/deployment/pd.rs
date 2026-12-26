@@ -9,6 +9,14 @@
 //! `llama3_dense_tp` → `llama3_dense_tp` and `llama3_dense_tp` →
 //! `llama3_dp_attn_tp_ffn`; other pairings bail until a concrete experiment
 //! needs them.
+//!
+//! A prefill pool of `pipeline_chunked_prefill` workers is a pool of prefill
+//! pipelines ([`build_pipeline_prefill`]): any pipeline-parallel arch handing
+//! off to a speculative decode pool of the same model (`speculative` worker),
+//! for example GLM-5.3-Flash's `glm53_flash_*_pp_kda_dsa_moe` stages and its
+//! `glm53_flash_*_dflash2` decode, in a [`PpPdFlow`]. It prices every transfer by NVLink domain
+//! (`network`, [`NetworkSpec`](crate::deployment::config::NetworkSpec)): stage activations and KV pulls inside a
+//! domain on NVLink, across domains on the inter fabric.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,24 +24,30 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context};
 
 use crate::arch::build as arch_build;
-use crate::arch::contract::IterwiseUnifiedModel;
+use crate::arch::contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use crate::arch::IterArchSel;
 use crate::common::{Fabric, SharedRequests};
 use crate::deployment::config::PdConfig;
 use crate::orchestrator::common::WorkerBuildFn;
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
 use crate::orchestrator::{
-    DpPlacementPolicy, Flow, PdFlow, PlacementPolicy, SimpleDpPoolConfig, UnifiedWorkerFactory,
-    PD_DECODE_POOL, PD_PREFILL_POOL,
+    DpPlacementPolicy, Flow, PdFlow, PlacementPolicy, PpPdFlow, PpPlacement, PpStagePoolConfig,
+    SimpleDpPoolConfig, UnifiedWorkerFactory, PD_DECODE_POOL, PD_PREFILL_POOL,
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
+use crate::worker::config::{PdDecodeSelect, PdEarlyHandoff, WritebackTarget};
+use crate::worker::kv::{check_handoff_layouts, DRAM_TIER};
+use crate::worker::workers::iter::build_pd_speculative_decode_worker;
 use crate::worker::{
-    build_pd_decode_worker, build_pd_prefill_worker, resolve_prefix_cache_config, CostSource,
-    IterWorkerSel, PdDecodeWorker, PdPrefillWorker, PrefixCacheMode, PrefixCachePolicy,
-    WorkerConfig,
+    build_pd_decode_worker, build_pd_prefill_worker, build_pipeline_head_worker,
+    build_pipeline_stage_worker, resolve_prefix_cache_config, CostSource, IterWorker,
+    IterWorkerSel, PdDecodeEvent, PdDecodeMsg, PdDecodeWorker, PdPrefillWorker,
+    PdSpeculativeDecodeWorker, PrefixCacheMode, PrefixCachePolicy, WorkerConfig,
 };
 
+use super::pp::{BuiltPipeline, PipelineVisitor};
+use super::unified::SpeculativeVisitor;
 use super::Deployment;
 
 pub struct PdDeployment;
@@ -53,6 +67,13 @@ impl Deployment for PdDeployment {
         let pg = single_group(&cfg.pools.prefill, "prefill")?;
         let dg = single_group(&cfg.pools.decode, "decode")?;
 
+        if let IterWorkerSel::PipelineChunkedPrefill { .. } = &pg.worker {
+            return build_pipeline_prefill(cfg, pg, dg, bridge, store);
+        }
+        ensure!(
+            cfg.network.is_none(),
+            "pd: `network` is wired for a pipeline prefill pool (pipeline_chunked_prefill) only"
+        );
         ensure_pd_prefill(&pg.worker)?;
         ensure_pd_decode(&dg.worker)?;
 
@@ -128,6 +149,7 @@ impl Deployment for PdDeployment {
                 Ok(assemble_pd_flow(
                     prefill_model,
                     decode_model,
+                    build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
                     store,
                     prefill_wc,
                     decode_wc,
@@ -176,6 +198,7 @@ impl Deployment for PdDeployment {
                 Ok(assemble_pd_flow(
                     prefill_model,
                     decode_model,
+                    build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
                     store,
                     prefill_wc,
                     decode_wc,
@@ -208,6 +231,7 @@ impl Deployment for PdDeployment {
                 Ok(assemble_pd_flow(
                     prefill_model,
                     decode_model,
+                    build_pd_decode_worker as WorkerBuildFn<_, PdDecodeWorker<_>>,
                     store,
                     prefill_wc,
                     decode_wc,
@@ -227,6 +251,349 @@ impl Deployment for PdDeployment {
             ),
         }
     }
+}
+
+// ── pipeline prefill ───────────────────────────────────────────────────────────
+
+/// Pool tag on a prefill pipeline's stages; the decode pool's is `decode`.
+const PREFILL_POOL_TAG: &str = "prefill";
+const DECODE_POOL_TAG: &str = "decode";
+
+/// A pd deployment whose prefill pool is `replicas` pipelines of
+/// `pipeline_chunked_prefill` stages and whose decode pool runs the
+/// speculative worker. Any pairing of an arch with a pipeline-parallel stage
+/// model (the ones a `pp` deployment builds, [`super::pp::build_pipeline`])
+/// and a speculative arch ([`super::unified::build_speculative_model`]) is
+/// accepted when both share a `model_config` and the decode's
+/// `handoff_receiver_layout` takes the stages' cache (same per-token bytes,
+/// every sent state kept).
+///
+/// The head holds a handed-off context until the decode side's pull lands
+/// (`pd_release`: retain it as the session's prefix, or drop it). The pull
+/// gathers each stage's slice of the context into the decode rank, sized by
+/// the stages' layouts; [`check_handoff_layouts`] refuses a pairing whose two
+/// sides do not cache the same per-token bytes. One `ClusterNetwork` from
+/// `network` (default: packed placement, infiniband between domains) prices
+/// both the stage activations and the pulls. With `writeback_target:
+/// sticky-prefill` the decode sends each finished session round's whole
+/// context back into the DRAM tier of the pipeline that prefilled it (a
+/// scatter from the decode rank to the stages on the same network).
+fn build_pipeline_prefill(
+    cfg: &PdConfig,
+    pg: &GroupSpec<IterArchSel, IterWorkerSel>,
+    dg: &GroupSpec<IterArchSel, IterWorkerSel>,
+    bridge: &PerfApiBridge,
+    store: SharedRequests,
+) -> anyhow::Result<Box<dyn Flow>> {
+    ensure!(
+        pg.arch.model().model_config == dg.arch.model().model_config,
+        "pd: prefill and decode pools must share a model_config \
+         (prefill={:?}, decode={:?})",
+        pg.arch.model().model_config,
+        dg.arch.model().model_config,
+    );
+    // One network prices the stages' NVLink hops and the pulls; its profiled
+    // curves are one GPU type's.
+    ensure!(
+        pg.gpu == dg.gpu,
+        "pd: a pipeline prefill pool and its decode pool share one GPU type \
+         (prefill={}, decode={})",
+        pg.gpu,
+        dg.gpu
+    );
+    let IterWorkerSel::PipelineChunkedPrefill {
+        pd_release,
+        writeback_target,
+        writeback_payload,
+        ..
+    } = &pg.worker
+    else {
+        unreachable!("routed here on the prefill worker");
+    };
+    let writeback = writeback_target.unwrap_or_default() == WritebackTarget::StickyPrefill;
+    let mut prefill_wc =
+        super::pp::worker_config(&cfg.io, &pg.worker, pg.arch.max_model_len().ok())?;
+    ensure!(
+        !prefill_wc.external_decode,
+        "pd: a prefill pipeline hands its requests to the decode pool; external_decode \
+         models a decode outside the simulation"
+    );
+    prefill_wc.pd_handoff = Some(pd_release.unwrap_or_default());
+    prefill_wc.pd_writeback = writeback;
+    prefill_wc.pd_writeback_payload = writeback_payload.unwrap_or_default();
+    ensure!(
+        writeback || writeback_payload.is_none(),
+        "pd: writeback_payload shapes a write-back; set writeback_target: sticky-prefill"
+    );
+    if writeback {
+        ensure!(
+            prefill_wc
+                .prefix_tiers
+                .first()
+                .is_some_and(|tier| tier.name == DRAM_TIER),
+            "pd: writeback_target: sticky-prefill lands each round in the prefill \
+             pipeline's DRAM tier; set dram_tier_gb"
+        );
+    }
+    let IterWorkerSel::Speculative { draft_tokens, .. } = &dg.worker else {
+        bail!(
+            "pd: a pipeline prefill pool pairs with a speculative decode pool (worker \
+             `speculative`), got {:?}",
+            dg.worker
+        );
+    };
+    let mut decode_wc = super::unified::colocated_worker_config(
+        "pd decode",
+        &dg.worker,
+        dg.arch.max_model_len().ok(),
+        &cfg.io,
+    )?;
+    decode_wc.pd_writeback = writeback;
+    let mut early = None;
+    if let IterWorkerSel::Speculative {
+        pd_decode_rank_cap,
+        pd_handoff_queue,
+        pd_early_handoff,
+        pd_decode_select,
+        ..
+    } = &dg.worker
+    {
+        ensure!(
+            pd_early_handoff.is_some() || pd_decode_select.is_none(),
+            "pd: pd_decode_select chooses the decode worker of an early hand-off; set \
+             pd_early_handoff"
+        );
+        early = pd_early_handoff.map(|trigger| (trigger, pd_decode_select.unwrap_or_default()));
+        prefill_wc.pd_early_handoff = early.is_some();
+        decode_wc.pd_handoff_queue = pd_handoff_queue.unwrap_or_default();
+        ensure!(
+            pd_decode_rank_cap.is_none_or(|cap| cap > 0),
+            "pd: pd_decode_rank_cap must be positive"
+        );
+        decode_wc.pd_decode_rank_cap = *pd_decode_rank_cap;
+    }
+    let decode_draft_tokens = super::unified::arch_draft_tokens(&dg.arch).ok_or_else(|| {
+        anyhow::anyhow!(
+            "pd: a pipeline prefill pool hands off to a speculative decode arch; decode arch \
+             {:?} has no speculative model",
+            dg.arch
+        )
+    })?;
+    ensure!(
+        *draft_tokens == decode_draft_tokens,
+        "pd: decode worker draft_tokens={draft_tokens} must match the arch's \
+         draft_tokens={decode_draft_tokens}"
+    );
+    let side = PipelinePdSide {
+        cfg,
+        pg,
+        dg,
+        bridge,
+        store,
+        prefill_wc,
+        decode_wc,
+        early,
+    };
+    // The stages' host-tier bytes follow the prefill config's tier options.
+    let stage_config = side.prefill_wc.clone();
+    super::pp::build_pipeline(
+        &pg.arch,
+        &pg.gpu,
+        MODEL_NAME,
+        bridge,
+        &stage_config,
+        || bridge.with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG)),
+        WithDecodeModel { side },
+    )
+}
+
+/// What [`build_pipeline_prefill`] resolved before building the models: the
+/// deployment, both groups and both pools' worker configs.
+struct PipelinePdSide<'a> {
+    cfg: &'a PdConfig,
+    pg: &'a GroupSpec<IterArchSel, IterWorkerSel>,
+    dg: &'a GroupSpec<IterArchSel, IterWorkerSel>,
+    bridge: &'a PerfApiBridge,
+    store: SharedRequests,
+    prefill_wc: WorkerConfig,
+    decode_wc: WorkerConfig,
+    /// `pd_early_handoff` and `pd_decode_select`, if on.
+    early: Option<(PdEarlyHandoff, PdDecodeSelect)>,
+}
+
+/// With the prefill pipeline built, build the decode pool's speculative model.
+struct WithDecodeModel<'a> {
+    side: PipelinePdSide<'a>,
+}
+
+impl PipelineVisitor for WithDecodeModel<'_> {
+    type Out = Box<dyn Flow>;
+
+    fn visit<S: IterwiseUnifiedModel + 'static>(
+        self,
+        pipeline: BuiltPipeline<S>,
+    ) -> anyhow::Result<Box<dyn Flow>> {
+        let PipelinePdSide {
+            cfg, dg, bridge, ..
+        } = self.side;
+        super::unified::build_speculative_model(
+            &dg.arch,
+            &dg.gpu,
+            MODEL_NAME,
+            bridge,
+            || bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG)),
+            FinishPipelinePrefill {
+                side: self.side,
+                pipeline,
+            },
+        )
+    }
+}
+
+/// Both models built: wire the pd flow.
+struct FinishPipelinePrefill<'a, S> {
+    side: PipelinePdSide<'a>,
+    pipeline: BuiltPipeline<S>,
+}
+
+impl<S: IterwiseUnifiedModel + 'static> SpeculativeVisitor for FinishPipelinePrefill<'_, S> {
+    type Out = Box<dyn Flow>;
+
+    fn visit<D: SpeculativeUnifiedModel + 'static>(
+        self,
+        decode_model: Arc<D>,
+    ) -> anyhow::Result<Box<dyn Flow>> {
+        finish_pipeline_prefill(self.side, self.pipeline, decode_model)
+    }
+}
+
+/// Check the hand-off layouts, then wire the prefill pipelines, the decode
+/// pool and the network into a [`PpPdFlow`]. Shared by every pipeline
+/// prefill / speculative decode arch pair.
+fn finish_pipeline_prefill<S, D>(
+    side: PipelinePdSide<'_>,
+    pipeline: BuiltPipeline<S>,
+    decode_model: Arc<D>,
+) -> anyhow::Result<Box<dyn Flow>>
+where
+    S: IterwiseUnifiedModel + 'static,
+    D: SpeculativeUnifiedModel + 'static,
+{
+    let PipelinePdSide {
+        cfg,
+        pg,
+        dg,
+        bridge,
+        store,
+        prefill_wc,
+        decode_wc,
+        early,
+    } = side;
+    let BuiltPipeline {
+        stages,
+        layout,
+        stage_layouts,
+        kv_cache_layout,
+        kv_shares,
+        back_probe,
+    } = pipeline;
+    // What crosses the wire is the stages' own cache; the decode must keep the
+    // same per-token bytes and every state sent.
+    let receiver = decode_model.handoff_receiver_layout();
+    let check = check_handoff_layouts(&stage_layouts, &receiver)
+        .context("pd: the prefill pipeline's KV does not fit the decode layout")?;
+    tracing::info!(
+        "pd hand-off: {} B per context token on both sides; {} B of per-request state \
+         sent per request, {} B kept by the decode (decode-only parts: {:?})",
+        check.per_token_bytes,
+        check.sent_state_bytes,
+        check.received_state_bytes,
+        check.receiver_only_parts
+    );
+
+    // Each stage is one GPU; the prefill pipelines' GPUs come first.
+    let gpus = usize::from(pg.replicas) * usize::from(layout.depth)
+        + usize::from(dg.replicas) * usize::from(decode_model.gpus_per_replica());
+    let network = cfg.network.clone().unwrap_or_default().cluster_network(
+        "pd_kv_transfer",
+        &dg.gpu,
+        gpus,
+        bridge,
+    )?;
+    let prefill_cfg = PpStagePoolConfig {
+        replicas: pg.replicas,
+        depth: layout.depth,
+        placement: match cfg.pools.prefill.placement {
+            PlacementPolicy::LeastQueued => PpPlacement::LeastQueued,
+            PlacementPolicy::RoundRobin => PpPlacement::RoundRobin,
+            PlacementPolicy::LeastWorkAhead => PpPlacement::LeastWorkAhead,
+        },
+    };
+    let decode_cfg = pool_cfg(PD_DECODE_POOL, dg.replicas, cfg.pools.decode.placement)?;
+    let log_dir: Option<PathBuf> = Some(cfg.io.log_dir.clone());
+    let decode_factory: UnifiedWorkerFactory<_, PdSpeculativeDecodeWorker<_>> =
+        UnifiedWorkerFactory::new(
+            decode_model,
+            std::rc::Rc::clone(&store),
+            decode_wc,
+            log_dir.clone(),
+            dg.gpu.clone(),
+            DECODE_POOL_TAG,
+            build_pd_speculative_decode_worker as WorkerBuildFn<_, _>,
+        );
+    let mut flow = PpPdFlow::new(
+        std::rc::Rc::clone(&store),
+        &prefill_cfg,
+        |id, cluster| {
+            build_pipeline_head_worker(
+                id,
+                PREFILL_POOL_TAG,
+                Arc::clone(&stages[0]),
+                layout,
+                &kv_cache_layout,
+                &kv_shares,
+                std::rc::Rc::clone(&store),
+                prefill_wc.clone(),
+                log_dir.clone(),
+                PD_PREFILL_POOL,
+                &pg.gpu,
+                std::rc::Rc::clone(cluster),
+                back_probe.clone(),
+            )
+        },
+        |id, stage, cluster| {
+            build_pipeline_stage_worker(
+                id,
+                PREFILL_POOL_TAG,
+                Arc::clone(&stages[usize::from(stage)]),
+                std::rc::Rc::clone(&store),
+                prefill_wc.clone(),
+                log_dir.clone(),
+                PD_PREFILL_POOL,
+                &pg.gpu,
+                std::rc::Rc::clone(cluster),
+            )
+        },
+        &decode_cfg,
+        &decode_factory,
+        network,
+    );
+    if let Some((trigger, select)) = early {
+        if let PdEarlyHandoff::AfterStage(stage) = trigger {
+            ensure!(
+                stage + 1 < layout.depth,
+                "pd: pd_early_handoff after-stage:{stage} must name a stage before the \
+                 pipeline's last (depth {})",
+                layout.depth
+            );
+        }
+        flow = flow.with_early_handoff(trigger, select);
+    }
+    // Stage activations and KV pulls both go to `raw/gpu_cluster.parquet`.
+    if let Some(dir) = log_dir.as_deref() {
+        flow.cluster().borrow_mut().attach_logger(dir);
+    }
+    Ok(Box::new(flow))
 }
 
 // ── per-pool helpers ───────────────────────────────────────────────────────────
@@ -337,16 +704,22 @@ fn pool_cfg(
         pool,
         num_workers: replicas,
         placement: placement_into(placement)?,
+        // PD pools place by message (`admit_msg`), never by session.
+        sticky_sessions: false,
     })
 }
 
 /// Assemble a [`PdFlow`] from two built models. Generic over each pool's concrete
-/// model type; the prefill pool stamps `PdPrefillWorker`, the decode pool
-/// `PdDecodeWorker`. The returned `Box<dyn Flow>` is the only `dyn` erasure point.
+/// model type and over the decode pool's worker, stamped by `build_decode`: the
+/// prefill pool stamps `PdPrefillWorker`; the decode pool `PdDecodeWorker`
+/// (`build_pd_decode_worker`) or any other worker speaking the PD decode
+/// protocol, such as `PdSpeculativeDecodeWorker` on a speculating model. The
+/// returned `Box<dyn Flow>` is the only `dyn` erasure point.
 #[allow(clippy::too_many_arguments)]
-fn assemble_pd_flow<MP, MD>(
+pub(crate) fn assemble_pd_flow<MP, MD, WD>(
     prefill_model: Arc<MP>,
     decode_model: Arc<MD>,
+    build_decode: WorkerBuildFn<MD, WD>,
     store: SharedRequests,
     prefill_wc: WorkerConfig,
     decode_wc: WorkerConfig,
@@ -359,7 +732,8 @@ fn assemble_pd_flow<MP, MD>(
 ) -> Box<dyn Flow>
 where
     MP: IterwiseUnifiedModel + 'static,
-    MD: IterwiseUnifiedModel + 'static,
+    MD: 'static,
+    WD: IterWorker<Msg = PdDecodeMsg, Event = PdDecodeEvent> + 'static,
 {
     // Kept for the post-build `attach_logger` — `log_dir` itself is moved into the
     // two worker factories below (each opens its own per-worker `cost_log`).
@@ -373,14 +747,14 @@ where
         "prefill",
         build_pd_prefill_worker::<MP> as WorkerBuildFn<MP, PdPrefillWorker<MP>>,
     );
-    let decode_factory: UnifiedWorkerFactory<MD, PdDecodeWorker<MD>> = UnifiedWorkerFactory::new(
+    let decode_factory: UnifiedWorkerFactory<MD, WD> = UnifiedWorkerFactory::new(
         decode_model,
         store,
         decode_wc,
         log_dir,
         decode_gpu_name,
         "decode",
-        build_pd_decode_worker::<MD> as WorkerBuildFn<MD, PdDecodeWorker<MD>>,
+        build_decode,
     );
     let flow = PdFlow::new(
         &prefill_cfg,
@@ -401,8 +775,9 @@ where
 /// Build the PD KV-transfer cost source: the profiled `p2p_inter` curve for the
 /// receiver GPU. v1 assumes a cross-node (Infiniband) handoff over the `nccl`
 /// backend; the curve is size-keyed (comm is modeled by message bytes, not
-/// dtype), so the KV handoff cost rides on the transferred byte count. Fabric
-/// becomes config when PD placement grows fabric awareness.
+/// dtype), so the KV handoff cost rides on the transferred byte count. A
+/// fabric-aware placement passes `ClusterNetwork::profiled` to `PdFlow::new`
+/// instead (NVLink inside a domain, a chosen inter fabric across domains).
 fn build_transfer_cost(gpu_name: &str, bridge: &PerfApiBridge) -> anyhow::Result<CostSource> {
     let kernel = P2pInterKernel::build(
         "pd_kv_transfer".to_string(),

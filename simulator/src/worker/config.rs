@@ -133,6 +133,111 @@ pub(crate) fn back_batching_spec(
     Some(BackBatchingSpec { flush, rows, cap })
 }
 
+/// What a PD prefill pipeline does with a handed-off request's context once
+/// the decode side's pull lands (`PipelineHeadMsg::ReleaseKv`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdRelease {
+    /// Keep the prompt's context as the session's retained prefix (HBM, then
+    /// the host tiers), so the session's next round hits it here.
+    #[default]
+    Retain,
+    /// Free it: the next round recomputes its prefix (or reads a tier copy
+    /// written earlier).
+    Drop,
+}
+
+const PD_RELEASE_CHOICES: [&str; 2] = ["retain", "drop"];
+
+/// Where a `pd` deployment's decode sends each finished session round's
+/// whole context (prompt and output KV, with the round-end state).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritebackTarget {
+    /// Nowhere: the decode frees it (the prefill keeps the prompt by
+    /// `pd_release`).
+    #[default]
+    None,
+    /// Back to the prefill pipeline that prefilled the round, into its DRAM
+    /// tier, so the next round there hits its prompt and outputs.
+    StickyPrefill,
+}
+
+const WRITEBACK_TARGET_CHOICES: [&str; 2] = ["none", "sticky-prefill"];
+
+/// What a `writeback_target: sticky-prefill` write-back sends back to the
+/// prefill pipeline that prefilled the round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritebackPayload {
+    /// The round's whole context: every token's KV and the per-request state.
+    #[default]
+    Full,
+    /// Only what the pipeline does not hold: the tokens past the session's
+    /// longest copy still resident on the head (HBM's retained prefix or a
+    /// host tier's entry), plus the per-request state, as an append-only
+    /// cache (per-token KV) needs. With no copy resident, the whole context.
+    /// Where it lands is unchanged.
+    Delta,
+}
+
+const WRITEBACK_PAYLOAD_CHOICES: [&str; 2] = ["full", "delta"];
+
+/// When a PD decode reserves a request's whole context on a rank before the
+/// pipeline prefill ends (`pd_early_handoff`), relative to the microbatch
+/// carrying its last prefill chunk. From the reservation on, the rank pulls
+/// what the pipeline holds (all but that chunk) as soon as the microbatch is
+/// formed, and the rest when the prefill ends; the pull lands then, so the
+/// decode starts sooner after the first token, at the price of the
+/// reservation held meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum PdEarlyHandoff {
+    /// When the request arrives at the prefill pool, before the pipeline
+    /// holds any of it.
+    Arrival,
+    /// When stage 0 forms that microbatch.
+    Formation,
+    /// When stage `S` finishes it (`S` < depth - 1; the last stage's finish
+    /// is the ordinary hand-off).
+    AfterStage(u16),
+}
+
+impl TryFrom<String> for PdEarlyHandoff {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        match name.as_str() {
+            "arrival" => Ok(Self::Arrival),
+            "formation" => Ok(Self::Formation),
+            _ => name
+                .strip_prefix("after-stage:")
+                .and_then(|stage| stage.parse().ok())
+                .map(Self::AfterStage)
+                .ok_or_else(|| {
+                    format!(
+                        "pd_early_handoff must be `arrival`, `formation` or `after-stage:S`, \
+                         got {name:?}"
+                    )
+                }),
+        }
+    }
+}
+
+/// When a PD decode worker is chosen for an early hand-off
+/// (`pd_decode_select`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdDecodeSelect {
+    /// At the reservation (`pd_early_handoff`).
+    #[default]
+    Reserve,
+    /// When the request arrives at the prefill pool.
+    Arrival,
+}
+
+const PD_DECODE_SELECT_CHOICES: [&str; 2] = ["reserve", "arrival"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -565,8 +670,8 @@ pub struct PrefixTierSpec {
     /// them. Before each admission pass, reads start in queue order while the
     /// area each lands in has room, and admission takes a request only once
     /// its read has landed. `0`: a read starts when admission reaches its
-    /// request. In `[0, 0.5)`; needs a tier and a recurrent-state arch, and
-    /// takes no read-wait bound.
+    /// request. In `[0, 0.5)`; needs a tier (a full-attention arch stages KV
+    /// alone), and takes no read-wait bound.
     #[serde(default)]
     #[param(default = 0.0)]
     prefix_tier_loading_area: f64,
@@ -578,6 +683,13 @@ pub struct PrefixTierSpec {
     #[serde(default = "default_tier_state_compression_ratio")]
     #[param(default = 1.0)]
     tier_state_compression_ratio: f64,
+    /// A PD write-back landing (`writeback_target: sticky-prefill`) keeps
+    /// the session's shorter copies in the host tiers instead of dropping
+    /// them, so DRAM's later eviction of the session writes the SSD victim
+    /// only what its copy lacks. `false`: the landing drops them.
+    #[serde(default)]
+    #[param(default = false)]
+    prefix_tier_keep_prefix_copies: bool,
 }
 
 const fn default_dram_tier_gb_per_s() -> f64 {
@@ -608,6 +720,7 @@ impl Default for PrefixTierSpec {
             prefix_tier_warm_start: false,
             prefix_tier_loading_area: 0.0,
             tier_state_compression_ratio: default_tier_state_compression_ratio(),
+            prefix_tier_keep_prefix_copies: false,
         }
     }
 }
@@ -691,6 +804,7 @@ impl PrefixTierSpec {
             "{owner}: tier_state_compression_ratio ({ratio}) must be a finite ratio >= 1"
         );
         config.tier_state_compression_ratio = ratio;
+        config.prefix_tier_keep_prefix_copies = self.prefix_tier_keep_prefix_copies;
         config.prefix_tier_balanced_load = self.prefix_tier_balanced_load;
         config.prefix_tier_unique_bytes = self.prefix_tier_unique_bytes;
         config.prefix_tier_warm_start = self.prefix_tier_warm_start;
@@ -1326,6 +1440,66 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(string, default = "round-robin", choices = DP_PLACEMENT_CHOICES)]
         dp_placement: DpPlacement,
+        /// Order of each attention DP rank's waiting queue. See
+        /// [`IterWorkerSel::ChunkedPrefill`]'s field of the same name.
+        #[serde(default = "default_fifo_pending_order")]
+        #[param(string, default = "fifo", choices = PENDING_ORDER_CHOICES)]
+        pending_order: PendingOrderKind,
+        /// Shortest remaining prefill first. See
+        /// [`IterWorkerSel::ChunkedPrefill`]'s field of the same name. Not vLLM.
+        #[serde(default)]
+        #[param(default = false)]
+        srpt: bool,
+        /// Per-rank prefill budget; see [`MicrobatchBudgetSpec`].
+        #[serde(flatten)]
+        microbatch_budget: MicrobatchBudgetSpec,
+        /// Per-rank force-schedule bound; see [`ForceScheduleSpec`].
+        #[serde(flatten)]
+        force_schedule: ForceScheduleSpec,
+        /// Round-end states a retained context keeps; see
+        /// [`StateRetentionSpec`].
+        #[serde(flatten)]
+        state_retention: StateRetentionSpec,
+        /// Host tiers behind each attention DP rank's prefix cache, sessions
+        /// sticky to their rank; see [`PrefixTierSpec`].
+        #[serde(flatten)]
+        prefix_tiers: PrefixTierSpec,
+        /// Per-rank squared-lateness order; see [`SquareCostSpec`].
+        #[serde(flatten)]
+        square_cost: SquareCostSpec,
+        /// As the decode pool of a `pd` deployment: the most requests a rank
+        /// decodes or pulls at once; a hand-off placed on a rank at the cap
+        /// waits in its queue (its pull does not start) until a request
+        /// leaves. Unset: only KV capacity bounds it. A `max_num_seqs`-like
+        /// admission bound, not a vLLM knob. Only a `pd` deployment's decode
+        /// pool reads it.
+        #[serde(default)]
+        pd_decode_rank_cap: Option<u32>,
+        /// As the decode pool of a `pd` deployment: how hand-offs wait for a
+        /// rank before their pull. `rank-fifo` (default): placed on a rank on
+        /// arrival, that rank's FIFO; `rank-backfill`: the same, but any
+        /// queued hand-off that fits starts; `node-fifo`: one queue per decode
+        /// worker, the head goes to the least-active rank it fits when one
+        /// opens; `node-backfill`: one queue, each in turn to the
+        /// least-active rank it fits. Only a `pd` deployment's decode pool
+        /// reads it.
+        #[serde(default)]
+        #[param(string, choices = crate::worker::admission::HANDOFF_QUEUE_CHOICES)]
+        pd_handoff_queue: Option<crate::worker::admission::HandoffQueue>,
+        /// As the decode pool of a `pd` deployment with a pipeline prefill:
+        /// reserve each request's context on a decode rank before its prefill
+        /// ends (see [`PdEarlyHandoff`]): `arrival`, `formation` or
+        /// `after-stage:S`. Unset: at the prefill's end. Not vLLM.
+        #[serde(default)]
+        #[param(string)]
+        pd_early_handoff: Option<PdEarlyHandoff>,
+        /// With `pd_early_handoff`: when the decode worker is chosen.
+        /// `reserve` (default): at the reservation; `arrival`: when the
+        /// request arrives at the prefill pool (it then waits there for the
+        /// reservation).
+        #[serde(default)]
+        #[param(string, choices = PD_DECODE_SELECT_CHOICES)]
+        pd_decode_select: Option<PdDecodeSelect>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and
@@ -1395,6 +1569,27 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(default = false)]
         external_decode: bool,
+        /// As the prefill pool of a `pd` deployment, what the pipeline does
+        /// with a request's context once the decode side's pull lands:
+        /// `retain` (default) keeps it as the session's retained prefix,
+        /// `drop` frees it. Only a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = PD_RELEASE_CHOICES)]
+        pd_release: Option<PdRelease>,
+        /// As the prefill pool of a `pd` deployment, where the decode sends
+        /// each finished session round's whole context: `none` (default)
+        /// nowhere, `sticky-prefill` back to this pipeline's DRAM tier (see
+        /// [`WritebackTarget`]). Only a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_TARGET_CHOICES)]
+        writeback_target: Option<WritebackTarget>,
+        /// With `writeback_target: sticky-prefill`, what the write-back
+        /// sends: `full` (default) the whole context, `delta` only the tokens
+        /// this pipeline does not still hold (see [`WritebackPayload`]). Only
+        /// a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = WRITEBACK_PAYLOAD_CHOICES)]
+        writeback_payload: Option<WritebackPayload>,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]
@@ -1573,6 +1768,15 @@ impl IterWorkerSel {
                 state_retention,
                 square_cost,
                 ..
+            }
+            | Self::Speculative {
+                max_batch_tokens,
+                srpt,
+                microbatch_budget,
+                force_schedule,
+                state_retention,
+                square_cost,
+                ..
             } => (
                 max_batch_tokens,
                 srpt,
@@ -1743,6 +1947,17 @@ pub(crate) fn resolve_prefix_cache_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pd_early_handoff_names_a_trigger() {
+        let parse = |name: &str| PdEarlyHandoff::try_from(name.to_string());
+        assert_eq!(parse("arrival"), Ok(PdEarlyHandoff::Arrival));
+        assert_eq!(parse("formation"), Ok(PdEarlyHandoff::Formation));
+        assert_eq!(parse("after-stage:2"), Ok(PdEarlyHandoff::AfterStage(2)));
+        for bad in ["after-stage:", "after-stage:x", "prefill-end"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     /// Parse a chunked selector of `kind` with `max_batch_tokens` 8192 plus
     /// `keys`, and resolve its scheduling options.

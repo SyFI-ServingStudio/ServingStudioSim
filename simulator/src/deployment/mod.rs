@@ -15,8 +15,8 @@ pub mod pp;
 pub mod unified;
 
 pub use config::{
-    AfdConfig, BackendOverrides, IoSpec, LogLevel, PdConfig, PpConfig, RunConfig, UnifiedConfig,
-    WorkloadSpec,
+    AfdConfig, BackendOverrides, IoSpec, LogLevel, NetworkSpec, PdConfig, PpConfig, RunConfig,
+    UnifiedConfig, WorkloadSpec,
 };
 
 use anyhow::{bail, ensure, Context};

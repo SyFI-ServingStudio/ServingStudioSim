@@ -457,6 +457,16 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// [`IterwiseUnifiedModel::kv_cache_layout`].
     fn kv_cache_layout(&self) -> KvCacheLayout;
 
+    /// The cache a PD decode rank takes a handed-off context into, which the
+    /// prefill side's per-token bytes and states must match
+    /// (`worker::kv::check_handoff_layouts`). Default: the rank's own
+    /// [`Self::kv_cache_layout`]. An arch that keeps part of every context
+    /// token outside that layout (in host DRAM, say) adds it here, so the
+    /// hand-off still carries it.
+    fn handoff_receiver_layout(&self) -> KvCacheLayout {
+        self.kv_cache_layout()
+    }
+
     /// Maximum context accepted by the model's timing kernels. A verify
     /// window that would pass it is clipped
     /// ([`SpeculativeDecodeInput::verify_query_len`]).
