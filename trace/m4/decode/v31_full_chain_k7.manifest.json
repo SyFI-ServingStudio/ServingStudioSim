@@ -1,0 +1,12 @@
+{
+  "generator": "trace/m4/decode/chain_fit.py",
+  "source": "v31_full_k7.csv",
+  "source_sha256": "13cb243f3abf2626c744f34d329237ba15db409a6debdfae3f3a520518273a46",
+  "k": 7,
+  "depth": 7,
+  "alpha": 0.9461826575166368,
+  "accept_rate": "[0.769440, 0.791294, 0.836874, 0.884552, 0.913560, 0.934450, 0.948532]",
+  "mean_acceptance_length": 4.500001095411106,
+  "rows": 994110,
+  "sha256": "1b3b7c7ee2de54eed4a58547bc65cbc02f55e80ba4e58c9815db27c38b4e01cf"
+}
