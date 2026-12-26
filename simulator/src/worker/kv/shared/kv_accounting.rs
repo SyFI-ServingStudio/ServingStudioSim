@@ -268,6 +268,11 @@ impl KvAccounting {
         options: KvAccountingOptions,
         budget_bytes: u64,
     ) -> anyhow::Result<Self> {
+        ensure!(
+            options.block_tokens.is_none() || layout.pool_blocks.is_none(),
+            "kv_block_tokens cannot resize the blocks of a fixed {}-block pool",
+            layout.pool_blocks.unwrap_or_default()
+        );
         let overridden;
         let layout = match options.block_tokens {
             Some(block_tokens) => {
@@ -340,7 +345,15 @@ impl KvAccounting {
         } else {
             0
         };
-        let capacity_units = (budget_bytes.saturating_sub(fixed_bytes) / bytes_per_unit).max(1);
+        let mut capacity_units = (budget_bytes.saturating_sub(fixed_bytes) / bytes_per_unit).max(1);
+        if let (true, Some(blocks)) = (with_overhead, layout.pool_blocks) {
+            // A pool of fixed size (validated: per-token parts that fill a block).
+            let units_per_block: u64 = per_token
+                .iter()
+                .map(|part| part.units_per_entry * block_tokens / part.tokens_per_entry)
+                .sum();
+            capacity_units = capacity_units.min(blocks * units_per_block);
+        }
         let linear_units_per_token = (windows.is_empty()
             && block_tokens == 1
             && per_token.iter().all(|part| part.tokens_per_entry == 1))
@@ -910,6 +923,62 @@ mod tests {
             bytes_per_token,
             crate::arch::kv_layout::KvPrecision::FP8_E4M3,
         ))
+    }
+
+    /// A fixed pool bounds capacity below what the budget holds, counted in
+    /// whole blocks of every per-token part; above the budget it changes
+    /// nothing, and it applies with engine overhead only.
+    #[test]
+    fn a_fixed_block_pool_caps_capacity_in_whole_blocks() {
+        let layout = KvCacheLayout::new()
+            .with_part(KvCachePart::per_token(
+                "k",
+                1_000,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::compressed(
+                "index",
+                4,
+                500,
+                crate::arch::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_engine(EngineOverhead {
+                block_tokens: Some(16),
+                fixed_device_bytes: 0,
+            });
+        let budget = 10_000_000_000;
+        let free = KvAccounting::resolve(&layout, options(KvOverhead::Vllm), budget).unwrap();
+        let pooled = layout.clone().with_pool_blocks(10);
+        let capped = KvAccounting::resolve(&pooled, options(KvOverhead::Vllm), budget).unwrap();
+        // One block: 16 tokens of k (2 units each) and 4 index entries (1 unit).
+        assert_eq!(capped.bytes_per_unit(), 500);
+        assert_eq!(capped.capacity_units(), 10 * (16 * 2 + 4));
+        assert!(free.capacity_units() > capped.capacity_units());
+        assert_eq!(
+            capped.footprint(160, 0),
+            capped.capacity_units(),
+            "ten full blocks fill the pool"
+        );
+        let roomy = layout.clone().with_pool_blocks(u64::MAX / 1_000);
+        assert_eq!(
+            KvAccounting::resolve(&roomy, options(KvOverhead::Vllm), budget)
+                .unwrap()
+                .capacity_units(),
+            free.capacity_units()
+        );
+        assert_eq!(
+            KvAccounting::resolve(&pooled, options(KvOverhead::None), budget)
+                .unwrap()
+                .capacity_units(),
+            KvAccounting::resolve(&layout, options(KvOverhead::None), budget)
+                .unwrap()
+                .capacity_units()
+        );
+        let resized = KvAccountingOptions {
+            block_tokens: Some(32),
+            ..options(KvOverhead::Vllm)
+        };
+        assert!(KvAccounting::resolve(&pooled, resized, budget).is_err());
     }
 
     #[test]

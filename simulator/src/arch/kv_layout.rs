@@ -22,8 +22,11 @@
 //!   repeat ([`gqa_placement`]). The bytes scale by `m`.
 //!
 //! `shards × replicas` is the partition's rank count for every part
-//! ([`KvCacheLayout::check_placement`]). A part whose layers sit differently
-//! (some replicated, some split) is two parts. So `bytes_per_entry` is what the
+//! ([`KvCacheLayout::check_placement`]), unless the part names the first rank
+//! of a contiguous subgroup it sits on ([`KvCachePart::starting_at_rank`]): an
+//! engine that puts the indexer on one rank and attention on the others. A
+//! part whose layers sit differently (some replicated, some split) is two
+//! parts. So `bytes_per_entry` is what the
 //! partition stores, [`KvCachePart::one_copy_bytes_per_entry`] what the model
 //! stores once, and [`KvCachePart::per_gpu_bytes_per_entry`] what one GPU
 //! stores; the replicas are the factor parallelism adds. A part serializes all
@@ -57,6 +60,11 @@ pub struct KvCacheLayout {
     /// the engine keeps in the shared pool ([`Self::pool_parts`]).
     pub parts: Vec<KvCachePart>,
     pub engine: EngineOverhead,
+    /// Blocks of [`EngineOverhead::block_tokens`] in a pool the engine
+    /// allocates at a fixed size (a captured decode plan's page pool) instead
+    /// of sizing it from the KV budget. Capacity is the smaller of the two.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_blocks: Option<u64>,
 }
 
 /// One kind of cache in the layout, such as global attention, sliding-window
@@ -128,11 +136,15 @@ impl From<KvCachePart> for KvCachePartJson {
 /// How one part sits on the ranks of a KV partition: one copy of the part is
 /// cut into `shards` slices on different ranks, and the partition keeps
 /// `replicas` copies. `shards × replicas` is the partition's rank count; the
-/// default (`1 × 1`) is a one-GPU partition.
+/// default (`1 × 1`) is a one-GPU partition. With a `first_rank`, the product
+/// is the width of the contiguous subgroup the part sits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RankPlacement {
     pub shards: u32,
     pub replicas: u32,
+    /// First rank of the subgroup; `None` spans the whole partition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_rank: Option<u32>,
 }
 
 impl RankPlacement {
@@ -146,6 +158,7 @@ impl Default for RankPlacement {
         Self {
             shards: 1,
             replicas: 1,
+            first_rank: None,
         }
     }
 }
@@ -468,6 +481,7 @@ impl KvCacheLayout {
         Self {
             parts: Vec::new(),
             engine: EngineOverhead::default(),
+            pool_blocks: None,
         }
     }
 
@@ -494,7 +508,17 @@ impl KvCacheLayout {
     pub fn sharded(mut self, shards: u32) -> Self {
         for part in &mut self.parts {
             part.placement.shards *= shards;
+            if let Some(first) = &mut part.placement.first_rank {
+                *first *= shards;
+            }
         }
+        self
+    }
+
+    /// The engine allocates `blocks` blocks of its block size, whatever the
+    /// KV budget would hold ([`Self::pool_blocks`]).
+    pub fn with_pool_blocks(mut self, blocks: u64) -> Self {
+        self.pool_blocks = Some(blocks);
         self
     }
 
@@ -513,13 +537,19 @@ impl KvCacheLayout {
     }
 
     /// Reject a layout whose parts do not all sit on `attention_shards` ranks
-    /// (`shards × replicas`), the GPUs one KV partition spans. A one-GPU
+    /// (`shards × replicas`), the GPUs one KV partition spans, or on a
+    /// subgroup inside them when the part names its first rank. A one-GPU
     /// partition accepts only the default placement.
     pub fn check_placement(&self, attention_shards: u16) -> anyhow::Result<()> {
         let ranks = u32::from(attention_shards.max(1));
         for part in &self.parts {
+            let width = part.placement.ranks();
+            let fits = match part.placement.first_rank {
+                Some(first) => width > 0 && first + width <= ranks,
+                None => width == ranks,
+            };
             anyhow::ensure!(
-                part.placement.ranks() == ranks,
+                fits,
                 "KV cache part {} sits on {} shards x {} replicas, but the partition \
                  spans {ranks} ranks",
                 part.name,
@@ -584,6 +614,22 @@ impl KvCacheLayout {
             self.engine.block_tokens != Some(0),
             "KV cache layout has a zero-token engine block"
         );
+        if let Some(blocks) = self.pool_blocks {
+            let block = self.engine.block_tokens.unwrap_or(0);
+            anyhow::ensure!(
+                blocks > 0 && block > 0,
+                "a fixed pool of {blocks} blocks needs a nonzero count and an engine block size"
+            );
+            for part in self.pool_parts() {
+                anyhow::ensure!(
+                    matches!(part.growth, KvGrowth::PerToken { tokens_per_entry }
+                        if block % tokens_per_entry == 0),
+                    "KV cache part {} is not per-token entries that fill a {block}-token block \
+                     of the fixed pool",
+                    part.name
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -736,8 +782,18 @@ impl KvCachePart {
 
     /// Both factors of `placement`, as from [`gqa_placement`].
     pub fn placed(self, placement: RankPlacement) -> Self {
-        self.sharded(placement.shards)
-            .replicated(placement.replicas)
+        let mut part = self
+            .sharded(placement.shards)
+            .replicated(placement.replicas);
+        part.placement.first_rank = placement.first_rank;
+        part
+    }
+
+    /// This part sits on the contiguous subgroup of `shards × replicas` ranks
+    /// that starts at `rank`, not on the whole partition.
+    pub fn starting_at_rank(mut self, rank: u32) -> Self {
+        self.placement.first_rank = Some(rank);
+        self
     }
 
     /// The model's own bytes of this part for one request of
@@ -762,8 +818,8 @@ impl KvCachePart {
         self.bytes_per_entry / u64::from(self.placement.replicas.max(1))
     }
 
-    /// One entry's bytes on one GPU of the partition: `bytes_per_entry` over
-    /// `shards × replicas` ranks.
+    /// One entry's bytes on one GPU the part sits on: `bytes_per_entry` over
+    /// `shards × replicas` ranks. A GPU outside its subgroup holds none.
     pub fn per_gpu_bytes_per_entry(&self) -> f64 {
         self.bytes_per_entry as f64 / f64::from(self.placement.ranks().max(1))
     }
@@ -790,6 +846,7 @@ pub fn gqa_placement(num_kv_heads: u64, attn_tp: u64) -> RankPlacement {
     let tp = attn_tp.max(1);
     let shards = num_kv_heads.max(1).min(tp);
     RankPlacement {
+        first_rank: None,
         shards: u32::try_from(shards).expect("KV head count exceeds u32"),
         replicas: u32::try_from(tp / shards).expect("attention TP exceeds u32"),
     }
@@ -963,6 +1020,76 @@ mod tests {
                 KvPrecision::FP8_E4M3,
             ));
         assert_eq!(layout.per_token_bytes(), 1100);
+    }
+
+    /// A part may sit on a contiguous subgroup (the indexer on rank 0, K on
+    /// ranks 1..8); it must fit inside the partition. Sharding the layout
+    /// moves the subgroup with it.
+    #[test]
+    fn a_part_on_a_rank_subgroup_fits_inside_the_partition() {
+        let part = |name| KvCachePart::per_token(name, 8, KvPrecision::FP8_E4M3);
+        let layout = KvCacheLayout::new()
+            .with_part(part("index").starting_at_rank(0))
+            .with_part(part("k").replicated(7).starting_at_rank(1));
+        assert!(layout.check_placement(8).is_ok());
+        assert!(layout.check_placement(7).is_err());
+        let k = &layout.parts[1];
+        assert_eq!(k.per_gpu_bytes_per_entry(), 8.0);
+        assert_eq!(k.one_copy_bytes_per_entry(), 8);
+        let doubled = layout.clone().sharded(2);
+        assert_eq!(doubled.parts[1].placement.first_rank, Some(2));
+        assert!(doubled.check_placement(16).is_ok());
+        let spilling = KvCacheLayout::new().with_part(part("k").replicated(7).starting_at_rank(2));
+        assert!(spilling.check_placement(8).is_err());
+        let whole = KvCacheLayout::new().with_part(part("k").replicated(8));
+        assert!(whole.check_placement(8).is_ok());
+    }
+
+    #[test]
+    fn a_fixed_pool_needs_block_filling_per_token_parts() {
+        let block = |tokens| EngineOverhead {
+            block_tokens: tokens,
+            fixed_device_bytes: 0,
+        };
+        let per_token = KvCacheLayout::new().with_part(KvCachePart::compressed(
+            "index",
+            4,
+            8,
+            KvPrecision::FP8_E4M3,
+        ));
+        assert!(per_token
+            .clone()
+            .with_engine(block(Some(16)))
+            .with_pool_blocks(3)
+            .validate()
+            .is_ok());
+        assert!(per_token
+            .clone()
+            .with_engine(block(None))
+            .with_pool_blocks(3)
+            .validate()
+            .is_err());
+        assert!(per_token
+            .clone()
+            .with_engine(block(Some(6)))
+            .with_pool_blocks(3)
+            .validate()
+            .is_err());
+        assert!(per_token
+            .with_engine(block(Some(16)))
+            .with_pool_blocks(0)
+            .validate()
+            .is_err());
+        let window = KvCacheLayout::new()
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                64,
+                8,
+                KvPrecision::FP8_E4M3,
+            ))
+            .with_engine(block(Some(16)))
+            .with_pool_blocks(3);
+        assert!(window.validate().is_err());
     }
 
     #[test]
