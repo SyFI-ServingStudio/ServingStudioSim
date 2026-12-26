@@ -176,31 +176,45 @@ pub enum Activity {
 pub struct WeightPlacement {
     pub shards: u32,
     pub replicas: u32,
+    /// First rank of the subgroup the copies sit on; `None` spans every GPU
+    /// of the replica (or of one pipeline stage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_rank: Option<u32>,
 }
 
 impl WeightPlacement {
     pub const ONE: Self = Self {
         shards: 1,
         replicas: 1,
+        first_rank: None,
     };
 
     pub fn sharded(shards: u32) -> Self {
-        Self {
-            shards,
-            replicas: 1,
-        }
+        Self::split(shards, 1)
     }
 
     pub fn replicated(replicas: u32) -> Self {
-        Self {
-            shards: 1,
-            replicas,
-        }
+        Self::split(1, replicas)
     }
 
     /// `shards` slices, each kept `replicas` times.
     pub fn split(shards: u32, replicas: u32) -> Self {
-        Self { shards, replicas }
+        Self {
+            shards,
+            replicas,
+            ..Self::ONE
+        }
+    }
+
+    /// Put the copies on a subgroup of the GPUs, from rank `first` on.
+    pub fn starting_at_rank(mut self, first: u32) -> Self {
+        self.first_rank = Some(first);
+        self
+    }
+
+    fn covers(&self, rank: u32) -> bool {
+        self.first_rank
+            .is_none_or(|first| (first..first + self.ranks()).contains(&rank))
     }
 
     pub fn ranks(&self) -> u32 {
@@ -507,7 +521,7 @@ impl ModelWeights {
         }
     }
 
-    pub fn components(&self) -> impl Iterator<Item = &WeightComponent> {
+    pub fn components(&self) -> impl Iterator<Item = &WeightComponent> + Clone {
         self.layers
             .iter()
             .flat_map(|l| l.components.iter())
@@ -559,12 +573,16 @@ impl WeightLayout {
         for model in &self.models {
             for c in model.components() {
                 anyhow::ensure!(
-                    c.placement.ranks() == stage_gpus && c.stage < self.stages,
-                    "{:?} weights placed {}x{} on stage {}, but a stage spans {stage_gpus} GPUs \
-                     of {} stages",
+                    match c.placement.first_rank {
+                        None => c.placement.ranks() == stage_gpus,
+                        Some(first) => first + c.placement.ranks() <= stage_gpus,
+                    } && c.stage < self.stages,
+                    "{:?} weights placed {}x{} from rank {} on stage {}, but a stage spans \
+                     {stage_gpus} GPUs of {} stages",
                     c.role,
                     c.placement.shards,
                     c.placement.replicas,
+                    c.placement.first_rank.unwrap_or(0),
                     c.stage,
                     self.stages
                 );
@@ -607,7 +625,8 @@ struct ModelSummary {
     active_params_per_token: u64,
     /// The same without the embedding table, of which a token reads one row.
     active_params_per_token_excluding_embedding: u64,
-    /// The bytes on each GPU, per pipeline stage.
+    /// The bytes on each GPU, per pipeline stage; on the fullest one when
+    /// some weights sit on a subgroup of the GPUs.
     per_gpu_bytes_by_stage: Vec<f64>,
     /// The kind most layers have.
     majority_kind: String,
@@ -648,7 +667,7 @@ struct LayerReport {
 #[derive(Serialize)]
 struct DecodeReads {
     formula: &'static str,
-    /// Matrices every step reads whole, per GPU.
+    /// Matrices every step reads whole, per GPU (the fullest one).
     dense_bytes_per_gpu: f64,
     /// Bytes of one embedding row per token.
     lookup_row_bytes: u64,
@@ -682,10 +701,9 @@ impl WeightLayout {
     fn model_report(&self, model: &ModelWeights) -> ModelReport {
         let majority = majority_kind(&model.layers);
         let reference = model.layers.iter().find(|l| l.kind == majority);
-        let mut per_gpu_by_stage = vec![0.0; self.stages as usize];
-        for c in model.components() {
-            per_gpu_by_stage[c.stage as usize] += c.per_gpu_bytes();
-        }
+        let per_gpu_by_stage = (0..self.stages)
+            .map(|stage| fullest_rank_bytes(model.components().filter(|c| c.stage == stage)))
+            .collect();
         let mut by_role: BTreeMap<WeightRole, RoleTotal> = BTreeMap::new();
         for c in model.components() {
             let total = by_role.entry(c.role).or_insert(RoleTotal {
@@ -829,13 +847,35 @@ fn role_name(role: WeightRole) -> String {
         .unwrap_or_default()
 }
 
+/// The bytes `components` put on one GPU: on the fullest rank when a placement
+/// covers only a subgroup of the ranks.
+fn fullest_rank_bytes<'a>(components: impl Iterator<Item = &'a WeightComponent> + Clone) -> f64 {
+    // What a rank holds changes only where a subgroup starts or ends.
+    let mut ranks = vec![0];
+    for p in components.clone().map(|c| c.placement) {
+        if let Some(first) = p.first_rank {
+            ranks.extend([first, first + p.ranks()]);
+        }
+    }
+    ranks.sort_unstable();
+    ranks.dedup();
+    ranks
+        .into_iter()
+        .map(|rank| {
+            components
+                .clone()
+                .filter(|c| c.placement.covers(rank))
+                .fold(0.0, |sum, c| sum + c.per_gpu_bytes())
+        })
+        .fold(0.0, f64::max)
+}
+
 fn decode_reads(model: &ModelWeights) -> DecodeReads {
-    let mut dense = 0.0;
     let mut lookup_row_bytes = 0;
     let mut banks: Vec<ExpertBank> = Vec::new();
     for c in model.components() {
         match c.activity {
-            Activity::Dense => dense += c.per_gpu_bytes(),
+            Activity::Dense => {}
             Activity::Lookup => {
                 // One row of the table: its bytes over its rows.
                 lookup_row_bytes += c
@@ -877,7 +917,9 @@ fn decode_reads(model: &ModelWeights) -> DecodeReads {
     }
     DecodeReads {
         formula: READS_FORMULA,
-        dense_bytes_per_gpu: dense,
+        dense_bytes_per_gpu: fullest_rank_bytes(
+            model.components().filter(|c| c.activity == Activity::Dense),
+        ),
         lookup_row_bytes,
         expert_banks: banks,
     }
@@ -1076,5 +1118,40 @@ mod tests {
         let mut layout = layout();
         layout.models[0].outside[0].placement = WeightPlacement::ONE;
         assert!(layout.check_placement().is_err());
+    }
+
+    /// Weights on a subgroup count on its ranks only: a GPU's bytes are the
+    /// fullest rank's, not the sum of every subgroup's share.
+    #[test]
+    fn a_rank_subgroup_counts_on_its_own_ranks() {
+        let part = |rows, placement| {
+            WeightComponent::new(
+                WeightRole::Attention,
+                vec![WeightTensor::matrix("m", rows, 100, WeightFormat::Bf16)],
+            )
+            .placed(placement)
+        };
+        let of = |components| WeightLayout::new(4, ModelWeights::target(vec![], components));
+        let layout = of(vec![
+            part(4, WeightPlacement::replicated(4)),
+            part(10, WeightPlacement::ONE.starting_at_rank(0)),
+            part(60, WeightPlacement::sharded(3).starting_at_rank(1)),
+        ]);
+        layout.check_placement().unwrap();
+        let report = serde_json::to_value(layout.report()).unwrap();
+        let model = &report["models"][0];
+        assert_eq!(
+            model["summary"]["per_gpu_bytes_by_stage"],
+            serde_json::json!([800.0 + 4000.0])
+        );
+        assert_eq!(model["decode_reads"]["dense_bytes_per_gpu"], 4800.0);
+        assert_eq!(model["outside"][2]["placement"]["first_rank"], 1);
+        assert!(model["outside"][0]["placement"].get("first_rank").is_none());
+
+        let past_the_end = of(vec![part(
+            60,
+            WeightPlacement::sharded(3).starting_at_rank(2),
+        )]);
+        assert!(past_the_end.check_placement().is_err());
     }
 }

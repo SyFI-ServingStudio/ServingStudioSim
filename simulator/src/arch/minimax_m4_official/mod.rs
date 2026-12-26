@@ -18,6 +18,7 @@
 //! The plan's request capacity is the worker's running-request cap
 //! ([`SpeculativeUnifiedModel::max_running_requests`]).
 mod kv;
+mod weights;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,7 @@ use crate::arch::contract::{
 use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg;
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg;
+use crate::arch::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::OfficialTargetAttentionKernelInput;
 use crate::timing::{
@@ -375,6 +377,7 @@ pub struct OfficialModel {
     plan: Plan,
     width: u32,
     kv_layout: KvCacheLayout,
+    weights: WeightLayout,
     manifest: CostManifest,
     flat: Vec<FlatCostNode>,
     slots: usize,
@@ -416,7 +419,10 @@ pub fn build(
     );
     kv_layout.check_placement(RANKS as u16)?;
     kv_layout.validate()?;
+    let weights = weights::layout(&cfg.target, &cfg.draft, cfg.plan.stack);
+    weights.check_placement()?;
     Ok(OfficialModel {
+        weights,
         routing: cfg.routing,
         ranks,
         plan: cfg.plan,
@@ -570,6 +576,9 @@ impl SpeculativeUnifiedModel for OfficialModel {
     }
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_layout.clone()
+    }
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        Some(self.weights.clone())
     }
     fn max_model_len(&self) -> u32 {
         self.plan.max_context

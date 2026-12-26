@@ -11,6 +11,7 @@ use crate::arch::contract::{
     UnifiedArchInput,
 };
 use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg;
+use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg;
 use crate::arch::weight_layout::WeightFormat;
 use crate::timing::bridge::PerfApiBridge;
 use crate::timing::cache::interp::CoverageFlags;
@@ -158,6 +159,22 @@ fn any_positive(value: &Value) -> bool {
 /// folds time but over bytes: `Scale{n}` multiplies, `Max` (over ranks) takes
 /// one rank, `Sum` and `Parallel` add.
 fn tree_weight_bytes(manifest: &Value, live: &[bool]) -> (f64, Vec<(String, f64)>) {
+    let slots = manifest["slots"].as_array().unwrap();
+    let bytes: Vec<f64> = slots
+        .iter()
+        .zip(live)
+        .map(|(slot, live)| {
+            if !live {
+                return 0.0;
+            }
+            leaf_weight_bytes(slot["kind"].as_str().unwrap(), &slot["kernel_config"]) as f64
+        })
+        .collect();
+    fold_leaf_bytes(manifest, &bytes)
+}
+
+/// [`tree_weight_bytes`] with each slot's bytes given.
+fn fold_leaf_bytes(manifest: &Value, slot_bytes: &[f64]) -> (f64, Vec<(String, f64)>) {
     let nodes = manifest["nodes"].as_array().unwrap();
     let slots = manifest["slots"].as_array().unwrap();
     let mut by_leaf = std::collections::BTreeMap::<String, f64>::new();
@@ -166,20 +183,13 @@ fn tree_weight_bytes(manifest: &Value, live: &[bool]) -> (f64, Vec<(String, f64)
         mult: f64,
         nodes: &[Value],
         slots: &[Value],
-        live: &[bool],
+        slot_bytes: &[f64],
         by_leaf: &mut std::collections::BTreeMap<String, f64>,
     ) -> f64 {
         let (kind, body) = nodes[i].as_object().unwrap().iter().next().unwrap();
         if kind == "Leaf" {
             let slot = body.as_u64().unwrap() as usize;
-            let bytes = if live[slot] {
-                leaf_weight_bytes(
-                    slots[slot]["kind"].as_str().unwrap(),
-                    &slots[slot]["kernel_config"],
-                ) as f64
-            } else {
-                0.0
-            };
+            let bytes = slot_bytes[slot];
             if bytes > 0.0 && mult > 0.0 {
                 *by_leaf
                     .entry(slots[slot]["name"].as_str().unwrap().to_string())
@@ -194,13 +204,13 @@ fn tree_weight_bytes(manifest: &Value, live: &[bool]) -> (f64, Vec<(String, f64)
             "Scale" => {
                 let n = body["n"].as_f64().unwrap();
                 children
-                    .map(|c| n * walk(c, mult * n, nodes, slots, live, by_leaf))
+                    .map(|c| n * walk(c, mult * n, nodes, slots, slot_bytes, by_leaf))
                     .sum()
             }
             "Max" => {
                 let values: Vec<f64> = children
                     .clone()
-                    .map(|c| walk(c, 0.0, nodes, slots, live, by_leaf))
+                    .map(|c| walk(c, 0.0, nodes, slots, slot_bytes, by_leaf))
                     .collect();
                 let (best, max) = values
                     .iter()
@@ -210,16 +220,16 @@ fn tree_weight_bytes(manifest: &Value, live: &[bool]) -> (f64, Vec<(String, f64)
                         |(b, m), (j, &v)| if v > m { (Some(j), v) } else { (b, m) },
                     );
                 if let Some(j) = best {
-                    walk(children.start + j, mult, nodes, slots, live, by_leaf);
+                    walk(children.start + j, mult, nodes, slots, slot_bytes, by_leaf);
                 }
                 max
             }
             _ => children
-                .map(|c| walk(c, mult, nodes, slots, live, by_leaf))
+                .map(|c| walk(c, mult, nodes, slots, slot_bytes, by_leaf))
                 .sum(),
         }
     }
-    let total = walk(0, 1.0, nodes, slots, live, &mut by_leaf);
+    let total = walk(0, 1.0, nodes, slots, slot_bytes, &mut by_leaf);
     (total, by_leaf.into_iter().collect())
 }
 
@@ -282,7 +292,10 @@ fn compare(
         (all_hit - expected) / all_hit < 1e-4,
         "{label}: raise the batch"
     );
-    let layout = expected + extra;
+    report_sides(label, tree, by_leaf, expected + extra)
+}
+
+fn report_sides(label: String, tree: f64, by_leaf: &[(String, f64)], layout: f64) -> Sides {
     let diff = (tree - layout) / layout;
     println!(
         "{label}\n  tree {:.4} GB, layout {:.4} GB, {:+.3}%",
@@ -340,22 +353,10 @@ fn check(block: Value, gpu: &str, tokens: u32) -> Sides {
     )
 }
 
-/// [`check`] for a speculative arch at one draft token (one Markov step):
-/// the target's leaves against the target, the `.draft.` leaves against the
-/// draft plus what it reads beyond one pass over its own weights: the target
-/// LM head it scores with, and `reread` bytes per GPU of weights two of its
-/// passes share.
-fn check_speculative(block: Value, gpu: &str, requests: u32, reread: u64) -> [Sides; 2] {
-    let label = block.to_string();
-    let bridge = PerfApiBridge::structure_only();
-    let selector = selector(block);
-    assert!(builds_speculative_model(&selector));
-    let (model, draft_tokens) =
-        build_speculative_iter_model(&selector, gpu, "unified", &bridge).unwrap();
-    let rows = draft_tokens + 1;
-    let groups = u32::from(model.num_attn_dp_groups().max(1));
-    let kv_len = 1024;
-    let batch = SpeculativeArchInput {
+/// One verify pass of `requests` requests in each group.
+fn verify_step(draft_tokens: u32, groups: u32, requests: u32) -> SpeculativeArchInput {
+    let (rows, kv_len) = (draft_tokens + 1, 1024);
+    SpeculativeArchInput {
         draft_tokens,
         groups: (0..groups)
             .map(|_| SpeculativeArchGroupInput {
@@ -375,7 +376,36 @@ fn check_speculative(block: Value, gpu: &str, requests: u32, reread: u64) -> [Si
             .collect(),
         tokens_per_source_rank: Vec::new(),
         dsa_cp: Vec::new(),
-    };
+    }
+}
+
+/// The target LM head's bytes per GPU.
+fn lm_head_per_gpu(report: &Value) -> f64 {
+    report["models"][0]["outside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["role"] == "lm_head")
+        .unwrap()["per_gpu_bytes"]
+        .as_f64()
+        .unwrap()
+}
+
+/// [`check`] for a speculative arch at one draft token (one Markov step):
+/// the target's leaves against the target, the `.draft.` leaves against the
+/// draft plus what it reads beyond one pass over its own weights: the target
+/// LM head it scores with, and `reread` bytes per GPU of weights two of its
+/// passes share.
+fn check_speculative(block: Value, gpu: &str, requests: u32, reread: u64) -> [Sides; 2] {
+    let label = block.to_string();
+    let bridge = PerfApiBridge::structure_only();
+    let selector = selector(block);
+    assert!(builds_speculative_model(&selector));
+    let (model, draft_tokens) =
+        build_speculative_iter_model(&selector, gpu, "unified", &bridge).unwrap();
+    let rows = draft_tokens + 1;
+    let groups = u32::from(model.num_attn_dp_groups().max(1));
+    let batch = verify_step(draft_tokens, groups, requests);
     model.check_input(&batch).unwrap();
     let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
     model.eval_speculative_iter_with_inputs(&batch, &mut slots, &mut scratch, &mut inputs);
@@ -389,14 +419,7 @@ fn check_speculative(block: Value, gpu: &str, requests: u32, reread: u64) -> [Si
         .weight_layout()
         .expect("a wired arch declares its weights");
     let report = serde_json::to_value(layout.report()).unwrap();
-    let shared_head = report["models"][0]["outside"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["role"] == "lm_head")
-        .unwrap()["per_gpu_bytes"]
-        .as_f64()
-        .unwrap();
+    let shared_head = lm_head_per_gpu(&report);
     let tokens = groups * requests * rows;
     [
         compare(
@@ -504,6 +527,7 @@ fn minimax_m4_target_archs_read_their_layout() {
     let m4 = "model/config/minimax_m4.json";
     let dp = "minimax_m4_dp_attn_ep_moe_dspark";
     let tp = "minimax_m4_tp_attn_ep_moe_dspark";
+    let owner = "minimax_m4_owner_attn_ep_moe_dspark";
     for block in [
         json!({"type": dp, "model_config": m4, "dp_size": 8, "draft_tokens": 0}),
         json!({"type": dp, "model_config": m4, "dp_size": 8, "draft_tokens": 0,
@@ -513,6 +537,8 @@ fn minimax_m4_target_archs_read_their_layout() {
         json!({"type": tp, "model_config": m4, "tp_size": 8, "draft_tokens": 0,
                "attention_prologue": "separate", "indexer_split": "rows"}),
         json!({"type": tp, "model_config": m4, "tp_size": 2, "dp_size": 4, "draft_tokens": 0}),
+        json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 0}),
+        json!({"type": owner, "model_config": m4, "tp_size": 4, "dp_size": 2, "draft_tokens": 0}),
         json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 1, "dp_size": 8}),
         json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 2, "dp_size": 4}),
         json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 4, "dp_size": 2}),
@@ -520,6 +546,12 @@ fn minimax_m4_target_archs_read_their_layout() {
     ] {
         assert_within_one_percent(block, "NVIDIA B300", M4_ROWS);
     }
+}
+
+/// The context pass projects its K/V with the layers' own K/V weights.
+fn draft_context_kv_bytes(draft: &ErgoDsparkCfg) -> u64 {
+    u64::from(draft.num_hidden_layers)
+        * WeightFormat::Mxfp8.bytes(2 * u64::from(draft.head_dim), u64::from(draft.hidden_size))
 }
 
 #[test]
@@ -532,8 +564,8 @@ fn minimax_m4_dspark_archs_read_their_layout() {
     // The context pass projects its K/V with the layers' own K/V weights; the
     // one KV head is whole on every rank.
     assert_eq!(draft.num_key_value_heads, 1);
-    let context_kv = u64::from(draft.num_hidden_layers)
-        * WeightFormat::Mxfp8.bytes(2 * u64::from(draft.head_dim), u64::from(draft.hidden_size));
+    let context_kv = draft_context_kv_bytes(&draft);
+    let owner = "minimax_m4_owner_attn_ep_moe_dspark";
     for (block, requests) in [
         (
             json!({"type": "minimax_m4_dp_attn_ep_moe_dspark", "model_config": m4,
@@ -545,9 +577,203 @@ fn minimax_m4_dspark_archs_read_their_layout() {
                    "tp_size": 8, "draft_tokens": 1, "attention_prologue": "separate"}),
             2048,
         ),
+        // Every rank of an owner projection group is an input group of its own.
+        (
+            json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 1}),
+            256,
+        ),
+        (
+            json!({"type": owner, "model_config": m4, "tp_size": 4, "dp_size": 2,
+                   "draft_tokens": 1}),
+            256,
+        ),
+        (
+            json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 1,
+                   "attention_placement": "dcp", "dcp_exchange": "none",
+                   "attention_prologue": "separate"}),
+            2048,
+        ),
     ] {
         for sides in check_speculative(block, "NVIDIA B300", requests, context_kv) {
             assert_close(sides);
         }
+    }
+}
+
+/// The weight bytes one launch of MiniMax's official verify graphs reads on
+/// its rank. Their leaves are whole vendor kernels whose configs name a launch,
+/// not a matrix, so the matrices come from the plans' tensor tables (MSA
+/// nv_dev `tp8/*/interface.py`) at the model's widths: which launch projects
+/// what, and on which rank. The FFN reads the experts its input demands.
+fn official_leaf_bytes(
+    kind: &str,
+    config: &Value,
+    input: &Value,
+    model: &MinimaxM4ModelCfg,
+    draft: &ErgoDsparkCfg,
+) -> f64 {
+    use WeightFormat::{Bf16, Mxfp8, Nvfp4};
+    let text = |key: &str| {
+        config[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{kind} config names no {key}: {config}"))
+    };
+    let rank = number(config, "rank");
+    let h = u64::from(model.hidden_size);
+    let vocab = u64::from(model.vocab_size) / 8;
+    // One rank's slice of a SwiGLU cut over eight ranks.
+    let swiglu = |f: WeightFormat, i: u64| (f.bytes(2 * i / 8, h) + f.bytes(h, i / 8)) as f64;
+    match kind {
+        "official_target_moe" => {
+            let i = u64::from(model.moe_intermediate_size);
+            if format(text("weight_format")) == Mxfp8 {
+                // A dense FFN run as four MXFP8 experts, all read.
+                return swiglu(Mxfp8, u64::from(model.intermediate_size));
+            }
+            let demand = input["distinct_experts_by_layer"].as_array().unwrap();
+            let distinct =
+                demand.iter().map(|d| d.as_f64().unwrap()).sum::<f64>() / demand.len() as f64;
+            distinct * swiglu(Nvfp4, i)
+                + swiglu(Mxfp8, i * u64::from(model.n_shared_experts))
+                + Bf16.bytes(u64::from(model.n_routed_experts), h) as f64
+        }
+        "official_target_attention" => {
+            let d = u64::from(model.head_dim);
+            let e = u64::from(model.index_head_dim);
+            let dcp = text("stack") == "dcp8";
+            let heads = match (dcp, rank.unwrap()) {
+                (true, _) => 16,
+                (false, 1 | 2) => 19,
+                (false, _) => 18,
+            };
+            let index_heads = u64::from(model.index_n_heads) / if dcp { 8 } else { 1 };
+            let attention = Mxfp8.bytes(heads * d, h)
+                + Mxfp8.bytes(d, h)
+                + Mxfp8.bytes(h, heads * u64::from(model.v_head_dim));
+            let index = Mxfp8.bytes(index_heads * e, h) + Mxfp8.bytes(e, h);
+            (match text("operation") {
+                "attention" | "attention_only" => attention,
+                "attention_with_next_index" => attention + index,
+                "index_only_first" | "index_only" | "index_compute" | "index_compute_receive" => {
+                    index
+                }
+                "index_receive" => 0,
+                other => panic!("unknown official launch {other:?}"),
+            }) as f64
+        }
+        "official_verify_head" => match text("operation") {
+            "head_persistent" | "head_gemm" => Bf16.bytes(vocab, h) as f64,
+            _ => 0.0,
+        },
+        "official_dspark" => {
+            let d = u64::from(draft.head_dim);
+            let heads = u64::from(draft.num_attention_heads) / 8;
+            let layers = u64::from(draft.num_hidden_layers);
+            let kv = 2 * d;
+            let qkv = Mxfp8.bytes(heads * d + kv, h) as f64;
+            let o = Mxfp8.bytes(h, heads * d) as f64;
+            let ffn = swiglu(Mxfp8, u64::from(draft.intermediate_size));
+            let batched = text("path") == "tp7_batch";
+            match text("role") {
+                "commit" => {
+                    let fc = Bf16.bytes(h / 8, u64::from(draft.num_aux_layers) * h);
+                    // The batched commit also runs layer zero's QKV.
+                    (fc + layers * Mxfp8.bytes(kv, h)) as f64 + if batched { qkv } else { 0.0 }
+                }
+                "attention_first" | "attention" => qkv + o,
+                "ffn" => ffn,
+                "layer_first" => o + ffn,
+                "layer" => qkv + o + ffn,
+                "markov_head" => {
+                    (Bf16.bytes(vocab, u64::from(draft.markov_rank)) + Bf16.bytes(vocab, h)) as f64
+                }
+                other => panic!("unknown official draft launch {other:?}"),
+            }
+        }
+        other => panic!("not an official launch: {other:?}"),
+    }
+}
+
+/// The official graphs launch every matrix of their layout once per step, on
+/// the ranks the layout puts it on (and the draft's context K/V twice).
+#[test]
+fn minimax_m4_official_graphs_read_their_layout() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config");
+    let target = MinimaxM4ModelCfg::from_json(&dir.join("minimax_m4.json")).unwrap();
+    let draft = ErgoDsparkCfg::from_json(&dir.join("minimax_m4_dspark.json")).unwrap();
+    let common = json!({"model_config": "model/config/minimax_m4.json", "fp8": true,
+                        "draft_config": "model/config/minimax_m4_dspark.json",
+                        "draft_tokens": 7, "max_model_len": 1_048_576});
+    let with = |extra: Value| {
+        let mut block = common.clone();
+        block
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        block
+    };
+    let tp7 = json!({"type": "minimax_m4_official_tp7_batch", "max_requests": 64,
+                     "kv_pool_pages": 5125});
+    for (block, requests) in [
+        (with(json!({"type": "minimax_m4_official_dcp8"})), 1),
+        (with(tp7.clone()), 1),
+        (with(tp7), 64),
+    ] {
+        let label = format!("{block} at {requests} requests");
+        let bridge = PerfApiBridge::structure_only();
+        let (model, k) =
+            build_speculative_iter_model(&selector(block), "B300-SXM-288GB", "unified", &bridge)
+                .unwrap();
+        let batch = verify_step(k, 1, requests);
+        model.check_input(&batch).unwrap();
+        let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+        model.eval_speculative_iter_with_inputs(&batch, &mut slots, &mut scratch, &mut inputs);
+        let live = live_leaves(&inputs, &slots);
+        let manifest = serde_json::to_value(model.cost_log_manifest()).unwrap();
+        let bytes: Vec<f64> = manifest["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&inputs)
+            .zip(&live)
+            .map(|((slot, input), live)| {
+                if !live {
+                    return 0.0;
+                }
+                let input = serde_json::to_value(input).unwrap();
+                let kind = slot["kind"].as_str().unwrap();
+                // A request-count dispatched slot lists each variant's config.
+                let config = &slot["kernel_config"];
+                let config = match config["batch_dispatch"].as_array() {
+                    Some(variants) => &variants
+                        .iter()
+                        .find(|v| v["max_batch_size"].as_u64() >= Some(requests.into()))
+                        .unwrap()["kernel_config"],
+                    None => config,
+                };
+                official_leaf_bytes(kind, config, &input, &target, &draft)
+            })
+            .collect();
+        let (_, by_leaf) = fold_leaf_bytes(&manifest, &bytes);
+        let (drafted, verified): (Vec<_>, Vec<_>) = by_leaf
+            .into_iter()
+            .partition(|(name, _)| name.contains(".draft."));
+        let sum = |leaves: &[(String, f64)]| leaves.iter().map(|(_, bytes)| bytes).sum::<f64>();
+        let report = serde_json::to_value(model.weight_layout().unwrap().report()).unwrap();
+        // Unprofiled routing: the demand is the uniform expected expert union.
+        assert_close(report_sides(
+            format!("{label} target"),
+            sum(&verified),
+            &verified,
+            layout_step_bytes(&report["models"][0], requests * (k + 1)),
+        ));
+        assert_close(report_sides(
+            format!("{label} draft"),
+            sum(&drafted),
+            &drafted,
+            layout_step_bytes(&report["models"][1], 0)
+                + lm_head_per_gpu(&report)
+                + draft_context_kv_bytes(&draft) as f64,
+        ));
     }
 }
