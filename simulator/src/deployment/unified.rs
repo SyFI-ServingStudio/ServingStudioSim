@@ -708,6 +708,7 @@ impl Deployment for UnifiedDeployment {
             | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
             | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+            | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -1263,6 +1264,7 @@ pub(super) fn arch_draft_tokens(arch: &IterArchSel) -> Option<u32> {
         | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
         | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
         | IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -1399,6 +1401,15 @@ pub(super) fn build_speculative_model<V: SpeculativeVisitor, G>(
                 gpu_name,
                 model_name,
                 bridge,
+            )?);
+            {
+                drop(guard);
+                visitor.visit(model)
+            }
+        }
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. } => {
+            let model = Arc::new(arch_build::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+                arch, gpu_name, model_name, bridge,
             )?);
             {
                 drop(guard);

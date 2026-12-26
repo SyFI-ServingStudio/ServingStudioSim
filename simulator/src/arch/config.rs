@@ -1141,6 +1141,99 @@ pub enum IterArchSel {
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
     },
+    /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`] (the GLM-5.3 NVFP4 graph under vLLM
+    /// data-parallel attention and expert-parallel MoE, TP1 per rank) verifying
+    /// a DFlash2 proposer's drafts, one TP1 proposer per attention DP rank. See
+    /// [`Self::Glm53VllmNvfp4DsaMoeDflash2`]. No KDA, so nothing is committed
+    /// after a verify.
+    Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// Data-parallel attention ranks, which are also the expert-parallel
+        /// group: one GPU each.
+        #[serde(default = "default_glm52_nvfp4_parallel_size")]
+        #[param(default = 4, cache_key)]
+        ep_size: u16,
+        #[serde(default = "default_glm52_nvfp4_parallel_size")]
+        #[param(default = 4, cache_key)]
+        nvl_num_gpu: u16,
+        /// Configured context cap and padded DSA-logits row stride.
+        #[serde(default = "default_glm52_nvfp4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        /// Measured per-expert popularity captured at the same
+        /// `expert_parallel_size`. Requires `routing = popularity`.
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Recorded per-token target expert routes from a `token_corpus` pass,
+        /// as a manifest path. Requires `routing = corpus`. Only the body
+        /// slice is read, grouped by the verify width.
+        #[serde(default)]
+        #[param(cache_key)]
+        token_corpus_file: Option<String>,
+        /// vLLM's CUDA-graph capture sizes, as for
+        /// [`Self::Glm52VllmNvfp4DpAttnDsaMoe`]: counted in tokens, so a
+        /// verify step pads its `requests * (draft_tokens + 1)` rows.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+        /// `measured_allgather` (vLLM's pynccl quantized all-gather +
+        /// reduce-scatter), `fixed_pattern` (the fixed-pattern MNNVL
+        /// all-gather + reduce-scatter in its place) or `mega_moe` (DeepGEMM
+        /// nvfp4 mega MoE: dispatch, routed and shared experts and combine in
+        /// one kernel; a what-if, vLLM runs GLM mega MoE only in MXFP8).
+        #[serde(default)]
+        #[param(string, default = "measured_allgather", choices = GLM52_DP_EXPERT_EXCHANGES, cache_key)]
+        expert_exchange: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::ExpertExchange,
+        /// DSA decode top-k: `vllm_cuda` (vLLM's persistent_topk),
+        /// `best_of_deep_select` (the faster of DeepSelect and persistent_topk
+        /// at each shape), or either priced on `uniform_measured` logits
+        /// (`*_measured`).
+        #[serde(default)]
+        #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
+        dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// Candidate positions drafted per request per iteration: at most the
+        /// draft checkpoint's `block_size - 1` (7). The speculative worker's
+        /// `draft_tokens` must match.
+        #[serde(default = "default_dflash2_draft_tokens")]
+        #[param(default = 7, cache_key)]
+        draft_tokens: u32,
+        /// The draft's own attention window (see
+        /// [`Self::Glm53VllmNvfp4DsaMoeDflash2`]).
+        #[serde(default = "default_dflash2_sliding_window")]
+        #[param(default = 2048, cache_key)]
+        draft_sliding_window: u32,
+        /// DFlash2 draft attention leaf
+        /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention`]).
+        #[serde(default)]
+        #[param(string, default = "fa2_bf16", choices = DRAFT_ATTENTIONS, cache_key)]
+        draft_attention: crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention,
+        /// DFlash2 draft vocabulary top-k
+        /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftTopk`]).
+        #[serde(default)]
+        #[param(string, default = "flashinfer", choices = DRAFT_TOPKS, cache_key)]
+        draft_topk: crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftTopk,
+        /// DFlash2 context K/V in one launch (`layered_kv_norm_rope_cache_write`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_context_kv_store: bool,
+        /// DFlash2 draft layers: one launch for q/k norm, RoPE, the fp8 query
+        /// quant and the block's K/V write. Needs an fp8 `draft_attention`.
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_qk_norm_rope_kv_write: bool,
+        /// DFlash2 draft layers: each conv finish fused with the residual
+        /// RMSNorm after it.
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_conv_residual_norm: bool,
+    },
     /// [`Self::Glm52VllmNvfp4DsaMoe`]'s kernels under pure pipeline
     /// parallelism. Each of `pp_size` stages is one GPU running a contiguous
     /// layer range (vLLM's `get_pp_indices`) at EP1: every head and expert is
@@ -2238,6 +2331,7 @@ impl IterArchSel {
             | Self::Glm52VllmNvfp4DsaMoe { model, .. }
             | Self::Glm52VllmNvfp4PpDsaMoe { model, .. }
             | Self::Glm52VllmNvfp4DpAttnDsaMoe { model, .. }
+            | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm52VllmNvfp4DsaMoeSpeculative { model, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { model, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { model, .. }
@@ -2269,6 +2363,7 @@ impl IterArchSel {
             Self::Glm52VllmNvfp4DsaMoe { max_model_len, .. }
             | Self::Glm52VllmNvfp4PpDsaMoe { max_model_len, .. }
             | Self::Glm52VllmNvfp4DpAttnDsaMoe { max_model_len, .. }
+            | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm52VllmNvfp4DsaMoeSpeculative { max_model_len, .. }
             | Self::Glm53VllmNvfp4DsaMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }

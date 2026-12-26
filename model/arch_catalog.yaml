@@ -41,6 +41,8 @@ glm52_vllm_nvfp4_pp_dsa_moe:
   name: "vLLM, PP"
 glm52_vllm_nvfp4_dp_attn_dsa_moe:
   name: "vLLM, DP attention, EP MoE"
+glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2:
+  name: "vLLM, DP attention, EP MoE, DFlash speculative decoding"
 glm53_flash_vllm_fp8_kda_dsa_moe:
   name: "vLLM, TP attention, EP or TP MoE"
 glm53_flash_vllm_fp8_pp_kda_dsa_moe:

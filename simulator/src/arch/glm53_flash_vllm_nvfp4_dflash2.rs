@@ -316,7 +316,7 @@ impl Glm53FlashDflash2Model {
 /// The verify batch as the target sees it: prefill chunks unchanged, and each
 /// decode request as one entry at its final KV length that presents the
 /// target's verify width of query rows.
-fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
+pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
     UnifiedArchInput {
         groups: input
             .groups
