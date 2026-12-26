@@ -64,8 +64,13 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
             )
         })
         .collect();
+    let rank_cap = config
+        .pd_decode_rank_cap
+        .into_iter()
+        .chain(parts.max_running_requests)
+        .min();
     let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting)
-        .with_rank_cap(config.pd_decode_rank_cap)
+        .with_rank_cap(rank_cap)
         .with_handoff_queue(config.pd_handoff_queue);
     let admission = parts.admission.with_ingress(match config.pd_writeback {
         true => ingress.with_writeback(),

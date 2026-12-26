@@ -88,6 +88,8 @@ pub(super) struct SpeculativeParts<M: SpeculativeUnifiedModel> {
     pub(super) num_attn_shards: u16,
     /// One rank's KV accounting, which also sizes a pulled context.
     pub(super) kv_accounting: SharedKvAccounting,
+    /// The model's own cap on requests one rank runs at once.
+    pub(super) max_running_requests: Option<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -182,7 +184,9 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         SpeculativeDecodeCompletion::new(draft_tokens, model.max_model_len(), acceptance_seed),
         drafting_slots,
     );
-    let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id);
+    let max_running_requests = model.max_running_requests();
+    let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id)
+        .with_max_running_requests(max_running_requests);
 
     SpeculativeParts {
         context: essentials.context,
@@ -197,6 +201,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         allocation_base: essentials.allocation_base,
         num_attn_shards,
         kv_accounting,
+        max_running_requests,
     }
 }
 
@@ -581,6 +586,88 @@ mod tests {
                 expected_requests,
                 "drafting_slots={drafting_slots}"
             );
+        }
+    }
+
+    /// A model whose captured graph holds `CAP` requests never sees more,
+    /// one-token outputs (which never become a resident decode) included, and
+    /// a queued request takes a slot as soon as one frees.
+    #[test]
+    fn a_model_cap_bounds_prefills_and_decodes_together() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        const CAP: u32 = 2;
+        struct CappedModel {
+            most: AtomicU32,
+        }
+        impl SpeculativeUnifiedModel for CappedModel {
+            fn eval_speculative_iter(
+                &self,
+                batch: &SpeculativeArchInput,
+                slots: &mut Vec<LeafMetrics>,
+                scratch: &mut Vec<LeafMetrics>,
+            ) -> LeafMetrics {
+                self.most
+                    .fetch_max(batch.groups[0].request_count(), Ordering::Relaxed);
+                FakeSpeculativeModel.eval_speculative_iter(batch, slots, scratch)
+            }
+            fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {
+                FakeSpeculativeModel.kv_cache_layout()
+            }
+            fn max_model_len(&self) -> u32 {
+                FakeSpeculativeModel.max_model_len()
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                1
+            }
+            fn max_running_requests(&self) -> Option<u32> {
+                Some(CAP)
+            }
+        }
+        let outputs = [OUTPUT_TOKENS, 1, 1, 1, OUTPUT_TOKENS, OUTPUT_TOKENS];
+        let rows: Vec<_> = (0u32..)
+            .zip(outputs)
+            .map(|(id, output)| (id, 5 * PROMPT_TOKENS, output))
+            .collect();
+        // Under the small budget the prompts take several chunks, and a started
+        // prompt holds its slot between them.
+        for max_batch_tokens in [2048, CAP * (DRAFT_TOKENS + 1)] {
+            let requests = shared_with(&rows);
+            for &(id, ..) in &rows {
+                requests.borrow_mut()[RequestId(id)]
+                    .request
+                    .definition
+                    .decoding = DecodingStrategy::Speculative {
+                    accept_rate: AcceptanceProfile::Uniform(0.0),
+                };
+            }
+            let model = Arc::new(CappedModel {
+                most: AtomicU32::new(0),
+            });
+            let mut config = config(KvAdmissionConfig::FullFootprint);
+            config.max_batch_tokens = Some(max_batch_tokens);
+            let mut worker = build_speculative_worker(
+                WorkerId(0),
+                "main",
+                model.clone(),
+                requests.clone(),
+                config,
+                None,
+                PoolId(0),
+                "test-gpu",
+                test_cluster(),
+            );
+            for &(id, ..) in &rows {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            }
+            for tick in 0..400 {
+                worker.tick(Time::from_ms(tick as f64), &mut Vec::new());
+            }
+            let requests = requests.borrow();
+            for &(id, ..) in &rows {
+                assert!(requests[RequestId(id)].lifecycle.completed, "request {id}");
+            }
+            let most = model.most.load(Ordering::Relaxed);
+            assert_eq!(most, CAP, "the cap must be reached");
         }
     }
 

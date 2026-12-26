@@ -496,6 +496,15 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
         0
     }
 
+    /// The most requests the engine runs at once, prefilling or decoding,
+    /// when the model fixes it: a plan whose captured graphs and per-request
+    /// state slots hold that many. The worker admits no further request
+    /// while that many are running. `None`: only KV capacity and the batch
+    /// token budget bound it.
+    fn max_running_requests(&self) -> Option<u32> {
+        None
+    }
+
     /// Whether the drafter's prefix lookup prunes the last matching block
     /// (`SpeculativeConfig.use_eagle_block_drop`). Every drafter modelled here
     /// reads target hidden states (vLLM `use_eagle()`: EAGLE, MTP, DFlash);

@@ -133,6 +133,9 @@ pub struct ChunkedPrefillAdmission<
     /// (see `SpeculativeUnifiedModel::drafting_slots_per_request`). Zero for
     /// ordinary decode and sequential drafters.
     drafting_slots: u32,
+    /// The most requests one partition runs at once
+    /// ([`Self::with_max_running_requests`]); `None`: unbounded.
+    max_running_requests: Option<u32>,
     /// Fresh requests out of their rank's queue for a host-tier read.
     reads: FreshReads,
     /// The partition each session last ran on, when sessions are sticky.
@@ -155,6 +158,8 @@ pub(super) struct FreshAdmissionStep {
     admits: bool,
     /// Future verify-window slots left (speculative decode only).
     future_decode_slots: Option<u32>,
+    /// Requests the partition may still start running (`None`: no cap).
+    running_slots: Option<u32>,
 }
 
 /// A chunked-prefill lifecycle's back-pass batching state (see
@@ -245,6 +250,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             next_admission: 0,
             decode_completion,
             drafting_slots,
+            max_running_requests: None,
             reads,
             session_partitions: None,
             cross_affinity_slack: None,
@@ -277,6 +283,7 @@ impl<P: PendingOrderPolicy, D> ChunkedPrefillAdmission<P, D, LocalIngress> {
             next_admission: self.next_admission,
             decode_completion: self.decode_completion,
             drafting_slots: self.drafting_slots,
+            max_running_requests: self.max_running_requests,
             reads: self.reads,
             session_partitions: self.session_partitions,
             cross_affinity_slack: self.cross_affinity_slack,
@@ -457,6 +464,15 @@ impl<P: PendingOrderPolicy, D, I: RequestIngress> ChunkedPrefillAdmission<P, D, 
     /// partition per iteration) as worker `worker`'s, when the budget varies.
     pub(crate) fn with_budget_tally(mut self, worker: u16) -> Self {
         self.tally = self.budget.varies().then(|| BudgetTally::new(worker));
+        self
+    }
+
+    /// Admit no fresh request while a partition runs `cap` of them, started
+    /// prompts and resident decodes together
+    /// (`SpeculativeUnifiedModel::max_running_requests`).
+    pub(crate) fn with_max_running_requests(mut self, cap: Option<u32>) -> Self {
+        assert!(cap != Some(0), "a running-request cap must be positive");
+        self.max_running_requests = cap;
         self
     }
 
@@ -869,7 +885,7 @@ where
         }
         // Set once an overdue-only pass goes on with the landed reads.
         let mut unblocking = false;
-        while step.admits && remaining_budget > drafting_slots {
+        while step.admits && remaining_budget > drafting_slots && step.running_slots != Some(0) {
             let (policy, policy_context) = &mut self.partition_policies[partition_index];
             let queue = &mut PolicyQueue::new(policy, policy_context);
             let Some((source, candidate)) =
@@ -977,6 +993,9 @@ where
             self.admission_order
                 .insert(candidate.request_id, self.next_admission);
             self.next_admission += 1;
+            if let Some(slots) = step.running_slots.as_mut() {
+                *slots -= 1;
+            }
             if candidate.remaining_output_tokens > 1 {
                 if let Some(slots) = step.future_decode_slots.as_mut() {
                     *slots -= 1;
@@ -1183,6 +1202,14 @@ where
                 })
                 .collect::<Vec<_>>()
         });
+        let running_slots = self.max_running_requests.map(|cap| {
+            (0..num_partitions)
+                .map(|partition| {
+                    cap.saturating_sub(kv_store.live_decode_count(partition as u16))
+                        .saturating_sub(self.started_prefills[partition].len() as u32)
+                })
+                .collect::<Vec<_>>()
+        });
         let mut remaining_budgets: Vec<u32> = (0..num_partitions as u16)
             .map(|partition| {
                 if mixes_prefill_with_decode {
@@ -1231,6 +1258,7 @@ where
             let mut step = FreshAdmissionStep {
                 admits: !retracted_before_admission,
                 future_decode_slots: future_decode_slots.as_ref().map(|slots| slots[partition]),
+                running_slots: running_slots.as_ref().map(|slots| slots[partition]),
             };
             self.fill_prefill(
                 self.started_order,
