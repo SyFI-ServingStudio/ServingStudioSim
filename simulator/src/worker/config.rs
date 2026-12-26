@@ -1403,6 +1403,17 @@ pub enum IterWorkerSel {
         /// pool reads it.
         #[serde(default)]
         pd_decode_rank_cap: Option<u32>,
+        /// As the decode pool of a `pd` deployment: how hand-offs wait for a
+        /// rank before their pull. `rank-fifo` (default): placed on a rank on
+        /// arrival, that rank's FIFO; `rank-backfill`: the same, but any
+        /// queued hand-off that fits starts; `node-fifo`: one queue per decode
+        /// worker, the head goes to the least-active rank it fits when one
+        /// opens; `node-backfill`: one queue, each in turn to the
+        /// least-active rank it fits. Only a `pd` deployment's decode pool
+        /// reads it.
+        #[serde(default)]
+        #[param(string, choices = crate::worker::admission::HANDOFF_QUEUE_CHOICES)]
+        pd_handoff_queue: Option<crate::worker::admission::HandoffQueue>,
     },
     /// Pipeline-parallel stage worker for the `pp` deployment: stage 0 admits
     /// requests and owns the pipeline's KV, later stages pull activations and

@@ -44,7 +44,7 @@ pub use policy::{
 pub use prefill_handoff_admission::PrefillHandoffAdmission;
 pub use prefill_rank::{PrefillRank, SquareCost};
 pub use read_wait::{ReadWait, ReadWaitPolicy};
-pub use request_ingress::HandoffIngress;
+pub use request_ingress::{HandoffIngress, HandoffQueue, HANDOFF_QUEUE_CHOICES};
 pub use started_order::StartedOrder;
 pub(crate) use token_budget::prefill_fits_budget;
 

@@ -201,6 +201,39 @@ struct InFlightPull {
     pull_end: Time,
 }
 
+/// How a PD decode worker queues hand-offs before their pull
+/// (`pd_handoff_queue`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HandoffQueue {
+    /// Placed on a rank on arrival (by the worker's DP placement); that
+    /// rank's FIFO: a head that does not fit blocks the rank.
+    #[default]
+    RankFifo,
+    /// Placed on a rank on arrival; any hand-off in the rank's queue that
+    /// fits starts, in arrival order (a head that does not fit is skipped).
+    RankBackfill,
+    /// One queue per worker; the head starts on the least-active open rank
+    /// it fits (rank cap and KV), else waits and blocks the queue.
+    NodeFifo,
+    /// One queue per worker; each hand-off in arrival order starts on the
+    /// least-active open rank it fits, skipping those that fit nowhere yet.
+    NodeBackfill,
+}
+
+pub const HANDOFF_QUEUE_CHOICES: [&str; 4] =
+    ["rank-fifo", "rank-backfill", "node-fifo", "node-backfill"];
+
+impl HandoffQueue {
+    fn per_worker(self) -> bool {
+        matches!(self, Self::NodeFifo | Self::NodeBackfill)
+    }
+
+    fn backfill(self) -> bool {
+        matches!(self, Self::RankBackfill | Self::NodeBackfill)
+    }
+}
+
 /// PD decode: requests arrive with their prompt KV on a prefill instance.
 pub struct HandoffIngress {
     /// Per rank: placed hand-offs whose pull has not started, in arrival order.
@@ -221,6 +254,11 @@ pub struct HandoffIngress {
     /// `pd_decode_rank_cap`: the most requests a rank decodes or pulls at
     /// once; a pull does not start on a rank at the cap.
     rank_cap: Option<u32>,
+    /// `pd_handoff_queue`.
+    queue: HandoffQueue,
+    /// With a per-worker queue: hand-offs not yet bound to a rank, in
+    /// arrival order.
+    shared: VecDeque<Handoff>,
 }
 
 impl HandoffIngress {
@@ -242,7 +280,15 @@ impl HandoffIngress {
             landed: Vec::new(),
             pulled: None,
             rank_cap: None,
+            queue: HandoffQueue::RankFifo,
+            shared: VecDeque::new(),
         }
+    }
+
+    /// Queue hand-offs as `queue` (`pd_handoff_queue`).
+    pub(crate) fn with_handoff_queue(mut self, queue: HandoffQueue) -> Self {
+        self.queue = queue;
+        self
     }
 
     /// Start no pull on a rank already decoding or pulling `cap` requests
@@ -313,54 +359,112 @@ impl HandoffIngress {
         }
     }
 
+    /// The KV `handoff` needs on a rank: its context and its outputs left.
+    fn footprint_of<K: IterWorkerKv>(
+        kv_store: &K,
+        context: &WorkerContext,
+        handoff: &Handoff,
+    ) -> K::Footprint {
+        let remaining = {
+            let store = context.requests.borrow();
+            let record = &store[handoff.request];
+            record
+                .request
+                .definition
+                .target_output_tokens
+                .saturating_sub(record.progress.output_tokens_emitted)
+        };
+        let context_tokens =
+            u32::try_from(handoff.context_tokens).expect("handed-off context exceeds u32 tokens");
+        kv_store.footprint(handoff.request, context_tokens, remaining)
+    }
+
+    /// Whether `partition` is below the rank cap (`pd_decode_rank_cap`).
+    fn rank_open<K: IterWorkerKv>(&self, kv_store: &K, partition: u16) -> bool {
+        !self
+            .rank_cap
+            .is_some_and(|cap| kv_store.status_active(partition) >= cap)
+    }
+
+    /// Reserve `handoff`'s footprint on `partition` and start its pull.
+    fn begin_pull<K: IterWorkerKv>(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        handoff: Handoff,
+        partition: u16,
+        footprint: K::Footprint,
+        now: Time,
+    ) {
+        kv_store.reserve(handoff.request, partition, footprint, now);
+        let pull_end = self.cluster.borrow_mut().submit_kv_pull(
+            now,
+            &handoff.source,
+            self.receive_group_ids[usize::from(partition)],
+            || self.kv_accounting.transfer_bytes(handoff.context_tokens),
+            "pd_kv_pull",
+            "",
+        );
+        let request = handoff.request;
+        self.in_flight.push(InFlightPull {
+            handoff,
+            partition,
+            pull_end,
+        });
+        let mut store = context.requests.borrow_mut();
+        context.stamp_stage(&mut store[request], now, PdStage::Transfer as u16);
+    }
+
     fn start_pulls<K: IterWorkerKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
         now: Time,
     ) {
-        for (partition, waiting) in self.waiting.iter_mut().enumerate() {
-            let partition = partition as u16;
-            while let Some(handoff) = waiting.front() {
-                if self
-                    .rank_cap
-                    .is_some_and(|cap| kv_store.status_active(partition) >= cap)
-                {
-                    break;
+        if self.queue.per_worker() {
+            return self.start_worker_pulls(kv_store, context, now);
+        }
+        let backfill = self.queue.backfill();
+        for partition in 0..self.waiting.len() {
+            let p = partition as u16;
+            let mut i = 0;
+            while i < self.waiting[partition].len() && self.rank_open(kv_store, p) {
+                let footprint = Self::footprint_of(kv_store, context, &self.waiting[partition][i]);
+                if !kv_store.fits(p, &footprint) {
+                    if !backfill {
+                        break;
+                    }
+                    i += 1;
+                    continue;
                 }
-                let remaining = {
-                    let store = context.requests.borrow();
-                    let record = &store[handoff.request];
-                    record
-                        .request
-                        .definition
-                        .target_output_tokens
-                        .saturating_sub(record.progress.output_tokens_emitted)
-                };
-                let context_tokens = u32::try_from(handoff.context_tokens)
-                    .expect("handed-off context exceeds u32 tokens");
-                let footprint = kv_store.footprint(handoff.request, context_tokens, remaining);
-                if !kv_store.fits(partition, &footprint) {
-                    break;
+                let handoff = self.waiting[partition].remove(i).unwrap();
+                self.begin_pull(kv_store, context, handoff, p, footprint, now);
+            }
+        }
+    }
+
+    /// The per-worker queue: each hand-off, in arrival order, starts on the
+    /// least-active open rank it fits (lowest rank on a tie).
+    fn start_worker_pulls<K: IterWorkerKv>(
+        &mut self,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        now: Time,
+    ) {
+        let backfill = self.queue.backfill();
+        let mut i = 0;
+        while i < self.shared.len() {
+            let footprint = Self::footprint_of(kv_store, context, &self.shared[i]);
+            let best = (0..self.waiting.len() as u16)
+                .filter(|&p| self.rank_open(kv_store, p) && kv_store.fits(p, &footprint))
+                .min_by_key(|&p| (kv_store.status_active(p), p));
+            match best {
+                Some(p) => {
+                    let handoff = self.shared.remove(i).unwrap();
+                    self.begin_pull(kv_store, context, handoff, p, footprint, now);
                 }
-                let handoff = waiting.pop_front().unwrap();
-                kv_store.reserve(handoff.request, partition, footprint, now);
-                let pull_end = self.cluster.borrow_mut().submit_kv_pull(
-                    now,
-                    &handoff.source,
-                    self.receive_group_ids[usize::from(partition)],
-                    || self.kv_accounting.transfer_bytes(handoff.context_tokens),
-                    "pd_kv_pull",
-                    "",
-                );
-                let request = handoff.request;
-                self.in_flight.push(InFlightPull {
-                    handoff,
-                    partition,
-                    pull_end,
-                });
-                let mut store = context.requests.borrow_mut();
-                context.stamp_stage(&mut store[request], now, PdStage::Transfer as u16);
+                None if backfill => i += 1,
+                None => break,
             }
         }
     }
@@ -409,7 +513,11 @@ impl RequestIngress for HandoffIngress {
             "request {} was handed off with no output left to decode",
             handoff.request.0
         );
-        self.waiting[usize::from(partition)].push_back(handoff);
+        if self.queue.per_worker() {
+            self.shared.push_back(handoff);
+        } else {
+            self.waiting[usize::from(partition)].push_back(handoff);
+        }
     }
 
     fn waiting_handoffs(&self, partition: usize) -> u32 {
@@ -420,10 +528,15 @@ impl RequestIngress for HandoffIngress {
         self.waiting
             .iter()
             .map(|waiting| waiting.len() as u32)
-            .sum()
+            .sum::<u32>()
+            + self.shared.len() as u32
     }
 
     fn cancel_handoff(&mut self, request: RequestId) -> bool {
+        if let Some(position) = self.shared.iter().position(|h| h.request == request) {
+            self.shared.remove(position);
+            return true;
+        }
         for waiting in &mut self.waiting {
             if let Some(position) = waiting
                 .iter()

@@ -350,9 +350,12 @@ fn build_pipeline_prefill(
     )?;
     decode_wc.pd_writeback = writeback;
     if let IterWorkerSel::Speculative {
-        pd_decode_rank_cap, ..
+        pd_decode_rank_cap,
+        pd_handoff_queue,
+        ..
     } = &dg.worker
     {
+        decode_wc.pd_handoff_queue = pd_handoff_queue.unwrap_or_default();
         ensure!(
             pd_decode_rank_cap.is_none_or(|cap| cap > 0),
             "pd: pd_decode_rank_cap must be positive"

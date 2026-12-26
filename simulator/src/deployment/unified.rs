@@ -934,10 +934,16 @@ pub(super) fn colocated_worker_config(
         kv_admission,
     ) = match worker {
         IterWorkerSel::Speculative {
-            pd_decode_rank_cap: Some(_),
+            pd_decode_rank_cap,
+            pd_handoff_queue,
             ..
-        } if owner != "pd decode" => {
-            bail!("{owner}: pd_decode_rank_cap applies to a pd deployment's decode pool")
+        } if owner != "pd decode"
+            && (pd_decode_rank_cap.is_some() || pd_handoff_queue.is_some()) =>
+        {
+            bail!(
+                "{owner}: pd_decode_rank_cap and pd_handoff_queue apply to a pd deployment's \
+                 decode pool"
+            )
         }
         IterWorkerSel::Barebone {
             attn_gpu_memory_gb,
@@ -1837,6 +1843,7 @@ pools:
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
             pd_decode_rank_cap: None,
+            pd_handoff_queue: None,
         }
     }
 

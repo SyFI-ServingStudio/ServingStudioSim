@@ -65,7 +65,8 @@ pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
         })
         .collect();
     let ingress = HandoffIngress::new(cluster, receive_group_ids, parts.kv_accounting)
-        .with_rank_cap(config.pd_decode_rank_cap);
+        .with_rank_cap(config.pd_decode_rank_cap)
+        .with_handoff_queue(config.pd_handoff_queue);
     let admission = parts.admission.with_ingress(match config.pd_writeback {
         true => ingress.with_writeback(),
         false => ingress,
@@ -82,6 +83,7 @@ mod tests {
     use crate::arch::glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Model;
     use crate::common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
     use crate::test_helpers::{prefilled_store, FakeSpeculativeModel};
+    use crate::worker::admission::HandoffQueue;
     use crate::worker::config::DpPlacement;
     use crate::worker::gpu_cluster::{CostSource, GpuCluster};
     use crate::worker::iter_worker::IterWorker;
@@ -266,6 +268,64 @@ mod tests {
         assert!(pulled_at(&log, 3) < completed_at(&log, 0));
         assert!(pulled_at(&log, 2) >= completed_at(&log, 0));
         assert!(store.borrow()[RequestId(2)].lifecycle.completed);
+    }
+
+    /// [`a_head_that_does_not_fit_stalls_only_its_own_rank`]'s hand-offs
+    /// plus a small one (4) behind the stalled head on rank 0, queued as
+    /// `queue`; returns the event log.
+    fn queued_as(queue: HandoffQueue) -> Vec<(Time, PdDecodeEvent)> {
+        let cluster = slow_cluster();
+        let store = handed_off(&[
+            (0, 600, 40),
+            (1, 10, 9),
+            (2, 600, 40),
+            (3, 10, 9),
+            (4, 10, 9),
+        ]);
+        let mut worker = build(
+            Rc::clone(&store),
+            WorkerConfig {
+                pd_handoff_queue: queue,
+                ..config(DpPlacement::RoundRobin, 1_000)
+            },
+            &cluster,
+        );
+        for (req, tokens) in [(0, 600), (1, 10), (2, 600), (3, 10), (4, 10)] {
+            let sender = send_group(&cluster);
+            worker.enqueue(handoff(req, sender, tokens));
+        }
+        let mut log = Vec::new();
+        run(&mut worker, 0.0, 300.0, &mut log);
+        for req in 0..5 {
+            assert!(
+                store.borrow()[RequestId(req)].lifecycle.completed,
+                "{queue:?} {req}"
+            );
+        }
+        log
+    }
+
+    #[test]
+    fn a_backfilling_rank_starts_what_fits_behind_a_stalled_head() {
+        // Rank 0's FIFO holds 4 behind 2, which waits for 0 to finish; with
+        // backfill 4 pulls at once.
+        let fifo = queued_as(HandoffQueue::RankFifo);
+        assert!(pulled_at(&fifo, 4) >= completed_at(&fifo, 0));
+        let backfill = queued_as(HandoffQueue::RankBackfill);
+        assert!(pulled_at(&backfill, 4) < completed_at(&backfill, 0));
+        assert!(pulled_at(&backfill, 2) >= completed_at(&backfill, 0));
+    }
+
+    #[test]
+    fn a_worker_queue_starts_a_hand_off_on_whichever_rank_fits_it() {
+        // Round robin bound 2 to rank 0, behind 0; one queue for the worker
+        // sends it to rank 1, which has room, at once. Node FIFO then holds
+        // later hand-offs behind any head that fits nowhere; node backfill
+        // does not.
+        for queue in [HandoffQueue::NodeFifo, HandoffQueue::NodeBackfill] {
+            let log = queued_as(queue);
+            assert!(pulled_at(&log, 2) < completed_at(&log, 0), "{queue:?}");
+        }
     }
 
     #[test]
