@@ -75,10 +75,18 @@ pub const OFFICIAL_INDEX_PAGE_TOKENS: u32 = 128;
 pub const OFFICIAL_INDEXER_BACKEND: &str = "msa2_official_q4kv4";
 /// This repo's persistent selection on the official key.
 const PERSISTENT_BACKEND: &str = "persistent_tiles";
-/// Decode requests per launch of the official indexer's profiled grid, and of
-/// the persistent selection's.
-const OFFICIAL_DECODE_MAX_BATCH: u32 = 512;
+/// Decode requests per launch of the persistent selection's profiled grid.
 const PERSISTENT_DECODE_MAX_BATCH: u32 = 2048;
+
+/// Decode requests per launch of the official indexer's profiled grid: nine
+/// verify rows per request are profiled to 512 only.
+fn official_decode_max_batch(next_n: u32) -> u32 {
+    if next_n <= 8 {
+        2048
+    } else {
+        512
+    }
+}
 
 /// One layer's indexer geometry and backends. All dims are per rank: the
 /// caller replicates the indexer (TP attention) or gives it the rank's own
@@ -251,7 +259,10 @@ impl CompressedBlockIndexerOp {
                 dtype: DType::Nvfp4E2m1,
                 max_context_len: cfg.max_model_len,
             },
-            decode_fused: decode(OFFICIAL_INDEXER_BACKEND, OFFICIAL_DECODE_MAX_BATCH),
+            decode_fused: decode(
+                OFFICIAL_INDEXER_BACKEND,
+                official_decode_max_batch(cfg.decode_next_n),
+            ),
             decode_stream: decode(PERSISTENT_BACKEND, PERSISTENT_DECODE_MAX_BATCH),
         }
     }
@@ -605,6 +616,8 @@ mod tests {
         assert_eq!(r.decode_fused.backends, vec![OFFICIAL_INDEXER_BACKEND]);
         assert_eq!(r.decode_stream.backends, vec![PERSISTENT_BACKEND]);
         assert_eq!((r.decode_fused.page_size, r.decode_fused.next_n), (32, 8));
+        assert_eq!(r.decode_fused.max_batch_size, 2048);
+        assert_eq!(official_decode_max_batch(9), 512);
         // 262144-key rows: the chunk caps at 8192 rows.
         assert_eq!(r.chunk_rows, 8192);
         let k = r.key_write.expect("separate prologue keeps the key leaves");
