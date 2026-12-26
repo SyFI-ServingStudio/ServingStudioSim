@@ -149,6 +149,22 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
         OffGrid::Launches(pieces)
     }
 
+    /// MiniMax's official MSA v2 wrapper is built for 128 heads, QK256/rope64/V192,
+    /// 16-token blocks and at most 128 selected blocks
+    /// (`profiling/runners/attention/sparse_shared_kv_mqa_attention.py`); any other
+    /// configuration leaves it without coverage, so best-of takes the others.
+    fn backend_runs(c: &Self::Config, backend: &'static str, _spec: &ArgsPayload) -> bool {
+        backend != MSA2_OFFICIAL
+            || ((
+                c.num_q_heads.get(),
+                c.qk_dim.get(),
+                c.rope_dim.get(),
+                c.v_dim.get(),
+                c.block_size,
+            ) == (128, 256, 64, 192, 16)
+                && c.top_k_blocks <= 128)
+    }
+
     fn enumerate(c: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
         grid.expand_2d(|r, k| {
             let r = r as u32;
@@ -227,6 +243,18 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn official_msa2_runs_only_its_geometry() {
+        let spec = ArgsPayload::new();
+        let mut c = cfg(9);
+        assert!(!SparseSharedKvMqaAttentionSpec::backend_runs(&c, MSA2_OFFICIAL, &spec));
+        assert!(SparseSharedKvMqaAttentionSpec::backend_runs(&c, "triton", &spec));
+        c.num_q_heads = 128.into();
+        assert!(SparseSharedKvMqaAttentionSpec::backend_runs(&c, MSA2_OFFICIAL, &spec));
+        c.top_k_blocks = 256;
+        assert!(!SparseSharedKvMqaAttentionSpec::backend_runs(&c, MSA2_OFFICIAL, &spec));
+    }
+
     #[test]
     fn official_msa2_prefill_grid_brackets_its_family_switch() {
         let rows = |c: &SparseSharedKvMqaAttentionKernelConfig| {

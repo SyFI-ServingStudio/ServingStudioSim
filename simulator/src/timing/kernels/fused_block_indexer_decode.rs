@@ -120,6 +120,15 @@ impl KernelSpec for FusedBlockIndexerDecodeSpec {
         )
     }
 
+    /// The official indexer takes each verify row at its own causal position, so
+    /// it cannot run a context shorter than the rows (the grid's context-1 cell).
+    fn backend_runs(c: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
+        backend != MSA2_OFFICIAL
+            || spec.fields()["context_len"]
+                .as_u64()
+                .is_some_and(|context| context >= u64::from(c.next_n))
+    }
+
     fn enumerate(c: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
         grid.expand_2d(|batch_size, context_len| {
             ArgsPayload::new()
@@ -206,5 +215,24 @@ mod tests {
                 "top_k"
             ]
         );
+    }
+
+    #[test]
+    fn official_msa2_skips_contexts_shorter_than_the_rows() {
+        let c = cfg();
+        let cells = FusedBlockIndexerDecodeSpec::enumerate(
+            &c,
+            &FusedBlockIndexerDecodeSpec::sweep_grid(&c),
+            MSA2_OFFICIAL,
+        );
+        let runs = |backend| {
+            cells
+                .iter()
+                .filter(|s| FusedBlockIndexerDecodeSpec::backend_runs(&c, backend, s))
+                .count()
+        };
+        // Batch {1, 2, 4} x context {1, 2048, 2049, 4096, ..., 32768}: only context 1 is skipped.
+        assert_eq!(runs("persistent_tiles"), cells.len());
+        assert_eq!(runs(MSA2_OFFICIAL), cells.len() - 3);
     }
 }
