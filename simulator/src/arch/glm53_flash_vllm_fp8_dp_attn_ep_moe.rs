@@ -58,8 +58,9 @@
 //!   cache, DSA layers, FFN and MoE stay rank-local); each KDA layer
 //!   all-gathers its group's inputs, runs the group's rows with `64 / b` heads
 //!   per rank, and reduce-scatters the output back to the owners
-//!   ([`GroupGatherScatter`], two launches on the fixed-pattern rows measured
-//!   at `b` GPUs). Each owner keeps its requests' whole KDA state.
+//!   ([`GroupGatherScatter`]: per leg the faster of the fixed-pattern MNNVL
+//!   rows and grouped NCCL one-root broadcasts / reduces, measured at `b`
+//!   GPUs). Each owner keeps its requests' whole KDA state.
 //! - `mhc_fused_saving_us`, `moe_combine_add_in_mhc_post`, `moe_input_copy`,
 //!   `router_gate_once`, `moe_shared_exposed`: see their field docs.
 //!

@@ -83,7 +83,9 @@ measurement behind that claim lives in the workspace-level (out-of-repo)
   `FixedExpertExchange` / `GroupGatherScatter`: the fixed-pattern MNNVL
   exchange's measured rows, as an EP dispatch + combine around the routed
   experts and as a row-parallel group's input all-gather + output
-  reduce-scatter.
+  reduce-scatter; each group leg also offers NCCL one-root
+  `nccl_broadcast` / `nccl_reduce` and is billed at the faster kernel (a
+  single owner's rows: NCCL from about 1k rows at 8 GPUs and 2-4k at 4).
   Other dense collectives are atomic `Op<K>` over the `all_reduce*` kernels.
 - **Stub:** `op/ssm` is still a one-line module header; the compound SSM ops are
   specified in `doc/detailed_design/L2.md`.
