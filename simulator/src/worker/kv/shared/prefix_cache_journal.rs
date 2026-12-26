@@ -63,6 +63,9 @@ impl PrefixCacheJournal {
             TierEventKind::Writeback => {
                 PrefixCacheEventKind::Retain(PrefixCacheRetentionReason::Writeback)
             }
+            TierEventKind::Migrated => {
+                PrefixCacheEventKind::Retain(PrefixCacheRetentionReason::Migrated)
+            }
             TierEventKind::Read => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierRead),
             TierEventKind::Hop => PrefixCacheEventKind::Activate(PrefixCacheActivation::TierHop),
         };

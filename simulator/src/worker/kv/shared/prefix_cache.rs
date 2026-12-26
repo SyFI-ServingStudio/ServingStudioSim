@@ -749,6 +749,28 @@ impl PrefixCache {
         }
     }
 
+    /// Take `session_id`'s whole entry out, uncharged, for a move to another
+    /// partition's cache ([`Self::restore`] there): its positions, end state
+    /// and earlier states. `None` when the cache holds none for it.
+    pub(crate) fn extract(
+        &mut self,
+        session_id: u32,
+    ) -> Option<(ResumePositions, StateTag, Vec<RoundState>)> {
+        let entry = self.remove(session_id)?;
+        Some((entry.positions, entry.end, entry.earlier))
+    }
+
+    /// A copy of `session_id`'s entry, left in place and untouched, for a
+    /// cross-stream prefix's source read on another partition
+    /// ([`Self::restore`] there).
+    pub(crate) fn snapshot(
+        &self,
+        session_id: u32,
+    ) -> Option<(ResumePositions, StateTag, Vec<RoundState>)> {
+        let entry = self.entries.get(&session_id)?;
+        Some((entry.positions, entry.end, entry.earlier.clone()))
+    }
+
     fn remove(&mut self, session_id: u32) -> Option<PrefixEntry> {
         let entry = self.entries.remove(&session_id)?;
         self.eviction_order

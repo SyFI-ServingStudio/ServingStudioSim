@@ -1056,7 +1056,14 @@ pub(super) fn colocated_worker_config(
         speculative_acceptance_seed: speculative_acceptance_seed(worker),
         dp_placement: match worker {
             IterWorkerSel::ChunkedPrefill { dp_placement, .. }
-            | IterWorkerSel::Speculative { dp_placement, .. } => *dp_placement,
+            | IterWorkerSel::Speculative { dp_placement, .. } => {
+                ensure!(
+                    *dp_placement != DpPlacement::LateBinding,
+                    "{owner}: dp_placement: late-binding is pipeline-only \
+                     (pipeline_chunked_prefill)"
+                );
+                *dp_placement
+            }
             _ => DpPlacement::RoundRobin,
         },
         cross_prefix_affinity_slack: match worker {

@@ -1,7 +1,8 @@
 //! `pp` deployment — pipeline parallelism. One `stage` pool; each replica is one
-//! pipeline whose workers are its stages, one GPU each. Stage 0 admits requests
-//! and owns the pipeline's KV; later stages pull activations over NVLink and
-//! compute their layers.
+//! pipeline whose workers are its stages, each on the stage model's
+//! `gpus_per_replica` GPUs. Stage 0 admits requests and owns the pipeline's KV,
+//! one partition per attention-DP rank of the stage (`num_attn_dp_groups`);
+//! later stages pull activations over NVLink and compute their layers.
 //!
 //! Wired pairs: `glm52_vllm_nvfp4_pp_dsa_moe`, the hybrid
 //! `glm53_flash_vllm_fp8_pp_kda_dsa_moe` and `deepseek_v41_vllm_pp`, each with
@@ -438,6 +439,8 @@ pub(super) fn worker_config(
         back_cap,
         extra_in_flight_microbatches,
         back_dispatch,
+        dp_placement,
+        dp_even_rank_split,
         ..
     } = worker
     else {
@@ -474,6 +477,8 @@ pub(super) fn worker_config(
         prefill_chunk_alignment: *prefill_chunk_alignment,
         external_decode: *external_decode,
         max_model_len,
+        dp_placement: *dp_placement,
+        dp_even_rank_split: *dp_even_rank_split,
         ..WorkerConfig::default()
     };
     worker.kv_accounting().apply("pp", &mut config)?;
@@ -481,7 +486,63 @@ pub(super) fn worker_config(
     prefix_tiers.apply("pp", &mut config)?;
     // Balanced retention prices its pull on this GPU's copy engine.
     config.balanced_retention = worker.balanced_retention("pp", gpu_name, bridge)?;
+    validate_late_binding("pp", &config)?;
     Ok(config)
+}
+
+/// Late binding's limits (`admission/late_binding.rs`): one shared queue
+/// ordered by start order or shortest-remaining (no rank key, no cost-class
+/// split), host-tier reads unstaged, and of the PD options only the hand-off
+/// itself (`pd_release`). The write-back and early hand-off land a context on
+/// the rank that held it, which late binding does not track, and keeping
+/// prefix copies duplicates what it moves. The even rank split needs late
+/// binding and takes its floor from the even pipeline split. The PD
+/// deployment calls this again once it set its fields.
+pub(crate) fn validate_late_binding(owner: &str, config: &WorkerConfig) -> anyhow::Result<()> {
+    use crate::worker::admission::{HitsFirst, PrefillSplit};
+    use crate::worker::config::DpPlacement;
+    let late = config.dp_placement == DpPlacement::LateBinding;
+    ensure!(
+        !config.dp_even_rank_split || late,
+        "{owner}: dp_even_rank_split needs dp_placement: late-binding"
+    );
+    ensure!(
+        !config.dp_even_rank_split
+            || matches!(config.microbatch_budget.split, PrefillSplit::Even { .. }),
+        "{owner}: dp_even_rank_split takes its floor from microbatch_split: even \
+         (min_microbatch_tokens)"
+    );
+    if !late {
+        return Ok(());
+    }
+    let rejects = [
+        (config.prefill_rank.is_some(), "a prefill rank"),
+        (
+            config
+                .force_schedule
+                .is_some_and(|schedule| schedule.hits_first != HitsFirst::Off),
+            "force_schedule_hits_first",
+        ),
+        (config.balanced_retention.is_some(), "balanced retention"),
+        (config.back_batching.is_some(), "back batching"),
+        (
+            config.prefix_tier_loading_area > 0.0,
+            "staged loading (prefix_tier_loading_area)",
+        ),
+        (
+            config.prefix_tier_keep_prefix_copies,
+            "prefix_tier_keep_prefix_copies",
+        ),
+        (config.pd_writeback, "the PD write-back (writeback_target)"),
+        (config.pd_early_handoff, "the PD early hand-off"),
+    ];
+    for (set, option) in rejects {
+        ensure!(
+            !set,
+            "{owner}: dp_placement: late-binding does not combine with {option}"
+        );
+    }
+    Ok(())
 }
 
 /// Stages of one pipeline share an NVLink domain, so activations move on the
@@ -580,5 +641,99 @@ mod tests {
         assert_eq!(per_token(&config(false, false)).unwrap(), 712);
         assert_eq!(per_token(&config(true, false)).unwrap(), 446);
         assert!(per_token(&config(true, true)).is_err());
+    }
+
+    #[test]
+    fn late_binding_rejects_the_options_it_does_not_compose_with() {
+        use crate::worker::admission::{ForceSchedule, HitsFirst, MicrobatchBudget, PrefillSplit};
+        use crate::worker::config::DpPlacement;
+        let even = MicrobatchBudget {
+            split: PrefillSplit::Even { min_tokens: 512 },
+            ..MicrobatchBudget::default()
+        };
+        let late = || WorkerConfig {
+            dp_placement: DpPlacement::LateBinding,
+            microbatch_budget: even,
+            ..WorkerConfig::default()
+        };
+        let check = |config: WorkerConfig| validate_late_binding("pp", &config);
+        assert!(check(late()).is_ok());
+        assert!(check(WorkerConfig {
+            dp_even_rank_split: true,
+            ..late()
+        })
+        .is_ok());
+        // The PD hand-off itself composes (`pd_release`).
+        assert!(check(WorkerConfig {
+            pd_handoff: Some(crate::worker::config::PdRelease::default()),
+            ..late()
+        })
+        .is_ok());
+        // The even rank split needs late binding and the even split.
+        assert!(check(WorkerConfig {
+            dp_even_rank_split: true,
+            microbatch_budget: even,
+            ..WorkerConfig::default()
+        })
+        .is_err());
+        assert!(check(WorkerConfig {
+            dp_even_rank_split: true,
+            microbatch_budget: MicrobatchBudget::default(),
+            ..late()
+        })
+        .is_err());
+        let force = |hits_first| {
+            Some(ForceSchedule {
+                after: crate::common::Time::from_ms(10.0),
+                hits_first,
+            })
+        };
+        assert!(check(WorkerConfig {
+            force_schedule: force(HitsFirst::Off),
+            ..late()
+        })
+        .is_ok());
+        let rejected = [
+            WorkerConfig {
+                force_schedule: force(HitsFirst::Always),
+                ..late()
+            },
+            WorkerConfig {
+                prefix_tier_loading_area: 0.25,
+                ..late()
+            },
+            WorkerConfig {
+                prefix_tier_keep_prefix_copies: true,
+                ..late()
+            },
+            WorkerConfig {
+                pd_writeback: true,
+                ..late()
+            },
+            WorkerConfig {
+                pd_early_handoff: true,
+                ..late()
+            },
+            WorkerConfig {
+                back_batching: crate::worker::config::back_batching_spec(
+                    crate::worker::config::BackFlushKind::EveryStep,
+                    0,
+                    Default::default(),
+                    Default::default(),
+                ),
+                ..late()
+            },
+        ];
+        for config in rejected {
+            let error = check(config).unwrap_err().to_string();
+            assert!(error.contains("late-binding does not combine"), "{error}");
+        }
+        // Off, none of these matter here.
+        assert!(check(WorkerConfig {
+            pd_writeback: true,
+            prefix_tier_loading_area: 0.25,
+            ..WorkerConfig::default()
+        })
+        .is_ok());
     }
 }

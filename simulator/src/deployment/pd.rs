@@ -378,6 +378,8 @@ fn build_pipeline_prefill(
         );
         decode_wc.pd_decode_rank_cap = *pd_decode_rank_cap;
     }
+    // Late binding hands off per rank, but takes no write-back or early hand-off.
+    super::pp::validate_late_binding("pd", &prefill_wc)?;
     let decode_draft_tokens = super::unified::arch_draft_tokens(&dg.arch).ok_or_else(|| {
         anyhow::anyhow!(
             "pd: a pipeline prefill pool hands off to a speculative decode arch; decode arch \

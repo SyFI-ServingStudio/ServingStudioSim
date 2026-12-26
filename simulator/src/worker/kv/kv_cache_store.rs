@@ -33,6 +33,7 @@ use crate::log::{
     KvSampler, KvSubmit, PrefixCacheActivation, PrefixCacheEvent, PrefixCacheEventKind,
     PrefixCacheEvictionReason, PrefixCacheLogger, PrefixCacheRetentionReason, HBM_TIER,
 };
+use crate::worker::kv::shared::kv_accounting::ResumePositions;
 use crate::worker::kv::shared::kv_accounting::SharedKvAccounting;
 use crate::worker::kv::shared::prefix_cache::{
     PrefixCache, PrefixCacheBudget, PrefixCacheInsertResult, PrefixCacheMutation,
@@ -41,17 +42,17 @@ use crate::worker::kv::shared::prefix_cache::{
 use crate::worker::kv::shared::prefix_cache_journal::PrefixCacheJournal;
 use crate::worker::kv::shared::request_ledger::RequestLedger;
 use crate::worker::kv::shared::resident_partition::ResidentPartitionState;
-use crate::worker::kv::shared::state_retention::Carried;
+use crate::worker::kv::shared::state_retention::{Carried, RoundState, StateTag};
 use crate::worker::kv::shared::tier_chain::{
-    LeavingContext, LoadingQueue, RoundContext, TierBytes, TierChain, TierHit, TierSpec,
-    TierStateOptions,
+    LeavingContext, LoadingQueue, RoundContext, StageTierSpace, TierBytes, TierChain, TierHit,
+    TierSpec, TierStateOptions,
 };
 use crate::worker::kv::shared::tier_reads::{
     ReadPhase, ReadRecord, SharedTiersReports, TierReads, TiersReport,
 };
 use crate::worker::kv::{
     ChunkedPrefillKv, HandBack, HandoffKv, IterWorkerKv, KvStore, PrefixKv, ResolvedPrefillContext,
-    SlotPipelineKv, TierReadPlan, TieredPrefixKv,
+    SessionMigrationKv, SlotPipelineKv, TierReadPlan, TieredPrefixKv,
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
@@ -87,6 +88,9 @@ pub struct KvCacheStore {
     /// Host DRAM/SSD tiers behind each partition's prefix cache; empty
     /// without tiers.
     tier_chains: Vec<TierChain>,
+    /// Late binding: the partitions' tiers as one stage-wide space
+    /// ([`Self::share_tier_space`]); `None`: each partition's its own.
+    stage_tiers: Option<StageTierSpace>,
     /// Reads from those tiers; `None` without tiers.
     tier_reads: Option<TierReads>,
     /// A PD prefill's inbound decode write-backs (`kv_cache_store/writeback.rs`).
@@ -164,13 +168,15 @@ impl KvStore for KvCacheStore {
     }
 }
 
-
 impl KvCacheStore {
     /// The partition holding the most retained tokens of `session_input`'s
     /// prefix, and that count (ties go to the lower partition). Standalone and
     /// pinned-prefix inputs create no affinity. Shared by in-worker partition
     /// placement and the pool-level replica placement.
-    pub(crate) fn retained_prefix(&self, session_input: SessionInput) -> Option<(PartitionId, u32)> {
+    pub(crate) fn retained_prefix(
+        &self,
+        session_input: SessionInput,
+    ) -> Option<(PartitionId, u32)> {
         let (session_id, declared_prefix_tokens) = match session_input {
             // A pinned prefix is resident on every partition, so it creates no
             // placement affinity.
@@ -711,6 +717,103 @@ impl TieredPrefixKv for KvCacheStore {
     }
 }
 
+impl SessionMigrationKv for KvCacheStore {
+    fn session_home(&self, session_input: SessionInput) -> Option<PartitionId> {
+        let SessionInput::Session {
+            session_id,
+            declared_prefix_tokens,
+            prefix_source,
+            ..
+        } = session_input
+        else {
+            return None;
+        };
+        let source = prefix_source.map(|source| source.session_id);
+        let mut best: Option<(PartitionId, u64)> = None;
+        for partition in 0..self.prefix_caches.len() as PartitionId {
+            let hbm = u64::from(cache_hit(
+                &self.prefix_caches[usize::from(partition)],
+                session_id,
+                session_input.own_prefix_tokens(),
+                declared_prefix_tokens,
+                source,
+            ));
+            let tier = self
+                .session_tier_lookup(partition, session_input)
+                .map_or(0, |(hit, _, _)| hit.tokens);
+            let held = hbm.max(tier);
+            if held > best.map_or(0, |(_, tokens)| tokens) {
+                best = Some((partition, held));
+            }
+        }
+        best.map(|(partition, _)| partition)
+    }
+
+    fn plan_tier_read_on(
+        &self,
+        target: PartitionId,
+        request: RequestId,
+        fresh_prompt_tokens: u32,
+        remaining_output_tokens: u32,
+        session_input: SessionInput,
+        now: Time,
+    ) -> Option<TierReadPlan<KvFootprint>> {
+        let home = self.session_home(session_input)?;
+        let mut plan = self.plan_tier_read(
+            home,
+            request,
+            fresh_prompt_tokens,
+            remaining_output_tokens,
+            session_input,
+            now,
+        )?;
+        // The session's context moves along with it at no cost, so only the
+        // channel the read waits on changes.
+        plan.queue_wait = self.tier_chains[usize::from(target)].queue_wait(plan.tier, now);
+        Some(plan)
+    }
+
+    fn migrate_session(
+        &mut self,
+        request: RequestId,
+        session_input: SessionInput,
+        to: PartitionId,
+        now: Time,
+    ) {
+        let SessionInput::Session {
+            session_id,
+            prefix_source,
+            ..
+        } = session_input
+        else {
+            return;
+        };
+        // A cross-stream prefix's source stays where it is (other sessions
+        // read it in place too): copy the longest one the other partitions
+        // hold to `to`, when `to` holds less.
+        if let Some(source) = prefix_source.map(|source| source.session_id) {
+            self.copy_source_session(request, source, to, now);
+        }
+        for from in 0..self.prefix_caches.len() as PartitionId {
+            if from == to {
+                continue;
+            }
+            if let Some((positions, end, earlier)) =
+                self.prefix_caches[usize::from(from)].extract(session_id)
+            {
+                self.restore_moved(request, to, session_id, positions, end, earlier, now);
+            }
+            if let Some(chain) = self.tier_chains.get_mut(usize::from(from)) {
+                let moved = chain.extract_session(session_id);
+                if !moved.is_empty() {
+                    self.tier_chains[usize::from(to)].implant_session(moved);
+                    self.log_tier_events(to, request, now);
+                }
+            }
+        }
+    }
+}
+
 impl PrefixKv for KvCacheStore {
     fn retained_prefix_partition(&self, session_input: SessionInput) -> Option<PartitionId> {
         self.retained_prefix(session_input)
@@ -955,6 +1058,7 @@ impl KvCacheStore {
                 .map(|_| PrefixCache::new(accounting.clone(), prefix_cache))
                 .collect(),
             tier_chains: Vec::new(),
+            stage_tiers: None,
             tier_reads: None,
             writebacks: InboundWritebacks::default(),
             tier_warm_start: false,
@@ -1756,14 +1860,94 @@ impl KvCacheStore {
     /// Journal the entry changes `partition`'s tiers made on behalf of
     /// `request`.
     fn log_tier_events(&mut self, partition: PartitionId, request: RequestId, now: Time) {
-        let Some(chain) = self.tier_chains.get_mut(partition as usize) else {
+        if self.tier_chains.is_empty() {
             return;
-        };
-        for event in chain.take_events() {
-            let tier = chain.tier_name(event.tier);
-            self.journal
-                .record_tier_event(request, partition, now, tier, event);
         }
+        // Shared tier space: what this partition's last tier let go of moves
+        // to a sibling with room before anything is logged.
+        let took = self.stage_tiers.as_ref().map_or_else(Vec::new, |space| {
+            space.spill(&mut self.tier_chains, usize::from(partition))
+        });
+        for rank in
+            std::iter::once(partition).chain(took.into_iter().map(|rank| rank as PartitionId))
+        {
+            let chain = &mut self.tier_chains[usize::from(rank)];
+            for event in chain.take_events() {
+                let tier = chain.tier_name(event.tier);
+                self.journal
+                    .record_tier_event(request, rank, now, tier, event);
+            }
+        }
+    }
+
+    /// Late binding: the partitions (a pipeline stage's attention-DP ranks)
+    /// share their host tiers' space ([`StageTierSpace`]). Call before
+    /// anything is stored.
+    pub(crate) fn share_tier_space(&mut self) {
+        if self.tier_chains.is_empty() {
+            return;
+        }
+        self.stage_tiers = Some(StageTierSpace::share(&mut self.tier_chains));
+    }
+
+    /// Copy cross-stream source `source`'s context to partition `to` for a
+    /// request bound there late: the longest HBM entry another partition
+    /// holds, when `to` holds less, and every tier copy `to`'s chain lacks.
+    /// The source partitions keep theirs.
+    fn copy_source_session(&mut self, request: RequestId, source: u32, to: PartitionId, now: Time) {
+        let held = self.prefix_caches[usize::from(to)].entry_tokens(source);
+        let best = (0..self.prefix_caches.len())
+            .filter(|&from| from != usize::from(to))
+            .filter_map(|from| self.prefix_caches[from].snapshot(source))
+            .max_by_key(|(positions, _, _)| positions.end());
+        if let Some((positions, end, earlier)) =
+            best.filter(|(positions, _, _)| positions.end() > held)
+        {
+            self.restore_moved(request, to, source, positions, end, earlier, now);
+        }
+        for from in 0..self.tier_chains.len() {
+            if from == usize::from(to) {
+                continue;
+            }
+            let copied = self.tier_chains[from].copy_session(source);
+            if !copied.is_empty() {
+                self.tier_chains[usize::from(to)].implant_session(copied);
+                self.log_tier_events(to, request, now);
+            }
+        }
+    }
+
+    /// Put a session's HBM context moved from another partition into `to`'s
+    /// prefix cache, journaled as a migration.
+    #[allow(clippy::too_many_arguments)]
+    fn restore_moved(
+        &mut self,
+        request: RequestId,
+        to: PartitionId,
+        session_id: u32,
+        positions: ResumePositions,
+        end: StateTag,
+        earlier: Vec<RoundState>,
+        now: Time,
+    ) {
+        let tokens = positions.end();
+        let physical_limit = self.prefix_cache_physical_limit(to);
+        let insert_result = self.prefix_caches[usize::from(to)].restore(
+            session_id,
+            positions,
+            end,
+            earlier,
+            physical_limit,
+        );
+        self.record_retention(
+            request,
+            to,
+            session_id,
+            tokens,
+            insert_result,
+            now,
+            PrefixCacheRetentionReason::Migrated,
+        );
     }
 
     /// Journal one mutation receipt; returns the entry it evicted, if any.
@@ -1962,6 +2146,56 @@ mod tests {
         kv_store.tier_chains[0]
             .lookup(session_id, declared)
             .map(|hit| (hit.tier, hit.tokens))
+    }
+
+    #[test]
+    fn a_session_migrates_with_its_hbm_and_tier_context() {
+        // Two partitions sharing their DRAM's space. Session 7's 300 tokens
+        // finish on partition 0: HBM retains them, DRAM is written through.
+        let specs = [TierSpec {
+            name: "dram",
+            capacity_gb: 1.0,
+            read_gb_per_s: 1.0,
+            writes: TierWrites::EveryContext,
+        }];
+        let mut kv_store = KvCacheStore::new(
+            2,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &specs,
+            TierBytes {
+                per_token: 1000,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        );
+        kv_store.share_tier_space();
+        admit(&mut kv_store, 1, session(7, 0), 300);
+        kv_store.release_retaining_prefix(RequestId(1), 0, Time::ZERO);
+        let round_1 = session(7, 300);
+        assert_eq!(kv_store.session_home(round_1), Some(0));
+        assert_eq!(kv_store.session_home(session(8, 300)), None);
+        kv_store.migrate_session(RequestId(2), round_1, 1, Time::ZERO);
+        assert_eq!(kv_store.retained_prefix_partition(round_1), Some(1));
+        assert_eq!(kv_store.session_home(round_1), Some(1));
+        assert_eq!(
+            kv_store.tier_chains[0].lookup(7, 300).map(|hit| hit.tokens),
+            None
+        );
+        assert_eq!(
+            kv_store.tier_chains[1].lookup(7, 300).map(|hit| hit.tokens),
+            Some(300)
+        );
+        // A read planned for another partition waits on that one's channel.
+        kv_store.prefix_caches[1].extract(7);
+        let plan = kv_store
+            .plan_tier_read_on(0, RequestId(2), 4, 1, round_1, Time::ZERO)
+            .expect("DRAM holds more than HBM");
+        assert_eq!(plan.hit_tokens, 300);
     }
 
     #[test]
@@ -3311,7 +3545,13 @@ mod tests {
     /// later (and keeps per advance call rather than per token) fails here too.
     fn observe(
         kv_store: &KvCacheStore,
-    ) -> (Vec<u64>, f64, Vec<(RequestId, u64, Option<u64>)>, bool, String) {
+    ) -> (
+        Vec<u64>,
+        f64,
+        Vec<(RequestId, u64, Option<u64>)>,
+        bool,
+        String,
+    ) {
         let partition = &kv_store.partitions[0];
         let members = kv_store
             .decode_members(0)

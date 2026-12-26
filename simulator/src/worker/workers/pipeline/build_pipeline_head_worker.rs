@@ -7,7 +7,10 @@ use crate::arch::contract::IterwiseUnifiedModel;
 use crate::arch::kv_layout::{KvCacheLayout, PipelineKvShares};
 use crate::common::{PoolId, SharedRequests, WorkerId};
 use crate::log::PrefixCacheLogger;
-use crate::worker::admission::{ChunkEndAlignment, PendingOrder, PipelinedChunkedPrefillAdmission};
+use crate::worker::admission::{
+    ChunkEndAlignment, LoadBalance, PendingOrder, PipelinedChunkedPrefillAdmission,
+};
+use crate::worker::config::DpPlacement;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
@@ -21,7 +24,13 @@ use crate::worker::workers::iter_build_essentials::{
 use super::pipeline_head_worker::{PipelineHeadWorker, PipelineLayout};
 use super::PipelineHead;
 
-/// `stage_model` is stage 0's layers. KV capacity comes from
+/// `stage_model` is stage 0's layers. A stage runs on the model's
+/// `gpus_per_replica` GPUs in `num_attn_dp_groups` attention-DP ranks; the head
+/// keeps one KV partition (queue, budget) per rank, each spread over the rank's
+/// `num_attn_shards` GPUs, and places requests by `dp_placement`, sessions
+/// sticky to their rank under host tiers or an external decode; under late
+/// binding (`dp_placement: late-binding`) one shared queue serves every rank
+/// and the ranks share their host tiers' space. KV capacity comes from
 /// `kv_cache_layout`, not the stage model: every stage holds the same
 /// requests, so the stage with the most KV per token bounds the pipeline. With
 /// prefix caching on and a resumable recurrent state in the layout (vLLM's
@@ -57,13 +66,11 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     let max_batch_tokens = config
         .max_batch_tokens
         .expect("pipeline head requires max_batch_tokens");
-    assert_eq!(
-        stage_model.gpus_per_replica(),
-        1,
-        "a pipeline stage runs on one GPU"
-    );
+    let gpus = stage_model.gpus_per_replica();
+    let partitions = usize::from(stage_model.num_attn_dp_groups().max(1));
+    let attn_shards = stage_model.num_attn_shards();
     let prefix_cache_logger = PrefixCacheLogger::open_opt(cost_log_dir.as_deref(), pool_tag, id);
-    let kv_accounting = resolve_kv_accounting(kv_cache_layout, 1, &config);
+    let kv_accounting = resolve_kv_accounting(kv_cache_layout, attn_shards, &config);
     let chunk_end_quantum = prefill_chunk_end_quantum(&kv_accounting, &config);
     tracing::info!(
         worker = id.0,
@@ -83,15 +90,15 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         pool,
         gpu_name,
         &cluster,
-        1,
+        gpus,
         stage_model.cost_log_manifest(),
         &kv_accounting,
-        1,
+        partitions,
     );
     let send_gid =
         cluster
             .borrow_mut()
-            .register_comm_group(essentials.allocation_base, 1, pool_tag, id.0);
+            .register_comm_group(essentials.allocation_base, gpus, pool_tag, id.0);
     let balanced = config.balanced_retention.clone().map(|spec| {
         let balanced =
             BalancedRetention::resolve(kv_cache_layout, kv_shares, kv_accounting.options(), spec)
@@ -101,8 +108,8 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     });
     let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
-        1,
-        1,
+        partitions,
+        attn_shards,
         &config,
         essentials.sampler,
         prefix_cache_logger,
@@ -110,17 +117,34 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
             .as_ref()
             .map_or(RetainedScale::ONE, |balanced| balanced.scale()),
     );
-    let kv_store = with_host_tiers(
+    let mut kv_store = with_host_tiers(
         kv_store,
-        layout.tier_bytes,
+        layout.tier_bytes.per_gpu(attn_shards),
         &config,
         essentials.tiers_reports,
     );
+    // Late binding chooses no rank at arrival: the per-rank queues stay empty
+    // and one shared queue in the pending order serves every rank. A context
+    // then belongs to the stage, so its ranks share their host tiers' space.
+    let late_binding = partitions > 1 && config.dp_placement == DpPlacement::LateBinding;
+    if late_binding {
+        kv_store.share_tier_space();
+    }
+    let balance = match late_binding {
+        true => LoadBalance::Single,
+        false => LoadBalance::for_dp(partitions, config.dp_placement),
+    };
     let admission = PipelinedChunkedPrefillAdmission::new(
-        PendingOrder::new(config.pending_order),
-        (),
+        (0..partitions)
+            .map(|_| (PendingOrder::new(config.pending_order), ()))
+            .collect(),
         max_batch_tokens,
+        balance,
     );
+    let admission = match late_binding {
+        true => admission.with_late_binding(PendingOrder::new(config.pending_order), ()),
+        false => admission,
+    };
     let mut admission = match chunk_end_quantum {
         Some(quantum) => admission.with_chunk_end_alignment(ChunkEndAlignment::on_blocks(quantum)),
         None => admission,
@@ -142,6 +166,12 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     }
     if config.external_decode {
         admission = admission.with_external_decode();
+    }
+    if late_binding && config.dp_even_rank_split {
+        admission = admission.with_even_rank_split();
+    }
+    if config.sticky_sessions() && !late_binding {
+        admission = admission.with_sticky_sessions();
     }
     if let Some(release) = config.pd_handoff {
         assert!(
