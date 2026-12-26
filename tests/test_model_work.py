@@ -5158,3 +5158,75 @@ def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
     assert semantics["unified.mtp.step_0.head.lm_head"] == ["mtp_first.lm_head"]
     assert semantics["unified.head.lm_head"] == ["lm_head"]
     assert semantics["unified.sample.rejection_resample"] == []
+
+
+@pytest.mark.parametrize(("prefix", "q", "verify"), [(0, 17, False), (131072, 8, True)])
+def test_minimax_m4_target_and_dense_dspark(prefix, q, verify):
+    """Enumerate visible pages/finished pools directly, independent of prefix sums."""
+    from model.work.speculative import aggregate_workload
+
+    model = load_model(CONFIG.with_name("minimax_m4.json"))
+    h, v, layers = 7168, 200064, 68
+    positions = range(prefix + 1, prefix + q + 1)
+    sampled = q if verify else 1
+    target = Workload.causal_lm(prefill=[(q, prefix)], sampled=sampled)
+    if verify:
+        geometry = dict(draft_tokens=7, max_model_len=1048576, prefill=[], decode=[[prefix + q, q]])
+        staged = aggregate_workload(
+            dict(
+                speculative_geometry={json.dumps(geometry): 1},
+                matmul_tokens=q,
+                prefill_tokens=0,
+                decode_passes=1,
+                prefill_requests=0,
+                prefill_pairs=0,
+                prefill_cached=0,
+            ),
+            proposer="dspark",
+        )
+        target = replace(staged, stages={})
+
+    label = model.label(target)
+    proj = layers * h * (128 * 256 + 256 + 17 * 128 + 128 * 192)
+    dense = 4 * 3 * h * 20480
+    one_expert = 64 * 3 * h * 5120
+    router = 64 * h * 384
+    norms = layers * (2 * h + 2 * 256 + 2 * 128) + h
+    pool_weights, bias = layers * 128, 64 * 384
+    active = proj + dense + 5 * one_expert + router + norms + pool_weights + bias
+    assert label.params["activated"] == dict(layers=active, with_embed_head=active + 2 * h * v)
+    assert label.params["total"] == active + 380 * one_expert + 2 * h * v
+    selected = sum(min((c - 1) // 16, 127) * 16 + (c - 1) % 16 + 1 for c in positions)
+    scores = sum(c // 4 for c in positions)
+    assert label.flops == {
+        "attn_proj": 2 * q * proj,
+        "attn_internal": layers
+        * (2 * 128 * (256 + 192) * selected + 2 * 16 * 128 * scores + 4 * 128 * q),
+        "ffn": 2 * q * (dense + 5 * one_expert),
+        "router": 2 * q * router,
+        "lm_head": 2 * sampled * h * v,
+    }
+    assert label.bytes == {
+        "weights": proj
+        + dense
+        + one_expert
+        + 2 * (router + norms + pool_weights + h * v + q * h)
+        + 4 * bias,
+        "kv": layers
+        * (256 * (min(prefix // 16, 127) * 16 + prefix % 16 + q) + 72 * ((prefix + q) // 4)),
+    }
+    if verify:
+        block = model.label(staged)
+        delta = {k: block.flops[k] - label.flops[k] for k in label.flops}
+        cached = prefix + q
+        # Released DSpark: 7-row block, 128 q heads x 256, one KV head, window 2048.
+        draft_pairs = sum(min(cached + 7, 2048 + i) for i in range(7))
+        assert delta == {
+            "attn_proj": 2 * q * (5 * h * h + 5 * h * 2 * 1 * 256)
+            + 2 * 7 * 5 * h * (128 * 256 + (128 + 2 * 1) * 256),
+            "attn_internal": 5 * 4 * 128 * 256 * draft_pairs,
+            "ffn": 2 * 7 * 5 * 3 * h * 20480,
+            "router": 0,
+            "lm_head": 2 * 7 * v * (h + 256),
+        }
+        assert block.bytes["kv"] - label.bytes["kv"] == 5 * 2 * 1 * 256 * 2 * (q + 2047)
