@@ -141,7 +141,9 @@ starts with the shared tokens. Under attention DP a first round goes where the
 source's context is retained (HBM), else (sticky sessions) to the source
 session's last rank; `cross_prefix_affinity_slack_tokens` (chunked_prefill)
 makes that soft. A PP replica pool sends it to the source session's replica.
-req-frontend does not declare them: keep such traces to the simulator.
+`trace/agentx/agentx_to_sessions.py` writes the columns for AgentX stream heads
+(unless `--no-cross-stream-prefix`; `trace/pd_cluster/README.md`). req-frontend
+does not declare them: keep such traces to the simulator.
 
 `trace/tracelab_preserving.csv` is the canonical one (4,281 sessions / 357,161
 rounds, materialized from the public syfi dataset under the `monotonic` context
