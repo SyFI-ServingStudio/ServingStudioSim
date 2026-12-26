@@ -602,6 +602,7 @@ mod tests {
                 pool: PoolId(0),
                 num_workers: 1,
                 placement: DpPlacementPolicy::RoundRobin,
+                sticky_sessions: false,
             },
         };
         let mut flow = SimpleDpFlow::new(cfg, factory);
@@ -651,6 +652,7 @@ mod tests {
                 pool: PoolId(0),
                 num_workers: 2,
                 placement: DpPlacementPolicy::RoundRobin,
+                sticky_sessions: false,
             },
         };
         let mut flow = SimpleDpFlow::new(cfg, factory);
@@ -717,6 +719,7 @@ mod tests {
                 pool: PoolId(0),
                 num_workers: 1,
                 placement: DpPlacementPolicy::RoundRobin,
+                sticky_sessions: false,
             },
         };
         let mut flow = SimpleDpFlow::new(cfg, factory);

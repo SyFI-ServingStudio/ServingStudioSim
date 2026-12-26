@@ -337,6 +337,8 @@ fn pool_cfg(
         pool,
         num_workers: replicas,
         placement: placement_into(placement)?,
+        // PD pools place by message (`admit_msg`), never by session.
+        sticky_sessions: false,
     })
 }
 

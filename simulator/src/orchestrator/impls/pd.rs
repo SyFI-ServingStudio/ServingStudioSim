@@ -238,11 +238,13 @@ mod tests {
             pool: PD_PREFILL_POOL,
             num_workers: 1,
             placement: DpPlacementPolicy::RoundRobin,
+            sticky_sessions: false,
         };
         let decode_cfg = SimpleDpPoolConfig {
             pool: PD_DECODE_POOL,
             num_workers: 1,
             placement: DpPlacementPolicy::RoundRobin,
+            sticky_sessions: false,
         };
         // FakeModel: 1 gpu/replica, 1 attn dp group → num_attn_shards = 1.
         // Analytic cost so the transfer path is exercised without a real kernel.
