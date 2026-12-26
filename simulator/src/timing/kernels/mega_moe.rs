@@ -240,6 +240,26 @@ fn light_rank_tokens(share: u32, fill: f64) -> u32 {
 /// where a prefilling rank meets decoding ones.
 pub const SKEW_FILLS: [f64; 6] = [0.0, 1.0 / 32.0, 1.0 / 8.0, 0.25, 0.5, 1.0];
 
+/// The fill of the group `[n_max, .., n_max, 0]`, the largest at which a rank
+/// can still be idle: between it and the equal split only the light rank's own
+/// tokens are left. Without a grid point there, a light rank above fill 0.5
+/// has no measured upper neighbour (the equal split has no light rank) and
+/// reads the fill-0.5 cell, which routes fewer tokens. `None` when
+/// [`SKEW_FILLS`] already ends there (three ranks) or no split has a light rank
+/// beside a middle one.
+pub fn light_corner_fill(ep_size: u32) -> Option<f64> {
+    (ep_size > 3).then(|| f64::from(ep_size - 2) / f64::from(ep_size - 1))
+}
+
+/// [`SKEW_FILLS`] with the group's [`light_corner_fill`].
+fn skew_fills(ep_size: u32) -> Vec<f64> {
+    let mut fills = SKEW_FILLS.to_vec();
+    if let Some(corner) = light_corner_fill(ep_size) {
+        fills.insert(fills.len() - 1, corner);
+    }
+    fills
+}
+
 /// The least-loaded rank's axis ([`light_rank_fill`]): an idle rank, two
 /// light ranks, the spread split and every rank padded to `n_max`. At a
 /// share of 1024 the light points are 31 and 180 rows.
@@ -509,7 +529,7 @@ pub(crate) fn token_points(max_tokens_per_rank: u32) -> Vec<f64> {
 }
 
 /// The mega MoE's busiest-rank axis: about two points per octave, so the
-/// 3D grid stays under 500 feasible cells with a corpus demand's verify-width
+/// 3D grid stays under 500 feasible cells (600 with the corner) with a corpus demand's verify-width
 /// multiples added.
 const MEGA_TOKENS: [u32; 25] = [
     1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 12288,
@@ -539,13 +559,19 @@ impl KernelSpec for MegaMoeSpec {
             config
                 .expert_demand
                 .token_axis(mega_token_points(config.max_tokens_per_rank)),
-            SKEW_FILLS.to_vec(),
+            skew_fills(config.ep_size),
             LIGHT_RANK_FILLS.to_vec(),
         ])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache3DLinear
+    }
+
+    /// Configs profiled before the corner joined the axis lack its rows; they
+    /// keep their fill-0.5 price there, flagged as a masked-cell lookup.
+    fn optional_plane(config: &Self::Config) -> Option<(usize, f64)> {
+        light_corner_fill(config.ep_size).map(|corner| (1, corner))
     }
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
@@ -895,7 +921,7 @@ mod tests {
             min_tokens: None,
         };
         assert_eq!(coords(unset), [1024.0, 0.25, 1.0]);
-        for fill in SKEW_FILLS {
+        for fill in skew_fills(4) {
             for light in LIGHT_RANK_FILLS {
                 let Some(split) = cell_split(4, 1024, fill, light) else {
                     continue;
@@ -914,6 +940,102 @@ mod tests {
                 let got = coords(input);
                 assert!((got[1] - fill).abs() < 1e-12, "fill {fill} light {light}: {got:?}");
                 assert!((got[2] - light).abs() < 0.02, "fill {fill} light {light}: {got:?}");
+            }
+        }
+    }
+
+    /// Catches a grid whose top fill below the equal split leaves out groups
+    /// with one idle rank: such a group must read measured cells only.
+    #[test]
+    fn a_full_group_with_one_idle_rank_sits_on_the_corner_plane() {
+        for ep in [4u32, 8, 64] {
+            let mut config = dsv41_flash_ep4(5760);
+            config.ep_size = ep;
+            let mut ranks = vec![512; ep as usize];
+            ranks[1] = 0;
+            let coords = MegaMoeSpec::cache_coords(&config, &MegaMoeKernelInput::from_ranks(ranks));
+            let (axis, corner) = MegaMoeSpec::optional_plane(&config).unwrap();
+            assert_eq!(coords.to_vec(), [512.0, corner, 0.0]);
+            let grid = MegaMoeSpec::sweep_grid(&config);
+            assert!(grid.axes()[axis].windows(2).all(|w| w[0] < w[1]));
+            assert!(grid.axes()[axis].contains(&corner));
+            for light in LIGHT_RANK_FILLS {
+                assert!(cell_split(ep, 512, corner, light).is_some(), "ep {ep} light {light}");
+            }
+        }
+        for ep in [1, 2, 3] {
+            assert_eq!(light_corner_fill(ep), None);
+            assert_eq!(skew_fills(ep), SKEW_FILLS);
+        }
+    }
+
+    /// Catches the corner plane moving any price of a config whose corner rows
+    /// were never profiled: the grid it is fitted on, its mask, its rows and
+    /// every lookup must be those of the axis without the corner, to the bit.
+    #[test]
+    fn a_config_without_corner_rows_prices_exactly_as_before() {
+        use crate::timing::bridge::KernelMetrics;
+        use crate::timing::cache::BackendCache;
+        use crate::timing::kernels::engine::OptionalPlane;
+
+        const BACKEND: &str = "deepgemm_sm100";
+        for ep in [4u32, 8, 64] {
+            let config = if ep == 64 {
+                m4_ep64_r64(2048)
+            } else {
+                let mut config = dsv41_flash_ep4(2048);
+                (config.ep_size, config.profiled_ep_size) = (ep, ep);
+                config
+            };
+            let before = SweepGrid::new(vec![
+                config.expert_demand.token_axis(mega_token_points(2048)),
+                SKEW_FILLS.to_vec(),
+                LIGHT_RANK_FILLS.to_vec(),
+            ]);
+            let full = MegaMoeSpec::sweep_grid(&config);
+            let (axis, corner) = MegaMoeSpec::optional_plane(&config).unwrap();
+            let plane = OptionalPlane::new(&full, axis, corner);
+            assert_eq!(plane.grid.axes(), before.axes());
+            let mask = MegaMoeSpec::infeasible_mask(&config, &before);
+            assert_eq!(plane.without(MegaMoeSpec::infeasible_mask(&config, &full)), mask);
+            let fields = |specs: Vec<ArgsPayload>| -> Vec<_> {
+                specs.iter().map(|spec| spec.fields().clone()).collect()
+            };
+            let rows = fields(MegaMoeSpec::enumerate(&config, &before, BACKEND));
+            let kept = plane.without(MegaMoeSpec::enumerate(&config, &full, BACKEND));
+            assert_eq!(fields(kept), rows);
+
+            let fit = |grid: &SweepGrid, mask: &[bool]| {
+                let samples: Vec<KernelMetrics> = grid
+                    .expand(|c| c[0].sqrt() * (1.0 + 0.7 * c[1]) + 0.3 * c[2])
+                    .iter()
+                    .zip(mask)
+                    .map(|(&time_ms, &masked)| {
+                        let mut sample = KernelMetrics::non_finite();
+                        if !masked {
+                            sample.time_ms = time_ms;
+                            sample.tflops = Some(1.0);
+                            sample.memory_bandwidth_gbps = Some(1.0);
+                            sample.energy_j = 0.0;
+                        }
+                        sample
+                    })
+                    .collect();
+                let kind = MegaMoeSpec::cache_kind(BACKEND);
+                BackendCache::fit(MegaMoeSpec::KIND, BACKEND, kind, grid, &samples).unwrap().0
+            };
+            let (old, new) = (fit(&before, &mask), fit(&plane.grid, &mask));
+            for most in [7u32, 100, 700, 2048] {
+                for others in 0..=most.min(40) {
+                    let mut ranks = vec![most; ep as usize];
+                    ranks[1..].iter_mut().for_each(|rank| *rank = most - others);
+                    ranks[1] = others.min(most);
+                    let input = MegaMoeKernelInput::from_ranks(ranks);
+                    let coords = MegaMoeSpec::cache_coords(&config, &input);
+                    let (a, b) = (old.eval(&coords), new.eval(&coords));
+                    assert_eq!(a.m.time_ms.to_bits(), b.m.time_ms.to_bits());
+                    assert_eq!(a.coverage, b.coverage);
+                }
             }
         }
     }
@@ -949,8 +1071,8 @@ mod tests {
         assert_eq!(cell_split(2, 4096, 0.25, 0.0), None);
     }
 
-    /// The deployment grids stay within the 500-cell ceiling, with a corpus
-    /// demand's verify-width multiples (8 to 64 rows) on the token axis.
+    /// The deployment grids stay within the 500-cell ceiling (600 with the
+    /// optional corner plane), with a corpus demand's verify-width multiples (8 to 64 rows) on the token axis.
     #[test]
     fn grid_stays_under_the_design_ceiling() {
         for ep in [4, 8] {
@@ -962,12 +1084,20 @@ mod tests {
                     mega_token_points(8192),
                     (1..=8).map(|multiple| f64::from(8 * multiple)).collect(),
                 ]),
-                SKEW_FILLS.to_vec(),
+                skew_fills(ep),
                 LIGHT_RANK_FILLS.to_vec(),
             ]);
             let mask = MegaMoeSpec::infeasible_mask(&config, &grid);
             let feasible = mask.iter().filter(|&&m| !m).count();
-            assert!(feasible <= 500, "ep {ep}: {feasible}");
+            let (axis, corner) = MegaMoeSpec::optional_plane(&config).unwrap();
+            let optional = grid
+                .expand(|coords| coords[axis] == corner)
+                .iter()
+                .zip(&mask)
+                .filter(|&(&on_plane, &masked)| on_plane && !masked)
+                .count();
+            assert!(feasible - optional <= 500, "ep {ep}: {feasible} - {optional}");
+            assert!(feasible <= 600, "ep {ep}: {feasible}");
         }
     }
 
