@@ -216,8 +216,10 @@ a round adds (`1 + external_decode`) are set once, by
 `KvCacheStore::with_external_decode` on each prefix cache, and the tier chains
 take that value. `TierStateOptions` sets the rest of how tiers move states:
 `tier_state_compression_ratio` (stored size in tiers and on SSD,
-decoded on DRAM's channel and in HBM's area), and
-`recurrent_state_anchors_in_place`. With `external_decode` the store's
+decoded on DRAM's channel and in HBM's area),
+`recurrent_state_anchors_in_place`, and `prefix_tier_keep_prefix_copies` (a
+PD write-back landing keeps the session's shorter tier copies, so a victim
+tier writes only what its copy lacks). With `external_decode` the store's
 `release_handing_back` / `hand_back_context` split a request's release from its
 decode's hand-back, which extends the prompt's HBM context and writes the
 round through. Tier entry changes are `prefix_cache_event` rows with `tier` set; the tiers'

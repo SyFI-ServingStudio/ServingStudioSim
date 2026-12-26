@@ -763,6 +763,9 @@ pub struct WorkerConfig {
     pub prefix_tier_loading_area: f64,
     /// Tiers store each recurrent state over this ratio; `1`: uncompressed.
     pub tier_state_compression_ratio: f64,
+    /// A PD write-back landing keeps shorter (prefix) copies in the host
+    /// tiers (`prefix_tier_keep_prefix_copies`).
+    pub prefix_tier_keep_prefix_copies: bool,
     /// Tokens one step may have in flight, which caps what admission charges a
     /// sliding window. `None` is two steps of `max_batch_tokens` (vLLM's async
     /// scheduling), or the whole prompt without a token budget.
@@ -848,6 +851,7 @@ impl Default for WorkerConfig {
             prefix_tier_warm_start: false,
             prefix_tier_loading_area: 0.0,
             tier_state_compression_ratio: 1.0,
+            prefix_tier_keep_prefix_copies: false,
             kv_max_in_flight_tokens: None,
             max_model_len: None,
             prefill_chunk_alignment: None,

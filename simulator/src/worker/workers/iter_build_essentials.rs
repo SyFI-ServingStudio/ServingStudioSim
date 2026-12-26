@@ -143,6 +143,7 @@ pub(crate) fn with_host_tiers(
         TierStateOptions {
             compression_ratio: config.tier_state_compression_ratio,
             anchors_in_place: config.recurrent_state_anchors_in_place,
+            keep_prefix_copies: config.prefix_tier_keep_prefix_copies,
         },
     );
     let kv_store = if area > 0.0 {

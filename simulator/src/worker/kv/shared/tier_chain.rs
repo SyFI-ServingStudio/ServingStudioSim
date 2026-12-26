@@ -123,6 +123,12 @@ pub struct TierStateOptions {
     /// Each anchor stays in the tier it first lands in; needs
     /// [`StateRetention::Anchors`].
     pub anchors_in_place: bool,
+    /// A PD write-back landing keeps the session's shorter tier copies (they
+    /// are prefixes of the landed round), so a victim tier later replaces
+    /// its entry with only the tokens it lacks instead of writing the whole
+    /// context again. `false`: the landing drops them
+    /// ([`TierChain::invalidate_older`]).
+    pub keep_prefix_copies: bool,
 }
 
 impl Default for TierStateOptions {
@@ -130,6 +136,7 @@ impl Default for TierStateOptions {
         Self {
             compression_ratio: 1.0,
             anchors_in_place: false,
+            keep_prefix_copies: false,
         }
     }
 }
@@ -1454,6 +1461,9 @@ impl TierChain {
     /// copies: drop each tier's entry holding fewer than `tokens`, passing
     /// nothing down. A longer entry (a later round's) stays.
     pub(crate) fn invalidate_older(&mut self, session_id: u32, tokens: u64) {
+        if self.options.keep_prefix_copies {
+            return;
+        }
         let state_tokens = self.state_tokens;
         for tier in 0..self.tiers.len() {
             if !self.tiers[tier]
@@ -1550,6 +1560,40 @@ mod tests {
             1,
             TierStateOptions::default(),
         )
+    }
+
+    #[test]
+    fn kept_prefix_copies_let_a_victim_tier_write_only_what_it_lacks() {
+        // 1000-token DRAM evicting to SSD. Session 7's 400 tokens go to SSD
+        // when session 8 lands; its 500-token round lands in DRAM and
+        // supersedes the SSD copy, or keeps it; session 9 then evicts the
+        // round to SSD: the whole 500 again, or the 100 the kept copy lacks.
+        for (keep, written) in [(false, 400 + 700 + 500), (true, 400 + 700 + 100)] {
+            let mut chain = TierChain::new(
+                &[
+                    spec(DRAM, 1e-3, 1.0, TierWrites::EvictionsExclusive),
+                    spec(SSD, 1e-2, 0.1, TierWrites::Evictions),
+                ],
+                TierBytes {
+                    per_token: 1000,
+                    state: 0,
+                },
+                StateRetention::Latest { k: 1 },
+                1,
+                TierStateOptions {
+                    keep_prefix_copies: keep,
+                    ..TierStateOptions::default()
+                },
+            );
+            assert!(chain.land_round(7, round(400, 0), &[]));
+            assert!(chain.land_round(8, round(700, 0), &[]));
+            assert!(chain.land_round(7, round(500, 400), &[]));
+            chain.invalidate_older(7, 500);
+            assert_eq!(hit(&chain, 7, 501), Some((0, 500)), "{keep}");
+            assert!(chain.land_round(9, round(900, 0), &[]));
+            assert_eq!(hit(&chain, 7, 501), Some((1, 500)), "{keep}");
+            assert_eq!(chain.counters(1).written_tokens, written, "{keep}");
+        }
     }
 
     fn dram_ssd(dram: TierWrites, ssd: TierWrites) -> TierChain {

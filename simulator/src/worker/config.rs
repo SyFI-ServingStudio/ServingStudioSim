@@ -683,6 +683,13 @@ pub struct PrefixTierSpec {
     #[serde(default = "default_tier_state_compression_ratio")]
     #[param(default = 1.0)]
     tier_state_compression_ratio: f64,
+    /// A PD write-back landing (`writeback_target: sticky-prefill`) keeps
+    /// the session's shorter copies in the host tiers instead of dropping
+    /// them, so DRAM's later eviction of the session writes the SSD victim
+    /// only what its copy lacks. `false`: the landing drops them.
+    #[serde(default)]
+    #[param(default = false)]
+    prefix_tier_keep_prefix_copies: bool,
 }
 
 const fn default_dram_tier_gb_per_s() -> f64 {
@@ -713,6 +720,7 @@ impl Default for PrefixTierSpec {
             prefix_tier_warm_start: false,
             prefix_tier_loading_area: 0.0,
             tier_state_compression_ratio: default_tier_state_compression_ratio(),
+            prefix_tier_keep_prefix_copies: false,
         }
     }
 }
@@ -796,6 +804,7 @@ impl PrefixTierSpec {
             "{owner}: tier_state_compression_ratio ({ratio}) must be a finite ratio >= 1"
         );
         config.tier_state_compression_ratio = ratio;
+        config.prefix_tier_keep_prefix_copies = self.prefix_tier_keep_prefix_copies;
         config.prefix_tier_balanced_load = self.prefix_tier_balanced_load;
         config.prefix_tier_unique_bytes = self.prefix_tier_unique_bytes;
         config.prefix_tier_warm_start = self.prefix_tier_warm_start;
