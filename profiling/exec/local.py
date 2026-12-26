@@ -263,6 +263,7 @@ class LocalGpuChunk(GpuChunk):
 
             worker_response = json.loads(output_path.read_text(encoding="utf-8"))
             _log_tuning(kernel_kind, backend, worker_response.get("autotune"))
+            _forward_diagnostics(completed.stderr)
             results = [
                 chunk_result_from_payload(result_payload)
                 for result_payload in worker_response["results"]
@@ -375,6 +376,18 @@ def env_flashinfer_version(profile_env: Any) -> str:
         )
     _FLASHINFER_VERSIONS[profile_env] = versions[0]
     return versions[0]
+
+
+# A worker's stderr is kept only when it fails; lines it prints with this prefix
+# (per-spec diagnostics a runner has no DB column for, e.g. a correctness check on
+# every point) are passed on to this process's stderr after a successful chunk too.
+DIAGNOSTIC_PREFIX = "VIBESIM_DIAG "
+
+
+def _forward_diagnostics(stderr: str | None) -> None:
+    for line in (stderr or "").splitlines():
+        if line.startswith(DIAGNOSTIC_PREFIX):
+            print(line, file=sys.stderr, flush=True)
 
 
 def _log_tuning(kernel_kind: KernelKind, backend: str, tuned: list[dict] | None) -> None:
