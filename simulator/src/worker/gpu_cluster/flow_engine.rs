@@ -218,7 +218,8 @@ impl FlowEngine {
     }
 
     /// No landing of `id` can come before this, whatever starts or ends
-    /// meanwhile; exact for a flow at full speed.
+    /// meanwhile, and once [`Self::step`] has returned `None` it is later than
+    /// that step's `now`; exact for a flow at full speed.
     pub(super) fn earliest_landing(&self, id: FlowId) -> Time {
         let flow = self.flow(id.0);
         match flow.phase {
@@ -227,7 +228,7 @@ impl FlowEngine {
             Phase::Active if flow.speed == 1.0 => flow.work_end + flow.spec.latency,
             Phase::Active => {
                 let left = left_at(flow, self.now);
-                self.now + Time::from_ns(left as u64) + flow.spec.latency
+                self.now + Time::from_ns((left as u64).max(1)) + flow.spec.latency
             }
         }
     }

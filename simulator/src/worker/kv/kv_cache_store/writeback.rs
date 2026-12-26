@@ -31,7 +31,7 @@
 //! (`PrefixKv::hand_back_context`).
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use crate::common::{RequestId, Time};
 use crate::log::{PrefixCacheEventKind, PrefixCacheEvictionReason};
@@ -53,37 +53,16 @@ pub(crate) struct InboundWriteback {
     pub(crate) tokens: u64,
 }
 
-/// Write-backs from a PD decode in flight, by landing time.
+/// Write-backs from a PD decode in flight.
 #[derive(Default)]
 pub(crate) struct InboundWritebacks {
     records: HashMap<RequestId, InboundWriteback>,
-    landing: BinaryHeap<Reverse<(Time, RequestId)>>,
 }
 
 impl InboundWritebacks {
-    /// Track a write-back of `request`'s round that lands at `ready`.
-    pub(crate) fn start(&mut self, request: RequestId, ready: Time, writeback: InboundWriteback) {
+    pub(crate) fn start(&mut self, request: RequestId, writeback: InboundWriteback) {
         let previous = self.records.insert(request, writeback);
         debug_assert!(previous.is_none(), "one write-back per round");
-        self.landing.push(Reverse((ready, request)));
-    }
-
-    pub(crate) fn next_landing(&self) -> Option<Time> {
-        self.landing.peek().map(|Reverse((ready, _))| *ready)
-    }
-
-    /// The write-backs landed by `now`, in landing order, each with its
-    /// landing time; their records stay until [`Self::take`].
-    pub(crate) fn land(&mut self, now: Time) -> Vec<(RequestId, Time)> {
-        let mut landed = Vec::new();
-        while let Some(&Reverse((ready, request))) = self.landing.peek() {
-            if ready > now {
-                break;
-            }
-            self.landing.pop();
-            landed.push((request, ready));
-        }
-        landed
     }
 
     pub(crate) fn take(&mut self, request: RequestId) -> InboundWriteback {
@@ -163,11 +142,9 @@ impl KvCacheStore {
         request: RequestId,
         round: HandBack,
         tokens: u64,
-        ready: Time,
     ) {
         self.writebacks.start(
             request,
-            ready,
             InboundWriteback {
                 partition,
                 round,
@@ -283,8 +260,8 @@ mod tests {
     use crate::worker::kv::shared::prefix_cache::PrefixCacheBudget;
     use crate::worker::kv::shared::tier_chain::{TierStateOptions, TierWrites};
     use crate::worker::kv::{
-        ChunkedPrefillKv, HandoffKv, PrefixCachePolicy, PrefixKv, SessionMigrationKv, TierBytes,
-        TierSpec, TieredPrefixKv,
+        ChunkedPrefillKv, PrefixCachePolicy, PrefixKv, SessionMigrationKv, TierBytes, TierSpec,
+        TieredPrefixKv,
     };
 
     fn t(ms: f64) -> Time {
@@ -443,15 +420,9 @@ mod tests {
     /// Land request `id`'s round (`tokens`), started at 2 ms, at 3 ms, as the
     /// session's current round or not.
     fn land(kv_store: &mut KvCacheStore, id: u32, round: HandBack, tokens: u64, current: bool) {
-        kv_store.start_writeback(0, RequestId(id), round, tokens, t(3.0));
-        assert_eq!(kv_store.next_writeback_landing(), Some(t(3.0)));
-        assert!(kv_store.take_landed_writebacks(t(2.5)).is_empty());
-        assert_eq!(
-            kv_store.take_landed_writebacks(t(3.0)),
-            vec![(RequestId(id), t(3.0))]
-        );
+        kv_store.start_writeback(0, RequestId(id), round, tokens);
         kv_store.restore_writeback(RequestId(id), current, t(3.0));
-        assert_eq!(kv_store.next_writeback_landing(), None);
+        assert!(kv_store.writebacks.records.is_empty());
     }
 
     /// Tokens session 7's next round, declaring `declared`, finds in HBM and
@@ -473,9 +444,8 @@ mod tests {
         kv_store.complete_handoff(RequestId(0), t(1.0));
         assert_eq!(copies(&kv_store, 45), (40, None, [0, 0]));
         let held = kv_store.ledger.partition_held(0);
-        kv_store.start_writeback(0, RequestId(0), round, 44, t(3.0));
+        kv_store.start_writeback(0, RequestId(0), round, 44);
         assert_eq!(kv_store.ledger.partition_held(0), held);
-        kv_store.take_landed_writebacks(t(3.0));
         kv_store.restore_writeback(RequestId(0), true, t(3.0));
         // The prompt and 4 of its 5 outputs are DRAM's entry; the retained
         // prompt is superseded.
@@ -683,11 +653,10 @@ mod tests {
     fn round_0_in_flight(kv_store: &mut KvCacheStore) {
         let round = hand_off(kv_store, 0, 0, 40);
         kv_store.complete_handoff(RequestId(0), t(1.0));
-        kv_store.start_writeback(0, RequestId(0), round, 44, t(3.0));
+        kv_store.start_writeback(0, RequestId(0), round, 44);
     }
 
     fn land_round_0(kv_store: &mut KvCacheStore) {
-        assert_eq!(kv_store.take_landed_writebacks(t(3.0)).len(), 1);
         kv_store.restore_writeback(RequestId(0), true, t(3.0));
     }
 

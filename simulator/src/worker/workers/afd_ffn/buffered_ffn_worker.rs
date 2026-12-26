@@ -13,14 +13,15 @@ use std::collections::VecDeque;
 
 use crate::common::{AfdStage, Time, WorkerId};
 use crate::worker::execution::{FfnSectionExecutionAdapter, FfnTaskExecution};
-use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::iter_worker::IterWorker;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{FfnTask, FfnTaskKind, FfnWorkerEvent, FfnWorkerMsg, WorkerStatus};
 
 struct PullingTask {
     task: FfnTask,
-    pull_end: Time,
+    /// `None`: nothing to pull.
+    pull: Option<TransferId>,
 }
 
 struct ComputingTask {
@@ -114,7 +115,7 @@ impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
                 && self
                     .pulling_task
                     .as_ref()
-                    .is_some_and(|task| now >= task.pull_end)
+                    .is_some_and(|task| self.pull_landed(task, now))
             {
                 let task = self.pulling_task.take().unwrap();
                 self.computing_task = Some(self.start_compute(task.task, now));
@@ -135,6 +136,11 @@ impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
         self.next_wakeup(now)
     }
 
+    fn pull_landed(&self, task: &PullingTask, now: Time) -> bool {
+        task.pull
+            .is_none_or(|pull| self.cluster.borrow_mut().landed(pull, now).is_some())
+    }
+
     fn start_pull(&mut self, task: FfnTask, now: Time) -> PullingTask {
         let sources: Vec<(u16, u64)> = task
             .pull_sources
@@ -142,18 +148,18 @@ impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
             .filter(|source| source.bytes > 0)
             .map(|source| (source.send_gid, source.bytes))
             .collect();
-        let pull_end = if sources.is_empty() {
-            now
+        let pull = if sources.is_empty() {
+            None
         } else {
-            self.cluster.borrow_mut().submit_gather(
+            Some(self.cluster.borrow_mut().submit_gather(
                 now,
                 &sources,
                 self.communication_group_id,
                 "afd_ffn_pull",
                 "",
-            )
+            ))
         };
-        PullingTask { task, pull_end }
+        PullingTask { task, pull }
     }
 
     fn start_compute(&mut self, task: FfnTask, now: Time) -> ComputingTask {
@@ -243,11 +249,11 @@ impl<E: FfnTaskExecution> BufferedFfnWorker<E> {
                 next_wakeup = Some(task.compute_end);
             }
         }
-        if let Some(task) = &self.pulling_task {
-            if task.pull_end > now {
-                next_wakeup = Some(
-                    next_wakeup.map_or(task.pull_end, |current: Time| current.min(task.pull_end)),
-                );
+        if let Some(pull) = self.pulling_task.as_ref().and_then(|task| task.pull) {
+            let landing = self.cluster.borrow().earliest_landing(pull);
+            if landing > now {
+                next_wakeup =
+                    Some(next_wakeup.map_or(landing, |current: Time| current.min(landing)));
             }
         }
         next_wakeup

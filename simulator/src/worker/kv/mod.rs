@@ -574,27 +574,22 @@ pub trait HandoffKv: IterWorkerKv {
     /// Read at the hand-off, while the store still knows its prefill; `None`
     /// for a standalone request.
     fn writeback_round(&self, request: RequestId) -> Option<HandBack>;
-    /// Start `request`'s write-back of `round`, `tokens` context tokens
-    /// landing at `ready` in the DRAM tier. It holds nothing meanwhile (no
-    /// HBM, no loading area), so it never waits.
+    /// Start `request`'s write-back of `round`, `tokens` context tokens on
+    /// their way to the DRAM tier. It holds nothing meanwhile (no HBM, no
+    /// loading area), so it never waits; once its transfer has landed,
+    /// [`Self::restore_writeback`] puts it in place.
     fn start_writeback(
         &mut self,
         partition: PartitionId,
         request: RequestId,
         round: HandBack,
         tokens: u64,
-        ready: Time,
     );
     /// Context tokens of `session_id`'s longest copy resident on
     /// `partition`, or where late binding has moved the session since (HBM's
     /// retained prefix or a host tier's entry), at most `limit`: what a delta
     /// write-back need not send.
     fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64;
-    /// When the next write-back lands.
-    fn next_writeback_landing(&self) -> Option<Time>;
-    /// The write-backs landed by `now`, in landing order, with their landing
-    /// times; each is put in place by [`Self::restore_writeback`].
-    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)>;
     /// Put a landed write-back in place, on the partition that held it or
     /// where late binding has moved the session since. If it is the session's
     /// `current` round, it becomes the DRAM tier's entry for the session (DRAM making

@@ -1508,8 +1508,8 @@ where
         }
     }
 
-    fn next_writeback_landing(&self, kv_store: &K) -> Option<Time> {
-        self.pd_handoff.as_ref()?.next_writeback_landing(kv_store)
+    fn next_writeback_landing(&self) -> Option<Time> {
+        self.pd_handoff.as_ref()?.next_writeback_landing()
     }
 
     fn queued_requests(&self) -> u32 {

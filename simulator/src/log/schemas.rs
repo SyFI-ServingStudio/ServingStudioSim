@@ -250,13 +250,13 @@ pub fn network_event_schema() -> Arc<Schema> {
     ]))
 }
 
-/// `gpu_cluster` — one row per cross-worker transfer submitted to the shared
+/// `gpu_cluster` — one row per cross-worker transfer landed on the shared
 /// [`GpuCluster`](crate::worker::gpu_cluster::GpuCluster) (the run's single
 /// transfer oracle), written by the [`NetworkLogger`](crate::log::NetworkLogger).
 /// Unlike the ref-shaped [`network_event_schema`] (reserved for future full
 /// disagg-pull semantics), this is the *actual* `submit_transfer` surface: the
-/// on-wire window (`net_start_ms` / `net_end_ms`, both incl. queueing on the same
-/// sim clock as `cost_log.wall_start_ms`), **both** endpoints' worker identity
+/// window from its submission to its landing (`net_start_ms` / `net_end_ms`, on the
+/// same sim clock as `cost_log.wall_start_ms`), **both** endpoints' worker identity
 /// (`src_*` = sender = `send_gid`'s comm-group owner; `dst_*` = receiver =
 /// `recv_gid`'s owner), the two comm-group ids, the byte count, and a stable
 /// `kind` + free-form `tag` each deployment fills to label the event. All columns
@@ -282,18 +282,18 @@ pub fn gpu_cluster_schema() -> Arc<Schema> {
         // `run_meta.json`'s `comm_groups`. Appended last: append-only.
         Field::new("send_count", DataType::UInt16, false),
         Field::new("recv_count", DataType::UInt16, false),
-        // When the *sender's* link is freed = end of its transmission slice. For a
-        // gather (attn/ffn pull) this is `net_start + transfer_time` (latency-
-        // stripped, < `net_end`), so the sender overlaps the tail of the collective;
-        // for a coupled `submit_transfer` the sender is held to `net_end` (== this).
+        // When the last byte left the sender: `net_end` less the link latency.
         // Lets `analyze trace` draw the send occupancy separately from the full
-        // on-wire window. Appended last: append-only.
+        // window. Appended last: append-only.
         Field::new("send_end_ms", DataType::Float64, false),
         // The fabric of the per-link cost that priced this transfer (`nvlink` /
         // `infiniband` / ... from the profiled kernel's config, or `analytic`).
         // A fabric-aware cluster picks it per (src, dst) pair by NVLink domain.
         // Appended last: append-only.
         Field::new("fabric", DataType::Utf8, false),
+        // Duration on idle links; `net_end - net_start - solo` is the time lost to
+        // sharing them. Appended last: append-only.
+        Field::new("solo_ms", DataType::Float64, false),
     ]))
 }
 

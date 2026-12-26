@@ -47,7 +47,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::common::{PdStage, RequestId, Time, UnifiedStage, WorkerId};
-use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster};
+use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster, TransferId};
 use crate::worker::kv::{HandoffKv, IterWorkerKv, KvStore, PrefixKv, SharedKvAccounting};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
@@ -207,7 +207,10 @@ pub struct Handoff {
 struct InFlightPull {
     handoff: Handoff,
     partition: u16,
-    pull_end: Time,
+    /// Its transfers not landed yet.
+    transfers: Vec<TransferId>,
+    /// The latest landing so far.
+    landed_at: Time,
     /// An early reservation still waiting for the prefill's end, which
     /// brings the rest of the context; it cannot land before.
     awaiting_final: bool,
@@ -361,21 +364,34 @@ impl HandoffIngress {
     ) {
         self.landed.clear();
         let landed = &mut self.landed;
-        self.in_flight.retain(|pull| {
-            let due = pull.pull_end <= now && !pull.awaiting_final;
+        let mut cluster = self.cluster.borrow_mut();
+        self.in_flight.retain_mut(|pull| {
+            if pull.awaiting_final {
+                return true;
+            }
+            let landed_at = &mut pull.landed_at;
+            pull.transfers.retain(|&id| match cluster.landed(id, now) {
+                Some(at) => {
+                    *landed_at = (*landed_at).max(at);
+                    false
+                }
+                None => true,
+            });
+            let due = pull.transfers.is_empty();
             if due {
                 landed.push(pull.clone());
             }
             !due
         });
+        drop(cluster);
         // Landing order, then start order.
-        self.landed.sort_by_key(|pull| pull.pull_end);
+        self.landed.sort_by_key(|pull| pull.landed_at);
         for pull in &self.landed {
             let request = pull.handoff.request;
             let remaining = {
                 let mut store = context.requests.borrow_mut();
                 let record = &mut store[request];
-                context.stamp_stage(record, pull.pull_end, PdStage::PendingDecode as u16);
+                context.stamp_stage(record, pull.landed_at, PdStage::PendingDecode as u16);
                 context.stamp_stage(record, now, PdStage::Decode as u16);
                 record.record_decode_takeover(now);
                 record
@@ -444,9 +460,9 @@ impl HandoffIngress {
     ) {
         kv_store.reserve(handoff.request, partition, footprint, now);
         // Reserved before the prefill holds anything: nothing to pull yet.
-        let pull_end = match &handoff.source {
-            Some(source) => self.pull(now, source, partition, handoff.context_tokens, ""),
-            None => Time(u64::MAX),
+        let transfers = match &handoff.source {
+            Some(source) => vec![self.pull(now, source, partition, handoff.context_tokens, "")],
+            None => Vec::new(),
         };
         let request = handoff.request;
         self.in_flight.push(InFlightPull {
@@ -454,7 +470,8 @@ impl HandoffIngress {
             pulled: handoff.source.clone().filter(|_| handoff.early),
             handoff,
             partition,
-            pull_end,
+            transfers,
+            landed_at: now,
         });
         // An early reservation is stamped `transfer` too, at the reservation.
         let mut store = context.requests.borrow_mut();
@@ -469,7 +486,7 @@ impl HandoffIngress {
         partition: u16,
         context_tokens: u64,
         tag: &str,
-    ) -> Time {
+    ) -> TransferId {
         self.cluster.borrow_mut().submit_kv_pull(
             at,
             source,
@@ -495,9 +512,9 @@ impl HandoffIngress {
                 .source
                 .filter(|_| self.in_flight[position].pulled.is_none())
             {
-                let end = self.pull(now, &source, partition, handoff.context_tokens, "");
+                let transfer = self.pull(now, &source, partition, handoff.context_tokens, "");
                 let pull = &mut self.in_flight[position];
-                pull.pull_end = end;
+                pull.transfers.push(transfer);
                 pull.pulled = Some(source);
             }
             return;
@@ -507,7 +524,7 @@ impl HandoffIngress {
             .clone()
             .expect("the hand-off at the prefill's end names the context");
         let pulled = self.in_flight[position].pulled.clone();
-        let rest_end = match &pulled {
+        let rest = match &pulled {
             // The prefill pushes its last chunk's KV as it leaves the
             // pipeline (each stage its own layers), not on this worker's
             // step: the rest starts at the prefill's end, the first token.
@@ -517,15 +534,14 @@ impl HandoffIngress {
                     .first_output_time
                     .map_or(now, |at| at.min(now));
                 let rest = remainder_source(&source, part);
-                let end = self.pull(pushed_at, &rest, partition, handoff.context_tokens, "final");
-                self.in_flight[position].pull_end.max(end)
+                self.pull(pushed_at, &rest, partition, handoff.context_tokens, "final")
             }
             // Reserved, nothing pulled: the whole context, from now.
             None => self.pull(now, &source, partition, handoff.context_tokens, ""),
         };
         let request = handoff.request;
         let pull = &mut self.in_flight[position];
-        pull.pull_end = rest_end;
+        pull.transfers.push(rest);
         pull.awaiting_final = false;
         pull.handoff = handoff;
         // The prefill side stamped `pending:kv_pull` at its end, after the

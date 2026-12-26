@@ -509,7 +509,7 @@ where
         [
             compute,
             self.admission.next_read_landing(&self.kv_store),
-            self.admission.next_writeback_landing(&self.kv_store),
+            self.admission.next_writeback_landing(),
         ]
         .into_iter()
         .flatten()

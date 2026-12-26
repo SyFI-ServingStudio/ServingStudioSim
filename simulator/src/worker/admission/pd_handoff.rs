@@ -52,7 +52,7 @@ use std::rc::Rc;
 
 use crate::common::{RequestId, Time, WorkerId};
 use crate::worker::config::{PdRelease, WritebackPayload};
-use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
 use crate::worker::kv::{HandBack, HandoffKv, StageHandoffBytes};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::types::DecodeWriteback;
@@ -115,6 +115,8 @@ struct PdWriteback {
     latest: HashMap<u32, RequestId>,
     /// Write-backs arrived since the last advance, in arrival order.
     arrived: VecDeque<DecodeWriteback>,
+    /// Started write-backs' transfers.
+    transfers: Vec<(TransferId, RequestId)>,
     /// Started write-backs: the decode worker to acknowledge, and the session.
     in_flight: HashMap<RequestId, (WorkerId, u32)>,
 }
@@ -153,6 +155,7 @@ impl PdHandoff {
             rounds: HashMap::new(),
             latest: HashMap::new(),
             arrived: VecDeque::new(),
+            transfers: Vec::new(),
             in_flight: HashMap::new(),
         });
         self
@@ -246,7 +249,20 @@ impl PdHandoff {
         let Some(writeback) = &mut self.writeback else {
             return;
         };
-        for (request, at) in kv_store.take_landed_writebacks(now) {
+        let mut landed: Vec<(Time, RequestId)> = Vec::new();
+        let mut cluster = writeback.cluster.borrow_mut();
+        writeback
+            .transfers
+            .retain(|&(transfer, request)| match cluster.landed(transfer, now) {
+                Some(at) => {
+                    landed.push((at, request));
+                    false
+                }
+                None => true,
+            });
+        drop(cluster);
+        landed.sort_unstable();
+        for (at, request) in landed {
             let (decode_worker, session) = writeback
                 .in_flight
                 .remove(&request)
@@ -296,23 +312,28 @@ impl PdHandoff {
                 .collect();
             // The request id tags its rows in `raw/gpu_cluster.parquet`, so a
             // write-back's duration and bytes can be read per request.
-            let ready = writeback.cluster.borrow_mut().submit_kv_writeback(
+            let transfer = writeback.cluster.borrow_mut().submit_kv_writeback(
                 front.at,
                 front.source_gid,
                 &destinations,
                 "pd_kv_writeback",
                 &format!("req{}", front.req.0),
             );
-            kv_store.start_writeback(partition, front.req, round, front.kv_tokens, ready);
+            writeback.transfers.push((transfer, front.req));
+            kv_store.start_writeback(partition, front.req, round, front.kv_tokens);
             writeback
                 .in_flight
                 .insert(front.req, (front.decode_worker, round.session_id()));
         }
     }
 
-    /// When the next write-back lands; `None` without a write-back.
-    pub(crate) fn next_writeback_landing<K: HandoffKv>(&self, kv_store: &K) -> Option<Time> {
-        self.writeback.as_ref()?;
-        kv_store.next_writeback_landing()
+    /// Before when no write-back in flight can land; `None` without one.
+    pub(crate) fn next_writeback_landing(&self) -> Option<Time> {
+        let writeback = self.writeback.as_ref()?;
+        let cluster = writeback.cluster.borrow();
+        let transfers = writeback.transfers.iter();
+        transfers
+            .map(|&(transfer, _)| cluster.earliest_landing(transfer))
+            .min()
     }
 }

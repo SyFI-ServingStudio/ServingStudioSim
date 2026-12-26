@@ -331,21 +331,12 @@ impl HandoffKv for KvCacheStore {
         request: RequestId,
         round: HandBack,
         tokens: u64,
-        ready: Time,
     ) {
-        KvCacheStore::start_writeback(self, partition, request, round, tokens, ready);
+        KvCacheStore::start_writeback(self, partition, request, round, tokens);
     }
 
     fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
         KvCacheStore::session_resident_tokens(self, partition, session_id, limit)
-    }
-
-    fn next_writeback_landing(&self) -> Option<Time> {
-        self.writebacks.next_landing()
-    }
-
-    fn take_landed_writebacks(&mut self, now: Time) -> Vec<(RequestId, Time)> {
-        self.writebacks.land(now)
     }
 
     fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {

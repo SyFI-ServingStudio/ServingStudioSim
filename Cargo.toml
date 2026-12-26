@@ -102,6 +102,11 @@ criterion = { version = "0.5", default-features = false }
 name = "cache_lookup"
 harness = false
 
+# Cost per transfer start and landing by transfers in flight.
+[[bench]]
+name = "transfer_flows"
+harness = false
+
 # Build profiles mirror ref/moesim-rs. `release` is the everyday run profile:
 # thin LTO + baked-in debuginfo so `perf` resolves the heavily-inlined tick loop
 # directly (no separate profiling build). `maxperf` (fat LTO, codegen-units = 1)
