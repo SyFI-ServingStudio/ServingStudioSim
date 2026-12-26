@@ -79,6 +79,9 @@ timing-kernel-derive = { path = "simulator/timing-kernel-derive" }
 # ProviderSchema)]`, which generate the launcher `ParamDef` schema directly from
 # the config types so a field and its schema entry cannot drift (§11).
 schema-derive = { path = "simulator/schema-derive" }
+# Maps the parsed-trace cache (sim/frontend/cache.rs) read-only, so concurrent
+# runs share one copy of a large trace in the page cache.
+memmap2 = "0.9"
 
 [features]
 # Turn on the dhat heap profiler (global allocator + JSON dump on exit).

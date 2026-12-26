@@ -193,6 +193,100 @@ async def prebuild_caches(
     base_dir: Path | None = None,
     parallelism: int = 1,
 ) -> bool:
+    """The kernel caches (`_prebuild_kernel_caches`), then the trace caches
+    (`prebuild_trace_caches`). Returns False iff a kernel prebuild failed; a
+    trace cache that cannot be built is only reported, as each run then
+    parses its trace itself."""
+    if not await _prebuild_kernel_caches(
+        param_sets, registry, build_type, base_dir=base_dir, parallelism=parallelism
+    ):
+        return False
+    if base_dir is None:
+        first = Path(log_dir_of(param_sets[0])) if param_sets else Path("logs")
+        base_dir = first.parent
+    await prebuild_trace_caches(param_sets, build_type, base_dir)
+    return True
+
+
+TRACE_CACHE_REBUILD_ENV = "VIBESIM_TRACE_CACHE_REBUILD"
+
+
+def _trace_key(params: dict) -> str:
+    """What a trace cache depends on in a run's config: its trace files and
+    declared schema (the simulator keys the file by their size and mtime)."""
+    workload = params.get("workload") or {}
+    return json.dumps(
+        [
+            workload.get("trace_files"),
+            workload.get("input_file_format"),
+            workload.get("input_file_tags"),
+        ],
+        sort_keys=True,
+    )
+
+
+async def prebuild_trace_caches(
+    param_sets: list[dict], build_type: str, base_dir: Path, parallelism: int = 4
+) -> None:
+    """Run one `build-trace-cache` per distinct trace (files + schema), up to
+    `parallelism` at once, so a sweep's runs map the parsed trace instead of
+    each parsing it (~25 s and ~6 GB per run for the 1.5 GB v3.1 PD trace).
+    A trace already cached costs one mapping. Skipped with
+    `VIBESIM_TRACE_CACHE=off`."""
+    import os
+
+    if os.environ.get("VIBESIM_TRACE_CACHE", "").strip().lower() in ("off", "0", "false", "no"):
+        return
+    # `--rebuild-trace-cache`: rewrite each trace's cache even if one matches.
+    rebuild = os.environ.get(TRACE_CACHE_REBUILD_ENV) == "1"
+    unique: dict[str, dict] = {}
+    for params in param_sets:
+        if (params.get("workload") or {}).get("trace_files"):
+            unique.setdefault(_trace_key(params), params)
+    if not unique:
+        return
+    binary = binary_path(build_type)
+    env = _build_subprocess_env()
+    gate = asyncio.Semaphore(max(1, parallelism))
+
+    async def build(params: dict) -> None:
+        async with gate:
+            cfg_dir = _prebuild_log_dir(base_dir, params)
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            argv = build_cli_command(
+                params,
+                binary,
+                cfg_dir / "trace_cache_config.yaml",
+                subcommand="build-trace-cache",
+            )
+            if rebuild:
+                argv.append("--rebuild")
+            log_path = cfg_dir / "trace_cache.log"
+            try:
+                with log_path.open("ab") as log:
+                    process = await asyncio.create_subprocess_exec(
+                        *argv, cwd=REPO_ROOT, env=env, stdout=log, stderr=log
+                    )
+                    code = await process.wait()
+            except OSError as error:
+                code = f"{error}"
+            if code != 0:
+                print(
+                    f"[trace-cache] build failed (exit {code}); runs will parse the "
+                    f"trace themselves: {log_path}",
+                    file=sys.stderr,
+                )
+
+    await asyncio.gather(*(build(params) for params in unique.values()))
+
+
+async def _prebuild_kernel_caches(
+    param_sets: list[dict],
+    registry: Registry,
+    build_type: str = "debug",
+    base_dir: Path | None = None,
+    parallelism: int = 1,
+) -> bool:
     """Run one `build-cache-only` per unique cache key, sequentially (the
     read-only coverage probes before it run up to `parallelism` at once). Returns
     True iff every prebuild succeeded. The key leaves come from the Rust schema

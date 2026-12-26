@@ -30,7 +30,9 @@ DATA_DIRS = ("trace",)
 # Ignored here but build inputs: the Rust build must resolve the same crates.
 IGNORED_INPUTS = ("Cargo.lock",)
 # Ignored files under DATA_DIRS that are not data.
-_NOT_DATA = ("__pycache__/", ".pyc")
+# `.trace_cache/` holds the simulator's parsed-trace caches: derived, rebuilt on
+# the remote under its own workdir (`node.py`), never shipped.
+_NOT_DATA = ("__pycache__/", ".pyc", ".trace_cache/")
 # Groups a CPU host needs to simulate, analyze and test: no torch/CUDA wheels
 # and no DeepGEMM build (pyproject `profiling` and `public-api` stay out).
 CPU_GROUPS = ("launcher", "analyze", "dev")

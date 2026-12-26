@@ -86,6 +86,13 @@ const CHUNK_BYTE_BUDGET: usize = 64 << 20;
 /// Chunks queued for the writer before the sim thread blocks. With
 /// [`CHUNK_BYTE_BUDGET`] this bounds a stream's in-flight rows to about 1 GB.
 const CHANNEL_CAP: usize = 16;
+/// Converted chunks held for reuse. The sim thread refills a returned chunk
+/// instead of allocating a fresh one: a fresh chunk's buffers (up to
+/// [`CHUNK_BYTE_BUDGET`]) can come back from the allocator as untouched pages,
+/// and filling them page-faulted ~2M times in a 3 h GLM-5.3-Flash DP8 run. One
+/// covers the steady state (the converter returns a chunk while the next one
+/// fills); a second only held more memory, without fewer faults.
+const RECYCLE_CAP: usize = 1;
 /// Most threads that encode one stream's columns. The six `slot_*` list
 /// columns are ~99% of the encode time and `slot_input` alone ~30%, so past
 /// three or four threads the `slot_input` thread alone sets the pace.
@@ -151,16 +158,23 @@ const BATCH_CHANNEL_CAP: usize = 2;
 /// the writer's work (mostly serializing each `SlotInput`) and was serial with
 /// the encode. A failed encode drops the batch channel, which stops the
 /// converter at its next send; a failed conversion closes it, ending the
-/// encode loop. Either error is returned, the encoder's first.
-fn write_stream(rx: Receiver<CostLogChunk>, mut writer: StreamingParquetWriter) -> Result<()> {
+/// encode loop. Either error is returned, the encoder's first. A converted
+/// chunk is cleared and handed back on `recycle` for the sim thread to refill
+/// (dropped when the pool is full or the logger is gone).
+fn write_stream(
+    rx: Receiver<CostLogChunk>,
+    recycle: SyncSender<CostLogChunk>,
+    mut writer: StreamingParquetWriter,
+) -> Result<()> {
     std::thread::scope(|scope| {
         let (batch_tx, batch_rx) = sync_channel::<Vec<RecordBatch>>(BATCH_CHANNEL_CAP);
         let converter = std::thread::Builder::new()
             .name("vibesim-cost-convert".to_string())
             .spawn_scoped(scope, move || -> Result<()> {
-                for chunk in rx {
+                for mut chunk in rx {
                     let batches = cost_to_record_batches(&chunk)?;
-                    drop(chunk);
+                    chunk.clear();
+                    let _ = recycle.try_send(chunk);
                     if batch_tx.send(batches).is_err() {
                         break;
                     }
@@ -257,6 +271,9 @@ pub struct CostLogger {
     tx: Option<SyncSender<CostLogChunk>>,
     handle: Option<JoinHandle<Result<()>>>,
     buf: CostLogChunk,
+    /// Converted chunks the writer handed back, emptied, for [`Self::send`] to
+    /// refill ([`RECYCLE_CAP`]).
+    recycled: Receiver<CostLogChunk>,
     pool_tag: &'static str,
     /// This stream's parquet and the marker written in its place if the writer fails.
     parquet_path: PathBuf,
@@ -324,14 +341,16 @@ impl CostLogger {
             .with_column_statistics_disabled(slot_list_columns())
             .with_encode_threads(encode_threads.handle());
         let (tx, rx) = sync_channel::<CostLogChunk>(CHANNEL_CAP);
+        let (recycle, recycled) = sync_channel::<CostLogChunk>(RECYCLE_CAP);
         let handle = std::thread::Builder::new()
             .name("vibesim-cost-logger".to_string())
-            .spawn(move || write_stream(rx, writer))?;
+            .spawn(move || write_stream(rx, recycle, writer))?;
 
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
             buf: CostLogChunk::with_capacity(pool_tag, STREAM_FLUSH_ROWS, 0, 0, 0),
+            recycled,
             pool_tag,
             parquet_path,
             failure_marker_path,
@@ -408,16 +427,18 @@ impl CostLogger {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let chunk = std::mem::replace(
-            &mut self.buf,
+        // Refill a chunk the writer has finished with (already cleared, its
+        // capacity kept) before allocating a fresh one.
+        let next = self.recycled.try_recv().unwrap_or_else(|_| {
             CostLogChunk::with_capacity(
                 self.pool_tag,
                 self.chunk_rows,
                 self.chunk_rows * self.groups_per_row.max(1),
                 self.chunk_rows * self.slots_per_row,
                 self.chunk_rows * self.slot_inputs_per_row,
-            ),
-        );
+            )
+        });
+        let chunk = std::mem::replace(&mut self.buf, next);
         let tx = self.tx.as_ref().expect("tx present until flush");
         // `try_send` first so a full channel (writer behind) warns about
         // backpressure before falling back to the blocking `send` that stalls the
@@ -1055,6 +1076,35 @@ mod tests {
         let slot_bytes = 14 + std::mem::size_of::<SlotInput>();
         assert!(wide * 8_649 * slot_bytes <= CHUNK_BYTE_BUDGET, "{wide}");
         assert_eq!(rows_per_chunk(0, usize::MAX / 64, 0), 1);
+    }
+
+    /// A converted chunk comes back emptied with its capacity, and refilling
+    /// recycled chunks writes every row.
+    #[test]
+    fn the_writer_hands_converted_chunks_back_for_reuse() {
+        let dir = tempdir().unwrap();
+        let mut logger =
+            CostLogger::open(dir.path(), "main", WorkerId(0), &one_slot_doc()).unwrap();
+        let rows = STREAM_FLUSH_ROWS as u64;
+        record_rows(&mut logger, rows).unwrap();
+        let returned = logger
+            .recycled
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the converted chunk is handed back");
+        assert!(returned.is_empty());
+        assert!(returned.entries.capacity() >= STREAM_FLUSH_ROWS);
+        assert!(returned.slot_times.capacity() >= STREAM_FLUSH_ROWS);
+        drop(returned);
+        record_rows(&mut logger, 3 * rows + 5).unwrap();
+        logger.flush_all().unwrap();
+        drop(logger);
+
+        let file = File::open(dir.path().join("raw/cost_log/worker_main_0.parquet")).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        assert_eq!(
+            reader.metadata().file_metadata().num_rows() as u64,
+            4 * rows + 5
+        );
     }
 
     #[test]

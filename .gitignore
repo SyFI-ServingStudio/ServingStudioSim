@@ -61,3 +61,6 @@ model/work/examples/
 # Reference-engine source trees: `just ref materialize <engine>` rebuilds them
 # from the engine's BASE and patches/ (reference_engines/README.md).
 reference_engines/*/src/
+
+# Parsed-trace caches the simulator writes next to a trace (sim/frontend/cache.rs)
+.trace_cache/
