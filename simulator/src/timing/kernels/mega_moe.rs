@@ -466,6 +466,27 @@ fn cap_and_spill(values: &mut [u64], cap: u64) {
     }
 }
 
+impl MegaMoeKernelConfig {
+    /// The same call under forced-balance routing: every token's `top_k`
+    /// slots drawn uniformly over the same physical slots, so the same total
+    /// routed rows (`SlotPlacement::ForcedBalance` with the same redundant
+    /// slots). It is the balanced reference a routed call's time is compared
+    /// with ([`crate::op::moe::MegaMoeBalancedReference`]). Forced balance
+    /// ignores the demand, so both demands are uniform: one reference serves
+    /// every layer, and a forced-balance run reads the same profile rows.
+    pub fn with_balanced_routing(&self) -> Self {
+        let num_experts = self.expert_demand.num_experts();
+        Self {
+            expert_demand: ExpertDemand::uniform(num_experts as u32),
+            placement: SlotPlacement::ForcedBalance {
+                num_redundant: (self.placement.num_slots(num_experts) - num_experts) as u32,
+            },
+            skew_demand: None,
+            ..self.clone()
+        }
+    }
+}
+
 pub struct MegaMoeSpec;
 
 /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
@@ -981,6 +1002,27 @@ mod tests {
         );
         config.placement = SlotPlacement::Eplb { num_redundant: 64 };
         config
+    }
+
+    /// The balanced reference keeps the call (shape, slots, backends, rig)
+    /// and only swaps the routing: uniform demands, forced balance over the
+    /// same E + R slots.
+    #[test]
+    fn balanced_routing_keeps_the_slots_and_drops_the_demand() {
+        let mut routed = m4_ep64_r64(2048);
+        routed.skew_demand = Some(routed.expert_demand.clone());
+        let balanced = routed.with_balanced_routing();
+        assert_eq!(
+            balanced.placement,
+            SlotPlacement::ForcedBalance { num_redundant: 64 }
+        );
+        assert_eq!(balanced.num_experts, routed.num_experts);
+        assert_eq!(balanced.profiled_ep_size, routed.profiled_ep_size);
+        assert!(balanced.skew_demand.is_none());
+        assert_eq!(balanced.expert_demand.num_experts(), 384);
+        MegaMoeSpec::validate_config(&balanced).unwrap();
+        let grid = MegaMoeSpec::sweep_grid(&balanced);
+        assert!(!MegaMoeSpec::enumerate(&balanced, &grid, "deepgemm_sm100").is_empty());
     }
 
     fn rows_of(payload: &ArgsPayload) -> Vec<u64> {

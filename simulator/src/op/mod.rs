@@ -92,6 +92,7 @@ mod tests {
                 },
                 coverage: CoverageFlags::EMPTY,
                 backend_index: 0,
+                routing_imbalance_ms: 0.0,
             }
         }
         fn kind(&self) -> &'static str {

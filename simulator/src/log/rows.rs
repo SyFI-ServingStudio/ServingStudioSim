@@ -252,6 +252,11 @@ pub struct CostLogChunk {
     /// `backends`, or `255` (`LeafMetrics::NO_BACKEND`) for a leaf not executed
     /// this row. Surfaced as the `slot_backend` cost-log column.
     pub slot_backends: Vec<u8>,
+    /// Per-slot routing imbalance (ms), parallel to `slot_times` (same cursor,
+    /// same `slot_len`): `LeafMetrics::routing_imbalance_ms`, `0` for a leaf
+    /// that prices none. Surfaced as the `slot_routing_imbalance_ms` column,
+    /// null for a row whose slots are all `0`.
+    pub slot_routing_imbalance: Vec<f32>,
     pub slot_inputs: Vec<SlotInput>,
 }
 
@@ -272,6 +277,7 @@ impl CostLogChunk {
             slot_flops: Vec::with_capacity(slot_capacity),
             slot_bytes: Vec::with_capacity(slot_capacity),
             slot_backends: Vec::with_capacity(slot_capacity),
+            slot_routing_imbalance: Vec::with_capacity(slot_capacity),
             slot_inputs: Vec::with_capacity(slot_input_capacity),
         }
     }
@@ -285,6 +291,7 @@ impl CostLogChunk {
         self.slot_flops.clear();
         self.slot_bytes.clear();
         self.slot_backends.clear();
+        self.slot_routing_imbalance.clear();
         self.slot_inputs.clear();
     }
 
@@ -421,7 +428,8 @@ fn cost_to_record_batches_within(
                 && slot_end <= chunk.slot_covs.len()
                 && slot_end <= chunk.slot_flops.len()
                 && slot_end <= chunk.slot_bytes.len()
-                && slot_end <= chunk.slot_backends.len(),
+                && slot_end <= chunk.slot_backends.len()
+                && slot_end <= chunk.slot_routing_imbalance.len(),
             "cost_log slot slice exceeds chunk buffer"
         );
         let slot_input_end = slot_input_cursor + e.slot_input_len;
@@ -470,8 +478,9 @@ fn cost_to_record_batches_within(
             && slot_cursor == chunk.slot_covs.len()
             && slot_cursor == chunk.slot_flops.len()
             && slot_cursor == chunk.slot_bytes.len()
-            && slot_cursor == chunk.slot_backends.len(),
-        "cost_log chunk has unused slot time/coverage/flops/bytes/backend values"
+            && slot_cursor == chunk.slot_backends.len()
+            && slot_cursor == chunk.slot_routing_imbalance.len(),
+        "cost_log chunk has unused slot time/coverage/flops/bytes/backend/imbalance values"
     );
     if batch_first_row < chunk.entries.len() || batches.is_empty() {
         batches.push(lists.finish(
@@ -494,6 +503,9 @@ struct SlotListBuilders {
     bytes: ListBuilder<Float32Builder>,
     /// Selected backend per slot, slot-aligned to `time` (same cursor).
     backend: ListBuilder<UInt8Builder>,
+    /// Routing imbalance per slot, slot-aligned to `time`; null for a row
+    /// without any.
+    routing_imbalance: ListBuilder<Float32Builder>,
     input: ListBuilder<StringBuilder>,
     /// String bytes appended to `input` since the last `finish`.
     slot_input_bytes: usize,
@@ -509,6 +521,8 @@ impl SlotListBuilders {
             flops: ListBuilder::new(Float32Builder::new()).with_field(item(DataType::Float32)),
             bytes: ListBuilder::new(Float32Builder::new()).with_field(item(DataType::Float32)),
             backend: ListBuilder::new(UInt8Builder::new()).with_field(item(DataType::UInt8)),
+            routing_imbalance: ListBuilder::new(Float32Builder::new())
+                .with_field(item(DataType::Float32)),
             input: ListBuilder::new(StringBuilder::new()).with_field(item(DataType::Utf8)),
             slot_input_bytes: 0,
         }
@@ -539,8 +553,15 @@ impl SlotListBuilders {
         self.bytes.append(true);
         self.backend
             .values()
-            .append_slice(&chunk.slot_backends[slots]);
+            .append_slice(&chunk.slot_backends[slots.clone()]);
         self.backend.append(true);
+        let imbalance = &chunk.slot_routing_imbalance[slots];
+        if imbalance.iter().any(|&ms| ms != 0.0) {
+            self.routing_imbalance.values().append_slice(imbalance);
+            self.routing_imbalance.append(true);
+        } else {
+            self.routing_imbalance.append_null();
+        }
         let mut start = 0;
         for &end in slot_input_ends {
             let json = std::str::from_utf8(&slot_input_json[start..end]).unwrap_or("null");
@@ -589,6 +610,7 @@ impl SlotListBuilders {
                 Arc::new(self.flops.finish()),
                 Arc::new(self.bytes.finish()),
                 Arc::new(self.backend.finish()),
+                Arc::new(self.routing_imbalance.finish()),
             ],
         )?)
     }
@@ -1206,6 +1228,7 @@ mod tests {
             slot_flops: vec![10.0, 20.0, 30.0, 40.0, 50.0, 0.0],
             slot_bytes: vec![1.0, 2.0, 3.0, 4.0, 5.0, 0.0],
             slot_backends: vec![0, 1, 0, 2, 0, 255],
+            slot_routing_imbalance: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.0],
             slot_inputs: vec![],
         })
         .unwrap();
@@ -1246,6 +1269,18 @@ mod tests {
         let backend1 = backend_col.value(1);
         let backend1 = backend1.as_any().downcast_ref::<UInt8Array>().unwrap();
         assert_eq!(backend1.values(), &[2, 0, 255]);
+        // slot_routing_imbalance_ms is null for a row with none, else the
+        // slot-aligned values.
+        let imbalance_col = batch
+            .column_by_name("slot_routing_imbalance_ms")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert!(imbalance_col.is_null(0));
+        let imbalance1 = imbalance_col.value(1);
+        let imbalance1 = imbalance1.as_any().downcast_ref::<Float32Array>().unwrap();
+        assert_eq!(imbalance1.values(), &[0.0, 0.25, 0.0]);
         let pool = batch
             .column(0)
             .as_any()
@@ -1353,6 +1388,7 @@ mod tests {
                 chunk.slot_flops.push(0.0);
                 chunk.slot_bytes.push(0.0);
                 chunk.slot_backends.push(0);
+                chunk.slot_routing_imbalance.push(0.0);
                 // Two-digit `m` so every row's JSON is the same length.
                 chunk.slot_inputs.push(
                     SingleGemmKernelInput {
@@ -1385,6 +1421,29 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// A cleared chunk is refilled by the next flush: every per-slot buffer
+    /// empties with it, or the next chunk carries the previous one's values.
+    #[test]
+    fn cleared_chunk_refills_like_a_fresh_one() {
+        let mut chunk = chunk_with_slot_inputs();
+        chunk.clear();
+        assert!(chunk.is_empty());
+        let src = chunk_with_slot_inputs();
+        chunk.entries.extend(src.entries);
+        chunk.group_logs.extend(src.group_logs);
+        chunk.slot_times.extend(src.slot_times);
+        chunk.slot_covs.extend(src.slot_covs);
+        chunk.slot_flops.extend(src.slot_flops);
+        chunk.slot_bytes.extend(src.slot_bytes);
+        chunk.slot_backends.extend(src.slot_backends);
+        chunk.slot_routing_imbalance.extend(src.slot_routing_imbalance);
+        chunk.slot_inputs.extend(src.slot_inputs);
+        assert_eq!(
+            cost_to_record_batches(&chunk).unwrap(),
+            cost_to_record_batches(&chunk_with_slot_inputs()).unwrap()
+        );
     }
 
     #[test]

@@ -151,6 +151,15 @@ pub struct LeafMetrics {
     pub m: Metrics4,
     pub coverage: CoverageFlags,
     pub backend_index: u8,
+    /// Time (ms) this call spends above the same call at a balanced
+    /// routed-expert histogram with the same total routed rows; `0` for every
+    /// leaf that does not price one (all but a fused EP MoE call whose time is
+    /// its busiest rank's). A leaf that reports it logs the balanced call's
+    /// FLOPs and bytes in `m`, so `m.time_ms - routing_imbalance_ms` with
+    /// `m.flops` / `m.bytes` describe one balanced call. Lives outside
+    /// [`Metrics4`] so the cache arrays stay four lanes; it fits the struct's
+    /// existing padding.
+    pub routing_imbalance_ms: f32,
 }
 
 impl LeafMetrics {
@@ -163,6 +172,7 @@ impl LeafMetrics {
         m: Metrics4::ZERO,
         coverage: CoverageFlags::EMPTY,
         backend_index: Self::NO_BACKEND,
+        routing_imbalance_ms: 0.0,
     };
 
     /// Cache-miss / empty placeholder: zero metrics flagged
@@ -172,6 +182,7 @@ impl LeafMetrics {
         m: Metrics4::ZERO,
         coverage: CoverageFlags::NO_COVERAGE,
         backend_index: Self::NO_BACKEND,
+        routing_imbalance_ms: 0.0,
     };
 
     /// Serial composition of aggregate NODES (a `Sum` / `Max` fold in
@@ -182,6 +193,7 @@ impl LeafMetrics {
     pub fn add(&mut self, other: LeafMetrics) {
         self.m.add_scaled(other.m, 1.0);
         self.coverage |= other.coverage;
+        self.routing_imbalance_ms += other.routing_imbalance_ms;
     }
 
     /// Fan-in of per-request LEAF evals into ONE aggregating leaf slot — the
@@ -204,6 +216,7 @@ impl LeafMetrics {
     /// through unchanged (the repeated layer has the same per-leaf coverage).
     pub fn scale(&mut self, factor: f32) {
         self.m.scale(factor);
+        self.routing_imbalance_ms *= factor;
     }
 }
 
@@ -281,6 +294,7 @@ mod tests {
             },
             coverage: CoverageFlags::EMPTY,
             backend_index: backend,
+            routing_imbalance_ms: 0.0,
         }
     }
 

@@ -152,6 +152,19 @@ pub fn cost_log_schema() -> Arc<Schema> {
             false,
         )
         .with_metadata([("none".to_string(), LeafMetrics::NO_BACKEND.to_string())].into()),
+        // Per-slot routing imbalance (slot-aligned to `slot_time_ms`): the time
+        // a leaf spends above the same call at a balanced routed-expert
+        // histogram with the same total routed rows
+        // (`LeafMetrics::routing_imbalance_ms`; today only a fused EP MoE call,
+        // whose time is its busiest rank's). Such a leaf logs the balanced
+        // call's FLOPs / bytes in `slot_flops` / `slot_bytes`. Null for a row
+        // in which every slot is `0`, so a run without such a leaf stores
+        // nothing. Appended last: append-only, so old readers are unaffected.
+        Field::new(
+            "slot_routing_imbalance_ms",
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, false))),
+            true,
+        ),
     ]))
 }
 

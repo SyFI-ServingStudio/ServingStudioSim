@@ -664,6 +664,7 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
             },
             coverage: CoverageFlags::EMPTY,
             backend_index: LeafMetrics::NO_BACKEND,
+            routing_imbalance_ms: 0.0,
         }
     }
 

@@ -676,6 +676,7 @@ mod tests {
             },
             coverage: CoverageFlags::EMPTY,
             backend_index: LeafMetrics::NO_BACKEND,
+            routing_imbalance_ms: 0.0,
         }
     }
 
@@ -925,6 +926,7 @@ mod tests {
                     },
                     coverage: CoverageFlags::EMPTY,
                     backend_index: LeafMetrics::NO_BACKEND,
+                    routing_imbalance_ms: 0.0,
                 }
             }
             fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {

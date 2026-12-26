@@ -105,6 +105,12 @@ impl ExpertDemand {
         }
     }
 
+    /// Uniform routing over `num_experts` at one layer's resolution: the
+    /// demand a forced-balance reference carries, which it does not read.
+    pub fn uniform(num_experts: u32) -> Self {
+        Self::popularity_summed(&RoutingDistribution::uniform(num_experts))
+    }
+
     /// Bind a recorded corpus to one MoE callable: its verify width and the
     /// layers it covers. The fold seed is shared with the popularity path so
     /// both sources are reproducible the same way.
