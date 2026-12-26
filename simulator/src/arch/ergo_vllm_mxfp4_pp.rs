@@ -999,7 +999,7 @@ mod tests {
         }
 
         let batch = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: 514,
                 prefill_tokens: 512,
@@ -1038,7 +1038,7 @@ mod tests {
             .unwrap();
 
         let hit = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,
@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(slots[i_pre].m.time_ms, 0.0);
 
         let prompt1 = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,

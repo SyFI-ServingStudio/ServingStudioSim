@@ -39,6 +39,8 @@ pub struct ResolvedPrefillContext {
     own_prefix_tokens: u32,
     declared_prefix_tokens: u32,
     resident_prefix_tokens: u32,
+    /// Of the resident prefix, what this request read from a host tier.
+    tier_read_tokens: u32,
     prefill_tokens_to_compute: u32,
     post_prefill_context_tokens: u32,
     processed_prefill_tokens: u32,
@@ -82,6 +84,7 @@ impl ResolvedPrefillContext {
             own_prefix_tokens: session_input.own_prefix_tokens(),
             declared_prefix_tokens,
             resident_prefix_tokens,
+            tier_read_tokens: 0,
             prefill_tokens_to_compute,
             post_prefill_context_tokens,
             processed_prefill_tokens: 0,
@@ -107,6 +110,12 @@ impl ResolvedPrefillContext {
 
     pub fn resident_prefix_tokens(self) -> u32 {
         self.resident_prefix_tokens
+    }
+
+    /// The part of [`Self::resident_prefix_tokens`] this request's own read
+    /// brought back from a host tier.
+    pub fn tier_read_tokens(self) -> u32 {
+        self.tier_read_tokens
     }
 
     pub fn declared_prefix_tokens(self) -> u32 {
@@ -145,6 +154,11 @@ impl ResolvedPrefillContext {
             .checked_add(self.active_chunk_tokens)
             .expect("processed prefill token count overflow");
         self.active_chunk_tokens = 0;
+    }
+
+    fn with_tier_read_tokens(mut self, tokens: u32) -> Self {
+        self.tier_read_tokens = tokens;
+        self
     }
 
     fn with_cache_return_metadata(

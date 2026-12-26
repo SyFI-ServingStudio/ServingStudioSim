@@ -198,7 +198,12 @@ residency.
 The pipeline head may put host tiers behind its prefix cache, and
 `chunked_prefill` behind each attention DP rank's (any arch; per-rank bytes are
 the rank's layout over its attention shards, `TierBytes::per_gpu`)
-(`PrefixTierSpec`: `dram_tier_*`, `ssd_tier_*`, `prefix_tier_*`). Each
+(`PrefixTierSpec`: `dram_tier_*`, `ssd_tier_*`, `prefix_tier_*`). A
+`chunked_prefill` model whose `prefix_redistribution` is not `None` stores KV its
+ranks replicate once per partition (`TierBytes::of_layout_once`), each rank
+reading an equal share over its own link, and prices the redistribution with
+the request's first chunk. That needs shared host memory plus an all-gather (or
+broadcast); support in vLLM is not verified. Each
 partition's `TierChain` (`kv/shared/tier_chain.rs`) keeps one entry per session
 per tier in tier tokens (one GPU's per-token bytes, `TierBytes`; a pipeline's
 folds the stages' layouts, `TierBytes::of_pipeline`), written through or as the victim

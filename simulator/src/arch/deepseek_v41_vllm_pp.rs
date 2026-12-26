@@ -1842,7 +1842,7 @@ mod tests {
         group.prefill_tokens = append;
         group.batch_tokens = append;
         UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -1990,7 +1990,7 @@ mod tests {
         );
         // An empty back-only step is accepted too (the stash probe's base).
         let mut empty = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![ArchGroupInput::default()],
             tokens_per_source_rank: Vec::new(),
             back_pass: Some(vec![vec![(1000, 128)]]),

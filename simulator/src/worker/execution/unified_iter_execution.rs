@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::contract::{
+    ArchGroupInput, IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput,
+};
 use crate::common::{SharedRequests, Time};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
@@ -31,8 +33,8 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         out: &mut UnifiedArchInput,
     ) {
         let num_partitions = kv_store.num_partitions();
-        let broadcasts_prefix = self.model.broadcasts_prefill_prefix();
-        out.cp_prefix_broadcast_tokens.clear();
+        let redistribution = self.model.prefix_redistribution();
+        out.redistributed_prefix_tokens.clear();
         out.groups
             .resize_with(num_partitions, ArchGroupInput::default);
         out.groups.truncate(num_partitions);
@@ -44,11 +46,15 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
                 let resolved_prefill = kv_store.resolved_prefill_context(request);
                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
                 // The first chunk starts where the resident prefix ends.
-                if broadcasts_prefix
-                    && prefix_tokens > 0
-                    && prefix_tokens == resolved_prefill.resident_prefix_tokens()
-                {
-                    out.cp_prefix_broadcast_tokens.push(prefix_tokens);
+                if prefix_tokens == resolved_prefill.resident_prefix_tokens() {
+                    let moved = match redistribution {
+                        PrefixRedistribution::None => 0,
+                        PrefixRedistribution::WholePrefix => prefix_tokens,
+                        PrefixRedistribution::TierReads => resolved_prefill.tier_read_tokens(),
+                    };
+                    if moved > 0 {
+                        out.redistributed_prefix_tokens.push(moved);
+                    }
                 }
                 group
                     .prefill_chunk_pairs

@@ -2794,7 +2794,7 @@ mod tests {
 
         assert!(normalize_input(
             &UnifiedArchInput {
-                cp_prefix_broadcast_tokens: Vec::new(),
+                redistributed_prefix_tokens: Vec::new(),
                 groups: vec![ArchGroupInput::default(), ArchGroupInput::default()],
                 tokens_per_source_rank: vec![],
                 back_pass: None,
@@ -2947,7 +2947,7 @@ mod tests {
 
     fn one_group(prefill: Vec<(u32, u32)>, decode: Vec<u32>) -> UnifiedArchInput {
         UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group(prefill, decode)],
             tokens_per_source_rank: vec![],
             back_pass: None,

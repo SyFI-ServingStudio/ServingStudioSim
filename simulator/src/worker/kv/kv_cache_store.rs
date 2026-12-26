@@ -702,6 +702,7 @@ impl TieredPrefixKv for KvCacheStore {
                 reader: session_id,
                 session_id: read_session,
                 hit,
+                resident_tokens: resident,
                 read,
                 phase: if into_dram {
                     ReadPhase::IntoDram
@@ -959,6 +960,11 @@ impl PrefixKv for KvCacheStore {
             });
             resolved_prefill =
                 resolved_prefill.with_cache_return_metadata(take_result.return_metadata);
+        }
+        if let Some(reads) = self.tier_reads.as_ref() {
+            let resident = u64::from(resolved_prefill.resident_prefix_tokens());
+            resolved_prefill =
+                resolved_prefill.with_tier_read_tokens(reads.tokens_read(request, resident) as u32);
         }
         self.ledger.set_prefill_context(request, resolved_prefill);
         self.reserve(request, partition, footprint, now);

@@ -872,7 +872,7 @@ mod tests {
     fn prefill_multiplier_scales_only_prefill_bearing_iterations() {
         let model = crate::test_helpers::FakeModel::for_ms(2.0);
         let decode = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![grp(&[100, 200])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,

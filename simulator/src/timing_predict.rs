@@ -50,8 +50,8 @@ use crate::arch::build::{
 };
 use crate::arch::contract::{
     ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel,
-    IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput,
-    SpeculativeUnifiedModel, UnifiedArchInput,
+    IterwiseUnifiedModel, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput,
+    SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
 use crate::arch::{AttnArchSel, FfnArchSel, IterArchSel};
 use crate::common::{Time, TooLong, WorkerId};
@@ -175,10 +175,10 @@ struct PredictConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PredictCase {
-    /// Resident prefixes a context-parallel prefill arch copies to its peer
-    /// ranks this step, each one of the case's `prefix_len`s.
-    #[serde(default)]
-    cp_prefix_broadcast_tokens: Vec<u32>,
+    /// Prefix tokens the arch's ranks redistribute between them this step
+    /// (`UnifiedArchInput::redistributed_prefix_tokens`), one per request.
+    #[serde(default, alias = "cp_prefix_broadcast_tokens")]
+    redistributed_prefix_tokens: Vec<u32>,
     groups: Vec<PredictGroup>,
 }
 
@@ -642,10 +642,11 @@ fn iter_inputs(
         .into_iter()
         .enumerate()
         .map(|(idx, mut case)| {
-            let cp_prefix_broadcast_tokens = std::mem::take(&mut case.cp_prefix_broadcast_tokens);
+            let redistributed_prefix_tokens = std::mem::take(&mut case.redistributed_prefix_tokens);
             ensure!(
-                cp_prefix_broadcast_tokens.is_empty() || model.broadcasts_prefill_prefix(),
-                "case {idx}: cp_prefix_broadcast_tokens needs a context-parallel prefill arch"
+                redistributed_prefix_tokens.is_empty()
+                    || model.prefix_redistribution() != PrefixRedistribution::None,
+                "case {idx}: redistributed_prefix_tokens needs an arch that redistributes prefixes"
             );
             // Mirror `UnifiedIterExecution`: exact ragged EP source sizes are a
             // model-declared input capability, derived from the same DP groups.
@@ -658,7 +659,7 @@ fn iter_inputs(
                 Vec::new()
             };
             let input = UnifiedArchInput {
-                cp_prefix_broadcast_tokens,
+                redistributed_prefix_tokens,
                 groups,
                 tokens_per_source_rank,
                 back_pass: None,

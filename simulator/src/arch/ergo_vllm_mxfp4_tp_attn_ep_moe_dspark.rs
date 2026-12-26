@@ -2384,7 +2384,7 @@ mod tests {
                 })
                 .collect();
             let batch = UnifiedArchInput {
-                cp_prefix_broadcast_tokens: Vec::new(),
+                redistributed_prefix_tokens: Vec::new(),
                 groups,
                 tokens_per_source_rank: vec![514; usize::from(dp_size)],
                 back_pass: None,
@@ -2706,7 +2706,7 @@ mod tests {
             .unwrap();
 
         let ns_hit = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![crate::arch::ArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,

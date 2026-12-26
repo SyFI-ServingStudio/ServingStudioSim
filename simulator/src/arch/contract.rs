@@ -146,11 +146,11 @@ mod arch_group_input_tests {
 /// `tokens_per_source_rank`). Dense local has a single group and no routing.
 #[derive(Clone, Debug, Default)]
 pub struct UnifiedArchInput {
-    /// Resident prefix lengths a context-parallel prefill copies to its peer
-    /// ranks this step: one per request whose first chunk follows a cached
-    /// prefix (later chunks find it on every rank). Empty unless the model
-    /// [`broadcasts_prefill_prefix`](IterwiseUnifiedModel::broadcasts_prefill_prefix).
-    pub cp_prefix_broadcast_tokens: Vec<u32>,
+    /// Prefix tokens the attention ranks redistribute between them this step,
+    /// one entry per request whose first chunk needs it (later chunks find
+    /// the prefix on every rank): which tokens is the model's
+    /// [`prefix_redistribution`](IterwiseUnifiedModel::prefix_redistribution).
+    pub redistributed_prefix_tokens: Vec<u32>,
     pub groups: Vec<ArchGroupInput>,
     pub tokens_per_source_rank: Vec<u32>,
     /// Deferred back pass (`Some` only under a worker's back batching, see
@@ -161,6 +161,32 @@ pub struct UnifiedArchInput {
     /// cut layer's `write_kv`. Each entry owns one lm-head row. `None` is the
     /// ordinary forward, where the step's own rows run every layer.
     pub back_pass: Option<Vec<Vec<(u32, u32)>>>,
+}
+
+/// What an arch whose attention ranks replicate an active request's KV does
+/// with a prefix the ranks hold once between them. It decides what the host
+/// tiers store: once per partition, every rank holding and reading an equal
+/// share over its own link, needs a redistribution to follow the read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefixRedistribution {
+    /// None: every rank stores, and reads back over its own link, all of what
+    /// it holds, replicas included.
+    #[default]
+    None,
+    /// HBM keeps a retained context once between the ranks (it costs one
+    /// copy), and so do the host tiers. A request's first chunk copies its
+    /// whole resident prefix, read back or not, to every rank.
+    WholePrefix,
+    /// HBM keeps a retained context on every rank; the host tiers store it
+    /// once. A request's first chunk gathers what it read from a tier.
+    TierReads,
+}
+
+impl PrefixRedistribution {
+    /// Whether the host tiers store a context once per partition.
+    pub fn stores_tiers_once(self) -> bool {
+        self != Self::None
+    }
 }
 
 /// Iter-wise query face for co-located workers: one call costs the whole
@@ -174,13 +200,12 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Whether an active request's KV is replicated over its attention ranks
-    /// while a retained one is stored once between them: a request's first
-    /// chunk then broadcasts its resident prefix
-    /// (`UnifiedArchInput::cp_prefix_broadcast_tokens`), and a retained
-    /// context costs one copy.
-    fn broadcasts_prefill_prefix(&self) -> bool {
-        false
+    /// How a prefix stored once between the attention ranks comes back to
+    /// every rank that keeps a replica of it. A model that answers anything
+    /// but [`PrefixRedistribution::None`] prices the move in the step that
+    /// lists it (`UnifiedArchInput::redistributed_prefix_tokens`).
+    fn prefix_redistribution(&self) -> PrefixRedistribution {
+        PrefixRedistribution::None
     }
 
     /// Rows a deferred back pass keeps per request past the replay cut, when

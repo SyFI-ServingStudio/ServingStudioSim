@@ -6,6 +6,11 @@
 //! capacity and link, and all GPUs read their slices in parallel. Tiers are
 //! ordered fastest first.
 //!
+//! KV the ranks replicate is stored either by every rank whole
+//! ([`TierBytes::of_layout`]) or, for a model that redistributes what it reads
+//! ([`crate::arch::contract::PrefixRedistribution`]), once between the ranks
+//! ([`TierBytes::of_layout_once`]): each then holds and reads an equal share.
+//!
 //! A write-through tier ([`TierWrites::EveryContext`]) receives every finished
 //! context, as LMCache and vLLM's offloading connector store a request's KV
 //! when it finishes, and evicts on its own. A victim tier
@@ -190,6 +195,15 @@ impl TierBytes {
                 .map(|part| part.bytes_per_entry)
                 .sum(),
         }
+    }
+
+    /// [`Self::of_layout`] with each part's replicas stored once.
+    pub fn of_layout_once(layout: &KvCacheLayout) -> Self {
+        let mut once = layout.clone();
+        for part in &mut once.parts {
+            part.bytes_per_entry = part.one_copy_bytes_per_entry();
+        }
+        Self::of_layout(&once)
     }
 
     /// What one of the `ranks` GPUs a partition's bytes are spread over
@@ -2674,6 +2688,24 @@ mod tests {
             ]
         );
         assert!(chain.take_events().is_empty());
+    }
+
+    /// Replicas stored once leave each rank an equal share; a part the ranks
+    /// already split, and a one-GPU layout, are unchanged.
+    #[test]
+    fn tier_bytes_stored_once_drop_the_replicas_only() {
+        use crate::arch::kv_layout::{KvCachePart, KvPrecision};
+        let part = |bytes| KvCachePart::per_token("kv", bytes, KvPrecision::FP8_E4M3);
+        let per_gpu = |layout: &KvCacheLayout, ranks| {
+            (
+                TierBytes::of_layout(layout).per_gpu(ranks).per_token,
+                TierBytes::of_layout_once(layout).per_gpu(ranks).per_token,
+            )
+        };
+        let layout = |part| KvCacheLayout::new().with_part(part);
+        assert_eq!(per_gpu(&layout(part(800).replicated(8)), 8), (800, 100));
+        assert_eq!(per_gpu(&layout(part(800).sharded(8)), 8), (100, 100));
+        assert_eq!(per_gpu(&layout(part(800)), 1), (800, 800));
     }
 
     #[test]

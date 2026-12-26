@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::arch::contract::{
-    IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeDecodeInput, UnifiedArchInput,
+    IterwiseUnifiedModel, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeDecodeInput,
+    UnifiedArchInput,
 };
 
 pub struct MinimaxM4TargetModel(pub MinimaxM4Model);
@@ -38,12 +39,24 @@ impl MinimaxM4TargetModel {
                 total_kv_len: g.total_kv_len,
             })
             .collect();
-        self.0.normalize(&SpeculativeArchInput {
+        let mut step = self.0.normalize(&SpeculativeArchInput {
             draft_tokens: 0,
             groups,
             tokens_per_source_rank: batch.tokens_per_source_rank.clone(),
             dsa_cp: Vec::new(),
-        })
+        })?;
+        let longest = batch.groups.iter().flat_map(|g| &g.prefill_chunk_pairs);
+        let longest = longest.map(|&(prefix, _)| prefix).max().unwrap_or(0);
+        for &read in &batch.redistributed_prefix_tokens {
+            if self.0.prefix_redistribute.is_none() || read > longest {
+                return Err(format!(
+                    "a tier read of {read} tokens fits no request's prefix, or this layout \
+                     redistributes none"
+                ));
+            }
+        }
+        step.redistributed_prefixes = batch.redistributed_prefix_tokens.clone();
+        Ok(step)
     }
 
     /// Splits one attention group's prefill batch over the context-parallel
@@ -78,7 +91,7 @@ impl MinimaxM4TargetModel {
             ));
         }
         let mut resident: Vec<u32> = group.prefill_chunk_pairs.iter().map(|c| c.0).collect();
-        for &prefix in &batch.cp_prefix_broadcast_tokens {
+        for &prefix in &batch.redistributed_prefix_tokens {
             let request = resident.iter().position(|&r| r == prefix && prefix > 0);
             let request = request.ok_or_else(|| {
                 format!("prefix broadcast of {prefix} tokens matches no request's prefix")
@@ -115,7 +128,7 @@ impl MinimaxM4TargetModel {
             ep_rank_tokens: ranks.iter().map(|r| r.rows).collect(),
             hisparse: Vec::new(),
             context_parallel: MinimaxM4AttnCpTpWorkletInput { ranks },
-            broadcast_prefixes: batch.cp_prefix_broadcast_tokens.clone(),
+            redistributed_prefixes: batch.redistributed_prefix_tokens.clone(),
         })
     }
 }
@@ -177,8 +190,8 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
         self.0.eval_checked(&step, slots, scratch, Some(inputs))
     }
 
-    fn broadcasts_prefill_prefix(&self) -> bool {
-        self.0.parallel.attention == AttentionPlacement::ContextParallel
+    fn prefix_redistribution(&self) -> PrefixRedistribution {
+        self.0.parallel.prefix_redistribution()
     }
 
     /// MSA2's forced current page and completed index groups make the

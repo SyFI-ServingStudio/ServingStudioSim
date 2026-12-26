@@ -458,7 +458,7 @@ where
             // Front unit: this step's rows, an empty back pass (they stop at
             // the cut). Back unit: the flushed entries alone, next on this GPU.
             let back = UnifiedArchInput {
-                cp_prefix_broadcast_tokens: Vec::new(),
+                redistributed_prefix_tokens: Vec::new(),
                 groups: vec![Default::default(); input.groups.len()],
                 tokens_per_source_rank: Vec::new(),
                 back_pass: input.back_pass.take(),

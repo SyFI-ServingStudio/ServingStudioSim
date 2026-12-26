@@ -41,7 +41,7 @@ pools:
         attn_gpu_memory_gb: 54.3
         batch_policy: mix
         dp_placement: vllm-least-loaded
-        dram_tier_gb: 4800
+        dram_tier_gb: 600.0
         dram_tier_gb_per_s: 50.0
         dram_tier_writes: hbm-evictions-exclusive
         external_decode: true
@@ -57,7 +57,7 @@ pools:
         prefix_tier_max_read_wait_ms: 1000.0
         prefix_tier_read_wait_policy: pass-over
         srpt: true
-        ssd_tier_gb: 16000.0
+        ssd_tier_gb: 2000.0
         ssd_tier_gb_per_s: 10.0
         ssd_tier_writes: dram-evictions
         type: chunked_prefill

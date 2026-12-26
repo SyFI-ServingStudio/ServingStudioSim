@@ -28,6 +28,7 @@
 //!
 //! ```text
 //! prefix_broadcast [CP prefill] resident prefixes entering the ranks this step
+//! tier_read_all_gather [TP prefill] prefixes read from the host tiers this step
 //! prologue        embed_lookup (BF16, vocab-parallel), [tp>1] embed_rs
 //! layer_0         MSA2 attention + dense FFN
 //! dense_layers    MSA2 attention + SwiGLU MXFP8 dense FFN          (x3)
@@ -93,7 +94,8 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 use crate::arch::contract::{
-    split_short_appends, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel,
+    split_short_appends, KvHostOffload, PrefixRedistribution, SpeculativeArchInput,
+    SpeculativeUnifiedModel,
 };
 use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::{
     dense_weight_bytes, graph_padded, DraftStage, DraftStep, ErgoBackends, ErgoDsparkCfg,
@@ -591,6 +593,23 @@ impl MinimaxM4Parallel {
         }
     }
 
+    /// How a prefix stored once between the ranks reaches the ranks that
+    /// replicate it. MSA2's one KV head and its index keys are whole on every
+    /// TP rank, so a target-only (prefill) TP group gathers its tier reads.
+    /// The speculative face lists none: its ranks each keep, and read, a
+    /// whole copy.
+    pub fn prefix_redistribution(&self) -> PrefixRedistribution {
+        match self.attention {
+            AttentionPlacement::ContextParallel => PrefixRedistribution::WholePrefix,
+            AttentionPlacement::HeadParallel if self.tp_size > 1 && self.draft_tokens == 0 => {
+                PrefixRedistribution::TierReads
+            }
+            AttentionPlacement::HeadParallel
+            | AttentionPlacement::DecodeContextParallel { .. }
+            | AttentionPlacement::RequestOwned => PrefixRedistribution::None,
+        }
+    }
+
     pub fn max_step_rows(&self) -> u32 {
         self.cudagraph_capture_sizes
             .iter()
@@ -630,6 +649,10 @@ impl MinimaxM4Parallel {
         }
     }
 }
+
+/// The largest share a tier read's all-gather moves at once: the top of the
+/// all-gather's measured sizes ([`FixedCollectiveKernel`]'s grid).
+const MAX_ALL_GATHER_BYTES: u64 = 1 << 28;
 
 // ---------------------------------------------------------------------------
 // KV cache layout
@@ -821,8 +844,10 @@ pub struct MinimaxM4Model {
     num_moe_layers: u32,
     num_aux_layers: u32,
     index_compress_ratio: u32,
-    /// Context-parallel prefill: resident prefixes copied to every rank.
-    prefix_broadcast: Option<Op<FixedCollectiveKernel>>,
+    /// Prefixes the ranks hold once between them, copied to every rank: a
+    /// context-parallel prefill's resident prefixes (broadcast), or what a
+    /// head-parallel TP prefill read from the host tiers (all-gather).
+    prefix_redistribute: Option<Op<FixedCollectiveKernel>>,
     embed_lookup: Op<ElementwiseKernel>,
     embed_rs: Option<Op<MoeEpReduceScatterKernel>>,
     layer0_attn: AttnSublayer,
@@ -990,7 +1015,7 @@ struct MultiStep {
     /// Under context parallelism: each rank's query segments (empty otherwise).
     context_parallel: MinimaxM4AttnCpTpWorkletInput,
     /// Resident prefixes (tokens) broadcast to the context-parallel ranks.
-    broadcast_prefixes: Vec<u32>,
+    redistributed_prefixes: Vec<u32>,
 }
 
 /// One copy per group running at once, maxed.
@@ -1401,12 +1426,21 @@ pub fn build(
     if draft.is_some() {
         weights = weights.with_draft(dspark_draft_weights(draft_cfg, tp, dp));
     }
-    let prefix_broadcast = context_parallel
-        .then(|| {
+    let redistribute = match parallel.prefix_redistribution() {
+        PrefixRedistribution::None => None,
+        PrefixRedistribution::WholePrefix => {
+            Some(("prefix_broadcast", ep, FixedCollectiveOp::Broadcast))
+        }
+        PrefixRedistribution::TierReads => {
+            Some(("tier_read_all_gather", tp, FixedCollectiveOp::AllGather))
+        }
+    };
+    let prefix_redistribute = redistribute
+        .map(|(suffix, ranks, op)| {
             atomic(
                 &name,
-                "prefix_broadcast",
-                nccl_collective(g, ep, FixedCollectiveOp::Broadcast),
+                suffix,
+                nccl_collective(g, ranks, op),
                 FixedCollectiveKernel::build,
                 bridge,
             )
@@ -1419,7 +1453,7 @@ pub fn build(
         num_moe_layers: model.num_moe_layers(),
         num_aux_layers: draft_cfg.num_aux_layers,
         index_compress_ratio: model.index_compress_ratio,
-        prefix_broadcast,
+        prefix_redistribute,
         embed_lookup,
         embed_rs,
         layer0_attn,
@@ -1594,7 +1628,10 @@ impl MinimaxM4Model {
 
     pub fn cost_tree(&self) -> CostTree {
         let mut b = CostTreeBuilder::new();
-        let broadcast = self.prefix_broadcast.as_ref().map(|op| op.compile(&mut b));
+        let broadcast = self
+            .prefix_redistribute
+            .as_ref()
+            .map(|op| op.compile(&mut b));
         let prologue = self.dp_max(&mut b, |b| {
             let mut ch = vec![self.embed_lookup.compile(b)];
             if let Some(rs) = &self.embed_rs {
@@ -1797,7 +1834,7 @@ impl MinimaxM4Model {
                 ep_rank_tokens,
                 hisparse,
                 context_parallel: Default::default(),
-                broadcast_prefixes: Vec::new(),
+                redistributed_prefixes: Vec::new(),
             });
         }
         let ep_rank_tokens = groups
@@ -1809,22 +1846,37 @@ impl MinimaxM4Model {
             ep_rank_tokens,
             hisparse,
             context_parallel: Default::default(),
-            broadcast_prefixes: Vec::new(),
+            redistributed_prefixes: Vec::new(),
         })
     }
 
-    /// One broadcast per prefix (every KV part of its tokens, one copy); the
-    /// slot logs their bytes together.
-    fn eval_prefix_broadcast(&self, prefixes: &[u32], ev: &mut Evaluator) {
-        let Some(op) = &self.prefix_broadcast else {
+    /// One collective per prefix (every KV part of its tokens, one copy); the
+    /// slot logs their bytes together. A broadcast carries the whole copy, an
+    /// all-gather one rank's share, in pieces no larger than the measured grid.
+    fn eval_prefix_redistribute(&self, prefixes: &[u32], ev: &mut Evaluator) {
+        let Some(op) = &self.prefix_redistribute else {
             return;
         };
         let (mut total, mut bytes) = (LeafMetrics::ZERO, 0);
         for &tokens in prefixes {
             let parts = self.kv_cache_layout.parts.iter();
-            let bytes_per_peer = parts.map(|p| p.one_copy_bytes_at(u64::from(tokens))).sum();
-            let input = FixedCollectiveKernelInput { bytes_per_peer };
-            total.add_fanin(op.kernel.eval(&input));
+            let copy: u64 = parts.map(|p| p.one_copy_bytes_at(u64::from(tokens))).sum();
+            let (bytes_per_peer, piece) = match self.parallel.prefix_redistribution() {
+                PrefixRedistribution::TierReads => (
+                    copy.div_ceil(u64::from(self.parallel.tp_size)),
+                    MAX_ALL_GATHER_BYTES,
+                ),
+                _ => (copy, u64::MAX),
+            };
+            let mut left = bytes_per_peer;
+            while left > 0 {
+                let bytes_per_peer = left.min(piece);
+                total.add_fanin(
+                    op.kernel
+                        .eval(&FixedCollectiveKernelInput { bytes_per_peer }),
+                );
+                left -= bytes_per_peer;
+            }
             bytes += bytes_per_peer;
         }
         ev.push(total, || {
@@ -1836,7 +1888,7 @@ impl MinimaxM4Model {
     }
 
     fn eval_step(&self, step: &MultiStep, ev: &mut Evaluator) {
-        self.eval_prefix_broadcast(&step.broadcast_prefixes, ev);
+        self.eval_prefix_redistribute(&step.redistributed_prefixes, ev);
         let tp = u32::from(self.parallel.tp_size);
         let sp_coll = |g: &GroupStep| MoeEpCollectiveKernelInput {
             per_rank_tokens: g.per_rank_rows.clone(),
@@ -2639,7 +2691,7 @@ pub(crate) mod tests {
                 prefill_tokens: rows,
                 ..Default::default()
             }],
-            cp_prefix_broadcast_tokens: broadcast.to_vec(),
+            redistributed_prefix_tokens: broadcast.to_vec(),
             ..Default::default()
         }
     }
@@ -2670,7 +2722,10 @@ pub(crate) mod tests {
             assert_eq!(model.gpus_per_replica(), 8);
             assert_eq!(model.num_attn_dp_groups(), 1);
             assert_eq!(model.num_attn_shards(), 8);
-            assert!(model.broadcasts_prefill_prefix());
+            assert_eq!(
+                model.prefix_redistribution(),
+                PrefixRedistribution::WholePrefix
+            );
             for first in [true, false] {
                 let broadcast: &[u32] = if first { &[65_536] } else { &[] };
                 let slots = cp_slot_inputs(&model, &cp_batch(&[(65_536, 8192)], broadcast));
@@ -2715,6 +2770,46 @@ pub(crate) mod tests {
                 assert_eq!(lm_head.iter().sum::<u64>(), 1);
                 assert_eq!(lm_head.last(), Some(&1));
             }
+        }
+    }
+
+    /// A TP group gathers what it read from the host tiers, each rank its
+    /// 1/8 share, in pieces of the measured grid; DP and the owner layout keep
+    /// one copy per partition and gather nothing.
+    #[test]
+    fn a_tp_prefill_gathers_its_tier_reads() {
+        let target = |p| {
+            MinimaxM4TargetModel(build_with(MinimaxM4Parallel {
+                draft_tokens: 0,
+                ..p
+            }))
+        };
+        let model = target(parallel(8, 1));
+        assert_eq!(
+            model.prefix_redistribution(),
+            PrefixRedistribution::TierReads
+        );
+        for read in [0u32, 100_000, 200_000] {
+            let reads: Vec<u32> = (read > 0).then_some(read).into_iter().collect();
+            let slots = cp_slot_inputs(&model, &cp_batch(&[(200_000, 4096)], &reads));
+            let (_, input) = slots
+                .iter()
+                .find(|(name, _)| name.ends_with(".tier_read_all_gather"))
+                .unwrap();
+            assert_eq!(input["bytes_per_peer"], u64::from(read) * 68 * 274 / 8);
+        }
+        // More than the request's prefix cannot have been read.
+        assert!(model
+            .check_input(&cp_batch(&[(200_000, 4096)], &[200_001]))
+            .is_err());
+        for p in [parallel(1, 8), owner(8, 1), owner(4, 2)] {
+            let model = target(p);
+            assert_eq!(model.prefix_redistribution(), PrefixRedistribution::None);
+            assert!(model
+                .cost_log_manifest()
+                .slots
+                .iter()
+                .all(|slot| !slot.name.contains("tier_read")));
         }
     }
 
@@ -2862,7 +2957,7 @@ mod work_map_tests {
     use std::collections::BTreeSet;
 
     /// Communication locations, which no necessary-work map lists.
-    const COMMUNICATION: [&str; 21] = [
+    const COMMUNICATION: [&str; 22] = [
         "_all_reduce",
         "_all_reduce_large",
         ".q_to_owner",
@@ -2873,6 +2968,7 @@ mod work_map_tests {
         ".q_to_rows",
         ".new_kv_all_gather",
         ".prefix_broadcast",
+        ".tier_read_all_gather",
         ".o_to_heads",
         ".embed_rs",
         ".row_all_gather",

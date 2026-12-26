@@ -46,6 +46,8 @@ pub(crate) struct ReadRecord {
     /// prefix's source.
     pub(crate) session_id: u32,
     pub(crate) hit: TierHit,
+    /// Context tokens HBM already held of the hit when the read started.
+    pub(crate) resident_tokens: u64,
     pub(crate) read: TierRead,
     pub(crate) phase: ReadPhase,
     /// HBM units it holds from its start, or from its hop when it lands in
@@ -214,6 +216,16 @@ impl TierReads {
         debug_assert_eq!(record.phase, ReadPhase::Landed);
         record.phase = ReadPhase::Restored;
         record
+    }
+
+    /// Of the `resident` prefix tokens `request` is admitted with, those its
+    /// read brought into HBM; 0 without a read.
+    pub(crate) fn tokens_read(&self, request: RequestId, resident: u64) -> u64 {
+        self.records.get(&request).map_or(0, |record| {
+            resident
+                .min(record.hit.tokens)
+                .saturating_sub(record.resident_tokens)
+        })
     }
 
     /// Count a session request admitted on `partition` with `declared`

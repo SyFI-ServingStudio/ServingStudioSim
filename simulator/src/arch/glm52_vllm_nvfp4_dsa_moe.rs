@@ -3573,7 +3573,7 @@ mod tests {
     #[test]
     fn input_lowering_preserves_each_prefill_request_boundary() {
         let input = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group(5, vec![64, 91], vec![(3, 2), (0, 3)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -3979,7 +3979,7 @@ mod tests {
     #[test]
     fn input_validation_rejects_wrong_group_count_and_context() {
         let too_many_groups = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![ArchGroupInput::default(); 2],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -3987,7 +3987,7 @@ mod tests {
         assert!(normalize_input(&too_many_groups, 4, 8_192).is_err());
 
         let bad_prefill = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group(1, vec![], vec![(0, 2)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -3995,7 +3995,7 @@ mod tests {
         assert!(normalize_input(&bad_prefill, 4, 8_192).is_err());
 
         let too_long = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group(0, vec![8_193], vec![])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -4007,7 +4007,7 @@ mod tests {
     fn a_batch_fits_one_sparse_attention_launch_or_is_rejected() {
         // 65535 rows run: one prefill of 65000 plus 535 decodes.
         let fits = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group(65_000, vec![100_000; 535], vec![(0, 65_000)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -4015,7 +4015,7 @@ mod tests {
         assert!(normalize_input(&fits, 4, 202_752).is_ok());
 
         let over = UnifiedArchInput {
-            cp_prefix_broadcast_tokens: Vec::new(),
+            redistributed_prefix_tokens: Vec::new(),
             groups: vec![group(65_000, vec![100_000; 536], vec![(0, 65_000)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,

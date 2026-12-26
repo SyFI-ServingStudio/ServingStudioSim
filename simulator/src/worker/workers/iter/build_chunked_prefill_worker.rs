@@ -7,7 +7,7 @@
 //! unless the selector asks for `plain` chunking.
 //!
 //! A model that broadcasts a cached prefix to its context-parallel ranks
-//! (`broadcasts_prefill_prefix`) keeps a retained context in one copy, so it
+//! (`PrefixRedistribution::WholePrefix`) keeps a retained context in one copy, so it
 //! costs `1 / num_attn_shards` of an active one.
 //!
 //! Host tiers, if the config has any, sit behind each attention DP rank's
@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::arch::contract::IterwiseUnifiedModel;
+use crate::arch::contract::{IterwiseUnifiedModel, PrefixRedistribution};
 use crate::common::{PoolId, SharedRequests, WorkerId};
 use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{
@@ -121,10 +121,16 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         &kv_accounting,
         num_partitions,
     );
-    let retained_scale = if model.broadcasts_prefill_prefix() {
+    let redistribution = model.prefix_redistribution();
+    let retained_scale = if redistribution == PrefixRedistribution::WholePrefix {
         RetainedScale::one_of(model.num_attn_shards())
     } else {
         RetainedScale::ONE
+    };
+    let partition_tier_bytes = if redistribution.stores_tiers_once() {
+        TierBytes::of_layout_once(&kv_cache_layout)
+    } else {
+        TierBytes::of_layout(&kv_cache_layout)
     };
     let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
@@ -137,7 +143,7 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
     );
     let (kv_store, tier_bytes) = with_hisparse_host_tier(
         kv_store,
-        TierBytes::of_layout(&kv_cache_layout).per_gpu(model.num_attn_shards()),
+        partition_tier_bytes.per_gpu(model.num_attn_shards()),
         model.kv_host_offload(),
         model.num_attn_shards(),
         &config,
@@ -191,26 +197,29 @@ mod tests {
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
     use crate::timing::LeafMetrics;
     use crate::worker::iter_worker::IterWorker;
+    use crate::worker::kv::{TierSpec, TierWrites, DRAM_TIER};
     use crate::worker::types::WorkerMsgCommon;
 
-    /// Records its inputs; one KV byte per token on each of two ranks.
+    /// Records its inputs; `rank_bytes` KV bytes per token on each of two ranks.
     struct ReplicatedModel {
-        broadcasts: bool,
+        rank_bytes: u64,
+        redistribution: PrefixRedistribution,
         steps: Mutex<Vec<UnifiedArchInput>>,
     }
 
     impl ReplicatedModel {
-        fn new(broadcasts: bool) -> Arc<Self> {
+        fn new(redistribution: PrefixRedistribution) -> Arc<Self> {
             Arc::new(Self {
-                broadcasts,
+                rank_bytes: 1,
+                redistribution,
                 steps: Mutex::default(),
             })
         }
     }
 
     impl IterwiseUnifiedModel for ReplicatedModel {
-        fn broadcasts_prefill_prefix(&self) -> bool {
-            self.broadcasts
+        fn prefix_redistribution(&self) -> PrefixRedistribution {
+            self.redistribution
         }
 
         fn eval_iter(
@@ -228,8 +237,9 @@ mod tests {
         }
 
         fn kv_cache_layout(&self) -> KvCacheLayout {
-            KvCacheLayout::new()
-                .with_part(KvCachePart::per_token("kv", 1, KvPrecision::FP8_E4M3).replicated(2))
+            KvCacheLayout::new().with_part(
+                KvCachePart::per_token("kv", self.rank_bytes, KvPrecision::FP8_E4M3).replicated(2),
+            )
         }
     }
 
@@ -256,13 +266,13 @@ mod tests {
     /// prefix is broadcast once, with the request's first chunk.
     #[test]
     fn a_resident_prefix_is_broadcast_with_the_first_chunk_only() {
-        for broadcasts in [true, false] {
+        for redistribution in EVERY {
             let store = shared_with(&[(0, 10, 1), (1, 2, 1)]);
             for (id, prefix_tokens) in [(0, 100), (1, 8)] {
                 store.borrow_mut()[RequestId(id)].request.definition.session =
                     SessionInput::PinnedPrefix { prefix_tokens };
             }
-            let model = ReplicatedModel::new(broadcasts);
+            let model = ReplicatedModel::new(redistribution);
             let mut worker = worker(&model, &store, worker_config());
             let mut events = Vec::new();
             for id in 0..2 {
@@ -282,9 +292,10 @@ mod tests {
             );
             let broadcast: Vec<_> = steps
                 .iter()
-                .map(|s| s.cp_prefix_broadcast_tokens.clone())
+                .map(|s| s.redistributed_prefix_tokens.clone())
                 .collect();
-            if broadcasts {
+            // Nothing was read from a tier: only the whole-prefix rule moves any.
+            if redistribution == PrefixRedistribution::WholePrefix {
                 assert_eq!(broadcast, [vec![100], vec![], vec![8]]);
             } else {
                 assert!(broadcast.iter().all(Vec::is_empty));
@@ -303,7 +314,7 @@ mod tests {
             declared_prefix_tokens,
             session_start_time: Time::ZERO,
         };
-        let cached = |broadcasts: bool| -> usize {
+        let cached = |redistribution| -> usize {
             let store = shared_with(&[(0, 4, 1), (1, 4, 1), (2, 4, 1)]);
             for id in 0..3 {
                 store.borrow_mut()[RequestId(id)].request.definition.session =
@@ -313,7 +324,7 @@ mod tests {
                 attn_kv_bytes: 10,
                 ..worker_config()
             };
-            let mut worker = worker(&ReplicatedModel::new(broadcasts), &store, config);
+            let mut worker = worker(&ReplicatedModel::new(redistribution), &store, config);
             let mut events = Vec::new();
             for id in 0..3 {
                 worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
@@ -326,9 +337,94 @@ mod tests {
                 .filter(|&id| worker.retained_prefix_tokens(session(id.into(), 4)) == 4)
                 .count()
         };
-        assert_eq!(cached(true), 3);
-        assert!(cached(false) < 3);
+        assert_eq!(cached(PrefixRedistribution::WholePrefix), 3);
+        assert!(cached(PrefixRedistribution::None) < 3);
+        assert_eq!(
+            cached(PrefixRedistribution::TierReads),
+            cached(PrefixRedistribution::None)
+        );
     }
+
+    /// Session 0's 40-token context (2 bytes a token on both ranks) leaves HBM
+    /// for DRAM when session 1 needs the room, and its next round reads it
+    /// back at 1 byte per ms and link. Stored once, each rank holds and reads
+    /// one byte a token: half the time and half the space of whole replicas.
+    /// The read is redistributed once, with the round's first chunk.
+    #[test]
+    fn a_tier_stored_once_is_read_over_every_link_and_redistributed_once() {
+        for redistribution in EVERY {
+            let store = shared_with(&[(0, 40, 1), (1, 40, 1), (2, 6, 1)]);
+            for (id, session_id, declared_prefix_tokens) in [(0, 0, 0), (1, 1, 0), (2, 0, 40)] {
+                store.borrow_mut()[RequestId(id)].request.definition.session =
+                    SessionInput::Session {
+                        prefix_source: None,
+                        session_id,
+                        declared_prefix_tokens,
+                        session_start_time: Time::ZERO,
+                    };
+            }
+            let model = Arc::new(ReplicatedModel {
+                rank_bytes: 2,
+                redistribution,
+                steps: Mutex::default(),
+            });
+            let config = WorkerConfig {
+                attn_kv_bytes: 100,
+                prefix_tiers: vec![TierSpec {
+                    name: DRAM_TIER,
+                    capacity_gb: 1e-6,
+                    read_gb_per_s: 1e-6,
+                    writes: TierWrites::EvictionsExclusive,
+                }],
+                ..worker_config()
+            };
+            let mut worker = worker(&model, &store, config);
+            let mut events = Vec::new();
+            for id in 0..2 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+                for ms in 0..20 {
+                    worker.tick(Time::from_ms(f64::from(20 * id + ms)), &mut events);
+                }
+            }
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+            let (mut first, mut before) = (None, model.steps.lock().unwrap().len());
+            let start = before;
+            for ms in 40..200 {
+                worker.tick(Time::from_ms(f64::from(ms)), &mut events);
+                let steps = model.steps.lock().unwrap().len();
+                if first.is_none() && steps > before {
+                    first = Some(ms - 40);
+                }
+                before = steps;
+            }
+            let steps = model.steps.lock().unwrap();
+            let round: Vec<_> = steps[start..]
+                .iter()
+                .map(|s| {
+                    (
+                        s.groups[0].prefill_chunk_pairs.clone(),
+                        s.redistributed_prefix_tokens.clone(),
+                    )
+                })
+                .collect();
+            let (ms, moved) = match redistribution {
+                PrefixRedistribution::None => (80, vec![]),
+                _ => (40, vec![40]),
+            };
+            assert_eq!(first, Some(ms), "{redistribution:?}");
+            assert_eq!(
+                round,
+                [(vec![(40, 4)], moved), (vec![(44, 2)], vec![])],
+                "{redistribution:?}"
+            );
+        }
+    }
+
+    const EVERY: [PrefixRedistribution; 3] = [
+        PrefixRedistribution::None,
+        PrefixRedistribution::WholePrefix,
+        PrefixRedistribution::TierReads,
+    ];
 
     fn worker_config() -> WorkerConfig {
         WorkerConfig {
