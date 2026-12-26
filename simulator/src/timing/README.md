@@ -167,6 +167,11 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   reaches the input (`BackendCache::limit_reach`). Only a backend that runs no
   cell answers `NO_COVERAGE`.
 
+A slot whose answer still carries `NO_COVERAGE` (no backend measured or may
+extrapolate to it) aborts the run or timing-predict, naming the slot, kind,
+backends, GPU and input (`CostBuffers`): a missing measurement is never priced
+as 0 ms.
+
 Every lookup that leaves measured data (off the grid, on a masked cell, beyond
 the cells its backend can run, or with no coverage) warns once per
 `(kernel instance, axis, side)` / masked / reach / no-coverage key, naming the

@@ -378,7 +378,8 @@ fn tiles(bytes: u64) -> u32 {
 /// Pure input collapse.
 ///
 /// - Prefill request `(q, ctx)` scores `q` queries against `ctx / ratio`
-///   compressed keys (at least one).
+///   compressed keys (at least one; at least the call's query count, see
+///   below).
 /// - Decode rows collapse to one uniform `(batch, mean compressed context)`
 ///   cell: the paged kernel's scheduler splits the summed context evenly over
 ///   SMs, so total work follows the sum, which the mean preserves.
@@ -394,9 +395,15 @@ pub(crate) fn derive_work(input: &DeepseekV41IndexerOpInput, ratio: u32) -> Inde
             .expect("gathered index keys must fit u32");
         let per_call = (INDEXER_MAX_LOGITS_ELEMS / keys).max(1);
         prefill_logits.extend((0..queries).step_by(per_call as usize).map(|first| {
+            // The causal-tail rows have no cell with num_keys < num_queries. A
+            // short chunk with fewer compressed keys than queries (ctx < ratio
+            // x chunk: every fresh chunk of a ratio-2 layer) is priced at the
+            // nearest runnable shape, num_keys = num_queries. (vLLM's spans
+            // there: query i sees (prefix + 1 + i) / ratio keys.)
+            let num_queries = per_call.min(queries - first);
             DsaMqaLogitsPrefillKernelInput {
-                num_queries: per_call.min(queries - first),
-                num_keys: keys,
+                num_queries,
+                num_keys: keys.max(num_queries),
             }
         }));
         prefill_tile_bytes += u64::from(queries) * (4 * u64::from(keys) + topk_output);
@@ -470,7 +477,8 @@ mod tests {
             .iter()
             .map(|s| (s.num_queries, s.num_keys))
             .collect();
-        assert_eq!(shapes, vec![(128, 64), (3, 500)]);
+        // 64 compressed keys < 128 queries: priced at num_keys = num_queries.
+        assert_eq!(shapes, vec![(128, 128), (3, 500)]);
         assert_eq!(work.prefill_k_gather.num_tokens, 564);
         // decode: (4 * 2774 + 2 * 2048) / 4096 -> 4 tiles.
         assert_eq!(work.decode_topk.num_tokens, 4);
