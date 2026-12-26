@@ -85,6 +85,7 @@ impl DsaCpExchangeConfig {
             dtype: DType::Bf16,
             fabric: "nvlink".into(),
             max_total_tokens,
+            extra_total_tokens: Vec::new(),
         };
         Self {
             scatter: rows(RowScatterGatherDirection::Scatter),

@@ -43,6 +43,9 @@ pub struct MinimaxM4DenseMlpTpWorkletConfig {
     pub hidden_size: u32,
     pub intermediate_size: u32,
     pub max_total_tokens: u32,
+    /// Row totals the collectives exchange in equal splits besides their
+    /// standard sweep points (a full context-parallel chunk's).
+    pub extra_total_tokens: Vec<u32>,
     /// Padded rows from which the fused BF16 all-gather + GEMM competes with
     /// the gather + GEMM (`u32::MAX`: never built).
     pub fused_ag_min_rows: u32,
@@ -150,6 +153,7 @@ impl MinimaxM4DenseMlpTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
+                extra_total_tokens: cfg.extra_total_tokens.clone(),
             }),
             gate_up: fp8_gemm(2 * inter, cfg.hidden_size),
             act: SiluAndMulKernelConfig {
@@ -167,7 +171,7 @@ impl MinimaxM4DenseMlpTpWorklet {
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: cfg.max_total_tokens,
-                extra_total_tokens: Vec::new(),
+                extra_total_tokens: cfg.extra_total_tokens.clone(),
             }),
         }
     }
@@ -367,6 +371,7 @@ mod tests {
             hidden_size: 7168,
             intermediate_size: 18432,
             max_total_tokens: 8192,
+            extra_total_tokens: Vec::new(),
             fused_ag_min_rows: u32::MAX,
             fused_rs_min_rows: u32::MAX,
             gemm_backends: vec!["deepgemm_mxfp8"],

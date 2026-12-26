@@ -146,6 +146,11 @@ mod arch_group_input_tests {
 /// `tokens_per_source_rank`). Dense local has a single group and no routing.
 #[derive(Clone, Debug, Default)]
 pub struct UnifiedArchInput {
+    /// Resident prefix lengths a context-parallel prefill copies to its peer
+    /// ranks this step: one per request whose first chunk follows a cached
+    /// prefix (later chunks find it on every rank). Empty unless the model
+    /// [`broadcasts_prefill_prefix`](IterwiseUnifiedModel::broadcasts_prefill_prefix).
+    pub cp_prefix_broadcast_tokens: Vec<u32>,
     pub groups: Vec<ArchGroupInput>,
     pub tokens_per_source_rank: Vec<u32>,
     /// Deferred back pass (`Some` only under a worker's back batching, see
@@ -167,6 +172,15 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
     /// from outside the simulator (timing-predict) check first.
     fn check_input(&self, _batch: &UnifiedArchInput) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether an active request's KV is replicated over its attention ranks
+    /// while a retained one is stored once between them: a request's first
+    /// chunk then broadcasts its resident prefix
+    /// (`UnifiedArchInput::cp_prefix_broadcast_tokens`), and a retained
+    /// context costs one copy.
+    fn broadcasts_prefill_prefix(&self) -> bool {
+        false
     }
 
     /// Rows a deferred back pass keeps per request past the replay cut, when

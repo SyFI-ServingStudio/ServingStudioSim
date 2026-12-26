@@ -1408,6 +1408,7 @@ mod tests {
         // is the decode-member aggregate; prefill state stays in the pairs.
         let total_kv_len = decode.iter().sum::<u32>();
         UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: prefill_tokens + decode_tokens,
                 prefill_tokens,
@@ -1473,6 +1474,7 @@ mod tests {
             .contains("decode KV sum 16"));
         assert!(normalize_input(&unified(vec![(0, 0)], vec![])).is_err());
         let x = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,
@@ -1488,6 +1490,7 @@ mod tests {
             .unwrap_err()
             .contains("prefix+append overflow"));
         let x = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: 2,
                 prefill_tokens: 0,
@@ -1503,6 +1506,7 @@ mod tests {
             .unwrap_err()
             .contains("decode KV length sum overflow"));
         let x = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: u32::MAX,
                 prefill_tokens: u32::MAX,

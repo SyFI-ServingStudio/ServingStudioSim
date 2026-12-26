@@ -31,8 +31,7 @@ fn decode_step(groups: u32, requests: u32, kv_len: u32) -> UnifiedArchInput {
                 total_kv_len: kv_len * requests,
             })
             .collect(),
-        tokens_per_source_rank: Vec::new(),
-        back_pass: None,
+        ..Default::default()
     }
 }
 

@@ -1145,6 +1145,7 @@ mod tests {
             total_kv_len: 0,
         };
         let one = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(vec![(0, 4_096)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -1152,6 +1153,7 @@ mod tests {
         assert!(model.check_input(&one).is_ok());
         assert!(model.stages()[2].check_input(&one).is_ok());
         let too_long = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(vec![(131_000, 4_096)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,

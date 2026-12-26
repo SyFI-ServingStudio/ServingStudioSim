@@ -64,6 +64,15 @@ pub(crate) struct RetainedScale {
 impl RetainedScale {
     pub(crate) const ONE: Self = Self { num: 1, den: 1 };
 
+    /// One of the `copies` an active request's KV is replicated in.
+    pub(crate) fn one_of(copies: u16) -> Self {
+        assert!(copies > 0, "a retained entry keeps at least one copy");
+        Self {
+            num: 1,
+            den: u64::from(copies),
+        }
+    }
+
     /// The scaled charge of `units`, rounded up.
     pub(crate) fn charge(self, units: u64) -> u64 {
         if self == Self::ONE {
@@ -249,6 +258,8 @@ mod tests {
     #[test]
     fn the_unit_scale_leaves_charges_unchanged() {
         assert_eq!(RetainedScale::ONE.charge(12_345), 12_345);
+        assert_eq!(RetainedScale::one_of(8).charge(8 * 100 + 1), 101);
+        assert_eq!(RetainedScale::one_of(8).unscaled_within(100), 800);
         assert_eq!(RetainedScale::ONE.unscaled_within(u64::MAX), u64::MAX);
     }
 }

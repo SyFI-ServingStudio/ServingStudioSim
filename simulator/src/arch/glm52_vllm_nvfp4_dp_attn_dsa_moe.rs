@@ -445,6 +445,7 @@ fn build_configs_for(
             dtype: DType::Bf16,
             fabric: "nvlink".into(),
             max_total_tokens: u32::from(parallel.ep_size) * 8_192,
+            extra_total_tokens: Vec::new(),
         });
     Ok(Glm52VllmNvfp4DpAttnConfigs {
         parallel: parallel.clone(),
@@ -1575,6 +1576,7 @@ mod tests {
 
     fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
         UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(),
             groups,
             back_pass: None,

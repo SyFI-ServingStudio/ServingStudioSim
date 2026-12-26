@@ -136,6 +136,7 @@ _MEGA_MOE_SHARED_ARCHS = frozenset(
         "minimax_m4_tp_attn_ep_moe_dspark",
         "minimax_m4_dp_attn_ep_moe_dspark",
         "minimax_m4_owner_attn_ep_moe_dspark",
+        "minimax_m4_cp_prefill_ep_moe",
         "minimax_m4_pp",
     }
 )

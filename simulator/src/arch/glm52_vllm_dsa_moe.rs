@@ -2690,6 +2690,7 @@ mod tests {
     #[test]
     fn input_lowering_handles_prefill_decode_mixed_and_empty_groups() {
         let input = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![
                 group(5, vec![64, 91], vec![(3, 2), (0, 3)]),
                 ArchGroupInput::default(),
@@ -2745,6 +2746,7 @@ mod tests {
     #[test]
     fn input_validation_rejects_group_count_counts_context_and_overflow() {
         let empty = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput::default(); 2],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -2753,24 +2755,28 @@ mod tests {
         assert!(normalize_input(&empty, 1).is_err());
 
         let bad_prefill = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(1, vec![], vec![(0, 2)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
         };
         assert!(normalize_input(&bad_prefill, 1).is_err());
         let bad_decode = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(0, vec![0], vec![])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
         };
         assert!(normalize_input(&bad_decode, 1).is_err());
         let too_long = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(0, vec![TIMING_MAX_MODEL_LEN + 1], vec![])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
         };
         assert!(normalize_input(&too_long, 1).is_err());
         let overflow = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: u32::MAX,
                 prefill_tokens: u32::MAX,

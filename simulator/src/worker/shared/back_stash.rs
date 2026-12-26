@@ -69,6 +69,7 @@ pub fn back_window(layout: &KvCacheLayout) -> u32 {
 pub fn model_probe<M: IterwiseUnifiedModel>(model: Arc<M>, groups: usize) -> BackProbe {
     Arc::new(move |back: &[Vec<(u32, u32)>]| {
         let input = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput::default(); groups],
             tokens_per_source_rank: Vec::new(),
             back_pass: Some(back.to_vec()),

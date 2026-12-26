@@ -711,7 +711,8 @@ impl Deployment for UnifiedDeployment {
             }
             | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
                 draft_tokens: 0, ..
-            }) => {
+            }
+            | IterArchSel::MinimaxM4CpPrefillEpMoe { .. }) => {
                 ensure_chunked_prefill_worker("MiniMax-M4 target", &g.worker)?;
                 let model = Arc::new(arch_build::minimax_m4_target(
                     sel, &gpu_name, MODEL_NAME, bridge,
