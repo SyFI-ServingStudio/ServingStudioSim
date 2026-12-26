@@ -317,6 +317,8 @@ pub struct ErgoBackends {
     pub mega_moe: Vec<&'static str>,
     pub sandwich_norm: Vec<&'static str>,
     pub draft_attn: Vec<&'static str>,
+    /// The draft's fused all-reduce + norm launch; empty runs every draft TP
+    /// all-reduce on `draft_ar_large` (NCCL), small messages included.
     pub draft_ar_fusion: Vec<&'static str>,
     pub draft_ar_large: Vec<&'static str>,
 }
@@ -454,7 +456,9 @@ pub(crate) fn graph_padded(sizes: &[u32], tokens: u32) -> u32 {
 // quantization_config.layers, + k sequential Markov steps)
 
 struct DraftTpAllReduce {
-    fused: Op<AllReduceFusionKernel>,
+    /// `None` when the backends leave the fused launch out (`large` then
+    /// takes every all-reduce).
+    fused: Option<Op<AllReduceFusionKernel>>,
     large: Option<Op<AllReduceKernel>>,
     max_fused_tokens: u32,
     bytes_per_token: u64,
@@ -477,9 +481,22 @@ impl DraftTpAllReduce {
             fabric: Fabric::Nvlink,
             fused_token_limit: None,
         };
-        let max_fused_tokens = AllReduceFusionSpec::max_fused_tokens(&fused_cfg);
+        let fused = (!fused_cfg.backends.is_empty())
+            .then(|| {
+                let limit = AllReduceFusionSpec::max_fused_tokens(&fused_cfg);
+                atomic(
+                    prefix,
+                    suffix,
+                    fused_cfg,
+                    AllReduceFusionKernel::build,
+                    bridge,
+                )
+                .map(|op| (op, limit))
+            })
+            .transpose()?;
+        let max_fused_tokens = fused.as_ref().map_or(0, |(_, limit)| *limit);
         let max_rows = parallel.max_step_rows();
-        let large = if max_rows <= max_fused_tokens {
+        let large = if fused.is_some() && max_rows <= max_fused_tokens {
             None
         } else {
             Some(atomic(
@@ -496,13 +513,7 @@ impl DraftTpAllReduce {
             )?)
         };
         Ok(Self {
-            fused: atomic(
-                prefix,
-                suffix,
-                fused_cfg,
-                AllReduceFusionKernel::build,
-                bridge,
-            )?,
+            fused: fused.map(|(op, _)| op),
             large,
             max_fused_tokens,
             bytes_per_token: u64::from(hidden) * 2,
@@ -510,7 +521,10 @@ impl DraftTpAllReduce {
     }
 
     fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
-        let mut children = vec![self.fused.compile(b)];
+        let mut children = Vec::new();
+        if let Some(fused) = &self.fused {
+            children.push(fused.compile(b));
+        }
         if let Some(large) = &self.large {
             children.push(large.compile(b));
         }
@@ -519,13 +533,17 @@ impl DraftTpAllReduce {
 
     fn eval(&self, rows: u32, ev: &mut Evaluator) {
         let zero = rows == 0;
-        let use_fused = !zero && (rows <= self.max_fused_tokens || self.large.is_none());
-        push(
-            &self.fused,
-            AllReduceFusionKernelInput { num_tokens: rows },
-            !use_fused,
-            ev,
-        );
+        let use_fused = !zero
+            && self.fused.is_some()
+            && (rows <= self.max_fused_tokens || self.large.is_none());
+        if let Some(fused) = &self.fused {
+            push(
+                fused,
+                AllReduceFusionKernelInput { num_tokens: rows },
+                !use_fused,
+                ev,
+            );
+        }
         if let Some(large) = &self.large {
             push(
                 large,

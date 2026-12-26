@@ -2220,6 +2220,73 @@ pub enum IterArchSel {
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
     },
+    /// MiniMax-M4 (`arch::minimax_m4_ep_moe_dspark`) under request-owned
+    /// attention (tech report §3.3.1): every rank owns its requests' KV,
+    /// index cache, indexer and all-head MSA2 attention; W_q / W_o and the
+    /// dense FFN are TP over projection groups of `tp_size` ranks, `dp_size`
+    /// groups; NVFP4 MegaMoE EP = `tp_size * dp_size` on each owner's rows.
+    /// `draft_tokens: 0` runs the target alone (chunked-prefill worker).
+    MinimaxM4OwnerAttnEpMoeDspark {
+        #[serde(flatten)]
+        model: ModelSpec,
+        /// The DSpark checkpoint config (default `model/config/minimax_m4_dspark.json`).
+        #[serde(default)]
+        #[param(cache_key)]
+        draft_config: Option<String>,
+        /// Projection group width (W_q / W_o / dense FFN TP).
+        #[serde(default = "default_minimax_m4_parallel")]
+        #[param(default = 8, cache_key)]
+        tp_size: u16,
+        /// Projection groups sharing the routed expert group.
+        #[serde(default = "default_minimax_m4_tp_dp_size")]
+        #[param(default = 1, cache_key)]
+        dp_size: u16,
+        /// Which ranks attend a request: `owner` (the rank that holds it).
+        #[serde(default = "default_minimax_m4_attention_placement")]
+        #[param(string, default = "owner", choices = MINIMAX_M4_ATTENTION_PLACEMENTS, cache_key)]
+        attention_placement: String,
+        /// The MSA2 attention prologue, as the TP tag (`fused` | `separate`).
+        #[serde(default = "default_minimax_m4_attention_prologue")]
+        #[param(string, default = "fused", choices = MINIMAX_M4_ATTENTION_PROLOGUES, cache_key)]
+        attention_prologue: String,
+        #[serde(default = "default_minimax_m4_max_model_len")]
+        #[param(default = 1048576, cache_key)]
+        max_model_len: u32,
+        /// The per-rank step token budget (each owner's own rows).
+        #[serde(default = "default_ergo_max_batch_tokens")]
+        #[param(default = 8192, cache_key)]
+        max_batch_tokens: u32,
+        #[serde(default = "default_minimax_m4_draft_tokens")]
+        #[param(default = 7, cache_key)]
+        draft_tokens: u32,
+        /// Every DSpark draft TP all-reduce as an NCCL all-reduce instead of
+        /// the fused all-reduce + norm launch.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        draft_nccl_all_reduce: bool,
+        /// No M4 routing corpus exists: synthetic uniform by default.
+        #[serde(default)]
+        #[param(string, default = "uniform", choices = MARGINAL_ROUTING_KINDS, cache_key)]
+        routing: RoutingKind,
+        #[serde(default)]
+        #[param(cache_key)]
+        routing_seed: Option<u64>,
+        #[serde(default)]
+        #[param(cache_key)]
+        expert_popularity_file: Option<String>,
+        /// Redundant (EPLB) expert slots, as the TP tag.
+        #[serde(default)]
+        #[param(default = 0, cache_key)]
+        num_redundant_experts: u32,
+        /// Forced load balance, as the TP tag.
+        #[serde(default)]
+        #[param(default = false, cache_key)]
+        force_load_balance: bool,
+        /// Graph token sizes: each owner's rows pad up to the next one.
+        /// Empty: no padding.
+        #[serde(default)]
+        cudagraph_capture_sizes: Vec<u32>,
+    },
     /// MiniMax-M4 prefill under pipeline parallelism
     /// (`arch::minimax_m4_ep_moe_dspark::pp`): `pp_size` contiguous layer
     /// stages, each `dp_size` DP-attention ranks with NVFP4 MegaMoE EP =
@@ -2408,6 +2475,7 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4Pp { model, .. } => model,
         }
@@ -2442,6 +2510,7 @@ impl IterArchSel {
             | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
             | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4DpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4Pp { max_model_len, .. } => Ok(*max_model_len),
             Self::DeepseekV41Vllm {
@@ -3148,6 +3217,11 @@ fn default_ergo_max_batch_tokens() -> u32 {
 
 const MINIMAX_M4_INDEXER_SPLITS: [&str; 2] = ["replicated", "rows"];
 const MINIMAX_M4_ATTENTION_PROLOGUES: [&str; 2] = ["fused", "separate"];
+const MINIMAX_M4_ATTENTION_PLACEMENTS: [&str; 1] = ["owner"];
+
+fn default_minimax_m4_attention_placement() -> String {
+    "owner".to_string()
+}
 
 fn default_minimax_m4_parallel() -> u16 {
     8
