@@ -1,0 +1,47 @@
+--- norm.orig.py	2026-12-08 09:16:15.525909831 -0800
++++ final/norm.py	2026-12-08 10:55:20.891729824 -0800
+@@ -80,6 +80,7 @@
+     # fp8 cast params end
+     return_bf16: bool = False,
+     out_scale: float = 1.0,
++    nvfp4_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+ ) -> Any:
+     """RMSNorm 前向，可选融合 residual 加与 fp8 cast。
+ 
+@@ -199,6 +200,18 @@
+     else:
+         extra_sf_kernel_arg = None
+ 
++    if nvfp4_out is not None:
++        # MegaMoE routed NVFP4 copy (caller-owned, not returned): packed E2M1 int8 [.., N/2],
++        # E4M3 per-16 scales [.., N/16], FP32 per-token scale [..]; all contiguous, B == 1 or 3D
++        q4_out, sf4_out, ts_out = nvfp4_out
++        assert N % 16 == 0 and not PLATFORM.is_npu
++        assert q4_out.dtype in (torch.int8, torch.uint8) and q4_out.is_contiguous() and q4_out.numel() == B * M * N // 2
++        assert sf4_out.dtype == torch.float8_e4m3fn and sf4_out.is_contiguous() and sf4_out.numel() == B * M * N // 16
++        assert ts_out.dtype == torch.float32 and ts_out.is_contiguous() and ts_out.numel() == B * M
++        q4_arg = q4_out.view(torch.int8).view(B, M, N // 2)
++        sf4_arg = sf4_out.view(B, M, N // 16)
++        ts_arg = ts_out.view(B, M)
++
+     # ---- kernel ----
+     kernel = ops.norm_tl(
+         N,
+@@ -216,6 +229,7 @@
+         out_origin is not None,
+         2 if B == 1 else 3,
+         extra_sf_block_m,
++        nvfp4_out is not None,
+         x_stride_s=x.stride(1),
+         y_stride_s=out.stride(1),
+         residual_stride_s=residual.stride(1) if residual is not None else x.stride(1),
+@@ -233,6 +247,9 @@
+         sf_kernel_arg if sf_kernel_arg is not None else x,
+         extra_sf_kernel_arg if extra_sf_kernel_arg is not None else x,
+         out_origin if out_origin is not None else x,
++        q4_arg if nvfp4_out is not None else x,
++        sf4_arg if nvfp4_out is not None else x,
++        ts_arg if nvfp4_out is not None else x,
+     )
+ 
+     # ---- 返回打包 ----

@@ -259,3 +259,50 @@ def test_an_engine_cache_prunes_its_old_bases_and_unlabelled_tags(monkeypatch, t
         "vllm-newbase-sm100",
         "vllm-recent-sm100",
     ]
+
+
+def _derived(tmp_path, monkeypatch, content: bytes):
+    """A derived env `vllm_patched_env` of the manifest's vllm image, one patched file."""
+    import hashlib
+
+    installed = tmp_path / "patched.py"
+    installed.write_bytes(content)
+    monkeypatch.setitem(
+        images.DERIVED_IMAGES,
+        "vllm_patched_env",
+        {
+            "image": "vibesim-profiler-vllm:abc123-patched",
+            "base_env": "vllm_env",
+            "base_inputs": "abc123",
+            "files": {str(installed): hashlib.sha256(b"patched").hexdigest()},
+        },
+    )
+    monkeypatch.delenv(images.IMAGES_ENV, raising=False)
+
+
+def test_a_derived_image_runs_on_its_bases_manifest_only_with_its_patched_files(
+    tmp_path, monkeypatch
+):
+    # Catches: a derived env refused because its base image's manifest does not
+    # list it, or timing the unpatched kernel in the base image under its name.
+    _manifest(tmp_path, monkeypatch)
+    _derived(tmp_path, monkeypatch, b"patched")
+    env = resolve_profile_env("vllm_patched_env")
+    assert env.name == "vllm_patched_env"
+    assert env.python_executable == Path("/opt/v/.venv/bin/python")
+    _derived(tmp_path, monkeypatch, b"stock")
+    with pytest.raises(ValueError, match="patched.py differs"):
+        resolve_profile_env("vllm_patched_env")
+
+
+def test_a_derived_image_is_named_by_its_own_tag_and_never_runs_on_the_host(
+    tmp_path, monkeypatch
+):
+    _derived(tmp_path, monkeypatch, b"patched")
+    assert container_image("vllm_patched_env") == "vibesim-profiler-vllm:abc123-patched"
+    assert images.manifest_identity(
+        "vllm_patched_env", "vibesim-profiler-vllm:abc123-patched"
+    ) == ("vllm_env", "abc123")
+    monkeypatch.setenv(PROFILE_RUNTIME_ENV, "host")
+    with pytest.raises(ValueError, match="derived image"):
+        resolve_profile_env("vllm_patched_env")
