@@ -249,6 +249,12 @@ part, and the max concurrency, with no profile.db, GPU or log_dir
 at `raw/kv_cache.json`. For KV questions in general, use skill
 `dev-calculate-kv-cache-capacity`.
 
+**Weights before a run.** `uv run python -m launcher <preset> --weight-report`
+prints each pool group's weights per layer and component (params, bytes at the
+served precision, active params per token, per-GPU bytes, decode weight-read
+inputs), also structure only (`--weight-report-json` for the machine form; see
+`launcher/README.md`). An arch that declares no layout reports `weights: null`.
+
 ## GPU selection
 
 **Do not restrict how many GPUs the run may use unless there is a concrete

@@ -49,6 +49,8 @@ use crate::arch::kv_layout::{
     gqa_placement, ElementType, EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole,
     PartStorage,
 };
+use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
+use crate::arch::weight_layout::WeightLayout;
 use crate::common::Fabric;
 use crate::op::Op;
 use crate::timing::bridge::DType;
@@ -646,6 +648,7 @@ pub struct MinimaxM4Model {
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
     kv_cache_layout: KvCacheLayout,
+    weights: WeightLayout,
 }
 
 #[derive(Clone, Debug)]
@@ -958,6 +961,12 @@ pub fn build(
             .parts
             .retain(|part| part.model != ModelRole::Draft);
     }
+    let mut weights = model.weight_layout(
+        &MinimaxM4WeightPlacement::tp_dp(tp, dp).redundant(slots - model.n_routed_experts),
+    );
+    if draft.is_some() {
+        weights = weights.with_draft(dspark_draft_weights(draft_cfg, tp, dp));
+    }
     let mut out = MinimaxM4Model {
         name,
         parallel,
@@ -982,6 +991,7 @@ pub fn build(
         cost_flat: Vec::new(),
         n_slots: 0,
         kv_cache_layout: kv_layout,
+        weights,
     };
     let tree = out.cost_tree();
     out.n_slots = tree.n_slots();
@@ -1364,6 +1374,10 @@ impl SpeculativeUnifiedModel for MinimaxM4Model {
 
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
+    }
+
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        Some(self.weights.clone())
     }
 
     fn max_model_len(&self) -> u32 {

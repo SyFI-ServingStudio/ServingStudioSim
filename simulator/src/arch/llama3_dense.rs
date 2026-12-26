@@ -20,6 +20,7 @@ use crate::arch::kv_layout::{
     gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision,
 };
 use crate::arch::model_cfg::ModelCfg;
+use crate::arch::weight_layout::WeightLayout;
 use crate::op::Op;
 use crate::timing::kernels::{
     ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, RmsNormKernel,
@@ -70,6 +71,8 @@ pub struct Llama3DenseResolved {
 }
 
 pub struct Llama3DenseModel {
+    /// The weights it keeps, set by the builder that knows the model config.
+    pub weights: Option<WeightLayout>,
     pub name: String,
     pub num_layers: u32,
     /// The attention KV as one cache part, placed on the KV partition's ranks.
@@ -244,6 +247,7 @@ pub fn build(
     );
 
     let mut model = Llama3DenseModel {
+        weights: None,
         pre_attn,
         attn,
         post_attn,
@@ -346,6 +350,10 @@ impl Llama3DenseModel {
 }
 
 impl IterwiseUnifiedModel for Llama3DenseModel {
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weights.clone()
+    }
+
     fn kv_cache_layout(&self) -> KvCacheLayout {
         KvCacheLayout::new().with_part(self.kv_cache_part.clone())
     }

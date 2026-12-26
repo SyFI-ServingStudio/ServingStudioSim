@@ -85,6 +85,10 @@ impl IterwiseUnifiedModel for MinimaxM4TargetModel {
         self.0.kv_cache_layout.clone()
     }
 
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        Some(self.0.weights.clone())
+    }
+
     fn gpus_per_replica(&self) -> u16 {
         self.0.parallel.ep_size()
     }

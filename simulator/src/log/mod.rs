@@ -21,6 +21,7 @@ pub mod rows;
 pub mod run_meta;
 pub mod schemas;
 pub mod session;
+pub mod weights;
 
 pub use cost_logger::{cost_log_failures, remove_stale_cost_artifacts, CostLogPolicy, CostLogger};
 pub use kv_cache::{kv_cache_document, kv_cache_text, write_kv_cache};
@@ -42,3 +43,4 @@ pub use schemas::{
     ALL_STREAMS,
 };
 pub use session::LoggerSession;
+pub use weights::{weights_document, weights_text};

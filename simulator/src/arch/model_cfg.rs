@@ -14,6 +14,10 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use crate::arch::weight_layout::{
+    gqa_attention, AttentionDesc, LayerWeights, ModelWeights, WeightComponent, WeightFormat,
+    WeightLayout, WeightPlacement, WeightRole, WeightTensor,
+};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 
@@ -33,6 +37,8 @@ pub struct ModelCfg {
     pub num_layers: u32,
     pub dtype: DType,
     pub kv_dtype: DType,
+    /// Whether the LM head reuses the embedding table.
+    pub tie_word_embeddings: bool,
 }
 
 impl ModelCfg {
@@ -58,11 +64,97 @@ impl ModelCfg {
             num_layers: raw.num_hidden_layers,
             dtype,
             kv_dtype: dtype,
+            tie_word_embeddings: raw.tie_word_embeddings,
         })
     }
 }
 
 /// HuggingFace `config.json` shape (only the fields model_arch needs).
+/// How a dense Llama-style arch places its weights on one replica: attention
+/// cut over `attn_tp` ranks and kept by `attn_dp` DP groups, the MLP cut over
+/// `attn_tp × attn_dp` ranks; norms, embedding and LM head kept whole on every
+/// rank (the Llama arches price the full LM head on each rank).
+#[derive(Clone, Copy, Debug)]
+pub struct DenseWeightPlacement {
+    pub attn_tp: u32,
+    pub attn_dp: u32,
+}
+
+impl ModelCfg {
+    /// The dense GQA decoder's weights in its master dtype.
+    pub fn weight_layout(&self, placement: DenseWeightPlacement) -> WeightLayout {
+        let f = WeightFormat::of_master(self.dtype);
+        let h = u64::from(self.hidden.get());
+        let (q, kv, d) = (
+            u64::from(self.num_qo_heads.get()),
+            u64::from(self.num_kv_heads.get()),
+            u64::from(self.head_dim.get()),
+        );
+        let inter = u64::from(self.intermediate.get());
+        let gpus = placement.attn_tp * placement.attn_dp;
+        let everywhere = WeightPlacement::replicated(gpus);
+        let attention = AttentionDesc {
+            kind: "gqa",
+            q_heads: q as u32,
+            kv_heads: kv as u32,
+            qk_head_dim: d as u32,
+            v_head_dim: d as u32,
+            kv_dtype: self.kv_dtype.as_str().to_string(),
+            ..Default::default()
+        };
+        let layers = (0..self.num_layers)
+            .map(|index| LayerWeights {
+                index,
+                kind: "gqa+dense_mlp".to_string(),
+                attention: attention.clone(),
+                components: [
+                    gqa_attention(h, q, kv, d, f, placement.attn_tp, placement.attn_dp),
+                    vec![
+                        WeightComponent::new(
+                            WeightRole::DenseMlp,
+                            vec![
+                                WeightTensor::matrix("gate_up_proj", 2 * inter, h, f),
+                                WeightTensor::matrix("down_proj", h, inter, f),
+                            ],
+                        )
+                        .placed(WeightPlacement::sharded(gpus)),
+                        WeightComponent::new(
+                            WeightRole::Norms,
+                            vec![
+                                WeightTensor::vector("input_layernorm", h, f),
+                                WeightTensor::vector("post_attention_layernorm", h, f),
+                            ],
+                        )
+                        .placed(everywhere),
+                    ],
+                ]
+                .concat(),
+            })
+            .collect();
+        let vocab = u64::from(self.vocab.get());
+        let mut outside = vec![
+            WeightComponent::new(
+                WeightRole::Embedding,
+                vec![WeightTensor::matrix("embed_tokens", vocab, h, f)],
+            )
+            .lookup()
+            .placed(everywhere),
+            WeightComponent::new(WeightRole::Norms, vec![WeightTensor::vector("norm", h, f)])
+                .placed(everywhere),
+        ];
+        if !self.tie_word_embeddings {
+            outside.push(
+                WeightComponent::new(
+                    WeightRole::LmHead,
+                    vec![WeightTensor::matrix("lm_head", vocab, h, f)],
+                )
+                .placed(everywhere),
+            );
+        }
+        WeightLayout::new(gpus, ModelWeights::target(layers, outside))
+    }
+}
+
 #[derive(Deserialize)]
 struct JsonModelConfig {
     hidden_size: u32,
@@ -74,6 +166,8 @@ struct JsonModelConfig {
     vocab_size: u32,
     num_hidden_layers: u32,
     torch_dtype: String,
+    #[serde(default)]
+    tie_word_embeddings: bool,
 }
 
 /// A checkpoint's `max_position_embeddings`: the longest request vLLM serves
@@ -137,6 +231,7 @@ impl ModelCfg {
             num_layers: 32,
             dtype: DType::Bf16,
             kv_dtype: DType::Bf16,
+            tie_word_embeddings: false,
         }
     }
 }
