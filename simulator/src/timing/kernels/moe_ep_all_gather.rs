@@ -101,6 +101,8 @@ impl KernelSpec for MoeEpAllGatherSpec {
 /// Points of the largest per-rank batch, the second grid axis; 0 is the
 /// equal-split line.
 const RANK_TOKEN_POINTS: [u32; 9] = [0, 1, 4, 16, 64, 256, 1024, 4096, 8192];
+/// The largest per-rank batch the collective grid measures.
+pub(crate) const MAX_RANK_TOKENS: u32 = RANK_TOKEN_POINTS[RANK_TOKEN_POINTS.len() - 1];
 /// Total-token points; the ones below 16384 are also per-rank points.
 const TOTAL_TOKEN_POINTS: [u32; 11] = [1, 4, 16, 64, 256, 1024, 4096, 8192, 16384, 32768, 65536];
 

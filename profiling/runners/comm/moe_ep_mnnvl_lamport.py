@@ -32,16 +32,12 @@ from __future__ import annotations
 from functools import partial
 
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import graph_time_ms as _graph_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
 _LAUNCH_BACKEND = "cpu:gloo,cuda:nccl"
-_GRAPH_BYTE_BUDGET = 8.0 * 1024**3
-_MIN_ITERS_PER_GRAPH = 4
-_MAX_ITERS_PER_GRAPH = 100
-_REPLAYS = 20
-_WARMUP_CALLS = 20
 _SENTINEL = 0xFFFFFFFF
 # The fused quantization's global scale: any positive value exercises the same
 # path; this one keeps N(0, 3) activations inside e4m3 block scales.
@@ -150,46 +146,6 @@ def _per_rank(*, rank, world_size, specs, warmup, rep, leg) -> list[dict] | None
 
 
 # ---------------------------------------------------------------------------------- timing
-def _iters_per_graph(bytes_per_call: int) -> int:
-    affordable = int(_GRAPH_BYTE_BUDGET // max(1, bytes_per_call))
-    return max(_MIN_ITERS_PER_GRAPH, min(_MAX_ITERS_PER_GRAPH, affordable))
-
-
-def _graph_time_ms(torch, run_once, bytes_per_call: int) -> float:
-    """Mean per-call time under CUDA-graph replay, slowest rank (see module doc)."""
-    import torch.distributed as dist
-
-    iters = _iters_per_graph(bytes_per_call)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        for _ in range(_WARMUP_CALLS):
-            run_once()
-    torch.cuda.current_stream().wait_stream(side)
-    torch.cuda.synchronize()
-    dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(iters):
-            run_once()
-    for _ in range(2):
-        graph.replay()
-    torch.cuda.synchronize()
-    dist.barrier()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(_REPLAYS):
-        graph.replay()
-    end.record()
-    torch.cuda.synchronize()
-    elapsed = start.elapsed_time(end) / (_REPLAYS * iters)
-    del graph
-    slowest = torch.tensor([elapsed], dtype=torch.float64, device="cuda")
-    dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-    return float(slowest.item())
-
-
 def _metrics(time_ms: float, received_bytes: int, sent_bytes: int) -> dict:
     """algbw: the busiest direction's bytes on this rank; busbw: the same (point to point)."""
     seconds = time_ms / 1e3

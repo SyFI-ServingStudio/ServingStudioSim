@@ -85,7 +85,13 @@ impl Deployment for PpDeployment {
                  pipeline prefill pool; a pp pipeline decodes its own requests"
             );
         }
-        let worker_config = worker_config(&cfg.io, &g.worker, g.arch.max_model_len().ok())?;
+        let worker_config = worker_config(
+            &cfg.io,
+            &g.worker,
+            g.arch.max_model_len().ok(),
+            &g.gpu,
+            bridge,
+        )?;
         let gpu_name = g.gpu.clone();
         let log_dir = Some(cfg.io.log_dir.clone());
         let placement = match pool.placement {
@@ -414,6 +420,8 @@ pub(super) fn worker_config(
     io: &IoSpec,
     worker: &IterWorkerSel,
     max_model_len: Option<u32>,
+    gpu_name: &str,
+    bridge: &PerfApiBridge,
 ) -> anyhow::Result<WorkerConfig> {
     let IterWorkerSel::PipelineChunkedPrefill {
         attn_gpu_memory_gb,
@@ -471,7 +479,8 @@ pub(super) fn worker_config(
     worker.kv_accounting().apply("pp", &mut config)?;
     worker.apply_chunked_scheduling("pp", &mut config)?;
     prefix_tiers.apply("pp", &mut config)?;
-    config.balanced_retention = worker.balanced_retention("pp")?;
+    // Balanced retention prices its pull on this GPU's copy engine.
+    config.balanced_retention = worker.balanced_retention("pp", gpu_name, bridge)?;
     Ok(config)
 }
 

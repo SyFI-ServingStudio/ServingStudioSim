@@ -311,8 +311,14 @@ fn build_pipeline_prefill(
         unreachable!("routed here on the prefill worker");
     };
     let writeback = writeback_target.unwrap_or_default() == WritebackTarget::StickyPrefill;
-    let mut prefill_wc =
-        super::pp::worker_config(&cfg.io, &pg.worker, pg.arch.max_model_len().ok())?;
+    // Balanced retention prices its pull on the prefill GPU's copy engine.
+    let mut prefill_wc = super::pp::worker_config(
+        &cfg.io,
+        &pg.worker,
+        pg.arch.max_model_len().ok(),
+        &pg.gpu,
+        bridge,
+    )?;
     ensure!(
         !prefill_wc.external_decode,
         "pd: a prefill pipeline hands its requests to the decode pool; external_decode \

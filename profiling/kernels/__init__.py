@@ -25,6 +25,7 @@ from profiling.kernels import (
     compressed_sparse_mla_decode,  # noqa: F401
     compressed_sparse_mla_prefill,  # noqa: F401
     compressed_sparse_mla_rope_cast,  # noqa: F401
+    copy_engine_batch,  # noqa: F401
     cute_gemm_rs,  # noqa: F401
     deep_select_logits_topk,  # noqa: F401
     deep_select_topk,  # noqa: F401
@@ -80,6 +81,7 @@ from profiling.kernels import (
     indexed_row_copy,  # noqa: F401
     inv_rope_fp8_quant,  # noqa: F401
     kda_chunk_prefill,  # noqa: F401
+    kda_cp_state_exchange,  # noqa: F401
     kda_recoverssm_commit,  # noqa: F401
     kda_recoverssm_conv_verify,  # noqa: F401
     kda_recoverssm_verify,  # noqa: F401
@@ -117,6 +119,8 @@ from profiling.kernels import (
     mqa_logits_prefill_chunk,  # noqa: F401
     multi_add_rms_norm,  # noqa: F401
     mxfp4_marlin_moe_gemm,  # noqa: F401
+    nccl_broadcast,  # noqa: F401
+    nccl_reduce,  # noqa: F401
     nvfp4_fused_moe,  # noqa: F401
     nvfp4_quant,  # noqa: F401
     p2p_inter,  # noqa: F401
@@ -140,6 +144,7 @@ from profiling.kernels import (
     rms_norm,  # noqa: F401
     rms_norm_mxfp8,  # noqa: F401
     row_all_gather,  # noqa: F401
+    row_scatter_gather,  # noqa: F401
     rs_sconv_ag_residual_rms_norm,  # noqa: F401
     sandwich_gated_residual_rms_norm,  # noqa: F401
     scaled_silu,  # noqa: F401

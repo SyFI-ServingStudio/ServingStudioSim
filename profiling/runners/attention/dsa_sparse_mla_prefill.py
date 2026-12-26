@@ -62,6 +62,8 @@ def _validate_args(
     output_dtype: DType | str,
     index_distribution: str,
     cache_layout: str,
+    *,
+    backend: str = _BACKEND,
 ) -> _Shape:
     if not isinstance(query_context_pairs, tuple) or not query_context_pairs:
         raise ValueError("query_context_pairs must be a nonempty tuple")
@@ -115,7 +117,7 @@ def _validate_args(
     )
     if model_identity != expected_model_identity:
         raise ProfilerNotImplemented(
-            f"{_BACKEND} requires model identity {expected_model_identity}, got {model_identity}"
+            f"{backend} requires model identity {expected_model_identity}, got {model_identity}"
         )
     if type(softmax_scale) not in {int, float} or isinstance(softmax_scale, bool):
         raise TypeError("softmax_scale must be a real number")
@@ -138,7 +140,7 @@ def _validate_args(
     )
     if storage_identity != expected_storage_identity:
         raise ProfilerNotImplemented(
-            f"{_BACKEND} requires storage identity {expected_storage_identity}, "
+            f"{backend} requires storage identity {expected_storage_identity}, "
             f"got {storage_identity}"
         )
     if index_distribution not in _INDEX_DISTRIBUTIONS:

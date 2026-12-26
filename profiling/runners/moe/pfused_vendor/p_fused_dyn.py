@@ -1,6 +1,7 @@
 # Vendored kernel source, temporary: delete once the kernel ships as a callable package.
 # Origin: untracked development tree moe-copy-gap/lanes/P_fused/p_fused_dyn.py, tree HEAD d3563d86, file mtime 2026-11-13 00:35 PST; generated from p_fused.py by that tree's dyn_gen.py: dynamic tile claim (P_DYN).
 # Only change: compile-time config is read from the module global _PFUSED_CFG (a dict) instead of os.environ.
+# Expert count (ported from ssengine-5.3-flash-decode a7b4b84): P_NE sizes the gate banks / weight prefetch, router ME 64|128.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
@@ -46,7 +47,7 @@ _CFG = globals().get('_PFUSED_CFG') or {}
 _GK=int(_CFG.get('G_KTILE','4')); _GC=int(_CFG.get('G_CSTAGE','2')); _GCR=int(_CFG.get('G_CREFINE','1')); _GAB=int(_CFG.get('G_ABSTAGE','0'))
 _HF=int(_CFG.get('H_FUSED','1')); _HS=int(_CFG.get('H_SCHED','0')); _HEPI_COLS=int(_CFG.get('P_EC','32')); _HNOEPI=int(_CFG.get('H_NOEPI','0')); _HACC=int(_CFG.get('H_ACC','0')); _HBST=int(_CFG.get('H_BSTAGE','4')); _HZB=int(_CFG.get('H_ZBYTES','0')); _HZPOS=int(_CFG.get('H_ZPOS','0')); _HPDLT=int(_CFG.get('H_PDLTRIG','0')); _HPDLW=int(_CFG.get('H_PDLWAIT','0')); _HPF=int(_CFG.get('H_PREPF','0'))
 _JX=int(_CFG.get('J_X','0')); _JV=int(_CFG.get('J_VN','0')); _JD=int(_CFG.get('J_DYN','0')); _JQ=int(_CFG.get('J_Q','4')); _JS=int(_CFG.get('J_SPLIT','0')); _JW1=4096; _JSMAX=192; _JT=int(_CFG.get('J_TRACE','0')); _JMAX=8192 + 160 * 64
-_PF=1; _PG=int(_CFG.get('P_GATE','1')); _PZ=int(_CFG.get('P_ZERO','1')); _PGS=256; _PNG=36*_PGS; _PSTOP=int(_CFG.get('P_STOP','0')); _PNOEPI=int(_CFG.get('P_NOEPI','0')); _PNOB=int(_CFG.get('P_NOB','0')); _PSLEEP=int(_CFG.get('P_SLEEP','256')); _PRLX=int(_CFG.get('P_RLX','0')); _PTR=int(_CFG.get('P_TRACE','0')); _PGL=int(_CFG.get('P_GL','1')); _PUNI=int(_CFG.get('P_UNI','1')); _PPFN=int(_CFG.get('P_PFN','1')); _PEVF=int(_CFG.get('P_EVF','0')); _PSPL=int(_CFG.get('P_SPL','0')); _PEA=int(_CFG.get('P_EARLY','0')); _PEAX=5; _PZT=int(_CFG.get('P_ZT','0')); _PNL0=2*_PNG+8+8*160; _PK=int(_CFG.get('P_K2','1')); _PCL=int(_CFG.get('P_CL','1')); _PASK=int(_CFG.get('P_ASK','0')); _PNORED=int(_CFG.get('P_NORED','0')); _PORD=int(_CFG.get('P_ORD','0')); _PZTL=int(_CFG.get('P_ZTAIL','0')); _PNOLD=int(_CFG.get('P_NOLD','0')); _PTDB=int(_CFG.get('P_TDB','0')); _PPFL2=int(_CFG.get('P_PFL2','32'))
+_PF=1; _PG=int(_CFG.get('P_GATE','1')); _PZ=int(_CFG.get('P_ZERO','1')); _PGS=256; _PNE=int(_CFG.get('P_NE','36')); _PTAB=64 if _PNE <= 64 else 128; _PNG=_PNE*_PGS; _PSTOP=int(_CFG.get('P_STOP','0')); _PNOEPI=int(_CFG.get('P_NOEPI','0')); _PNOB=int(_CFG.get('P_NOB','0')); _PSLEEP=int(_CFG.get('P_SLEEP','256')); _PRLX=int(_CFG.get('P_RLX','0')); _PTR=int(_CFG.get('P_TRACE','0')); _PGL=int(_CFG.get('P_GL','1')); _PUNI=int(_CFG.get('P_UNI','1')); _PPFN=int(_CFG.get('P_PFN','1')); _PEVF=int(_CFG.get('P_EVF','0')); _PSPL=int(_CFG.get('P_SPL','0')); _PEA=int(_CFG.get('P_EARLY','0')); _PEAX=5; _PZT=int(_CFG.get('P_ZT','0')); _PNL0=2*_PNG+8+8*160; _PK=int(_CFG.get('P_K2','1')); _PCL=int(_CFG.get('P_CL','1')); _PASK=int(_CFG.get('P_ASK','0')); _PNORED=int(_CFG.get('P_NORED','0')); _PORD=int(_CFG.get('P_ORD','0')); _PZTL=int(_CFG.get('P_ZTAIL','0')); _PNOLD=int(_CFG.get('P_NOLD','0')); _PTDB=int(_CFG.get('P_TDB','0')); _PPFL2=int(_CFG.get('P_PFL2','32'))
 _PDYN=int(_CFG.get('P_DYN','0')); _PDOFF=2*_PNG+8+8*160+8192+8*160+16*160+64; _PDYNA=int(_CFG.get('P_DYNA','1')); _PDYNS=int(_CFG.get('P_DYNS','0')); _PDST=int(_CFG.get('P_DST', _CFG.get('P_DYN','0'))); _PRESV=[int(x) for x in _CFG.get('P_RESV','').split(',') if x != '']
 _PGRID=int(_CFG.get('P_GRID','0'))
 _GNOMMA=int(_CFG.get('G_NOMMA','0')); _GNOS2T=int(_CFG.get('G_NOS2T','0')); _GNOB=int(_CFG.get('G_NOB','0')); _GNOC=int(_CFG.get('G_NOC','0'))
@@ -559,7 +560,7 @@ class FusedScheduler:
         # round 7 bound (P_ORD=2): tile order from a host-built table stored at masked_m + 64 (packed m | n<<8 | l<<16 |
         # phase<<24, -1 = end); one load per tile, so the order is tested without scheduler cost.
         num_batches = self.params.masked_m.shape[0]
-        tb = cute.make_tensor(self.params.masked_m.iterator + 64, cute.make_layout(32768))
+        tb = cute.make_tensor(self.params.masked_m.iterator + _PTAB, cute.make_layout(32768))
         lin = self._lin
         if cutlass.const_expr(_PDYN > 0):
             seq = self._accum
@@ -2434,7 +2435,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 pf_gx, pf_gy, pf_gz = cute.arch.grid_dim()
                 for pf_j in cutlass.range_constexpr(_PPFN):
                     pf_b = cute.arch.block_idx()[2] + Int32(pf_j) * pf_gz
-                    if pf_b < Int32(36 * 32 // _PCL):
+                    if pf_b < Int32(_PNE * 32 // _PCL):
                         pf_m = pf_b % Int32(32 // _PCL)
                         pf_l = pf_b // Int32(32 // _PCL)
                         if cutlass.const_expr(_PCL > 1):
