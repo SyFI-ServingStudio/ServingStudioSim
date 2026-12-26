@@ -3605,6 +3605,7 @@ mod tests {
                     .sum(),
             }],
             tokens_per_source_rank: Vec::new(),
+            dsa_cp: Vec::new(),
         }
     }
 
