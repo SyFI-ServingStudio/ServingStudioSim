@@ -216,6 +216,8 @@ struct InFlightPull {
     awaiting_final: bool,
     /// What an early reservation has pulled; `None`: nothing yet.
     pulled: Option<KvSource>,
+    /// The final hand-off's remainder is already on its way.
+    rest_sent: bool,
 }
 
 /// The per-stage bytes `full` holds beyond `part`, each stage's remainder on
@@ -468,6 +470,7 @@ impl HandoffIngress {
         self.in_flight.push(InFlightPull {
             awaiting_final: handoff.early,
             pulled: handoff.source.clone().filter(|_| handoff.early),
+            rest_sent: false,
             handoff,
             partition,
             transfers,
@@ -497,9 +500,31 @@ impl HandoffIngress {
         )
     }
 
-    /// A hand-off for a reserved early request: an early one bringing what
-    /// the prefill now holds starts that pull if none has; the final one (at
-    /// the prefill's end) pulls the rest, after which the pull may land.
+    /// The final hand-off of a reserved request that has pulled a part: the
+    /// prefill pushes the rest (each stage its own layers) as its last chunk
+    /// leaves the pipeline, at the first token, not at this worker's next step.
+    fn send_rest(&mut self, handoff: &Handoff, context: &WorkerContext) {
+        let first_token = context.requests.borrow()[handoff.request]
+            .telemetry
+            .first_output_time;
+        let position = self.in_flight.iter().position(|pull| {
+            pull.awaiting_final && pull.handoff.request == handoff.request && pull.pulled.is_some()
+        });
+        let (Some(position), Some(at), Some(source)) = (position, first_token, &handoff.source)
+        else {
+            return;
+        };
+        let pull = &self.in_flight[position];
+        let rest = remainder_source(source, pull.pulled.as_ref().unwrap());
+        let transfer = self.pull(at, &rest, pull.partition, handoff.context_tokens, "final");
+        let pull = &mut self.in_flight[position];
+        pull.transfers.push(transfer);
+        pull.rest_sent = true;
+    }
+
+    /// At a formation, a hand-off for a reserved early request: an early one
+    /// bringing what the prefill now holds starts that pull if none has; the
+    /// final one lets the pull land, and starts it if nothing is on its way.
     fn update_reserved(&mut self, handoff: Handoff, context: &WorkerContext, now: Time) {
         let position = self
             .in_flight
@@ -519,29 +544,20 @@ impl HandoffIngress {
             }
             return;
         }
-        let source = handoff
-            .source
-            .clone()
-            .expect("the hand-off at the prefill's end names the context");
-        let pulled = self.in_flight[position].pulled.clone();
-        let rest = match &pulled {
-            // The prefill pushes its last chunk's KV as it leaves the
-            // pipeline (each stage its own layers), not on this worker's
-            // step: the rest starts at the prefill's end, the first token.
-            Some(part) => {
-                let pushed_at = context.requests.borrow()[handoff.request]
-                    .telemetry
-                    .first_output_time
-                    .map_or(now, |at| at.min(now));
-                let rest = remainder_source(&source, part);
-                self.pull(pushed_at, &rest, partition, handoff.context_tokens, "final")
-            }
-            // Reserved, nothing pulled: the whole context, from now.
-            None => self.pull(now, &source, partition, handoff.context_tokens, ""),
-        };
+        if !self.in_flight[position].rest_sent {
+            let source = handoff
+                .source
+                .as_ref()
+                .expect("the hand-off at the prefill's end names the context");
+            let (source, tag) = match &self.in_flight[position].pulled {
+                Some(part) => (remainder_source(source, part), "final"),
+                None => (source.clone(), ""),
+            };
+            let transfer = self.pull(now, &source, partition, handoff.context_tokens, tag);
+            self.in_flight[position].transfers.push(transfer);
+        }
         let request = handoff.request;
         let pull = &mut self.in_flight[position];
-        pull.transfers.push(rest);
         pull.awaiting_final = false;
         pull.handoff = handoff;
         // The prefill side stamped `pending:kv_pull` at its end, after the
@@ -704,6 +720,9 @@ impl RequestIngress for HandoffIngress {
                 .iter()
                 .any(|pull| pull.handoff.request == handoff.request && pull.awaiting_final)
         {
+            if !handoff.early {
+                self.send_rest(&handoff, context);
+            }
             self.updates.push(handoff);
             return;
         }
