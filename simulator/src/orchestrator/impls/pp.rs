@@ -151,7 +151,14 @@ where
             .iter()
             .map(|pipeline| pipeline.head.retained_prefix_tokens(session_input));
         session_affine_worker(retained)
-            .or_else(|| session.and_then(|session| self.session_replica.get(&session).copied()))
+            // A session's first request with a cross-stream prefix follows
+            // its source session.
+            .or_else(|| {
+                [session, session_input.prefix_source()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|session| self.session_replica.get(&session).copied())
+            })
             .unwrap_or_else(|| self.place(prompt_tokens))
     }
 
@@ -573,6 +580,7 @@ mod tests {
                 session_id,
                 session_start_time: Time::ZERO,
                 declared_prefix_tokens: 0,
+                prefix_source: None,
             };
             request
         };
@@ -615,6 +623,7 @@ mod tests {
             session_id,
             session_start_time: Time::ZERO,
             declared_prefix_tokens,
+            prefix_source: None,
         }
     }
 

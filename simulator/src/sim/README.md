@@ -77,6 +77,10 @@ For the layer overview see `doc/detailed_design/L7.md`.
   column pins a resident prefix (`SessionInput::PinnedPrefix`); req-frontend
   does not declare it yet, so `frontend/pinned_prefix.rs` reads that format
   itself when the column is present and defers to req-frontend otherwise.
+  Likewise `frontend/cross_prefix.rs` reads session-execution-v2's optional
+  `prefix_from,prefix_from_len` columns (a cross-stream shared prefix,
+  `SessionInput::Session::prefix_source`; `trace/README.md`), which the trace
+  cache stores as a sparse table beside the rows.
 
   A text-generation trace is parsed once into a binary **trace cache**
   (`frontend/cache.rs`, default `.trace_cache/` next to the first trace file)
