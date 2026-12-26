@@ -1,0 +1,63 @@
+# MiniMax-M4 study (B300, report deployment): decode_official/v31_tp7_batch_k7. Source runs: /scratch/kanzhu/20261207_m4_dcp_cmp/runs/v31_tp7_batch_k7_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 10800000
+  input_file_format: text-generation-independent
+  input_file_tags:
+  - speculative
+  request_rate: 10.0
+  run_to_end: false
+  trace_files:
+  - trace/m4/decode/v31_full_k7.csv
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/decode_official/v31_tp7_batch_k7/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 71
+  force_cache_build: false
+  kv_log_stride: 1024
+  log_level: info
+  log_output_token_times: true
+  log_stage_transitions: false
+  quiet: false
+pools:
+  main:
+    groups:
+    - arch:
+        draft_config: model/config/minimax_m4_dspark.json
+        draft_tokens: 7
+        fp8: true
+        kv_pool_pages: 5125
+        max_model_len: 1048576
+        max_requests: 64
+        model_config: model/config/minimax_m4.json
+        request_block_popularity_file: model/expert_popularity/minimax_m4_official_tp7_batch.request_blocks.json
+        router_bias_scale: 0.0
+        type: minimax_m4_official_tp7_batch
+      gpu: B300-SXM-288GB
+      replicas: 1
+      worker:
+        type: speculative
+        attn_gpu_memory_gb: 51.7
+        max_batch_tokens: 1024
+        draft_tokens: 7
+        acceptance_seed: 73
+        batch_policy: mix
+        gpu_time_multiplier: 1.0
+    placement: least-queued
+sweep:
+  concurrency:
+  - 1
+  - 2
+  - 4
+  - 8
+  - 12
+  - 16
+  - 24
+  - 32
+  - 48
+  - 64
+  - 80
+  - 96
+  - 128
