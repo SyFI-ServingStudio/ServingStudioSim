@@ -126,6 +126,10 @@ from profiling.kernels import (
     nccl_reduce,  # noqa: F401
     nvfp4_fused_moe,  # noqa: F401
     nvfp4_quant,  # noqa: F401
+    official_dspark,  # noqa: F401
+    official_target_attention,  # noqa: F401
+    official_target_moe,  # noqa: F401
+    official_verify_head,  # noqa: F401
     p2p_inter,  # noqa: F401
     p2p_intra,  # noqa: F401
     packed_kv_cache_gather,  # noqa: F401

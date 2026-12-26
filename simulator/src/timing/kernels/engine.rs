@@ -134,10 +134,26 @@ pub trait KernelSpec: 'static {
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid;
-    /// Decided by backend only — Config is already fixed inside any one Spec.
-    /// Cache-shape differences driven by Config (e.g. fp8 vs fp16) should live
-    /// in separate Spec types, not in this function's body.
+    /// Default cache layout for this backend. Cache-shape differences driven
+    /// by Config (e.g. fp8 vs fp16) live in separate Spec types; a dispatch
+    /// branch inside one algorithm that adds a cache coordinate uses
+    /// [`KernelSpec::cache_kind_for_config`] instead.
     fn cache_kind(backend: &'static str) -> CacheKind;
+
+    /// The cache layout of one config. Most specs share [`KernelSpec::cache_kind`];
+    /// a backend whose launch takes an input-dependent scheduling branch for
+    /// some configs adds a coordinate for it and fits that config's cache with
+    /// one more dimension.
+    fn cache_kind_for_config(_config: &Self::Config, backend: &'static str) -> CacheKind {
+        Self::cache_kind(backend)
+    }
+
+    /// The names of one config's cache coordinates, aligned with
+    /// [`KernelSpec::cache_coords`]; differs from the Input's only when that
+    /// config adds a coordinate.
+    fn cache_coord_field_names(_config: &Self::Config) -> &'static [&'static str] {
+        Self::Input::coord_field_names()
+    }
 
     /// Project a physical runtime input into this spec's cache coordinates.
     /// Most kernels cache directly in [`SweepCoords::coords`] space; specs that
@@ -433,7 +449,7 @@ impl<S: KernelSpec> Kernel<S> {
             let (mut cache, warnings) = BackendCache::fit(
                 S::KIND,
                 backend,
-                S::cache_kind(backend),
+                S::cache_kind_for_config(&config, backend),
                 sweep_grid,
                 &samples,
             )?;
@@ -442,7 +458,7 @@ impl<S: KernelSpec> Kernel<S> {
                 outlier_warnings.extend(cache.limit_reach(
                     S::KIND,
                     backend,
-                    S::cache_kind(backend),
+                    S::cache_kind_for_config(&config, backend),
                     sweep_grid,
                     &runs,
                     &samples,
@@ -506,7 +522,7 @@ impl<S: KernelSpec> Kernel<S> {
             );
             lookup_warn::site(key, || {
                 let bounds = first_cache.bounds().to_vec();
-                let names = <S::Input as SweepCoords>::coord_field_names();
+                let names = S::cache_coord_field_names(&self.config);
                 SiteInfo {
                     kernel: S::KIND,
                     profile_kind: S::profile_kind(),
@@ -551,7 +567,9 @@ impl<S: KernelSpec> Kernel<S> {
                 ("in-grid lookup".to_string(), None)
             } else {
                 let policy = match S::off_grid(&self.config, input, backend) {
-                    OffGrid::Cache => cache.off_grid_policy(S::cache_kind(backend)),
+                    OffGrid::Cache => {
+                        cache.off_grid_policy(S::cache_kind_for_config(&self.config, backend))
+                    }
                     OffGrid::Edge => "OffGrid::Edge, the nearest grid point".to_string(),
                     OffGrid::Bandwidth(_) => {
                         "OffGrid::Bandwidth, the input's bytes at the nearest grid point's \
@@ -972,7 +990,7 @@ where
         "kind": S::KIND,
         "profile_kind": S::profile_kind(),
         "backend": backend,
-        "cache_coords": <S::Input as SweepCoords>::coord_field_names(),
+        "cache_coords": S::cache_coord_field_names(&config),
         "grid_axes": axes,
         "swept": swept,
         "fixed": fixed,
@@ -1056,7 +1074,7 @@ where
     Ok((
         config.describe_config(),
         grid_axes,
-        <S::Input as SweepCoords>::coord_field_names(),
+        S::cache_coord_field_names(&config),
     ))
 }
 
@@ -1215,7 +1233,7 @@ fn config_grid<S: KernelSpec>(config: &S::Config) -> Result<ConfigGrid, BuildErr
         .filter_map(|(i, &drop)| drop.then_some(i))
         .collect();
     Ok(ConfigGrid {
-        cache_coords: <S::Input as SweepCoords>::coord_field_names(),
+        cache_coords: S::cache_coord_field_names(config),
         axes: plan.grid.axes().to_vec(),
         cells,
         infeasible,

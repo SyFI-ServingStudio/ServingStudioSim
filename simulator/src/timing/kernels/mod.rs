@@ -119,6 +119,10 @@ pub mod nccl_broadcast;
 pub mod nccl_reduce;
 pub mod nvfp4_fused_moe;
 pub mod nvfp4_quant;
+pub mod official_dspark;
+pub mod official_target_attention;
+pub mod official_target_moe;
+pub mod official_verify_head;
 pub mod p2p_inter;
 pub mod p2p_intra;
 pub mod packed_kv_cache_gather;
@@ -344,6 +348,21 @@ pub use fp8_blockscale_grouped_gemm::{
 pub use fp8_per_token_group_quant::{
     Fp8PerTokenGroupQuantKernel, Fp8PerTokenGroupQuantKernelConfig,
     Fp8PerTokenGroupQuantKernelInput, Fp8PerTokenGroupQuantSpec,
+};
+pub use official_dspark::{
+    OfficialDsparkKernel, OfficialDsparkKernelConfig, OfficialDsparkKernelInput, OfficialDsparkSpec,
+};
+pub use official_target_attention::{
+    OfficialTargetAttentionKernel, OfficialTargetAttentionKernelConfig,
+    OfficialTargetAttentionKernelInput, OfficialTargetAttentionSpec,
+};
+pub use official_target_moe::{
+    OfficialMoeDemandPoint, OfficialTargetMoeKernel, OfficialTargetMoeKernelConfig,
+    OfficialTargetMoeKernelInput, OfficialTargetMoeSpec,
+};
+pub use official_verify_head::{
+    OfficialVerifyHeadKernel, OfficialVerifyHeadKernelConfig, OfficialVerifyHeadKernelInput,
+    OfficialVerifyHeadSpec,
 };
 pub use fused_ag_gemm::{
     FusedAgGemmKernel, FusedAgGemmKernelConfig, FusedAgGemmKernelInput, FusedAgGemmSpec,
