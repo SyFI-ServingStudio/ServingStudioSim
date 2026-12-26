@@ -526,6 +526,7 @@ fn minimax_m4_target_archs_read_their_layout() {
     let m4 = "model/config/minimax_m4.json";
     let dp = "minimax_m4_dp_attn_ep_moe_dspark";
     let tp = "minimax_m4_tp_attn_ep_moe_dspark";
+    let cp = "minimax_m4_cp_prefill_ep_moe";
     let owner = "minimax_m4_owner_attn_ep_moe_dspark";
     for block in [
         json!({"type": dp, "model_config": m4, "dp_size": 8, "draft_tokens": 0}),
@@ -536,6 +537,10 @@ fn minimax_m4_target_archs_read_their_layout() {
         json!({"type": tp, "model_config": m4, "tp_size": 8, "draft_tokens": 0,
                "attention_prologue": "separate", "indexer_split": "rows"}),
         json!({"type": tp, "model_config": m4, "tp_size": 2, "dp_size": 4, "draft_tokens": 0}),
+        json!({"type": cp, "model_config": m4, "tp_size": 1}),
+        json!({"type": cp, "model_config": m4, "tp_size": 2}),
+        json!({"type": cp, "model_config": m4, "tp_size": 4}),
+        json!({"type": cp, "model_config": m4, "tp_size": 8}),
         json!({"type": owner, "model_config": m4, "tp_size": 8, "draft_tokens": 0}),
         json!({"type": owner, "model_config": m4, "tp_size": 4, "dp_size": 2, "draft_tokens": 0}),
         json!({"type": "minimax_m4_pp", "model_config": m4, "pp_size": 1, "dp_size": 8}),
