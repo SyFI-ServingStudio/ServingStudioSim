@@ -29,9 +29,6 @@ use crate::worker::types::WorkerConfig;
 use super::build_speculative_worker::speculative_parts;
 use super::iter_batch_worker::{IterBatchWorker, PdSpeculativeDecodeWorker};
 
-// No deployment pairs a prefill pool with a speculative decode pool yet (the
-// GLM-5.3-Flash pipeline-prefill pairing comes with its `pd` arm); tests build it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pd_speculative_decode_worker<M: SpeculativeUnifiedModel>(
     id: WorkerId,
@@ -162,7 +159,7 @@ mod tests {
     fn handoff(req: u32, send_gid: u16, tokens: u64) -> PdDecodeMsg {
         PdDecodeMsg::Handoff {
             req: RequestId(req),
-            send_gid,
+            source: crate::worker::gpu_cluster::KvSource::Group(send_gid),
             tokens,
             prefill_worker: PREFILL,
         }

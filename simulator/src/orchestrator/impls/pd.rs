@@ -24,7 +24,7 @@
 
 use crate::common::{PoolId, Request, RequestId, SharedRequests, Time};
 use crate::worker::{
-    ClusterNetwork, GpuCluster, IterWorker, PdDecodeEvent, PdDecodeMsg, PdPrefillEvent,
+    ClusterNetwork, GpuCluster, IterWorker, KvSource, PdDecodeEvent, PdDecodeMsg, PdPrefillEvent,
     PdPrefillMsg, SharedGpuCluster,
 };
 
@@ -143,7 +143,7 @@ where
                     // — multiple prefill workers may share an arch.
                     self.decode_pool.admit_msg(PdDecodeMsg::Handoff {
                         req,
-                        send_gid,
+                        source: KvSource::Group(send_gid),
                         tokens: kv_tokens,
                         prefill_worker: worker,
                     });

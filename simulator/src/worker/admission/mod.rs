@@ -12,6 +12,7 @@ mod fresh_reads;
 mod fresh_request_slot_admission;
 mod local_prefill_decode_admission;
 mod microbatch_budget;
+mod pd_handoff;
 mod pipelined_chunked_prefill_admission;
 mod placement;
 mod policy;
@@ -31,6 +32,7 @@ pub use decode_completion::{
 pub use fresh_request_slot_admission::FreshRequestSlotAdmission;
 pub use local_prefill_decode_admission::LocalPrefillDecodeAdmission;
 pub use microbatch_budget::{LateBudget, LoadBudget, MicrobatchBudget, PrefillSplit};
+pub use pd_handoff::PrefillHandoff;
 pub use pipelined_chunked_prefill_admission::PipelinedChunkedPrefillAdmission;
 pub use placement::LoadBalance;
 pub(crate) use placement::PartitionLoad;
@@ -125,6 +127,14 @@ pub trait MicrobatchAdmission<K: KvStore> {
         completed: &mut Vec<RequestId>,
         at: Time,
     );
+    /// PD prefill: move the requests handed off since the last call (their
+    /// prompt done, their context held for the decode side's pull) into
+    /// `handed_off`. A lifecycle that completes every request here hands
+    /// nothing off.
+    fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>);
+    /// PD prefill: the decode side's pull of `request` landed at `at`;
+    /// release the context held for it.
+    fn release_handoff(&mut self, kv_store: &mut K, request: RequestId, at: Time);
     fn queued_requests(&self) -> u32;
     /// Take in the host-tier reads landed by `now`; returns the latest
     /// landing, if any landed.

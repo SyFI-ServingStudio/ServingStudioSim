@@ -17,9 +17,11 @@
 //! [`HandoffIngress`] — PD decode. The lifecycle places a handed-off request on
 //! a rank when it arrives (the same placement a fresh request gets); it waits
 //! in that rank's FIFO until its whole footprint fits, reserves it there, and
-//! pulls its prompt KV (every part of the layout, recurrent state included,
-//! `KvAccounting::transfer_bytes`) from the prefill instance's send group into
-//! the rank's own receive comm group. A head that does not fit stops only its
+//! pulls its prompt KV into the rank's own receive comm group: from a prefill
+//! instance's send group, every part of this layout, recurrent state included
+//! (`KvAccounting::transfer_bytes`); or, from a prefill pipeline, one gather
+//! of the slices its stages hold, sized by the sender
+//! (`KvSource::Slices`, `kv/shared/handoff_bytes.rs`). A head that does not fit stops only its
 //! own rank. At the first formation at or after the pull lands it enters
 //! decode with the prefill's first token already emitted, and the prefill
 //! instance is told (`PullComplete`) that it may release the source KV. As with
@@ -32,7 +34,7 @@
 use std::collections::VecDeque;
 
 use crate::common::{PdStage, RequestId, Time, UnifiedStage, WorkerId};
-use crate::worker::gpu_cluster::SharedGpuCluster;
+use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster};
 use crate::worker::kv::{KvStore, SharedKvAccounting};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{PdDecodeEvent, PdDecodeMsg, WorkerEventCommon, WorkerMsgCommon};
@@ -144,18 +146,18 @@ impl RequestIngress for LocalIngress {
 }
 
 /// One request handed off by a prefill instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     request: RequestId,
-    /// The prefill instance's send comm group.
-    send_group_id: u16,
+    /// Where the prefill instance holds the context.
+    source: KvSource,
     /// Context tokens the prefill computed: the decode's resident KV.
     context_tokens: u64,
     /// The prefill worker holding the source KV until the pull lands.
     prefill_worker: WorkerId,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct InFlightPull {
     handoff: Handoff,
     partition: u16,
@@ -210,7 +212,7 @@ impl HandoffIngress {
         self.in_flight.retain(|pull| {
             let due = pull.pull_end <= now;
             if due {
-                landed.push(*pull);
+                landed.push(pull.clone());
             }
             !due
         });
@@ -247,7 +249,7 @@ impl HandoffIngress {
     fn start_pulls<K: KvStore>(&mut self, kv_store: &mut K, context: &WorkerContext, now: Time) {
         for (partition, waiting) in self.waiting.iter_mut().enumerate() {
             let partition = partition as u16;
-            while let Some(&handoff) = waiting.front() {
+            while let Some(handoff) = waiting.front() {
                 let remaining = {
                     let store = context.requests.borrow();
                     let record = &store[handoff.request];
@@ -263,23 +265,24 @@ impl HandoffIngress {
                 if !kv_store.fits(partition, &footprint) {
                     break;
                 }
-                waiting.pop_front();
+                let handoff = waiting.pop_front().unwrap();
                 kv_store.reserve(handoff.request, partition, footprint, now);
-                let pull_end = self.cluster.borrow_mut().submit_transfer(
+                let pull_end = self.cluster.borrow_mut().submit_kv_pull(
                     now,
-                    handoff.send_group_id,
+                    &handoff.source,
                     self.receive_group_ids[usize::from(partition)],
-                    self.kv_accounting.transfer_bytes(handoff.context_tokens),
+                    || self.kv_accounting.transfer_bytes(handoff.context_tokens),
                     "pd_kv_pull",
                     "",
                 );
+                let request = handoff.request;
                 self.in_flight.push(InFlightPull {
                     handoff,
                     partition,
                     pull_end,
                 });
                 let mut store = context.requests.borrow_mut();
-                context.stamp_stage(&mut store[handoff.request], now, PdStage::Transfer as u16);
+                context.stamp_stage(&mut store[request], now, PdStage::Transfer as u16);
             }
         }
     }
@@ -303,12 +306,12 @@ impl RequestIngress for HandoffIngress {
             PdDecodeMsg::Request(request) => Inbound::Request(request),
             PdDecodeMsg::Handoff {
                 req,
-                send_gid,
+                source,
                 tokens,
                 prefill_worker,
             } => Inbound::Handoff(Handoff {
                 request: req,
-                send_group_id: send_gid,
+                source,
                 context_tokens: tokens,
                 prefill_worker,
             }),

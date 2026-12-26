@@ -6,6 +6,8 @@
 //! - [`kv_accounting`] — the arch's `KvCacheLayout` resolved into the units
 //!   every charge is counted in: what a request holds, needs to be admitted
 //!   and leaves behind for prefix reuse.
+//! - [`handoff_bytes`] — what a PD hand-off moves from each stage of a
+//!   prefill pipeline, and whether a decode layout can take it.
 //! - [`kv_cache_report`] — one resolved pool restated as numbers for
 //!   `raw/kv_cache.json` and `simulator kv-cache`.
 //! - [`resident_partition`] — one partition's resident set and its
@@ -25,6 +27,7 @@
 //!   found where.
 
 pub(crate) mod balanced_retention;
+pub(crate) mod handoff_bytes;
 pub(crate) mod kv_accounting;
 pub(crate) mod kv_cache_report;
 pub(crate) mod prefix_cache;

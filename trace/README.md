@@ -182,3 +182,15 @@ rounds at the same arrival times and differ only in the prefix/fresh split.
 Contexts reach 999,888 tokens, so runs need `max_model_len: 1048576`. The
 pinned prefix is reserved only while its request runs, so this replay measures
 prefill compute, not prefix-cache capacity.
+
+### `glm53_flash_pd_pp_smoke.csv`
+
+The short session trace of `presets/glm53_flash_b200_pd_pp4_dflash2_smoke.yaml`
+and its colocated baseline: 28 rounds of six sessions of the TraceLab v3
+`v3new_preserving.csv` (sha256 `3c00603b…a7bb68`), sessions 2, 3, 6, 9, 19
+and 23, the first five rounds of each (four of session 23), with arrivals
+rebased by 799.377199 ms so the first session starts at 0 and the rows
+otherwise unchanged.
+Every row adds the `accept_rate` column of the `speculative` tag: the
+GLM-5.3 DFlash2 per-position chain of `presets/glm53_dflash2_smoke.csv`
+(`glm53_nvfp4_b200_ep4_dflash2.yaml` gives its source).

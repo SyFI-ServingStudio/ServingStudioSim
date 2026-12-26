@@ -10,7 +10,7 @@ use crate::log::PrefixCacheLogger;
 use crate::worker::admission::{ChunkEndAlignment, PendingOrder, PipelinedChunkedPrefillAdmission};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{BalancedRetention, RetainedScale};
+use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
 use crate::worker::shared::back_stash::{back_window, BackProbe, BackStash};
 use crate::worker::types::WorkerConfig;
 use crate::worker::workers::iter_build_essentials::{
@@ -29,44 +29,15 @@ use super::PipelineHead;
 /// Host tiers, if the config has any, sit behind the prefix cache, each GPU
 /// storing and reading `layout.tier_bytes`, with reads staged through loading
 /// areas when the config has one. With `external_decode` a request completes
-/// at its first token and its decode elsewhere hands the context back.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
-    id: WorkerId,
-    pool_tag: &'static str,
-    stage_model: Arc<M>,
-    layout: PipelineLayout,
-    kv_cache_layout: &KvCacheLayout,
-    kv_shares: &PipelineKvShares,
-    requests: SharedRequests,
-    config: WorkerConfig,
-    cost_log_dir: Option<PathBuf>,
-    pool: PoolId,
-    gpu_name: &str,
-    cluster: SharedGpuCluster,
-) -> PipelineHead<M> {
-    build_pipeline_head_worker_with_back(
-        id,
-        pool_tag,
-        stage_model,
-        layout,
-        kv_cache_layout,
-        kv_shares,
-        requests,
-        config,
-        cost_log_dir,
-        pool,
-        gpu_name,
-        cluster,
-        None,
-    )
-}
-
-/// [`build_pipeline_head_worker`] with the whole pipeline's back-pass probe,
-/// used when `config.back_batching` is set (see
+/// at its first token and its decode elsewhere hands the context back. With
+/// `pd_handoff` (the prefill pool of a `pd` deployment) a request is handed
+/// off at its first token, each stage sending its own layers' slice of the
+/// context (`kv_shares.stages`), and the head holds the context until the
+/// decode side's pull lands. `back_probe` is the whole pipeline's back-pass
+/// probe, used when `config.back_batching` is set (see
 /// [`crate::worker::shared::back_stash`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
+pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
     id: WorkerId,
     pool_tag: &'static str,
     stage_model: Arc<M>,
@@ -167,6 +138,20 @@ pub(crate) fn build_pipeline_head_worker_with_back<M: IterwiseUnifiedModel>(
     }
     if config.external_decode {
         admission = admission.with_external_decode();
+    }
+    if let Some(release) = config.pd_handoff {
+        assert!(
+            config.back_batching.is_none(),
+            "a PD prefill head hands requests off at their prompt's exit; back batching \
+             defers that exit, which the hand-off does not follow"
+        );
+        let stage_bytes = StageHandoffBytes::of_stages(&kv_shares.stages);
+        assert_eq!(
+            stage_bytes.depth(),
+            usize::from(layout.depth),
+            "a PD prefill head needs every stage's KV layout"
+        );
+        admission = admission.with_pd_handoff(release, stage_bytes);
     }
     if let Some(spec) = config.back_batching {
         let probe = back_probe.expect("back batching on a pipeline needs the pipeline's probe");

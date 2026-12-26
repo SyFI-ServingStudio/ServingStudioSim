@@ -133,6 +133,22 @@ pub(crate) fn back_batching_spec(
     Some(BackBatchingSpec { flush, rows, cap })
 }
 
+/// What a PD prefill pipeline does with a handed-off request's context once
+/// the decode side's pull lands (`PipelineHeadMsg::ReleaseKv`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PdRelease {
+    /// Keep the prompt's context as the session's retained prefix (HBM, then
+    /// the host tiers), so the session's next round hits it here.
+    #[default]
+    Retain,
+    /// Free it: the next round recomputes its prefix (or reads a tier copy
+    /// written earlier).
+    Drop,
+}
+
+const PD_RELEASE_CHOICES: [&str; 2] = ["retain", "drop"];
+
 /// Where the chunked-prefill worker may end a non-final prefill chunk of an
 /// arch whose KV layout keeps a resumable recurrent state. A layout without
 /// one has no checkpoint and always chunks plainly.
@@ -1414,6 +1430,13 @@ pub enum IterWorkerSel {
         #[serde(default)]
         #[param(default = false)]
         external_decode: bool,
+        /// As the prefill pool of a `pd` deployment, what the pipeline does
+        /// with a request's context once the decode side's pull lands:
+        /// `retain` (default) keeps it as the session's retained prefix,
+        /// `drop` frees it. Only a `pd` deployment reads it.
+        #[serde(default)]
+        #[param(string, choices = PD_RELEASE_CHOICES)]
+        pd_release: Option<PdRelease>,
         /// Round-end states a retained context keeps; see
         /// [`StateRetentionSpec`].
         #[serde(flatten)]

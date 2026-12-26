@@ -48,7 +48,9 @@
 //! source per pair: both groups inside the same domain → the intra (NVLink)
 //! curve; otherwise → the inter curve, whose fabric is the one the inter kernel
 //! was built for, with each side's links capped by the NICs of the domains it
-//! spans. Each `gpu_cluster` log row records the chosen source's fabric.
+//! spans. A deployment that fits one domain builds no inter curve
+//! ([`ClusterNetwork::within_domain`]). Each `gpu_cluster` log row records the
+//! chosen source's fabric.
 //!
 //! Send/recv coupling: the two legs share a single `start` time =
 //! `max(now, all src.send_free, all dst.recv_free)`. A receiver cannot start
@@ -194,7 +196,9 @@ pub enum TransferCost {
     /// is the one the `inter` kernel was built for.
     ByDomain {
         intra: CostSource,
-        inter: CostSource,
+        /// `None` when the deployment's GPUs all sit in one domain, so no pair
+        /// crosses one (a transfer that does panics).
+        inter: Option<CostSource>,
         /// NICs per NVLink domain for inter-domain traffic. A side's inter link
         /// count is `min(count, nics_per_domain × domains the group spans)`.
         /// `None` = one NIC per GPU (the link count is the group's GPU count).
@@ -207,7 +211,10 @@ impl TransferCost {
         match (self, hop) {
             (TransferCost::Uniform(c), _) => c,
             (TransferCost::ByDomain { intra, .. }, Hop::Intra) => intra,
-            (TransferCost::ByDomain { inter, .. }, Hop::Inter) => inter,
+            (TransferCost::ByDomain { inter, .. }, Hop::Inter) => inter.as_ref().expect(
+                "an inter-domain transfer on a cluster built for one NVLink domain \
+                 (ClusterNetwork::within_domain)",
+            ),
         }
     }
 }
@@ -259,7 +266,21 @@ impl ClusterNetwork {
         Self {
             cost: TransferCost::ByDomain {
                 intra,
-                inter,
+                inter: Some(inter),
+                nics_per_domain: None,
+            },
+            placement: NvlPlacement::Packed,
+        }
+    }
+
+    /// Fabric-aware pricing for a deployment that fits one NVLink domain:
+    /// `intra` for every pair, and no inter curve to build (a GPU type may have
+    /// none profiled). A transfer between two domains panics.
+    pub fn within_domain(intra: CostSource) -> Self {
+        Self {
+            cost: TransferCost::ByDomain {
+                intra,
+                inter: None,
                 nics_per_domain: None,
             },
             placement: NvlPlacement::Packed,
@@ -275,16 +296,7 @@ impl ClusterNetwork {
         inter_fabric: Fabric,
         bridge: &PerfApiBridge,
     ) -> anyhow::Result<Self> {
-        let intra = P2pIntraKernel::build(
-            name.to_string(),
-            P2pIntraKernelConfig {
-                backends: vec!["nccl"],
-                gpu_name: gpu_name.to_string(),
-                fabric: Fabric::Nvlink,
-            },
-            bridge,
-        )
-        .with_context(|| format!("building p2p_intra kernel {name} on {gpu_name}"))?;
+        let intra = Self::profiled_intra(name, gpu_name, bridge)?;
         let inter = P2pInterKernel::build(
             name.to_string(),
             P2pInterKernelConfig {
@@ -295,10 +307,36 @@ impl ClusterNetwork {
             bridge,
         )
         .with_context(|| format!("building p2p_inter kernel {name} on {gpu_name}"))?;
-        Ok(Self::by_domain(
-            CostSource::IntraKernel(intra),
-            CostSource::Kernel(inter),
-        ))
+        Ok(Self::by_domain(intra, CostSource::Kernel(inter)))
+    }
+
+    /// [`Self::within_domain`] on the profiled NVLink `p2p_intra` curve.
+    pub fn profiled_within_domain(
+        name: &str,
+        gpu_name: &str,
+        bridge: &PerfApiBridge,
+    ) -> anyhow::Result<Self> {
+        Ok(Self::within_domain(Self::profiled_intra(
+            name, gpu_name, bridge,
+        )?))
+    }
+
+    fn profiled_intra(
+        name: &str,
+        gpu_name: &str,
+        bridge: &PerfApiBridge,
+    ) -> anyhow::Result<CostSource> {
+        let intra = P2pIntraKernel::build(
+            name.to_string(),
+            P2pIntraKernelConfig {
+                backends: vec!["nccl"],
+                gpu_name: gpu_name.to_string(),
+                fabric: Fabric::Nvlink,
+            },
+            bridge,
+        )
+        .with_context(|| format!("building p2p_intra kernel {name} on {gpu_name}"))?;
+        Ok(CostSource::IntraKernel(intra))
     }
 
     /// Cap inter-domain links at `nics` per domain (no effect on a uniform cost).
@@ -745,6 +783,27 @@ impl GpuCluster {
         end
     }
 
+    /// Pull a handed-off request's KV from `source` into `recv_gid`: one
+    /// [`Self::submit_transfer`] of `receiver_bytes` from a single sender group,
+    /// or one [`Self::submit_gather`] of the slices a pipeline's stages each
+    /// hold. Returns when every byte is resident at `recv_gid`.
+    pub fn submit_kv_pull(
+        &mut self,
+        now: Time,
+        source: &KvSource,
+        recv_gid: u16,
+        receiver_bytes: impl FnOnce() -> u64,
+        kind: &'static str,
+        tag: &str,
+    ) -> Time {
+        match source {
+            KvSource::Group(send_gid) => {
+                self.submit_transfer(now, *send_gid, recv_gid, receiver_bytes(), kind, tag)
+            }
+            KvSource::Slices(slices) => self.submit_gather(now, slices, recv_gid, kind, tag),
+        }
+    }
+
     /// Submit a **fan-in gather**: every `(send_gid, bytes)` in `sources` delivers
     /// to `recv_gid` as ONE concurrent collective (e.g. the AFD ffn side pulling
     /// each layer's input from all attn workers at once). Unlike N separate
@@ -871,6 +930,19 @@ impl GpuCluster {
         }
         arrival
     }
+}
+
+/// Where a handed-off request's KV sits on the prefill side, as a PD hand-off
+/// carries it ([`GpuCluster::submit_kv_pull`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KvSource {
+    /// One sender comm group holding the whole context; the receiver sizes the
+    /// pull with its own KV accounting (`KvAccounting::transfer_bytes`).
+    Group(u16),
+    /// One `(send group, bytes)` slice per sender, sized by the sender: a
+    /// pipeline whose stages each hold only their own layers' KV. Each slice
+    /// routes on its own (sender, receiver) hop.
+    Slices(Rc<[(u16, u64)]>),
 }
 
 /// Shared run-level handle: one cluster threaded into the PD pools (see module docs).
