@@ -380,8 +380,6 @@ const DSA_Q_LORA_GEMM_MODES: [&str; 2] = ["separate", "concat_hadamard_epilogue"
 
 const EXPERT_EXCHANGES: [&str; 2] =
     crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::EXPERT_EXCHANGES;
-const MOE_SHARED_OVERLAPS: [&str; 2] =
-    crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MOE_SHARED_OVERLAPS;
 const DRAFT_ATTENTIONS: [&str; 3] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_ATTENTIONS;
 const DRAFT_TOPKS: [&str; 2] = crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DRAFT_TOPKS;
 
@@ -406,12 +404,6 @@ const fn default_recurrent_per_position() -> crate::worklet::KdaSpecVerify {
 /// The fork's DSA decode glue launches.
 const fn default_fork_launch_list() -> DsaGluePricing {
     DsaGluePricing::ForkLaunchList
-}
-
-/// The measured shared-expert exposure.
-const fn default_moe_shared_exposed(
-) -> crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MoeSharedOverlap {
-    crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MoeSharedOverlap::Exposed
 }
 
 /// The engine's DFlash2 draft attention call.
@@ -1718,24 +1710,6 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(cache_key)]
         moe_combine_add_in_mhc_post: bool,
-        /// How the aux-stream shared expert (local rows <= 256) overlaps the
-        /// MoE chain: `exposed` (the default: the measured time it adds) or
-        /// `chain` (an overlap factor).
-        #[serde(default = "default_moe_shared_exposed")]
-        #[param(string, default = "exposed", choices = MOE_SHARED_OVERLAPS, cache_key)]
-        moe_shared_overlap: crate::arch::glm53_flash_vllm_fp8_dp_attn_ep_moe::MoeSharedOverlap,
-        /// `moe_shared_overlap: exposed` only: a table `{"points": [{"rows",
-        /// "<column>_us", ...}, ...]}` of the time the shared expert adds to the
-        /// MoE block by rows per rank. Absent: the measured 8x B200 EP8 table in
-        /// `model/`.
-        #[serde(default)]
-        #[param(cache_key)]
-        moe_shared_pair_file: Option<String>,
-        /// The `<column>_us` column of the table; absent: `production`, the
-        /// vLLM fork's MoE block.
-        #[serde(default)]
-        #[param(cache_key)]
-        moe_shared_pair_column: Option<String>,
         /// DFlash2 draft attention leaf
         /// ([`crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::DraftAttention`]).
         #[serde(default = "default_fa4_fp8_split32")]
