@@ -206,6 +206,22 @@ pub struct ErgoDsparkCfg {
     pub num_aux_layers: u32,
     pub markov_rank: u32,
     pub vocab_size: u32,
+    /// Weight format of the decoder layers' projections (q/k/v/o, gate/up,
+    /// down): `quantization_config.layers` (`bf16` or `mxfp8`), BF16 when the
+    /// config has none. `fc`, the norms and the Markov head stay BF16.
+    pub layer_dtype: DType,
+}
+
+/// Resident bytes of `params` dense GEMM weights stored as `dtype`: BF16 2 B,
+/// MXFP8 1 B + one UE8M0 scale per 32, FP8 (per-128 block) 1 B with its
+/// block scales left out (< 0.01%).
+pub(crate) fn dense_weight_bytes(dtype: DType, params: u64) -> u64 {
+    match dtype {
+        DType::Bf16 | DType::Fp16 => params * 2,
+        DType::Mxfp8E4m3 => params + params / 32,
+        DType::Fp8E4m3 => params,
+        other => panic!("dense_weight_bytes: no dense weight format {other:?}"),
+    }
 }
 
 impl ErgoDsparkCfg {
@@ -236,7 +252,27 @@ impl ErgoDsparkCfg {
             num_aux_layers,
             markov_rank: u_field(&root, "markov_rank")?,
             vocab_size: u_field(&root, "vocab_size")?,
+            layer_dtype: match root
+                .get("quantization_config")
+                .and_then(|q| q.get("layers"))
+                .map(|v| v.as_str().context("quantization_config.layers must be a string"))
+                .transpose()?
+            {
+                None | Some("bf16") => DType::Bf16,
+                Some("mxfp8") => DType::Mxfp8E4m3,
+                Some(other) => anyhow::bail!(
+                    "DSpark quantization_config.layers must be bf16 or mxfp8, got {other:?}"
+                ),
+            },
         })
+    }
+
+    /// KV heads one rank holds under TP `tp`: its share, or one whole head
+    /// (replicated) when TP exceeds the head count, as vLLM
+    /// (`max(1, num_kv_heads // tp)`). `None` when neither divides the other.
+    pub fn kv_heads_per_rank(&self, tp: u32) -> Option<u32> {
+        let heads = self.num_key_value_heads;
+        (heads.is_multiple_of(tp) || tp.is_multiple_of(heads)).then(|| (heads / tp).max(1))
     }
 
     /// Exact per-GPU resident DSpark draft weight bytes under TP `tp`.
@@ -245,15 +281,13 @@ impl ErgoDsparkCfg {
         let h = u64::from(self.hidden_size);
         let tp64 = u64::from(tp);
         let fc = u64::from(self.num_aux_layers) * h * h * 2;
-        let qkv = u64::from((self.num_attention_heads + 2 * self.num_key_value_heads) / tp)
-            * u64::from(self.head_dim)
-            * h
-            * 2;
-        let ctx_kv =
-            u64::from(2 * self.num_key_value_heads / tp) * u64::from(self.head_dim) * h * 2;
-        let o_proj = u64::from(self.num_attention_heads / tp) * u64::from(self.head_dim) * h * 2;
-        let mlp = 3 * (u64::from(self.intermediate_size) / tp64) * h * 2;
-        let layers = u64::from(self.num_hidden_layers) * (qkv + ctx_kv + o_proj + mlp);
+        let kv = self.kv_heads_per_rank(tp).unwrap_or(self.num_key_value_heads / tp);
+        let qkv = u64::from(self.num_attention_heads / tp + 2 * kv) * u64::from(self.head_dim) * h;
+        let ctx_kv = u64::from(2 * kv) * u64::from(self.head_dim) * h;
+        let o_proj = u64::from(self.num_attention_heads / tp) * u64::from(self.head_dim) * h;
+        let mlp = 3 * (u64::from(self.intermediate_size) / tp64) * h;
+        let layers = u64::from(self.num_hidden_layers)
+            * dense_weight_bytes(self.layer_dtype, qkv + ctx_kv + o_proj + mlp);
         // Markov head: markov_w1 (V x r, replicated) + markov_w2 ((V / tp) x r,
         // ParallelLMHead TP-sharded) in BF16.
         let markov_w1 = u64::from(self.vocab_size) * u64::from(self.markov_rank) * 2;
@@ -268,6 +302,8 @@ impl ErgoDsparkCfg {
 #[derive(Clone, Debug)]
 pub struct ErgoBackends {
     pub bf16_gemm: Vec<&'static str>,
+    /// The draft layers' GEMMs when `ErgoDsparkCfg::layer_dtype` is MXFP8.
+    pub mxfp8_gemm: Vec<&'static str>,
     pub router_gemm: Vec<&'static str>,
     pub elementwise: Vec<&'static str>,
     pub rms_norm: Vec<&'static str>,
@@ -289,6 +325,7 @@ impl Default for ErgoBackends {
     fn default() -> Self {
         Self {
             bf16_gemm: vec!["torch_linear_vllm"],
+            mxfp8_gemm: vec!["deepgemm_mxfp8"],
             router_gemm: vec!["torch_cublas"],
             elementwise: vec!["triton_vllm"],
             rms_norm: vec!["vllm_cuda"],
@@ -388,12 +425,16 @@ fn norm(b: &ErgoBackends, gpu: &str, hidden: u32) -> RmsNormKernelConfig {
 }
 
 fn gemm(b: &[&'static str], gpu: &str, n: u32, k: u32) -> SingleGemmKernelConfig {
+    typed_gemm(b, gpu, n, k, DType::Bf16)
+}
+
+fn typed_gemm(b: &[&'static str], gpu: &str, n: u32, k: u32, dtype: DType) -> SingleGemmKernelConfig {
     SingleGemmKernelConfig {
         backends: b.to_vec(),
         gpu_name: gpu.to_string(),
         n: n.into(),
         k: k.into(),
-        dtype: DType::Bf16,
+        dtype,
     }
 }
 
@@ -409,7 +450,8 @@ pub(crate) fn graph_padded(sizes: &[u32], tokens: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Draft stage (DSpark: 5 BF16 SWA-32768 layers + 8 sequential Markov steps)
+// Draft stage (DSpark: SWA layers, BF16 or MXFP8 per the draft config's
+// quantization_config.layers, + k sequential Markov steps)
 
 struct DraftTpAllReduce {
     fused: Op<AllReduceFusionKernel>,
@@ -513,8 +555,9 @@ struct DraftLayer {
     mlp_ar: Option<DraftTpAllReduce>,
 }
 
-struct DraftStage {
+pub(crate) struct DraftStage {
     num_layers: u32,
+    layer_dtype: DType,
     block: u32,
     window: u32,
     draft_tokens: u32,
@@ -529,20 +572,30 @@ struct DraftStage {
 }
 
 #[derive(Clone, Debug, Default)]
-struct DraftStep {
-    requests: u32,
-    context_rows: u32,
-    mean_context: u32,
+pub(crate) struct DraftStep {
+    pub(crate) requests: u32,
+    pub(crate) context_rows: u32,
+    pub(crate) mean_context: u32,
 }
 
 impl DraftStage {
-    fn build(
+    pub(crate) fn build(
         name: &str,
         d: &ErgoDsparkCfg,
         parallel: &ErgoParallel,
         bridge: &PerfApiBridge,
     ) -> std::result::Result<Self, BuildError> {
         let tp = u32::from(parallel.tp_size);
+        // vLLM sizes the DSpark query block by `num_speculative_tokens`, which
+        // may be below the trained `block_size` (anchor sampling:
+        // `num_query_per_req = num_speculative_steps`, one Markov step each;
+        // v1/worker/gpu/spec_decode/dspark/speculator.py).
+        if parallel.draft_tokens == 0 || parallel.draft_tokens > d.block_size {
+            return Err(fit_failed(format!(
+                "DSpark draft_tokens must be in 1..={}, got {}",
+                d.block_size, parallel.draft_tokens
+            )));
+        }
         let g = parallel.gpu_name.as_str();
         let b = &parallel.backends;
         let p = format!("{name}.draft");
@@ -558,10 +611,23 @@ impl DraftStage {
             Ok(v / tp)
         };
         let heads = div("heads", d.num_attention_heads)?;
-        let kv_heads = div("kv heads", d.num_key_value_heads)?;
+        let kv_heads = d.kv_heads_per_rank(tp).ok_or_else(|| {
+            fit_failed(format!(
+                "draft kv heads {} neither divide by nor divide TP {tp}",
+                d.num_key_value_heads
+            ))
+        })?;
         let inter = div("intermediate", d.intermediate_size)?;
         let vocab = div("vocab", d.vocab_size)?;
         let hd = d.head_dim;
+        // The decoder layers' projections in the draft's weight format; fc,
+        // lm_head and the Markov head stay BF16.
+        let layer_backends = match d.layer_dtype {
+            DType::Bf16 => &b.bf16_gemm,
+            DType::Mxfp8E4m3 => &b.mxfp8_gemm,
+            other => return Err(fit_failed(format!("draft layer format {other:?} has no GEMM path"))),
+        };
+        let layer_gemm = |n: u32, k: u32| typed_gemm(layer_backends, g, n, k, d.layer_dtype);
 
         let has_tp = tp > 1;
         let attn_ar = if has_tp {
@@ -609,7 +675,7 @@ impl DraftStage {
             ctx_kv: atomic(
                 l,
                 "context_kv",
-                gemm(&b.bf16_gemm, g, 2 * kv_heads * hd, d.hidden_size),
+                layer_gemm(2 * kv_heads * hd, d.hidden_size),
                 SingleGemmKernel::build,
                 bridge,
             )?,
@@ -623,7 +689,7 @@ impl DraftStage {
             qkv: atomic(
                 l,
                 "qkv_proj",
-                gemm(&b.bf16_gemm, g, (heads + 2 * kv_heads) * hd, d.hidden_size),
+                layer_gemm((heads + 2 * kv_heads) * hd, d.hidden_size),
                 SingleGemmKernel::build,
                 bridge,
             )?,
@@ -658,7 +724,7 @@ impl DraftStage {
             o_proj: atomic(
                 l,
                 "o_proj",
-                gemm(&b.bf16_gemm, g, d.hidden_size, heads * hd),
+                layer_gemm(d.hidden_size, heads * hd),
                 SingleGemmKernel::build,
                 bridge,
             )?,
@@ -673,7 +739,7 @@ impl DraftStage {
             gate_up: atomic(
                 l,
                 "gate_up",
-                gemm(&b.bf16_gemm, g, 2 * inter, d.hidden_size),
+                layer_gemm(2 * inter, d.hidden_size),
                 SingleGemmKernel::build,
                 bridge,
             )?,
@@ -692,7 +758,7 @@ impl DraftStage {
             down: atomic(
                 l,
                 "down",
-                gemm(&b.bf16_gemm, g, d.hidden_size, inter),
+                layer_gemm(d.hidden_size, inter),
                 SingleGemmKernel::build,
                 bridge,
             )?,
@@ -701,6 +767,7 @@ impl DraftStage {
 
         Ok(Self {
             num_layers: d.num_hidden_layers,
+            layer_dtype: d.layer_dtype,
             block: d.block_size,
             window: d.sliding_window,
             draft_tokens: parallel.draft_tokens,
@@ -760,7 +827,7 @@ impl DraftStage {
         })
     }
 
-    fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+    pub(crate) fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
         let mut children = vec![
             self.fc.compile(b),
             self.hidden_norm.compile(b),
@@ -806,16 +873,20 @@ impl DraftStage {
         ]);
         CostNode::Labeled {
             label: format!(
-                "draft [{} SWA-{} BF16 layers, block {}, {} Markov steps]",
-                self.num_layers, self.window, self.block, self.draft_tokens
+                "draft [{} SWA-{} {} layers, block {}, {} Markov steps]",
+                self.num_layers,
+                self.window,
+                if self.layer_dtype == DType::Bf16 { "BF16" } else { "MXFP8" },
+                self.block,
+                self.draft_tokens
             ),
             child: Box::new(CostNode::Sum(children)),
         }
     }
 
-    fn eval(&self, step: &DraftStep, ev: &mut Evaluator) {
+    pub(crate) fn eval(&self, step: &DraftStep, ev: &mut Evaluator) {
         let r = step.requests;
-        let q = r * self.block;
+        let q = r * self.draft_tokens;
         let ctx = step.context_rows;
         let zero_q = q == 0;
         let zero_ctx = ctx == 0;
@@ -858,12 +929,12 @@ impl DraftStage {
         } else {
             step.mean_context
                 .min(self.window)
-                .saturating_add(self.block)
+                .saturating_add(self.draft_tokens)
         };
         push(
             &l.attention,
             FlashinferAttnRectKernelInput {
-                q_len: self.block,
+                q_len: self.draft_tokens,
                 kv_len,
                 num_requests: r,
             },
@@ -1961,6 +2032,79 @@ mod tests {
         let demand = ExpertDemand::popularity(&routing, m.num_moe_layers());
         let bridge = PerfApiBridge::structure_only();
         build("ergo".to_string(), &m, &d, parallel, &demand, &bridge).unwrap()
+    }
+
+    fn draft_parallel(tp: u16, draft_tokens: u32) -> ErgoParallel {
+        ErgoParallel {
+            tp_size: tp,
+            dp_size: 1,
+            gpu_name: "NVIDIA B200".to_string(),
+            ep_fabric: Fabric::Nvlink,
+            max_model_len: 131_072,
+            max_batch_tokens: 8192,
+            cudagraph_capture_sizes: vec![],
+            draft_tokens,
+            fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
+            fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
+            backends: ErgoBackends::default(),
+        }
+    }
+
+    /// The draft stage drafts `draft_tokens` rows (1..=block_size, as vLLM's
+    /// DSpark sizes the block by `num_speculative_tokens`) and refuses the rest.
+    #[test]
+    fn draft_stage_takes_every_depth_up_to_the_block() {
+        let d = load_draft();
+        let bridge = PerfApiBridge::structure_only();
+        for k in 1..=d.block_size {
+            assert!(DraftStage::build("x", &d, &draft_parallel(8, k), &bridge).is_ok(), "k {k}");
+        }
+        for k in [0, d.block_size + 1] {
+            assert!(DraftStage::build("x", &d, &draft_parallel(8, k), &bridge).is_err(), "k {k}");
+        }
+    }
+
+    /// A draft config without `quantization_config` (Ergo's) keeps BF16 layer
+    /// GEMMs; `layers: mxfp8` puts q/k/v/o and gate/up/down on the MXFP8 GEMM
+    /// (fc stays BF16) and counts 1 + 1/32 B per weight.
+    #[test]
+    fn draft_layer_gemms_follow_the_draft_quantization_config() {
+        let bf16 = load_draft();
+        assert_eq!(bf16.layer_dtype, DType::Bf16);
+        let mut mx = bf16.clone();
+        mx.layer_dtype = DType::Mxfp8E4m3;
+        let bridge = PerfApiBridge::structure_only();
+        let stage = DraftStage::build("x", &mx, &draft_parallel(8, 8), &bridge).unwrap();
+        let mut b = CostTreeBuilder::new();
+        let node = stage.compile(&mut b);
+        let slots = b.finish(node).manifest().slots;
+        let dtype = |suffix: &str| {
+            let s = slots.iter().find(|s| s.name.ends_with(suffix)).unwrap();
+            s.kernel_config["dtype"].as_str().unwrap().to_string()
+        };
+        for suffix in [".qkv_proj", ".o_proj", ".gate_up", ".down", ".context_kv"] {
+            assert_eq!(dtype(suffix), "mxfp8_e4m3", "{suffix}");
+        }
+        assert_eq!(dtype(".fc"), "bf16");
+        let layer_bytes = |d: &ErgoDsparkCfg| d.per_gpu_weight_bytes(8) - {
+            let mut none = d.clone();
+            none.num_hidden_layers = 0;
+            none.per_gpu_weight_bytes(8)
+        };
+        let (b16, b8) = (layer_bytes(&bf16), layer_bytes(&mx));
+        assert_eq!(b8, b16 / 2 + b16 / 2 / 32);
+    }
+
+    /// vLLM gives each TP rank `max(1, kv_heads // tp)` draft KV heads.
+    #[test]
+    fn draft_kv_heads_replicate_when_tp_exceeds_them() {
+        let mut d = load_draft();
+        assert_eq!(d.kv_heads_per_rank(8), Some(1));
+        assert_eq!(d.kv_heads_per_rank(2), Some(4));
+        d.num_key_value_heads = 1;
+        assert_eq!(d.kv_heads_per_rank(8), Some(1));
+        d.num_key_value_heads = 3;
+        assert_eq!(d.kv_heads_per_rank(8), None);
     }
 
     #[test]
