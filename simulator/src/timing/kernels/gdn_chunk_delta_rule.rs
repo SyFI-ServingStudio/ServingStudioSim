@@ -68,8 +68,10 @@ impl SweepCoords for GdnChunkDeltaRuleKernelInput {
         ])
     }
 
+    /// The cache axes in `coords()` order: the longest prefill sequence and
+    /// `prefill_tokens / max_sequence_length`, not the input's fields.
     fn coord_field_names() -> &'static [&'static str] {
-        &["num_tokens", "max_sequence_length"]
+        &["max_sequence_length", "sequences_per_length"]
     }
 }
 
@@ -218,7 +220,7 @@ mod tests {
         };
         assert_eq!(
             GdnChunkDeltaRuleKernelInput::coord_field_names(),
-            &["num_tokens", "max_sequence_length"]
+            &["max_sequence_length", "sequences_per_length"]
         );
         let slot: SlotInput = input.clone().into();
         assert_eq!(
