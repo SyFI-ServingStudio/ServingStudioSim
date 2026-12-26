@@ -337,6 +337,14 @@ def test_rows_filter_by_typed_columns(client: TestClient) -> None:
     assert document["provenance"] == [dict(zip(PROVENANCE, PROV))]
 
 
+def test_only_a_kind_that_reports_exposed_time_has_its_column(client: TestClient) -> None:
+    def metrics(kind: str) -> list[str]:
+        return [m["name"] for m in client.get(f"{PREFIX}/kernels/{kind}").json()["metrics"]]
+
+    assert "exposed_time_ms" not in metrics("single_gemm")
+    assert "exposed_time_ms" in metrics("official_target_moe")
+
+
 def test_rows_as_csv(client: TestClient) -> None:
     response = client.get(
         f"{PREFIX}/kernels/single_gemm/rows", params={"backend": "torch_linear", "format": "csv"}

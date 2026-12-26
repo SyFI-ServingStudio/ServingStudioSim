@@ -153,7 +153,15 @@ class KernelLibrary:
         return [f.name for f in fields(self._specs(kind)[0].args_schema)]
 
     def _metrics(self, kind: str) -> list[str]:
-        return METRICS[self._specs(kind)[0].metric_family]
+        """The metric columns the kind's table stores; only a kind whose profiler
+        reports it has ``exposed_time_ms``."""
+
+        spec = self._specs(kind)[0]
+        return [
+            name
+            for name in METRICS[spec.metric_family]
+            if name != "exposed_time_ms" or spec.reports_exposed_time
+        ]
 
     def _precision_column(self, kind: str) -> str | None:
         """The profile.db column holding the kernel's compute dtype, if it has one."""
