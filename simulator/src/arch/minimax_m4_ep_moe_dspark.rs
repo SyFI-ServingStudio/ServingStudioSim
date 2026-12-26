@@ -2245,7 +2245,7 @@ pub(crate) mod tests {
         assert!(ar["message_size_bytes"].as_u64().unwrap() > 0, "{ar}");
     }
 
-    fn dcp(tp: u16, dp: u16) -> MinimaxM4Parallel {
+    pub(crate) fn dcp(tp: u16, dp: u16) -> MinimaxM4Parallel {
         MinimaxM4Parallel {
             attention: AttentionPlacement::DecodeContextParallel {
                 exchange: DcpExchange::Fused { sync_ns: 20_340 },
@@ -2334,10 +2334,14 @@ mod work_map_tests {
     use std::collections::BTreeSet;
 
     /// Communication locations, which no necessary-work map lists.
-    const COMMUNICATION: [&str; 14] = [
+    const COMMUNICATION: [&str; 18] = [
         "_all_reduce",
         "_all_reduce_large",
         ".q_to_owner",
+        ".kv_index_all_gather",
+        ".q_all_gather",
+        ".candidate_all_gather",
+        ".partial_all_to_all",
         ".o_to_heads",
         ".embed_rs",
         ".row_all_gather",
@@ -2419,6 +2423,13 @@ mod work_map_tests {
                 );
             }
         }
+        assert_eq!(
+            compiled(unified(super::tests::dcp(8, 1))),
+            mapped(
+                "minimax_m4_owner_attn_ep_moe_dcp_dspark.json",
+                "minimax_m4_owner_attn_ep_moe_dspark"
+            )
+        );
         let m = super::tests::load_target();
         let d = super::tests::load_draft();
         let target = build(

@@ -5270,6 +5270,7 @@ _M4_MAPS = {
     "minimax_m4_dp_attn_ep_moe_dspark": ("minimax_m4_dp_attn_ep_moe_dspark", 64, True),
     "minimax_m4_dp_attn_ep_moe_target": ("minimax_m4_dp_attn_ep_moe_dspark", 44, False),
     "minimax_m4_owner_attn_ep_moe_dspark": ("minimax_m4_owner_attn_ep_moe_dspark", 67, True),
+    "minimax_m4_owner_attn_ep_moe_dcp_dspark": ("minimax_m4_owner_attn_ep_moe_dspark", 82, True),
     "minimax_m4_owner_attn_ep_moe_target": ("minimax_m4_owner_attn_ep_moe_dspark", 47, False),
     "minimax_m4_pp": ("minimax_m4_pp", 44, False),
 }
