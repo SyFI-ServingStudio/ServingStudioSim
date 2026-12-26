@@ -46,6 +46,11 @@ pub(super) trait TraceDefinition: RequestDefinition + Sized {
         source_identities: &mut SourceIdentities,
         output: &mut Vec<ScheduledRequest<Self>>,
     ) -> Result<()>;
+
+    /// The request's session facts, for a family that has them.
+    fn session_input_mut(&mut self) -> Option<&mut SessionInput> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -183,6 +188,10 @@ where
 
 impl TraceDefinition for TextGenerationDefinition {
     const FAMILY: RequestFamily = RequestFamily::TextGeneration;
+
+    fn session_input_mut(&mut self) -> Option<&mut SessionInput> {
+        Some(&mut self.session)
+    }
 
     fn load_file(
         path: &Path,
@@ -338,6 +347,10 @@ impl TraceDefinition for TextGenerationDefinition {
 impl TraceDefinition for ImageTextGenerationDefinition {
     const FAMILY: RequestFamily = RequestFamily::ImageToText;
 
+    fn session_input_mut(&mut self) -> Option<&mut SessionInput> {
+        Some(&mut self.session)
+    }
+
     fn load_file(
         path: &Path,
         input_file_schema: &InputFileSchema,
@@ -370,6 +383,10 @@ impl TraceDefinition for ImageTextGenerationDefinition {
 
 impl TraceDefinition for VideoTextGenerationDefinition {
     const FAMILY: RequestFamily = RequestFamily::VideoToText;
+
+    fn session_input_mut(&mut self) -> Option<&mut SessionInput> {
+        Some(&mut self.session)
+    }
 
     fn load_file(
         path: &Path,
@@ -405,6 +422,10 @@ impl TraceDefinition for VideoTextGenerationDefinition {
 
 impl TraceDefinition for AudioTextGenerationDefinition {
     const FAMILY: RequestFamily = RequestFamily::AudioToText;
+
+    fn session_input_mut(&mut self) -> Option<&mut SessionInput> {
+        Some(&mut self.session)
+    }
 
     fn load_file(
         path: &Path,
@@ -544,6 +565,10 @@ impl TraceDefinition for ImageToVideoDefinition {
 
 impl TraceDefinition for OmniGenerationDefinition {
     const FAMILY: RequestFamily = RequestFamily::OmniGeneration;
+
+    fn session_input_mut(&mut self) -> Option<&mut SessionInput> {
+        Some(&mut self.session)
+    }
 
     fn load_file(
         path: &Path,
@@ -690,6 +715,21 @@ pub struct SourceIdentities {
 }
 
 impl SourceIdentities {
+    /// Identities already in dense order, with their declared edges (a
+    /// repeated trace's, built whole).
+    pub(super) fn from_parts(
+        session_order: Vec<String>,
+        requests: Vec<String>,
+        dependencies: Vec<(RequestId, DeclaredDependency)>,
+    ) -> Self {
+        Self {
+            session_order,
+            requests,
+            dependencies,
+            ..Self::default()
+        }
+    }
+
     fn intern_session(&mut self, source_id: &str) -> u32 {
         if let Some(dense) = self.sessions.get(source_id) {
             return *dense;

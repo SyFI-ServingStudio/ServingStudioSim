@@ -35,6 +35,50 @@ pub use req_frontend::release::ArrivalMode;
 pub struct ArrivalSchedule {
     mode: ArrivalMode,
     request_rate: f64,
+    idle_caps: IdleCaps,
+}
+
+/// AIPerf's agentic-replay idle caps (opt-in; both `None` by default). While
+/// nothing of a session *tree* is in flight, its pending tool-wait / spawn
+/// timers shift so the tree idles at most `tree` (`trace_idle_gap_cap_seconds`,
+/// 300 s in the agentx scenario); while nothing at all is in flight, every
+/// pending timer shifts so the system idles at most `system`
+/// (`system_idle_gap_cap_seconds`, 10 s). A trace row cannot express either
+/// (it does not know what else is in flight), so the trace carries the
+/// recorded, uncapped waits and the replay applies the caps.
+///
+/// A tree is a session together with every session it spawned (the
+/// `dependency` tag); without the tag each session is its own tree. A session
+/// runs one round at a time, so on a one-stream tree the tree cap is exactly a
+/// clip of every tool wait at `tree`. Both caps act on the timers of chained
+/// rounds, so a trace without sessions has nothing to cap and is rejected.
+/// Session heads released by their own arrival are not timers and never move.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IdleCaps {
+    pub tree: Option<Time>,
+    pub system: Option<Time>,
+}
+
+impl IdleCaps {
+    /// The caps of a workload config, in seconds; each must be finite and >= 0.
+    pub fn from_seconds(tree_s: Option<f64>, system_s: Option<f64>) -> Result<Self> {
+        let cap = |value: Option<f64>, name: &str| -> Result<Option<Time>> {
+            match value {
+                Some(s) if !(s.is_finite() && s >= 0.0) => {
+                    bail!("workload.{name} must be finite and >= 0 (got {s})")
+                }
+                other => Ok(other.map(Time::from_s)),
+            }
+        };
+        Ok(Self {
+            tree: cap(tree_s, "tree_idle_cap_s")?,
+            system: cap(system_s, "system_idle_cap_s")?,
+        })
+    }
+
+    fn any(self) -> bool {
+        self.tree.is_some() || self.system.is_some()
+    }
 }
 
 impl ArrivalSchedule {
@@ -45,7 +89,18 @@ impl ArrivalSchedule {
         if mode == ArrivalMode::TraceTimed && !(request_rate.is_finite() && request_rate > 0.0) {
             bail!("request_rate must be finite and > 0 (got {request_rate})");
         }
-        Ok(Self { mode, request_rate })
+        Ok(Self {
+            mode,
+            request_rate,
+            idle_caps: IdleCaps::default(),
+        })
+    }
+
+    /// Apply AIPerf's idle caps (see [`IdleCaps`]); they need a trace with
+    /// sessions.
+    pub fn with_idle_caps(mut self, idle_caps: IdleCaps) -> Self {
+        self.idle_caps = idle_caps;
+        self
     }
 
     pub fn trace_timed(request_rate: f64) -> Result<Self> {
@@ -58,6 +113,7 @@ impl ArrivalSchedule {
             // Unused in saturated mode; finite so debugging never shows a
             // sentinel value that resembles a real arithmetic failure.
             request_rate: 1.0,
+            idle_caps: IdleCaps::default(),
         }
     }
 }
@@ -147,6 +203,8 @@ pub(super) struct ReplayScheduler {
     /// a cached trace, its record decoded from the mapping. Rows never change,
     /// so the entry stays valid until the cursor moves past it.
     head: Option<(usize, ReleaseMetadata)>,
+    /// Requests in flight per session tree, kept only with a tree idle cap.
+    tree_in_flight: HashMap<u32, u32>,
 }
 
 /// Which top-level units currently hold a capacity slot.
@@ -312,13 +370,14 @@ impl DependencyGate {
     fn on_completion(
         &mut self,
         graph: &ReleaseGraph,
+        releases: &Releases,
         finished: u32,
         now: Time,
-        ready: &mut BinaryHeap<Reverse<(Time, u32)>>,
+        ready: &mut ReadyQueue,
     ) -> u32 {
         let mut spawned = 0;
         for (child, wait) in graph.spawns(finished as usize) {
-            ready.push(Reverse((now + wait, child)));
+            ready.push(now + wait, child, || tree_of(graph, releases, child));
             spawned += 1;
         }
         for dependent in graph.dependents(finished as usize) {
@@ -326,7 +385,7 @@ impl DependencyGate {
             assert!(unmet > 0, "a dependent has an unmet count until released");
             self.unmet.insert(dependent, unmet - 1);
             if unmet == 1 && self.parked.remove(&dependent) {
-                ready.push(Reverse((now, dependent)));
+                ready.push(now, dependent, || tree_of(graph, releases, dependent));
             }
         }
         spawned
@@ -361,8 +420,9 @@ enum SessionDependencyState {
         /// predecessor's tool wait elapses. A heap rather than a queue because
         /// waits differ per round: a long wait at the front must not hold back a
         /// short one unlocked later. Spawned session heads and rows released
-        /// by their last dependency enter here too.
-        ready: BinaryHeap<Reverse<(Time, u32)>>,
+        /// by their last dependency enter here too. The idle caps move these
+        /// timers.
+        ready: ReadyQueue,
         /// Run state of the `dependency` tag's edges; `None` without them.
         gate: Option<DependencyGate>,
     },
@@ -374,7 +434,14 @@ impl ReplayScheduler {
         capacity: CapacityLimit,
         dependency: SessionDependency,
         graph: ReleaseGraph,
-    ) -> Self {
+    ) -> Result<Self> {
+        if dependency == SessionDependency::Independent && arrival.idle_caps.any() {
+            bail!(
+                "workload.tree_idle_cap_s / system_idle_cap_s cap the tool waits between a \
+                 session's rounds, but this trace has no sessions (declare the `session` tag \
+                 or a session format), so they would never apply"
+            );
+        }
         let (dependency, active) = match dependency {
             SessionDependency::Independent => (
                 SessionDependencyState::Independent { cursor: 0 },
@@ -385,7 +452,9 @@ impl ReplayScheduler {
                     gate: graph.has_edges().then(DependencyGate::default),
                     graph,
                     cursor: 0,
-                    ready: BinaryHeap::new(),
+                    // The tree cap moves one tree's timers, so the queue
+                    // indexes them by tree.
+                    ready: ReadyQueue::new(arrival.idle_caps.tree.is_some()),
                 },
                 ActiveUnits::Sessions {
                     open_sessions: HashSet::new(),
@@ -394,14 +463,15 @@ impl ReplayScheduler {
                 },
             ),
         };
-        Self {
+        Ok(Self {
             arrival,
             capacity,
             dependency,
             active,
             capacity_backlogged: false,
             head: None,
-        }
+            tree_in_flight: HashMap::new(),
+        })
     }
 
     /// The next arrival that may enter right now: its index into `arrivals` plus
@@ -463,7 +533,7 @@ impl ReplayScheduler {
                 //
                 // A due row still waiting for a `depends_on` row is parked; the
                 // completion that clears its last dependency re-queues it.
-                while let Some(&Reverse((due, index))) = ready.peek() {
+                while let Some((due, index)) = ready.peek() {
                     if due > now {
                         break;
                     }
@@ -522,22 +592,37 @@ impl ReplayScheduler {
         index: usize,
         release_time: Time,
     ) -> Option<(usize, Time)> {
+        let release = releases.get(index);
         let (has_predecessor, trees) = match &self.dependency {
             SessionDependencyState::Chained { graph, gate, .. } => {
+                if self.arrival.idle_caps.tree.is_some() {
+                    if let Some(session) = release.session {
+                        *self
+                            .tree_in_flight
+                            .entry(graph.root_of(session.session_id))
+                            .or_default() += 1;
+                    }
+                }
                 (graph.has_predecessor(index), gate.as_ref().map(|_| graph))
             }
             SessionDependencyState::Independent { .. } => (false, None),
         };
-        self.active
-            .on_release(&releases.get(index), has_predecessor, trees);
+        self.active.on_release(&release, has_predecessor, trees);
         Some((index, release_time))
     }
 
-    /// A request finished at `now`. Only chaining reacts: it unlocks that round's
-    /// successor, due once the completing round's own `tool_wait` elapses, and
-    /// with `dependency` edges the sessions it spawns and the rows it was the
-    /// last dependency of.
-    pub(super) fn on_completion(&mut self, releases: &Releases, request: RequestId, now: Time) {
+    /// A request finished at `now`, leaving `in_flight` requests in flight.
+    /// Only chaining reacts: it unlocks that round's successor, due once the
+    /// completing round's own `tool_wait` elapses, and with `dependency` edges
+    /// the sessions it spawns and the rows it was the last dependency of; then
+    /// the idle caps move the pending timers.
+    pub(super) fn on_completion(
+        &mut self,
+        releases: &Releases,
+        request: RequestId,
+        now: Time,
+        in_flight: u64,
+    ) {
         let SessionDependencyState::Chained {
             graph, ready, gate, ..
         } = &mut self.dependency
@@ -551,7 +636,7 @@ impl ReplayScheduler {
             // Spawns are counted into the tree before the finishing session is
             // counted out, so a session that spawns on its last round never
             // drains its tree to zero in between.
-            let spawned = gate.on_completion(graph, finished as u32, now, ready);
+            let spawned = gate.on_completion(graph, releases, finished as u32, now, ready);
             if spawned > 0 {
                 let session = release
                     .session
@@ -562,13 +647,190 @@ impl ReplayScheduler {
         }
         self.active
             .on_completion(&release, next.is_some(), gate.as_ref().map(|_| &*graph));
-        let Some(next) = next else {
+        // The successor is a round of the finished row's own session.
+        let tree = release
+            .session
+            .map(|session| graph.root_of(session.session_id));
+        if let Some(next) = next {
+            let tool_wait_after = release
+                .session
+                .map_or(Time::ZERO, |session| session.tool_wait_after);
+            ready.push(now + tool_wait_after, next, || {
+                tree.expect("only a session row has a successor")
+            });
+        }
+
+        // AIPerf's idle caps. If the finished row's tree now has nothing in
+        // flight, its pending timers move earlier so its earliest fires at
+        // most `tree` from now; if nothing at all is in flight, every pending
+        // timer moves so the earliest fires at most `system` from now. Nothing
+        // can join an idle tree, or an idle system, except through these
+        // timers (or a new head's arrival, which caps do not touch), so
+        // shifting them once covers the whole idle period.
+        let caps = self.arrival.idle_caps;
+        if let (Some(cap), Some(root)) = (caps.tree, tree) {
+            let live = self
+                .tree_in_flight
+                .get_mut(&root)
+                .expect("a finishing row's tree has it in flight");
+            *live -= 1;
+            if *live == 0 {
+                self.tree_in_flight.remove(&root);
+                ready.shift_tree(root, now + cap);
+            }
+        }
+        if let Some(cap) = caps.system {
+            if in_flight == 0 {
+                ready.shift_all(now + cap);
+            }
+        }
+    }
+}
+
+/// The tree root of session row `row`.
+fn tree_of(graph: &ReleaseGraph, releases: &Releases, row: u32) -> u32 {
+    let session = releases
+        .get(row as usize)
+        .session
+        .expect("only session rows wait for a timer");
+    graph.root_of(session.session_id)
+}
+
+/// Rows waiting to be released at a known instant, earliest first (ties by
+/// row).
+///
+/// Without a tree idle cap this is a plain heap. With one it also indexes the
+/// queued rows by tree, so the cap can move one tree's timers without
+/// rebuilding the queue on every completion: a moved row gets a new heap entry
+/// and its old entry, no longer matching its due instant, is skipped when it
+/// surfaces. The rows popped and their order are exactly those of a heap
+/// rebuilt with the moved times.
+#[derive(Debug, Default)]
+struct ReadyQueue {
+    heap: BinaryHeap<Reverse<(Time, u32)>>,
+    trees: Option<Box<TreeTimers>>,
+}
+
+/// The tree index of a [`ReadyQueue`]: only the rows queued now.
+#[derive(Debug, Default)]
+struct TreeTimers {
+    /// Due instant and tree root of every queued row.
+    queued: HashMap<u32, (Time, u32)>,
+    /// Queued rows of each tree.
+    by_tree: HashMap<u32, Vec<u32>>,
+}
+
+impl ReadyQueue {
+    fn new(indexed_by_tree: bool) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            trees: indexed_by_tree.then(Box::default),
+        }
+    }
+
+    /// Queue `row` due at `due`; `tree` names its tree root, asked only when
+    /// the queue is indexed by tree.
+    fn push(&mut self, due: Time, row: u32, tree: impl FnOnce() -> u32) {
+        self.heap.push(Reverse((due, row)));
+        if let Some(trees) = &mut self.trees {
+            let root = tree();
+            trees.queued.insert(row, (due, root));
+            trees.by_tree.entry(root).or_default().push(row);
+        }
+    }
+
+    /// The earliest queued row and its due instant.
+    fn peek(&mut self) -> Option<(Time, u32)> {
+        while let Some(&Reverse((due, row))) = self.heap.peek() {
+            match &self.trees {
+                Some(trees) if trees.queued.get(&row).map(|&(at, _)| at) != Some(due) => {
+                    self.heap.pop();
+                }
+                _ => return Some((due, row)),
+            }
+        }
+        None
+    }
+
+    /// Remove the row [`Self::peek`] returned.
+    fn pop(&mut self) {
+        let Some(Reverse((_, row))) = self.heap.pop() else {
             return;
         };
-        let tool_wait_after = release
-            .session
-            .map_or(Time::ZERO, |session| session.tool_wait_after);
-        ready.push(Reverse((now + tool_wait_after, next)));
+        if let Some(trees) = &mut self.trees {
+            let (_, root) = trees.queued.remove(&row).expect("a popped row is indexed");
+            let rows = trees
+                .by_tree
+                .get_mut(&root)
+                .expect("a queued row's tree is indexed");
+            let at = rows
+                .iter()
+                .position(|&queued| queued == row)
+                .expect("a queued row is indexed under its tree");
+            rows.swap_remove(at);
+            if rows.is_empty() {
+                trees.by_tree.remove(&root);
+            }
+        }
+    }
+
+    /// Move every queued row of tree `root` earlier by one amount, so that its
+    /// earliest is due no later than `limit`.
+    fn shift_tree(&mut self, root: u32, limit: Time) {
+        let trees = self.trees.as_mut().expect("the tree cap indexes the queue");
+        let Some(rows) = trees.by_tree.get(&root) else {
+            return;
+        };
+        let earliest = rows
+            .iter()
+            .map(|row| trees.queued[row].0)
+            .min()
+            .expect("an indexed tree has a queued row");
+        let shift = excess(earliest, limit);
+        if shift == Time::ZERO {
+            return;
+        }
+        for &row in rows {
+            let (due, _) = trees.queued.get_mut(&row).expect("a queued row is indexed");
+            *due -= shift;
+            self.heap.push(Reverse((*due, row)));
+        }
+    }
+
+    /// Move every queued row earlier by one amount, so that the earliest is
+    /// due no later than `limit`.
+    fn shift_all(&mut self, limit: Time) {
+        let Some((earliest, _)) = self.peek() else {
+            return;
+        };
+        let shift = excess(earliest, limit);
+        if shift == Time::ZERO {
+            return;
+        }
+        self.heap = match &mut self.trees {
+            None => self
+                .heap
+                .drain()
+                .map(|Reverse((due, row))| Reverse((due - shift, row)))
+                .collect(),
+            Some(trees) => trees
+                .queued
+                .iter_mut()
+                .map(|(&row, (due, _))| {
+                    *due -= shift;
+                    Reverse((*due, row))
+                })
+                .collect(),
+        };
+    }
+}
+
+/// How far `due` lies past `limit` (zero when it does not).
+fn excess(due: Time, limit: Time) -> Time {
+    if due > limit {
+        due - limit
+    } else {
+        Time::ZERO
     }
 }
 

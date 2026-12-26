@@ -836,7 +836,9 @@ fn header_len(map: &[u8], at: usize) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{load_text, load_typed, ArrivalSchedule, CapacityLimit, TraceFrontend};
+    use super::super::{
+        load_text, load_typed, ArrivalSchedule, CapacityLimit, TraceFrontend, TraceRepeat,
+    };
     use super::*;
     use crate::common::RequestId;
     use req_frontend::schema::{InputFileFormat, TraceTag};
@@ -1037,7 +1039,14 @@ mod tests {
             dir: Some(cache_dir.to_path_buf()),
             rebuild: false,
         };
-        let parsed = load_typed(&files, schema, ArrivalSchedule::saturated(), capacity()).unwrap();
+        let parsed = load_typed(
+            &files,
+            schema,
+            ArrivalSchedule::saturated(),
+            capacity(),
+            TraceRepeat::ONCE,
+        )
+        .unwrap();
         // The first load parses and writes the cache; the second maps it.
         let writer = load_text(
             &files,
@@ -1045,6 +1054,7 @@ mod tests {
             ArrivalSchedule::saturated(),
             capacity(),
             &policy,
+            TraceRepeat::ONCE,
         )
         .unwrap();
         let reader = load_text(
@@ -1053,6 +1063,7 @@ mod tests {
             ArrivalSchedule::saturated(),
             capacity(),
             &policy,
+            TraceRepeat::ONCE,
         )
         .unwrap();
         assert!(reader.cached.is_some(), "second load reads the cache");
@@ -1203,6 +1214,7 @@ mod tests {
                 ArrivalSchedule::saturated(),
                 CapacityLimit::parse(None).unwrap(),
                 &policy,
+                TraceRepeat::ONCE,
             )
             .unwrap()
         };
@@ -1211,6 +1223,7 @@ mod tests {
             &schema,
             ArrivalSchedule::saturated(),
             CapacityLimit::parse(None).unwrap(),
+            TraceRepeat::ONCE,
         )
         .unwrap()
         .plan_rows();
@@ -1301,6 +1314,7 @@ mod tests {
             ArrivalSchedule::saturated(),
             CapacityLimit::parse(None).unwrap(),
             &Policy::Off,
+            TraceRepeat::ONCE,
         )
         .unwrap();
         assert!(frontend.cached.is_none());

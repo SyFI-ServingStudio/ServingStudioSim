@@ -67,6 +67,25 @@ For the layer overview see `doc/detailed_design/L7.md`.
   Without the tag no dependency state exists and the replay is the plain
   chained one.
 
+  **Idle caps (`tree_idle_cap_s`, `system_idle_cap_s`).** AIPerf's agentic
+  replay shortens idle time at run time, which a trace row cannot express:
+  while nothing of a session tree is in flight, the tree's pending timers
+  (tool waits, spawn waits) move earlier so it idles at most the tree cap; while
+  nothing at all is in flight, every pending timer moves so the system idles at
+  most the system cap. Without the `dependency` tag each session is its own
+  tree, so the tree cap clips each tool wait. Session heads keep their
+  arrivals. A cap on a trace without sessions is an error.
+
+  **Repeat (`trace_repeat`, `trace_shuffle_seed`).** `frontend/repeat.rs`
+  replays the loaded trace several times before the release graph is built,
+  one session tree (or session-less row) as the unit: copy `k > 0` suffixes
+  its ids with `#k` and keeps its `spawned_by` / `depends_on` / `prefix_from`
+  references inside the copy, and copies follow one arrival period apart. A
+  seed permutes the trees of all copies as CPython's `random.Random(seed).shuffle`
+  does and reassigns tree arrivals by position, as
+  `trace/pd_cluster/v31_for_sim.py --repeat K --seed S` does to a file. A
+  repeated trace is parsed rather than read from the trace cache.
+
   The frontend owns the in-flight ledger (`emitted − completed` fed back via
   `record_completion`); the tick loop is a pure consumer of
   `submitted`/`in_flight`/`num_completed`.

@@ -13,6 +13,7 @@ mod dependency;
 mod graph;
 mod pinned_prefix;
 mod release;
+mod repeat;
 mod schema;
 
 use std::path::PathBuf;
@@ -32,7 +33,8 @@ use schema::TraceDefinition;
 pub use arrival::{
     ReleaseMetadata, ScheduledRequest, SchedulingDeclaration, SessionReleaseMetadata,
 };
-pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit};
+pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit, IdleCaps};
+pub use repeat::TraceRepeat;
 pub use schema::{InputFileFormat, InputFileSchema, RequestFamily, SourceIdentities, TraceTag};
 
 /// A trace's rows decoded on demand (the mapped trace cache).
@@ -230,7 +232,13 @@ impl TraceFrontend<TextGenerationDefinition> {
         arrival: ArrivalSchedule,
         capacity: CapacityLimit,
     ) -> Result<Self> {
-        load_typed(files, input_file_schema, arrival, capacity)
+        load_typed(
+            files,
+            input_file_schema,
+            arrival,
+            capacity,
+            TraceRepeat::ONCE,
+        )
     }
 }
 
@@ -259,8 +267,9 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
 
     pub fn record_completion(&mut self, request: RequestId, now: Time) {
         self.completed += 1;
+        let in_flight = self.in_flight();
         self.replay_scheduler
-            .on_completion(&self.releases, request, now);
+            .on_completion(&self.releases, request, now, in_flight);
     }
 
     pub fn in_flight(&self) -> u64 {
@@ -298,6 +307,23 @@ impl LoadedTrace {
         arrival: ArrivalSchedule,
         capacity: CapacityLimit,
     ) -> Result<Self> {
+        Self::load_repeated(
+            files,
+            input_file_schema,
+            arrival,
+            capacity,
+            TraceRepeat::ONCE,
+        )
+    }
+
+    /// [`Self::load`], then replay the trace per `repeat` (see [`TraceRepeat`]).
+    pub fn load_repeated(
+        files: &[PathBuf],
+        input_file_schema: &InputFileSchema,
+        arrival: ArrivalSchedule,
+        capacity: CapacityLimit,
+        repeat: TraceRepeat,
+    ) -> Result<Self> {
         Ok(match input_file_schema.request_family() {
             RequestFamily::TextGeneration => Self::TextGeneration(load_text(
                 files,
@@ -305,31 +331,64 @@ impl LoadedTrace {
                 arrival,
                 capacity,
                 &cache::Policy::from_env(),
+                repeat,
             )?),
-            RequestFamily::ImageToText => {
-                Self::ImageToText(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::VideoToText => {
-                Self::VideoToText(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::AudioToText => {
-                Self::AudioToText(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::TextToImage => {
-                Self::TextToImage(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::TextToVideo => {
-                Self::TextToVideo(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::TextToSpeech => {
-                Self::TextToSpeech(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::ImageToVideo => {
-                Self::ImageToVideo(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
-            RequestFamily::OmniGeneration => {
-                Self::OmniGeneration(load_typed(files, input_file_schema, arrival, capacity)?)
-            }
+            RequestFamily::ImageToText => Self::ImageToText(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::VideoToText => Self::VideoToText(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::AudioToText => Self::AudioToText(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::TextToImage => Self::TextToImage(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::TextToVideo => Self::TextToVideo(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::TextToSpeech => Self::TextToSpeech(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::ImageToVideo => Self::ImageToVideo(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
+            RequestFamily::OmniGeneration => Self::OmniGeneration(load_typed(
+                files,
+                input_file_schema,
+                arrival,
+                capacity,
+                repeat,
+            )?),
         })
     }
 
@@ -398,8 +457,14 @@ fn load_typed<Definition: TraceDefinition>(
     input_file_schema: &InputFileSchema,
     arrival: ArrivalSchedule,
     capacity: CapacityLimit,
+    repeat: TraceRepeat,
 ) -> Result<TraceFrontend<Definition>> {
     let (scheduled_requests, source_identities) = parse_rows(files, input_file_schema)?;
+    let (scheduled_requests, source_identities) =
+        repeat::apply(repeat, scheduled_requests, source_identities)?;
+    if !repeat.is_once() {
+        validate_arrival_order(&scheduled_requests)?;
+    }
     let graph = release_graph(&scheduled_requests, &source_identities)?;
     assemble_parsed(
         scheduled_requests,
@@ -467,7 +532,7 @@ fn assemble_parsed<Definition: RequestDefinition>(
     capacity: CapacityLimit,
 ) -> Result<TraceFrontend<Definition>> {
     let releases = Releases::Owned(rows.iter().map(|request| request.release).collect());
-    Ok(assemble(
+    assemble(
         Rows::Parsed(rows),
         None,
         releases,
@@ -476,7 +541,7 @@ fn assemble_parsed<Definition: RequestDefinition>(
         input_file_schema,
         arrival,
         capacity,
-    ))
+    )
 }
 
 /// Set up replay: the run-dependent part. Everything per row (`rows`,
@@ -492,14 +557,14 @@ fn assemble<Definition: RequestDefinition>(
     input_file_schema: &InputFileSchema,
     arrival: ArrivalSchedule,
     capacity: CapacityLimit,
-) -> TraceFrontend<Definition> {
+) -> Result<TraceFrontend<Definition>> {
     let replay_scheduler = ReplayScheduler::new(
         arrival,
         capacity,
         SessionDependency::of(input_file_schema),
         graph,
-    );
-    TraceFrontend {
+    )?;
+    Ok(TraceFrontend {
         scheduled_requests,
         cached,
         releases,
@@ -507,7 +572,7 @@ fn assemble<Definition: RequestDefinition>(
         completed: 0,
         replay_scheduler,
         source_identities,
-    }
+    })
 }
 
 /// Write the trace cache of `files` read under `input_file_schema` (unless a
@@ -536,6 +601,7 @@ pub fn build_trace_cache(
         ArrivalSchedule::saturated(),
         CapacityLimit::parse(None)?,
         &policy,
+        TraceRepeat::ONCE,
     )?;
     if !path.is_file() {
         bail!(
@@ -564,17 +630,22 @@ pub fn clear_trace_cache(
 }
 
 /// The production text load: from the trace cache when one matches, else a
-/// parse that then writes it (see [`cache`]).
+/// parse that then writes it (see [`cache`]). A repeated trace is parsed:
+/// the cache maps the trace as written, and a repeat builds new rows.
 fn load_text(
     files: &[PathBuf],
     input_file_schema: &InputFileSchema,
     arrival: ArrivalSchedule,
     capacity: CapacityLimit,
     policy: &cache::Policy,
+    repeat: TraceRepeat,
 ) -> Result<TraceFrontend<TextGenerationDefinition>> {
     let cache::Policy::On { dir, rebuild } = policy else {
-        return load_typed(files, input_file_schema, arrival, capacity);
+        return load_typed(files, input_file_schema, arrival, capacity, repeat);
     };
+    if !repeat.is_once() {
+        return load_typed(files, input_file_schema, arrival, capacity, repeat);
+    }
     if files.is_empty() {
         bail!("no trace files given (--trace-files)");
     }
@@ -597,7 +668,7 @@ fn load_text(
             let identities = schema::SourceIdentities::from_cache(std::sync::Arc::clone(&cached));
             let rows: std::sync::Arc<dyn LazyRows<TextGenerationDefinition>> = cached.clone();
             let graph = cache::CachedTrace::release_graph(&cached);
-            return Ok(assemble(
+            return assemble(
                 Rows::Cached(rows),
                 Some(std::sync::Arc::clone(&cached)),
                 Releases::Cached(cached),
@@ -606,7 +677,7 @@ fn load_text(
                 input_file_schema,
                 arrival,
                 capacity,
-            ));
+            );
         }
         Ok(None) => {}
         Err(error) => tracing::warn!(
@@ -2446,6 +2517,473 @@ mod tests {
         }
         for tag in TraceTag::CHOICES {
             TraceTag::parse(tag).unwrap();
+        }
+    }
+
+    /// Run a frontend closed-loop on a 1 ms grid up to `until_ms`, every
+    /// request completing `service_ms` after its release; returns each release
+    /// as `(id, release ms)`.
+    fn replay(
+        frontend: &mut TraceFrontend,
+        service_ms: u64,
+        until_ms: u64,
+    ) -> Vec<(RequestId, f64)> {
+        let mut log = Vec::new();
+        let mut running: Vec<(u64, RequestId)> = Vec::new();
+        for t in 0..=until_ms {
+            running.sort();
+            while running.first().is_some_and(|&(done, _)| done == t) {
+                let (_, id) = running.remove(0);
+                frontend.record_completion(id, Time::from_ms(t as f64));
+            }
+            for (id, at) in drain_pairs(frontend, t as f64) {
+                log.push((id, at));
+                running.push((t + service_ms, id));
+            }
+        }
+        log
+    }
+
+    fn with_caps(tree: Option<Time>, system: Option<Time>) -> ArrivalSchedule {
+        ArrivalSchedule::saturated().with_idle_caps(IdleCaps { tree, system })
+    }
+
+    /// AIPerf's tree idle cap: a tree with nothing in flight idles at most the
+    /// cap, but a long wait taken while another session of the same tree is
+    /// still running is replayed as recorded.
+    #[test]
+    fn the_tree_idle_cap_shortens_only_waits_the_whole_tree_spends_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "idle.csv",
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_r_round_000000,r,0,0.000000,0,8,2,1000.000000,,,\n\
+             session_r_round_000001,r,1,0.000000,10,8,2,1000.000000,,,\n\
+             session_r_round_000002,r,2,0.000000,10,8,2,0.000000,,,\n\
+             session_c_round_000000,c,0,0.000000,0,8,2,0.000000,session_r_round_000001,0.0,\n",
+        );
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare_execution_v2_with(&["dependency"]),
+            with_caps(Some(Time::from_ms(5.0)), None),
+            uncapped(),
+        )
+        .unwrap();
+        // Rows: r0=0 r1=1 r2=2 c0=3.
+        assert_eq!(drain_pairs(&mut frontend, 0.0), vec![(RequestId(0), 0.0)]);
+        // r0 done at 10; the tree is idle, so r1 (1000 ms wait) fires at 15.
+        frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+        assert_eq!(drain_pairs(&mut frontend, 14.0), vec![]);
+        assert_eq!(drain_pairs(&mut frontend, 15.0), vec![(RequestId(1), 15.0)]);
+        // r1 done at 20 spawns c (no wait); r2's 1000 ms wait runs while c is
+        // in flight, so it is not capped.
+        frontend.record_completion(RequestId(1), Time::from_ms(20.0));
+        assert_eq!(drain_pairs(&mut frontend, 20.0), vec![(RequestId(3), 20.0)]);
+        // c finishes at 600: now the tree is idle with r2 due at 1020, so it
+        // moves to 605.
+        frontend.record_completion(RequestId(3), Time::from_ms(600.0));
+        assert_eq!(drain_pairs(&mut frontend, 604.0), vec![]);
+        assert_eq!(
+            drain_pairs(&mut frontend, 605.0),
+            vec![(RequestId(2), 605.0)]
+        );
+    }
+
+    /// AIPerf's system idle cap moves every pending wait only when nothing at
+    /// all is in flight; without caps the same trace replays recorded waits.
+    #[test]
+    fn the_system_idle_cap_applies_only_when_nothing_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "system.csv",
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on\n\
+             session_a_round_000000,a,0,0.000000,0,8,2,100.000000,,,\n\
+             session_a_round_000001,a,1,0.000000,10,8,2,0.000000,,,\n\
+             session_b_round_000000,b,0,0.000000,0,8,2,200.000000,,,\n\
+             session_b_round_000001,b,1,0.000000,10,8,2,0.000000,,,\n",
+        );
+        let load = |system: Option<Time>| {
+            TraceFrontend::load(
+                std::slice::from_ref(&path),
+                &declare_execution_v2_with(&["dependency"]),
+                with_caps(None, system),
+                uncapped(),
+            )
+            .unwrap()
+        };
+        let run = |mut frontend: TraceFrontend| {
+            assert_eq!(
+                drain_pairs(&mut frontend, 0.0),
+                vec![(RequestId(0), 0.0), (RequestId(2), 0.0)]
+            );
+            // a idles from 10 while b is still in flight: no shift yet.
+            frontend.record_completion(RequestId(0), Time::from_ms(10.0));
+            assert_eq!(drain_pairs(&mut frontend, 20.0), vec![]);
+            // b done at 20: nothing in flight; a1 due 110, b1 due 220.
+            frontend.record_completion(RequestId(2), Time::from_ms(20.0));
+            let mut released = Vec::new();
+            for t in (20..=230).map(f64::from) {
+                released.extend(drain_pairs(&mut frontend, t));
+            }
+            released
+        };
+        // Uncapped: recorded waits.
+        assert_eq!(
+            run(load(None)),
+            vec![(RequestId(1), 110.0), (RequestId(3), 220.0)]
+        );
+        // System cap 3 ms: earliest (110) moves to 23, the rest by the same 87.
+        let released = run(load(Some(Time::from_ms(3.0))));
+        assert_eq!(released[0], (RequestId(1), 23.0));
+        // a1 is in flight from 23, so b1 keeps its shifted due of 133.
+        assert_eq!(released[1], (RequestId(3), 133.0));
+    }
+
+    /// Without the `dependency` tag each session is its own tree, so the tree
+    /// cap clips each tool wait at the cap: the run equals one of the same
+    /// trace with every wait pre-clipped, with or without a system cap.
+    #[test]
+    fn an_untagged_session_is_its_own_tree_so_the_tree_cap_clips_each_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms";
+        let trace = |waits: [f64; 5]| {
+            format!(
+                "{header}\n\
+                 session_a_round_000000,a,0,0.000000,0,8,2,{}\n\
+                 session_a_round_000001,a,1,0.000000,10,8,2,{}\n\
+                 session_a_round_000002,a,2,0.000000,20,8,2,0.000000\n\
+                 session_b_round_000000,b,0,0.000000,0,8,2,{}\n\
+                 session_b_round_000001,b,1,0.000000,10,8,2,0.000000\n\
+                 session_c_round_000000,c,0,0.000000,0,8,2,{}\n\
+                 session_c_round_000001,c,1,0.000000,10,8,2,{}\n",
+                waits[0], waits[1], waits[2], waits[3], waits[4]
+            )
+        };
+        let raw = write_csv(
+            dir.path(),
+            "raw.csv",
+            &trace([1000.0, 3.0, 2000.0, 4.0, 0.0]),
+        );
+        let clipped = write_csv(dir.path(), "clipped.csv", &trace([5.0, 3.0, 5.0, 4.0, 0.0]));
+        for system in [None, Some(Time::from_ms(7.0))] {
+            let load = |path: &PathBuf, tree: Option<Time>| {
+                TraceFrontend::load(
+                    std::slice::from_ref(path),
+                    &declare_execution_v2(),
+                    with_caps(tree, system),
+                    capped(2),
+                )
+                .unwrap()
+            };
+            let capped_run = replay(&mut load(&raw, Some(Time::from_ms(5.0))), 2, 100);
+            let clipped_run = replay(&mut load(&clipped, None), 2, 100);
+            assert_eq!(capped_run.len(), 7, "{capped_run:?}");
+            assert_eq!(capped_run, clipped_run, "system cap {system:?}");
+            assert_ne!(replay(&mut load(&raw, None), 2, 100), clipped_run);
+        }
+    }
+
+    /// The idle caps act on the waits between chained rounds; a trace without
+    /// sessions has none, so a cap there is an error instead of a no-op.
+    #[test]
+    fn idle_caps_on_a_trace_without_sessions_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "plain.csv",
+            "id,input_len,output_len,arrival_time\n0,4,4,0.0\n",
+        );
+        for (tree, system) in [
+            (Some(Time::from_s(300.0)), None),
+            (None, Some(Time::from_s(10.0))),
+        ] {
+            let error = TraceFrontend::load(
+                std::slice::from_ref(&path),
+                &InputFileSchema::text_generation_independent(),
+                with_caps(tree, system),
+                uncapped(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("no sessions"), "{error}");
+        }
+        assert!(IdleCaps::from_seconds(Some(-1.0), None).is_err());
+        assert!(IdleCaps::from_seconds(None, Some(f64::NAN)).is_err());
+        assert!(IdleCaps::from_seconds(Some(f64::INFINITY), None).is_err());
+        assert_eq!(
+            IdleCaps::from_seconds(Some(300.0), None).unwrap().tree,
+            Some(Time::from_ms(300_000.0))
+        );
+        assert_eq!(
+            IdleCaps::from_seconds(None, None).unwrap(),
+            IdleCaps::default()
+        );
+    }
+
+    const DEPENDENCY_HEADER: &str = "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms,spawned_by,spawn_wait_ms,depends_on,prefix_from,prefix_from_len";
+
+    /// A tree `r` (root r with a spawned child c that r's second round joins,
+    /// c reading r0's context as a cross-stream prefix) and a lone session x,
+    /// each row's ids suffixed with `suffix`, arrivals shifted by `shift`.
+    fn dependency_rows(suffix: &str, shift: f64) -> String {
+        let at = |ms: f64| format!("{:.6}", ms + shift);
+        format!(
+            "session_r{suffix}_round_000000,r{suffix},0,{},0,8,2,10.000000,,,,,\n\
+             session_r{suffix}_round_000001,r{suffix},1,{},10,8,2,0.000000,,,session_c{suffix}_round_000000,,\n\
+             session_c{suffix}_round_000000,c{suffix},0,{},0,8,2,0.000000,session_r{suffix}_round_000000,1.0,,session_r{suffix}_round_000000,8\n\
+             session_x{suffix}_round_000000,x{suffix},0,{},0,8,2,0.000000,,,,,\n",
+            at(0.0),
+            at(0.0),
+            at(0.0),
+            at(5.0)
+        )
+    }
+
+    fn load_repeated(
+        path: &Path,
+        schema: &InputFileSchema,
+        capacity: CapacityLimit,
+        repeat: TraceRepeat,
+    ) -> TraceFrontend {
+        load_typed(
+            &[path.to_path_buf()],
+            schema,
+            ArrivalSchedule::saturated(),
+            capacity,
+            repeat,
+        )
+        .unwrap()
+    }
+
+    /// `trace_repeat` builds what loading the expanded file builds: every
+    /// copy's ids suffixed, spawn / join / prefix_from edges inside the copy,
+    /// each copy's arrivals one period (last arrival + mean tree gap) later.
+    #[test]
+    fn trace_repeat_equals_the_expanded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = write_csv(
+            dir.path(),
+            "source.csv",
+            &format!("{DEPENDENCY_HEADER}\n{}", dependency_rows("", 0.0)),
+        );
+        // Two trees arriving at 0 and 5: period = 5 + 5 = 10.
+        let expanded = write_csv(
+            dir.path(),
+            "expanded.csv",
+            &format!(
+                "{DEPENDENCY_HEADER}\n{}{}{}",
+                dependency_rows("", 0.0),
+                dependency_rows("#1", 10.0),
+                dependency_rows("#2", 20.0)
+            ),
+        );
+        let schema = declare_execution_v2_with(&["dependency"]);
+        let mut repeated = load_repeated(
+            &source,
+            &schema,
+            capped(2),
+            TraceRepeat::new(3, None).unwrap(),
+        );
+        let mut file = load_repeated(&expanded, &schema, capped(2), TraceRepeat::ONCE);
+        assert_eq!(
+            repeated.scheduled_requests.parsed(),
+            file.scheduled_requests.parsed()
+        );
+        assert_eq!(
+            repeated.source_identities.request_source_ids(),
+            file.source_identities.request_source_ids()
+        );
+        assert_eq!(
+            repeated.source_identities.session_source_ids(),
+            file.source_identities.session_source_ids()
+        );
+        assert_eq!(
+            repeated.source_identities.declared_dependencies(),
+            file.source_identities.declared_dependencies()
+        );
+        assert_eq!(repeated.plan_rows(), file.plan_rows());
+        // The copies' edges are their own: the same replay, row for row.
+        assert_eq!(replay(&mut repeated, 3, 200), replay(&mut file, 3, 200));
+        // Copy 2's child reads copy 2's root.
+        let child = &repeated.scheduled_requests.parsed()[10];
+        assert_eq!(
+            repeated
+                .source_identities
+                .request_source_id(child.release.request_id),
+            "session_c#2_round_000000"
+        );
+        let SessionInput::Session { prefix_source, .. } = child.definition.session else {
+            panic!("a session row");
+        };
+        assert_eq!(
+            prefix_source.map(|source| repeated
+                .source_identities
+                .session_source_id(source.session_id)),
+            Some("r#2".to_string())
+        );
+        let (_, dependency) = &repeated.source_identities.declared_dependencies()[5];
+        assert_eq!(
+            dependency.spawned_by.as_deref(),
+            Some("session_r#2_round_000000")
+        );
+        // Once is the trace as written.
+        assert_eq!(
+            load_repeated(&source, &schema, capped(2), TraceRepeat::ONCE)
+                .scheduled_requests
+                .parsed(),
+            &file.scheduled_requests.parsed()[..4]
+        );
+    }
+
+    /// A repeated text trace is parsed even with the trace cache on: the cache
+    /// maps the trace as written, and the repeat builds new rows.
+    #[test]
+    fn a_repeated_trace_bypasses_the_trace_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = write_csv(
+            dir.path(),
+            "source.csv",
+            &format!("{DEPENDENCY_HEADER}\n{}", dependency_rows("", 0.0)),
+        );
+        let schema = declare_execution_v2_with(&["dependency"]);
+        let repeat = TraceRepeat::new(2, Some(3)).unwrap();
+        let policy = cache::Policy::On {
+            dir: Some(dir.path().join("cache")),
+            rebuild: false,
+        };
+        let load = || {
+            super::load_text(
+                std::slice::from_ref(&source),
+                &schema,
+                ArrivalSchedule::saturated(),
+                uncapped(),
+                &policy,
+                repeat,
+            )
+            .unwrap()
+        };
+        let first = load();
+        let second = load();
+        assert!(second.cached.is_none());
+        let parsed = load_repeated(&source, &schema, uncapped(), repeat);
+        assert_eq!(first.plan_rows(), parsed.plan_rows());
+        assert_eq!(second.plan_rows(), parsed.plan_rows());
+        assert_eq!(parsed.plan_rows().len(), 8);
+    }
+
+    /// With a seed, the trees of all copies are permuted as CPython's
+    /// `random.Random(seed).shuffle` permutes a list (`[4, 2, 1, 0, 5, 3]` for
+    /// six items and seed 0), rows kept together, and each position takes the
+    /// next arrival slot: sorted tree arrivals, repeated one period later.
+    #[test]
+    fn trace_shuffle_seed_permutes_trees_like_python_and_reassigns_arrivals() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms";
+        let path = write_csv(
+            dir.path(),
+            "three.csv",
+            &format!(
+                "{header}\n\
+                 session_s0_round_000000,s0,0,0.000000,0,8,2,1.000000\n\
+                 session_s0_round_000001,s0,1,0.000000,10,8,2,0.000000\n\
+                 session_s1_round_000000,s1,0,1.000000,0,8,2,0.000000\n\
+                 session_s2_round_000000,s2,0,3.000000,0,8,2,0.000000\n"
+            ),
+        );
+        let frontend = load_repeated(
+            &path,
+            &declare_execution_v2(),
+            uncapped(),
+            TraceRepeat::new(2, Some(0)).unwrap(),
+        );
+        assert_eq!(
+            frontend.source_identities.session_source_ids(),
+            ["s1#1", "s2", "s1", "s0", "s2#1", "s0#1"]
+        );
+        assert_eq!(
+            frontend.source_identities.request_source_ids(),
+            [
+                "session_s1#1_round_000000",
+                "session_s2_round_000000",
+                "session_s1_round_000000",
+                "session_s0_round_000000",
+                "session_s0_round_000001",
+                "session_s2#1_round_000000",
+                "session_s0#1_round_000000",
+                "session_s0#1_round_000001",
+            ]
+        );
+        // Slots: sorted arrivals [0, 1, 3], period 3 + 3/2 = 4.5.
+        let arrivals: Vec<f64> = (0..frontend.releases.len())
+            .map(|row| frontend.releases.get(row).trace_arrival_time_ms)
+            .collect();
+        assert_eq!(arrivals, [0.0, 1.0, 3.0, 4.5, 4.5, 5.5, 7.5, 7.5]);
+        let sessions: Vec<u32> = (0..frontend.releases.len())
+            .map(|row| frontend.releases.get(row).session.unwrap().session_id)
+            .collect();
+        assert_eq!(sessions, [0, 1, 2, 3, 3, 4, 5, 5]);
+    }
+
+    /// `trace_repeat: 3, trace_shuffle_seed: 7` gives the trace
+    /// `trace/pd_cluster/v31_for_sim.py --repeat 3 --seed 7` writes, up to
+    /// naming (it names copy k of session s `k*N + s`; here `s#k`): the same
+    /// tree order, the same arrivals by position, the same rows per tree.
+    /// Reference: that script run on this four-session trace.
+    #[test]
+    fn trace_shuffle_seed_reproduces_v31_for_sim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "tiny.csv",
+            "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms\n\
+             session_0_round_000000,0,0,0.000000,0,8,2,1.000000\n\
+             session_0_round_000001,0,1,0.000000,10,8,2,0.000000\n\
+             session_1_round_000000,1,0,2.000000,0,9,2,0.000000\n\
+             session_2_round_000000,2,0,3.000000,0,7,2,4.000000\n\
+             session_2_round_000001,2,1,3.000000,9,7,2,0.000000\n\
+             session_3_round_000000,3,0,7.000000,0,6,2,0.000000\n",
+        );
+        let frontend = load_repeated(
+            &path,
+            &declare_execution_v2(),
+            uncapped(),
+            TraceRepeat::new(3, Some(7)).unwrap(),
+        );
+        // v31_for_sim.py's output: (request_id, session_id, arrival_time_ms).
+        let python = [
+            ("session_7_round_000000", 7, "0.000000"),
+            ("session_11_round_000000", 11, "2.000000"),
+            ("session_3_round_000000", 3, "3.000000"),
+            ("session_10_round_000000", 10, "7.000000"),
+            ("session_10_round_000001", 10, "7.000000"),
+            ("session_8_round_000000", 8, "9.333333"),
+            ("session_8_round_000001", 8, "9.333333"),
+            ("session_4_round_000000", 4, "11.333333"),
+            ("session_4_round_000001", 4, "11.333333"),
+            ("session_9_round_000000", 9, "12.333333"),
+            ("session_1_round_000000", 1, "16.333333"),
+            ("session_0_round_000000", 0, "18.666667"),
+            ("session_0_round_000001", 0, "18.666667"),
+            ("session_6_round_000000", 6, "20.666667"),
+            ("session_6_round_000001", 6, "20.666667"),
+            ("session_2_round_000000", 2, "21.666667"),
+            ("session_2_round_000001", 2, "21.666667"),
+            ("session_5_round_000000", 5, "25.666667"),
+        ];
+        let plan = frontend.plan_rows();
+        assert_eq!(plan.len(), python.len());
+        for (row, (request, session, arrival)) in plan.iter().zip(python) {
+            let (copy, source) = (session / 4, session % 4);
+            let name = if copy == 0 {
+                source.to_string()
+            } else {
+                format!("{source}#{copy}")
+            };
+            let round = request.rsplit('_').next().unwrap();
+            assert_eq!(row.session_id.as_deref(), Some(name.as_str()));
+            assert_eq!(row.request_id, format!("session_{name}_round_{round}"));
+            assert_eq!(row.session_arrival_time_ms, arrival, "{row:?}");
         }
     }
 }

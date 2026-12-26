@@ -7,8 +7,9 @@ pub mod repro;
 pub mod run;
 
 pub use frontend::{
-    trace_formats, ArrivalMode, ArrivalSchedule, CapacityLimit, InputFileFormat, InputFileSchema,
-    LoadedTrace, ReleaseMetadata, RequestFamily, ScheduledRequest, SchedulingDeclaration,
-    SessionReleaseMetadata, SourceIdentities, TraceFrontend, TraceTag,
+    trace_formats, ArrivalMode, ArrivalSchedule, CapacityLimit, IdleCaps, InputFileFormat,
+    InputFileSchema, LoadedTrace, ReleaseMetadata, RequestFamily, ScheduledRequest,
+    SchedulingDeclaration, SessionReleaseMetadata, SourceIdentities, TraceFrontend, TraceRepeat,
+    TraceTag,
 };
 pub use run::{run_sim, RunSummary, TerminationCause, TickCfg};
