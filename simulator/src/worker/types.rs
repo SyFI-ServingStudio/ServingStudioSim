@@ -52,6 +52,21 @@ pub struct IterBatchPlan {
     /// The deferred back pass this step runs (back batching); copied into
     /// [`crate::arch::contract::UnifiedArchInput::back_pass`].
     pub back_pass: Option<Vec<Vec<(u32, u32)>>>,
+    /// The prefill chunks that run context-parallel over every attention DP
+    /// rank this step, in formation order; empty unless the worker runs DSA
+    /// context parallel. Execution splits each over the ranks.
+    pub dsa_cp: Vec<DsaCpPlanned>,
+}
+
+/// One prefill chunk admission placed context-parallel
+/// ([`IterBatchPlan::dsa_cp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DsaCpPlanned {
+    /// The request's KV partition; the chunk is one of its prefill admits.
+    pub owner: u16,
+    pub request: RequestId,
+    /// Prefix tokens the owner broadcasts to the other ranks first.
+    pub broadcast_prefix_tokens: u32,
 }
 
 impl IterBatchPlan {
@@ -794,6 +809,8 @@ pub struct WorkerConfig {
     /// Soft affinity of cross-stream heads (`cross_prefix_affinity_slack_tokens`);
     /// `None`: hard. Only the chunked-prefill recipe reads it.
     pub cross_prefix_affinity_slack: Option<u64>,
+    /// DSA context-parallel prefill (speculative only); `None`: off.
+    pub dsa_cp: Option<crate::worker::admission::DsaCpConfig>,
 }
 
 impl WorkerConfig {
@@ -862,6 +879,7 @@ impl Default for WorkerConfig {
             speculative_acceptance_seed: None,
             dp_placement: crate::worker::config::DpPlacement::RoundRobin,
             cross_prefix_affinity_slack: None,
+            dsa_cp: None,
         }
     }
 }

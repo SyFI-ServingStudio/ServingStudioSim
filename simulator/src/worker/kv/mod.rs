@@ -349,6 +349,29 @@ pub trait ChunkedPrefillKv: PrefixKv + IterWorkerKv {
         partition: PartitionId,
         remaining_output_tokens: u32,
     );
+    /// Take back `request`'s chunk scheduled this formation on `partition`.
+    fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId);
+
+    // ── DSA context-parallel prefix copies (`kv_cache_store/dsa_cp.rs`) ──────
+    // A chunk run context-parallel over every rank leaves a copy of the
+    // request's DSA KV on each rank but its owner.
+
+    /// Whether every rank but `owner` takes a DSA copy of `context_tokens`
+    /// for `request`, counting the copy it already holds.
+    fn dsa_cp_copy_fits(&self, request: RequestId, owner: PartitionId, context_tokens: u32)
+        -> bool;
+    /// Charge every rank but `owner` a DSA copy of `context_tokens` for
+    /// `request` (replacing its earlier copy), trimming what the copy pushes
+    /// out of each rank's prefix cache.
+    fn set_dsa_cp_copy(
+        &mut self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+        now: Time,
+    );
+    /// Drop `request`'s DSA copies.
+    fn clear_dsa_cp_copy(&mut self, request: RequestId);
 }
 
 pub trait IterWorkerKv: KvStore {

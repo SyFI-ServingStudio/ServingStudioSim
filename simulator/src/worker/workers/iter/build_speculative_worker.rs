@@ -183,17 +183,37 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         drafting_slots,
     );
     let admission = with_chunked_scheduling(admission, chunk_end_alignment, config, id);
+    let mut execution =
+        SpeculativeIterExecution::new(Arc::clone(&model), essentials.cost, draft_tokens, acceptance_seed);
+    // DSA context parallel: copies charged in KV, placement in admission, the
+    // water-fill split in execution.
+    let (kv_store, admission) = match config.dsa_cp {
+        Some(dsa_cp) => {
+            let facts = model
+                .dsa_context_parallel()
+                .expect("dsa_cp needs an arch compiled with dsa_context_parallel: true");
+            assert_eq!(
+                usize::from(facts.ranks),
+                num_partitions,
+                "dsa_cp spans every attention DP rank"
+            );
+            execution = execution.with_dsa_cp(dsa_cp.scope);
+            (
+                kv_store.with_dsa_cp_copy(
+                    &facts.copy_layout,
+                    f64::from(dsa_cp.copy_reserve_ppm) / 1e6,
+                ),
+                admission.with_dsa_cp(dsa_cp),
+            )
+        }
+        None => (kv_store, admission),
+    };
 
     SpeculativeParts {
         context: essentials.context,
         kv_store,
         admission,
-        execution: SpeculativeIterExecution::new(
-            model,
-            essentials.cost,
-            draft_tokens,
-            acceptance_seed,
-        ),
+        execution,
         allocation_base: essentials.allocation_base,
         num_attn_shards,
         kv_accounting,

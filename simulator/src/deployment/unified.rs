@@ -1855,6 +1855,7 @@ pools:
             state_retention: Default::default(),
             prefix_tiers: Default::default(),
             square_cost: Default::default(),
+            dsa_cp: Default::default(),
             pd_decode_rank_cap: None,
             pd_handoff_queue: None,
             pd_early_handoff: None,
