@@ -75,6 +75,19 @@
 //!   GLM-5.3-Flash ladder's `[deep_select, vllm_cuda]`), on the indexer's
 //!   `uniform` logits template or (`*_measured`) on `uniform_measured` rows.
 //!   The default is vLLM's `persistent_topk` alone on the template.
+//! - **Sequence-sharded indexer** (`indexer_shard_min_context`, a what-if): a
+//!   prefill chunk whose context before it is at least the threshold and at
+//!   least 7x its append keeps its index keys sharded over the 8 ranks (each
+//!   holds 1/8 of the context's keys). On each of the 21 full-index layers
+//!   the owner's indexer projections run as before, every rank scores every
+//!   sharded query against its shard (gather / logits / top-k on
+//!   `(append, context/8)`), the owner merges the ranks' candidates
+//!   (`indexer_shard_candidates` each, default 2,048: a top-k over 16,384),
+//!   and two collectives per layer carry the indexer queries out (4,224 B per
+//!   row) and the candidates back (8 B each), priced as fixed-pattern row
+//!   all-gathers of 8 KB rows. The latent, the sparse MLA and every other
+//!   sublayer stay with the owner; decode and the KV layout are unchanged
+//!   (the sharded keys' capacity is not redistributed).
 
 use std::sync::Arc;
 
@@ -99,7 +112,8 @@ use crate::timing::kernels::{
     MegaMoeKernelInput, MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernel,
     MoeEpQuantizedAllGatherKernelConfig, MoeEpReduceScatterKernel, MoeEpReduceScatterKernelConfig,
     Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelInput, Nvfp4QuantKernel, Nvfp4QuantKernelInput,
-    ResidualRmsNormKernel, ResidualRmsNormKernelInput, SingleGemmKernel, SingleGemmKernelInput,
+    ResidualRmsNormKernel, ResidualRmsNormKernelInput, RowAllGatherKernel,
+    RowAllGatherKernelConfig, SingleGemmKernel, SingleGemmKernelInput,
 };
 use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
@@ -127,6 +141,13 @@ const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
 const ROUTED_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_routed_sm100"];
 /// vLLM's DeepGEMM `nvfp4_mega_moe` (`expert_exchange: mega_moe`).
 const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
+/// The sharded indexer's exchange rows: 8 KB as bf16 values (the profiled
+/// fixed-pattern row width).
+const INDEXER_SHARD_ROW_VALUES: u32 = 4_096;
+/// Indexer query row out: 32 heads x 128 FP8 + 32 FP32 weights = 4,224 B.
+const INDEXER_SHARD_QUERY_BYTES: u32 = 4_224;
+/// Bytes per returned candidate: int32 index + fp32 score.
+const INDEXER_SHARD_CANDIDATE_BYTES: u32 = 8;
 
 /// How the routed tokens reach the experts and come back (`expert_exchange`,
 /// module doc). The same choices, under the same names, as the GLM-5.3-Flash
@@ -217,6 +238,13 @@ pub struct Glm52VllmNvfp4DpAttnParallel {
     pub expert_exchange: ExpertExchange,
     /// DSA decode top-k (module doc).
     pub dsa_topk_decode: DsaTopkDecode,
+    /// Sequence-sharded indexer (module doc): the least context before a
+    /// prefill chunk whose indexer is sharded. `None`: off.
+    pub indexer_shard_min_context: Option<u32>,
+    /// Candidates each rank returns per sharded query: 2,048 (the exact
+    /// merge, the default) or fewer (an approximation: the merged top-2,048
+    /// can differ when one shard holds more than this many of the true top).
+    pub indexer_shard_candidates: u32,
 }
 
 /// The EP1 recipe every GPU's non-expert work builds from, plus the expert
@@ -234,6 +262,9 @@ pub struct Glm52VllmNvfp4DpAttnConfigs {
     pub dispatch: MoeEpQuantizedAllGatherKernelConfig,
     pub combine: MoeEpReduceScatterKernelConfig,
     pub mega_moe: Option<MegaMoeKernelConfig>,
+    /// The sharded indexer's query and candidate exchange (one 8 KB-row
+    /// all-gather config); `Some` under `indexer_shard_min_context`.
+    pub indexer_shard: Option<RowAllGatherKernelConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +277,7 @@ pub struct Glm52VllmNvfp4DpAttnResolved {
     /// `Some` under `expert_exchange: mega_moe`, in place of `dispatch`, the
     /// routed experts, `combine` and the shared expert.
     pub mega_moe: Option<MegaMoeKernelConfig>,
+    pub indexer_shard: Option<RowAllGatherKernelConfig>,
 }
 
 /// `body_demand` is the whole body's routed demand, folded over `ep_size`
@@ -420,6 +452,17 @@ fn build_configs_for(
         Some(fixed) => (fixed.dispatch, fixed.combine),
         None => (dispatch, combine),
     };
+    let indexer_shard = parallel
+        .indexer_shard_min_context
+        .map(|_| RowAllGatherKernelConfig {
+            backends: vec!["mnnvl_lamport", "mnnvl_pull"],
+            gpu_name: parallel.gpu_name.clone(),
+            num_gpus: u32::from(parallel.ep_size),
+            hidden_size: INDEXER_SHARD_ROW_VALUES.into(),
+            dtype: DType::Bf16,
+            fabric: "nvlink".into(),
+            max_total_tokens: u32::from(parallel.ep_size) * 8_192,
+        });
     Ok(Glm52VllmNvfp4DpAttnConfigs {
         parallel: parallel.clone(),
         local,
@@ -427,6 +470,7 @@ fn build_configs_for(
         dispatch,
         combine,
         mega_moe,
+        indexer_shard,
     })
 }
 
@@ -442,6 +486,7 @@ pub fn resolve_configs(cfgs: &Glm52VllmNvfp4DpAttnConfigs) -> Glm52VllmNvfp4DpAt
         dispatch: cfgs.dispatch.clone(),
         combine: cfgs.combine.clone(),
         mega_moe: cfgs.mega_moe.clone(),
+        indexer_shard: cfgs.indexer_shard.clone(),
     }
 }
 
@@ -455,6 +500,73 @@ struct DpSparseLayer {
     shared_expert: Glm52SharedExpertLocalWorklet,
     input_quant: Op<Nvfp4QuantKernel>,
     experts: ExpertPath,
+    /// The sharded indexer's exchange on a full-index layer.
+    shard: Option<IndexerShardExchange>,
+}
+
+/// The sharded indexer's two collectives on one full-index layer.
+struct IndexerShardExchange {
+    queries: Op<RowAllGatherKernel>,
+    candidates: Op<RowAllGatherKernel>,
+    /// Candidates each rank returns per sharded query.
+    per_rank: u32,
+}
+
+impl IndexerShardExchange {
+    fn build(
+        name: &str,
+        config: &RowAllGatherKernelConfig,
+        per_rank: u32,
+        bridge: &PerfApiBridge,
+    ) -> Result<Self, BuildError> {
+        let op = |leaf: &str| {
+            build_atomic(
+                format!("{name}.indexer_shard_{leaf}"),
+                config.clone(),
+                RowAllGatherKernel::build,
+                bridge,
+            )
+        };
+        Ok(Self {
+            queries: op("query_all_gather")?,
+            candidates: op("candidate_exchange")?,
+            per_rank,
+        })
+    }
+
+    fn compile(&self, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
+        vec![
+            self.queries.compile(builder),
+            self.candidates.compile(builder),
+        ]
+    }
+
+    /// `rows` is each rank's sharded query rows (empty: no sharded chunk).
+    fn eval(&self, rows: &[u32], ev: &mut Evaluator) {
+        let scaled = |bytes: u32| -> Vec<u32> {
+            let row_bytes = INDEXER_SHARD_ROW_VALUES * 2;
+            rows.iter()
+                .map(|&r| (u64::from(r) * u64::from(bytes)).div_ceil(u64::from(row_bytes)) as u32)
+                .collect()
+        };
+        for (op, bytes) in [
+            (&self.queries, INDEXER_SHARD_QUERY_BYTES),
+            (
+                &self.candidates,
+                INDEXER_SHARD_CANDIDATE_BYTES * self.per_rank,
+            ),
+        ] {
+            let input = MoeEpCollectiveKernelInput {
+                per_rank_tokens: scaled(bytes),
+            };
+            let metrics = if input.per_rank_tokens.iter().all(|&r| r == 0) {
+                LeafMetrics::ZERO
+            } else {
+                op.kernel.eval(&input)
+            };
+            ev.push(metrics, || input.into());
+        }
+    }
 }
 
 /// How the routed tokens reach the experts and come back.
@@ -497,6 +609,15 @@ impl DpSparseLayer {
             .and_then(|expert| expert.quant.as_ref())
             .map(|quant| Op::new(quant.name.clone(), Arc::clone(&quant.kernel)))
             .ok_or_else(|| fit_failed("no routed-expert rank to quantize for"))?;
+        let shard = match (&resolved.indexer_shard, attention.indexer.is_some()) {
+            (Some(config), true) => Some(IndexerShardExchange::build(
+                &name,
+                config,
+                resolved.parallel.indexer_shard_candidates,
+                bridge,
+            )?),
+            _ => None,
+        };
         Ok(Self {
             attention: VllmGlm52DsaAttnLocalWorklet::build(
                 format!("{name}.attention"),
@@ -538,6 +659,7 @@ impl DpSparseLayer {
                 },
             },
             ranks: resolved.routed_experts.len(),
+            shard,
             name,
         })
     }
@@ -567,13 +689,18 @@ impl DpSparseLayer {
                     })
                     .collect(),
             );
+            let mut body = vec![local];
+            if let Some(shard) = &self.shard {
+                body.extend(shard.compile(builder));
+            }
+            body.push(mega.compile(builder));
             return CostNode::Labeled {
                 label: format!(
                     "{} [sparse layer; DP attention x{ranks}; EP={ranks} DeepGEMM nvfp4 mega MoE \
                      (dispatch, routed + shared experts, combine; one launch per rank)]",
                     self.name
                 ),
-                child: Box::new(CostNode::Sum(vec![local, mega.compile(builder)])),
+                child: Box::new(CostNode::Sum(body)),
             };
         }
         let ExpertPath::Measured {
@@ -601,6 +728,7 @@ impl DpSparseLayer {
                 })
                 .collect(),
         );
+        let shard = self.shard.as_ref().map(|shard| shard.compile(builder));
         let aux_shared = labeled_max(
             format!(
                 "{}.moe.shared_expert on the auxiliary stream [Max over DP ranks; <= {} local tokens]",
@@ -638,7 +766,12 @@ impl DpSparseLayer {
                 "{} [sparse layer; DP attention x{ranks}; EP={ranks} NVFP4 routed experts]",
                 self.name
             ),
-            child: Box::new(CostNode::Sum(vec![local, exchange])),
+            child: Box::new(CostNode::Sum({
+                let mut body = vec![local];
+                body.extend(shard.into_iter().flatten());
+                body.push(exchange);
+                body
+            })),
         }
     }
 
@@ -657,6 +790,9 @@ impl DpSparseLayer {
                     rows == 0,
                     ev,
                 );
+            }
+            if let Some(shard) = &self.shard {
+                shard.eval(&batch.shard_rows, ev);
             }
             // Every rank enters with its collective rows (the common graph
             // size when padded, an idle rank's one-token dummy batch eager)
@@ -702,6 +838,9 @@ impl DpSparseLayer {
                 rows == 0,
                 ev,
             );
+        }
+        if let Some(shard) = &self.shard {
+            shard.eval(&batch.shard_rows, ev);
         }
         for &rows in &batch.rows {
             self.shared_expert.eval_or_zero(
@@ -772,6 +911,8 @@ struct DpBatch {
     gathered_tokens: u32,
     /// Each rank's HiSparse miss copy; empty without HiSparse.
     hisparse: Vec<HisparseRankStep>,
+    /// Each rank's sharded indexer query rows (empty without sharding).
+    shard_rows: Vec<u32>,
 }
 
 /// vLLM's DP step agreement (`vllm/v1/worker/dp_utils.py`
@@ -841,7 +982,53 @@ fn normalize_input(
         collective_tokens,
         gathered_tokens,
         hisparse: Vec::new(),
+        shard_rows: Vec::new(),
     })
+}
+
+/// Shard the indexer of every prefill chunk whose context before it is at
+/// least `min_context` and at least 7x its append (module doc): each rank's
+/// indexer then scores its own unsharded chunks, every sharded query
+/// against its 1/8 of the keys, and merges its own sharded queries'
+/// candidates. Returns each rank's sharded query rows.
+fn shard_indexer(groups: &mut [NormalizedGroup], min_context: u32, per_rank: u32) -> Vec<u32> {
+    let ranks = groups.len() as u32;
+    let merge_keys = ranks * per_rank;
+    let sharded = |(queries, cache): (u32, u32)| {
+        let prefix = cache - queries;
+        prefix >= min_context && prefix >= 7 * queries
+    };
+    let shard_pairs: Vec<(u32, u32)> = groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .attention_input
+                .prefill_query_cache_pairs
+                .iter()
+                .copied()
+        })
+        .filter(|&pair| sharded(pair))
+        .map(|(queries, cache)| (queries, cache.div_ceil(ranks).max(queries)))
+        .collect();
+    let mut rows = vec![0; groups.len()];
+    if shard_pairs.is_empty() {
+        return rows;
+    }
+    for (rank, group) in groups.iter_mut().enumerate() {
+        let attention = &mut group.attention_input;
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for &pair in &attention.prefill_query_cache_pairs {
+            if sharded(pair) {
+                rows[rank] += pair.0;
+                pairs.push((pair.0, merge_keys.max(pair.0)));
+            } else {
+                pairs.push(pair);
+            }
+        }
+        pairs.extend(shard_pairs.iter().copied());
+        attention.indexer_logits_pairs = Some(pairs);
+    }
+    rows
 }
 
 /// The whole replica: `ep_size` GPUs, each its own attention DP rank.
@@ -867,6 +1054,12 @@ pub struct Glm52VllmNvfp4DpAttnDsaMoeModel {
     /// the whole cache on the GPU.
     hisparse: Option<HisparseConfig>,
     host_offload: Option<KvHostOffload>,
+    /// The dense layers' sharded indexer exchange.
+    dense_shard: Option<IndexerShardExchange>,
+    /// `indexer_shard_min_context`.
+    indexer_shard_min_context: Option<u32>,
+    /// `indexer_shard_candidates`.
+    indexer_shard_candidates: u32,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
@@ -921,6 +1114,18 @@ pub fn build(
     )?;
     let cycle_full = sparse("sparse_cycle_full_index", &local.cycle_full_attention)?;
     let cycle_shared = sparse("sparse_cycle_index_share", &local.cycle_shared_attention)?;
+    let dense_shard = resolved
+        .indexer_shard
+        .as_ref()
+        .map(|config| {
+            IndexerShardExchange::build(
+                &format!("{name}.body.dense_full_index"),
+                config,
+                resolved.parallel.indexer_shard_candidates,
+                bridge,
+            )
+        })
+        .transpose()?;
     let mut model = Glm52VllmNvfp4DpAttnDsaMoeModel {
         embedding: build_atomic(
             format!("{name}.main.embedding"),
@@ -962,6 +1167,9 @@ pub fn build(
         cudagraph_capture_sizes: resolved.parallel.cudagraph_capture_sizes.clone(),
         hisparse: None,
         host_offload: None,
+        dense_shard,
+        indexer_shard_min_context: resolved.parallel.indexer_shard_min_context,
+        indexer_shard_candidates: resolved.parallel.indexer_shard_candidates,
         cost_flat: Vec::new(),
         n_slots: 0,
     };
@@ -1044,19 +1252,28 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
             format!("{}.main.embedding [Max over DP ranks]", self.name),
             self.per_rank(builder, |b| self.embedding.compile(b)),
         );
+        let dense_local = CostNode::Max {
+            overlap: 1.0,
+            children: self.per_rank(builder, |b| {
+                CostNode::Sum(vec![
+                    self.dense_attention.compile(b),
+                    self.dense_ffn.compile(b),
+                ])
+            }),
+        };
+        let dense_body = match &self.dense_shard {
+            None => dense_local,
+            Some(shard) => {
+                let mut sum = vec![dense_local];
+                sum.extend(shard.compile(builder));
+                CostNode::Sum(sum)
+            }
+        };
         let dense = CostNode::Labeled {
             label: "layers 0..2: dense + full index (3 layers) [Max over DP ranks]".to_string(),
             child: Box::new(CostNode::Scale {
                 n: NUM_DENSE_LAYERS,
-                child: Box::new(CostNode::Max {
-                    overlap: 1.0,
-                    children: self.per_rank(builder, |b| {
-                        CostNode::Sum(vec![
-                            self.dense_attention.compile(b),
-                            self.dense_ffn.compile(b),
-                        ])
-                    }),
-                }),
+                child: Box::new(dense_body),
             }),
         };
         let initial_shared = CostNode::Labeled {
@@ -1114,6 +1331,13 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
             &self.cudagraph_capture_sizes,
         )
         .unwrap_or_else(|reason| panic!("invalid Glm52VllmNvfp4DpAttnDsaMoeModel input: {reason}"));
+        if let Some(min_context) = self.indexer_shard_min_context {
+            batch.shard_rows = shard_indexer(
+                &mut batch.groups,
+                min_context,
+                self.indexer_shard_candidates,
+            );
+        }
         if let Some(hisparse) = &self.hisparse {
             batch.hisparse = input
                 .groups
@@ -1164,6 +1388,9 @@ impl Glm52VllmNvfp4DpAttnDsaMoeModel {
                 true,
                 ev,
             );
+        }
+        if let Some(shard) = &self.dense_shard {
+            shard.eval(&batch.shard_rows, ev);
         }
         self.initial_shared.eval(batch, ev);
         self.cycle_full.eval(batch, ev);
@@ -1315,6 +1542,8 @@ mod tests {
             cudagraph_capture_sizes: Vec::new(),
             expert_exchange: ExpertExchange::MeasuredAllgather,
             dsa_topk_decode: DsaTopkDecode::VllmCuda,
+            indexer_shard_min_context: None,
+            indexer_shard_candidates: 2_048,
         }
     }
 
@@ -1853,5 +2082,47 @@ mod tests {
             p.cudagraph_capture_sizes = sizes;
             assert!(build_configs(&model, &p, &demand(), false).is_err());
         }
+    }
+
+    /// Catches a sharded chunk missing a rank's indexer pairs, the sparse MLA
+    /// seeing peers' chunks, or the exchange leaves missing a full-index
+    /// section.
+    #[test]
+    fn a_long_prefix_chunk_shards_its_indexer_over_every_rank() {
+        let mut groups = vec![group(&[], &[]); 8];
+        groups[1] = group(&[(100_000, 2_048), (0, 4_000)], &[]);
+        groups[2] = group(&[(30_000, 4_096)], &[]);
+        let batch = input(groups);
+        let mut normalized = normalize_input(&batch, 8, 1, 131_072, &[]).unwrap();
+        let rows = shard_indexer(&mut normalized.groups, 32_768, 2_048);
+        // Only the 100k-prefix chunk qualifies (the 30k one is below the
+        // threshold and under 7x its append).
+        assert_eq!(rows, vec![0, 2_048, 0, 0, 0, 0, 0, 0]);
+        let shard = (2_048, 102_048_u32.div_ceil(8));
+        for (rank, group) in normalized.groups.iter().enumerate() {
+            let pairs = group.attention_input.indexer_logits_pairs.clone().unwrap();
+            assert!(pairs.contains(&shard), "rank {rank}");
+            // The sparse MLA still sees the rank's own chunks only.
+            assert_eq!(
+                group.attention_input.prefill_query_cache_pairs.len(),
+                [0, 2, 1, 0, 0, 0, 0, 0][rank]
+            );
+        }
+        let owner = normalized.groups[1]
+            .attention_input
+            .indexer_logits_pairs
+            .clone()
+            .unwrap();
+        assert_eq!(owner, vec![(2_048, 8 * 2_048), (4_000, 4_000), shard]);
+        // The model compiles two exchange leaves per full-index section:
+        // dense and full-index cycle (IndexShare layers have none).
+        let mut sharded_parallel = parallel(8);
+        sharded_parallel.indexer_shard_min_context = Some(32_768);
+        let sharded = built_with(sharded_parallel);
+        let plain = built_with(parallel(8));
+        assert_eq!(sharded.n_slots, plain.n_slots + 2 * 2);
+        let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+        sharded.eval_iter_with_inputs(&batch, &mut slots, &mut scratch, &mut inputs);
+        assert_eq!(inputs.len(), sharded.n_slots);
     }
 }

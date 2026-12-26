@@ -2306,6 +2306,7 @@ impl NormalizedBatch {
                                 requires_padding: false,
                             }
                         }),
+                        indexer_logits_pairs: None,
                     },
                 }
             })
@@ -2484,6 +2485,7 @@ fn attention_input(
         num_new_tokens: prefill_rows + decode_requests * verify_width,
         prefill_query_cache_pairs: prefills,
         decode,
+        indexer_logits_pairs: None,
     }
 }
 

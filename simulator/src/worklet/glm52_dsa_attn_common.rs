@@ -56,6 +56,9 @@ pub struct Glm52DsaAttnLocalInput {
     pub num_new_tokens: u32,
     pub prefill_query_cache_pairs: Vec<(u32, u32)>,
     pub decode: Option<Glm52DsaAttnLocalDecodeInput>,
+    /// The indexer's prefill gather / logits / top-k pairs when they differ
+    /// from `prefill_query_cache_pairs` ([`crate::op::attention::DsaIndexerInput::logits_pairs`]).
+    pub indexer_logits_pairs: Option<Vec<(u32, u32)>>,
 }
 
 #[derive(Debug)]
@@ -207,6 +210,7 @@ mod tests {
                 context_lens: None,
                 requires_padding: false,
             }),
+            indexer_logits_pairs: None,
         }
     }
 
@@ -248,6 +252,7 @@ mod tests {
                 context_lens: Some(vec![12, 190, 12, 190]),
                 requires_padding: false,
             }),
+            indexer_logits_pairs: None,
         };
         let normalized = normalize_glm52_dsa_attn_input(&input, 1, MAX_MODEL_LEN).unwrap();
 

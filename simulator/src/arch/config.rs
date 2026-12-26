@@ -1140,6 +1140,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// Sequence-sharded indexer what-if
+        /// ([`crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
+        /// the least context before a prefill chunk whose indexer is sharded
+        /// over the ranks. Absent: off.
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_min_context: Option<u32>,
+        /// Candidates each rank returns per sharded query (default 2048, the
+        /// exact merge; fewer is an approximation of the top-2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_candidates: Option<u32>,
         /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
         /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
         /// token slots per layer). Absent: the whole cache stays on the GPU.
@@ -1246,6 +1258,18 @@ pub enum IterArchSel {
         #[serde(default)]
         #[param(string, default = "vllm_cuda", choices = GLM52_DSA_TOPK_DECODES, cache_key)]
         dsa_topk_decode: crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::DsaTopkDecode,
+        /// Sequence-sharded indexer what-if
+        /// ([`crate::arch::glm52_vllm_nvfp4_dp_attn_dsa_moe::Glm52VllmNvfp4DpAttnParallel::indexer_shard_min_context`]):
+        /// the least context before a prefill chunk whose indexer is sharded
+        /// over the ranks. Absent: off.
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_min_context: Option<u32>,
+        /// Candidates each rank returns per sharded query (default 2048, the
+        /// exact merge; fewer is an approximation of the top-2048).
+        #[serde(default)]
+        #[param(cache_key)]
+        indexer_shard_candidates: Option<u32>,
         /// SGLang HiSparse KV offload (`arch::hisparse`), enabled by setting
         /// `hisparse_buffer_tokens` (the per-request LRU device buffer, latent
         /// token slots per layer). Absent: the whole cache stays on the GPU.
