@@ -517,7 +517,7 @@ at the head. With `writeback_target: sticky-prefill` (`pd_writeback`) the
 decode holds each finished session round's whole context (prompt plus every
 output but the last) until the head that prefilled it takes it back into its
 DRAM tier: the `Writeback` starts at once (it holds nothing on the head), the
-decode rank scatters each stage its slice (`submit_scatter`, kind
+decode rank scatters each stage its slice (`submit_kv_writeback`, kind
 `pd_kv_writeback`), and at the landing the round becomes DRAM's entry for the
 session and supersedes every shorter copy (HBM and each tier,
 `kv/kv_cache_store/writeback.rs`). The head's `WritebackLanded` frees the

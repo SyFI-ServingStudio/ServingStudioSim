@@ -22,7 +22,7 @@
 //! round (`HandoffKv::writeback_round`) and which request is each session's
 //! latest. A decode's `DecodeWriteback` starts at its arrival: each stage's
 //! slice, from the same layout helper as the hand-off, is scattered from the
-//! decode rank to the stages' groups (`GpuCluster::submit_scatter`, kind
+//! decode rank to the stages' groups (`GpuCluster::submit_kv_writeback`, kind
 //! `pd_kv_writeback`, tagged with the request), the RDMA write into the head's
 //! host memory a real system issues. It holds nothing on the head meanwhile,
 //! so the decode never waits on the head's HBM; the decode keeps its copy
@@ -245,7 +245,7 @@ impl PdHandoff {
                 .collect();
             // The request id tags its rows in `raw/gpu_cluster.parquet`, so a
             // write-back's duration and bytes can be read per request.
-            let ready = writeback.cluster.borrow_mut().submit_scatter(
+            let ready = writeback.cluster.borrow_mut().submit_kv_writeback(
                 front.at,
                 front.source_gid,
                 &destinations,

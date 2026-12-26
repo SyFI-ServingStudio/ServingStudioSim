@@ -337,6 +337,14 @@ pub struct NetworkSpec {
     /// in `raw/gpu_cluster.parquet` reads `<inter_fabric>@<this GPU>`.
     #[serde(default)]
     pub inter_profile_gpu: Option<String>,
+    /// How a PD pull / write-back between a pipeline's stages and a decode
+    /// rank in another NVLink domain crosses it: `rail-balanced` (default;
+    /// stage `i` on the decode replica's rank `(owner + i) mod D`'s own NIC,
+    /// plus an NVLink hop to the owner rank) or `owner` (every stage on the
+    /// owner rank's NIC). Same-domain transfers are unaffected.
+    #[serde(default)]
+    #[param(string, default = "rail-balanced", choices = crate::worker::gpu_cluster::PD_TRANSFER_CHOICES)]
+    pub pd_transfer: crate::worker::PdTransfer,
 }
 
 fn default_inter_fabric() -> crate::common::Fabric {
@@ -350,6 +358,7 @@ impl Default for NetworkSpec {
             nics_per_domain: None,
             nvl_domains: Vec::new(),
             inter_profile_gpu: None,
+            pd_transfer: crate::worker::PdTransfer::default(),
         }
     }
 }
@@ -415,6 +424,7 @@ impl NetworkSpec {
         if let Some(nics) = self.nics_per_domain {
             network = network.with_nics_per_domain(nics);
         }
+        network = network.with_pd_transfer(self.pd_transfer);
         if !self.nvl_domains.is_empty() {
             network = network.with_placement(crate::worker::NvlPlacement::Explicit(
                 self.nvl_domains.clone(),

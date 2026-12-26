@@ -121,7 +121,14 @@ A `pd` deployment with a pipeline prefill pool configures this through
 names the GPU whose measured `p2p_inter` rows price the inter-domain link: an
 explicit proxy for a GPU type with no inter-node measurement (B200 nodes
 priced on the H200 rows, the same one 400G CX-7 NIC per GPU); its transfer
-rows log `fabric = <inter_fabric>@<gpu>`.
+rows log `fabric = <inter_fabric>@<gpu>`. `pd_transfer` routes a pull or
+write-back whose stage slices cross NVLink domains: `rail-balanced` (default)
+sends stage `i`'s slice over the NIC of the decode replica's rank
+`(owner + i) mod D` (its rail peers: the decode worker's other ranks in the
+owner's domain) and adds an NVLink hop to the owner rank (rows tagged `rail` /
+`rail-nvlink` in `gpu_cluster.parquet`); `owner` sends every slice over the
+owner rank's NIC. It applies with one NIC per GPU (no `nics_per_domain`);
+same-domain transfers are unchanged.
 
 ## The build cascade (`AfdDeployment`)
 
