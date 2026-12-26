@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::timing::bridge::{ArgsPayload, ConfigGrid, KernelKind, KernelMetrics, PerfApiBridge};
 use crate::timing::cache::interp::{CoverageFlags, LeafMetrics};
 use crate::timing::cache::{BackendCache, CacheKind, OutlierWarning, PeakRates};
+use crate::timing::lookup_warn::{self, FireContext, LookupSite, SiteInfo};
 use crate::timing::result::CacheProbe;
 use crate::timing::sweep::{SweepCoords, SweepGrid};
 use crate::timing::{BuildError, Coords, DType, Probe};
@@ -213,6 +214,11 @@ pub struct Kernel<S: KernelSpec> {
     pub config: S::Config,
     pub outlier_warnings: Vec<OutlierWarning>,
     backend_caches: Vec<BackendCache>,
+    /// Role name the kernel was built under; read by lookup warnings only.
+    name: String,
+    /// Lookup-warning state, created on the first lookup that leaves measured
+    /// data ([`crate::timing::lookup_warn`]).
+    lookup: OnceLock<Arc<LookupSite>>,
     _spec: PhantomData<fn() -> S>,
 }
 
@@ -269,7 +275,7 @@ impl<S: KernelSpec> Kernel<S> {
         // before the sweep grid / dry-run / cache-fit paths below.
         if bridge.is_enumerate() {
             bridge.record_enum(
-                name,
+                name.clone(),
                 S::KIND,
                 config.gpu_name(),
                 config.compute_dtype(),
@@ -281,6 +287,8 @@ impl<S: KernelSpec> Kernel<S> {
                 config,
                 outlier_warnings: Vec::new(),
                 backend_caches: Vec::new(),
+                name,
+                lookup: OnceLock::new(),
                 _spec: PhantomData,
             });
         }
@@ -325,11 +333,13 @@ impl<S: KernelSpec> Kernel<S> {
                     .count_missing(specs, S::profile_kind(), backend, config.gpu_name())
                     .map_err(|err| BuildError::from_perf_api(S::KIND, backend, err))?;
             }
-            bridge.record_missing(name, S::KIND, missing, total);
+            bridge.record_missing(name.clone(), S::KIND, missing, total);
             return Ok(Self {
                 config,
                 outlier_warnings: Vec::new(),
                 backend_caches: Vec::new(),
+                name,
+                lookup: OnceLock::new(),
                 _spec: PhantomData,
             });
         }
@@ -381,6 +391,8 @@ impl<S: KernelSpec> Kernel<S> {
             config,
             outlier_warnings,
             backend_caches,
+            name,
+            lookup: OnceLock::new(),
             _spec: PhantomData,
         })
     }
@@ -394,7 +406,94 @@ impl<S: KernelSpec> Kernel<S> {
     /// [`KernelSpec::off_grid`] says.
     pub fn eval(&self, input: &S::Input) -> LeafMetrics {
         let coords = S::cache_coords(&self.config, input);
-        self.best_of(|index, backend_cache| self.eval_backend(index, backend_cache, input, &coords))
+        let leaf =
+            self.best_of(|index, backend_cache| self.eval_backend(index, backend_cache, input, &coords));
+        // Hot path: one compare. Only a lookup that left measured data takes
+        // the cold warning path.
+        if !leaf.coverage.is_empty() {
+            self.note_lookup(input, &coords, &leaf);
+        }
+        leaf
+    }
+
+    /// Count a lookup that left measured data; warn the first time its key
+    /// fires ([`crate::timing::lookup_warn`]).
+    #[cold]
+    #[inline(never)]
+    fn note_lookup(&self, input: &S::Input, coords: &Coords, leaf: &LeafMetrics) {
+        let Some(first_cache) = self.backend_caches.first() else {
+            return;
+        };
+        let site = self.lookup.get_or_init(|| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.config.hash(&mut hasher);
+            let key = format!(
+                "{}|{}|{}|{:016x}",
+                S::KIND,
+                self.name,
+                self.config.gpu_name(),
+                hasher.finish()
+            );
+            lookup_warn::site(key, || {
+                let bounds = first_cache.bounds().to_vec();
+                let names = <S::Input as SweepCoords>::coord_field_names();
+                SiteInfo {
+                    kernel: S::KIND,
+                    profile_kind: S::profile_kind(),
+                    role: self.name.clone(),
+                    gpu: self.config.gpu_name().to_string(),
+                    axis_names: (0..bounds.len())
+                        .map(|i| match names.get(i) {
+                            Some(name) if names.len() == bounds.len() => name.to_string(),
+                            _ => format!("axis{i}"),
+                        })
+                        .collect(),
+                    bounds,
+                }
+            })
+        });
+        site.note(coords, leaf.coverage, || {
+            let index = if leaf.backend_index == LeafMetrics::NO_BACKEND {
+                0
+            } else {
+                usize::from(leaf.backend_index)
+            };
+            let backend = self.config.backends()[index];
+            let cache = &self.backend_caches[index];
+            let (policy, edge_ms) = if cache.contains(coords) {
+                ("in-grid lookup".to_string(), None)
+            } else {
+                let policy = match S::off_grid(&self.config, input, backend) {
+                    OffGrid::Cache => cache.off_grid_policy(S::cache_kind(backend)),
+                    OffGrid::Edge => "OffGrid::Edge, the nearest grid point".to_string(),
+                    OffGrid::Bandwidth(_) => {
+                        "OffGrid::Bandwidth, the input's bytes at the nearest grid point's \
+                         bandwidth"
+                            .to_string()
+                    }
+                    OffGrid::Launches(launches) => format!(
+                        "OffGrid::Launches, {} sequential launches priced from the cache",
+                        launches.len()
+                    ),
+                };
+                let edge = cache.eval_at_edge(coords);
+                let edge_ms =
+                    (!edge.coverage.contains(CoverageFlags::NO_COVERAGE)).then_some(edge.m.time_ms);
+                (policy, edge_ms)
+            };
+            FireContext {
+                backend,
+                policy,
+                got_ms: leaf.m.time_ms,
+                edge_ms,
+            }
+        });
+    }
+
+    /// This kernel's lookup-warning site, once a lookup has left measured data.
+    pub fn lookup_site(&self) -> Option<&Arc<LookupSite>> {
+        self.lookup.get()
     }
 
     fn eval_backend(
@@ -1230,6 +1329,8 @@ mod tests {
             },
             outlier_warnings: Vec::new(),
             backend_caches,
+            name: "test.role".to_string(),
+            lookup: std::sync::OnceLock::new(),
             _spec: PhantomData,
         }
     }
@@ -1250,5 +1351,20 @@ mod tests {
         let leaf = kernel_with_backends(&[f64::NAN, f64::NAN]).eval_cache_coords(&coords);
         assert!(leaf.coverage.contains(CoverageFlags::NO_COVERAGE));
         assert_eq!(leaf.m.time_ms, 0.0);
+    }
+
+    /// A lookup past the grid gets a warning site whose entry names the axis
+    /// and the farthest coordinate; repeat lookups only count.
+    #[test]
+    fn an_off_grid_lookup_is_counted_on_its_site() {
+        let kernel = kernel_with_backends(&[2.0]);
+        assert!(kernel.lookup_site().is_none());
+        for _ in 0..3 {
+            let leaf = kernel.eval(&DefaultCoordsInput);
+            assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
+        }
+        let entries = kernel.lookup_site().expect("an off-grid lookup makes a site").entries();
+        let above: Vec<_> = entries.iter().filter_map(|e| e.side.as_ref().map(|s| (s.axis.as_str(), e.count))).collect();
+        assert_eq!(above, [("x", 3), ("y", 3)]);
     }
 }
