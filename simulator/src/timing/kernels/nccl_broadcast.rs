@@ -41,8 +41,9 @@ pub struct NcclBroadcastSpec;
 const MIN_LOG2: u32 = 10;
 const MAX_LOG2: u32 = 33;
 
-/// 2^k for k in MIN..=MAX, plus 1.5·2^k between each pair.
-fn byte_ladder() -> Vec<f64> {
+/// 2^k for k in MIN..=MAX, plus 1.5·2^k between each pair. `nccl_reduce`
+/// profiles the same ladder.
+pub(crate) fn byte_ladder() -> Vec<f64> {
     let mut sizes = Vec::new();
     for log2 in MIN_LOG2..=MAX_LOG2 {
         let size = (1u64 << log2) as f64;

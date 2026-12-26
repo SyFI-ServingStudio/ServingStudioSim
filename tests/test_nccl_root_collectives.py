@@ -10,6 +10,7 @@ from profiling.db.registry import MetricFamily, find_kernel_profiler_spec
 
 ROOT_KINDS = {
     "nccl_broadcast": "profile_nccl_broadcast_batch",
+    "nccl_reduce": "profile_nccl_reduce_batch",
 }
 
 
