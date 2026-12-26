@@ -1,1 +1,11 @@
-{}
+{
+  "deepinfer_norm_nvfp4_env": {
+    "image": "localhost/vibesim-profiler-deepinfer:2c7a71d2b5a109a7-norm-nvfp4-v7",
+    "base_env": "deepinfer_env",
+    "base_inputs": "2c7a71d2b5a109a7",
+    "files": {
+      "/opt/deepinfer/deepinfer/model_executor/layers/tilelang_ops/norm.py": "f2467202dfce7c0ba45faa19d7c8129a98e252dee0dc03d0f51078ef511076c2",
+      "/opt/deepinfer/deepinfer/model_executor/layers/tilelang_ops/cuda/norm.py": "f41d215d10499390d2bb81a794361bdff703a40c5dcf952e9ec07f1b5c8b9b39"
+    }
+  }
+}
