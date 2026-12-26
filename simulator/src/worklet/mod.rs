@@ -58,6 +58,7 @@ pub mod inkling_attn_local;
 pub mod inkling_router_local;
 pub mod mimo_v2_attn_local;
 pub mod minimax_m4_attn_tp;
+pub mod minimax_m4_dense_mlp_tp;
 pub mod mlp_block_tp;
 pub mod moe_expert_compute_local;
 pub mod mtp_fc_prelude_local;
