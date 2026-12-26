@@ -50,13 +50,15 @@
 //!
 //! # SGLang HiSparse ([`MinimaxM4Model::with_hisparse`], `arch::hisparse`)
 //!
-//! The `hisparse_*` params of the TP/DP tags move the MSA2 shared KV to host
+//! The `hisparse_*` params of the TP/DP/owner tags move the MSA2 shared KV to host
 //! DRAM:
 //!
 //! - **Host**: `msa2_kv`, the one 256-d FP8 E4M3 vector per token per layer
 //!   (256 B per layer-token, 68 layers: 17,408 B per token per copy). Under TP
 //!   each rank keeps its own copy (one KV head, replicated), so a TP group's
 //!   host tier holds `tp` copies in `tp` GPUs' share of the node's DRAM.
+//!   Under request-owned attention the owner alone keeps its requests' copy,
+//!   in its own GPU's share.
 //! - **GPU**: the NVFP4 4:1-compressed index keys (`msa2_index`: the indexer
 //!   scores every block of the context every step), the DSpark draft's
 //!   sliding-window pool (unchanged), and per request a fixed LRU device
@@ -71,7 +73,8 @@
 //!   (the engine pages KV in 16-token blocks).
 //! - **IO**: one H2D leaf per attention DP group, under a `Max` (DP tag: per
 //!   rank; TP tag: per TP group, whose ranks each copy their own replica over
-//!   their own link at once, so the group's per-GPU bytes are one copy's):
+//!   their own link at once, so the group's per-GPU bytes are one copy's;
+//!   owner tag: per rank, for the requests that rank owns):
 //!   misses per layer summed over the group's decode requests at verify width
 //!   `draft_tokens + 1`, times 256 B, times 68 layers; exposed is
 //!   `exposed_io_fraction * bytes / h2d_gb_per_s`. M4 has no IndexShare: what
@@ -981,7 +984,8 @@ struct MultiStep {
     /// Rows each EP rank enters the MoE layers with (group-major, `tp` ranks
     /// per group: each the group's residual shard, or the owner's own rows).
     ep_rank_tokens: Vec<u32>,
-    /// One HiSparse miss copy per attention DP group (empty without HiSparse).
+    /// One HiSparse miss copy per attention DP group, i.e. per input group
+    /// (empty without HiSparse).
     hisparse: Vec<HisparseRankStep>,
     /// Under context parallelism: each rank's query segments (empty otherwise).
     context_parallel: MinimaxM4AttnCpTpWorkletInput,
@@ -1446,7 +1450,8 @@ impl MinimaxM4Model {
     /// per request in its place (rounded up to whole `sparse_block_size`
     /// blocks, placed as `msa2_kv` was), return the host tier through
     /// [`SpeculativeUnifiedModel::kv_host_offload`], and bill one exposed
-    /// host -> device miss copy per attention DP group per step. Kernels are
+    /// host -> device miss copy per attention DP group (under request-owned
+    /// attention: per rank, for the requests it owns) per step. Kernels are
     /// unchanged. `top_k` is the model's selection in tokens; the config must
     /// carry a miss table and `gpus_per_node`, and no kernel model.
     pub fn with_hisparse(
@@ -1454,9 +1459,12 @@ impl MinimaxM4Model {
         model: &MinimaxM4ModelCfg,
         mut config: HisparseConfig,
     ) -> std::result::Result<Self, BuildError> {
-        if self.parallel.attention != AttentionPlacement::HeadParallel {
+        if !matches!(
+            self.parallel.attention,
+            AttentionPlacement::HeadParallel | AttentionPlacement::RequestOwned
+        ) {
             return Err(fit_failed(
-                "MiniMax-M4 HiSparse is modeled for head-parallel attention only",
+                "MiniMax-M4 HiSparse is modeled for head-parallel and request-owned attention only",
             ));
         }
         let block = model.sparse_block_size;
@@ -1648,7 +1656,8 @@ impl MinimaxM4Model {
             top.push(self.dp_max(&mut b, |b| draft.compile(b)));
         }
         if let Some(h) = &self.hisparse {
-            top.push(h.config.compile(&self.name, self.parallel.dp_size, &mut b));
+            let groups = self.parallel.attn_dp_groups();
+            top.push(h.config.compile(&self.name, groups, &mut b));
         }
         b.finish(CostNode::Labeled {
             label: format!(
@@ -1762,23 +1771,6 @@ impl MinimaxM4Model {
         if !any_rows {
             return Err("an iteration must carry at least one token".into());
         }
-        if owner {
-            // Each EP rank enters the MoE layers with its own rows; each
-            // projection group gathers its `tp` owners.
-            let ep_rank_tokens = groups.iter().map(|g| g.num_tokens).collect();
-            let groups = groups.chunks(tp as usize).map(merge_owner_steps).collect();
-            return Ok(MultiStep {
-                groups,
-                ep_rank_tokens,
-                hisparse: Vec::new(),
-                context_parallel: Default::default(),
-                broadcast_prefixes: Vec::new(),
-            });
-        }
-        let ep_rank_tokens = groups
-            .iter()
-            .flat_map(|g| std::iter::repeat_n(g.shard_tokens, tp as usize))
-            .collect();
         let hisparse = match &self.hisparse {
             None => Vec::new(),
             Some(h) => input
@@ -1792,6 +1784,23 @@ impl MinimaxM4Model {
                 })
                 .collect(),
         };
+        if owner {
+            // Each EP rank enters the MoE layers with its own rows; each
+            // projection group gathers its `tp` owners.
+            let ep_rank_tokens = groups.iter().map(|g| g.num_tokens).collect();
+            let groups = groups.chunks(tp as usize).map(merge_owner_steps).collect();
+            return Ok(MultiStep {
+                groups,
+                ep_rank_tokens,
+                hisparse,
+                context_parallel: Default::default(),
+                broadcast_prefixes: Vec::new(),
+            });
+        }
+        let ep_rank_tokens = groups
+            .iter()
+            .flat_map(|g| std::iter::repeat_n(g.shard_tokens, tp as usize))
+            .collect();
         Ok(MultiStep {
             groups,
             ep_rank_tokens,
@@ -2966,7 +2975,7 @@ mod work_map_tests {
 mod hisparse_tests {
     use std::sync::Arc;
 
-    use super::tests::{build_with, load_target, parallel};
+    use super::tests::{build_with, load_target, owner, parallel};
     use super::*;
     use crate::arch::contract::{
         IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeDecodeInput,
@@ -3011,6 +3020,18 @@ mod hisparse_tests {
         })
         .with_hisparse(&load_target(), config(buffer_tokens))
         .unwrap()
+    }
+
+    fn owned(tp: u16, dp: u16, table: MissTable) -> MinimaxM4Model {
+        build_with(owner(tp, dp))
+            .with_hisparse(
+                &load_target(),
+                HisparseConfig {
+                    miss_table: Some(Arc::new(table)),
+                    ..config(8192)
+                },
+            )
+            .unwrap()
     }
 
     fn part<'a>(layout: &'a KvCacheLayout, name: &str) -> Option<&'a KvCachePart> {
@@ -3202,6 +3223,72 @@ mod hisparse_tests {
         assert_eq!(step.hisparse[0].misses_per_layer, 320.0);
     }
 
+    /// Catches an owner's buffer or host copy sized by its projection group
+    /// instead of the one rank that holds the request.
+    #[test]
+    fn an_owner_keeps_one_buffer_and_one_host_copy_per_request() {
+        for (tp, dp) in [(8u16, 1u16), (4, 2)] {
+            let plain = SpeculativeUnifiedModel::kv_cache_layout(&build_with(owner(tp, dp)));
+            let model = owned(tp, dp, table(&[8192], 2048));
+            let layout = SpeculativeUnifiedModel::kv_cache_layout(&model);
+            layout.check_placement(1).unwrap();
+            assert!(part(&layout, MSA2_KV_PART).is_none());
+            assert_eq!(part(&layout, "msa2_index"), part(&plain, "msa2_index"));
+            let buffer = part(&layout, DEVICE_BUFFER_PART).unwrap();
+            assert_eq!(buffer.bytes_per_entry, 8192 * KV_BPT);
+            let offload = SpeculativeUnifiedModel::kv_host_offload(&model).unwrap();
+            assert_eq!(offload.host_bytes_per_token, KV_BPT);
+            assert_eq!(offload.device_bytes_per_request, 8192 * KV_BPT);
+            assert_eq!(offload.host_bytes_per_partition, 250_000_000_000);
+        }
+    }
+
+    /// Catches one copy billed for a whole projection group, ranks' copies
+    /// summed instead of maxed, or a request billed to a rank not owning it.
+    #[test]
+    fn an_owner_step_waits_for_the_rank_with_the_most_misses() {
+        for (tp, dp) in [(8u16, 1u16), (4, 2)] {
+            let (plain, model) = (
+                build_with(owner(tp, dp)),
+                owned(tp, dp, table(&[8192], 2048)),
+            );
+            assert_eq!(model.n_slots, plain.n_slots + 8);
+            // Rank 2 owns one missing request, rank 5 two; the rest hit or idle.
+            let mut lens = vec![vec![8192]; 8];
+            lens[0].clear();
+            lens[2] = vec![100_000];
+            lens[5] = vec![100_000, 8192, 100_000];
+            let step = model.normalize(&input(7, &lens)).unwrap();
+            let misses: Vec<f64> = step.hisparse.iter().map(|s| s.misses_per_layer).collect();
+            assert_eq!(misses, [0.0, 0.0, 1600.0, 0.0, 0.0, 3200.0, 0.0, 0.0]);
+            let (mut s, mut scratch) = (Vec::new(), Vec::new());
+            let mut time = |m: &MinimaxM4Model| {
+                m.eval_speculative_iter(&input(7, &lens), &mut s, &mut scratch)
+                    .m
+                    .time_ms
+            };
+            let slowest = step.hisparse[5].exposed_ms as f32;
+            assert!(slowest > 0.0);
+            assert!((time(&model) - time(&plain) - slowest).abs() < 1e-3);
+        }
+    }
+
+    /// Catches HiSparse changing an owner step by anything but its copy.
+    #[test]
+    fn an_owner_step_without_misses_is_the_plain_step() {
+        let mut none = table(&[8192], 2048);
+        none.buffers[0].misses_per_layer = vec![vec![0.0; 2]; 2];
+        let (plain, model) = (build_with(owner(8, 1)), owned(8, 1, none));
+        let batch = input(7, &vec![vec![100_000, 50_000]; 8]);
+        let (mut a, mut b, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+        let with = model.eval_speculative_iter(&batch, &mut a, &mut scratch);
+        let without = plain.eval_speculative_iter(&batch, &mut b, &mut scratch);
+        assert_eq!(with.m.time_ms, without.m.time_ms);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.m.time_ms, y.m.time_ms);
+        }
+    }
+
     /// Catches a buffer that is not a whole number of 16-token blocks, or a
     /// top-k not derived from the model's block selection.
     #[test]
@@ -3249,6 +3336,18 @@ mod hisparse_tests {
             ..config(8192)
         });
         assert!(no_gpus.contains("hisparse_gpus_per_node"), "{no_gpus}");
+        let dcp = build_with(MinimaxM4Parallel {
+            attention: AttentionPlacement::DecodeContextParallel {
+                exchange: DcpExchange::parse("none", 0.0).unwrap(),
+            },
+            attention_prologue: AttentionPrologue::Separate,
+            ..owner(8, 1)
+        })
+        .with_hisparse(&m, config(8192))
+        .err()
+        .expect("must be rejected")
+        .to_string();
+        assert!(dcp.contains("request-owned"), "{dcp}");
         let kernel = reject(HisparseConfig {
             kernel_model: Some(crate::arch::hisparse::KernelModel {
                 source: "glm".into(),
@@ -3294,6 +3393,7 @@ mod hisparse_tests {
         for tag in [
             "minimax_m4_dp_attn_ep_moe_dspark",
             "minimax_m4_tp_attn_ep_moe_dspark",
+            "minimax_m4_owner_attn_ep_moe_dspark",
         ] {
             let sel: crate::arch::config::IterArchSel = serde_json::from_value(serde_json::json!({
                 "type": tag,

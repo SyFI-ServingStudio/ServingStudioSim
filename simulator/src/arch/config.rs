@@ -2692,6 +2692,46 @@ pub enum IterArchSel {
         /// Empty: no padding.
         #[serde(default)]
         cudagraph_capture_sizes: Vec<u32>,
+        /// SGLang HiSparse KV offload of the MSA2 shared KV, `owner` placement only
+        /// (`arch::minimax_m4_ep_moe_dspark::MinimaxM4Model::with_hisparse`),
+        /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
+        /// device buffer, KV token slots per layer, rounded up to whole
+        /// 16-token blocks). Absent: the whole cache stays on the GPU. The
+        /// selection (top-k) comes from the model config; no M4 analytic
+        /// miss curve or kernel model exists, so `hisparse_miss_table` is
+        /// required.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_buffer_tokens: Option<u32>,
+        /// Host DRAM per node for the offloaded KV, GB (default 2000).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_host_dram_gb_per_node: Option<f64>,
+        /// GPUs sharing one node's host DRAM (required with HiSparse: the M4
+        /// tags carry no NVLink-domain size to default from).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_gpus_per_node: Option<u16>,
+        /// Host -> device bandwidth per GPU, GB/s (default 50).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_h2d_gb_per_s: Option<f64>,
+        /// Share of the miss copy not hidden by the lookahead-2 indexer's
+        /// prefetch (default 0.5; unmeasured for M4).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_exposed_io_fraction: Option<f64>,
+        /// Replay-measured miss table (JSON, `arch::hisparse::MissTable`) of
+        /// M4 MSA2 block selections at top_k = 2048 tokens; required with
+        /// HiSparse.
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_miss_table: Option<String>,
+        /// How a prefill chunk reads a host-resident prefix: `none` (default)
+        /// or `load_once` (`arch::hisparse::HisparsePrefill`).
+        #[serde(default)]
+        #[param(cache_key)]
+        hisparse_prefill: Option<String>,
     },
     /// MiniMax-M4 context-parallel prefill (`arch::minimax_m4_ep_moe_dspark`)
     /// on one eight-GPU NVLink group: every chunk's rows are split over the
@@ -2948,7 +2988,7 @@ impl IterArchSel {
         Ok(Some(config))
     }
 
-    /// The MiniMax-M4 TP/DP tags' `hisparse_*` params as one config, `None`
+    /// The MiniMax-M4 TP/DP/owner tags' `hisparse_*` params as one config, `None`
     /// unless `hisparse_buffer_tokens` is set. Not yet validated: the model's
     /// block selection fixes `top_k` and rounds the buffer to whole blocks,
     /// then `MinimaxM4Model::with_hisparse` validates and rejects what M4
@@ -2967,6 +3007,16 @@ impl IterArchSel {
             ..
         }
         | Self::MinimaxM4DpAttnEpMoeDspark {
+            hisparse_buffer_tokens,
+            hisparse_host_dram_gb_per_node,
+            hisparse_gpus_per_node,
+            hisparse_h2d_gb_per_s,
+            hisparse_exposed_io_fraction,
+            hisparse_miss_table,
+            hisparse_prefill,
+            ..
+        }
+        | Self::MinimaxM4OwnerAttnEpMoeDspark {
             hisparse_buffer_tokens,
             hisparse_host_dram_gb_per_node,
             hisparse_gpus_per_node,

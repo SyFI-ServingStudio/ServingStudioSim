@@ -5943,6 +5943,7 @@ pub fn minimax_m4_ep_moe_dspark(
             num_redundant_experts,
             force_load_balance,
             cudagraph_capture_sizes,
+            ..
         } => {
             parallel = m4::MinimaxM4Parallel {
                 tp_size: *tp_size,
