@@ -84,6 +84,10 @@
 //! shared (`Rc<RefCell<>>`, like `SharedRequests`) across the PD pools because a
 //! transfer touches GPUs owned by two different workers/pools.
 
+// Connected to the cluster by the next change; its own tests drive it here.
+#[cfg_attr(not(test), allow(dead_code))]
+mod flow_engine;
+
 use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
