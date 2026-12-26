@@ -1792,6 +1792,7 @@ mod tests {
     #[test]
     fn input_lowering_preserves_exact_request_shapes_without_padding() {
         let input = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(5, vec![64, 91], vec![(3, 2), (0, 3)])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
@@ -1894,12 +1895,14 @@ mod tests {
             );
         }
         let wrong_group_count = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput::default(); 2],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,
         };
         assert!(normalize_input(&wrong_group_count, 8_192).is_err());
         let over_context = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![group(0, vec![8_193], vec![])],
             tokens_per_source_rank: Vec::new(),
             back_pass: None,

@@ -1326,6 +1326,7 @@ fn build_inner(
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: max_total,
+                extra_total_tokens: Vec::new(),
             },
             RowAllGatherKernel::build,
             bridge,
@@ -1348,6 +1349,7 @@ fn build_inner(
                 dtype: DType::Bf16,
                 fabric: Fabric::Nvlink.as_str().to_string(),
                 max_total_tokens: max_total,
+                extra_total_tokens: Vec::new(),
             },
             RowAllGatherKernel::build,
             bridge,
@@ -2382,6 +2384,7 @@ mod tests {
                 })
                 .collect();
             let batch = UnifiedArchInput {
+                cp_prefix_broadcast_tokens: Vec::new(),
                 groups,
                 tokens_per_source_rank: vec![514; usize::from(dp_size)],
                 back_pass: None,
@@ -2703,6 +2706,7 @@ mod tests {
             .unwrap();
 
         let ns_hit = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![crate::arch::ArchGroupInput {
                 batch_tokens: 1,
                 prefill_tokens: 1,

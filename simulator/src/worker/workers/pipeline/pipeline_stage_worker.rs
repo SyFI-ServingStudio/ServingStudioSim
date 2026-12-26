@@ -200,6 +200,7 @@ mod tests {
         PipelineMicrobatch {
             id,
             input: Rc::new(UnifiedArchInput {
+                cp_prefix_broadcast_tokens: Vec::new(),
                 groups: vec![group],
                 tokens_per_source_rank: Vec::new(),
                 back_pass: None,

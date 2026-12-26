@@ -2494,6 +2494,7 @@ mod tests {
 
     fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
         UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(),
             groups,
             back_pass: None,

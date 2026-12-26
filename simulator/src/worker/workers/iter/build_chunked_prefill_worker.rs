@@ -6,6 +6,10 @@
 //! on one. The lifecycle gets that block as its chunk-end quantum to match,
 //! unless the selector asks for `plain` chunking.
 //!
+//! A model that broadcasts a cached prefix to its context-parallel ranks
+//! (`broadcasts_prefill_prefix`) keeps a retained context in one copy, so it
+//! costs `1 / num_attn_shards` of an active one.
+//!
 //! Host tiers, if the config has any, sit behind each attention DP rank's
 //! prefix cache, one set per rank, each GPU storing and reading its share of
 //! the layout's bytes; reads stage through loading areas when the config has
@@ -24,13 +28,13 @@ use crate::worker::admission::{
 };
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::TierBytes;
+use crate::worker::kv::{RetainedScale, TierBytes};
 use crate::worker::shared::back_stash::{back_window, model_probe, BackStash};
 use crate::worker::types::WorkerConfig;
 
 use super::iter_batch_worker::{ChunkedPrefillWorker, IterBatchWorker};
 use crate::worker::workers::iter_build_essentials::{
-    kv_cache_store, prefill_chunk_end_quantum, prepare_iter_build_essentials,
+    kv_cache_store_with_retained_scale, prefill_chunk_end_quantum, prepare_iter_build_essentials,
     resolve_kv_accounting, with_hisparse_host_tier, with_host_tiers,
 };
 
@@ -117,13 +121,19 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         &kv_accounting,
         num_partitions,
     );
-    let kv_store = kv_cache_store(
+    let retained_scale = if model.broadcasts_prefill_prefix() {
+        RetainedScale::one_of(model.num_attn_shards())
+    } else {
+        RetainedScale::ONE
+    };
+    let kv_store = kv_cache_store_with_retained_scale(
         kv_accounting,
         num_partitions,
         model.num_attn_shards(),
         &config,
         essentials.sampler,
         prefix_cache_logger,
+        retained_scale,
     );
     let (kv_store, tier_bytes) = with_hisparse_host_tier(
         kv_store,
@@ -167,4 +177,163 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         admission,
         UnifiedIterExecution::new(model, essentials.cost),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::arch::contract::UnifiedArchInput;
+    use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+    use crate::common::{RequestId, SessionInput, Time};
+    use crate::test_helpers::{shared_with, test_cluster, FakeModel};
+    use crate::timing::LeafMetrics;
+    use crate::worker::iter_worker::IterWorker;
+    use crate::worker::types::WorkerMsgCommon;
+
+    /// Records its inputs; one KV byte per token on each of two ranks.
+    struct ReplicatedModel {
+        broadcasts: bool,
+        steps: Mutex<Vec<UnifiedArchInput>>,
+    }
+
+    impl ReplicatedModel {
+        fn new(broadcasts: bool) -> Arc<Self> {
+            Arc::new(Self {
+                broadcasts,
+                steps: Mutex::default(),
+            })
+        }
+    }
+
+    impl IterwiseUnifiedModel for ReplicatedModel {
+        fn broadcasts_prefill_prefix(&self) -> bool {
+            self.broadcasts
+        }
+
+        fn eval_iter(
+            &self,
+            batch: &UnifiedArchInput,
+            slots: &mut Vec<LeafMetrics>,
+            scratch: &mut Vec<LeafMetrics>,
+        ) -> LeafMetrics {
+            self.steps.lock().unwrap().push(batch.clone());
+            FakeModel::for_ms(1.0).eval_iter(batch, slots, scratch)
+        }
+
+        fn gpus_per_replica(&self) -> u16 {
+            2
+        }
+
+        fn kv_cache_layout(&self) -> KvCacheLayout {
+            KvCacheLayout::new()
+                .with_part(KvCachePart::per_token("kv", 1, KvPrecision::FP8_E4M3).replicated(2))
+        }
+    }
+
+    fn worker(
+        model: &Arc<ReplicatedModel>,
+        requests: &SharedRequests,
+        config: WorkerConfig,
+    ) -> ChunkedPrefillWorker<ReplicatedModel> {
+        build_chunked_prefill_worker(
+            WorkerId(0),
+            "unified",
+            Arc::clone(model),
+            Rc::clone(requests),
+            config,
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        )
+    }
+
+    /// Request 0 prefills 10 tokens after a 100-token resident prefix in
+    /// three chunks, request 1 two tokens after 8 beside its last chunk: each
+    /// prefix is broadcast once, with the request's first chunk.
+    #[test]
+    fn a_resident_prefix_is_broadcast_with_the_first_chunk_only() {
+        for broadcasts in [true, false] {
+            let store = shared_with(&[(0, 10, 1), (1, 2, 1)]);
+            for (id, prefix_tokens) in [(0, 100), (1, 8)] {
+                store.borrow_mut()[RequestId(id)].request.definition.session =
+                    SessionInput::PinnedPrefix { prefix_tokens };
+            }
+            let model = ReplicatedModel::new(broadcasts);
+            let mut worker = worker(&model, &store, worker_config());
+            let mut events = Vec::new();
+            for id in 0..2 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+            }
+            for ms in 0..4 {
+                worker.tick(Time::from_ms(f64::from(ms)), &mut events);
+            }
+            let steps = model.steps.lock().unwrap();
+            let chunks: Vec<_> = steps
+                .iter()
+                .map(|s| s.groups[0].prefill_chunk_pairs.clone())
+                .collect();
+            assert_eq!(
+                chunks,
+                [vec![(100, 4)], vec![(104, 4)], vec![(108, 2), (8, 2)]]
+            );
+            let broadcast: Vec<_> = steps
+                .iter()
+                .map(|s| s.cp_prefix_broadcast_tokens.clone())
+                .collect();
+            if broadcasts {
+                assert_eq!(broadcast, [vec![100], vec![], vec![8]]);
+            } else {
+                assert!(broadcast.iter().all(Vec::is_empty));
+            }
+        }
+    }
+
+    /// Each rank has 10 bytes. An active 4-token prompt takes 4 on both; two
+    /// earlier 4-token contexts, stored once between the ranks, take 4 more,
+    /// so three sessions stay cached. Replicated retention keeps fewer.
+    #[test]
+    fn a_retained_context_costs_one_of_the_replicas() {
+        let session = |session_id, declared_prefix_tokens| SessionInput::Session {
+            prefix_source: None,
+            session_id,
+            declared_prefix_tokens,
+            session_start_time: Time::ZERO,
+        };
+        let cached = |broadcasts: bool| -> usize {
+            let store = shared_with(&[(0, 4, 1), (1, 4, 1), (2, 4, 1)]);
+            for id in 0..3 {
+                store.borrow_mut()[RequestId(id)].request.definition.session =
+                    session(id.into(), 0);
+            }
+            let config = WorkerConfig {
+                attn_kv_bytes: 10,
+                ..worker_config()
+            };
+            let mut worker = worker(&ReplicatedModel::new(broadcasts), &store, config);
+            let mut events = Vec::new();
+            for id in 0..3 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+                for ms in [2 * id, 2 * id + 1] {
+                    worker.tick(Time::from_ms(f64::from(ms)), &mut events);
+                }
+            }
+            assert_eq!(events.len(), 3);
+            (0..3u32)
+                .filter(|&id| worker.retained_prefix_tokens(session(id.into(), 4)) == 4)
+                .count()
+        };
+        assert_eq!(cached(true), 3);
+        assert!(cached(false) < 3);
+    }
+
+    fn worker_config() -> WorkerConfig {
+        WorkerConfig {
+            max_batch_tokens: Some(4),
+            ..WorkerConfig::default()
+        }
+    }
 }

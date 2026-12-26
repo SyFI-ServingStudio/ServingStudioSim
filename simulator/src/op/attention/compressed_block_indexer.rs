@@ -312,22 +312,35 @@ impl CompressedBlockIndexerOp {
         &self.resolved
     }
 
+    /// The key compression and cache-store leaves (none when the prologue
+    /// writes the keys), for a caller that runs something between the key
+    /// writes and the selection; filled by [`Self::eval_write`].
+    pub(crate) fn compile_write(&self, b: &mut CostTreeBuilder) -> Vec<CostNode> {
+        let name = &self.name;
+        let Some(k) = &self.key_write else {
+            return Vec::new();
+        };
+        vec![
+            leaf(b, name, "k_compress", &*k.k_compress),
+            // `compress_and_update_state_decode`: two launches.
+            CostNode::Scale {
+                n: 2,
+                child: Box::new(leaf(b, name, "k_compress_decode", &*k.k_compress_decode)),
+            },
+            leaf(b, name, "k_store", &*k.k_store),
+        ]
+    }
+
+    /// The prefill selection leaf; filled by [`Self::eval_prefill`].
+    pub(crate) fn compile_prefill(&self, b: &mut CostTreeBuilder) -> CostNode {
+        leaf(b, &self.name, "prefill_fused", &*self.prefill_fused)
+    }
+
     pub fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
         let name = &self.name;
-        let mut leaves = Vec::new();
-        if let Some(k) = &self.key_write {
-            leaves.extend([
-                leaf(b, name, "k_compress", &*k.k_compress),
-                // `compress_and_update_state_decode`: two launches.
-                CostNode::Scale {
-                    n: 2,
-                    child: Box::new(leaf(b, name, "k_compress_decode", &*k.k_compress_decode)),
-                },
-                leaf(b, name, "k_store", &*k.k_store),
-            ]);
-        }
+        let mut leaves = self.compile_write(b);
         leaves.extend([
-            leaf(b, name, "prefill_fused", &*self.prefill_fused),
+            self.compile_prefill(b),
             leaf(b, name, "decode_fused", &*self.decode_fused),
             leaf(b, name, "decode_stream", &*self.decode_stream),
         ]);
@@ -348,6 +361,13 @@ impl CompressedBlockIndexerOp {
         keys: &CompressedBlockIndexerOpInput,
         ev: &mut Evaluator,
     ) {
+        self.eval_write(keys, ev);
+        self.eval_prefill(query, ev);
+        self.eval_decode(query, ev);
+    }
+
+    /// Compression and store of every new token of `keys`.
+    pub(crate) fn eval_write(&self, keys: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
         let r = &self.resolved;
         if let Some(k) = &self.key_write {
             let key_prefill: u32 = keys
@@ -378,13 +398,11 @@ impl CompressedBlockIndexerOp {
                 },
             );
         }
-        self.eval_prefill(query, ev);
-        self.eval_decode(query, ev);
     }
 
     /// One fused selection call per request piece of the chunk plan; the
     /// slot logs the first piece.
-    fn eval_prefill(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
+    pub(crate) fn eval_prefill(&self, input: &CompressedBlockIndexerOpInput, ev: &mut Evaluator) {
         let mut total = LeafMetrics::ZERO;
         let mut logged = None;
         for pieces in chunk_plan(&input.prefill_query_context_pairs, self.resolved.chunk_rows) {

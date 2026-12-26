@@ -15,6 +15,11 @@
 //!   owner's own rows ([`AttentionPlacement::RequestOwned`]); with
 //!   `attention_placement: dcp`, decode-only context-parallel attention over
 //!   one projection group ([`AttentionPlacement::DecodeContextParallel`]);
+//! - `minimax_m4_cp_prefill_ep_moe`: context-parallel prefill: one attention
+//!   group of `tp_size x dp_size` ranks that split every chunk's rows, all
+//!   holding the whole KV and index cache; W_q / W_o and the dense FFN TP over
+//!   projection groups of `tp_size`; MegaMoE on each rank's own rows
+//!   ([`AttentionPlacement::ContextParallel`]);
 //! - `minimax_m4_pp` ([`pp`]): contiguous layer stages, each a DP-attention
 //!   + EP-MegaMoE group of `dp_size` GPUs (prefill).
 //!
@@ -22,6 +27,7 @@
 //! ([`MinimaxM4TargetModel`], the chunked-prefill worker's face).
 //!
 //! ```text
+//! prefix_broadcast [CP prefill] resident prefixes entering the ranks this step
 //! prologue        embed_lookup (BF16, vocab-parallel), [tp>1] embed_rs
 //! layer_0         MSA2 attention + dense FFN
 //! dense_layers    MSA2 attention + SwiGLU MXFP8 dense FFN          (x3)
@@ -63,7 +69,8 @@ use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::expert_placement::SlotPlacement;
 use crate::timing::kernels::moe_ep_all_gather::MoeEpCollectiveKernelInput;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpReduceScatterKernel,
+    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, FixedCollectiveKernel,
+    FixedCollectiveKernelInput, FixedCollectiveOp, MoeEpReduceScatterKernel,
     MoeEpReduceScatterKernelConfig, ResidualRmsNormKernel, ResidualRmsNormKernelConfig,
     ResidualRmsNormKernelInput, RowAllGatherKernel, RowAllGatherKernelConfig, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput,
@@ -73,6 +80,10 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, SlotInput,
 };
+use crate::worklet::minimax_m4_attn_cp_tp::{
+    CpRankInput, MinimaxM4AttnCpTpWorklet, MinimaxM4AttnCpTpWorkletConfig,
+    MinimaxM4AttnCpTpWorkletInput,
+};
 pub use crate::worklet::minimax_m4_attn_dcp_tp::DcpExchange;
 use crate::worklet::minimax_m4_attn_dcp_tp::{
     MinimaxM4AttnDcpTpWorklet, MinimaxM4AttnDcpTpWorkletConfig, MinimaxM4AttnDcpTpWorkletInput,
@@ -81,8 +92,8 @@ use crate::worklet::minimax_m4_attn_owner_tp::{
     MinimaxM4AttnOwnerTpWorklet, MinimaxM4AttnOwnerTpWorkletInput, OwnerAttnInput,
 };
 use crate::worklet::minimax_m4_attn_tp::{
-    index_key_bytes, IndexerSplit, MinimaxM4AttnTpWorklet, MinimaxM4AttnTpWorkletConfig,
-    MinimaxM4AttnTpWorkletInput,
+    index_key_bytes, nccl_collective, IndexerSplit, MinimaxM4AttnTpWorklet,
+    MinimaxM4AttnTpWorkletConfig, MinimaxM4AttnTpWorkletInput,
 };
 use crate::worklet::minimax_m4_dense_mlp_tp::{
     MinimaxM4DenseMlpTpWorklet, MinimaxM4DenseMlpTpWorkletConfig, MinimaxM4DenseMlpTpWorkletInput,
@@ -437,6 +448,10 @@ pub enum AttentionPlacement {
     /// and attend their own blocks and exchange candidates and partial
     /// outputs (`MinimaxM4AttnDcpTpWorklet`).
     DecodeContextParallel { exchange: DcpExchange },
+    /// Prefill only, one attention group over every rank: each chunk's rows
+    /// split into contiguous segments, one per rank, and the KV and index
+    /// cache replicated on all of them (`MinimaxM4AttnCpTpWorklet`).
+    ContextParallel,
 }
 
 impl AttentionPlacement {
@@ -506,13 +521,15 @@ impl MinimaxM4Parallel {
     }
 
     /// Attention DP groups the scheduler fills: one per rank under owner
-    /// attention, else one per TP group.
+    /// attention, one over all ranks under context parallelism, else one per
+    /// TP group.
     pub fn attn_dp_groups(&self) -> u16 {
         match self.attention {
             AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => {
                 self.dp_size
             }
             AttentionPlacement::RequestOwned => self.ep_size(),
+            AttentionPlacement::ContextParallel => 1,
         }
     }
 
@@ -523,6 +540,7 @@ impl MinimaxM4Parallel {
                 self.tp_size
             }
             AttentionPlacement::RequestOwned => 1,
+            AttentionPlacement::ContextParallel => self.ep_size(),
         }
     }
 
@@ -710,6 +728,7 @@ fn row_all_gather(
     tp: u32,
     h: u32,
     max_total: u32,
+    extra_totals: &[u32],
 ) -> RowAllGatherKernelConfig {
     RowAllGatherKernelConfig {
         backends: b.sp_collective.clone(),
@@ -719,6 +738,7 @@ fn row_all_gather(
         dtype: DType::Bf16,
         fabric: Fabric::Nvlink.as_str().to_string(),
         max_total_tokens: max_total,
+        extra_total_tokens: extra_totals.to_vec(),
     }
 }
 
@@ -731,6 +751,9 @@ pub struct MinimaxM4Model {
     num_dense_layers: u32,
     num_moe_layers: u32,
     num_aux_layers: u32,
+    index_compress_ratio: u32,
+    /// Context-parallel prefill: resident prefixes copied to every rank.
+    prefix_broadcast: Option<Op<FixedCollectiveKernel>>,
     embed_lookup: Op<ElementwiseKernel>,
     embed_rs: Option<Op<MoeEpReduceScatterKernel>>,
     layer0_attn: AttnSublayer,
@@ -756,17 +779,18 @@ enum AttnSublayer {
     Tp(MinimaxM4AttnTpWorklet),
     Owner(MinimaxM4AttnOwnerTpWorklet),
     Dcp(MinimaxM4AttnDcpTpWorklet),
+    /// One worklet over all projection groups (the KV gather joins them).
+    Cp(MinimaxM4AttnCpTpWorklet),
 }
 
 impl AttnSublayer {
     fn build(
         name: String,
         cfg: &MinimaxM4AttnTpWorkletConfig,
-        placement: AttentionPlacement,
-        backends: &MinimaxM4Backends,
+        parallel: &MinimaxM4Parallel,
         bridge: &PerfApiBridge,
     ) -> std::result::Result<Self, BuildError> {
-        Ok(match placement {
+        Ok(match parallel.attention {
             AttentionPlacement::HeadParallel => Self::Tp(MinimaxM4AttnTpWorklet::build(
                 name,
                 MinimaxM4AttnTpWorklet::resolve_config(cfg),
@@ -783,24 +807,44 @@ impl AttnSublayer {
                     MinimaxM4AttnDcpTpWorklet::resolve_config(&MinimaxM4AttnDcpTpWorkletConfig {
                         attn: cfg.clone(),
                         exchange,
-                        candidate_topk_backends: backends.candidate_topk.clone(),
+                        candidate_topk_backends: parallel.backends.candidate_topk.clone(),
                     }),
                     bridge,
                 )?)
             }
+            AttentionPlacement::ContextParallel => Self::Cp(MinimaxM4AttnCpTpWorklet::build(
+                name,
+                MinimaxM4AttnCpTpWorklet::resolve_config(&MinimaxM4AttnCpTpWorkletConfig {
+                    attn: cfg.clone(),
+                    ranks: u32::from(parallel.ep_size()),
+                }),
+                bridge,
+            )?),
         })
     }
 
-    fn compile(&self, b: &mut CostTreeBuilder) -> CostNode {
+    /// The sublayer on every rank: one copy per DP / projection group, maxed.
+    fn compile(&self, groups: u16, b: &mut CostTreeBuilder) -> CostNode {
         match self {
-            Self::Tp(w) => w.compile(b),
-            Self::Owner(w) => w.compile(b),
-            Self::Dcp(w) => w.compile(b),
+            Self::Tp(w) => group_max(groups, b, |b| w.compile(b)),
+            Self::Owner(w) => group_max(groups, b, |b| w.compile(b)),
+            Self::Dcp(w) => group_max(groups, b, |b| w.compile(b)),
+            Self::Cp(w) => w.compile(b),
         }
     }
 
-    fn eval(&self, g: &GroupStep, ev: &mut Evaluator) {
+    fn eval(&self, step: &MultiStep, ev: &mut Evaluator) {
+        if let Self::Cp(w) = self {
+            return w.eval(&step.context_parallel, ev);
+        }
+        for g in &step.groups {
+            self.eval_group(g, ev);
+        }
+    }
+
+    fn eval_group(&self, g: &GroupStep, ev: &mut Evaluator) {
         match self {
+            Self::Cp(_) => unreachable!("context parallelism evaluates all ranks at once"),
             Self::Tp(w) => w.eval(&g.attn_input(), ev),
             Self::Owner(w) => w.eval(
                 &MinimaxM4AttnOwnerTpWorkletInput {
@@ -855,6 +899,25 @@ struct MultiStep {
     /// Rows each EP rank enters the MoE layers with (group-major, `tp` ranks
     /// per group: each the group's residual shard, or the owner's own rows).
     ep_rank_tokens: Vec<u32>,
+    /// Under context parallelism: each rank's query segments (empty otherwise).
+    context_parallel: MinimaxM4AttnCpTpWorkletInput,
+    /// Resident prefixes (tokens) broadcast to the context-parallel ranks.
+    broadcast_prefixes: Vec<u32>,
+}
+
+/// One copy per group running at once, maxed.
+fn group_max(
+    groups: u16,
+    b: &mut CostTreeBuilder,
+    mut f: impl FnMut(&mut CostTreeBuilder) -> CostNode,
+) -> CostNode {
+    if groups == 1 {
+        return f(b);
+    }
+    CostNode::Max {
+        overlap: 1.0,
+        children: (0..groups).map(|_| f(b)).collect(),
+    }
 }
 
 /// One projection group's step from its owners' own steps: the group
@@ -941,6 +1004,14 @@ pub fn build(
             ));
         }
     }
+    let context_parallel = parallel.attention == AttentionPlacement::ContextParallel;
+    if context_parallel && (ep < 2 || parallel.draft_tokens != 0) {
+        return Err(fit_failed(format!(
+            "context-parallel prefill splits rows over >= 2 ranks and runs the target alone, \
+             got {ep} rank(s) and {} draft tokens",
+            parallel.draft_tokens
+        )));
+    }
     if parallel.indexer_split != IndexerSplit::Replicated
         && parallel.attention != AttentionPlacement::HeadParallel
     {
@@ -982,7 +1053,17 @@ pub fn build(
     let g = g.as_str();
     let b = parallel.backends.clone();
     let h = model.hidden_size;
-    let max_total = parallel.max_step_rows().div_ceil(tp) * tp;
+    // The rows of one TP / projection group: a DP group's own budget, or its
+    // ranks' part of the one batch context parallelism splits over all ranks.
+    let group_budget = if context_parallel {
+        parallel.max_step_rows().div_ceil(dp)
+    } else {
+        parallel.max_step_rows()
+    };
+    let max_total = group_budget.div_ceil(tp) * tp;
+    // A full context-parallel chunk exchanges a balanced group total, which
+    // can fall between the collectives' standard sweep points.
+    let extra_totals: Vec<u32> = context_parallel.then_some(max_total).into_iter().collect();
     let decode_q_len = parallel.draft_tokens + 1;
 
     // Prologue: BF16 vocab-parallel embedding, then its partial sums
@@ -1008,7 +1089,7 @@ pub fn build(
                     dtype: DType::Bf16,
                     fabric: Fabric::Nvlink.as_str().to_string(),
                     max_total_tokens: max_total,
-                    extra_total_tokens: Vec::new(),
+                    extra_total_tokens: extra_totals.clone(),
                 },
                 MoeEpReduceScatterKernel::build,
                 bridge,
@@ -1053,13 +1134,7 @@ pub fn build(
         indexer_split: parallel.indexer_split,
     };
     let attn = |section: &str, cfg: &MinimaxM4AttnTpWorkletConfig| {
-        AttnSublayer::build(
-            format!("{name}.{section}.attn"),
-            cfg,
-            parallel.attention,
-            &parallel.backends,
-            bridge,
-        )
+        AttnSublayer::build(format!("{name}.{section}.attn"), cfg, &parallel, bridge)
     };
     let layer0_attn = attn("layer_0", &attn_cfg)?;
     let dense_attn = attn("dense_layers", &attn_cfg)?;
@@ -1071,6 +1146,7 @@ pub fn build(
             hidden_size: h,
             intermediate_size: model.intermediate_size,
             max_total_tokens: max_total,
+            extra_total_tokens: extra_totals.clone(),
             fused_ag_min_rows: parallel.fused_ag_min_rows,
             fused_rs_min_rows: parallel.fused_rs_min_rows,
             gemm_backends: b.mxfp8_gemm.clone(),
@@ -1106,7 +1182,8 @@ pub fn build(
             // attention with its own rows (before the projection gather).
             max_tokens_per_rank: match parallel.attention {
                 AttentionPlacement::HeadParallel
-                | AttentionPlacement::DecodeContextParallel { .. } => max_total / tp,
+                | AttentionPlacement::DecodeContextParallel { .. }
+                | AttentionPlacement::ContextParallel => max_total / tp,
                 AttentionPlacement::RequestOwned => parallel.max_step_rows(),
             },
             expert_demand: demand.clone(),
@@ -1127,7 +1204,7 @@ pub fn build(
             atomic(
                 &name,
                 "aux_gather.row_all_gather",
-                row_all_gather(&b, g, tp, h, max_total),
+                row_all_gather(&b, g, tp, h, max_total, &extra_totals),
                 RowAllGatherKernel::build,
                 bridge,
             )
@@ -1155,7 +1232,7 @@ pub fn build(
             atomic(
                 &epi,
                 "final_ag",
-                row_all_gather(&b, g, tp, h, max_total),
+                row_all_gather(&b, g, tp, h, max_total, &extra_totals),
                 RowAllGatherKernel::build,
                 bridge,
             )
@@ -1227,12 +1304,25 @@ pub fn build(
             .parts
             .retain(|part| part.model != ModelRole::Draft);
     }
+    let prefix_broadcast = context_parallel
+        .then(|| {
+            atomic(
+                &name,
+                "prefix_broadcast",
+                nccl_collective(g, ep, FixedCollectiveOp::Broadcast),
+                FixedCollectiveKernel::build,
+                bridge,
+            )
+        })
+        .transpose()?;
     let mut out = MinimaxM4Model {
         name,
         parallel,
         num_dense_layers: model.num_dense_layers(),
         num_moe_layers: model.num_moe_layers(),
         num_aux_layers: draft_cfg.num_aux_layers,
+        index_compress_ratio: model.index_compress_ratio,
+        prefix_broadcast,
         embed_lookup,
         embed_rs,
         layer0_attn,
@@ -1263,30 +1353,22 @@ impl MinimaxM4Model {
     fn dp_max(
         &self,
         b: &mut CostTreeBuilder,
-        mut f: impl FnMut(&mut CostTreeBuilder) -> CostNode,
+        f: impl FnMut(&mut CostTreeBuilder) -> CostNode,
     ) -> CostNode {
-        if self.parallel.dp_size == 1 {
-            f(b)
-        } else {
-            let children = (0..self.parallel.dp_size).map(|_| f(b)).collect();
-            CostNode::Max {
-                overlap: 1.0,
-                children,
-            }
-        }
+        group_max(self.parallel.dp_size, b, f)
     }
 
     /// One attention sublayer and the dense FFN after it.
     fn compile_dense_layer(&self, attn: &AttnSublayer, b: &mut CostTreeBuilder) -> CostNode {
         CostNode::Sum(vec![
-            self.dp_max(b, |b| attn.compile(b)),
+            attn.compile(self.parallel.dp_size, b),
             self.dp_max(b, |b| self.dense_mlp.compile(b)),
         ])
     }
 
     fn compile_moe_layer(&self, b: &mut CostTreeBuilder) -> CostNode {
         CostNode::Sum(vec![
-            self.dp_max(b, |b| self.moe_attn.compile(b)),
+            self.moe_attn.compile(self.parallel.dp_size, b),
             self.moe.compile(b),
         ])
     }
@@ -1298,9 +1380,7 @@ impl MinimaxM4Model {
         shard: bool,
         ev: &mut Evaluator,
     ) {
-        for g in &step.groups {
-            attn.eval(g, ev);
-        }
+        attn.eval(step, ev);
         for g in &step.groups {
             self.dense_mlp.eval(
                 &MinimaxM4DenseMlpTpWorkletInput {
@@ -1313,9 +1393,7 @@ impl MinimaxM4Model {
     }
 
     fn eval_moe_layer(&self, step: &MultiStep, ev: &mut Evaluator) {
-        for g in &step.groups {
-            self.moe_attn.eval(g, ev);
-        }
+        self.moe_attn.eval(step, ev);
         self.moe.eval(
             &MinimaxM4MegaMoeEpWorkletInput {
                 rank_tokens: step.ep_rank_tokens.clone(),
@@ -1326,6 +1404,7 @@ impl MinimaxM4Model {
 
     pub fn cost_tree(&self) -> CostTree {
         let mut b = CostTreeBuilder::new();
+        let broadcast = self.prefix_broadcast.as_ref().map(|op| op.compile(&mut b));
         let prologue = self.dp_max(&mut b, |b| {
             let mut ch = vec![self.embed_lookup.compile(b)];
             if let Some(rs) = &self.embed_rs {
@@ -1357,7 +1436,8 @@ impl MinimaxM4Model {
                 child: Box::new(self.compile_moe_layer(&mut b)),
             }),
         };
-        let mut top = vec![prologue, layer_0, dense_layers, moe_layers];
+        let mut top: Vec<_> = broadcast.into_iter().collect();
+        top.extend([prologue, layer_0, dense_layers, moe_layers]);
         if let Some(aux) = &self.aux_gather {
             top.push(self.dp_max(&mut b, |b| CostNode::Labeled {
                 label: format!("aux_gather [x{} DSpark target layers]", self.num_aux_layers),
@@ -1398,6 +1478,7 @@ impl MinimaxM4Model {
                     AttentionPlacement::HeadParallel => "head-parallel",
                     AttentionPlacement::RequestOwned => "request-owned",
                     AttentionPlacement::DecodeContextParallel { .. } => "decode context-parallel",
+                    AttentionPlacement::ContextParallel => "context-parallel prefill",
                 },
                 self.parallel.ep_size(),
                 self.parallel.draft_tokens + 1
@@ -1507,6 +1588,8 @@ impl MinimaxM4Model {
             return Ok(MultiStep {
                 groups,
                 ep_rank_tokens,
+                context_parallel: Default::default(),
+                broadcast_prefixes: Vec::new(),
             });
         }
         let ep_rank_tokens = groups
@@ -1516,10 +1599,35 @@ impl MinimaxM4Model {
         Ok(MultiStep {
             groups,
             ep_rank_tokens,
+            context_parallel: Default::default(),
+            broadcast_prefixes: Vec::new(),
         })
     }
 
+    /// One broadcast per prefix (every KV part of its tokens, one copy); the
+    /// slot logs their bytes together.
+    fn eval_prefix_broadcast(&self, prefixes: &[u32], ev: &mut Evaluator) {
+        let Some(op) = &self.prefix_broadcast else {
+            return;
+        };
+        let (mut total, mut bytes) = (LeafMetrics::ZERO, 0);
+        for &tokens in prefixes {
+            let parts = self.kv_cache_layout.parts.iter();
+            let bytes_per_peer = parts.map(|p| p.one_copy_bytes_at(u64::from(tokens))).sum();
+            let input = FixedCollectiveKernelInput { bytes_per_peer };
+            total.add_fanin(op.kernel.eval(&input));
+            bytes += bytes_per_peer;
+        }
+        ev.push(total, || {
+            FixedCollectiveKernelInput {
+                bytes_per_peer: bytes,
+            }
+            .into()
+        });
+    }
+
     fn eval_step(&self, step: &MultiStep, ev: &mut Evaluator) {
+        self.eval_prefix_broadcast(&step.broadcast_prefixes, ev);
         let tp = u32::from(self.parallel.tp_size);
         let sp_coll = |g: &GroupStep| MoeEpCollectiveKernelInput {
             per_rank_tokens: g.per_rank_rows.clone(),
@@ -1682,7 +1790,10 @@ impl SpeculativeUnifiedModel for MinimaxM4Model {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::arch::contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
+    use crate::arch::contract::{
+        ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeDecodeInput,
+        UnifiedArchInput,
+    };
     use crate::timing::routing::RoutingDistribution;
 
     fn repo_root() -> &'static Path {
@@ -2245,6 +2356,157 @@ pub(crate) mod tests {
         assert!(ar["message_size_bytes"].as_u64().unwrap() > 0, "{ar}");
     }
 
+    pub(crate) fn context_parallel(tp: u16) -> MinimaxM4Parallel {
+        MinimaxM4Parallel {
+            draft_tokens: 0,
+            attention: AttentionPlacement::ContextParallel,
+            ..parallel(tp, 8 / tp)
+        }
+    }
+
+    fn cp_batch(chunks: &[(u32, u32)], broadcast: &[u32]) -> UnifiedArchInput {
+        let rows = chunks.iter().map(|c| c.1).sum();
+        UnifiedArchInput {
+            groups: vec![ArchGroupInput {
+                prefill_chunk_pairs: chunks.to_vec(),
+                batch_tokens: rows,
+                prefill_tokens: rows,
+                ..Default::default()
+            }],
+            cp_prefix_broadcast_tokens: broadcast.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn cp_slot_inputs(
+        model: &MinimaxM4TargetModel,
+        batch: &UnifiedArchInput,
+    ) -> Vec<(String, serde_json::Value)> {
+        let mut inputs = Vec::new();
+        model.eval_iter_with_inputs(batch, &mut Vec::new(), &mut Vec::new(), &mut inputs);
+        let slots = model.cost_log_manifest().slots;
+        assert_eq!(inputs.len(), slots.len());
+        slots
+            .into_iter()
+            .zip(&inputs)
+            .map(|(s, i)| (s.name, serde_json::to_value(i).unwrap()))
+            .collect()
+    }
+
+    /// One 8192-row chunk after a 64K prefix at every projection width: the
+    /// prefix is broadcast once at its KV + index bytes, each rank attends its
+    /// own 1024-row segment, and the exchanges carry the slices the width
+    /// leaves off-rank.
+    #[test]
+    fn cp_prefill_splits_a_chunk_over_eight_ranks() {
+        for tp in [1u16, 2, 4, 8] {
+            let model = MinimaxM4TargetModel(build_with(context_parallel(tp)));
+            assert_eq!(model.gpus_per_replica(), 8);
+            assert_eq!(model.num_attn_dp_groups(), 1);
+            assert_eq!(model.num_attn_shards(), 8);
+            assert!(model.broadcasts_prefill_prefix());
+            for first in [true, false] {
+                let broadcast: &[u32] = if first { &[65_536] } else { &[] };
+                let slots = cp_slot_inputs(&model, &cp_batch(&[(65_536, 8192)], broadcast));
+                let values = |suffix: &str, key: &str| -> Vec<u64> {
+                    slots
+                        .iter()
+                        .filter(|(name, _)| name.ends_with(suffix))
+                        .map(|(_, v)| v[key].as_u64().unwrap())
+                        .collect()
+                };
+                // 68 layers x (256 B KV + 72 B index key per 4 tokens).
+                let prefix_bytes = if first { 65_536 * 68 * (256 + 18) } else { 0 };
+                assert_eq!(
+                    values(".prefix_broadcast", "bytes_per_peer"),
+                    [prefix_bytes]
+                );
+                assert_eq!(
+                    values(".new_kv_all_gather", "bytes_per_peer"),
+                    [1024 * 274; 3]
+                );
+                let exchanges = if tp == 1 { 0 } else { 3 * 8 / usize::from(tp) };
+                let heads = 128 / u64::from(tp);
+                assert_eq!(
+                    values(".q_to_rows", "bytes_per_peer"),
+                    vec![1024 * heads * 256; exchanges]
+                );
+                assert_eq!(
+                    values(".o_to_heads", "bytes_per_peer"),
+                    vec![1024 * heads * 192; exchanges]
+                );
+                let attention = "layer_0.attn.attn_prefill";
+                assert_eq!(values(attention, "num_rows"), [1024; 8]);
+                assert_eq!(
+                    values(attention, "context_len"),
+                    (1..=8).map(|i| 65_536 + i * 1024).collect::<Vec<_>>()
+                );
+                let mega = input_of(&slots, "moe_layers.moe.mega_moe").unwrap();
+                assert_eq!(mega["num_tokens"], 1024);
+                assert_eq!(mega["group_tokens"], 8192);
+                // One sampled row, on the last group.
+                let lm_head = values(".lm_head", "m");
+                assert_eq!(lm_head.iter().sum::<u64>(), 1);
+                assert_eq!(lm_head.last(), Some(&1));
+            }
+        }
+    }
+
+    /// Every rank holds a request's whole KV and index cache; a chunk's
+    /// collectives are measured at its balanced group total.
+    #[test]
+    fn cp_prefill_replicates_the_cache_and_measures_full_chunks() {
+        for tp in [1u16, 2, 4, 8] {
+            let model = MinimaxM4TargetModel(build_with(context_parallel(tp)));
+            let layout = model.kv_cache_layout();
+            layout.check_placement(8).unwrap();
+            let per_gpu: Vec<f64> = layout
+                .parts
+                .iter()
+                .map(|p| p.per_gpu_bytes_per_entry())
+                .collect();
+            assert_eq!(per_gpu, [68.0 * 256.0, 68.0 * 72.0]);
+            for slot in model.cost_log_manifest().slots {
+                let c = &slot.kernel_config;
+                if c["max_total_tokens"].is_u64() {
+                    let total = 1024 * u64::from(tp);
+                    assert_eq!(c["max_total_tokens"], total, "{}", slot.name);
+                    assert_eq!(
+                        c["extra_total_tokens"],
+                        serde_json::json!([total]),
+                        "{}",
+                        slot.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cp_prefill_refuses_what_it_does_not_run() {
+        let model = MinimaxM4TargetModel(build_with(context_parallel(8)));
+        // Uneven chunks, one shorter than the ranks: every slot evaluates.
+        let short = [(7, 17), (8, 1), (123, 3)];
+        cp_slot_inputs(&model, &cp_batch(&short, &[8, 123]));
+        let refused = |batch: &UnifiedArchInput| model.check_input(batch).is_err();
+        assert!(refused(&cp_batch(&short, &[99])), "no such prefix");
+        assert!(refused(&cp_batch(&short, &[8, 8])), "one request each");
+        assert!(refused(&cp_batch(&[(0, 8)], &[0])), "nothing resident");
+        assert!(refused(&cp_batch(&[(0, 8193)], &[])), "over budget");
+        assert!(refused(&cp_batch(&[(0, 0)], &[])), "no rows");
+        assert!(refused(&cp_batch(&[(1 << 20, 1)], &[])), "over the context");
+        let mut decode = cp_batch(&short, &[]);
+        decode.groups[0].decode_kv_lens = vec![100];
+        assert!(refused(&decode), "decode rows");
+        let (m, d) = (load_target(), load_draft());
+        let drafting = MinimaxM4Parallel {
+            draft_tokens: 7,
+            ..context_parallel(8)
+        };
+        let bridge = PerfApiBridge::structure_only();
+        assert!(build("x".into(), &m, &d, drafting, &demand(&m), &bridge).is_err());
+    }
+
     pub(crate) fn dcp(tp: u16, dp: u16) -> MinimaxM4Parallel {
         MinimaxM4Parallel {
             attention: AttentionPlacement::DecodeContextParallel {
@@ -2334,7 +2596,7 @@ mod work_map_tests {
     use std::collections::BTreeSet;
 
     /// Communication locations, which no necessary-work map lists.
-    const COMMUNICATION: [&str; 18] = [
+    const COMMUNICATION: [&str; 21] = [
         "_all_reduce",
         "_all_reduce_large",
         ".q_to_owner",
@@ -2342,6 +2604,9 @@ mod work_map_tests {
         ".q_all_gather",
         ".candidate_all_gather",
         ".partial_all_to_all",
+        ".q_to_rows",
+        ".new_kv_all_gather",
+        ".prefix_broadcast",
         ".o_to_heads",
         ".embed_rs",
         ".row_all_gather",
@@ -2430,6 +2695,17 @@ mod work_map_tests {
                 "minimax_m4_owner_attn_ep_moe_dspark"
             )
         );
+        for (tp, file) in [
+            (1, "minimax_m4_cp_prefill_ep_moe_tp1.json"),
+            (2, "minimax_m4_cp_prefill_ep_moe.json"),
+            (8, "minimax_m4_cp_prefill_ep_moe.json"),
+        ] {
+            assert_eq!(
+                compiled(unified(super::tests::context_parallel(tp))),
+                mapped(file, "minimax_m4_cp_prefill_ep_moe"),
+                "tp {tp}"
+            );
+        }
         let m = super::tests::load_target();
         let d = super::tests::load_draft();
         let target = build(

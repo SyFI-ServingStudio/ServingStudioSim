@@ -312,6 +312,7 @@ impl Glm53FlashDflash2Model {
 /// target's verify width of query rows.
 pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
     UnifiedArchInput {
+        cp_prefix_broadcast_tokens: Vec::new(),
         groups: input
             .groups
             .iter()

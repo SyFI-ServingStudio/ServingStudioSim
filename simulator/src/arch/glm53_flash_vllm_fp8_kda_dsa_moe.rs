@@ -2524,6 +2524,7 @@ mod tests {
     #[test]
     fn normalize_splits_the_mixed_capture_shape() {
         let input = UnifiedArchInput {
+            cp_prefix_broadcast_tokens: Vec::new(),
             groups: vec![ArchGroupInput {
                 batch_tokens: 2048,
                 prefill_tokens: 2019,

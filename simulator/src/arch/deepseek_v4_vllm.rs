@@ -1061,6 +1061,7 @@ mod tests {
         ];
         let normalized = normalize_input(
             &UnifiedArchInput {
+                cp_prefix_broadcast_tokens: Vec::new(),
                 groups,
                 tokens_per_source_rank: vec![4, 2, 0, 3],
                 back_pass: None,

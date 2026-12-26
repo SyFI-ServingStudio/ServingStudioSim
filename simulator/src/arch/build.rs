@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
@@ -3353,7 +3353,10 @@ pub fn build_iter_model(
         }
         | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
             draft_tokens: 0, ..
-        }) => Box::new(minimax_m4_target(sel, gpu, name, bridge)?),
+        }
+        | IterArchSel::MinimaxM4CpPrefillEpMoe { .. }) => {
+            Box::new(minimax_m4_target(sel, gpu, name, bridge)?)
+        }
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
         | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
         | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
@@ -5632,12 +5635,16 @@ pub fn ergo_vllm_mxfp4_pp(
         .context("building Ergo MXFP4 PP (often a missing profile.db row)")
 }
 
+/// GPUs of a MiniMax-M4 context-parallel prefill group: one NVLink board.
+const MINIMAX_M4_CP_RANKS: u16 = 8;
+
 /// MiniMax-M4 verifying its DSpark block proposer
 /// (`arch::minimax_m4_ep_moe_dspark`): `minimax_m4_tp_attn_ep_moe_dspark`
 /// (TP attention over `dp_size` groups, EP = TP x DP),
 /// `minimax_m4_dp_attn_ep_moe_dspark` (DP attention, EP = DP),
 /// `minimax_m4_owner_attn_ep_moe_dspark` (request-owned attention, projection
-/// groups of `tp_size`, EP = TP x DP), or the target
+/// groups of `tp_size`, EP = TP x DP), `minimax_m4_cp_prefill_ep_moe`
+/// (context-parallel prefill over [`MINIMAX_M4_CP_RANKS`] ranks), or the target
 /// graph a `minimax_m4_pp` stage runs (DP attention, no draft).
 pub fn minimax_m4_ep_moe_dspark(
     sel: &IterArchSel,
@@ -5804,6 +5811,35 @@ pub fn minimax_m4_ep_moe_dspark(
             };
             (model, &None, routing, routing_seed, expert_popularity_file)
         }
+        IterArchSel::MinimaxM4CpPrefillEpMoe {
+            model,
+            tp_size,
+            attention_prologue,
+            max_model_len,
+            max_batch_tokens,
+            routing,
+            routing_seed,
+            expert_popularity_file,
+            num_redundant_experts,
+            force_load_balance,
+        } => {
+            ensure!(
+                *tp_size > 0 && MINIMAX_M4_CP_RANKS % *tp_size == 0,
+                "tp_size {tp_size} must be 1, 2, 4 or 8: projection groups of the \
+                 {MINIMAX_M4_CP_RANKS} context-parallel ranks"
+            );
+            parallel = m4::MinimaxM4Parallel {
+                tp_size: *tp_size,
+                dp_size: MINIMAX_M4_CP_RANKS / *tp_size,
+                max_model_len: *max_model_len,
+                max_batch_tokens: *max_batch_tokens,
+                attention_prologue: m4::AttentionPrologue::parse(attention_prologue)?,
+                attention: m4::AttentionPlacement::ContextParallel,
+                expert_placement: m4::expert_placement(*num_redundant_experts, *force_load_balance),
+                ..parallel
+            };
+            (model, &None, routing, routing_seed, expert_popularity_file)
+        }
         other => bail!("{other:?} is not a MiniMax-M4 arch"),
     };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
@@ -5851,8 +5887,8 @@ pub fn minimax_m4_pp(
     )
 }
 
-/// The TP/DP/owner arch at `draft_tokens: 0`: the target alone, one decode row per
-/// request (the chunked-prefill worker's model).
+/// The TP/DP/owner arch at `draft_tokens: 0`, or the CP prefill arch: the target
+/// alone, one decode row per request (the chunked-prefill worker's model).
 pub fn minimax_m4_target(
     sel: &IterArchSel,
     gpu: &str,
@@ -5871,9 +5907,10 @@ pub fn minimax_m4_target(
             } | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
                 draft_tokens: 0,
                 ..
-            }
+            } | IterArchSel::MinimaxM4CpPrefillEpMoe { .. }
         ),
-        "the MiniMax-M4 target alone is the TP/DP/owner arch at draft_tokens 0"
+        "the MiniMax-M4 target alone is the CP prefill arch, or the TP/DP/owner arch at \
+         draft_tokens 0"
     );
     Ok(crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4TargetModel(
         minimax_m4_ep_moe_dspark(sel, gpu, name, bridge)?,
