@@ -1,6 +1,12 @@
 //! Varlen sparse-MLA prefill over one complete request batch.
 //!
-//! Production issues one FlashInfer decode launch for the whole ragged batch.
+//! `flashinfer_trtllm_fp8` issues one FlashInfer decode launch for the whole
+//! ragged batch. `vllm_flashmla_upconvert_bf16` is vLLM's FLASHMLA_SPARSE
+//! prefill path over the same FP8 cache: gather + upconvert every request's
+//! whole context to a BF16 workspace, FlashMLA's BF16 sparse prefill, then the
+//! output copy, timed as one boundary. FlashMLA needs 64 or 128 heads and
+//! `selected_k` a multiple of its top-k tile; the profiler rejects other
+//! shapes (`ProfilerNotImplemented`), which fails the build.
 //! Keep every request's `(query_rows, context_len)` pair in `Input` and in the
 //! profiler payload: merging requests changes the per-row causal valid counts.
 //! The cache projects that topology to total query rows, request count, and the
@@ -25,6 +31,12 @@ const MAX_REQUESTS: usize = 64;
 /// row on the grid's z dimension, which CUDA caps at 65535. More rows fail the
 /// launch.
 pub const MAX_LAUNCH_QUERY_ROWS: u32 = 65_535;
+
+/// vLLM FLASHMLA_SPARSE prefill backend (gather + upconvert + FlashMLA).
+pub const FLASHMLA_UPCONVERT_BACKEND: &str = "vllm_flashmla_upconvert_bf16";
+
+/// Bytes of one fp8_ds_mla cache row: 512 e4m3, 4 fp32 scales, 64 bf16 RoPE.
+const FP8_DS_MLA_ROW_BYTES: f64 = 656.0;
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DsaSparseMlaPrefillKernelConfig {
@@ -109,11 +121,18 @@ fn canonical_pairs(num_queries: u32, num_requests: u32, context: u32) -> Option<
 
 /// The profiler's logical bytes for this launch: q, the per-row top-k
 /// indices, the cache rows each query row reads, the output, and the max/lse
-/// rows. Every term but the cache read scales with query rows.
+/// rows. Every term but the cache read scales with query rows. The FlashMLA
+/// backend counts as its runner does: BF16 q and workspace reads, a 4-byte
+/// `topk_length` per row, the gather of every context token (fp8_ds_mla read
+/// plus BF16 write), and the output copy.
 fn logical_bytes(
     config: &DsaSparseMlaPrefillKernelConfig,
     input: &DsaSparseMlaPrefillKernelInput,
+    backend: &str,
 ) -> f64 {
+    if backend == FLASHMLA_UPCONVERT_BACKEND {
+        return flashmla_logical_bytes(config, input);
+    }
     let heads = f64::from(config.num_heads.get());
     let score_dim = f64::from(config.latent_dim.get() + config.rope_dim.get());
     let value_dim = f64::from(config.value_dim.get());
@@ -127,6 +146,30 @@ fn logical_bytes(
         + f64::from(config.output_dtype.size_bytes()) * heads * value_dim
         + 8.0 * heads;
     queries * per_query + f64::from(config.cache_dtype.size_bytes()) * cache_rows * score_dim
+}
+
+fn flashmla_logical_bytes(
+    config: &DsaSparseMlaPrefillKernelConfig,
+    input: &DsaSparseMlaPrefillKernelInput,
+) -> f64 {
+    let heads = f64::from(config.num_heads.get());
+    let score_dim = f64::from(config.latent_dim.get() + config.rope_dim.get());
+    let value_dim = f64::from(config.value_dim.get());
+    let (mut queries, mut cache_rows, mut context_rows) = (0.0, 0.0, 0.0);
+    for &(request_queries, context) in &input.query_context_pairs {
+        queries += f64::from(request_queries);
+        cache_rows += causal_rows::capped(request_queries, context, config.selected_k);
+        context_rows += f64::from(context);
+    }
+    let per_query = 2.0 * heads * score_dim
+        + 4.0 * f64::from(config.selected_k)
+        + 4.0
+        + 2.0 * heads * value_dim
+        + 8.0 * heads
+        + 4.0 * heads * value_dim;
+    queries * per_query
+        + 2.0 * cache_rows * score_dim
+        + context_rows * (FP8_DS_MLA_ROW_BYTES + 2.0 * score_dim)
 }
 
 pub struct DsaSparseMlaPrefillSpec;
@@ -169,9 +212,9 @@ impl KernelSpec for DsaSparseMlaPrefillSpec {
     fn off_grid(
         config: &Self::Config,
         input: &Self::Input,
-        _backend: &'static str,
+        backend: &'static str,
     ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
+        OffGrid::Bandwidth(logical_bytes(config, input, backend))
     }
 
     fn enumerate(
@@ -307,8 +350,31 @@ mod tests {
             query_context_pairs: vec![(2, 3)],
         };
         assert_eq!(
-            logical_bytes(&config(), &input),
+            logical_bytes(&config(), &input, "flashinfer_trtllm_fp8"),
             18432.0 + 16384.0 + 2880.0 + 32768.0 + 256.0
+        );
+    }
+
+    #[test]
+    fn flashmla_logical_bytes_match_the_profiler() {
+        // profiling/runners/attention/dsa_sparse_mla_prefill_flashmla.py
+        // `_logical_bytes`, 16 heads, one (2, 3) request: BF16 q, indices,
+        // topk_length, BF16 workspace reads of the 2+3 valid rows, output,
+        // max/lse, the output copy, and the gather of 3 context tokens.
+        let input = DsaSparseMlaPrefillKernelInput {
+            query_context_pairs: vec![(2, 3)],
+        };
+        let expected = 2.0 * 2.0 * 16.0 * 576.0
+            + 4.0 * 2.0 * 2048.0
+            + 4.0 * 2.0
+            + 2.0 * 5.0 * 576.0
+            + 2.0 * 2.0 * 16.0 * 512.0
+            + 8.0 * 2.0 * 16.0
+            + 4.0 * 2.0 * 16.0 * 512.0
+            + 3.0 * (656.0 + 2.0 * 576.0);
+        assert_eq!(
+            logical_bytes(&config(), &input, FLASHMLA_UPCONVERT_BACKEND),
+            expected
         );
     }
 
