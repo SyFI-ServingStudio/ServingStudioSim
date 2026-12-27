@@ -25,6 +25,7 @@ use super::glm52_dsa_attn_common::{
     normalize_glm52_dsa_attn_input as normalize_input, resolve_glm52_dsa_attn_tp_partition,
     Glm52DsaAttnLocalDecodeInput, Glm52DsaAttnLocalInput,
 };
+use crate::op::attention::vllm_prefill_chunks::{VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
 use crate::op::attention::{
     DsaIndexerConfig, DsaIndexerInput, DsaIndexerLaunchGraph, DsaIndexerOp,
     DsaSparseMlaAttentionConfig, DsaSparseMlaAttentionInput, DsaSparseMlaAttentionOp,
@@ -305,6 +306,11 @@ impl VllmGlm52DsaAttnLocalWorklet {
             decode_page_mapping: cfg.index_decode_page_mapping.clone(),
             clean_logits: cfg.index_clean_logits,
             launch_graph: DsaIndexerLaunchGraph::Separate,
+            prefill_budget: Some(VllmPrefillBudget::new(
+                1,
+                u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20,
+                cfg.max_model_len.get(),
+            )),
         });
 
         // One activation quantisation per dense FP8 GEMM, keyed by that GEMM's
@@ -1091,6 +1097,21 @@ mod tests {
                 .iter()
                 .any(|child| child.contains(forbidden)));
         }
+    }
+
+    /// Catches the full-context prefill chunk reaching the indexer as one
+    /// 32,768 x 265,079 launch, which vLLM never runs and no profile covers.
+    #[test]
+    fn a_long_prefill_chunk_reaches_the_indexer_in_vllm_slices() {
+        let r = VllmGlm52DsaAttnLocalWorklet::resolve_config(&cfg(true, 1));
+        let bridge = PerfApiBridge::new_uninit_for_test();
+        bridge.enable_enumerate();
+        let op = DsaIndexerOp::build("indexer".into(), r.indexer.unwrap(), &bridge).unwrap();
+        let chunks = op.prefill_chunks(&[(32_768, 265_079)]);
+        assert_eq!(chunks.len(), 65);
+        assert!(chunks.iter().all(|c| c.rows <= 506 && c.keys <= 265_079));
+        assert_eq!(chunks.iter().map(|c| c.rows).sum::<u32>(), 32_768);
+        assert_eq!(chunks.iter().map(|c| c.gathered_keys).sum::<u32>(), 265_079);
     }
 
     #[test]
