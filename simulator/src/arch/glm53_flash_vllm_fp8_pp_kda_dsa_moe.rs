@@ -1190,7 +1190,7 @@ mod tests {
             include_str!(
                 "../../../model/work/location_maps/glm53_flash_vllm_fp8_pp_kda_dsa_moe_pp.json"
             ),
-            113,
+            134,
         );
     }
 
@@ -1202,7 +1202,7 @@ mod tests {
             include_str!(
                 "../../../model/work/location_maps/glm53_flash_vllm_nvfp4_pp_kda_dsa_moe_pp.json"
             ),
-            109,
+            128,
         );
     }
 }

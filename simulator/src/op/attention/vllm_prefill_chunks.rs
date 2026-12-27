@@ -52,10 +52,12 @@ impl VllmPrefillBudget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefillChunk {
     pub rows: u32,
-    /// The single-causal-tail key count whose `rows x keys` triangle holds as
-    /// many (row, key) pairs as the chunk, where the row at position `pos`
-    /// spans `(pos + 1) / index_kpool` keys. Never below `rows` (the kernel
-    /// contract `rows <= keys`).
+    /// The key count of the causal tail (`index_kpool` rows per key) that holds
+    /// as many (row, key) pairs as the chunk, where the row at position `pos`
+    /// spans `(pos + 1) / index_kpool` keys. For one request ending on a key
+    /// boundary this is its key count. Never below `rows / index_kpool`, the
+    /// kernel's span contract; a pack of several fresh requests can hit that
+    /// floor.
     pub keys: u32,
     /// Keys gathered ahead of this launch: the whole pack's before its first
     /// slice, 0 before the later ones (vLLM `skip_kv_gather`).
@@ -133,14 +135,17 @@ fn chunk(
         }
         first_row += u64::from(append);
     }
-    // rows * keys - rows * (rows - 1) / 2 == row_keys, solved for keys.
-    let keys = (2 * row_keys + slice * (slice - 1)).div_ceil(2 * slice);
+    // The row `i` from the end sees ceil(i / kpool) fewer keys, so
+    // rows * keys - sum of ceil(i / kpool) == row_keys, solved for keys.
+    let missing = key_prefix_sum(slice as u32 + kpool - 2, kpool);
+    let keys = (row_keys + missing).div_ceil(slice);
+    let floor = (slice / u64::from(kpool)).max(1);
     let narrow = |value: u64, what: &str| {
         u32::try_from(value).map_err(|_| format!("prefill indexer {what} overflow u32"))
     };
     Ok(PrefillChunk {
         rows: narrow(slice, "rows")?,
-        keys: narrow(keys.max(slice), "keys")?,
+        keys: narrow(keys.max(floor), "keys")?,
         gathered_keys: narrow(gathered, "gathered keys")?,
         single_request: pack.len() == 1,
     })

@@ -11,164 +11,50 @@
 //! The structure is assembled as a recursive [`CostNode`] tree, then lowered by
 //! [`CostTree::flatten`] to the doc's flat [`FlatCostNode`] array with contiguous
 //! child ranges. [`CostTree::aggregate`] consumes that flat form in one reverse
-//! pass with no allocation when the caller reuses `scratch`.
+//! pass with no allocation when the caller reuses `scratch`. The node types, the
+//! timing rules and the manifest format live in the `cost-tree` crate, which the
+//! analyzer shares.
 //!
 //! Names live only here (compile time / the slot list), never on the hot path or
 //! in log rows (INV-5). `Max`/`Parallel`/`Scale` are defined for the full algebra
 //! even though the dense vertical only emits `Leaf`/`Sum`/`Scale`.
 
-use std::collections::VecDeque;
 use std::fmt::Write;
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize};
+pub use cost_tree::{
+    ContentionRule, CostManifest, CostManifestDoc, CostManifestSection, CostNode, FlatCostNode,
+    LeafDesc,
+};
+use cost_tree::{NodeValue, RankFold, Slowest};
 
 use crate::timing::slot_input::SlotInput;
 use crate::timing::LeafMetrics;
 
-/// A node of the recursive cost structure (the build-time form). Composites are
-/// anonymous — the dotted leaf names in [`CostTree::slots`] carry identity.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CostNode {
-    /// A materialized leaf = one L1 primitive; the `usize` indexes
-    /// [`CostTree::slots`] and the per-iter [`LeafMetrics`] buffer.
-    Leaf(usize),
-    /// `Σ children` (serial composition; time/flops/bytes all sum).
-    Sum(Vec<CostNode>),
-    /// Rank fan-out: each child is the same section on a different rank (DP/EP/TP
-    /// shard); wallclock `= max(children)/overlap`, the slowest rank. A gap between
-    /// the ranks is load imbalance.
-    Max {
-        overlap: f32,
-        children: Vec<CostNode>,
-    },
-    /// Concurrent streams on one device: the children run at the same time on the
-    /// same GPU (e.g. an auxiliary-stream shared expert beside the routed experts).
-    /// Aggregates exactly like [`Self::Max`] — wallclock `= max(children)/overlap`,
-    /// work summed — but a gap between the children is overlap, not imbalance.
-    Parallel {
-        overlap: f32,
-        children: Vec<CostNode>,
-    },
-    /// Fold: `n ×` an identical child subtree — the homogeneous-layer repeat,
-    /// evaluated once and scaled, never materialized `n` times (INV-3).
-    Scale { n: u32, child: Box<CostNode> },
-    /// Render-only wrapper: a composite identity line (worklet type + partition
-    /// annotation, the model header, …) attached to its child for [`CostTree::describe`].
-    /// Cost-transparent — [`CostTree::flatten`] unwraps it (the label never reaches
-    /// the flat array or the hot-path aggregate, honoring INV-5).
-    Labeled { label: String, child: Box<CostNode> },
-}
+impl NodeValue for LeafMetrics {
+    type Slowest = Slowest<f32>;
+    const ZERO: LeafMetrics = LeafMetrics::ZERO;
+    const NONE_RUNNING: Slowest<f32> = Slowest::NONE;
 
-/// Flat, topologically-laid-out form (the lowered product of [`CostTree::flatten`]).
-/// Each composite references its *direct* children by a contiguous range into the
-/// same `Vec<FlatCostNode>`; a parent's index always precedes its children's, so
-/// aggregate is a single bottom-up (reverse) pass with no recursion or
-/// allocation. Mirrors the flatten pass in `COST_TREE.md`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum FlatCostNode {
-    Leaf(usize),
-    Sum {
-        children: Range<usize>,
-    },
-    Max {
-        overlap: f32,
-        children: Range<usize>,
-    },
-    Parallel {
-        overlap: f32,
-        children: Range<usize>,
-    },
-    Scale {
-        n: u32,
-        children: Range<usize>,
-    },
-}
-
-/// Per-slot manifest entry: the dotted leaf name plus its kernel identity.
-/// `kernel_config` is authoritative machine-readable input; display summaries
-/// are derived at presentation boundaries rather than duplicated here.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LeafDesc {
-    pub name: String,
-    pub kind: String,
-    pub kernel_config: serde_json::Value,
-}
-
-/// Serializable description of a compiled [`CostTree`] — the per-worker
-/// `cost_manifest/worker_<pool_tag>_<worker_id>.json` sidecar. Pairs the ordered
-/// leaf [`slots`](Self::slots) (the position→name/kind/config map for the
-/// parquet `slot_*` list columns) with the flattened aggregation
-/// [`nodes`](Self::nodes), so a consumer reading a row from `cost_log/` can
-/// re-run [`CostTree::aggregate`] over that row's `slot_time_ms` to reproduce
-/// `total_time_ms`: the `Scale{n}` fold, `Sum`, `Max{overlap}`, and
-/// `Parallel{overlap}` operators are all present (slot names alone can't reconstruct the total).
-///
-/// [`node_labels`](Self::node_labels) recovers the composite identity that
-/// [`CostTree::flatten`] drops: it is index-aligned to [`nodes`](Self::nodes) —
-/// `node_labels[i]` is the [`CostNode::Labeled`] line (worklet kind + partition
-/// annotation) that wrapped the node now at flat index `i`, or `None`. This is
-/// what lets a downstream analyzer group slots into semantic subtrees (e.g.
-/// "the attention composite") *structurally*, without parsing dotted slot names.
-/// The label rides only this sidecar — never `FlatCostNode` or the hot-path
-/// aggregate (INV-5: names stay off the hot path).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CostManifest {
-    pub slots: Vec<LeafDesc>,
-    pub nodes: Vec<FlatCostNode>,
-    pub node_labels: Vec<Option<String>>,
-}
-
-/// The `cost_manifest/worker_<pool>_<id>.json` sidecar: one or more named
-/// building-block **sections**, each a [`CostManifest`]. The iter-wise path writes
-/// a single `iter` section (the whole fused iteration); the AFD layer-wise path
-/// writes one section per cost group (`attn` on the attn side; `prologue` /
-/// `pre_attn` / `post_attn` / `epilogue` on the ffn side), because those are
-/// distinct compiled CostTrees with different slot sets. A `cost_log` row's
-/// `section` field selects which section's `slots`/`nodes` interpret that row's
-/// `slot_*` lists — so different-shaped sections coexist in one per-worker stream
-/// (the `slot_time_ms` list is already variable-length per row).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CostManifestDoc {
-    pub sections: Vec<CostManifestSection>,
-}
-
-/// One named section of a [`CostManifestDoc`]. `manifest` is `#[serde(flatten)]`,
-/// so a section serializes as `{"section": "attn", "slots": [...], "nodes": [...],
-/// "node_labels": [...]}` — the [`CostManifest`] fields sit alongside `section`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CostManifestSection {
-    pub section: String,
-    #[serde(flatten)]
-    pub manifest: CostManifest,
-}
-
-impl CostManifestDoc {
-    /// A single-section doc — the iter-wise form (`section = "iter"`), and the
-    /// back-compat wrapper for any model exposing one CostTree.
-    pub fn single(section: impl Into<String>, manifest: CostManifest) -> Self {
-        Self {
-            sections: vec![CostManifestSection {
-                section: section.into(),
-                manifest,
-            }],
-        }
+    #[inline]
+    fn add(&mut self, child: LeafMetrics) {
+        LeafMetrics::add(self, child);
     }
-
-    /// An empty doc — a model with no compiled CostTree (cost_log disabled).
-    pub fn empty() -> Self {
-        Self {
-            sections: Vec::new(),
-        }
+    #[inline]
+    fn repeat(&mut self, n: u32) {
+        self.scale(n as f32);
     }
-
-    /// Append a named section (the AFD ffn side builds up `prologue` / `pre_attn`
-    /// / `post_attn` / `epilogue`).
-    pub fn push(&mut self, section: impl Into<String>, manifest: CostManifest) {
-        self.sections.push(CostManifestSection {
-            section: section.into(),
-            manifest,
-        });
+    #[inline]
+    fn observe(slowest: &mut Slowest<f32>, child: &LeafMetrics) {
+        slowest.observe(child.m.time_ms);
+    }
+    #[inline]
+    fn set_wallclock(&mut self, slowest: Slowest<f32>, node: &FlatCostNode, rule: ContentionRule) {
+        self.m.time_ms = slowest.wallclock(node, rule);
+    }
+    #[inline]
+    fn divide_time(&mut self, divisor: f64) {
+        self.m.time_ms = (f64::from(self.m.time_ms) / divisor) as f32;
     }
 }
 
@@ -211,6 +97,11 @@ impl CostTreeBuilder {
             kernel_config,
         });
         CostNode::Leaf(slot)
+    }
+
+    /// Slots minted so far.
+    pub fn n_slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Close the build: pair the assembled `root` with the slots minted along the way.
@@ -311,104 +202,16 @@ impl CostTree {
     }
 
     /// Serializable manifest for the `cost_log` sidecar: the ordered slots plus
-    /// the flattened aggregation nodes. Lets a consumer reproduce `total_time_ms`
-    /// from a row's per-slot `slot_time_ms` by re-running [`Self::aggregate`].
+    /// the flattened aggregation nodes and the contention rule in force. Lets a
+    /// consumer reproduce `total_time_ms` from a row's per-slot `slot_time_ms`.
     pub fn manifest(&self) -> CostManifest {
-        let (nodes, node_labels) = self.flatten_labeled();
-        CostManifest {
-            slots: self.slots.clone(),
-            nodes,
-            node_labels,
-        }
+        CostManifest::of_tree(self.slots.clone(), &self.root)
     }
 
-    /// Lower the recursive tree to the flat [`FlatCostNode`] array (doc §4). BFS
-    /// layout: each composite reserves a contiguous block for its direct children,
-    /// so `children` is a valid `Range` and every parent index precedes its
-    /// children's — making the aggregate a reverse linear pass. Labels are dropped
-    /// (this is the form the hot-path aggregate consumes — no `String`, INV-5).
+    /// Lower the recursive tree to the flat [`FlatCostNode`] array the hot-path
+    /// aggregate consumes ([`CostNode::flatten`] without the labels, INV-5).
     pub fn flatten(&self) -> Vec<FlatCostNode> {
-        self.flatten_labeled().0
-    }
-
-    /// [`Self::flatten`] plus the composite labels it drops, recovered for the
-    /// off-hot-path manifest. One BFS produces both so the label vec can never
-    /// drift out of index-alignment with the flat `nodes`: `labels[i]` is the
-    /// [`CostNode::Labeled`] line wrapping the node now at flat index `i`, else
-    /// `None`. Only [`Self::manifest`] calls this; the runtime aggregate takes the
-    /// labelless `nodes` from [`Self::flatten`].
-    fn flatten_labeled(&self) -> (Vec<FlatCostNode>, Vec<Option<String>>) {
-        let mut out: Vec<Option<FlatCostNode>> = vec![None]; // root at index 0
-        let mut labels: Vec<Option<String>> = vec![None];
-        let mut queue: VecDeque<(&CostNode, usize)> = VecDeque::from([(&self.root, 0usize)]);
-        while let Some((node, idx)) = queue.pop_front() {
-            let op = match node {
-                CostNode::Leaf(slot) => FlatCostNode::Leaf(*slot),
-                CostNode::Sum(children) => {
-                    let range = Self::reserve(&mut out, &mut labels, &mut queue, children);
-                    FlatCostNode::Sum { children: range }
-                }
-                CostNode::Max { overlap, children } => {
-                    let range = Self::reserve(&mut out, &mut labels, &mut queue, children);
-                    FlatCostNode::Max {
-                        overlap: *overlap,
-                        children: range,
-                    }
-                }
-                CostNode::Parallel { overlap, children } => {
-                    let range = Self::reserve(&mut out, &mut labels, &mut queue, children);
-                    FlatCostNode::Parallel {
-                        overlap: *overlap,
-                        children: range,
-                    }
-                }
-                CostNode::Scale { n, child } => {
-                    let range = Self::reserve(
-                        &mut out,
-                        &mut labels,
-                        &mut queue,
-                        std::slice::from_ref(child),
-                    );
-                    FlatCostNode::Scale {
-                        n: *n,
-                        children: range,
-                    }
-                }
-                // Render-only for the flat tree: splice the child into this slot.
-                // Keep the label on this index for the manifest; outermost wins if
-                // labels ever nest (set only when the index is still empty).
-                CostNode::Labeled { label, child } => {
-                    if labels[idx].is_none() {
-                        labels[idx] = Some(label.clone());
-                    }
-                    queue.push_back((child, idx));
-                    continue;
-                }
-            };
-            out[idx] = Some(op);
-        }
-        let nodes = out
-            .into_iter()
-            .map(|o| o.expect("every reserved flat node is filled"))
-            .collect();
-        (nodes, labels)
-    }
-
-    /// Reserve a contiguous block for `children` (growing `labels` in lockstep so
-    /// it stays index-aligned to `out`) and enqueue each child to be filled.
-    fn reserve<'a>(
-        out: &mut Vec<Option<FlatCostNode>>,
-        labels: &mut Vec<Option<String>>,
-        queue: &mut VecDeque<(&'a CostNode, usize)>,
-        children: &'a [CostNode],
-    ) -> Range<usize> {
-        let start = out.len();
-        out.extend(children.iter().map(|_| None));
-        labels.resize(out.len(), None);
-        for (i, child) in children.iter().enumerate() {
-            queue.push_back((child, start + i));
-        }
-        start..start + children.len()
+        self.root.flatten().0
     }
 
     /// Aggregate a per-iter leaf buffer up the flattened tree to one
@@ -417,66 +220,32 @@ impl CostTree {
     /// Composites combine:
     ///   - `Sum`  — field-wise sum of children (coverage flags unioned);
     ///   - `Scale{n}` — child subtree × `n` (the homogeneous-layer fold);
-    ///   - `Max{overlap}` / `Parallel{overlap}` — `time = max(child.time)/overlap`,
-    ///     other fields summed (flops/bytes/energy always add — work doesn't
-    ///     overlap away, INV-4).
+    ///   - `Max{overlap}` — `time = max(child.time)/overlap`, other fields summed
+    ///     (flops/bytes/energy always add — work doesn't overlap away, INV-4);
+    ///   - `Parallel{overlap}` — as `Max`, but `overlap` divides only when at least
+    ///     two children take time.
     ///
     /// Coverage flags always OR up the tree, so a warning anywhere surfaces at
     /// the root.
     ///
-    /// Single reverse pass: BFS layout puts every parent before its children, so
-    /// iterating high→low index has each child's subtree result ready when its
-    /// parent is reached. `scratch[i]` holds node `i`'s rolled-up metrics; the
-    /// root (index 0) is the answer.
-    ///
-    /// `buf` holds the per-leaf metrics (`buf[slot]`); `scratch` is a caller-owned
-    /// node-metrics buffer reused across calls. This runs once per worker iteration
-    /// (millions of times), so the caller threads in a persistent `scratch` rather
-    /// than allocating a fresh `Vec` each call: we `clear` + `resize(flat.len())`
-    /// in place, keeping the capacity. Steady-state aggregation is allocation-free.
+    /// The rule itself lives in the `cost-tree` crate, shared with the analyzer;
+    /// this fixes the simulator's choices. `buf` holds the per-leaf metrics
+    /// (`buf[slot]`); `scratch` is a caller-owned node-metrics buffer reused across
+    /// calls (contents not meaningful on return). This runs once per worker
+    /// iteration (millions of times); steady-state aggregation is allocation-free.
     pub fn aggregate(
         flat: &[FlatCostNode],
         buf: &[LeafMetrics],
         scratch: &mut Vec<LeafMetrics>,
     ) -> LeafMetrics {
-        if flat.is_empty() {
-            return LeafMetrics::ZERO;
-        }
-        scratch.clear();
-        scratch.resize(flat.len(), LeafMetrics::ZERO);
-        for i in (0..flat.len()).rev() {
-            scratch[i] = match &flat[i] {
-                FlatCostNode::Leaf(slot) => buf[*slot],
-                FlatCostNode::Sum { children } => {
-                    let mut acc = LeafMetrics::ZERO;
-                    for c in children.clone() {
-                        acc.add(scratch[c]);
-                    }
-                    acc
-                }
-                FlatCostNode::Scale { n, children } => {
-                    let mut acc = LeafMetrics::ZERO;
-                    for c in children.clone() {
-                        acc.add(scratch[c]);
-                    }
-                    acc.scale(*n as f32);
-                    acc
-                }
-                FlatCostNode::Max { overlap, children }
-                | FlatCostNode::Parallel { overlap, children } => {
-                    let mut acc = LeafMetrics::ZERO;
-                    let mut max_time = 0.0f32;
-                    for c in children.clone() {
-                        let cm = scratch[c];
-                        max_time = max_time.max(cm.m.time_ms);
-                        acc.add(cm);
-                    }
-                    acc.m.time_ms = max_time / overlap;
-                    acc
-                }
-            };
-        }
-        scratch[0]
+        cost_tree::aggregate(
+            flat,
+            0,
+            ContentionRule::CURRENT,
+            RankFold::Slowest,
+            |slot| buf[slot],
+            scratch,
+        )
     }
 
     /// Indented render of the compiled structure for inspection ("print after
@@ -788,10 +557,10 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
     }
 
     #[test]
-    fn parallel_aggregates_like_max_and_keeps_its_own_manifest_tag() {
-        // Parallel{overlap=0.9}( leaf x, leaf y ): same time/work as Max; the flat
-        // node and its JSON tag stay `Parallel` so a consumer can tell streams
-        // from ranks.
+    fn parallel_contends_only_when_two_streams_are_busy() {
+        // Parallel{overlap=0.9}( leaf x, leaf y ): same time/work as Max while both
+        // run, plain max when one is empty. The flat node and its JSON tag stay
+        // `Parallel` so a consumer can tell streams from ranks.
         let mut b = CostTreeBuilder::new();
         let root = CostNode::Parallel {
             overlap: 0.9,
@@ -815,6 +584,9 @@ w (PreAttnLocalWorklet) [local (1 GPU); qkv n=6144, k=4096]
         assert_eq!(total.time_ms, 6.0 / 0.9);
         assert_eq!(total.flops, 30.0);
         assert_eq!(total.bytes, 300.0);
+        let one_empty = [leaf(0.0, 0.0, 0.0), leaf(6.0, 20.0, 200.0)];
+        let total = CostTree::aggregate(&flat, &one_empty, &mut scratch).m;
+        assert_eq!(total.time_ms, 6.0);
         let json = serde_json::to_value(&tree.manifest().nodes[0]).unwrap();
         assert_eq!(
             json,

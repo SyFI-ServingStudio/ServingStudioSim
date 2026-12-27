@@ -586,6 +586,8 @@ impl DeepseekV4AttentionLocalWorklet {
         }
         let stage_a =
             compose_parallel(projection_branches, self.resolved.raw_cfg.serialize_streams);
+        // Minted here, before stage B's slots, because `eval` writes it here.
+        let fused_q_kv_rmsnorm = self.fused_q_kv_rmsnorm.compile(builder);
 
         let main_q_path = CostNode::Sum(vec![
             self.q_b_input_quant.compile(builder),
@@ -642,7 +644,7 @@ impl DeepseekV4AttentionLocalWorklet {
             child: Box::new(CostNode::Sum(vec![
                 entry,
                 stage_a,
-                self.fused_q_kv_rmsnorm.compile(builder),
+                fused_q_kv_rmsnorm,
                 stage_b,
                 self.sparse_prefill.compile(builder),
                 self.sparse_decode.compile(builder),

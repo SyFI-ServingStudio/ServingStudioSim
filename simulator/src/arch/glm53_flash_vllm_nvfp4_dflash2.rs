@@ -61,7 +61,7 @@ use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::{
     Dflash2DraftStage,
 };
 use crate::arch::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision, ModelRole};
-use crate::arch::weight_layout::{ModelWeights, WeightLayout};
+use crate::arch::weight_layout::WeightLayout;
 use crate::op::Op;
 use crate::timing::kernels::{
     KdaRecoverSSMCommitKernel, KdaRecoverSSMCommitKernelConfig, KdaRecoverSSMCommitKernelInput,
@@ -198,14 +198,14 @@ pub struct Glm53FlashDflash2Model {
     draft_tokens: u32,
     /// The target's layout plus the draft's window as one per-request part.
     kv_cache_layout: KvCacheLayout,
-    /// The draft's weights, one copy per attention DP rank.
-    pub draft_weights: Option<ModelWeights>,
+    /// The target's weights plus the draft's, one copy per attention DP rank.
+    pub weights: Option<WeightLayout>,
     cost_flat: Vec<FlatCostNode>,
     n_slots: usize,
 }
 
 impl Glm53FlashDflash2Model {
-    fn cost_tree(&self) -> CostTree {
+    pub(crate) fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
         let target = self.target.compile_root(&mut builder);
         // Slots are filled in compile order: target, commit, then the drafts,
@@ -335,11 +335,7 @@ pub(crate) fn verify_batch(input: &SpeculativeArchInput) -> UnifiedArchInput {
 
 impl SpeculativeUnifiedModel for Glm53FlashDflash2Model {
     fn weight_layout(&self) -> Option<WeightLayout> {
-        let target = self.target.weights.clone()?;
-        Some(match &self.draft_weights {
-            Some(draft) => target.with_draft(draft.clone()),
-            None => target,
-        })
+        self.weights.clone()
     }
 
     fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
@@ -516,7 +512,7 @@ pub fn build(
         .held_by(ModelRole::Draft),
     );
     let mut model = Glm53FlashDflash2Model {
-        draft_weights: None,
+        weights: None,
         target,
         commit,
         drafts,

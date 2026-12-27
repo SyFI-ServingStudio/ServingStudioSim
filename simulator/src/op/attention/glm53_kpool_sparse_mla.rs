@@ -1,13 +1,11 @@
 //! GLM-5.3-Flash sparse MLA attention behind the pooled (kpool) indexer.
 //!
-//! One logical attention call is three launches in the vLLM fork: the MLA
-//! latent cache append, the request-local to global index remap, and ONE
-//! FlashInfer TRTLLM-gen token-sparse kernel over every query row of the
+//! One logical attention call is two launches in the vLLM fork: the
+//! request-local to global index remap, and ONE FlashInfer TRTLLM-gen token-sparse kernel over every query row of the
 //! iteration (the fork has no dense-MHA prefill backend for this model). That
 //! kernel takes at most `max_queries_per_launch` rows (32,768 on B200), so a
 //! larger call splits into several launches, filled in row order. The
-//! compound op keeps four fixed leaves -- `mla_cache_append`, `index_remap`,
-//! `prefill`, `decode` -- and fills exactly one of the two attention leaves:
+//! compound op keeps three fixed leaves -- `index_remap`, `prefill`, `decode` -- and fills exactly one of the two attention leaves:
 //!
 //! * a decode-only iteration prices its rows on `decode`;
 //! * an iteration with any prefill sends ALL rows, the co-scheduled decode rows
@@ -31,6 +29,9 @@
 //!   total are exact; only how the slots spread over rows is approximated.
 //!   A new L1 encoding with explicit per-row counts would remove that; this op
 //!   does not add one.
+//!
+//! The latent cache append is the caller's: the fork launches it before the
+//! query absorb and the FP8 query quant, not next to the attention.
 
 use std::sync::Arc;
 
@@ -38,8 +39,7 @@ use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     DsaSparseIndexRemapKernel, DsaSparseIndexRemapKernelConfig, DsaSparseIndexRemapKernelInput,
     DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig,
-    DsaSparseMlaAttentionKernelInput, MlaCacheAppendKernel, MlaCacheAppendKernelConfig,
-    MlaCacheAppendKernelInput, ValidCountsPattern,
+    DsaSparseMlaAttentionKernelInput, ValidCountsPattern,
 };
 use crate::timing::slot_input::{DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
 use crate::timing::{
@@ -47,13 +47,12 @@ use crate::timing::{
 };
 
 const OP_KIND: &str = "glm53_kpool_sparse_mla";
-const SLOT_SUFFIXES: [&str; 4] = ["mla_cache_append", "index_remap", "prefill", "decode"];
+const SLOT_SUFFIXES: [&str; 3] = ["index_remap", "prefill", "decode"];
 
-/// Static identity expanded into the four L1 kernel configurations.
+/// Static identity expanded into the three L1 kernel configurations.
 #[derive(Clone, Debug)]
 pub struct Glm53KpoolSparseMlaConfig {
     pub sparse_attention_backends: Vec<&'static str>,
-    pub mla_cache_append_backends: Vec<&'static str>,
     pub index_remap_backends: Vec<&'static str>,
     pub gpu_name: String,
     /// Query heads on this rank.
@@ -66,8 +65,6 @@ pub struct Glm53KpoolSparseMlaConfig {
     pub index_topk: u32,
     pub index_kpool: u32,
     pub softmax_scale_denominator: u32,
-    /// Dtype of the latent rows handed to the cache append.
-    pub activation_dtype: DType,
     pub q_dtype: DType,
     pub cache_dtype: DType,
     pub output_dtype: DType,
@@ -75,7 +72,6 @@ pub struct Glm53KpoolSparseMlaConfig {
     pub index_distribution: String,
     pub cache_layout: String,
     pub mla_cache_block_size: u32,
-    pub mla_cache_format: String,
     pub page_table_mapping: String,
     pub max_model_len: u32,
 }
@@ -87,9 +83,6 @@ pub struct Glm53KpoolSparseMlaInput {
     pub prefill_query_cache_pairs: Vec<(u32, u32)>,
     /// One KV length per decode request, including the token being decoded.
     pub decode_context_lens: Vec<u32>,
-    /// A fused decode launch outside this op writes the decode rows' cache
-    /// entries: `mla_cache_append` bills only the prefill rows.
-    pub decode_cache_append_elsewhere: bool,
     /// A fused decode launch outside this op builds the decode rows' page
     /// table: `index_remap` bills only the prefill rows.
     pub decode_remap_elsewhere: bool,
@@ -97,7 +90,6 @@ pub struct Glm53KpoolSparseMlaInput {
 
 pub struct Glm53KpoolSparseMlaOp {
     pub name: String,
-    pub mla_cache_append: Arc<MlaCacheAppendKernel>,
     pub index_remap: Arc<DsaSparseIndexRemapKernel>,
     pub prefill: Arc<DsaSparseMlaAttentionKernel>,
     pub decode: Arc<DsaSparseMlaAttentionKernel>,
@@ -108,10 +100,9 @@ pub struct Glm53KpoolSparseMlaOp {
     max_prefill_rows: Option<u32>,
 }
 
-/// The four L1 configurations one op identity expands into.
+/// The three L1 configurations one op identity expands into.
 #[derive(Clone, Debug)]
 pub struct Glm53KpoolSparseMlaResolved {
-    pub mla_cache_append: MlaCacheAppendKernelConfig,
     pub index_remap: DsaSparseIndexRemapKernelConfig,
     pub prefill: DsaSparseMlaAttentionKernelConfig,
     pub decode: DsaSparseMlaAttentionKernelConfig,
@@ -164,16 +155,6 @@ impl Glm53KpoolSparseMlaOp {
             other => other,
         };
         Ok(Glm53KpoolSparseMlaResolved {
-            mla_cache_append: MlaCacheAppendKernelConfig {
-                backends: cfg.mla_cache_append_backends.clone(),
-                gpu_name: cfg.gpu_name.clone(),
-                kv_lora_rank: cfg.latent_dim.clone(),
-                rope_dim: cfg.rope_dim.clone(),
-                block_size: cfg.mla_cache_block_size,
-                input_dtype: cfg.activation_dtype,
-                kv_dtype: cfg.cache_dtype,
-                cache_format: cfg.mla_cache_format.clone(),
-            },
             index_remap: DsaSparseIndexRemapKernelConfig {
                 backends: cfg.index_remap_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
@@ -202,23 +183,18 @@ impl Glm53KpoolSparseMlaOp {
         let max_prefill_rows = resolved.prefill.max_queries_per_launch();
         let slot = |index: usize| format!("{name}.{}", SLOT_SUFFIXES[index]);
         Ok(Self {
-            mla_cache_append: Arc::new(MlaCacheAppendKernel::build(
-                slot(0),
-                resolved.mla_cache_append,
-                bridge,
-            )?),
             index_remap: Arc::new(DsaSparseIndexRemapKernel::build(
-                slot(1),
+                slot(0),
                 resolved.index_remap,
                 bridge,
             )?),
             prefill: Arc::new(DsaSparseMlaAttentionKernel::build(
-                slot(2),
+                slot(1),
                 resolved.prefill,
                 bridge,
             )?),
             decode: Arc::new(DsaSparseMlaAttentionKernel::build(
-                slot(3),
+                slot(2),
                 resolved.decode,
                 bridge,
             )?),
@@ -230,26 +206,21 @@ impl Glm53KpoolSparseMlaOp {
         })
     }
 
-    /// Four fixed leaves, independent of request count (INV-1).
+    /// Three fixed leaves, independent of request count (INV-1).
     pub fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let slot = |index: usize| format!("{}.{}", self.name, SLOT_SUFFIXES[index]);
         CostNode::Sum(vec![
             builder.leaf(
                 slot(0),
-                self.mla_cache_append.kind(),
-                self.mla_cache_append.describe_config(),
-            ),
-            builder.leaf(
-                slot(1),
                 self.index_remap.kind(),
                 self.index_remap.describe_config(),
             ),
-            builder.leaf(slot(2), self.prefill.kind(), self.prefill.describe_config()),
-            builder.leaf(slot(3), self.decode.kind(), self.decode.describe_config()),
+            builder.leaf(slot(1), self.prefill.kind(), self.prefill.describe_config()),
+            builder.leaf(slot(2), self.decode.kind(), self.decode.describe_config()),
         ])
     }
 
-    /// Push the four slots in compile order (INV-2).
+    /// Push the three slots in compile order (INV-2).
     pub fn eval(&self, input: &Glm53KpoolSparseMlaInput, ev: &mut Evaluator) {
         let shape = derive_shape(
             input,
@@ -259,16 +230,6 @@ impl Glm53KpoolSparseMlaOp {
             self.max_prefill_rows,
         )
         .unwrap_or_else(|reason| panic!("invalid Glm53KpoolSparseMlaInput: {reason}"));
-
-        let cache_append = MlaCacheAppendKernelInput {
-            num_tokens: shape.cache_append_rows,
-        };
-        let metrics = if shape.cache_append_rows == 0 {
-            LeafMetrics::ZERO
-        } else {
-            self.mla_cache_append.eval(&cache_append)
-        };
-        ev.push(metrics, || cache_append.clone().into());
 
         let metrics = shape
             .remap
@@ -320,8 +281,6 @@ impl Glm53KpoolSparseMlaOp {
 }
 
 struct Shape {
-    /// Rows `mla_cache_append` writes.
-    cache_append_rows: u32,
     remap: Option<DsaSparseIndexRemapKernelInput>,
     /// The attention launches of a prefill-bearing iteration: all rows, in
     /// order, split at the backend's per-launch row limit.
@@ -506,17 +465,16 @@ fn derive_shape(
             num_queries: input.decode_context_lens.len() as u32,
             num_cache_tokens: context,
         });
-    // Rows whose launch runs outside this op leave the slot; `decode_rows`
-    // fits u32 because `num_rows` does.
-    let skip = |elsewhere: bool| if elsewhere { decode_rows as u32 } else { 0 };
-    let remap_rows = num_rows - skip(input.decode_remap_elsewhere);
-    let remap_valid_count = if input.decode_remap_elsewhere {
-        total_valid_count - decode_valid_count
+    // `decode_rows` fits u32 because `num_rows` does.
+    let (remap_rows, remap_valid_count) = if input.decode_remap_elsewhere {
+        (
+            num_rows - decode_rows as u32,
+            total_valid_count - decode_valid_count,
+        )
     } else {
-        total_valid_count
+        (num_rows, total_valid_count)
     };
     Ok(Shape {
-        cache_append_rows: num_rows - skip(input.decode_cache_append_elsewhere),
         prefill,
         remap: (remap_rows > 0).then_some(DsaSparseIndexRemapKernelInput {
             num_queries: remap_rows,
@@ -541,7 +499,6 @@ mod tests {
     pub(crate) fn cfg() -> Glm53KpoolSparseMlaConfig {
         Glm53KpoolSparseMlaConfig {
             sparse_attention_backends: vec!["flashinfer_trtllm_fp8"],
-            mla_cache_append_backends: vec!["vllm_cuda"],
             index_remap_backends: vec!["vllm_triton"],
             gpu_name: "NVIDIA B200".to_string(),
             num_heads: Dim::param("local_attention_heads", 16),
@@ -551,7 +508,6 @@ mod tests {
             index_topk: 2048,
             index_kpool: 4,
             softmax_scale_denominator: 16,
-            activation_dtype: DType::Bf16,
             q_dtype: DType::Fp8E4m3,
             cache_dtype: DType::Fp8E4m3,
             output_dtype: DType::Bf16,
@@ -559,7 +515,6 @@ mod tests {
             index_distribution: "unique_scattered_pages".to_string(),
             cache_layout: "hnd_paged_mqa_fp8_latent".to_string(),
             mla_cache_block_size: 64,
-            mla_cache_format: "plain".to_string(),
             page_table_mapping: "interleaved_requests".to_string(),
             max_model_len: 8192,
         }
@@ -585,7 +540,6 @@ mod tests {
             resolved.index_remap.index_distribution,
             "unique_scattered_blocks"
         );
-        assert_eq!(resolved.mla_cache_append.rope_dim.get(), 0);
         assert_eq!(resolved.decode.value_dim.get(), 512);
     }
 
@@ -626,7 +580,6 @@ mod tests {
             ..Default::default()
         };
         let shape = derive_shape(&input, 2048, 4, 2176, None).unwrap();
-        assert_eq!(shape.cache_append_rows, 5);
         let remap = shape.remap.unwrap();
         assert_eq!(remap.num_queries, 5);
         assert_eq!(remap.total_valid_count, 1000 + 2051 + 3 + 4 + 5);
@@ -684,7 +637,6 @@ mod tests {
             ..Default::default()
         };
         let shape = derive_shape(&input, 2048, 4, 2176, Some(32_768)).unwrap();
-        assert_eq!(shape.cache_append_rows, 65536);
         let launches: Vec<_> = shape
             .prefill
             .iter()
@@ -714,23 +666,19 @@ mod tests {
         assert_eq!(causal_tail_slots(3, 2177, 2176), 2175 + 2176 + 2176);
     }
 
-    /// A fused decode launch takes the decode rows' cache append and page
-    /// table: both slots keep the prefill rows, and the attention query is
-    /// unchanged.
+    /// A fused decode launch takes the decode rows' page table: the remap
+    /// keeps the prefill rows, and the attention query is unchanged.
     #[test]
-    fn decode_rows_written_elsewhere_leave_the_append_and_remap_slots() {
+    fn decode_rows_written_elsewhere_leave_the_remap_slot() {
         let mut input = Glm53KpoolSparseMlaInput {
             prefill_query_cache_pairs: vec![(3, 5)],
             decode_context_lens: vec![1000, 1001, 4003],
             ..Default::default()
         };
         let all = derive_shape(&input, 2048, 4, 2176, None).unwrap();
-        assert_eq!(all.cache_append_rows, 6);
         assert_eq!(all.remap.as_ref().unwrap().num_queries, 6);
-        input.decode_cache_append_elsewhere = true;
         input.decode_remap_elsewhere = true;
         let shape = derive_shape(&input, 2048, 4, 2176, None).unwrap();
-        assert_eq!(shape.cache_append_rows, 3);
         let remap = shape.remap.unwrap();
         assert_eq!((remap.num_queries, remap.total_valid_count), (3, 3 + 4 + 5));
         assert_eq!(shape.prefill[0].num_queries, all.prefill[0].num_queries);
@@ -738,10 +686,9 @@ mod tests {
             shape.prefill[0].num_cache_tokens,
             all.prefill[0].num_cache_tokens
         );
-        // Decode-only: nothing is left for either slot.
+        // Decode-only: nothing is left for the slot.
         input.prefill_query_cache_pairs.clear();
         let shape = derive_shape(&input, 2048, 4, 2176, None).unwrap();
-        assert_eq!(shape.cache_append_rows, 0);
         assert!(shape.remap.is_none());
         assert_eq!(shape.decode.unwrap().num_queries, 3);
     }
@@ -760,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_mints_four_fixed_slots() {
+    fn compile_mints_three_fixed_slots() {
         let bridge = PerfApiBridge::new_uninit_for_test();
         bridge.enable_enumerate();
         let op = Glm53KpoolSparseMlaOp::build("m.attn.sparse_mla".into(), cfg(), &bridge).unwrap();
@@ -771,7 +718,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "m.attn.sparse_mla.mla_cache_append",
                 "m.attn.sparse_mla.index_remap",
                 "m.attn.sparse_mla.prefill",
                 "m.attn.sparse_mla.decode",

@@ -15,6 +15,11 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention._dsa_causal_tail import (
+    causal_ends,
+    check_causal_tail,
+    reject_queries_per_key,
+)
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -61,6 +66,7 @@ def _validate_args(
     index_dtype: str,
     span_mode: str,
     allowed_top_k: frozenset[int] | None = None,
+    queries_per_key: int | None = None,
 ) -> tuple[int, int, int, int, int, DType, str, str]:
     num_queries = int(num_queries)
     num_keys = int(num_keys)
@@ -71,10 +77,7 @@ def _validate_args(
     index_dtype = str(index_dtype)
     span_mode = str(span_mode)
 
-    if num_queries <= 0 or num_keys <= 0:
-        raise ValueError(f"num_queries and num_keys must be > 0, got {num_queries} and {num_keys}")
-    if num_queries > num_keys:
-        raise ValueError(f"num_queries must be <= num_keys, got {num_queries} and {num_keys}")
+    check_causal_tail(num_queries, num_keys, queries_per_key)
     if num_sequences != _NUM_SEQUENCES:
         raise ValueError(f"dsa_topk_prefill requires num_sequences=1, got {num_sequences}")
     if top_k <= 0:
@@ -113,6 +116,7 @@ def _validate_vllm_args(
     logits_dtype: DType | str,
     index_dtype: str,
     span_mode: str,
+    queries_per_key: int | None = None,
 ) -> tuple[int, int, int, int, int, DType, str, str]:
     """Validate the production backend's argument identity.
 
@@ -132,6 +136,7 @@ def _validate_vllm_args(
         logits_dtype,
         index_dtype,
         span_mode,
+        queries_per_key=queries_per_key,
     )
     return validated
 
@@ -171,6 +176,7 @@ def _build_operands(
     top_k: int,
     logits_row_stride: int,
     device: str,
+    queries_per_key: int = 1,
 ) -> _DsaTopkPrefillOperands:
     """Build padded row-major logits and fixed causal-tail metadata."""
     logits_backing = torch.empty(
@@ -191,11 +197,8 @@ def _build_operands(
     logits = logits_backing[:, :num_keys]
 
     row_starts = torch.zeros(num_queries, dtype=torch.int32, device=device)
-    row_ends = torch.arange(
-        num_keys - num_queries + 1,
-        num_keys + 1,
-        dtype=torch.int32,
-        device=device,
+    row_ends = torch.tensor(
+        causal_ends(num_queries, num_keys, queries_per_key), dtype=torch.int32, device=device
     )
     out = torch.empty((num_queries, top_k), dtype=torch.int32, device=device)
 
@@ -322,6 +325,7 @@ def profile_dsa_topk_prefill_deep_select(
     logits_dtype: DType | str,
     index_dtype: str,
     span_mode: str,
+    queries_per_key: int | None = None,
 ) -> ComputeMetrics:
     """Profile DeepSelect's exact FP32 top-k over the causal-tail score rows.
 
@@ -347,6 +351,7 @@ def profile_dsa_topk_prefill_deep_select(
         logits_dtype,
         index_dtype,
         span_mode,
+        queries_per_key=queries_per_key,
     )
     if top_k > _DEEP_SELECT_MAX_TOP_K:
         raise ValueError(f"deep_select requires top_k <= {_DEEP_SELECT_MAX_TOP_K}, got {top_k}")
@@ -366,6 +371,7 @@ def profile_dsa_topk_prefill_deep_select(
             top_k=top_k,
             logits_row_stride=logits_row_stride,
             device="cuda",
+            queries_per_key=queries_per_key or 1,
         )
         operands = replace(
             operands,
@@ -392,7 +398,12 @@ def profile_dsa_topk_prefill_deep_select(
     except (RuntimeError, OSError) as exc:
         raise KernelLaunchFailed(str(exc)) from exc
 
-    logical_bytes = _logical_bytes(num_queries=num_queries, num_keys=num_keys, top_k=top_k)
+    logical_bytes = _logical_bytes(
+        num_queries=num_queries,
+        num_keys=num_keys,
+        top_k=top_k,
+        queries_per_key=queries_per_key or 1,
+    )
     bandwidth_gbps = logical_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
     return ComputeMetrics(
         time_ms=float(time_ms),
@@ -463,14 +474,13 @@ def _logical_bytes(
     num_queries: int,
     num_keys: int,
     top_k: int,
+    queries_per_key: int = 1,
 ) -> int:
     """Return semantic logical traffic, excluding padding and intermediates."""
     if min(num_queries, num_keys, top_k) <= 0:
         raise ValueError("logical-byte dimensions must be > 0")
-    if num_queries > num_keys:
-        raise ValueError("num_queries must be <= num_keys")
-    first_span = num_keys - num_queries + 1
-    sum_valid_span_lengths = num_queries * (first_span + num_keys) // 2
+    check_causal_tail(num_queries, num_keys, queries_per_key)
+    sum_valid_span_lengths = sum(causal_ends(num_queries, num_keys, queries_per_key))
     return 4 * sum_valid_span_lengths + 8 * num_queries + 4 * num_queries * top_k
 
 
@@ -483,6 +493,7 @@ def profile_dsa_topk_prefill_torch(
     logits_dtype: DType | str,
     index_dtype: str,
     span_mode: str,
+    queries_per_key: int | None = None,
 ) -> ComputeMetrics:
     """Profile the complete Torch prefill DSA top-k semantic composite."""
     (
@@ -503,6 +514,7 @@ def profile_dsa_topk_prefill_torch(
         logits_dtype,
         index_dtype,
         span_mode,
+        queries_per_key=queries_per_key,
     )
     try:
         import torch
@@ -519,6 +531,7 @@ def profile_dsa_topk_prefill_torch(
             top_k=top_k,
             logits_row_stride=logits_row_stride,
             device="cuda",
+            queries_per_key=queries_per_key or 1,
         )
 
         def kernel() -> Any:
@@ -533,6 +546,7 @@ def profile_dsa_topk_prefill_torch(
             num_queries=num_queries,
             num_keys=num_keys,
             top_k=top_k,
+            queries_per_key=queries_per_key or 1,
         )
         bandwidth_gbps = logical_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
         return ComputeMetrics(
@@ -554,6 +568,7 @@ def profile_dsa_topk_prefill_vllm_cuda(
     logits_dtype: DType | str,
     index_dtype: str,
     span_mode: str,
+    queries_per_key: int | None = None,
 ) -> ComputeMetrics:
     """Profile vLLM's one-launch production prefill DSA top-k kernel."""
     (
@@ -574,6 +589,7 @@ def profile_dsa_topk_prefill_vllm_cuda(
         logits_dtype,
         index_dtype,
         span_mode,
+        queries_per_key=queries_per_key,
     )
     torch, top_k_per_row_prefill = _load_vllm_cuda_backend()
 
@@ -585,6 +601,7 @@ def profile_dsa_topk_prefill_vllm_cuda(
             top_k=top_k,
             logits_row_stride=logits_row_stride,
             device="cuda",
+            queries_per_key=queries_per_key or 1,
         )
 
         def kernel() -> None:
@@ -614,6 +631,7 @@ def profile_dsa_topk_prefill_vllm_cuda(
             num_queries=num_queries,
             num_keys=num_keys,
             top_k=top_k,
+            queries_per_key=queries_per_key or 1,
         )
         bandwidth_gbps = logical_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
         return ComputeMetrics(
@@ -635,8 +653,10 @@ def profile_dsa_topk_prefill_sglang_cuda(
     logits_dtype: DType | str,
     index_dtype: str,
     span_mode: str,
+    queries_per_key: int | None = None,
 ) -> ComputeMetrics:
     """Profile SGLang's fused prefill top-k and page-table transform."""
+    reject_queries_per_key("dsa_topk_prefill:sglang_cuda", queries_per_key)
     (
         num_queries,
         num_keys,

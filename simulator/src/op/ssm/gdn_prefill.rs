@@ -276,6 +276,7 @@ mod tests {
                 kernel_size: 4.into(),
                 dtype: DType::Bf16,
                 state_dtype: DType::Bf16,
+                weight_dtype: None,
             },
             post_conv: GdnPrefillPostConvKernelConfig {
                 backends: vec!["vllm_triton"],

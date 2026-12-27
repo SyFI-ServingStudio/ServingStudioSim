@@ -1,7 +1,13 @@
 # CostTree — structure / data separation
 
-`cost_tree.rs`. The mechanism that lets the simulator pay for a cost model's
-*structure* once and its *numbers* every iteration.
+The mechanism that lets the simulator pay for a cost model's *structure* once and
+its *numbers* every iteration.
+
+The time rules live in one place, the `simulator/cost-tree` crate (plain data and
+algorithms, no PyO3): the node types, `aggregate`, the contention rule, critical-path
+attribution, the manifest format, and the block DAG. The simulator, Unison, and the
+analyzer all call it. `cost_tree.rs` here holds what is specific to the simulator:
+`LeafMetrics` as a node value, and the compile and eval visitors.
 
 The structure of a cost query — which L1 primitives run, how they compose, where
 a homogeneous layer repeats — is **stable across iterations**; only the leaf
@@ -20,13 +26,15 @@ The build-time tree is a recursive `CostNode`; the eval-time form is the flat
 | `Sum(children)` | serial composition | Σ children | Σ children |
 | `Scale{n, child}` | homogeneous-layer fold: `n ×` one child subtree | `n ×` | `n ×` |
 | `Max{overlap, children}` | rank fan-out: the same section on different ranks | `max(child.time)/overlap` | **Σ children** (work never overlaps away) |
-| `Parallel{overlap, children}` | concurrent streams on one device | `max(child.time)/overlap` | **Σ children** |
+| `Parallel{overlap, children}` | concurrent streams on one device | `max(child.time)/overlap` when ≥ 2 children take time, else `max(child.time)` | **Σ children** |
 | `Labeled{label, child}` | render-only identity wrapper | — | — (dropped at flatten) |
 
 `flops`/`bytes`/`energy` **always sum**; only `Scale`, `Max{overlap}`, and
 `Parallel{overlap}` change `time` (INV-4).
 
-`Max` and `Parallel` aggregate identically; the analyzer tells them apart.
+`Max` and `Parallel` differ in time only when a stream is empty: with fewer than
+two children taking time nothing contends, so `Parallel` skips the overlap
+division. The analyzer also tells them apart.
 Optimality balances a `Max` (its children are interchangeable ranks, so a gap
 between them is load imbalance) but never a `Parallel` (its children are
 different work sharing one GPU, so a gap is overlap). Use `Parallel` for an
@@ -38,6 +46,11 @@ anywhere surfaces at the root.
 multiplies, never materializing 32 copies. Use it **only for provably-identical
 subtrees** (INV-3); a heterogeneous fan-out (e.g. uneven EP) expands into `Max`
 with N distinct children instead.
+
+The contention rule is `cost_tree::contention_divisor`. A manifest records the rule its
+log was written with as `contention_rule`. `busy_streams` is the rule above. A manifest
+without the field was written by the earlier rule, which divided a `Parallel` even when
+only one stream had work; its log is still replayed with that rule.
 
 ## One walk, two visitors
 
@@ -71,8 +84,8 @@ for i in (0..flat.len()).rev() {
         Leaf(slot)            => buf[*slot],
         Sum { children }      => Σ scratch[children],
         Scale { n, children } => (Σ scratch[children]) × n,
-        Max { overlap, children }
-      | Parallel { overlap, children } => { time = max/overlap; work = Σ },
+        Max { overlap, children }      => { time = max/overlap; work = Σ },
+        Parallel { overlap, children } => { time = max/overlap if ≥ 2 children take time else max; work = Σ },
     };
 }
 // scratch[0] (the root) is the answer.
@@ -81,6 +94,16 @@ for i in (0..flat.len()).rev() {
 Walking high→low guarantees each child's subtree result is ready when its parent
 is reached (parent index < child indices). The scratch buffer is caller-owned and
 reused by the worker/model across iterations.
+
+## Programs that are not one tree: the block DAG
+
+A tree expresses concurrency that starts and ends together. A Unison program whose async
+work crosses such windows (FSDP prefetch and reduce-scatter) is a `cost_tree::BlockDag`:
+each block is a cost tree, and a block starts when every block it waits for has ended.
+Blocks are cut where async work is issued and awaited, equal trees are stored once, and
+an inference program is a single block. `unison/blocks.rs` documents how a recording is
+cut and which windows stay a `Parallel` inside a block. Blocks carry no contention, so a
+window with `overlap < 1` has to stay inside one.
 
 ## Names stay off the hot path (INV-5)
 
@@ -139,7 +162,3 @@ Sum
 - **INV-6** runtime aggregation yields the scalar that drives the clock; the full
   tree / any taxonomy is replayed by the analyzer from the manifest — the sim
   builds in no taxonomy.
-
-> The dense vertical currently emits only `Leaf` / `Sum` / `Scale`; `Max` is
-> defined for the full algebra and lands with the first overlap/fan-out
-> (HP / EP) path.

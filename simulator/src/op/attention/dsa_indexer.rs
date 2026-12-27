@@ -595,6 +595,7 @@ fn subkernel_configs(cfg: &DsaIndexerConfig) -> Result<SubkernelConfigs, BuildEr
             output_dtype: cfg.logits_dtype,
             span_mode: cfg.prefill_span_mode.clone(),
             clean_logits: cfg.clean_logits,
+            queries_per_key: None,
         },
         prefill_topk: DsaTopkPrefillKernelConfig {
             backends: cfg.prefill_topk_backends.clone(),
@@ -604,6 +605,7 @@ fn subkernel_configs(cfg: &DsaIndexerConfig) -> Result<SubkernelConfigs, BuildEr
             logits_dtype: cfg.logits_dtype,
             index_dtype: cfg.index_dtype.clone(),
             span_mode: cfg.prefill_span_mode.clone(),
+            queries_per_key: None,
         },
         decode_pack: elementwise.decode_pack,
         decode_logits: DsaPagedMqaLogitsDecodeKernelConfig {

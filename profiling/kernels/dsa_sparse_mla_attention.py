@@ -72,10 +72,13 @@ DOC = KernelDoc(
     caveats=(
         "Selected positions and tensor values are constructed, not taken from "
         "an indexer or a serving KV cache.",
-        "TFLOPS counts only valid slots; masked selected_k slots take time but do no attention work.",
-        "torch and vllm_flashmla_bf16 accept only rope_dim = 64; "
-        "flashinfer_trtllm_fp8 also accepts rope_dim = 0, with its own cache "
-        "layout. vllm_flashmla_bf16 needs selected_k to be a multiple of "
+        "TFLOPS counts only valid slots; masked selected_k slots take time but do "
+        "no attention work.",
+        "rope_dim is 64 (GLM-5.2's latent+rope) or 0 (GLM-5.3-Flash's rope-free "
+        "latent), each with its own cache_layout: torch and vllm_flashmla_bf16 "
+        "use token_major_mqa_bf16_latent_rope / token_major_mqa_bf16_latent, "
+        "flashinfer_trtllm_fp8 hnd_paged_mqa_fp8_latent_rope / "
+        "hnd_paged_mqa_fp8_latent. vllm_flashmla_bf16 needs selected_k to be a multiple of "
         "FlashMLA's top-k tile: 128 on SM90, and 64 at 64 heads or 128 otherwise "
         "on SM10x.",
         "GB/s includes 8 bytes per query head for the max-logit and log-sum-exp"

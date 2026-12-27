@@ -1,0 +1,443 @@
+//! Qwen3.8-27B-NVFP4 在 vLLM 上的单卡部署：Gated DeltaNet（GDN）层和带输出门的 GQA 层交替，全是 dense MLP。
+//! 对照 `arch/qwen35_vllm_nvfp4_gdn_dense.rs`。
+//!
+//! 每个 norm kernel 顺便把上一层还没加的残差、attention 输出、MLP 输出加起来，所以层与层之间传的是待加的几项。
+//! GDN 的递推按批次走三条路：纯 decode 走一次打包发射；prefill 走 chunk delta rule；两者混合时 decode 的行先抄出来单独递推，再按请求拼回去。
+
+use crate::arch::qwen35_model_cfg::{Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions};
+use crate::arch::qwen35_vllm_nvfp4_gdn_dense::{kv_cache_layout, Qwen35VllmParallel};
+use crate::timing::bridge::DType;
+use crate::timing::kernels::{
+    ElementwiseSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeSpec,
+    IndexedRowCopySpec, KvCacheAppendSpec, MultiAddRmsNormSpec, Nvfp4QuantSpec, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillSpec, QkRmsNormRopeGateSpec,
+    SiluAndMulSpec, SingleGemmSpec, StaticFp8QuantSpec,
+};
+use crate::timing::{BackendDefaults, BuildError, Dim, PerfApiBridge};
+use crate::unison::batch::{BatchPredicate, IterationBatch, RowCountSource};
+use crate::unison::compile::{CompiledProgram, LayerFolding};
+use crate::unison::dsl::{self, program, Extent, Tensor};
+use crate::unison::model::iterwise::{single_group, sorted_capture_sizes, UnisonIterwiseModel};
+use crate::unison::op::{self, AttentionHeads, GdnHeads, GdnState, GemmOutput, MultiAddNormStores, PagedKvCache, RowCopyOutput, ShortConvWeight, VarlenAttentionHeads};
+
+const ACTIVATION: DType = DType::Bf16;
+const KV_DTYPE: DType = DType::Fp8E4m3;
+const KV_BLOCK_SIZE: u32 = 16;
+/// 行号和 token 下标都是 int64。
+const INDEX_BYTES: u32 = 8;
+
+/// 本模型写死的线性层精度；别的组合没有对应的 kernel。
+const PRECISIONS: Qwen35Precisions = Qwen35Precisions {
+    gdn_in_proj_qkvz: Qwen35LinearPrecision::Fp8Tensor,
+    gdn_in_proj_ba: Qwen35LinearPrecision::Bf16,
+    gdn_out_proj: Qwen35LinearPrecision::Fp8Tensor,
+    gqa_qkv_proj: Qwen35LinearPrecision::Fp8Tensor,
+    gqa_o_proj: Qwen35LinearPrecision::Fp8Tensor,
+    mlp: Qwen35LinearPrecision::Nvfp4,
+    lm_head: Qwen35LinearPrecision::Nvfp4,
+};
+
+// 部署按批次算好的行数（见 deployment_batch）。
+/// GDN core 输出的行数：纯 decode 重放整图，是补齐后的行数；否则是真实行数。
+const CORE_ROWS: RowCountSource = RowCountSource::Named("core_rows");
+/// 纯 decode 打包发射的请求数，有 prefill 时是 0。
+const PACKED_DECODES: RowCountSource = RowCountSource::Named("packed_decodes");
+/// 混合批次里的 decode 请求数，不混合时是 0。
+const MIXED_DECODES: RowCountSource = RowCountSource::Named("mixed_decodes");
+/// 混合批次按请求拼回去的行数，不混合时是 0。
+const MIXED_ROWS: RowCountSource = RowCountSource::Named("mixed_rows");
+const PREFILL_REQUESTS: RowCountSource = RowCountSource::Named("prefill_requests");
+const PREFILL_TOKENS: RowCountSource = RowCountSource::Named("prefill_tokens");
+/// decode attention 发射的 batch：纯 decode 重放整图时补齐。
+const DECODE_ATTENTION_ROWS: RowCountSource = RowCountSource::Named("decode_attention_rows");
+const IS_MIXED: &str = "mixed";
+
+/// 每个 kernel 的默认候选 backend，与原 arch 的常量相同。
+fn backend_defaults(model: &Qwen35ModelCfg) -> BackendDefaults {
+    let mut defaults = BackendDefaults::new()
+        .kind::<MultiAddRmsNormSpec>(&["vllm_inductor"])
+        .kind::<StaticFp8QuantSpec>(&["vllm_inductor"])
+        .kind::<SiluAndMulSpec>(&["vllm_inductor"])
+        .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["flashinfer_fp8_tensor"])
+        .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear_vllm"])
+        .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["flashinfer_cutedsl"])
+        .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
+        .kind::<ElementwiseSpec>(&["torch"])
+        .kind::<IndexedRowCopySpec>(&["torch"])
+        .kind::<GdnCausalConvPrefillSpec>(&["vllm_triton"])
+        .kind::<GdnPrefillPostConvSpec>(&["vllm_triton"])
+        .kind::<GdnChunkDeltaRuleSpec>(&["flashinfer"])
+        .kind::<GdnCausalConvDecodeSpec>(&["vllm_triton"])
+        .kind::<GdnRecurrentDecodeSpec>(&["vllm_triton"])
+        .kind::<GdnGatedRmsNormSpec>(&["vllm_triton"])
+        .kind::<QkRmsNormRopeGateSpec>(&["vllm_triton"])
+        .kind::<KvCacheAppendSpec>(&["vllm_cuda"])
+        .kind::<PagedAttnBatchPrefillSpec>(&["flashinfer_trtllm_gen"])
+        .kind::<PagedAttnBatchDecodeSpec>(&["flashinfer_trtllm_gen"]);
+    if model.mixers.contains(&Qwen35Mixer::Gdn) {
+        for (call, backend) in [
+            ("gdn.core_output_zero", "triton"),
+            ("gdn.decode_qk_copy.query", "torch_strided_copy"),
+            ("gdn.decode_qk_copy.key", "torch_strided_copy"),
+            ("gdn.decode_v_copy", "torch_strided_copy"),
+            ("gdn.core_output_copy", "torch_strided_copy"),
+            ("gdn.decode_qkv_cat", "torch_cat"),
+            ("gdn.output_cat", "torch_cat"),
+            ("gdn.mixed_decode_recurrent", "vllm_triton_sigmoid_gating"),
+        ] {
+            defaults = defaults.call(call, &[backend]);
+        }
+    }
+    defaults
+}
+
+struct Qwen35 {
+    hidden: Dim,
+    layers: Vec<Layer>,
+    final_norm: Tensor,
+    lm_head: Tensor,
+}
+
+struct Layer {
+    input_norm: Tensor,
+    mixer: Mixer,
+    post_attention_norm: Tensor,
+    mlp: DenseMlp,
+}
+
+enum Mixer {
+    Gdn(GatedDeltaNet),
+    Gqa(GatedAttention),
+}
+
+/// Gated DeltaNet：qkvz、beta/gate 两个投影，causal conv 加递推，输出过带 z 门的 norm。
+struct GatedDeltaNet {
+    qkvz_proj: Tensor,
+    beta_gate_proj: Tensor,
+    out_proj: Tensor,
+    output_norm: Tensor,
+    conv: ShortConvWeight,
+    heads: GdnHeads,
+    state: GdnState,
+    conv_kernel_size: u32,
+}
+
+impl GatedDeltaNet {
+    fn new(layer: usize, model: &Qwen35ModelCfg, hidden: &Dim) -> Self {
+        let heads = GdnHeads { key_heads: model.gdn_key_heads.into(), value_heads: model.gdn_value_heads.into(), key_head_dim: model.gdn_key_head_dim.into(), value_head_dim: model.gdn_value_head_dim.into() };
+        let weight = |name: &str, rows: Dim, columns: Dim, dtype| dsl::parameter(&format!("layers.{layer}.gdn.{name}.weight"), vec![rows, columns], dtype);
+        let state = |name: &str, row: Vec<Dim>, dtype| {
+            let shape = [Extent::BatchRows(RowCountSource::Requests)].into_iter().chain(row.into_iter().map(Extent::Fixed)).collect();
+            dsl::request_state(&format!("layers.{layer}.gdn.{name}"), shape, dtype)
+        };
+        GatedDeltaNet {
+            qkvz_proj: weight("qkvz_proj", heads.conv_channels() + heads.value_width(), hidden.clone(), DType::Fp8E4m3),
+            beta_gate_proj: weight("ba_proj", 2 * heads.value_heads.clone(), hidden.clone(), ACTIVATION),
+            out_proj: weight("out_proj", hidden.clone(), heads.value_width(), DType::Fp8E4m3),
+            output_norm: dsl::parameter(&format!("layers.{layer}.gdn.output_norm.weight"), vec![heads.value_head_dim.clone()], ACTIVATION),
+            state: GdnState {
+                conv: state("conv_state", vec![heads.conv_channels(), (model.gdn_conv_kernel - 1).into()], ACTIVATION),
+                recurrent: state("recurrent_state", vec![heads.value_heads.clone(), heads.key_head_dim.clone(), heads.value_head_dim.clone()], model.gdn_state_dtype),
+            },
+            conv: ShortConvWeight::declare(&format!("layers.{layer}.gdn"), heads.conv_channels(), model.gdn_conv_kernel.into(), ACTIVATION, None, true),
+            heads,
+            conv_kernel_size: model.gdn_conv_kernel,
+        }
+    }
+
+    fn forward(&self, normed: Tensor, quantized: Tensor) -> Tensor {
+        let value_width = self.heads.value_width();
+        let value_bytes = value_width.clone() * ACTIVATION.size_bytes();
+        let qkvz = op::gemm("gdn.qkvz_proj", quantized, self.qkvz_proj.transposed(), GemmOutput::New);
+        dsl::define_parts(qkvz, &[("qkv", self.heads.conv_channels()), ("z", value_width.clone())]);
+        let (qkv, z) = (dsl::part(qkvz, "qkv"), dsl::part(qkvz, "z"));
+        let beta_gate = op::gemm("gdn.ba_proj", normed, self.beta_gate_proj.transposed(), GemmOutput::New);
+        dsl::define_parts(beta_gate, &[("beta", self.heads.value_heads.clone()), ("gate", self.heads.value_heads.clone())]);
+        let core_output = op::elementwise_with_bytes("gdn.core_output_zero", &[], RowCountSource::PaddedTokens, 0.into(), value_bytes.clone(), value_width.clone(), ACTIVATION);
+        for name in ["beta", "gate"] {
+            op::elementwise(&format!("gdn.ba_contiguous.{name}"), &[dsl::part(beta_gate, name)], vec![self.heads.value_heads.clone()], ACTIVATION);
+        }
+
+        // 有请求在的批次里一定走其中一支；混合批次的 prefill 支里还带着 decode 请求。
+        let has_prefill = BatchPredicate::has_prefill();
+        let packed = dsl::when(&has_prefill.negated(), || self.packed_decode(qkv, beta_gate));
+        let with_prefill = dsl::when(&has_prefill, || self.prefill_and_decode(qkv, beta_gate));
+        let recurrent = dsl::select(&has_prefill, with_prefill, packed, "gdn.recurrent_output");
+        op::elementwise("gdn.core_output_copy", &[recurrent], vec![value_width], ACTIVATION);
+        // 上一行抄进清零的 core_output，补齐的行保持 0。
+        let gated = op::gdn_gated_rms_norm("gdn.gated_norm", core_output, z, self.output_norm);
+        let output = op::static_fp8_quant("gdn.out_quant", &[gated], None);
+        op::gemm("gdn.out_proj", output, self.out_proj.transposed(), GemmOutput::New)
+    }
+
+    /// 没有 prefill：全部请求打包成一次 conv 和一次递推。
+    fn packed_decode(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
+        let [qkv, beta_gate] = [(qkv, "decode_qkv"), (beta_gate, "decode_beta_gate")].map(|(tensor, name)| dsl::view_with_rows(tensor, PACKED_DECODES, &format!("gdn.{name}")));
+        let convolved = op::gdn_causal_conv_decode("gdn.decode.causal_conv", qkv, &self.conv, self.state.conv, self.conv_kernel_size.into(), None);
+        let output = op::gdn_recurrent_decode("gdn.decode.recurrent", convolved, beta_gate, self.state.recurrent, &self.heads, None);
+        dsl::view_with_rows(output, CORE_ROWS, "gdn.packed_output")
+    }
+
+    fn prefill_and_decode(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
+        let prefilled = op::gdn_prefill("gdn.prefill", qkv, &self.conv, beta_gate, self.state, &self.heads, self.conv_kernel_size.into(), true);
+        let mixed = BatchPredicate::flag(IS_MIXED);
+        let decoded = dsl::when(&mixed, || self.mixed_decode(qkv, beta_gate));
+        // 请求边界、状态行号等三个下标张量搬到 GPU 上。
+        for index in 0..3 {
+            let ids = dsl::input_port(&format!("gdn.prefill_index.{index}"), vec![Extent::BatchRows(PREFILL_REQUESTS)], DType::Fp32, false);
+            op::elementwise_with_bytes(&format!("gdn.prefill_index_copy.{index}"), &[ids], PREFILL_REQUESTS, INDEX_BYTES.into(), INDEX_BYTES.into(), 1.into(), DType::Fp32);
+        }
+        // 递推状态：取出、把新请求的清零、写回。
+        for (name, operation) in [("state_gather", "gather"), ("state_zero", "masked_zero"), ("state_scatter", "scatter")] {
+            op::indexed_row_copy(&format!("gdn.{name}"), self.state.recurrent, PREFILL_REQUESTS, operation, RowCopyOutput::Into(self.state.recurrent));
+        }
+        let gate_bytes = self.heads.value_heads.clone() * DType::Fp32.size_bytes();
+        op::elementwise_with_bytes("gdn.g_exp", &[dsl::part(beta_gate, "gate")], PREFILL_TOKENS, gate_bytes.clone(), gate_bytes, self.heads.value_heads.clone(), DType::Fp32);
+        let concatenated = dsl::when(&mixed, || {
+            let value_bytes = self.heads.value_width() * ACTIVATION.size_bytes();
+            op::elementwise_with_bytes("gdn.output_cat", &[prefilled, decoded], MIXED_ROWS, value_bytes.clone(), value_bytes, self.heads.value_width(), ACTIVATION)
+        });
+        dsl::select(&mixed, dsl::view_with_rows(concatenated, CORE_ROWS, "gdn.mixed_output"), dsl::view_with_rows(prefilled, CORE_ROWS, "gdn.prefill_output"), "gdn.output_with_prefill")
+    }
+
+    /// 混合批次里的 decode 行：query、key、value 各抄成连续的再拼起来，单独递推一次。
+    fn mixed_decode(&self, qkv: Tensor, beta_gate: Tensor) -> Tensor {
+        dsl::define_parts(qkv, &[("query", self.heads.key_width()), ("key", self.heads.key_width()), ("value", self.heads.value_width())]);
+        let copy = |call: &str, part: &str| {
+            let rows = dsl::view_with_rows(dsl::part(qkv, part), MIXED_DECODES, &format!("gdn.decode_{part}"));
+            op::elementwise(call, &[rows], vec![rows.last_dim()], ACTIVATION)
+        };
+        let parts = [copy("gdn.decode_qk_copy.query", "query"), copy("gdn.decode_qk_copy.key", "key"), copy("gdn.decode_v_copy", "value")];
+        let packed = op::elementwise("gdn.decode_qkv_cat", &parts, vec![self.heads.conv_channels()], ACTIVATION);
+        let beta_gate = dsl::view_with_rows(beta_gate, MIXED_DECODES, "gdn.mixed_beta_gate");
+        op::gdn_recurrent_decode("gdn.mixed_decode_recurrent", packed, beta_gate, self.state.recurrent, &self.heads, None)
+    }
+}
+
+/// 带输出门的 GQA：QKV 投影多出一份和 query 同宽的门，KV cache 是 fp8。
+struct GatedAttention {
+    qkv_proj: Tensor,
+    o_proj: Tensor,
+    heads: AttentionHeads,
+    rotary_dim: u32,
+    mrope: bool,
+}
+
+impl GatedAttention {
+    fn new(layer: usize, model: &Qwen35ModelCfg, hidden: &Dim) -> Self {
+        let heads = AttentionHeads { query_heads: model.gqa_heads.into(), kv_heads: model.gqa_kv_heads.into(), head_dim: model.gqa_head_dim.into() };
+        let weight = |name: &str, rows: Dim, columns: Dim| dsl::parameter(&format!("layers.{layer}.gqa.{name}.weight"), vec![rows, columns], DType::Fp8E4m3);
+        let query_width = heads.query_heads.clone() * heads.head_dim.clone();
+        GatedAttention {
+            qkv_proj: weight("qkv_proj", 2 * query_width.clone() + 2 * heads.kv_heads.clone() * heads.head_dim.clone(), hidden.clone()),
+            o_proj: weight("o_proj", hidden.clone(), query_width),
+            heads,
+            rotary_dim: model.rotary_dim,
+            mrope: model.mrope,
+        }
+    }
+
+    fn forward(&self, quantized: Tensor) -> Tensor {
+        let AttentionHeads { query_heads, kv_heads, head_dim } = self.heads.clone();
+        let (query_width, kv_width) = (query_heads.clone() * head_dim.clone(), kv_heads.clone() * head_dim.clone());
+        let packed = op::gemm("gqa.qkv_proj", quantized, self.qkv_proj.transposed(), GemmOutput::New);
+        let rotated = op::qk_rms_norm_rope_gate("gqa.qk_norm_rope_gate", packed, &self.heads, self.rotary_dim.into(), self.mrope);
+        dsl::define_parts(rotated, &[("gate", query_width.clone()), ("query", query_width), ("key", kv_width.clone()), ("value", kv_width)]);
+        let query = op::static_fp8_quant("gqa.query_quant", &[dsl::part(rotated, "query")], None);
+        // KV 写入和 attention 都在整图外按真实的行跑，只有纯 decode 的 attention 随整图补齐。
+        let [key, value] = ["key", "value"].map(|part| dsl::view_with_rows(dsl::part(rotated, part), RowCountSource::Tokens, &format!("gqa.new_{part}")));
+        let append_heads = VarlenAttentionHeads { query_heads, kv_heads, head_dim: head_dim.clone(), value_head_dim: head_dim };
+        op::kv_cache_append("gqa.kv_append", key, value, &append_heads,
+            &PagedKvCache { dtype: KV_DTYPE, block_size: KV_BLOCK_SIZE, layout: "NHD".to_string(), scale_granularity: "tensor".to_string() });
+        // 两次发射各写自己那些请求的行，合起来是同一个输出。
+        let attention = dsl::uninitialized_activation("gqa.attention_output", query.shape(), ACTIVATION, false);
+        op::paged_batch_prefill("gqa.prefill_attention", query, KV_DTYPE, attention, None, &self.heads);
+        op::paged_batch_decode("gqa.decode_attention", query, KV_DTYPE, attention, 1, None, Some(DECODE_ATTENTION_ROWS), &self.heads);
+        let gated = op::gated_static_fp8_quant("gqa.gate_quant", attention, dsl::part(rotated, "gate"));
+        op::gemm("gqa.o_proj", gated, self.o_proj.transposed(), GemmOutput::New)
+    }
+}
+
+/// NVFP4 的 SwiGLU MLP；激活函数是编译出来的专门 kernel，不是按字节估的逐行 kernel。
+struct DenseMlp {
+    gate_up: Tensor,
+    down: Tensor,
+    intermediate: Dim,
+}
+
+impl DenseMlp {
+    fn forward(&self, normed: Tensor) -> Tensor {
+        let gate_up = nvfp4_linear("mlp.gate_up", normed, self.gate_up);
+        nvfp4_linear("mlp.down", op::silu_and_mul("mlp.silu_and_mul", gate_up, self.intermediate.clone()), self.down)
+    }
+}
+
+fn nvfp4_linear(name: &str, input: Tensor, weight: Tensor) -> Tensor {
+    let quantized = op::nvfp4_quant(&format!("{name}_input_quant"), input, 16, "swizzled_e4m3");
+    op::gemm(name, quantized, weight.transposed(), GemmOutput::New)
+}
+
+impl Qwen35 {
+    fn new(model: &Qwen35ModelCfg) -> Self {
+        let hidden = Dim::param("hidden", model.hidden);
+        let intermediate = Dim::param("intermediate", model.intermediate);
+        let norm = |name: String| dsl::parameter(&name, vec![hidden.clone()], ACTIVATION);
+        let mlp_weight = |layer: usize, name: &str, rows: Dim, columns: Dim| dsl::parameter(&format!("layers.{layer}.mlp.{name}.weight"), vec![rows, columns], DType::Nvfp4E2m1);
+        Qwen35 {
+            layers: model.mixers.iter().enumerate().map(|(layer, mixer)| Layer {
+                input_norm: norm(format!("layers.{layer}.input_norm.weight")),
+                mixer: match mixer {
+                    Qwen35Mixer::Gdn => Mixer::Gdn(GatedDeltaNet::new(layer, model, &hidden)),
+                    Qwen35Mixer::Gqa => Mixer::Gqa(GatedAttention::new(layer, model, &hidden)),
+                },
+                post_attention_norm: norm(format!("layers.{layer}.post_attention_norm.weight")),
+                mlp: DenseMlp {
+                    gate_up: mlp_weight(layer, "gate_up", 2 * intermediate.clone(), hidden.clone()),
+                    down: mlp_weight(layer, "down", hidden.clone(), intermediate.clone()),
+                    intermediate: intermediate.clone(),
+                },
+            }).collect(),
+            final_norm: norm("final_norm.weight".to_string()),
+            lm_head: dsl::parameter("lm_head.weight", vec![model.vocab_size.into(), hidden.clone()], DType::Nvfp4E2m1),
+            hidden,
+        }
+    }
+
+    /// addends 是还没相加的残差流各项；返回这一层之后的 [残差, attention 输出, MLP 输出]。
+    fn layer(&self, layer: &Layer, addends: &[Tensor]) -> Vec<Tensor> {
+        // 第一层只有 embedding 一项，它自己就是残差。GDN 的 beta/gate 投影读 bf16，其余投影读 fp8。
+        let sums = addends.len() > 1;
+        let stores = MultiAddNormStores { sum: sums, normed: matches!(layer.mixer, Mixer::Gdn(_)), fp8: true };
+        let input = op::multi_add_rms_norm("input_norm", addends, layer.input_norm, stores);
+        let residual = input.sum.unwrap_or(addends[0]);
+        let quantized = input.fp8.expect("要了 fp8 输出");
+        let mixed = match &layer.mixer {
+            Mixer::Gdn(gdn) => gdn.forward(input.normed.expect("GDN 要了 bf16 输出"), quantized),
+            Mixer::Gqa(gqa) => gqa.forward(quantized),
+        };
+        let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
+        let normed = op::multi_add_rms_norm("post_attention_norm", &[residual, mixed], layer.post_attention_norm, stores).normed.expect("要了 bf16 输出");
+        vec![residual, mixed, layer.mlp.forward(normed)]
+    }
+
+    #[program("forward")]
+    fn forward(&self) {
+        // embedding 不计价（原 arch 同样不计）。
+        let embedded = dsl::input_port("token_embeddings", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(self.hidden.clone())], ACTIVATION, false);
+        let mut addends = vec![embedded];
+        for (index, layer) in self.layers.iter().enumerate() {
+            addends = dsl::in_layer(index, || self.layer(layer, &addends));
+        }
+        let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
+        let normed = op::multi_add_rms_norm("final_norm", &addends, self.final_norm, stores).normed.expect("要了 bf16 输出");
+        let hidden_bytes = self.hidden.clone() * ACTIVATION.size_bytes();
+        let last_tokens = op::elementwise_with_bytes("logits_select", &[normed], RowCountSource::Requests, hidden_bytes.clone() + INDEX_BYTES, hidden_bytes, self.hidden.clone(), ACTIVATION);
+        dsl::output_port("logits", vec![nvfp4_linear("lm_head", last_tokens, self.lm_head)]);
+    }
+}
+
+/// 补齐到整图尺寸，并算好 GDN 和 attention 各条路的行数。
+fn deployment_batch(batch: IterationBatch, capture_sizes: &[u32]) -> IterationBatch {
+    let batch = batch.with_graph_padding(capture_sizes);
+    let (tokens, padded, decodes) = (batch.token_count, batch.padded_token_count, batch.decode_request_count());
+    let (prefills, prefill_tokens) = (batch.request_count - decodes, batch.prefill_token_count());
+    let (only_decode, mixed) = (prefills == 0, prefills > 0 && decodes > 0);
+    batch
+        .with_row_count("core_rows", if only_decode { padded } else { tokens })
+        .with_row_count("packed_decodes", if only_decode { decodes } else { 0 })
+        .with_row_count("mixed_decodes", if mixed { decodes } else { 0 })
+        .with_row_count("mixed_rows", if mixed { tokens } else { 0 })
+        .with_row_count("prefill_requests", prefills)
+        .with_row_count("prefill_tokens", prefill_tokens)
+        .with_row_count("decode_attention_rows", if only_decode { padded } else { decodes })
+        .with_flag(IS_MIXED, mixed)
+}
+
+pub fn build(model_name: String, model: &Qwen35ModelCfg, parallel: &Qwen35VllmParallel, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
+    if model.precisions != PRECISIONS {
+        return Err(BuildError::FitFailed { kind: "qwen35_vllm_nvfp4_gdn_dense", reason: format!("线性层精度 {:?} 不是建模的组合 {PRECISIONS:?}", model.precisions) });
+    }
+    let recording = dsl::record(&parallel.gpu_name, || Qwen35::new(model).forward());
+    let forward = CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AllIdentical, &backend_defaults(model), bridge)?;
+    let (capture_sizes, max_model_len) = (sorted_capture_sizes(&parallel.cudagraph_capture_sizes), parallel.max_model_len);
+    Ok(UnisonIterwiseModel {
+        name: model_name,
+        forward,
+        batch_rule: Box::new(move |input| Ok(deployment_batch(single_group(input, max_model_len)?, &capture_sizes))),
+        kv_cache_layout: kv_cache_layout(model),
+        weight_layout: None,
+        gpus_per_replica: 1,
+        attention_dp_groups: 1,
+        logs_decode_kv_lens: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::contract::ArchGroupInput;
+    use crate::arch::qwen35_vllm_nvfp4_gdn_dense as original;
+    use crate::unison::model::arch_comparison::{config_file, contexts, group, missing_profile_rows, ComparedDeployment};
+
+    const MAX_MODEL_LEN: u32 = 131_072;
+
+    /// 公开 preset 的部署；整图尺寸另给。
+    fn compare(cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> ComparedDeployment {
+        let name = format!("公开部署，捕获 {} 种", cudagraph_capture_sizes.len());
+        let model = Qwen35ModelCfg::from_json(&config_file("qwen3_8_27b_nvfp4.json")).unwrap();
+        let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes };
+        let before = original::build("qwen35".into(), original::resolve_configs(&original::build_configs(&model, &parallel).unwrap()), bridge).unwrap();
+        let tree = before.cost_tree();
+        ComparedDeployment::new(&name, before, tree, build("qwen35".into(), &model, &parallel, bridge).unwrap())
+    }
+
+    fn capture_sizes() -> Vec<u32> {
+        [1, 2, 4].into_iter().chain((8..=256).step_by(8)).chain((272..=2048).step_by(16)).collect()
+    }
+
+    fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
+        vec![
+            ("decode 补齐 37→40", vec![group(&[], &contexts(37, 900))]),
+            ("decode 正好 40", vec![group(&[], &contexts(40, 900))]),
+            ("单 token", vec![group(&[], &[7])]),
+            ("prefill", vec![group(&[(0, 1500), (8192, 548)], &[])]),
+            ("prefill 补齐", vec![group(&[(0, 333)], &[])]),
+            ("混合", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))]),
+            ("只追加 1 个 token 的 prefill", vec![group(&[(6000, 1), (900, 1)], &contexts(9, 2000))]),
+            ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(9, 2000))]),
+            ("正好最大捕获 2048", vec![group(&[(0, 2039)], &contexts(9, 2000))]),
+            ("超过最大捕获 2049", vec![group(&[(0, 2040)], &contexts(9, 2000))]),
+        ]
+    }
+
+    #[test]
+    fn kernels_and_layouts_match_original_arch() {
+        let bridge = PerfApiBridge::structure_only();
+        compare(capture_sizes(), &bridge).assert_same_structure();
+        compare(Vec::new(), &bridge).assert_same_structure();
+    }
+
+    #[test]
+    fn rejects_the_inputs_the_original_rejects() {
+        compare(capture_sizes(), &PerfApiBridge::structure_only()).assert_same_rejections(MAX_MODEL_LEN);
+    }
+
+    #[test]
+    #[ignore = "需要 profile.db 和 Python perf_api"]
+    fn qwen35_metrics_match_original_arch() {
+        let bridge = PerfApiBridge::new().unwrap();
+        compare(capture_sizes(), &bridge).assert_same_metrics(&batches());
+        compare(Vec::new(), &bridge).assert_same_metrics(&batches());
+    }
+
+    #[test]
+    #[ignore = "需要 profile.db 和 Python perf_api"]
+    fn qwen35_missing_profile_rows() {
+        println!("公开部署缺行：{:?}", missing_profile_rows(|bridge| drop(compare(capture_sizes(), bridge))));
+    }
+
+    #[test]
+    #[ignore = "计时，用 --release"]
+    fn qwen35_eval_time() {
+        compare(capture_sizes(), &PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[5]]);
+    }
+}

@@ -473,18 +473,18 @@ impl DraftLayer {
 }
 
 /// The draft call's shapes.
-struct DraftStep {
+pub(crate) struct DraftStep {
     /// Target rows scheduled this step: the context-KV rows.
-    context_tokens: u32,
+    pub(crate) context_tokens: u32,
     /// Requests the draft graph runs (padded to its FULL graph size).
-    requests: u32,
+    pub(crate) requests: u32,
     /// `draft_tokens x requests`: the backbone's rows.
-    rows: u32,
+    pub(crate) rows: u32,
     /// `draft_tokens x` live requests: the query rows the DFlash input prep
     /// marks non-padding (`_prepare_dflash_inputs_kernel`); the graph's pad
     /// slots past them are padding.
-    scheduled_rows: u32,
-    attention: DeepseekV41AttentionTpWorkletInput,
+    pub(crate) scheduled_rows: u32,
+    pub(crate) attention: DeepseekV41AttentionTpWorkletInput,
 }
 
 /// The proposer: context KV, embedding, draft layers, head, Markov steps.
@@ -563,6 +563,8 @@ impl DsparkDraftStage {
     }
 
     fn compile(&self, b: &mut CostTreeBuilder, draft_tokens: u32) -> CostNode {
+        // Minted first because `eval` writes it first.
+        let context_kv = self.context_kv.compile(b);
         let mut embedding = vec![self.embedding.compile(b)];
         if let Some(all_reduce) = &self.embedding_all_reduce {
             embedding.push(all_reduce.compile(b));
@@ -571,7 +573,7 @@ impl DsparkDraftStage {
         CostNode::Sum(vec![
             CostNode::Labeled {
                 label: format!("{}.context_kv [every target row of the step]", self.name),
-                child: Box::new(self.context_kv.compile(b)),
+                child: Box::new(context_kv),
             },
             CostNode::Labeled {
                 label: format!("{}.embedding [draft rows]", self.name),
@@ -822,7 +824,7 @@ impl DeepseekV41VllmDsparkModel {
 
 /// Split one speculative step into the target verify input, the decode
 /// request count the sampler resamples, and the draft call's shapes.
-fn normalize_dspark_input(
+pub(crate) fn normalize_dspark_input(
     graphs: &DeepseekV41CudaGraphs,
     input: &SpeculativeArchInput,
     draft_tokens: u32,
@@ -993,6 +995,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
+            unison: false,
         };
         DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
     }

@@ -127,6 +127,34 @@ M(K + "prefill_glue", COPY, after=K + "prefill_glue")
 
 # ---------------- DSA ----------------
 D = "dsa."
+# Slots the simulator lists apart whose kernels the capture labels with another operation.
+SAME_KERNEL = {
+    "indexer.head_weights": ["glue.hidden_fp32_cast"],
+    "indexer.mqa_logits_prefill": ["prefill_glue.pool_key_gather"],
+    "indexer.expand_pools": ["indexer.prefill_expand_pools"],
+}
+DSA_GLUE_SLOTS = [
+    "prefill_glue.row_arange",
+    "prefill_glue.pool_mask_compares",
+    "prefill_glue.pool_mask_and",
+    "prefill_glue.pool_offsets_arange",
+    "prefill_glue.pool_first_row",
+    "prefill_glue.pool_rows",
+    "glue.topk_buffer_fill",
+    "prefill_glue.row_pool_counts",
+    "prefill_glue.row_starts",
+    "prefill_glue.pool_ids_to_int64",
+    "prefill_glue.positions_to_int32",
+    "prefill_glue.seq_lens_plus_one",
+    "prefill_glue.topk_buffer_copy",
+    "prefill_glue.short_positions_to_int32",
+    "prefill_glue.short_causal_fill",
+    "glue.positions_to_int32",
+    "glue.pool_ids_to_int64",
+    "glue.seq_lens_plus_one",
+    "glue.topk_buffer_copy",
+    "glue.short_decode_causal_fill",
+]
 for s, role in [("fused_qkv_a", "DSA fused Q and latent KV projection"),
                 ("q_kv_a_norm", "DSA fused q/kv RMSNorm"),
                 ("q_b_proj", "DSA query up projection"),
@@ -155,12 +183,12 @@ for s, role in [("fused_qkv_a", "DSA fused Q and latent KV projection"),
                 ("v_up", "MLA W_UV value up bmm"),
                 ("o_proj", "DSA output projection"),
 ]:
-    op(D + s, role, [D + s])
+    op(D + s, role, [D + s] + [D + extra for extra in SAME_KERNEL.get(s, ())])
 # one attention launch per iteration: the prefill-bearing variant runs every row
 op(D + "sparse_mla", "token-sparse MLA attention (one launch per iteration)",
    [D + "sparse_mla.prefill", D + "sparse_mla.decode"])
 op(D + "glue", "DSA index/mask plumbing (fills, aranges, compares, copies), with the prefill [rows, selected_k] index plumbing",
-   [D + "glue", D + "prefill_glue"])
+   [D + s for s in DSA_GLUE_SLOTS])
 
 # fused_qkv_a: plain GEMM straight into the norm, or split-K GEMM + reduce into the norm
 M(D + "fused_qkv_a", NVJ, after_name=BIGFUSE, before_name="_fused_q_kv_rmsnorm")
@@ -231,7 +259,7 @@ for s, role in [("gate_up_input_quant", "shared-expert gate/up input FP8 group q
     op(S + s, role, [S + s])
 op("moe.router", "MoE router gate GEMM (fp32 out), computed twice by the fork", ["moe.router.gate", "moe.router.gate_recompute"])
 op("moe.routed.input_quant", "routed-expert FP8 input group quant", ["input_quant"])
-op("moe.input_glue", "routed-expert input copy", ["moe.input_glue"])
+op("moe.routed.scale_transpose", "transpose of the routed input quant's fp32 scales (a1q_scale.t().contiguous())", ["moe.routed_scale_transpose"])
 op("moe.routed.fused_moe", "TRT-LLM FP8 block-scale fused MoE: routing, FC1, activation, FC2, finalize", ["fused_moe"])
 op("moe.combine_glue", "shared + routed add", ["moe.combine_glue"])
 
@@ -248,7 +276,7 @@ ffn_chain(S, [dict(after="moe.router"), dict(after_name="<none>")])
 M("moe.router", TSS)
 M("moe.router", "linearcute_dsl_ll_bf16")
 M("moe.routed.input_quant", ROUTEQ)
-M("moe.input_glue", EW, after="moe.routed.input_quant")
+M("moe.routed.scale_transpose", EW, after="moe.routed.input_quant")
 for n in ("moe::dev::routing::", "bmm_E4m3_E4m3E4m3", "bmm_Bfloat16_E4m3E4m3", "activationDeepSeekKernel",
           "moe::dev::finalize::"):
     M("moe.routed.fused_moe", n)

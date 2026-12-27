@@ -11,6 +11,7 @@ kernel kind owns its Python wire format and registry presence.
 """
 
 from profiling.kernels import (
+    all_gather,  # noqa: F401
     all_reduce,  # noqa: F401
     all_reduce_fusion,  # noqa: F401
     all_reduce_residual_rms_norm,  # noqa: F401
@@ -44,6 +45,7 @@ from profiling.kernels import (
     dsa_sparse_index_remap,  # noqa: F401
     dsa_sparse_mla_attention,  # noqa: F401
     dsa_sparse_mla_prefill,  # noqa: F401
+    dsa_sparse_mla_train_backward,  # noqa: F401
     dsa_topk_prefill,  # noqa: F401
     elementwise,  # noqa: F401
     embedding_row_gather,  # noqa: F401
@@ -51,6 +53,8 @@ from profiling.kernels import (
     engram_lookup,  # noqa: F401
     expand_swa_index,  # noqa: F401
     fa4_varlen_attention,  # noqa: F401
+    flash_attention_train_backward,  # noqa: F401
+    flash_attention_train_forward,  # noqa: F401
     fixed_collective,  # noqa: F401
     flashinfer_attn_decode,  # noqa: F401
     flashinfer_attn_prefill,  # noqa: F401
@@ -71,10 +75,13 @@ from profiling.kernels import (
     gdn_prefill_post_conv,  # noqa: F401
     gdn_recurrent_decode,  # noqa: F401
     gdn_recurrent_decode_gated_norm,  # noqa: F401
+    gemm_dgrad,  # noqa: F401
     gemm_fp32_accumulate,  # noqa: F401
     gemm_fp32_output,  # noqa: F401
+    gemm_wgrad,  # noqa: F401
     grouped_conv_residual_rms_norm,  # noqa: F401
     grouped_gemm,  # noqa: F401
+    grouped_gemm_wgrad,  # noqa: F401
     grouped_rms_norm,  # noqa: F401
     hadamard_fp8_quant,  # noqa: F401
     hadamard_fp8_quant_weight_scale,  # noqa: F401
@@ -84,6 +91,7 @@ from profiling.kernels import (
     indexed_row_copy,  # noqa: F401
     inv_rope_fp8_quant,  # noqa: F401
     kda_chunk_prefill,  # noqa: F401
+    kda_chunk_train_backward,  # noqa: F401
     kda_cp_state_exchange,  # noqa: F401
     kda_recoverssm_commit,  # noqa: F401
     kda_recoverssm_conv_verify,  # noqa: F401
@@ -121,6 +129,8 @@ from profiling.kernels import (
     moe_topk_softplus_sqrt,  # noqa: F401
     mqa_logits_prefill_chunk,  # noqa: F401
     multi_add_rms_norm,  # noqa: F401
+    multi_tensor_adam,  # noqa: F401
+    multi_tensor_l2norm,  # noqa: F401
     mxfp4_marlin_moe_gemm,  # noqa: F401
     nccl_broadcast,  # noqa: F401
     nccl_reduce,  # noqa: F401
@@ -147,9 +157,11 @@ from profiling.kernels import (
     qk_norm_rope_fp8_kv_write_pooled_index,  # noqa: F401
     qk_rms_norm_rope_gate,  # noqa: F401
     qnorm_rope_kv_insert,  # noqa: F401
+    reduce_scatter,  # noqa: F401
     rel_bias_attention,  # noqa: F401
     residual_rms_norm,  # noqa: F401
     rms_norm,  # noqa: F401
+    rms_norm_backward,  # noqa: F401
     rms_norm_mxfp8,  # noqa: F401
     row_all_gather,  # noqa: F401
     row_scatter_gather,  # noqa: F401

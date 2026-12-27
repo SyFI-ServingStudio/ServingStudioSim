@@ -23,7 +23,7 @@ use crate::io::{
 use crate::kernel_query::repo_root;
 use crate::session::{col, collect, require_columns, value_f32_list, value_f64, value_string};
 use crate::trace::manifest::{
-    node_time, BalancedFold, FlatCostNode, Manifest, ManifestDoc, ManifestSection,
+    Attribution, FlatCostNode, Manifest, ManifestDoc, ManifestSection, RankFold, TieBreak,
 };
 
 use super::achievable;
@@ -1016,7 +1016,7 @@ async fn measure_scope(
 
 /// One row's `[R0..R5]` (GPU-seconds) for the selected node: the whole-run
 /// per-leaf substitution ([`fold::leaf_limits`]) folded from the selected
-/// node with the whole-run [`BalancedFold`]. R0 is the node's CostTree wall
+/// node with the whole-run balanced [`Attribution`]. R0 is the node's CostTree wall
 /// fold; R1 equals it, since a subtree runs inside one iteration and holds no
 /// scheduler idle. Also returns the routed-expert leaves' share of R5
 /// ([`fold::RoutedWork`], GPU-seconds).
@@ -1035,7 +1035,7 @@ fn fold_row_rungs(
         .iter()
         .map(|value| (value * 1e6).round() as i64)
         .collect::<Vec<_>>();
-    let r0_ms = ancestor_scale * node_time(manifest, node_idx, &slot_ns) as f64 / 1e6;
+    let r0_ms = ancestor_scale * manifest.node_time_ns(node_idx, &slot_ns) as f64 / 1e6;
     let leaf_limits = (0..manifest.slots.len())
         .map(|slot| {
             fold::leaf_limits(
@@ -1056,12 +1056,14 @@ fn fold_row_rungs(
         })
         .collect::<Vec<_>>();
     let mut routed_ms = 0.0;
-    let folded_ms = BalancedFold::<FOLD_RUNGS>::default().fold(
-        manifest,
+    let folded_ms = manifest.attribute(
+        &mut Attribution::<FOLD_RUNGS>::default(),
         node_idx,
+        RankFold::Balanced,
+        TieBreak::Split,
         ancestor_scale,
-        &|slot| leaf_limits[slot].rungs(),
-        &mut |slot, contribution_ms| {
+        |slot| leaf_limits[slot].rungs(),
+        |slot, contribution_ms| {
             if fold_plan.routed_experts_by_slot[slot] {
                 routed_ms += fold::routed_work(
                     contribution_ms[FOLD_RUNGS - 1],
@@ -1608,7 +1610,7 @@ fn semantic_floor_values(
 mod tests {
     use super::super::grid_peaks::GridPeakRates;
     use super::*;
-    use crate::trace::manifest::LeafDesc;
+    use cost_tree::LeafDesc;
 
     fn sample_manifest() -> Manifest {
         Manifest {
@@ -1648,6 +1650,7 @@ mod tests {
                 Some("q".to_owned()),
                 Some("k".to_owned()),
             ],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         }
     }
 

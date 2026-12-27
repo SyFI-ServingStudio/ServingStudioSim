@@ -455,7 +455,7 @@ pub struct Glm53VllmNvfp4DsaMoeDflash2Model {
 }
 
 impl Glm53VllmNvfp4DsaMoeDflash2Model {
-    fn cost_tree(&self) -> CostTree {
+    pub(crate) fn cost_tree(&self) -> CostTree {
         let mut builder = CostTreeBuilder::new();
         let mut children = self.target.compile_children(&mut builder);
         children.push(CostNode::Labeled {

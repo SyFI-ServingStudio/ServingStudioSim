@@ -42,8 +42,8 @@
 //! fold a **stride-sampled** set of rows (a location's rates are near-constant
 //! across iterations) and are anchored to the exact R1 by their sampled ratio, so
 //! the ladder stays monotone and the buckets stay exact. Each rung substitutes its
-//! leaf values and re-evaluates the row's tree once (`trace::manifest::BalancedFold`):
-//! rank `Max` → mean, stream `Parallel` → max/overlap. The same walk attributes the
+//! leaf values and re-evaluates the row's tree once (`cost_tree::Attribution`):
+//! rank `Max` → mean, stream `Parallel` → its contended max. The same walk attributes the
 //! value to its leaves, which gives the additive per-kernel attribution for the
 //! kernel-level bars.
 //!

@@ -179,7 +179,7 @@ fn layer_groups(model: &MimoV2ModelCfg) -> Vec<MimoV2LayerGroup> {
 
 /// KV heads one rank stores: its share, or one whole head when TP exceeds
 /// the head count (`max(1, num_kv_heads // tp)` in `MiMoV2Attention`).
-fn kv_heads_per_rank(shape: &MimoV2AttnShape, tp: u32) -> std::result::Result<u32, BuildError> {
+pub(crate) fn kv_heads_per_rank(shape: &MimoV2AttnShape, tp: u32) -> std::result::Result<u32, BuildError> {
     let heads = shape.num_key_value_heads;
     if heads.is_multiple_of(tp) || tp.is_multiple_of(heads) {
         Ok((heads / tp).max(1))
@@ -200,7 +200,7 @@ fn page_bytes(shape: &MimoV2AttnShape, kv_heads: u32, block: u32) -> u32 {
 /// the smaller page until both pages are the same size
 /// (`unify_kv_cache_spec_page_size`): at TP4 a global layer's one KV head
 /// takes 32-token pages to match a window layer's two heads at 16.
-fn kv_page_sizes(model: &MimoV2ModelCfg, tp: u32) -> std::result::Result<(u32, u32), BuildError> {
+pub(crate) fn kv_page_sizes(model: &MimoV2ModelCfg, tp: u32) -> std::result::Result<(u32, u32), BuildError> {
     let global = page_bytes(
         &model.global_attn,
         kv_heads_per_rank(&model.global_attn, tp)?,
@@ -709,7 +709,7 @@ fn kv_group_size(layer_counts: &[u64]) -> u64 {
 /// layers of a type's last group are allocated like real ones, so they are the
 /// part's padded bytes. At TP4 the 9 global layers form one group and the 39
 /// window layers five (45 layer slots).
-fn kv_cache_layout(
+pub(crate) fn kv_cache_layout(
     model: &MimoV2ModelCfg,
     tp_size: u16,
 ) -> std::result::Result<KvCacheLayout, BuildError> {

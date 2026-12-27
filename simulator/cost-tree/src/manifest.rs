@@ -1,0 +1,336 @@
+//! `cost_manifest/worker_<pool_tag>_<worker_id>.json` 的格式：simulator 写，analyzer 读，同一份类型。
+//! 读的一侧还认两种旧写法（见 [`LeafDesc`] 的反序列化和 [`CostManifest::contention_rule`]）。
+
+use serde::{de, Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+use crate::attribution::{Attribution, TieBreak};
+use crate::fold::{subtree_value, RankFold};
+use crate::node::{ContentionRule, CostNode, FlatCostNode};
+
+/// Per-slot manifest entry: the dotted leaf name plus its kernel identity. Slot
+/// index = position in the `slot_*` parquet list columns. `kernel_config` is
+/// authoritative machine-readable input; display summaries are derived at
+/// presentation boundaries rather than duplicated here.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LeafDesc {
+    pub name: String,
+    pub kind: String,
+    pub kernel_config: Value,
+}
+
+#[derive(Deserialize)]
+struct WireLeafDesc {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    kernel_config: Option<Value>,
+    #[serde(default)]
+    config: Option<String>,
+    #[serde(default)]
+    backends: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for LeafDesc {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = WireLeafDesc::deserialize(deserializer)?;
+        let mut kernel_config = match wire.kernel_config {
+            Some(Value::Object(config)) => config,
+            Some(_) => {
+                return Err(de::Error::custom(
+                    "field `kernel_config` must be a JSON object",
+                ));
+            }
+            None => {
+                let legacy_config = wire.config.ok_or_else(|| {
+                    de::Error::custom("missing field `kernel_config` (or legacy `config`)")
+                })?;
+                let mut config = Map::new();
+                // The retired field is display text, not a parseable identity. Keep
+                // it verbatim so archived manifests remain inspectable without
+                // guessing structure from strings such as `n=... k=...`.
+                config.insert("config".to_owned(), Value::String(legacy_config));
+                config
+            }
+        };
+
+        // Some transition-era manifests carry a structured kernel config but
+        // still keep the slot-backend index space at the old top level. Normalize
+        // that representation at the read boundary; current manifests remain
+        // authoritative when they already contain `kernel_config.backends`.
+        if !kernel_config.contains_key("backends") && !wire.backends.is_empty() {
+            kernel_config.insert(
+                "backends".to_owned(),
+                Value::Array(wire.backends.into_iter().map(Value::String).collect()),
+            );
+        }
+
+        Ok(Self {
+            name: wire.name,
+            kind: wire.kind,
+            kernel_config: Value::Object(kernel_config),
+        })
+    }
+}
+
+impl LeafDesc {
+    /// Ordered best-of-N candidates. Their JSON array position is the index space
+    /// of `cost_log.slot_backend`; no duplicate manifest field is maintained.
+    pub fn backends(&self) -> Vec<String> {
+        self.kernel_config
+            .get("backends")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Serializable description of one compiled cost tree. Pairs the ordered leaf
+/// [`slots`](Self::slots) (the position→name/kind/config map for the parquet
+/// `slot_*` list columns) with the flattened aggregation [`nodes`](Self::nodes), so
+/// a consumer reading a `cost_log/` row can fold that row's `slot_time_ms` back to
+/// `total_time_ms` with [`Self::node_time_ns`].
+///
+/// [`node_labels`](Self::node_labels) recovers the composite identity that
+/// flattening drops: `node_labels[i]` is the [`CostNode::Labeled`] line (worklet
+/// kind + partition annotation) that wrapped the node now at flat index `i`, or
+/// `None`. This is what lets a downstream analyzer group slots into semantic
+/// subtrees (e.g. "the attention composite") *structurally*, without parsing dotted
+/// slot names. The label rides only this sidecar — never [`FlatCostNode`] or the
+/// hot-path aggregate (INV-5: names stay off the hot path).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CostManifest {
+    pub slots: Vec<LeafDesc>,
+    pub nodes: Vec<FlatCostNode>,
+    pub node_labels: Vec<Option<String>>,
+    /// 写这份日志的 simulator 用的争用规则。没有这个字段的是旧日志，按旧规则重算。
+    #[serde(default)]
+    pub contention_rule: ContentionRule,
+}
+
+impl CostManifest {
+    /// 当前 simulator 编出的一棵树。
+    pub fn of_tree(slots: Vec<LeafDesc>, root: &CostNode) -> Self {
+        let (nodes, node_labels) = root.flatten();
+        CostManifest {
+            slots,
+            nodes,
+            node_labels,
+            contention_rule: ContentionRule::CURRENT,
+        }
+    }
+
+    /// 没有编译出树的模型。
+    pub fn empty() -> Self {
+        CostManifest {
+            slots: Vec::new(),
+            nodes: Vec::new(),
+            node_labels: Vec::new(),
+            contention_rule: ContentionRule::CURRENT,
+        }
+    }
+
+    /// Duration (ns) of the subtree rooted at node `index`, folded the way the sim
+    /// folded it. Ancestor `Scale`s are NOT applied (this is the node's own local
+    /// fold). The root's value reproduces `total_time_ms` up to per-leaf ns
+    /// rounding. A slot missing from `slot_ns` counts as 0.
+    pub fn node_time_ns(&self, index: usize, slot_ns: &[i64]) -> i64 {
+        subtree_value(&self.nodes, index, self.contention_rule, &|slot| {
+            slot_ns.get(slot).copied().unwrap_or(0)
+        })
+    }
+
+    /// [`Attribution::attribute`]，按这份日志的争用规则。
+    #[allow(clippy::too_many_arguments)]
+    pub fn attribute<const R: usize>(
+        &self,
+        buffers: &mut Attribution<R>,
+        root: usize,
+        ranks: RankFold,
+        ties: TieBreak,
+        scale: f64,
+        leaf: impl Fn(usize) -> [f64; R],
+        visit: impl FnMut(usize, [f64; R]),
+    ) -> [f64; R] {
+        buffers.attribute(
+            &self.nodes,
+            root,
+            self.contention_rule,
+            ranks,
+            ties,
+            scale,
+            leaf,
+            visit,
+        )
+    }
+}
+
+/// One named section of a [`CostManifestDoc`]. `manifest` is `#[serde(flatten)]`,
+/// so a section serializes as `{"section": "attn", "slots": [...], "nodes": [...],
+/// ...}` — the [`CostManifest`] fields sit alongside `section`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CostManifestSection {
+    pub section: String,
+    #[serde(flatten)]
+    pub manifest: CostManifest,
+}
+
+/// The per-worker sidecar: one or more named building-block **sections**, each a
+/// [`CostManifest`]. The iter-wise path writes a single `iter` section (the whole
+/// fused iteration); the AFD layer-wise path writes one section per cost group
+/// (`attn` on the attn side; `prologue` / `pre_attn` / `post_attn` / `epilogue` on
+/// the ffn side), because those are distinct compiled trees with different slot
+/// sets. A `cost_log` row's `section` field selects which section interprets that
+/// row's `slot_*` lists — so different-shaped sections coexist in one per-worker
+/// stream (the `slot_time_ms` list is already variable-length per row).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CostManifestDoc {
+    pub sections: Vec<CostManifestSection>,
+}
+
+impl CostManifestDoc {
+    /// A single-section doc — the iter-wise form (`section = "iter"`), and the
+    /// back-compat wrapper for any model exposing one tree.
+    pub fn single(section: impl Into<String>, manifest: CostManifest) -> Self {
+        let mut doc = Self::empty();
+        doc.push(section, manifest);
+        doc
+    }
+
+    /// An empty doc — a model with no compiled tree (cost_log disabled).
+    pub fn empty() -> Self {
+        Self {
+            sections: Vec::new(),
+        }
+    }
+
+    /// Append a named section (the AFD ffn side builds up `prologue` / `pre_attn`
+    /// / `post_attn` / `epilogue`).
+    pub fn push(&mut self, section: impl Into<String>, manifest: CostManifest) {
+        self.sections.push(CostManifestSection {
+            section: section.into(),
+            manifest,
+        });
+    }
+
+    /// The sub-manifest for `section`, or `None` if this worker has no such
+    /// section (a `cost_log` row tagged with a section its manifest lacks).
+    pub fn section(&self, name: &str) -> Option<&CostManifest> {
+        self.sections
+            .iter()
+            .find(|s| s.section == name)
+            .map(|s| &s.manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一份争用规则修正之前写的 manifest（没有 `contention_rule`）：共享专家的 stream 空着时也除过 overlap。
+    const BEFORE_CONTENTION_FIX: &str = r#"{"sections": [{
+      "section": "iter",
+      "slots": [
+        {"name": "m.shared", "kind": "single_gemm", "kernel_config": {"n": {"value": 128256}, "backends": ["torch_linear"]}},
+        {"name": "m.routed", "kind": "grouped_gemm", "kernel_config": {"backends": ["torch"]}}
+      ],
+      "nodes": [
+        {"Scale": {"n": 2, "children": {"start": 1, "end": 2}}},
+        {"Parallel": {"overlap": 0.5, "children": {"start": 2, "end": 4}}},
+        {"Leaf": 0},
+        {"Leaf": 1}
+      ],
+      "node_labels": ["layer", null, null, null]
+    }]}"#;
+
+    #[test]
+    fn a_manifest_without_the_rule_field_folds_with_the_old_rule() {
+        let doc: CostManifestDoc = serde_json::from_str(BEFORE_CONTENTION_FIX).unwrap();
+        let old = doc.section("iter").unwrap();
+        assert!(doc.section("missing").is_none());
+        assert_eq!(old.slots[0].backends(), ["torch_linear"]);
+        assert_eq!(old.contention_rule, ContentionRule::AlwaysDivide);
+        assert_eq!(old.node_time_ns(0, &[0, 10]), 40);
+        assert_eq!(old.node_time_ns(0, &[1, 10]), 40);
+    }
+
+    #[test]
+    fn a_new_manifest_records_the_current_rule_and_round_trips() {
+        let root = CostNode::Parallel {
+            overlap: 0.5,
+            children: vec![CostNode::Leaf(0), CostNode::Leaf(1)],
+        };
+        let slot = |name: &str| LeafDesc {
+            name: name.to_owned(),
+            kind: "k".to_owned(),
+            kernel_config: serde_json::json!({}),
+        };
+        let doc = CostManifestDoc::single(
+            "iter",
+            CostManifest::of_tree(vec![slot("a"), slot("b")], &root),
+        );
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["sections"][0]["contention_rule"], "busy_streams");
+        let back: CostManifestDoc = serde_json::from_value(json).unwrap();
+        assert_eq!(back, doc);
+        assert_eq!(back.sections[0].manifest.node_time_ns(0, &[0, 10]), 10);
+        assert_eq!(back.sections[0].manifest.node_time_ns(0, &[1, 10]), 20);
+    }
+
+    #[test]
+    fn legacy_leaf_normalizes_config_and_top_level_backends() {
+        let leaf: LeafDesc = serde_json::from_str(
+            r#"{
+                "name": "m.qkv",
+                "kind": "single_gemm",
+                "config": "backends=torch,torch_linear n=6144 k=4096",
+                "backends": ["torch", "torch_linear"]
+            }"#,
+        )
+        .expect("deserialize legacy leaf");
+
+        assert_eq!(
+            leaf.kernel_config,
+            serde_json::json!({
+                "config": "backends=torch,torch_linear n=6144 k=4096",
+                "backends": ["torch", "torch_linear"],
+            })
+        );
+        assert_eq!(leaf.backends(), ["torch", "torch_linear"]);
+    }
+
+    #[test]
+    fn structured_config_wins_while_legacy_backends_fill_only_a_missing_list() {
+        let transitional: LeafDesc = serde_json::from_str(
+            r#"{
+                "name": "m.qkv",
+                "kind": "single_gemm",
+                "kernel_config": {"n": 6144},
+                "config": "retired display text",
+                "backends": ["torch_linear"]
+            }"#,
+        )
+        .expect("deserialize transitional leaf");
+        assert_eq!(
+            transitional.kernel_config,
+            serde_json::json!({"n": 6144, "backends": ["torch_linear"]})
+        );
+
+        let current: LeafDesc = serde_json::from_str(
+            r#"{
+                "name": "m.qkv",
+                "kind": "single_gemm",
+                "kernel_config": {"n": 6144, "backends": ["cutlass"]},
+                "backends": ["torch_linear"]
+            }"#,
+        )
+        .expect("deserialize current leaf with a redundant legacy field");
+        assert_eq!(current.backends(), ["cutlass"]);
+    }
+}

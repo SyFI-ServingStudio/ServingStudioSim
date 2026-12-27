@@ -119,13 +119,13 @@ pub(crate) const KV_BLOCK_SIZE: u32 = 128;
 /// `128 / ratio` keys (128 at ratio 1), but the `dsa_paged_mqa_logits_decode`
 /// DeepGEMM runner only builds 64-key pages (`_BLOCK_SIZE = 64`), so ratio-1
 /// scoring is priced on 64-key pages: the same keys in twice the pages.
-const RATIO1_INDEX_PAGE_FALLBACK: u32 = 64;
+pub(crate) const RATIO1_INDEX_PAGE_FALLBACK: u32 = 64;
 /// SWA page of the fused q-norm/rope/KV insert (the profiled kernel identity).
 pub(crate) const SWA_BLOCK_SIZE: u32 = 32;
 /// FlashMLA's padded per-rank Q width.
-const PADDED_HEADS: u32 = 64;
+pub(crate) const PADDED_HEADS: u32 = 64;
 /// Mega-attention prefill chunking (the profiled op identity).
-const PREFILL_CHUNK_SIZE: u32 = 4;
+pub(crate) const PREFILL_CHUNK_SIZE: u32 = 4;
 /// `--max-num-seqs 64`: the most requests a FULL decode graph holds.
 pub(crate) const MAX_NUM_SEQS: u32 = 64;
 /// Rows of TP rank 0's Engram table slice (`part_num_embeddings`, server log
@@ -2340,6 +2340,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
+            unison: false,
         }
     }
 

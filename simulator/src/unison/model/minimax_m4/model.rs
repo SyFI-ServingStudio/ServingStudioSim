@@ -1,0 +1,283 @@
+//! 整个网络：prologue（embedding）→ 层 → epilogue（LM head、按 batch 切的采样）→ draft。
+
+use std::ops::Range;
+
+use crate::arch::kv_layout::KvCachePart;
+use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, MinimaxM4ModelCfg, MinimaxM4Parallel};
+use crate::common::Fabric;
+use crate::timing::bridge::DType;
+use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::Dim;
+use crate::unison::batch::RowCountSource;
+use crate::unison::dsl::{self, program, Extent, Tensor};
+use crate::unison::model::dspark_draft::DsparkDraft;
+use crate::unison::op::{self, CommunicationGroup, ExpertGroup, GemmOutput, ExpertParallelGroup, RowsPerRank};
+
+use super::attention::Msa2AttentionBlock;
+use super::batch::{has_rows, LOGITS_ROWS, PREFIX_BROADCAST, SAMPLED_REQUESTS, SAMPLED_ROWS, SHARD_ROWS};
+use super::ffn::{DenseMlpBlock, MegaMoeBlock};
+
+/// 录制时已知的部署：组的大小、一个 rank 上的宽度、profile 网格的上限。
+#[derive(Clone)]
+pub struct Deployment {
+    pub model: MinimaxM4ModelCfg,
+    pub parallel: MinimaxM4Parallel,
+    pub tensor_parallel_size: u32,
+    pub data_parallel_size: u32,
+    pub expert_parallel_size: u32,
+    pub rows_per_request: u32,
+    pub hidden: Dim,
+    /// q 和 o 投影在一个 rank 上的头数。
+    pub heads_per_rank: Dim,
+    pub row_group: ExpertParallelGroup,
+}
+
+impl Deployment {
+    pub fn new(model: &MinimaxM4ModelCfg, parallel: &MinimaxM4Parallel) -> Self {
+        let (tensor_parallel_size, data_parallel_size) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
+        let context_parallel = parallel.attention == AttentionPlacement::ContextParallel;
+        // 一个投影组一次最多多少行：DP 组自己的预算；context parallel 是全体的一个批次，每组分到一份。
+        let group_budget = if context_parallel { parallel.max_step_rows().div_ceil(data_parallel_size) } else { parallel.max_step_rows() };
+        let max_total_tokens = group_budget.next_multiple_of(tensor_parallel_size);
+        Deployment {
+            model: model.clone(),
+            parallel: parallel.clone(),
+            tensor_parallel_size,
+            data_parallel_size,
+            expert_parallel_size: tensor_parallel_size * data_parallel_size,
+            rows_per_request: parallel.draft_tokens + 1,
+            hidden: Dim::param("hidden", model.hidden_size),
+            heads_per_rank: Dim::param("heads", model.num_attention_heads) / Dim::param("tp", tensor_parallel_size),
+            row_group: ExpertParallelGroup {
+                rank_count: tensor_parallel_size,
+                fabric: Fabric::Nvlink,
+                max_total_tokens,
+                // 满 chunk 每 rank 一样多，总行数可能落在标准网格点之间。
+                extra_total_tokens: context_parallel.then_some(max_total_tokens).into_iter().collect(),
+                max_rank_tokens_per_launch: None,
+            },
+        }
+    }
+
+    pub fn group(&self) -> CommunicationGroup {
+        CommunicationGroup { rank_count: self.tensor_parallel_size, fabric: self.row_group.fabric }
+    }
+
+    /// 残差流怎么分在组内各 rank 上：把组的行均分，或者每个 rank 是自己请求 / 自己那段的行。
+    pub fn rows_per_rank(&self) -> RowsPerRank {
+        match self.parallel.attention {
+            AttentionPlacement::HeadParallel | AttentionPlacement::DecodeContextParallel { .. } => RowsPerRank::Even(SHARD_ROWS),
+            AttentionPlacement::RequestOwned | AttentionPlacement::ContextParallel => RowsPerRank::RankBatches(RowCountSource::PaddedTokens),
+        }
+    }
+
+    /// 一个 EP rank 最多带多少行进 MoE。
+    pub fn max_expert_rank_rows(&self) -> u32 {
+        match self.parallel.attention {
+            AttentionPlacement::RequestOwned => self.parallel.max_step_rows(),
+            _ => self.row_group.max_total_tokens / self.tensor_parallel_size,
+        }
+    }
+}
+
+/// 一个投影组的残差流：上一个子层的输出还没加进去，下一个子层的 norm 做这个加法。
+#[derive(Clone, Copy)]
+pub struct GroupStream {
+    pub residual: Tensor,
+    pub sublayer_output: Tensor,
+}
+
+enum Ffn {
+    Dense(DenseMlpBlock),
+    Moe(MegaMoeBlock),
+}
+
+struct DecoderLayer {
+    attention: Msa2AttentionBlock,
+    ffn: Ffn,
+}
+
+impl DecoderLayer {
+    fn forward(&self, streams: &[GroupStream]) -> Vec<GroupStream> {
+        let attended = self.attention.forward(streams);
+        let with_output = |outputs: Vec<Tensor>| -> Vec<GroupStream> {
+            streams.iter().zip(outputs).map(|(stream, sublayer_output)| GroupStream { residual: stream.residual, sublayer_output }).collect()
+        };
+        match &self.ffn {
+            Ffn::Dense(mlp) => with_output(mlp.forward(&attended)),
+            Ffn::Moe(moe) => with_output(moe.forward(&with_output(attended))),
+        }
+    }
+}
+
+struct OutputHead {
+    final_norm: Tensor,
+    lm_head: Tensor,
+}
+
+/// 整个网络，或者流水线一个 stage 持有的连续一段层。
+pub struct MinimaxM4 {
+    deployment: Deployment,
+    /// 第一层在 checkpoint 里的编号。
+    first_layer: usize,
+    layers: Vec<DecoderLayer>,
+    /// 持有第 0 层的那段才有。
+    embedding: Option<Tensor>,
+    /// 持有最后一层的那段才有。
+    head: Option<OutputHead>,
+    num_aux_layers: u32,
+    draft: Option<DsparkDraft>,
+    /// context-parallel prefill：要广播的 cache 各部分。
+    broadcast_cache: Option<Vec<KvCachePart>>,
+}
+
+/// DeepGEMM 的 mega gate 只支持 `sqrtsoftplus`：拿它代 M4 的 `sigmoid`（GEMM、top-k、槽位映射相同，只有逐 logit 的打分不同）。
+fn gate_scoring(scoring: &str) -> String {
+    if scoring == "sigmoid" { "sqrtsoftplus".to_string() } else { scoring.to_string() }
+}
+
+impl MinimaxM4 {
+    pub fn new(deployment: Deployment, demand: &ExpertDemand, layer_range: Range<u32>, num_aux_layers: u32, draft: Option<DsparkDraft>, broadcast_cache: Option<Vec<KvCachePart>>) -> Self {
+        let model = &deployment.model;
+        let experts = ExpertGroup {
+                swiglu_limit: None,
+            rank_count: deployment.expert_parallel_size,
+            num_experts: model.n_routed_experts,
+            experts_per_token: model.num_experts_per_tok,
+            intermediate: Dim::param("moe_intermediate", model.moe_intermediate_size),
+            scoring: gate_scoring(&model.scoring_func),
+            demand: demand.clone(),
+            placement: deployment.parallel.expert_placement,
+            skew_demand: None,
+            max_rows_per_rank: deployment.max_expert_rank_rows(),
+        };
+        let layers = (layer_range.start as usize..layer_range.end as usize)
+            .map(|layer| {
+                let is_dense = layer < model.num_dense_layers() as usize;
+                DecoderLayer {
+                    attention: Msa2AttentionBlock::new(layer, &deployment, is_dense),
+                    ffn: if is_dense {
+                        Ffn::Dense(DenseMlpBlock::new(layer, &deployment))
+                    } else {
+                        Ffn::Moe(MegaMoeBlock::new(layer, &deployment, &experts))
+                    },
+                }
+            })
+            .collect();
+        let vocab_shard = Dim::param("vocab", model.vocab_size) / Dim::param("tp", deployment.tensor_parallel_size);
+        let vocab_weight = |name: &str| dsl::parameter(name, vec![vocab_shard.clone(), deployment.hidden.clone()], DType::Bf16);
+        MinimaxM4 {
+            first_layer: layer_range.start as usize,
+            layers,
+            embedding: (layer_range.start == 0).then(|| vocab_weight("embedding.weight")),
+            head: (layer_range.end == model.num_hidden_layers).then(|| OutputHead {
+                final_norm: dsl::parameter("final_norm.weight", vec![deployment.hidden.clone()], DType::Bf16),
+                lm_head: vocab_weight("lm_head.weight"),
+            }),
+            num_aux_layers,
+            draft,
+            broadcast_cache,
+            deployment,
+        }
+    }
+
+    #[program("forward")]
+    pub fn forward(&self) {
+        let deployment = &self.deployment;
+        if let Some(cache) = &self.broadcast_cache {
+            let ranks = CommunicationGroup { rank_count: deployment.expert_parallel_size, fabric: deployment.row_group.fabric };
+            dsl::on_batch(PREFIX_BROADCAST, || op::broadcast_prefixes("prefix_broadcast", cache, ranks));
+        }
+        let mut streams = match self.embedding {
+            Some(embedding) => self.per_group(|_| self.embed(embedding)),
+            None => self.receive_streams(),
+        };
+        for (index, layer) in self.layers.iter().enumerate() {
+            streams = dsl::in_layer(self.first_layer + index, || layer.forward(&streams));
+        }
+        let Some(head) = &self.head else {
+            dsl::output_port("residual", streams.iter().map(|stream| stream.residual).collect());
+            dsl::output_port("sublayer_output", streams.iter().map(|stream| stream.sublayer_output).collect());
+            return;
+        };
+        let aux_hidden = self.draft.as_ref().map(|_| self.per_group(|group| self.gather_aux_hidden(streams[group])));
+        let tokens = self.per_group(|group| self.sample(head, streams[group]));
+        dsl::output_port("tokens", tokens);
+        if let (Some(draft), Some(aux_hidden)) = (&self.draft, aux_hidden) {
+            dsl::output_port("draft_tokens", self.per_group(|group| draft.forward(aux_hidden[group])));
+        }
+    }
+
+    /// 各投影组同时跑，墙钟取最慢的；没有行的组写零。
+    fn per_group<Output>(&self, region: impl Fn(usize) -> Output) -> Vec<Output> {
+        dsl::per_rank_with_local_batch(self.deployment.data_parallel_size, |group| dsl::when(&has_rows(RowCountSource::PaddedTokens), || region(group as usize)))
+    }
+
+    /// 上一个 stage 送来的残差流和还没加进去的 FFN 输出（传输由 stage worker 计）。
+    fn receive_streams(&self) -> Vec<GroupStream> {
+        (0..self.deployment.data_parallel_size)
+            .map(|group| {
+                let receive = |what: &str| {
+                    dsl::input_port(&format!("group{group}.{what}"), vec![Extent::BatchRows(SHARD_ROWS), Extent::Fixed(self.deployment.hidden.clone())], DType::Bf16, false)
+                };
+                GroupStream { residual: receive("residual"), sublayer_output: receive("sublayer_output") }
+            })
+            .collect()
+    }
+
+    /// 词表按 rank 切：查到的部分和 reduce-scatter 到各 rank 的残差行上。
+    fn embed(&self, embedding: Tensor) -> GroupStream {
+        let deployment = &self.deployment;
+        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
+        let embedded = op::embedding_with_token_ids("embed_lookup", token_ids, embedding);
+        let sublayer_output = if deployment.tensor_parallel_size == 1 {
+            dsl::view_with_rows(embedded, SHARD_ROWS, "embedded")
+        } else {
+            op::row_reduce_scatter("embed_rs", embedded, deployment.rows_per_rank(), SHARD_ROWS, &deployment.row_group)
+        };
+        // 残差流从零开始，第 0 层的 norm 把 embedding 加进去。
+        let residual = dsl::uninitialized_activation("residual", sublayer_output.shape(), DType::Bf16, false);
+        GroupStream { residual, sublayer_output }
+    }
+
+    /// draft 读的几层隐状态，收齐到组里每个 rank：[Tokens, num_aux_layers·hidden]。
+    fn gather_aux_hidden(&self, stream: GroupStream) -> Tensor {
+        let deployment = &self.deployment;
+        let gathered = if deployment.tensor_parallel_size == 1 {
+            stream.residual
+        } else {
+            op::repeat("aux_gather", self.num_aux_layers, || {
+                op::row_all_gather("row_all_gather", &[stream.residual], deployment.rows_per_rank(), RowCountSource::PaddedTokens, &deployment.row_group)
+            })
+        };
+        let all_layers = deployment.hidden.clone() * self.num_aux_layers;
+        op::viewed_as("aux_hidden", gathered, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(all_layers)], DType::Bf16)
+    }
+
+    /// 最后的 norm、按词表切的 LM head，再按 batch 切的采样：all-to-all 把 [L, V/tp] 换成 [L/tp, V]，各自采样，收齐 token id。
+    fn sample(&self, head: &OutputHead, stream: GroupStream) -> Tensor {
+        let deployment = &self.deployment;
+        let has_tensor_parallel = deployment.tensor_parallel_size > 1;
+        let normed = op::residual_rms_norm("final_norm", stream.sublayer_output, stream.residual, head.final_norm);
+        let rows = if has_tensor_parallel {
+            op::row_all_gather("final_ag", &[normed], deployment.rows_per_rank(), RowCountSource::PaddedTokens, &deployment.row_group)
+        } else {
+            normed
+        };
+        dsl::when(&has_rows(LOGITS_ROWS), || {
+            let logits = op::gemm("lm_head", dsl::view_with_rows(rows, LOGITS_ROWS, "logits_input"), head.lm_head.transposed(), GemmOutput::New);
+            let sharded = if has_tensor_parallel { op::elementwise("batch_sharded_all_to_all", &[logits], vec![logits.last_dim()], DType::Bf16) } else { logits };
+            let vocab = Dim::param("vocab", deployment.model.vocab_size);
+            let own_logits = op::viewed_as("own_logits", sharded, vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocab)], DType::Bf16);
+            // 一个 int64 token id：两个 4 字节的列。
+            let sampled = op::elementwise("batch_sharded_sample", &[own_logits], vec![Dim::lit(2)], DType::Fp32);
+            if !has_tensor_parallel {
+                return sampled;
+            }
+            // 每个请求汇报 k + 1 个 token id 和两个计数，都是 int64。
+            let report_width = Dim::lit(2 * (deployment.rows_per_request + 2));
+            let report = op::viewed_as("request_report", sampled, vec![Extent::BatchRows(SAMPLED_REQUESTS), Extent::Fixed(report_width.clone())], DType::Fp32);
+            op::elementwise("batch_sharded_gather", &[report], vec![report_width], DType::Fp32)
+        })
+    }
+}

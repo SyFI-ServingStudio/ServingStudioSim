@@ -543,7 +543,7 @@ pub fn build_configs(
 /// state and one per speculative token); L5 adds align mode's previous-step
 /// block to vLLM's concurrency estimate only, since a running request frees
 /// it the step after it crosses a block.
-fn kv_cache_layout(
+pub(crate) fn kv_cache_layout(
     model: &Qwen4ExpModelCfg,
     parallel: &Qwen4ExpVllmParallel,
 ) -> (KvCacheLayout, u32) {

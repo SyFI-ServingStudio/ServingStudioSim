@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context};
 
 use crate::arch::build as arch_build;
-use crate::arch::{AttnArchSel, FfnArchSel};
+use crate::arch::FfnArchSel;
 use crate::common::{Fabric, SharedRequests};
 use crate::deployment::config::AfdConfig;
 use crate::orchestrator::config::{GroupSpec, PoolSpec};
@@ -31,6 +31,7 @@ use crate::orchestrator::{
 };
 use crate::timing::kernels::{P2pInterKernel, P2pInterKernelConfig};
 use crate::timing::PerfApiBridge;
+use crate::unison::deployment as unison;
 use crate::worker::{
     resolve_prefix_cache_config, AttnWorkerSel, CostSource, FfnWorkerSel, GpuCluster,
     PrefixCacheConfig, SharedGpuCluster, WorkerConfig,
@@ -128,52 +129,38 @@ impl Deployment for AfdDeployment {
         // slower side bounds). So a tp=2 ffn projecting QKV and scattering to a tp=4
         // attn pool is a valid, costable topology — each pool models its own
         // sharding. `attn_replicas` (physical attn shard count) is likewise free.
-        match (&ag.arch, &fg.arch) {
-            (
-                AttnArchSel::Qwen3AttnTp {
-                    model: am,
-                    attn_tp_size: a_tp,
-                },
-                FfnArchSel::Qwen3FfnMoe {
-                    model: fm,
-                    attn_tp_size: f_tp,
-                    ep_size,
-                    nvl_num_gpu,
-                    routing,
-                    routing_seed,
-                },
-            ) => {
-                ensure!(
-                    !am.fp8 && !fm.fp8,
-                    "afd: qwen3_ffn_moe is the BF16 provider, so both paired models must set fp8=false (attn={}, ffn={})",
-                    am.fp8,
-                    fm.fp8,
-                );
-                // Each pool's build is scoped by a single per-pool call: it
-                // activates that pool's backend overrides (run) and tags it for the
-                // enumerate walk (emit), and the guard restores both on drop — so
-                // ffn kernels never inherit attn's overrides. `build_transfer_cost`
-                // above ran with no active pool/override — the AFD QKV comm kernel
-                // is deployment-level, not part of either pool.
+        //
+        // Each pool's build is scoped by a single per-pool call: it activates that
+        // pool's backend overrides (run) and tags it for the enumerate walk (emit),
+        // and the guard restores both on drop — so ffn kernels never inherit attn's
+        // overrides. `build_transfer_cost` above ran with no active pool/override —
+        // the AFD QKV comm kernel is deployment-level, not part of either pool.
+        let (attn_spec, ffn_spec) = (ag.arch.model(), fg.arch.model());
+        let (provider, ffn_fp8) = match &fg.arch {
+            FfnArchSel::Qwen3FfnMoe { .. } => ("qwen3_ffn_moe is the BF16 provider", false),
+            FfnArchSel::Qwen3Fp8FfnMoe { .. } => ("qwen3_fp8_ffn_moe is the FP8 provider", true),
+        };
+        ensure!(
+            attn_spec.fp8 == ffn_fp8 && ffn_spec.fp8 == ffn_fp8,
+            "afd: {provider}, so both paired models must set fp8={ffn_fp8} (attn={}, ffn={})",
+            attn_spec.fp8,
+            ffn_spec.fp8,
+        );
+        ensure!(
+            attn_spec.unison == ffn_spec.unison,
+            "afd: set `unison` alike on the attn and ffn archs (attn={}, ffn={})",
+            attn_spec.unison,
+            ffn_spec.unison,
+        );
+        macro_rules! assemble {
+            ($build_attn:path, $build_ffn:path) => {{
                 let attn_model = {
                     let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
-                    Arc::new(arch_build::qwen3_attn(
-                        am, *a_tp, &ag.gpu, MODEL_NAME, bridge,
-                    )?)
+                    Arc::new($build_attn(&ag.arch, &ag.gpu, MODEL_NAME, bridge)?)
                 };
                 let ffn_model = {
                     let _scope = bridge.with_backend_overrides("ffn", cfg.backends.get("ffn"));
-                    Arc::new(arch_build::qwen3_ffn_moe(
-                        fm,
-                        *f_tp,
-                        *ep_size,
-                        *nvl_num_gpu,
-                        *routing,
-                        *routing_seed,
-                        &fg.gpu,
-                        MODEL_NAME,
-                        bridge,
-                    )?)
+                    Arc::new($build_ffn(&fg.arch, &fg.gpu, MODEL_NAME, bridge)?)
                 };
                 // The 3-slot ring needs ≥1 layer; (unlike the plan's ≥3, this M2
                 // design does not assume a slot↔layer bijection — slots are
@@ -198,64 +185,17 @@ impl Deployment for AfdDeployment {
                     // as a colocated run (the workers tag rows `attn` / `ffn`).
                     Some(cfg.io.log_dir.clone()),
                 ))
+            }};
+        }
+        if attn_spec.unison {
+            return assemble!(unison::attention_side, unison::ffn_side);
+        }
+        match &fg.arch {
+            FfnArchSel::Qwen3FfnMoe { .. } => {
+                assemble!(arch_build::qwen3_attn, arch_build::qwen3_ffn_moe)
             }
-            (
-                AttnArchSel::Qwen3AttnTp {
-                    model: am,
-                    attn_tp_size: a_tp,
-                },
-                FfnArchSel::Qwen3Fp8FfnMoe {
-                    model: fm,
-                    attn_tp_size: f_tp,
-                    ep_size,
-                    nvl_num_gpu,
-                    routing,
-                    routing_seed,
-                },
-            ) => {
-                ensure!(
-                    am.fp8 && fm.fp8,
-                    "afd: qwen3_fp8_ffn_moe is the FP8 provider, so both paired models must set fp8=true (attn={}, ffn={})",
-                    am.fp8,
-                    fm.fp8,
-                );
-                let attn_model = {
-                    let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
-                    Arc::new(arch_build::qwen3_attn(
-                        am, *a_tp, &ag.gpu, MODEL_NAME, bridge,
-                    )?)
-                };
-                let ffn_model = {
-                    let _scope = bridge.with_backend_overrides("ffn", cfg.backends.get("ffn"));
-                    Arc::new(arch_build::qwen3_fp8_ffn_moe(
-                        fm,
-                        *f_tp,
-                        *ep_size,
-                        *nvl_num_gpu,
-                        *routing,
-                        *routing_seed,
-                        &fg.gpu,
-                        MODEL_NAME,
-                        bridge,
-                    )?)
-                };
-                ensure!(
-                    crate::arch::contract::AttnLayerwiseModel::num_layers(&*attn_model) >= 1,
-                    "afd: model must have ≥1 layer"
-                );
-                Ok(assemble_afd_flow(
-                    attn_model,
-                    ffn_model,
-                    store,
-                    attn_wc,
-                    ffn_wc,
-                    ag.gpu.clone(),
-                    fg.gpu.clone(),
-                    ag.replicas,
-                    fg.replicas,
-                    cost,
-                    Some(cfg.io.log_dir.clone()),
-                ))
+            FfnArchSel::Qwen3Fp8FfnMoe { .. } => {
+                assemble!(arch_build::qwen3_attn, arch_build::qwen3_fp8_ffn_moe)
             }
         }
     }

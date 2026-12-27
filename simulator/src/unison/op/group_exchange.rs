@@ -1,0 +1,119 @@
+//! 一组 rank 之间按行收发的 NCCL 版本：每个有行的 rank 各作一次 root。结果和
+//! [`row_all_gather`](crate::unison::op::row_all_gather)、[`moe_ep_reduce_scatter`](crate::unison::op::moe_ep_reduce_scatter)（每个 rank 直接写
+//! 或读对方的显存）相同，哪种快看各 rank 的行数，部署用 [`fastest`](crate::unison::op::fastest) 逐次选。
+//!
+//! 几个 root 的调用放在一个 NCCL group 里共用环，每个字节仍各过环一次，所以按全组总字节的一次调用计价。全组没有行时不发射，调用处用
+//! `only_if` 排除。
+
+use crate::timing::kernels::{
+    NcclBroadcastKernel, NcclBroadcastKernelConfig, NcclBroadcastKernelInput, NcclBroadcastSpec, NcclReduceKernel, NcclReduceKernelConfig,
+    NcclReduceKernelInput, NcclReduceSpec,
+};
+use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use crate::unison::batch::{IterationBatch, RowCountSource};
+use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
+use crate::unison::op::{eval_atomic_op, BuiltOp, CommunicationGroup, OpDescription, RowsPerRank};
+
+fn bytes_per_row(info: &dsl::TensorInfo) -> u64 {
+    u64::from(info.last_fixed_dimension().get()) * u64::from(info.dtype.size_bytes())
+}
+
+fn group_bytes(batch: &IterationBatch, rows: RowsPerRank, rank_count: u32, bytes_per_row: u64) -> u64 {
+    rows.resolve(batch, rank_count).per_rank_tokens.into_iter().map(u64::from).sum::<u64>() * bytes_per_row
+}
+
+/// 组里每个 rank 的行 shards（形状相同）收齐到每个 rank，返回 [gathered_rows, width]。
+pub fn broadcast_rows(name: &str, shards: &[Tensor], rows_per_rank: RowsPerRank, gathered_rows: RowCountSource, group: CommunicationGroup) -> Tensor {
+    let mut shape = shards[0].shape();
+    shards.iter().for_each(|&shard| dsl::expect_shape(name, shard, &shape));
+    shape[0] = Extent::BatchRows(gathered_rows);
+    let description = BroadcastRowsOpDescription {
+        config: NcclBroadcastKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
+        rows: rows_per_rank,
+        bytes_per_row: bytes_per_row(&dsl::tensor_info(shards[0])),
+    };
+    dsl::record_op(name, Box::new(description), shards.to_vec(), vec![NewOutput { name: format!("{name}.output"), shape, dtype: shards[0].dtype() }], vec![])[0]
+}
+
+struct BroadcastRowsOpDescription {
+    config: NcclBroadcastKernelConfig,
+    rows: RowsPerRank,
+    bytes_per_row: u64,
+}
+
+impl OpDescription for BroadcastRowsOpDescription {
+    fn fold_key(&self) -> String {
+        format!("broadcast_rows {:?} rows={:?} bytes_per_row={}", self.config, self.rows, self.bytes_per_row)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<NcclBroadcastSpec>(call_name, config.compute_dtype())?;
+        let kernel = NcclBroadcastKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltBroadcastRowsOp { rank_count: self.config.num_gpus, name, kernel, rows: self.rows, bytes_per_row: self.bytes_per_row }))
+    }
+}
+
+struct BuiltBroadcastRowsOp {
+    rank_count: u32,
+    name: String,
+    kernel: NcclBroadcastKernel,
+    rows: RowsPerRank,
+    bytes_per_row: u64,
+}
+
+impl BuiltOp for BuiltBroadcastRowsOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        eval_atomic_op(&self.kernel, NcclBroadcastKernelInput { message_size_bytes: group_bytes(batch, self.rows, self.rank_count, self.bytes_per_row) }, active, evaluator);
+    }
+}
+
+/// 各 rank 对全组的行算出的部分和相加，每个 rank 取回自己的行 [shard_rows, width]。partial 代表各 rank 的那份（形状相同）。
+pub fn reduce_rows(name: &str, partial: Tensor, shard_rows: RowCountSource, group: CommunicationGroup) -> Vec<Tensor> {
+    let mut shape = partial.shape();
+    shape[0] = Extent::BatchRows(shard_rows);
+    let outputs = (0..group.rank_count).map(|rank| NewOutput { name: format!("{name}.output.dp_rank{rank}"), shape: shape.clone(), dtype: partial.dtype() }).collect();
+    let description = ReduceRowsOpDescription {
+        config: NcclReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
+        rows: RowsPerRank::RankBatches(shard_rows),
+        bytes_per_row: bytes_per_row(&dsl::tensor_info(partial)),
+    };
+    dsl::record_op(name, Box::new(description), vec![partial], outputs, vec![])
+}
+
+struct ReduceRowsOpDescription {
+    config: NcclReduceKernelConfig,
+    rows: RowsPerRank,
+    bytes_per_row: u64,
+}
+
+impl OpDescription for ReduceRowsOpDescription {
+    fn fold_key(&self) -> String {
+        format!("reduce_rows {:?} rows={:?} bytes_per_row={}", self.config, self.rows, self.bytes_per_row)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<NcclReduceSpec>(call_name, config.compute_dtype())?;
+        let kernel = NcclReduceKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltReduceRowsOp { rank_count: self.config.num_gpus, name, kernel, rows: self.rows, bytes_per_row: self.bytes_per_row }))
+    }
+}
+
+struct BuiltReduceRowsOp {
+    rank_count: u32,
+    name: String,
+    kernel: NcclReduceKernel,
+    rows: RowsPerRank,
+    bytes_per_row: u64,
+}
+
+impl BuiltOp for BuiltReduceRowsOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        eval_atomic_op(&self.kernel, NcclReduceKernelInput { message_size_bytes: group_bytes(batch, self.rows, self.rank_count, self.bytes_per_row) }, active, evaluator);
+    }
+}

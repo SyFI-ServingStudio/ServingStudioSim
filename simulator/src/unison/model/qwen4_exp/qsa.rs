@@ -1,0 +1,87 @@
+//! 稀疏 GQA（QSA）：一个没有自己权重的 indexer 给每行挑出要看的 token 组，attention 只看这些组。投影和 norm 在图里按补齐的行数跑，
+//! indexer 和 attention 在图外，只有整图重放时才按补齐的行数跑。
+//!
+//! 目标模型的层和 MTP 的第一遍每个 decode 请求 draft 数 + 1 行，MTP 之后的各遍一行；行数是 kernel 的 config，由 [`SparseAttention::forward`]
+//! 的 query_len 给出。
+
+use crate::arch::qwen4_exp_model_cfg::Qwen4ExpModelCfg;
+use crate::arch::qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpVllmParallel;
+use crate::op::attention::ring_tokens;
+use crate::timing::Dim;
+use crate::unison::batch::RowCountSource;
+use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::op::{self, AttentionHeads, GemmOutput, PagedKvCache, SparseGqaDecode, SparseGqaIndexer};
+
+use super::batch::{EAGER_ROWS, LAUNCHED_DECODES};
+use super::{linear_weight, ACTIVATION};
+
+/// 行数少时的 cooperative top-k（vLLM 自带的 CUDA kernel，SM100 有）。
+const COOPERATIVE_TOPK_BACKENDS: &[&str] = &["vllm_cuda_cooperative"];
+
+pub struct SparseAttention {
+    qkv_proj: Tensor,
+    index_proj: Tensor,
+    o_proj: Tensor,
+    raw_key_ring: Tensor,
+    heads: AttentionHeads,
+    rotary_dim: Dim,
+    indexer: SparseGqaIndexer,
+    cache: PagedKvCache,
+    longest_query_len: u32,
+}
+
+impl SparseAttention {
+    /// weights 是权重名的前缀；kv_block_size 是混合 KV 分配器定出的页大小。
+    pub fn new(weights: &str, model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel, kv_block_size: u32) -> Self {
+        assert_eq!(model.indexer_kv_heads, 1, "indexer 的 kernel 只有一个 key 头");
+        let hidden = Dim::param("hidden", model.hidden);
+        let heads = AttentionHeads {
+            query_heads: Dim::param("qsa_heads", model.qsa_heads),
+            kv_heads: Dim::param("qsa_kv_heads", model.qsa_kv_heads),
+            head_dim: Dim::param("qsa_head_dim", model.qsa_head_dim),
+        };
+        let query_width = heads.query_heads.clone() * heads.head_dim.clone();
+        let kv_width = heads.kv_heads.clone() * heads.head_dim.clone();
+        let index_width = (model.indexer_heads + model.indexer_kv_heads) * model.indexer_head_dim;
+        let ring = ring_tokens(model.indexer_compress_ratio, parallel.draft_tokens);
+        let ring_shape = vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(ring.into()), Extent::Fixed(model.indexer_head_dim.into())];
+        SparseAttention {
+            qkv_proj: linear_weight(&format!("{weights}.qsa.qkv_proj"), 2 * query_width.clone() + 2 * kv_width, hidden.clone()),
+            index_proj: linear_weight(&format!("{weights}.qsa.index_qk_proj"), index_width.into(), hidden.clone()),
+            o_proj: linear_weight(&format!("{weights}.qsa.o_proj"), hidden, query_width),
+            raw_key_ring: dsl::request_state(&format!("{weights}.qsa.raw_key_ring"), ring_shape, ACTIVATION),
+            heads,
+            rotary_dim: model.rotary_dim.into(),
+            indexer: SparseGqaIndexer {
+                query_heads: model.indexer_heads,
+                head_dim: model.indexer_head_dim,
+                compress_ratio: model.indexer_compress_ratio,
+                token_topk: model.indexer_token_topk,
+                max_position_embeddings: model.max_position_embeddings,
+                max_model_len: parallel.max_model_len,
+                kv_block_size,
+                cache_dtype: parallel.indexer_kv_dtype.dtype(),
+                cooperative_topk_backends: COOPERATIVE_TOPK_BACKENDS.to_vec(),
+            },
+            cache: PagedKvCache { dtype: parallel.kv_cache_dtype.dtype(), block_size: kv_block_size, layout: "NHD".to_string(), scale_granularity: "tensor".to_string() },
+            longest_query_len: parallel.draft_tokens + 1,
+        }
+    }
+
+    pub fn forward(&self, input: Tensor, query_len: u32) -> Tensor {
+        let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
+        let kv_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone();
+        let packed = op::gemm("qsa.qkv_proj", input, self.qkv_proj.transposed(), GemmOutput::New);
+        // `--language-model-only` 去掉了多模态的分段 rope。
+        let rotated = op::qk_rms_norm_rope_gate("qsa.qk_norm_rope_gate", packed, &self.heads, self.rotary_dim.clone(), false);
+        dsl::define_parts(rotated, &[("gate", query_width.clone()), ("query", query_width), ("key", kv_width.clone()), ("value", kv_width)]);
+        let index_query_key = op::gemm("qsa.index_qk_proj", input, self.index_proj.transposed(), GemmOutput::New);
+
+        let decode = SparseGqaDecode { query_len, longest_query_len: self.longest_query_len, launched_requests: LAUNCHED_DECODES };
+        let selection = op::sparse_gqa_indexer("qsa.indexer", dsl::view_with_rows(index_query_key, EAGER_ROWS, "qsa.eager_index_query_key"), self.raw_key_ring, &self.indexer, decode);
+        let [query, key, value] = ["query", "key", "value"].map(|part| dsl::view_with_rows(dsl::part(rotated, part), EAGER_ROWS, &format!("qsa.eager_{part}")));
+        let attended = op::sparse_gqa_attention("qsa.attention", query, key, value, selection, &self.heads, &self.cache, self.indexer.compress_ratio, RowCountSource::PaddedTokens, decode);
+        // 输出乘门没有单独的 kernel：原 arch 同样没有计这一步。
+        op::gemm("qsa.o_proj", attended, self.o_proj.transposed(), GemmOutput::New)
+    }
+}

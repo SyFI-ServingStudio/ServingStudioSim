@@ -1,0 +1,139 @@
+//! 几路残差流：子层之间的低秩 hyper-connection，和加在流上的逐层 n-gram embedding（PLE）。
+
+use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpModelCfg};
+use crate::timing::Dim;
+use crate::unison::batch::RowCountSource;
+use crate::unison::dsl::{self, Extent, Tensor};
+use crate::unison::op::{self, GemmOutput, PendingCombine, PleShortConvRequests, RowGatherTable};
+
+use super::batch::{EAGER_ROWS, NGRAM_REQUESTS, SHORT_CONV_CLASSES};
+use super::{linear_weight, ACTIVATION};
+
+/// 向下投影的输出宽度补到它的整数倍（vLLM 的 `pad_size`）。
+const DOWN_WIDTH_ALIGN: u32 = 16;
+
+/// 残差流 [PaddedTokens, stream_count·hidden]，和上一个子层还没写回去的输出。
+#[derive(Clone, Copy)]
+pub struct ResidualStreams {
+    pub streams: Tensor,
+    pub pending: Option<PendingCombine>,
+}
+
+/// 子层前的 HC 模块：写回上一个子层的输出并归一化各路，用低秩投影算出每路的门，加权平均成子层的输入。
+pub struct HyperConnection {
+    name: String,
+    norm: Tensor,
+    down: Tensor,
+    up: Tensor,
+    low_rank: Dim,
+    stream_count: u32,
+    /// 顺便算出把下一个子层的输出写回各路的 logits。最后一个模块后面没有子层，不算。
+    injects: bool,
+}
+
+impl HyperConnection {
+    /// weights 是权重名的前缀，name 是调用名的前缀。
+    pub fn new(weights: &str, name: &str, model: &Qwen4ExpModelCfg, injects: bool) -> Self {
+        let (hidden, low_rank) = (Dim::param("hidden", model.hidden), Dim::param("hc_low_rank", model.hc_lowrank));
+        let streams = hidden.clone() * model.hc_count;
+        let down_width = if injects { (model.hc_lowrank + model.hc_count).next_multiple_of(DOWN_WIDTH_ALIGN).into() } else { low_rank.clone() };
+        HyperConnection {
+            name: name.to_string(),
+            norm: dsl::parameter(&format!("{weights}.{name}.norm.weight"), vec![model.hc_count.into(), hidden], ACTIVATION),
+            down: linear_weight(&format!("{weights}.{name}.down"), down_width, streams.clone()),
+            up: linear_weight(&format!("{weights}.{name}.up"), streams, low_rank.clone()),
+            low_rank,
+            stream_count: model.hc_count,
+            injects,
+        }
+    }
+
+    /// 返回子层的输入 [PaddedTokens, hidden]，和子层输出写回时用的 logits。
+    fn mix(&self, residual: ResidualStreams) -> (Tensor, Option<Tensor>) {
+        let call = |step: &str| format!("{}.{step}", self.name);
+        let normed = match residual.pending {
+            Some(pending) => op::hc_combine_norm(&call("combine_norm"), pending, residual.streams, self.norm),
+            None => op::grouped_rms_norm(&call("grouped_norm"), residual.streams, self.norm),
+        };
+        let projected = op::gemm(&call("down"), normed, self.down.transposed(), GemmOutput::New);
+        dsl::define_parts(projected, &[("low_rank", self.low_rank.clone()), ("injection", self.stream_count.into())]);
+        let activated = op::scaled_silu(&call("silu"), dsl::part(projected, "low_rank"));
+        let gate = op::gemm(&call("up"), activated, self.up.transposed(), GemmOutput::New);
+        (op::hc_gate_mix(&call("gate_mix"), normed, gate, self.stream_count), self.injects.then(|| dsl::part(projected, "injection")))
+    }
+
+    /// 混出输入、跑子层；子层的输出留给下一个 HC 模块写回。
+    pub fn around(&self, residual: ResidualStreams, sublayer: impl FnOnce(Tensor) -> Tensor) -> ResidualStreams {
+        let (input, injection) = self.mix(residual);
+        ResidualStreams { streams: residual.streams, pending: Some(PendingCombine { sublayer_output: sublayer(input), injection }) }
+    }
+
+    /// 最后一个模块：各路混成一份 hidden。
+    pub fn merge(&self, residual: ResidualStreams) -> Tensor {
+        assert!(!self.injects, "{}: 后面没有子层", self.name);
+        self.mix(residual).0
+    }
+}
+
+/// n-gram embedding：从大表查出每个 token 的 embedding，经门控和短卷积加到残差流上。
+pub struct NgramEmbedding {
+    table: RowGatherTable,
+    residency: PleTableResidency,
+    key_value_proj: Tensor,
+    conv_state: Tensor,
+    model: Qwen4ExpModelCfg,
+}
+
+impl NgramEmbedding {
+    pub fn new(layer: usize, model: &Qwen4ExpModelCfg, residency: PleTableResidency) -> Self {
+        let hidden = Dim::param("hidden", model.hidden);
+        let streams = hidden.clone() * model.hc_count;
+        let heads = (model.ngram_size - 1) * model.heads_per_ngram;
+        assert_eq!(model.ple_embed_dim % heads, 0, "ple_embed_dim {} 应能分给 {heads} 个头", model.ple_embed_dim);
+        let table_rows = u32::try_from(model.ple_table_rows).expect("n-gram 表的行数超出 u32");
+        let state_shape = vec![Extent::BatchRows(RowCountSource::Requests), Extent::Fixed(streams.clone()), Extent::Fixed(model.ple_conv_state_len().into())];
+        NgramEmbedding {
+            table: RowGatherTable {
+                table: dsl::parameter(&format!("layers.{layer}.ple.table"), vec![table_rows.into(), (model.ple_embed_dim / heads).into()], model.ple_table_dtype),
+                heads,
+                residency: residency.as_str().to_string(),
+            },
+            residency,
+            key_value_proj: linear_weight(&format!("layers.{layer}.ple.kv_proj"), streams + hidden, model.ple_embed_dim.into()),
+            conv_state: dsl::request_state(&format!("layers.{layer}.ple.conv_state"), state_shape, ACTIVATION),
+            model: model.clone(),
+        }
+    }
+
+    /// 流要先是最新的：还没写回的子层输出单独写回一次，之后的 HC 模块没有东西可写回。
+    pub fn add_to(&self, residual: ResidualStreams, token_ids: Tensor) -> ResidualStreams {
+        let (streams, stream_count) = (residual.streams, self.model.hc_count);
+        let embed_dim = Dim::param("ple_embed_dim", self.model.ple_embed_dim);
+        let eager_ids = dsl::view_with_rows(token_ids, EAGER_ROWS, "ple.token_ids");
+        let row_ids = op::ple_ngram_ids("ple.ngram_ids", eager_ids, NGRAM_REQUESTS, self.model.ngram_size - 1, self.model.heads_per_ngram);
+        let mut looked_up = op::embedding_row_gather("ple.lookup", row_ids, &self.table);
+        if let Some(pending) = residual.pending {
+            op::hc_combine("ple.combine", pending, streams, stream_count);
+        }
+        if self.residency == PleTableResidency::HostUva {
+            // 预取缓冲抄进图自己的存储。
+            looked_up = op::elementwise("ple.finalize_copy", &[looked_up], vec![embed_dim.clone()], looked_up.dtype());
+        }
+        let mut embedding = dsl::view_with_rows(looked_up, RowCountSource::PaddedTokens, "ple.graph_embedding");
+        if embedding.dtype() != ACTIVATION {
+            for step in ["ple.dequant_cast", "ple.dequant_scale"] {
+                embedding = op::elementwise(step, &[embedding], vec![embed_dim.clone()], ACTIVATION);
+            }
+        }
+        let key_value = op::gemm("ple.kv_proj", embedding, self.key_value_proj.transposed(), GemmOutput::New);
+        dsl::define_parts(key_value, &[("key", streams.last_dim()), ("value", Dim::param("hidden", self.model.hidden))]);
+        let gated = op::ple_gate("ple.gate", dsl::part(key_value, "key"), dsl::part(key_value, "value"), streams, stream_count);
+        for class in &SHORT_CONV_CLASSES {
+            let launch = PleShortConvRequests { mode: class.mode, requests: class.requests(), tokens_per_request: class.tokens_per_request() };
+            dsl::when(&class.is_present(), || {
+                op::ple_short_conv(&format!("ple.conv_{}", class.mode), gated, streams, self.conv_state, self.model.ple_conv_dilation(), launch)
+            });
+        }
+        ResidualStreams { streams, pending: None }
+    }
+}

@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::timing::bridge::{ArgsPayload, KernelKind};
+use crate::timing::bridge::{ArgsPayload, DType, KernelKind};
 
 #[derive(Debug, Error)]
 pub enum PerfApiError {
@@ -50,6 +50,22 @@ pub enum BuildError {
 
     #[error("cache fit failed for {kind}: {reason}")]
     FitFailed { kind: KernelKind, reason: String },
+
+    /// Unison 程序（或录制它的模型）不成立：区域跨层、部署的 backend 表里有录制中没有的调用名、
+    /// 模型的部署配置不支持等。`program` 是程序或模型的名字。
+    #[error("invalid program {program}: {reason}")]
+    InvalidProgram { program: String, reason: String },
+
+    /// 部署的 `BackendDefaults` 没有给这个 kernel 候选 backend（调用名、kind + compute dtype、kind 都没有条目）。
+    #[error(
+        "no default backends for call {call} ({kind}, compute dtype {compute_dtype:?}); \
+         add a call, kind_with_dtype or kind entry to the deployment's BackendDefaults"
+    )]
+    MissingBackendDefaults {
+        call: String,
+        kind: KernelKind,
+        compute_dtype: Option<DType>,
+    },
 
     /// A config's grid cells map to different profile.db args under two of its
     /// backends in a column other than `backend`. A kernel-config record holds

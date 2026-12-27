@@ -365,8 +365,8 @@ def test_wrong_ranks_are_rejected(name: str, replacement: torch.Tensor) -> None:
 @pytest.mark.parametrize(
     ("case", "match"),
     [
-        ("q_width", "q score width must be 576"),
-        ("cache_width", "cache score width must be 576"),
+        ("q_width", r"q score width must be one of \[512, 576\]"),
+        ("cache_width", "cache score width must equal q's 576"),
         ("cache_heads", "cache must have exactly one MQA head"),
         ("query_mismatch", "selected_indices query dimension must match q"),
         ("index_heads", "selected_indices must have exactly one MQA head"),

@@ -2909,7 +2909,7 @@ def test_glm53_location_map_consumes_every_semantic_row_once():
     assert mapping["schema_version"] == 1
     assert mapping["arch_types"] == ["glm53_flash_vllm_fp8_kda_dsa_moe"]
     rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
-    assert len(rules) == len(mapping["locations"]) == 125
+    assert len(rules) == len(mapping["locations"]) == 146
     mapped = [semantic for semantics in rules.values() for semantic in semantics]
     assert len(mapped) == len(set(mapped))
     model = work_floors._model_for_spec(
@@ -3135,9 +3135,10 @@ def test_glm53_dp_attn_ep_location_maps_consume_every_semantic_row_once():
         ("dp_attn_ep_moe_ep8", "dp_attn_ep_moe_ep8"),
     ],
 )
-def test_glm53_nvfp4_location_maps_are_the_fp8_maps_less_the_shared_expert_quant(nvfp4, fp8):
-    """Same semantics as FP8: the BF16 shared expert has no input quants, and the
-    DP arch's vLLM top-k select (``router_select``) is glue like the quants."""
+def test_glm53_nvfp4_location_maps_are_the_fp8_maps_less_the_fp8_only_glue(nvfp4, fp8):
+    """Same semantics as FP8: the BF16 shared expert has no input quants, the
+    NVFP4 fused MoE takes its scales untransposed, and the DP arch's vLLM top-k
+    select (``router_select``) is glue like the quants."""
     root = G53_LOCATION_MAP.parent
     mapping = json.loads((root / f"glm53_flash_vllm_nvfp4_{nvfp4}.json").read_text())
     base = json.loads((root / f"glm53_flash_vllm_fp8_{fp8}.json").read_text())
@@ -3146,10 +3147,12 @@ def test_glm53_nvfp4_location_maps_are_the_fp8_maps_less_the_shared_expert_quant
     rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
     fp8_rules = {row["location"]: row["semantics"] for row in base["locations"]}
     dropped = {
-        loc for loc in fp8_rules if re.search(r"shared_expert\.(gate_up|down)_input_quant$", loc)
+        loc
+        for loc in fp8_rules
+        if re.search(r"shared_expert\.(gate_up|down)_input_quant$|routed_scale_transpose$", loc)
     }
     added = {loc for loc in rules if loc.endswith(".moe.router_select")}
-    assert len(dropped) == 4
+    assert len(dropped) == 6
     assert len(added) == (2 if "dp_attn" in nvfp4 else 0)
     assert all(fp8_rules[loc] == [] for loc in dropped)
     assert all(rules[loc] == [] for loc in added)

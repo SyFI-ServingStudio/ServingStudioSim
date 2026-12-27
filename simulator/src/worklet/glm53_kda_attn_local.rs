@@ -313,6 +313,7 @@ impl Glm53KdaAttnLocalWorklet {
                 kernel_size: cfg.conv_kernel_size.clone(),
                 dtype: cfg.activation_dtype,
                 state_dtype: cfg.activation_dtype,
+                weight_dtype: Some(CONV_WEIGHT_DTYPE),
             },
             conv_decode: GdnCausalConvDecodeKernelConfig {
                 backends: cfg.conv_decode_backends.clone(),
@@ -321,6 +322,7 @@ impl Glm53KdaAttnLocalWorklet {
                 kernel_size: cfg.conv_kernel_size.clone(),
                 dtype: cfg.activation_dtype,
                 state_dtype: cfg.activation_dtype,
+                weight_dtype: Some(CONV_WEIGHT_DTYPE),
                 // A verify runs `causal_conv1d_update` in its varlen form over
                 // `decode_query_len` rows per request.
                 tokens_per_request: verify.then(|| cfg.decode_query_len.into()),
@@ -698,12 +700,30 @@ impl Glm53KdaAttnLocalWorklet {
 /// (`can_use_cute_recoverssm`): an SM10x GPU, head dim 128, a width-4 conv, a
 /// 1..8-token window, and bf16 activations, conv state and SSM state.
 fn cute_recoverssm(cfg: &Glm53KdaAttnLocalWorkletConfig) -> bool {
-    matches!(compute_capability(&cfg.gpu_name), Some((10, _)))
-        && cfg.head_dim.get() == CUTE_RECOVERSSM_HEAD_DIM
-        && cfg.conv_kernel_size.get() == CUTE_RECOVERSSM_CONV_WIDTH
-        && cfg.decode_query_len <= CUTE_RECOVERSSM_MAX_WINDOW
-        && cfg.activation_dtype == DType::Bf16
-        && cfg.ssm_state_dtype == DType::Bf16
+    cfg.activation_dtype == DType::Bf16
+        && cute_recoverssm_serves(
+            &cfg.gpu_name,
+            cfg.head_dim.get(),
+            cfg.conv_kernel_size.get(),
+            cfg.decode_query_len,
+            cfg.ssm_state_dtype,
+        )
+}
+
+/// [`cute_recoverssm`] at bf16 activations, for a caller without the worklet
+/// config.
+pub(crate) fn cute_recoverssm_serves(
+    gpu_name: &str,
+    head_dim: u32,
+    conv_width: u32,
+    window: u32,
+    state_dtype: DType,
+) -> bool {
+    matches!(compute_capability(gpu_name), Some((10, _)))
+        && head_dim == CUTE_RECOVERSSM_HEAD_DIM
+        && conv_width == CUTE_RECOVERSSM_CONV_WIDTH
+        && window <= CUTE_RECOVERSSM_MAX_WINDOW
+        && state_dtype == DType::Bf16
 }
 
 /// Whether the decode short conv launches: in a decode-only iteration, and in

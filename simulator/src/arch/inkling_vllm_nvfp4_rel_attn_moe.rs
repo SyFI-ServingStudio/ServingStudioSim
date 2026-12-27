@@ -876,7 +876,7 @@ pub fn build(
 /// per-KV-head row packs K, V and the attention- and MLP-output chunks
 /// (`2 * head_dim + 2 * hidden / kv_heads`), padded to a power of two so every
 /// conv page is the same size (fork `sconv_swa_attn.py`).
-fn kv_cache_layout(model: &InklingModelCfg, tp_size: u16) -> KvCacheLayout {
+pub(crate) fn kv_cache_layout(model: &InklingModelCfg, tp_size: u16) -> KvCacheLayout {
     let bf16 = u64::from(ACTIVATION_DTYPE.size_bytes());
     let tp = u64::from(tp_size);
     let (mut global, mut swa, mut conv, mut conv_padded) = (0, 0, 0, 0);

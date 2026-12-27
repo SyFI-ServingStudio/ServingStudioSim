@@ -37,6 +37,11 @@ pub struct GdnCausalConvPrefillKernelConfig {
     #[compute_dtype]
     pub dtype: DType,
     pub state_dtype: DType,
+    /// Element type of the filter when it differs from `dtype` (fp32 beside bf16
+    /// activations in GLM-5.3-Flash and Kimi-K3.1). Unset keys the rows measured
+    /// with one dtype for both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_dtype: Option<DType>,
 }
 
 /// Physical caller input and physical `(B, L)` cache coordinates.
@@ -97,7 +102,7 @@ impl KernelSpec for GdnCausalConvPrefillSpec {
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
         grid.expand_2d(|batch_size, sequence_length| {
-            ArgsPayload::new()
+            let payload = ArgsPayload::new()
                 .with("backend", backend)
                 .with(
                     "batch_size",
@@ -111,7 +116,11 @@ impl KernelSpec for GdnCausalConvPrefillSpec {
                 .with("channels", config.channels.get())
                 .with("kernel_size", config.kernel_size.get())
                 .with("dtype", config.dtype.as_str())
-                .with("state_dtype", config.state_dtype.as_str())
+                .with("state_dtype", config.state_dtype.as_str());
+            match config.weight_dtype {
+                Some(weight_dtype) => payload.with("weight_dtype", weight_dtype.as_str()),
+                None => payload,
+            }
         })
     }
 }
@@ -140,6 +149,7 @@ mod tests {
             kernel_size: 4.into(),
             dtype: DType::Bf16,
             state_dtype: DType::Bf16,
+            weight_dtype: None,
         }
     }
 
@@ -383,5 +393,23 @@ mod tests {
             Value::from(262_144_u32)
         );
         assert!(mask[179]);
+    }
+
+    /// An fp32 filter beside bf16 activations keys its own rows; one dtype for
+    /// both keeps the old keys.
+    #[test]
+    fn weight_dtype_reaches_the_profiler_only_when_it_differs() {
+        let mut cfg = config();
+        let first = |cfg: &_| {
+            let grid = GdnCausalConvPrefillSpec::sweep_grid(cfg);
+            GdnCausalConvPrefillSpec::enumerate(cfg, &grid, "vllm_triton")[0]
+                .fields()
+                .clone()
+        };
+        assert!(!first(&cfg).contains_key("weight_dtype"));
+        assert!(cfg.describe_config().get("weight_dtype").is_none());
+        cfg.weight_dtype = Some(DType::Fp32);
+        assert_eq!(first(&cfg)["weight_dtype"], Value::from("fp32"));
+        assert_eq!(cfg.describe_config()["weight_dtype"], "fp32");
     }
 }

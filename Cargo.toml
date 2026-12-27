@@ -74,6 +74,8 @@ parquet = { version = "54", default-features = false, features = ["arrow", "zstd
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# 计时规则的唯一实现（节点、求值、归因、争用、块级 DAG），和 analyzer 共用。
+cost-tree = { path = "simulator/cost-tree" }
 # In-tree proc-macro crate that powers `#[derive(SweepCoords)]` on per-kernel
 # Input structs (see simulator/src/timing/kernels/engine.rs).
 timing-kernel-derive = { path = "simulator/timing-kernel-derive" }
@@ -82,6 +84,9 @@ timing-kernel-derive = { path = "simulator/timing-kernel-derive" }
 # ProviderSchema)]`, which generate the launcher `ParamDef` schema directly from
 # the config types so a field and its schema entry cannot drift (§11).
 schema-derive = { path = "simulator/schema-derive" }
+# In-tree proc-macro crate for the Unison DSL: `#[program]` and `#[derive(Stash)]`
+# (simulator/src/unison/).
+unison-derive = { path = "simulator/unison-derive" }
 # Maps the parsed-trace cache (sim/frontend/cache.rs) read-only, so concurrent
 # runs share one copy of a large trace in the page cache.
 memmap2 = "0.9"
@@ -142,7 +147,7 @@ debug = true
 opt-level = 2
 
 [workspace]
-members = ["simulator/timing-kernel-derive", "simulator/schema-derive", "analyzer/rust"]
+members = ["simulator/cost-tree", "simulator/timing-kernel-derive", "simulator/schema-derive", "simulator/unison-derive", "analyzer/rust"]
 # req-frontend declares its own workspace so it can also be built standalone.
 # Nested workspace roots are an error unless the outer one excludes them; the
 # path dependency above still resolves.

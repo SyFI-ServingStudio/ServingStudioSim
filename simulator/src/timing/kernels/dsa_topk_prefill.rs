@@ -10,6 +10,9 @@
 
 use crate::timing::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::timing::cache::{CacheKind, Extrapolation};
+use crate::timing::kernels::dsa_mqa_logits_prefill::{
+    exceeds_span, pooled_span, pooled_sweep_grid,
+};
 use crate::timing::kernels::engine::{register_kernel, KernelSpec};
 use crate::timing::sweep::{Axis, SweepGrid};
 use crate::timing::{KernelConfig, SweepCoords};
@@ -25,6 +28,11 @@ pub struct DsaTopkPrefillKernelConfig {
     pub logits_dtype: DType,
     pub index_dtype: String,
     pub span_mode: String,
+    /// Consecutive queries per index key (`index_kpool`): the row `i` from the
+    /// end sees `ceil(i / queries_per_key)` fewer keys. Unset, or 1, is one key
+    /// per token and keys the rows measured before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries_per_key: Option<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -48,7 +56,10 @@ impl KernelSpec for DsaTopkPrefillSpec {
 
     const KIND: KernelKind = "dsa_topk_prefill";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        if pooled_span(config.queries_per_key).is_some() {
+            return pooled_sweep_grid();
+        }
         SweepGrid::new(vec![
             Axis::values([
                 1, 2, 4, 8, 16, 32, 64, 127, 128, 129, 131, 132, 133, 255, 256, 257, 512, 1024,
@@ -67,14 +78,15 @@ impl KernelSpec for DsaTopkPrefillSpec {
         CacheKind::Cache2DLinear(Extrapolation::Product)
     }
 
-    fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        // The production backend requires 0 < num_queries <= num_keys. Keep the
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        // The Python contract bounds num_queries by the span. Keep the
         // rectangular interpolation grid, but never profile its invalid M>N corner.
         grid.expand_2d(|num_queries, num_keys| {
             let padded_logits_bytes = num_queries
                 * f64::from(logits_row_stride(num_keys as u32))
                 * f64::from(DType::Fp32.size_bytes());
-            num_queries > num_keys || padded_logits_bytes > MAX_PROFILE_ALLOCATION_BYTES
+            exceeds_span(num_queries, num_keys, config.queries_per_key)
+                || padded_logits_bytes > MAX_PROFILE_ALLOCATION_BYTES
         })
     }
 
@@ -85,7 +97,7 @@ impl KernelSpec for DsaTopkPrefillSpec {
     ) -> Vec<ArgsPayload> {
         grid.expand_2d(|num_queries, num_keys| {
             let num_keys = num_keys as u32;
-            ArgsPayload::new()
+            let payload = ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_queries", num_queries as u32)
                 .with("num_keys", num_keys)
@@ -94,7 +106,11 @@ impl KernelSpec for DsaTopkPrefillSpec {
                 .with("logits_row_stride", logits_row_stride(num_keys))
                 .with("logits_dtype", config.logits_dtype.as_str())
                 .with("index_dtype", config.index_dtype.clone())
-                .with("span_mode", config.span_mode.clone())
+                .with("span_mode", config.span_mode.clone());
+            match pooled_span(config.queries_per_key) {
+                Some(queries_per_key) => payload.with("queries_per_key", queries_per_key),
+                None => payload,
+            }
         })
     }
 }
@@ -152,6 +168,7 @@ mod tests {
             logits_dtype: DType::Fp32,
             index_dtype: "int32".to_string(),
             span_mode: "single_causal_tail".to_string(),
+            queries_per_key: None,
         }
     }
 
@@ -406,5 +423,37 @@ mod tests {
 
         assert_eq!(cfg.compute_dtype(), Some(DType::Fp32));
         assert_eq!(cfg.kv_dtype(), None);
+    }
+
+    /// A pooled indexer (`index_kpool` tokens per key) measures the diagonal
+    /// `num_queries = 4 * num_keys` its fresh prompts sit on.
+    #[test]
+    fn a_pooled_span_has_its_own_grid_and_key() {
+        let mut cfg = config();
+        let unpooled = DsaTopkPrefillSpec::sweep_grid(&cfg);
+        cfg.queries_per_key = Some(1);
+        let one = DsaTopkPrefillSpec::sweep_grid(&cfg);
+        assert_eq!(one.axes(), unpooled.axes());
+        assert!(!DsaTopkPrefillSpec::enumerate(&cfg, &one, "torch")[0]
+            .fields()
+            .contains_key("queries_per_key"));
+
+        cfg.queries_per_key = Some(4);
+        let grid = DsaTopkPrefillSpec::sweep_grid(&cfg);
+        let mask = DsaTopkPrefillSpec::infeasible_mask(&cfg, &grid);
+        let payloads = DsaTopkPrefillSpec::enumerate(&cfg, &grid, "torch");
+        assert_eq!(payloads[0].fields()["queries_per_key"], Value::from(4_u32));
+        let feasible = |queries: f64, keys: f64| {
+            let row = grid.axes()[0].iter().position(|&q| q == queries).unwrap();
+            let column = grid.axes()[1].iter().position(|&k| k == keys).unwrap();
+            !mask[row * grid.axes()[1].len() + column]
+        };
+        for keys in [
+            64.0, 192.0, 256.0, 384.0, 512.0, 1024.0, 1536.0, 2048.0, 4096.0,
+        ] {
+            assert!(feasible(4.0 * keys, keys), "{keys}");
+        }
+        assert!(!feasible(4096.0, 768.0));
+        assert_eq!(mask.iter().filter(|&&masked| !masked).count(), 300);
     }
 }

@@ -137,6 +137,7 @@ mod tests {
                 kernel_size: 4.into(),
                 dtype: DType::Bf16,
                 state_dtype: DType::Bf16,
+                weight_dtype: None,
                 tokens_per_request: None,
             },
             recurrent: GdnRecurrentDecodeKernelConfig {

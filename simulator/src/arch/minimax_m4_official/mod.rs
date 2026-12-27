@@ -17,8 +17,8 @@
 //! which the graph runs as a request at that history with one committed row.
 //! The plan's request capacity is the worker's running-request cap
 //! ([`SpeculativeUnifiedModel::max_running_requests`]).
-mod kv;
-mod weights;
+pub(crate) mod kv;
+pub(crate) mod weights;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -50,9 +50,9 @@ use crate::worklet::official_verify_head_tp::{
 };
 use anyhow::{ensure, Result};
 
-const BACKEND: &str = "minimax_msa_v2_sm103";
-const RANKS: u32 = 8;
-const PAGE_TOKENS: u32 = kv::TP7_PAGE_TOKENS;
+pub(crate) const BACKEND: &str = "minimax_msa_v2_sm103";
+pub(crate) const RANKS: u32 = 8;
+pub(crate) const PAGE_TOKENS: u32 = kv::TP7_PAGE_TOKENS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfficialStack {
@@ -61,7 +61,7 @@ pub enum OfficialStack {
 }
 
 impl OfficialStack {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Dcp8 => "dcp8",
             Self::Tp7Batch => "tp7_batch",
@@ -78,17 +78,17 @@ pub struct Plan {
     pub request_block_popularity_file: Option<PathBuf>,
 }
 
-struct ModelConfig {
-    target: MinimaxM4ModelCfg,
-    draft: ErgoDsparkCfg,
-    lookahead: u32,
-    positions: u32,
-    plan: Plan,
-    routing: OfficialFfnRouting,
+pub(crate) struct ModelConfig {
+    pub(crate) target: MinimaxM4ModelCfg,
+    pub(crate) draft: ErgoDsparkCfg,
+    pub(crate) lookahead: u32,
+    pub(crate) positions: u32,
+    pub(crate) plan: Plan,
+    pub(crate) routing: OfficialFfnRouting,
 }
 
 impl ModelConfig {
-    fn read(target: &Path, draft: &Path, plan: Plan, draft_tokens: u32) -> Result<Self> {
+    pub(crate) fn read(target: &Path, draft: &Path, plan: Plan, draft_tokens: u32) -> Result<Self> {
         #[derive(serde::Deserialize)]
         struct Source {
             index_lookahead_layers: u32,
@@ -472,13 +472,13 @@ impl OfficialModel {
 
 /// One request of the captured verify graph this step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GraphRequest {
+pub(crate) struct GraphRequest {
     /// Committed target history before the first verify row.
-    history: u32,
+    pub(crate) history: u32,
     /// Rows this verify commits (the target token plus accepted drafts).
-    committed: u32,
+    pub(crate) committed: u32,
     /// Rows the TP7 draft commit launch folds in at the start of the step.
-    previous_commit: u32,
+    pub(crate) previous_commit: u32,
 }
 
 /// The graph's requests: each resident decode at its history, and each
@@ -489,7 +489,7 @@ struct GraphRequest {
 /// committed. The speculative contract carries this step's commits only, so
 /// a resident decode's previous commit is taken as its current one: the same
 /// per-request acceptance draws, one step apart.
-fn graph_requests(group: &SpeculativeArchGroupInput) -> Vec<GraphRequest> {
+pub(crate) fn graph_requests(group: &SpeculativeArchGroupInput) -> Vec<GraphRequest> {
     let appends = group
         .prefill_chunk_pairs
         .iter()

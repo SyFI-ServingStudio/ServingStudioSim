@@ -30,6 +30,10 @@ _ROPE_DIM = 64
 _SCORE_DIM = _LATENT_DIM + _ROPE_DIM
 _VALUE_DIM = 512
 _CACHE_LAYOUT = "token_major_mqa_bf16_latent_rope"
+# GLM-5.3-Flash's rope-free MLA in BF16 (training forward): the same token-major
+# MQA cache holding the 512-wide latent alone. FlashMLA's sparse_fwd.h accepts
+# d_qk 512 as well as 576, with d_v 512 either way.
+_NOPE_CACHE_LAYOUT = "token_major_mqa_bf16_latent"
 _QUERY_CHUNK_SIZE = 8
 _CACHE_TEMPLATE_ROWS = 64
 _FLASHMLA_BACKEND = "dsa_sparse_mla_attention:vllm_flashmla_bf16"
@@ -393,14 +397,15 @@ def _build_operands(
     num_heads: int,
     selected_k: int,
     device: Any,
+    score_dim: int = _SCORE_DIM,
 ) -> _Operands:
     q = torch.empty(
-        (validated.num_queries, num_heads, _SCORE_DIM),
+        (validated.num_queries, num_heads, score_dim),
         dtype=torch.bfloat16,
         device=device,
     )
     cache = torch.empty(
-        (validated.num_cache_tokens, _NUM_KV_HEADS, _SCORE_DIM),
+        (validated.num_cache_tokens, _NUM_KV_HEADS, score_dim),
         dtype=torch.bfloat16,
         device=device,
     )
@@ -411,7 +416,7 @@ def _build_operands(
         device=device,
     )
 
-    feature = torch.linspace(-0.875, 0.875, _SCORE_DIM, device=device)
+    feature = torch.linspace(-0.875, 0.875, score_dim, device=device)
     heads = (
         torch.arange(num_heads, dtype=torch.float32, device=device) - (num_heads - 1) / 2.0
     ) / 256.0
@@ -464,7 +469,7 @@ def _torch_composite(
         valid = (indices >= 0) & (indices < num_cache_tokens)
         safe = torch.where(valid, indices, torch.zeros_like(indices))
         gathered = cache_2d.index_select(0, safe.reshape(-1)).reshape(
-            stop - start, selected_k, _SCORE_DIM
+            stop - start, selected_k, q.shape[-1]
         )
         gathered = torch.where(valid[..., None], gathered, torch.zeros_like(gathered))
 
@@ -723,6 +728,8 @@ def profile_dsa_sparse_mla_attention_torch(
     cache_layout: str,
 ) -> ComputeMetrics:
     """Profile the complete Torch semantic composite on any CUDA device."""
+    nope = rope_dim == 0
+    score_dim = _LATENT_DIM if nope else _SCORE_DIM
     validated = _validate_args(
         num_queries=num_queries,
         num_cache_tokens=num_cache_tokens,
@@ -740,6 +747,8 @@ def profile_dsa_sparse_mla_attention_torch(
         valid_counts=valid_counts,
         index_distribution=index_distribution,
         cache_layout=cache_layout,
+        expected_cache_layout=_NOPE_CACHE_LAYOUT if nope else _CACHE_LAYOUT,
+        expected_rope_dim=0 if nope else _ROPE_DIM,
     )
 
     try:
@@ -750,7 +759,12 @@ def profile_dsa_sparse_mla_attention_torch(
     try:
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(
-            torch, validated, num_heads=num_heads, selected_k=selected_k, device=device
+            torch,
+            validated,
+            num_heads=num_heads,
+            selected_k=selected_k,
+            device=device,
+            score_dim=score_dim,
         )
         _check_correctness(torch, operands, softmax_scale=float(softmax_scale))
 
@@ -770,12 +784,15 @@ def profile_dsa_sparse_mla_attention_torch(
     except Exception as exc:
         raise KernelLaunchFailed("dsa_sparse_mla_attention:torch composite failed") from exc
 
-    flops = _logical_flops(num_heads=num_heads, valid_counts=validated.valid_counts)
+    flops = _logical_flops(
+        num_heads=num_heads, valid_counts=validated.valid_counts, score_dim=score_dim
+    )
     logical_bytes = _logical_bytes(
         num_queries=num_queries,
         num_heads=num_heads,
         selected_k=selected_k,
         valid_counts=validated.valid_counts,
+        score_dim=score_dim,
     )
     seconds = time_ms / 1000.0
     return ComputeMetrics(
@@ -1026,7 +1043,13 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
     index_distribution: str,
     cache_layout: str,
 ) -> ComputeMetrics:
-    """Profile the packaged one-launch FlashMLA BF16 sparse forward callable."""
+    """Profile the packaged one-launch FlashMLA BF16 sparse forward callable.
+
+    rope_dim 64 is GLM-5.2's latent+rope layout (d_qk 576); rope_dim 0 is
+    GLM-5.3-Flash's rope-free latent (d_qk 512), the BF16 training forward.
+    """
+    nope = rope_dim == 0
+    score_dim = _LATENT_DIM if nope else _SCORE_DIM
     validated = _validate_args(
         num_queries=num_queries,
         num_cache_tokens=num_cache_tokens,
@@ -1046,6 +1069,8 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
         cache_layout=cache_layout,
         allowed_num_heads=_FLASHMLA_NUM_HEADS,
         selected_k_multiple=_FLASHMLA_MIN_TOPK_BLOCK,
+        expected_cache_layout=_NOPE_CACHE_LAYOUT if nope else _CACHE_LAYOUT,
+        expected_rope_dim=0 if nope else _ROPE_DIM,
     )
 
     try:
@@ -1058,7 +1083,12 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
         flash_mla_sparse_fwd = _load_flashmla_sparse_fwd()
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(
-            torch, validated, num_heads=num_heads, selected_k=selected_k, device=device
+            torch,
+            validated,
+            num_heads=num_heads,
+            selected_k=selected_k,
+            device=device,
+            score_dim=score_dim,
         )
         # q is consumed through TMA and cache through 16-byte cp.async;
         # the profiler constructs aligned storage and never realigns in timing.
@@ -1096,12 +1126,15 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
     except Exception as exc:
         raise KernelLaunchFailed(f"{_FLASHMLA_BACKEND} native callable failed") from exc
 
-    flops = _logical_flops(num_heads=num_heads, valid_counts=validated.valid_counts)
+    flops = _logical_flops(
+        num_heads=num_heads, valid_counts=validated.valid_counts, score_dim=score_dim
+    )
     logical_bytes = _logical_bytes(
         num_queries=num_queries,
         num_heads=num_heads,
         selected_k=selected_k,
         valid_counts=validated.valid_counts,
+        score_dim=score_dim,
     )
     seconds = time_ms / 1000.0
     return ComputeMetrics(

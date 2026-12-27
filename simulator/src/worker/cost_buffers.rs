@@ -664,7 +664,7 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use tempfile::tempdir;
 
-    use crate::timing::{CostManifest, CoverageFlags, FlatCostNode, LeafDesc, Metrics4};
+    use crate::timing::{CostManifest, CostNode, CoverageFlags, LeafDesc, Metrics4};
 
     fn leaf(time_ms: f32) -> LeafMetrics {
         LeafMetrics {
@@ -695,15 +695,14 @@ mod tests {
     fn trivial_manifest() -> CostManifestDoc {
         CostManifestDoc::single(
             "attn",
-            CostManifest {
-                slots: vec![LeafDesc {
+            CostManifest::of_tree(
+                vec![LeafDesc {
                     name: "m.test".to_owned(),
                     kind: "unit".to_owned(),
                     kernel_config: serde_json::json!({"shape": 1, "backends": ["torch"]}),
                 }],
-                nodes: vec![FlatCostNode::Leaf(0)],
-                node_labels: vec![None],
-            },
+                &CostNode::Leaf(0),
+            ),
         )
     }
 

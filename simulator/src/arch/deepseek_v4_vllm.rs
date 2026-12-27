@@ -44,7 +44,7 @@ use crate::worklet::{
 
 const ARCH_KIND: &str = "deepseek_v4_vllm";
 const CHECKPOINT_LAYERS: u32 = 43;
-const NUM_HASH_LAYERS: u32 = 3;
+pub(crate) const NUM_HASH_LAYERS: u32 = 3;
 const HIDDEN: u32 = 4096;
 const NUM_EXPERTS: u32 = 256;
 const TOP_K: u32 = 6;
@@ -52,13 +52,13 @@ const EXPERT_WIDTH: u32 = 2048;
 const VOCAB_SIZE: u32 = 129_280;
 const CYCLE_COUNT: u32 = 19;
 
-const MHC_BACKENDS: &[&str] = &["vllm_tilelang"];
-const QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
-const GEMM_BACKENDS: &[&str] = &["deepgemm"];
-const FP32_GEMM_BACKENDS: &[&str] = &["torch_cublas"];
-const CLAMPED_SWIGLU_BACKENDS: &[&str] = &["vllm_inductor"];
-const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
-const MARLIN_BACKENDS: &[&str] = &["vllm_marlin"];
+pub(crate) const MHC_BACKENDS: &[&str] = &["vllm_tilelang"];
+pub(crate) const QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
+pub(crate) const GEMM_BACKENDS: &[&str] = &["deepgemm"];
+pub(crate) const FP32_GEMM_BACKENDS: &[&str] = &["torch_cublas"];
+pub(crate) const CLAMPED_SWIGLU_BACKENDS: &[&str] = &["vllm_inductor"];
+pub(crate) const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
+pub(crate) const MARLIN_BACKENDS: &[&str] = &["vllm_marlin"];
 
 #[derive(Clone, Debug)]
 pub struct DeepseekV4ModelCfg {
@@ -392,7 +392,7 @@ pub fn build_configs(
 /// layers theirs for the last 128 tokens in 8-token blocks. Each windowed kind
 /// fills `ceil(pages / block)` groups, so it pays that many blocks per its own
 /// block of tokens. vLLM reserves one null block.
-fn kv_cache_layout(model: &DeepseekV4ModelCfg) -> KvCacheLayout {
+pub(crate) fn kv_cache_layout(model: &DeepseekV4ModelCfg) -> KvCacheLayout {
     const BLOCK_TOKENS: u64 = 256;
     const PAGE_ALIGN: u64 = 576;
     const SWA_BLOCK_TOKENS: u64 = 64;
@@ -493,7 +493,7 @@ fn kv_cache_layout(model: &DeepseekV4ModelCfg) -> KvCacheLayout {
         })
 }
 
-fn critical_contiguous_shard(ppm: &[u32], partitions: usize) -> Vec<u32> {
+pub(crate) fn critical_contiguous_shard(ppm: &[u32], partitions: usize) -> Vec<u32> {
     assert_eq!(ppm.len() % partitions, 0);
     ppm.chunks_exact(ppm.len() / partitions)
         .max_by_key(|shard| shard.iter().map(|&mass| u64::from(mass)).sum::<u64>())
@@ -931,15 +931,15 @@ impl IterwiseUnifiedModel for DeepseekV4VllmModel {
     }
 }
 
-struct NormalizedInput {
-    attention: DeepseekV4AttentionLocalWorkletInput,
-    per_rank_tokens: Vec<u32>,
-    local_tokens: u32,
-    gathered_tokens: u32,
-    logits_tokens: u32,
+pub(crate) struct NormalizedInput {
+    pub(crate) attention: DeepseekV4AttentionLocalWorkletInput,
+    pub(crate) per_rank_tokens: Vec<u32>,
+    pub(crate) local_tokens: u32,
+    pub(crate) gathered_tokens: u32,
+    pub(crate) logits_tokens: u32,
 }
 
-fn normalize_input(
+pub(crate) fn normalize_input(
     input: &UnifiedArchInput,
     ep_size: u16,
 ) -> std::result::Result<NormalizedInput, String> {
@@ -1094,6 +1094,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
+            unison: false,
         };
         DeepseekV4ModelCfg::from_json(Path::new(path), &spec).unwrap()
     }

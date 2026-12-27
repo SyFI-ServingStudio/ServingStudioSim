@@ -13,6 +13,7 @@
 //!   - `workload-plan <workload>`  — a workload's requests as a run loads them (JSON);
 //!     `workload-plan --config <config>` also checks them against the run's pools
 //!   - `trace-formats`             — the trace formats and tags a run reads (JSON)
+//!   - `unison-trace`              — one Unison training step as a Chrome trace + summary JSON
 //!
 //! All three run-like subcommands share one parse (`load_config`) → `RunConfig`
 //! (a serde enum tagged by `deployment`) → `deployment::build_flow` dispatch.
@@ -135,6 +136,15 @@ enum Cmd {
     /// Print the input file formats a run reads and the tags each can add, with
     /// their columns, as JSON.
     TraceFormats,
+    /// 生成一个 Unison 训练 step 的时间线（Chrome trace JSON，Perfetto 打开）：
+    /// 按参数建模型，每个 slot 能从 profile.db 查到就用实测、否则用占位时长，
+    /// 按 stream 排时间，trace 写到 `--output`，摘要 JSON 打到 stdout。需要
+    /// Python perf_api（PYO3_PYTHON、libpython 的 LD_LIBRARY_PATH、PYTHONPATH）。
+    UnisonTrace(simulator::unison::trace_case::TraceCase),
+    /// 导出 Unison 程序在一次迭代上的执行 IR（张量、调用、每个 slot 的 kernel
+    /// 参数和 profile.db 预测）到 `--output`，给 `profiling/program_exec` 在 GPU
+    /// 上逐个发射真实 kernel。环境要求同 `unison-trace`。
+    UnisonExport(simulator::unison::export::ExportCase),
 }
 
 #[derive(Args)]
@@ -413,6 +423,16 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         }
         Cmd::TraceFormats => {
             println!("{}", serde_json::to_string_pretty(&trace_formats())?);
+            Ok(())
+        }
+        Cmd::UnisonExport(case) => {
+            let summary = simulator::unison::export::generate(&case).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        Cmd::UnisonTrace(case) => {
+            let summary = simulator::unison::trace_case::generate(&case).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
     }

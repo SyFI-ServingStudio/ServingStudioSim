@@ -647,7 +647,7 @@ fn hybrid_block_tokens(resolved: &Qwen36LocalResolved) -> u32 {
 /// One request's cache: K and V of every gated-GQA layer per token, and one
 /// SSM + conv state per GDN layer, padded to vLLM's attention page
 /// ([`hybrid_attention_state_layout`]).
-fn kv_cache_layout(resolved: &Qwen36LocalResolved) -> KvCacheLayout {
+pub(crate) fn kv_cache_layout(resolved: &Qwen36LocalResolved) -> KvCacheLayout {
     hybrid_attention_state_layout(
         u64::from(resolved.gated_gqa.raw_cfg.kv_cache_block_size),
         u64::from(attention_page_bytes_per_token_per_layer(resolved).get()),

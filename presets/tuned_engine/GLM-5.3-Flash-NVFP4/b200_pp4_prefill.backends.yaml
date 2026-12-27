@@ -120,6 +120,8 @@ backends:
   stage/pp.dsa_moe.dsa.indexer.topk_prefill:
   - deep_select
   - vllm_cuda
+  stage/pp.dsa_moe.dsa.indexer.prefill_expand_pools:
+  - triton
   stage/pp.dsa_moe.dsa.indexer.expand_pools:
   - triton
   stage/pp.dsa_moe.dsa.q_absorb:
@@ -142,16 +144,54 @@ backends:
   - torch_mla_v_up_unpadded
   stage/pp.dsa_moe.dsa.o_proj:
   - torch_linear_vllm
-  stage/pp.dsa_moe.dsa.glue:
+  stage/pp.dsa_moe.dsa.glue.hidden_fp32_cast:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.row_arange:
   - triton
-  stage/pp.dsa_moe.dsa.prefill_glue:
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_mask_compares:
   - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_mask_and:
+  - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_offsets_arange:
+  - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_first_row:
+  - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_rows:
+  - triton
+  stage/pp.dsa_moe.dsa.glue.topk_buffer_fill:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_key_gather:
+  - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.row_pool_counts:
+  - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.row_starts:
+  - triton
+  stage/pp.dsa_moe.dsa.prefill_glue.pool_ids_to_int64:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.positions_to_int32:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.seq_lens_plus_one:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.topk_buffer_copy:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.short_positions_to_int32:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.prefill_glue.short_causal_fill:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.glue.positions_to_int32:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.glue.pool_ids_to_int64:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.glue.seq_lens_plus_one:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.glue.topk_buffer_copy:
+  - torch_vllm
+  stage/pp.dsa_moe.dsa.glue.short_decode_causal_fill:
+  - torch_vllm
   stage/pp.dsa_moe.moe.router.gate:
   - torch_cublas
   stage/pp.dsa_moe.moe.router.gate_recompute:
   - torch_cublas
-  stage/pp.dsa_moe.moe.input_glue:
-  - triton
   stage/pp.dsa_moe.moe.shared_expert.gate_up:
   - torch_linear_vllm
   stage/pp.dsa_moe.moe.shared_expert.act_and_mul:
@@ -196,8 +236,6 @@ backends:
   - torch_cublas
   stage/pp.kda_moe.moe.router.gate_recompute:
   - torch_cublas
-  stage/pp.kda_moe.moe.input_glue:
-  - triton
   stage/pp.kda_moe.moe.shared_expert.gate_up:
   - torch_linear_vllm
   stage/pp.kda_moe.moe.shared_expert.act_and_mul:

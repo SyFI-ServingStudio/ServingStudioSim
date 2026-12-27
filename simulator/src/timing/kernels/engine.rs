@@ -962,6 +962,10 @@ pub(crate) struct KernelQueryEntry {
         Option<&str>,
         &[serde_json::Value],
     ) -> anyhow::Result<serde_json::Value>,
+    /// The DB args of one launch at exactly this runtime input ([`args_at_input`]):
+    /// what a real execution of the input runs, on the sweep grid or off it.
+    pub args_at_input:
+        fn(serde_json::Value, &str, &serde_json::Value) -> anyhow::Result<serde_json::Value>,
     /// `eval` path: deserialize config, build the kernel (profiles missing grid
     /// rows), box it for interpolation. Needs the bridge.
     pub build: fn(serde_json::Value, &PerfApiBridge) -> anyhow::Result<Box<dyn CacheProbe>>,
@@ -999,11 +1003,47 @@ impl KernelQueryEntry {
             compute_dtype_override_field: <S::Config as KernelConfig>::COMPUTE_DTYPE_OVERRIDE_FIELD,
             kv_dtype_field: <S::Config as KernelConfig>::KV_DTYPE_FIELD,
             rows: rows_from_json::<S>,
+            args_at_input: args_at_input::<S>,
             build: build_probe_from_json::<S>,
             describe: describe_from_json::<S>,
             identity: identity_from_json::<S>,
         }
     }
+}
+
+/// `enumerate` over a grid whose only cell is where `input` lands: the args of
+/// the launch itself, not of the rows the cache interpolates between. On a grid
+/// point this is that point's row. No bridge, DB or GPU.
+fn args_at_input<S>(
+    config: serde_json::Value,
+    backend: &str,
+    input: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value>
+where
+    S: KernelSpec,
+    S::Config: serde::de::DeserializeOwned,
+    S::Input: serde::de::DeserializeOwned,
+{
+    let config: S::Config = serde_json::from_value(config)
+        .map_err(|e| anyhow::anyhow!("config does not match {} KernelConfig: {e}", S::KIND))?;
+    S::validate_config(&config)?;
+    let input: S::Input = serde_json::from_value(input.clone())
+        .map_err(|e| anyhow::anyhow!("input does not match {} Input: {e}", S::KIND))?;
+    let backend = *config
+        .backends()
+        .iter()
+        .find(|b| **b == backend)
+        .ok_or_else(|| anyhow::anyhow!("{} config has no backend {backend}", S::KIND))?;
+    let coords = S::cache_coords(&config, &input);
+    let cell = SweepGrid::new(coords.as_slice().iter().map(|&x| vec![x]).collect());
+    let args = S::enumerate(&config, &cell, backend);
+    anyhow::ensure!(
+        args.len() == 1,
+        "{} enumerate returned {} rows for one cell",
+        S::KIND,
+        args.len()
+    );
+    Ok(serde_json::to_value(args[0].fields())?)
 }
 
 /// The profile.db rows one kernel instance measures, and which of them each
@@ -1096,18 +1136,20 @@ where
             .iter()
             .zip(coords.as_slice())
             .map(|(axis, &x)| {
-                let last = axis.len() - 1;
-                if x < axis[0] || x > axis[last] {
-                    extrapolated = true;
-                    vec![if x < axis[0] { 0 } else { last }]
-                } else if let Some(i) = axis.iter().position(|&v| v == x) {
-                    vec![i]
-                } else {
-                    let upper = axis
-                        .iter()
-                        .position(|&v| v > x)
-                        .expect("x is inside the axis");
-                    vec![upper - 1, upper]
+                // An axis is not always ascending (`Axis::chain` keeps segment
+                // order; the caches sort), so take neighbours by value.
+                let nearest = |keep: &dyn Fn(f64) -> bool| {
+                    (0..axis.len())
+                        .filter(|&i| keep(axis[i]))
+                        .min_by(|&i, &j| (axis[i] - x).abs().total_cmp(&(axis[j] - x).abs()))
+                };
+                match (nearest(&|v| v <= x), nearest(&|v| v >= x)) {
+                    (Some(lower), Some(upper)) if lower == upper => vec![lower],
+                    (Some(lower), Some(upper)) => vec![lower, upper],
+                    (edge, other) => {
+                        extrapolated = true;
+                        vec![edge.or(other).expect("an axis has a point")]
+                    }
                 }
             })
             .collect();

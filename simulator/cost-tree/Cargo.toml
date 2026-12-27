@@ -1,0 +1,11 @@
+[package]
+name = "cost-tree"
+version = "0.1.0"
+edition = "2021"
+description = "计时规则的唯一实现：cost tree 的节点、求值、归因、争用规则，和块级 DAG。simulator 和 analyzer 共用，不依赖 PyO3"
+license-file = "../../LICENSE"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

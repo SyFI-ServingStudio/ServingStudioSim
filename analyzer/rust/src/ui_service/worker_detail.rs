@@ -26,7 +26,7 @@ use crate::session::{
     build_session, col, collect, column_f64, register_if_exists, require_columns,
     slot_backend_none, value_f32_list, value_f64, value_groups, value_str_list, value_string,
 };
-use crate::trace::manifest::{critical_child, node_time, FlatCostNode, Manifest, ManifestDoc};
+use crate::trace::manifest::{critical_child, FlatCostNode, Manifest, ManifestDoc};
 
 use super::discovery::{regular_file, DiscoveredRun};
 
@@ -989,7 +989,7 @@ async fn read_exact_rows(
     Ok(rows)
 }
 
-/// Slot times in whole ns, the unit [`node_time`] folds in.
+/// Slot times in whole ns, the unit [`Manifest::node_time_ns`] folds in.
 fn slot_ns(slot_time_ms: &[f64]) -> Vec<i64> {
     slot_time_ms
         .iter()
@@ -999,7 +999,7 @@ fn slot_ns(slot_time_ms: &[f64]) -> Vec<i64> {
 
 /// One node of the exact-operation CostTree. A leaf carries its slot time
 /// (`base`); every container carries its own wall time (`ms`, folded by
-/// [`node_time`], so the UI never re-derives it), and a `max` / `parallel`
+/// [`Manifest::node_time_ns`], so the UI never re-derives it), and a `max` / `parallel`
 /// also names its critical child by index (`critical`).
 fn tree_json(
     manifest: &Manifest,
@@ -1101,7 +1101,7 @@ fn tree_json(
 }
 
 fn node_ms(manifest: &Manifest, node_index: usize, slot_ns: &[i64]) -> f64 {
-    node_time(manifest, node_index, slot_ns) as f64 / 1e6
+    manifest.node_time_ns(node_index, slot_ns) as f64 / 1e6
 }
 
 /// The critical child's position among `children`.
@@ -1198,7 +1198,7 @@ fn column_u64(array: &arrow_array::ArrayRef) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::manifest::LeafDesc;
+    use cost_tree::LeafDesc;
 
     fn row(section: &str, layer: i16) -> ExactRow {
         ExactRow {
@@ -1262,6 +1262,7 @@ mod tests {
                 FlatCostNode::Leaf(1),
             ],
             node_labels: vec![Some("parallel".to_owned()), None, None],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         };
 
         let row = row("post_attn", 1);
@@ -1305,6 +1306,7 @@ mod tests {
                 FlatCostNode::Leaf(2),
             ],
             node_labels: vec![None; 6],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         };
         let mut row = row("iter", -1);
         row.slot_time_ms = vec![2.0, 1.0, 4.0];

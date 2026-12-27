@@ -81,7 +81,10 @@ embeds the run-global specs and fixes which **pool roles** exist:
    `SimpleDpFlow`, erasing to `Box<dyn Flow>`.
 
 That `Box<dyn Flow>` is the **single `dyn` erasure point** — each concrete model
-monomorphizes its own flow, so the per-iter cost path stays `dyn`-free.
+monomorphizes its own flow, so the per-iter cost path stays `dyn`-free. The
+exception is `arch.unison: true`: `unison::deployment` picks the model at run
+time, and its flows run on `Arc<dyn IterwiseUnifiedModel>` (or the speculative
+contract's), one virtual call per iteration.
 
 GLM-5.2 pairs with the existing `hp_unified` recipe. Its attention is TP1 local,
 so the L4 model reports one attention-DP group per EP rank; `KvCacheStore` creates

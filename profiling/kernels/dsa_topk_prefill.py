@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import BackendDoc, KernelDoc, arg
+from profiling.db.doc import BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -28,6 +28,15 @@ class DsaTopkPrefillArgs(KernelArgs):
     logits_dtype: DType = arg(doc="Element type of the input index scores.")
     index_dtype: str = arg(doc="Element type of selected key positions.")
     span_mode: str = arg(doc="Rule defining the valid key range of each query.")
+    queries_per_key: int | None = optional_arg(
+        unit="tokens",
+        absent=1,
+        doc=(
+            "Consecutive queries per index key: a pooled indexer completes one key every N "
+            "positions (4 in GLM-5.3-Flash), so the valid range grows by one key every N "
+            "queries. Absent at one key per token."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -37,14 +46,14 @@ DOC = KernelDoc(
         "After the prefill scores, the DSA indexer keeps the top_k "
         "highest-scoring keys for each query; sparse attention then reads only "
         "those. The measurement uses one sequence whose last num_queries tokens"
-        " are the queries, so query i has num_keys − num_queries + i + 1 valid "
-        "scores. Scores are FP32 in rows padded to logits_row_stride."
+        " are the queries, so query i has num_keys − ⌈(num_queries − 1 − i) / "
+        "queries_per_key⌉ valid scores. Scores are FP32 in rows padded to logits_row_stride."
     ),
     category="Attention",
     subcategory="DSA",
     formula=(
         "indices[q] = top_k(valid logits[q])",
-        "S = num_queries · (num_keys − num_queries + 1 + num_keys) / 2",
+        "S = Σ valid scores over the queries",
         "GB/s = (4 · S + 8 · num_queries + 4 · num_queries · top_k) / time",
         "SGLang GB/s = (4 · S + 8 · num_queries + 8 · num_queries · top_k) / time",
     ),

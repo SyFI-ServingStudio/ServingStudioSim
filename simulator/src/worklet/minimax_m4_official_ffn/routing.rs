@@ -161,7 +161,7 @@ impl OfficialFfnRouting {
         &self.demand[batch_size - 1]
     }
 
-    pub(super) fn grid(
+    pub(crate) fn grid(
         &self,
         stack: &str,
         weight_format: DType,

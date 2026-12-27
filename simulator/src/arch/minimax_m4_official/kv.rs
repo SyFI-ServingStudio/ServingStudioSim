@@ -25,7 +25,7 @@ pub(super) const TP7_PAGE_TOKENS: u32 = 512;
 ///
 /// Both keep the DSpark draft's KV in pools of their own on every rank.
 /// `planned_slots` index rings are preallocated per plan.
-pub(super) fn layout(
+pub(crate) fn layout(
     target: &MinimaxM4ModelCfg,
     draft: &ErgoDsparkCfg,
     stack: OfficialStack,

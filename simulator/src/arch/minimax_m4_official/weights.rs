@@ -21,7 +21,7 @@ use crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg;
 use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
 use crate::arch::weight_layout::{WeightComponent, WeightLayout, WeightPlacement, WeightRole};
 
-pub(super) fn layout(
+pub(crate) fn layout(
     target: &MinimaxM4ModelCfg,
     draft: &ErgoDsparkCfg,
     stack: OfficialStack,

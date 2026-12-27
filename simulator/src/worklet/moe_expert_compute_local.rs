@@ -203,6 +203,7 @@ impl MoeExpertComputeLocalWorklet {
             k: cfg.hidden.clone(),
             dtype: cfg.dtype,
             local_ppm: cfg.local_ppm.clone(),
+            max_global_expert_selections: None,
         };
         let down_gemm = GroupedGemmKernelConfig {
             backends: cfg.grouped_gemm_backends.clone(),
@@ -211,6 +212,7 @@ impl MoeExpertComputeLocalWorklet {
             k: cfg.moe_intermediate.clone(),
             dtype: cfg.dtype,
             local_ppm: cfg.local_ppm.clone(),
+            max_global_expert_selections: None,
         };
         let direct_fp8_gemm = |n: Dim, k: Dim| Fp8BlockscaleGroupedGemmKernelConfig {
             backends: cfg.fp8_grouped_gemm_backends.clone(),

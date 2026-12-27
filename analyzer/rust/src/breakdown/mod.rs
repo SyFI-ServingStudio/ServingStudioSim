@@ -20,14 +20,14 @@
 //!   ` [tp=4; …]` shape bracket off their `node_labels` entry.
 //! - **No `Leaf#N` indices**.
 //! - **Scale passthrough**: a `Scale{n}` stays as one line (`layer ×94`) but the
-//!   ×n is pushed into its subtree, so `disp(idx) = node_time(idx) × scale_above`
+//!   ×n is pushed into its subtree, so `disp(idx) = node_time_ns(idx) × scale_above`
 //!   and per-layer percentages are meaningful against the whole iteration (not
 //!   ~1/94 fragments).
 //! - **Repeated parallel siblings collapse** to one representative + `×N`; for a
 //!   `Max` parent the representative's time column shows the max (bottleneck) member
 //!   and the `×N` line trails `avg … us` — the gap is the expert-load skew signal
 //!   (cf. the MoE per-rank-load v1 floor).
-//! - **Critical path** = greedy max-`node_time` child descent from the root, flagged
+//! - **Critical path** = greedy max-`node_time_ns` child descent from the root, flagged
 //!   with a `▸` gutter (and bold when colored); other rows get a blank gutter. When
 //!   colored, the timing cell is tinted by node type: non-leaf blue, leaf white.
 
@@ -45,7 +45,7 @@ use crate::session::{
     col, collect, column_f64, register_cost_log, require_columns, value_f32_list, value_f64,
     value_groups, value_string, GroupInput, COST_LOG_TABLE,
 };
-use crate::trace::manifest::{node_time, FlatCostNode, Manifest};
+use crate::trace::manifest::{FlatCostNode, Manifest};
 
 /// Columns the breakdown reads from `cost_log` (drift-guarded). `groups` (the
 /// per-HP-group arch input) is the one column `analyze trace` doesn't need.
@@ -279,9 +279,8 @@ async fn scalar_count(ctx: &SessionContext, where_clause: &str) -> Result<usize>
 
 // ── time fold ──────────────────────────────────────────────────────────────
 
-// `node_time` (the local cost fold: Leaf=slot, Sum=Σ, Max=max/overlap,
-// Scale=n×child) now lives in `crate::trace::manifest` — shared with
-// `trace::place`'s critical-path collapse — and is imported at the top.
+// The local cost fold is `Manifest::node_time_ns` (the `cost-tree` crate), shared
+// with `trace::place`'s critical-path collapse and the simulator.
 
 // ── labels ─────────────────────────────────────────────────────────────────
 
@@ -426,7 +425,7 @@ fn rep_of(m: &Manifest, g: &Group, is_max: bool, slot_ns: &[i64]) -> usize {
     if is_max {
         *g.members
             .iter()
-            .max_by_key(|&&c| node_time(m, c, slot_ns))
+            .max_by_key(|&&c| m.node_time_ns(c, slot_ns))
             .unwrap()
     } else {
         g.members[0]
@@ -439,7 +438,7 @@ fn rep_of(m: &Manifest, g: &Group, is_max: bool, slot_ns: &[i64]) -> usize {
 /// so its char count is its visible width); `time_ns` is the scale-applied
 /// "whole-iteration contribution". `is_leaf` tints the row (non-leaf blue, leaf
 /// white); `critical` adds bold + the `▸` gutter. `node`, `depth`, `label`,
-/// `own_ns` (the node's own [`node_time`], one instance) and `repeat` are the
+/// `own_ns` (the node's own [`Manifest::node_time_ns`], one instance) and `repeat` are the
 /// same row in fields, for the JSON twin.
 struct Line {
     plain: String,
@@ -488,7 +487,7 @@ impl<'a> Renderer<'a> {
         repeat: Option<Repeat>,
         out: &mut Vec<Line>,
     ) {
-        let own = node_time(self.m, idx, self.slot_ns);
+        let own = self.m.node_time_ns(idx, self.slot_ns);
         let disp = own.saturating_mul(scale);
         let pct = if self.root_ns > 0 {
             disp as f64 / self.root_ns as f64 * 100.0
@@ -553,11 +552,8 @@ impl<'a> Renderer<'a> {
                     .iter()
                     .enumerate()
                     .max_by_key(|(_, g)| {
-                        node_time(
-                            self.m,
-                            rep_of(self.m, g, is_max, self.slot_ns),
-                            self.slot_ns,
-                        )
+                        self.m
+                            .node_time_ns(rep_of(self.m, g, is_max, self.slot_ns), self.slot_ns)
                     })
                     .map(|(gi, _)| gi);
                 let n_groups = groups.len();
@@ -593,7 +589,7 @@ impl<'a> Renderer<'a> {
         let times: Vec<i64> = g
             .members
             .iter()
-            .map(|&c| node_time(self.m, c, self.slot_ns).saturating_mul(scale))
+            .map(|&c| self.m.node_time_ns(c, self.slot_ns).saturating_mul(scale))
             .collect();
         times.iter().sum::<i64>() / times.len() as i64
     }
@@ -601,7 +597,7 @@ impl<'a> Renderer<'a> {
 
 /// One iteration's tree rows (header excluded), root first, in display order.
 fn tree_lines(m: &Manifest, slot_ns: &[i64]) -> Vec<Line> {
-    let root_ns = node_time(m, 0, slot_ns);
+    let root_ns = m.node_time_ns(0, slot_ns);
     let r = Renderer {
         m,
         slot_ns,
@@ -822,16 +818,16 @@ mod tests {
         let m = mixed();
         // a=10, b=8, c=4, d=5. Max{2}[8,4]=4; Scale{3}(4)=12; Sum(10,12,5)=27.
         let slot_ns = [10i64, 8, 4, 5];
-        assert_eq!(node_time(&m, 0, &slot_ns), 27);
-        assert_eq!(node_time(&m, 4, &slot_ns), 4, "Max{{2}}[8,4]");
-        assert_eq!(node_time(&m, 2, &slot_ns), 12, "Scale{{3}}(4)");
+        assert_eq!(m.node_time_ns(0, &slot_ns), 27);
+        assert_eq!(m.node_time_ns(4, &slot_ns), 4, "Max{{2}}[8,4]");
+        assert_eq!(m.node_time_ns(2, &slot_ns), 12, "Scale{{3}}(4)");
     }
 
     #[test]
     fn scale_passthrough_makes_layer_full_contribution() {
         let m = mixed();
         let slot_ns = [10i64, 8, 4, 5];
-        let root_ns = node_time(&m, 0, &slot_ns);
+        let root_ns = m.node_time_ns(0, &slot_ns);
         let r = Renderer {
             m: &m,
             slot_ns: &slot_ns,
@@ -929,7 +925,7 @@ mod tests {
     fn collapses_identical_siblings_with_avg() {
         let m = two_experts();
         let slot_ns = [10i64, 6]; // expert times differ (skew)
-        let root_ns = node_time(&m, 0, &slot_ns);
+        let root_ns = m.node_time_ns(0, &slot_ns);
         let r = Renderer {
             m: &m,
             slot_ns: &slot_ns,
@@ -956,7 +952,7 @@ mod tests {
     fn critical_path_is_the_max_child_chain() {
         let m = mixed();
         let slot_ns = [10i64, 8, 4, 5];
-        let root_ns = node_time(&m, 0, &slot_ns);
+        let root_ns = m.node_time_ns(0, &slot_ns);
         let r = Renderer {
             m: &m,
             slot_ns: &slot_ns,

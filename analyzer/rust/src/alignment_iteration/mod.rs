@@ -38,7 +38,9 @@ use crate::io::{read_cost_manifests, resolve_artifact_path};
 use crate::session::{
     col, collect, register_if_exists, require_columns, value_f32_list, value_f64,
 };
-use crate::trace::manifest::{node_time, FlatCostNode, Manifest, ManifestDoc};
+use crate::trace::manifest::{
+    Attribution, FlatCostNode, Manifest, ManifestDoc, RankFold, TieBreak,
+};
 
 /// Sibling of the payload holding one iteration's kernel breakdown per line.
 const BREAKDOWN_DETAIL_FILE: &str = "alignment_iteration_breakdowns.jsonl.zst";
@@ -2124,7 +2126,7 @@ async fn load_sim_cases(
             let total_ms = value_f64(totals, row)?;
             let slot_ms = value_f32_list(slots, row)?;
             let slot_ns: Vec<i64> = slot_ms.iter().map(|v| (v * 1e6).round() as i64).collect();
-            let reconstructed_ms = node_time(manifest, 0, &slot_ns) as f64 / 1e6;
+            let reconstructed_ms = manifest.node_time_ns(0, &slot_ns) as f64 / 1e6;
             ensure!(
                 (reconstructed_ms - total_ms).abs() <= (total_ms.abs() * 1e-3).max(1e-6),
                 "case {case_index}: cost-tree total {reconstructed_ms:.6} ms != row total {total_ms:.6} ms"
@@ -2266,8 +2268,6 @@ fn leaf_scales(manifest: &Manifest) -> Result<Vec<u64>> {
 /// the CostTree root. A `Max` selects its slowest child; exact ties retain the
 /// first child, which is the stable rank-0 branch for EP fan-out trees.
 fn critical_path_leaf_ms(manifest: &Manifest, slot_ms: &[f64]) -> Result<Vec<f64>> {
-    const TIME_EPSILON_MS: f64 = 1e-12;
-
     ensure!(!manifest.nodes.is_empty(), "cost manifest has no root node");
     ensure!(
         slot_ms.len() == manifest.slots.len(),
@@ -2276,9 +2276,8 @@ fn critical_path_leaf_ms(manifest: &Manifest, slot_ms: &[f64]) -> Result<Vec<f64
         manifest.slots.len(),
     );
 
-    let mut node_times = vec![0.0; manifest.nodes.len()];
-    for index in (0..manifest.nodes.len()).rev() {
-        node_times[index] = match &manifest.nodes[index] {
+    for (index, node) in manifest.nodes.iter().enumerate() {
+        match node {
             FlatCostNode::Leaf(slot) => {
                 let value = *slot_ms.get(*slot).with_context(|| {
                     format!("cost-tree leaf node {index} references missing slot {slot}")
@@ -2287,60 +2286,37 @@ fn critical_path_leaf_ms(manifest: &Manifest, slot_ms: &[f64]) -> Result<Vec<f64
                     value.is_finite() && value >= 0.0,
                     "slot {slot} has invalid time {value}"
                 );
-                value
             }
             FlatCostNode::Sum { children } => {
                 validate_child_range(manifest, index, children, "Sum")?;
-                children.clone().map(|child| node_times[child]).sum()
             }
-            FlatCostNode::Max { overlap, children }
-            | FlatCostNode::Parallel { overlap, children } => {
+            FlatCostNode::Max { children, .. } | FlatCostNode::Parallel { children, .. } => {
                 validate_child_range(manifest, index, children, "Max")?;
-                let critical_child = first_max_child(children.clone(), &node_times);
-                node_times[critical_child] / f64::from(*overlap).max(TIME_EPSILON_MS)
             }
-            FlatCostNode::Scale { n, children } => {
+            FlatCostNode::Scale { children, .. } => {
                 validate_child_range(manifest, index, children, "Scale")?;
                 ensure!(
                     children.len() == 1,
                     "Scale node {index} must own exactly one child"
                 );
-                f64::from(*n) * node_times[children.start]
             }
-        };
+        }
     }
 
-    let mut node_weights = vec![0.0; manifest.nodes.len()];
     let mut leaf_ms = vec![0.0; slot_ms.len()];
-    node_weights[0] = 1.0;
-    for index in 0..manifest.nodes.len() {
-        let weight = node_weights[index];
-        if weight == 0.0 {
-            continue;
-        }
-        match &manifest.nodes[index] {
-            FlatCostNode::Leaf(slot) => leaf_ms[*slot] += slot_ms[*slot] * weight,
-            FlatCostNode::Sum { children } => {
-                for child in children.clone() {
-                    node_weights[child] += weight;
-                }
-            }
-            FlatCostNode::Scale { n, children } => {
-                node_weights[children.start] += weight * f64::from(*n);
-            }
-            FlatCostNode::Max { overlap, children }
-            | FlatCostNode::Parallel { overlap, children } => {
-                let critical_child = first_max_child(children.clone(), &node_times);
-                node_weights[critical_child] += weight / f64::from(*overlap).max(TIME_EPSILON_MS);
-            }
-        }
-    }
-
+    let [root_ms] = manifest.attribute(
+        &mut Attribution::default(),
+        0,
+        RankFold::Slowest,
+        TieBreak::First,
+        1.0,
+        |slot| [slot_ms[slot]],
+        |slot, [contribution_ms]| leaf_ms[slot] += contribution_ms,
+    );
     let attributed_ms: f64 = leaf_ms.iter().sum();
     ensure!(
-        (attributed_ms - node_times[0]).abs() <= (node_times[0].abs() * 1e-9).max(1e-9),
-        "critical-path leaf attribution {attributed_ms:.9} ms != root {:.9} ms",
-        node_times[0],
+        (attributed_ms - root_ms).abs() <= (root_ms.abs() * 1e-9).max(1e-9),
+        "critical-path leaf attribution {attributed_ms:.9} ms != root {root_ms:.9} ms"
     );
     Ok(leaf_ms)
 }
@@ -2356,16 +2332,6 @@ fn validate_child_range(
         "{kind} node {index} has invalid children {children:?}"
     );
     Ok(())
-}
-
-fn first_max_child(children: std::ops::Range<usize>, node_times: &[f64]) -> usize {
-    let mut critical_child = children.start;
-    for child in children.start + 1..children.end {
-        if node_times[child] > node_times[critical_child] {
-            critical_child = child;
-        }
-    }
-    critical_child
 }
 
 impl CompiledInventory {
@@ -3262,7 +3228,7 @@ fn incomplete_device_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::manifest::LeafDesc;
+    use cost_tree::LeafDesc;
 
     fn record(value: Value) -> EncodedRecord {
         encode_record(serde_json::to_vec(&value).unwrap()).unwrap()
@@ -3390,6 +3356,7 @@ mod tests {
                 FlatCostNode::Leaf(2),
             ],
             node_labels: vec![None; 6],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         };
 
         // Root = 4 + 2 * (max(6, 10) / 2) = 14. Only c is critical.
@@ -3412,6 +3379,7 @@ mod tests {
                 FlatCostNode::Leaf(1),
             ],
             node_labels: vec![None; 3],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         };
 
         assert_eq!(
@@ -3461,6 +3429,7 @@ mod tests {
                 None,
                 None,
             ],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         };
 
         assert_eq!(

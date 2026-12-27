@@ -29,8 +29,8 @@
 //! the Hadamard quant) carry an effective-bandwidth byte factor anchored to
 //! the measured T = 2048 kernels, and a prefill-bearing iteration adds its
 //! `[rows, selected_k]` index plumbing (`prefill_glue`).
-//! [`DsaGlue::ForkLaunchList`] prices the glue by the fork's own decode
-//! launches instead, and [`Glm53DsaFront`] replaces groups of the fork's
+//! [`DsaGlue::ForkLaunchList`] prices the glue by the fork's own launches
+//! instead, and [`Glm53DsaFront`] replaces groups of the fork's
 //! launches with fused kernels; the replaced slots stay in the tree and bill
 //! zero.
 //!
@@ -70,9 +70,10 @@ use crate::timing::kernels::{
     GemmFp32OutputKernelInput, HadamardFp8QuantKernel, HadamardFp8QuantKernelConfig,
     HadamardFp8QuantKernelInput, HadamardFp8QuantWeightScaleKernel,
     HadamardFp8QuantWeightScaleKernelConfig, HadamardFp8QuantWeightScaleKernelInput,
-    QKvRmsNormKernel, QKvRmsNormKernelConfig, QKvRmsNormKernelInput, SingleGemmKernel,
-    SingleGemmKernelConfig, SingleGemmKernelInput, StaticFp8QuantKernel,
-    StaticFp8QuantKernelConfig, StaticFp8QuantKernelInput,
+    MlaCacheAppendKernel, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, QKvRmsNormKernel,
+    QKvRmsNormKernelConfig, QKvRmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
+    SingleGemmKernelInput, StaticFp8QuantKernel, StaticFp8QuantKernelConfig,
+    StaticFp8QuantKernelInput,
 };
 use crate::timing::slot_input::DsaIndexerPrefillLog;
 use crate::timing::{
@@ -194,11 +195,8 @@ pub enum DsaGlue {
     /// `GLUE_LAUNCHES` launches of `GLUE_BYTES_PER_TOKEN` per token.
     #[default]
     Placeholder,
-    /// The fork's decode launches at their real bytes ([`DsaForkGlue`]): the
-    /// hidden state's fp32 cast for `head_weights`, the top-k buffer fill, two
-    /// position casts, the pool-id cast to int64, the `+ 1` on the top-k
-    /// sequence lengths, and the copy of the expanded indices into the top-k
-    /// buffer.
+    /// The fork's launches one by one, at their real counts and bytes
+    /// ([`fork_glue_launches`]).
     ForkLaunchList,
 }
 
@@ -330,9 +328,10 @@ pub struct Glm53DsaAttnLocalWorkletConfig {
     /// `indexer.kpool_decode_update` by its placeholder.
     pub pooled_index_update_backends: Vec<&'static str>,
     pub elementwise_backends: Vec<&'static str>,
-    /// The launches of [`DsaGlue::ForkLaunchList`] (`glue.*`): the fork runs
-    /// them as eager torch ops (`torch_vllm`). Empty prices them on
-    /// `elementwise_backends`.
+    /// The launches of [`DsaGlue::ForkLaunchList`] that move index rows
+    /// ([`GlueBackends::EagerTorch`]): the fork runs them as eager torch ops
+    /// (`torch_vllm`). Empty prices them on `elementwise_backends`, like the
+    /// list's other launches.
     pub fork_glue_backends: Vec<&'static str>,
     /// The fork's head-major MLA layout copies (`q_concat`, `output_copy`).
     /// Current vLLM writes `ql_nope` token-major through `bmm(out=)` and
@@ -355,25 +354,264 @@ pub struct Glm53DsaAttnLocalWorkletConfig {
     pub front: Glm53DsaFront,
 }
 
-/// The fork's decode glue launches ([`DsaGlue::ForkLaunchList`]).
+/// The backends one glue launch prices on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlueBackends {
+    /// `elementwise_backends`.
+    Elementwise,
+    /// `fork_glue_backends`.
+    EagerTorch,
+}
+
+/// Which rows of an iteration one glue launch covers. A launch over no rows
+/// does not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlueRows {
+    /// Every row, unless the split state writer takes the hidden projections.
+    HiddenCast,
+    /// Every row whose top-k buffer is still filled: a fused page table
+    /// leaves the prefill rows.
+    TopkBuffer,
+    Prefill,
+    /// A quarter of the prefill rows, rounded up: launches of 2 bytes in and
+    /// 1 byte out per row, priced on the measured (8, 4) byte rows.
+    PrefillQuarter,
+    /// `index_kpool` elements, whatever the batch.
+    OnePool,
+    /// The prefill rows, when the prefill indexer is skipped.
+    ShortPrefill,
+    /// One launch per prefill indexer chunk, over its rows.
+    IndexerChunks,
+    /// One launch per prefill indexer pack, over its pools.
+    IndexerPacks,
+    Decode,
+    /// The decode rows a top-k selected pools for, unless a fused page table
+    /// takes them.
+    SelectedDecode,
+    /// The decode rows, when the decode indexer is skipped.
+    ShortDecode,
+}
+
+/// One entry of the fork's glue launch list ([`fork_glue_launches`]).
 #[derive(Clone, Debug)]
-pub struct DsaForkGlueConfigs {
-    /// `hidden_states.float()` ahead of `head_weights`, every row.
-    pub hidden_fp32_cast: ElementwiseKernelConfig,
-    /// `topk_indices_buffer[:rows] = -1`.
-    pub topk_buffer_fill: ElementwiseKernelConfig,
-    /// `positions[:n].to(int32)`, once for the kpool update's positions and
-    /// once for the top-k sequence lengths.
-    pub positions_to_int32: ElementwiseKernelConfig,
-    /// `pool_topk.to(int64)`.
-    pub pool_ids_to_int64: ElementwiseKernelConfig,
-    /// The top-k sequence lengths `+ 1`.
-    pub seq_lens_plus_one: ElementwiseKernelConfig,
-    /// `topk_indices_buffer[:rows, :window] = out`.
-    pub topk_buffer_copy: ElementwiseKernelConfig,
-    /// The causal indices a short decode writes in place of its top-k
-    /// ([`SHORT_DECODE_CAUSAL_FILL_LAUNCHES`] launches, per launch).
-    pub short_decode_causal_fill: ElementwiseKernelConfig,
+pub struct GlueLaunchConfig {
+    /// Slot suffix under the worklet.
+    pub slot: &'static str,
+    pub rows: GlueRows,
+    /// Launches per iteration (per chunk or pack for those rows).
+    pub launches: u32,
+    pub kernel: ElementwiseKernelConfig,
+}
+
+/// The per-iteration glue of [`DsaGlue`].
+#[derive(Clone, Debug)]
+pub enum DsaGlueConfigs {
+    Placeholder {
+        every_iteration: ElementwiseKernelConfig,
+        with_prefill: ElementwiseKernelConfig,
+    },
+    ForkLaunchList(Vec<GlueLaunchConfig>),
+}
+
+/// The eager torch launches around the fork's DSA kernels, in launch order
+/// (`glm5next/nvidia/sparse_indexer.py`, vLLM 5629b2614). `glue.*` runs for
+/// decode rows (the first two for every row), `prefill_glue.*` for prefill
+/// rows. Bytes are per row; an operand that broadcasts counts at its broadcast
+/// size.
+fn fork_glue_launches(cfg: &Glm53DsaAttnLocalWorkletConfig) -> Vec<GlueLaunchConfig> {
+    use GlueBackends::{EagerTorch, Elementwise};
+    use GlueRows::*;
+    let hidden = cfg.hidden.get();
+    let pools = cfg.index_topk / cfg.index_kpool;
+    let window = cfg.index_topk + cfg.index_kpool - 1;
+    let selected_k = cfg.selected_k;
+    let pool_row = 8 * cfg.index_kpool;
+    let pool_key = cfg.index_head_dim.get() + 4;
+    // `_fill_causal_indices` over `[rows, selected_k]` buffer rows, averaged
+    // over its launches: the broadcast copy of `arange` writes 4 bytes a lane,
+    // the `range > position` compare reads them and writes a 1-byte mask, the
+    // masked fill reads that mask and writes the row.
+    let causal_fill = (
+        5 * selected_k / CAUSAL_FILL_LAUNCHES,
+        9 * selected_k / CAUSAL_FILL_LAUNCHES,
+    );
+    // The kpool update's cast and the top-k sequence lengths'; the split state
+    // writer reads the int64 positions, so the update's is gone.
+    let position_casts = if cfg.front.hidden_split_state_writer.is_some() {
+        1
+    } else {
+        2
+    };
+    let launch = |slot, rows, launches, backends, (input, output): (u32, u32)| GlueLaunchConfig {
+        slot,
+        rows,
+        launches,
+        kernel: elementwise(
+            match backends {
+                EagerTorch if !cfg.fork_glue_backends.is_empty() => &cfg.fork_glue_backends,
+                _ => &cfg.elementwise_backends,
+            },
+            &cfg.gpu_name,
+            input,
+            output,
+        ),
+    };
+    vec![
+        // `hidden_states.float()` ahead of `head_weights`.
+        launch(
+            "glue.hidden_fp32_cast",
+            HiddenCast,
+            1,
+            EagerTorch,
+            (2 * hidden, 4 * hidden),
+        ),
+        // The pool write: each prefill row's `[first .. first + kpool)` gather
+        // indices and whether it completes a pool.
+        launch("prefill_glue.row_arange", Prefill, 1, Elementwise, (0, 8)),
+        launch(
+            "prefill_glue.pool_mask_compares",
+            Prefill,
+            2,
+            Elementwise,
+            (8, 1),
+        ),
+        launch(
+            "prefill_glue.pool_mask_and",
+            PrefillQuarter,
+            1,
+            Elementwise,
+            (8, 4),
+        ),
+        launch(
+            "prefill_glue.pool_offsets_arange",
+            OnePool,
+            1,
+            Elementwise,
+            (0, 8),
+        ),
+        // Subtract `kpool - 1`, then clamp at 0.
+        launch(
+            "prefill_glue.pool_first_row",
+            Prefill,
+            2,
+            Elementwise,
+            (8, 8),
+        ),
+        launch(
+            "prefill_glue.pool_rows",
+            Prefill,
+            1,
+            Elementwise,
+            (pool_row, pool_row),
+        ),
+        // `topk_indices_buffer[:rows] = -1`.
+        launch(
+            "glue.topk_buffer_fill",
+            TopkBuffer,
+            1,
+            EagerTorch,
+            (0, 4 * selected_k),
+        ),
+        // `cp_gather_indexer_k_quant_cache`: a pack's pool keys and scales.
+        launch(
+            "prefill_glue.pool_key_gather",
+            IndexerPacks,
+            1,
+            Elementwise,
+            (pool_key, pool_key),
+        ),
+        launch(
+            "prefill_glue.row_pool_counts",
+            IndexerChunks,
+            1,
+            Elementwise,
+            (8, 4),
+        ),
+        launch(
+            "prefill_glue.row_starts",
+            IndexerChunks,
+            1,
+            Elementwise,
+            (0, 4),
+        ),
+        launch(
+            "prefill_glue.pool_ids_to_int64",
+            IndexerChunks,
+            1,
+            EagerTorch,
+            (4 * pools, 8 * pools),
+        ),
+        launch(
+            "prefill_glue.positions_to_int32",
+            IndexerChunks,
+            1,
+            EagerTorch,
+            (8, 4),
+        ),
+        launch(
+            "prefill_glue.seq_lens_plus_one",
+            IndexerChunks,
+            1,
+            EagerTorch,
+            (4, 4),
+        ),
+        launch(
+            "prefill_glue.topk_buffer_copy",
+            IndexerChunks,
+            1,
+            EagerTorch,
+            (4 * window, 4 * window),
+        ),
+        launch(
+            "prefill_glue.short_positions_to_int32",
+            ShortPrefill,
+            1,
+            EagerTorch,
+            (8, 4),
+        ),
+        launch(
+            "prefill_glue.short_causal_fill",
+            ShortPrefill,
+            CAUSAL_FILL_LAUNCHES,
+            EagerTorch,
+            causal_fill,
+        ),
+        launch(
+            "glue.positions_to_int32",
+            Decode,
+            position_casts,
+            EagerTorch,
+            (8, 4),
+        ),
+        launch(
+            "glue.pool_ids_to_int64",
+            SelectedDecode,
+            1,
+            EagerTorch,
+            (4 * pools, 8 * pools),
+        ),
+        launch(
+            "glue.seq_lens_plus_one",
+            SelectedDecode,
+            1,
+            EagerTorch,
+            (4, 4),
+        ),
+        launch(
+            "glue.topk_buffer_copy",
+            SelectedDecode,
+            1,
+            EagerTorch,
+            (4 * window, 4 * window),
+        ),
+        launch(
+            "glue.short_decode_causal_fill",
+            ShortDecode,
+            CAUSAL_FILL_LAUNCHES,
+            EagerTorch,
+            causal_fill,
+        ),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -403,14 +641,12 @@ pub struct Glm53DsaAttnLocalWorkletResolved {
     pub q_absorb: BatchedGemmKernelConfig,
     pub q_concat: ElementwiseKernelConfig,
     pub q_fp8_quant: MeasuredConfig<StaticFp8QuantKernelConfig>,
+    pub mla_cache_append: MlaCacheAppendKernelConfig,
     pub sparse_mla: Glm53KpoolSparseMlaConfig,
     pub output_copy: ElementwiseKernelConfig,
     pub v_up: BatchedGemmKernelConfig,
     pub o_proj: SingleGemmKernelConfig,
-    pub glue: ElementwiseKernelConfig,
-    pub prefill_glue: ElementwiseKernelConfig,
-    /// `raw_cfg.glue == ForkLaunchList`.
-    pub fork_glue: Option<DsaForkGlueConfigs>,
+    pub glue: DsaGlueConfigs,
     pub hidden_gemm: Option<GemmFp32OutputKernelConfig>,
     pub hidden_row_split: Option<Fp32RowSplitLayerNormKernelConfig>,
     pub hidden_state_writer: Option<DsaFp32SplitStateUpdateKernelConfig>,
@@ -477,7 +713,11 @@ pub struct Glm53DsaAttnLocalWorklet {
     /// skips (below SM90, or the SM12x family), or when `topk_decode` is
     /// overridden to a backend outside [`LONG_ROW_BACKENDS`].
     topk_decode_cooperative: Option<Arc<DsaPersistentTopkDecodeKernel>>,
+    /// The prefill rows' expand, one launch per indexer chunk.
+    pub prefill_expand_pools: Op<ElementwiseKernel>,
+    /// The decode rows' expand.
     pub expand_pools: Op<ElementwiseKernel>,
+    pub mla_cache_append: Op<MlaCacheAppendKernel>,
     pub q_absorb: Op<BatchedGemmKernel>,
     pub q_concat: Op<ElementwiseKernel>,
     pub q_fp8_quant: MeasuredOp<StaticFp8QuantKernel>,
@@ -485,9 +725,7 @@ pub struct Glm53DsaAttnLocalWorklet {
     pub output_copy: Op<ElementwiseKernel>,
     pub v_up: Op<BatchedGemmKernel>,
     pub o_proj: Op<SingleGemmKernel>,
-    pub glue: Op<ElementwiseKernel>,
-    pub prefill_glue: Op<ElementwiseKernel>,
-    pub fork_glue: Option<DsaForkGlue>,
+    pub glue: DsaGlueOps,
     pub hidden_gemm: Option<Op<GemmFp32OutputKernel>>,
     pub hidden_row_split: Option<Op<Fp32RowSplitLayerNormKernel>>,
     pub hidden_state_writer: Option<Op<DsaFp32SplitStateUpdateKernel>>,
@@ -498,26 +736,32 @@ pub struct Glm53DsaAttnLocalWorklet {
     resolved: Glm53DsaAttnLocalWorkletResolved,
 }
 
-/// The ops of [`DsaForkGlueConfigs`].
-pub struct DsaForkGlue {
-    pub hidden_fp32_cast: Op<ElementwiseKernel>,
-    pub topk_buffer_fill: Op<ElementwiseKernel>,
-    pub positions_to_int32: Op<ElementwiseKernel>,
-    pub pool_ids_to_int64: Op<ElementwiseKernel>,
-    pub seq_lens_plus_one: Op<ElementwiseKernel>,
-    pub topk_buffer_copy: Op<ElementwiseKernel>,
-    pub short_decode_causal_fill: Op<ElementwiseKernel>,
+/// The ops of [`DsaGlueConfigs`].
+pub enum DsaGlueOps {
+    Placeholder {
+        every_iteration: Op<ElementwiseKernel>,
+        with_prefill: Op<ElementwiseKernel>,
+    },
+    ForkLaunchList(Vec<(GlueLaunchConfig, Op<ElementwiseKernel>)>),
 }
 
-/// `_fill_causal_indices` over a short decode's `[rows, selected_k]` top-k
-/// buffer rows: `arange`, the broadcast copy of that range into every row, the
-/// `range > position` compare, and the masked fill of `-1`. The fork's cast of
-/// the positions to int32 is the second of [`POSITION_CASTS`].
-const SHORT_DECODE_CAUSAL_FILL_LAUNCHES: u32 = 4;
+/// `_fill_causal_indices`: `arange`, the broadcast copy of that range into
+/// every row, the `range > position` compare, and the masked fill of `-1`.
+const CAUSAL_FILL_LAUNCHES: u32 = 4;
 
-/// The fork casts the decode positions to int32 twice per step: for the kpool
-/// update and for the top-k sequence lengths.
-const POSITION_CASTS: u32 = 2;
+/// Push the sum of one launch per entry of `rows`, logged at their total;
+/// zero when there are none.
+fn push_launches(op: &Op<ElementwiseKernel>, rows: impl Iterator<Item = u32>, ev: &mut Evaluator) {
+    let mut metrics = LeafMetrics::ZERO;
+    let mut total = 0;
+    for num_tokens in rows.filter(|&rows| rows > 0) {
+        metrics.add_fanin(op.kernel.eval(&ElementwiseKernelInput { num_tokens }));
+        total += num_tokens;
+    }
+    ev.push(metrics, || {
+        ElementwiseKernelInput { num_tokens: total }.into()
+    });
+}
 
 impl Glm53DsaAttnLocalWorklet {
     pub fn resolve_config(
@@ -682,6 +926,7 @@ impl Glm53DsaAttnLocalWorklet {
                 output_dtype: DType::Fp32,
                 span_mode: "single_causal_tail".into(),
                 clean_logits: false,
+                queries_per_key: Some(cfg.index_kpool),
             },
             topk_prefill: DsaTopkPrefillKernelConfig {
                 backends: cfg.topk_prefill_backends.clone(),
@@ -691,6 +936,7 @@ impl Glm53DsaAttnLocalWorklet {
                 logits_dtype: DType::Fp32,
                 index_dtype: "int32".into(),
                 span_mode: "single_causal_tail".into(),
+                queries_per_key: Some(cfg.index_kpool),
             },
             // Per row: int64 pool ids in, `index_topk + P - 1` int32 slots out.
             expand_pools: ew(8 * cfg.index_topk / kpool + 4, 4 * window),
@@ -713,9 +959,18 @@ impl Glm53DsaAttnLocalWorklet {
                 // out.
                 ew(latent_q_bytes, heads * (latent + 4)),
             ),
+            mla_cache_append: MlaCacheAppendKernelConfig {
+                backends: cfg.mla_cache_append_backends.clone(),
+                gpu_name: cfg.gpu_name.clone(),
+                kv_lora_rank: cfg.kv_lora_rank.clone(),
+                rope_dim: Dim::param("qk_rope_head_dim", 0),
+                block_size: cfg.cache_block_size,
+                input_dtype: bf16,
+                kv_dtype: DType::Fp8E4m3,
+                cache_format: "plain".into(),
+            },
             sparse_mla: Glm53KpoolSparseMlaConfig {
                 sparse_attention_backends: cfg.sparse_attention_backends.clone(),
-                mla_cache_append_backends: cfg.mla_cache_append_backends.clone(),
                 index_remap_backends: cfg.index_remap_backends.clone(),
                 gpu_name: cfg.gpu_name.clone(),
                 num_heads: cfg.num_heads.clone(),
@@ -725,7 +980,6 @@ impl Glm53DsaAttnLocalWorklet {
                 index_topk: cfg.index_topk,
                 index_kpool: kpool,
                 softmax_scale_denominator: integer_sqrt(cfg.qk_nope_head_dim.get()),
-                activation_dtype: bf16,
                 q_dtype: DType::Fp8E4m3,
                 cache_dtype: DType::Fp8E4m3,
                 output_dtype: bf16,
@@ -733,7 +987,6 @@ impl Glm53DsaAttnLocalWorklet {
                 index_distribution: "unique_scattered_pages".into(),
                 cache_layout: "hnd_paged_mqa_fp8_latent".into(),
                 mla_cache_block_size: cfg.cache_block_size,
-                mla_cache_format: "plain".into(),
                 page_table_mapping: "interleaved_requests".into(),
                 max_model_len: cfg.max_model_len,
             },
@@ -747,33 +1000,14 @@ impl Glm53DsaAttnLocalWorklet {
                 cfg.kv_lora_rank.clone(),
             ),
             o_proj: gemm(cfg.hidden.get(), (heads * cfg.v_head_dim.get()).into()),
-            glue: ew(GLUE_BYTES_PER_TOKEN, GLUE_BYTES_PER_TOKEN),
-            // One int32 index row of `selected_k` lanes in and out per row.
-            prefill_glue: ew(4 * cfg.selected_k, 4 * cfg.selected_k),
-            fork_glue: (cfg.glue == DsaGlue::ForkLaunchList).then(|| {
-                let backends = if cfg.fork_glue_backends.is_empty() {
-                    &cfg.elementwise_backends
-                } else {
-                    &cfg.fork_glue_backends
-                };
-                let ew =
-                    |input: u32, output: u32| elementwise(backends, &cfg.gpu_name, input, output);
-                DsaForkGlueConfigs {
-                    hidden_fp32_cast: ew(2 * cfg.hidden.get(), 4 * cfg.hidden.get()),
-                    topk_buffer_fill: ew(0, 4 * cfg.selected_k),
-                    positions_to_int32: ew(8, 4),
-                    pool_ids_to_int64: ew(4 * cfg.index_topk / kpool, 8 * cfg.index_topk / kpool),
-                    seq_lens_plus_one: ew(4, 4),
-                    topk_buffer_copy: ew(4 * window, 4 * window),
-                    // Per row over the four launches: the copy writes 4 bytes a
-                    // lane, the compare a 1-byte mask, the masked fill reads that
-                    // mask and the int32 row and writes the row.
-                    short_decode_causal_fill: ew(
-                        5 * cfg.selected_k / SHORT_DECODE_CAUSAL_FILL_LAUNCHES,
-                        9 * cfg.selected_k / SHORT_DECODE_CAUSAL_FILL_LAUNCHES,
-                    ),
-                }
-            }),
+            glue: match cfg.glue {
+                DsaGlue::Placeholder => DsaGlueConfigs::Placeholder {
+                    every_iteration: ew(GLUE_BYTES_PER_TOKEN, GLUE_BYTES_PER_TOKEN),
+                    // One int32 index row of `selected_k` lanes in and out per row.
+                    with_prefill: ew(4 * cfg.selected_k, 4 * cfg.selected_k),
+                },
+                DsaGlue::ForkLaunchList => DsaGlueConfigs::ForkLaunchList(fork_glue_launches(cfg)),
+            },
             // [q_a | kv_a | k | gate score | head weights] in fp32.
             hidden_gemm: front
                 .hidden_split_state_writer
@@ -944,7 +1178,15 @@ impl Glm53DsaAttnLocalWorklet {
                 DsaTopkPrefillKernel::build,
                 bridge,
             )?,
+            prefill_expand_pools: ew("indexer.prefill_expand_pools", r.expand_pools.clone())?,
             expand_pools: ew("indexer.expand_pools", r.expand_pools)?,
+            mla_cache_append: atomic(
+                n,
+                "sparse_mla.mla_cache_append",
+                r.mla_cache_append,
+                MlaCacheAppendKernel::build,
+                bridge,
+            )?,
             q_absorb: atomic(n, "q_absorb", r.q_absorb, BatchedGemmKernel::build, bridge)?,
             q_concat: ew("q_concat", r.q_concat)?,
             q_fp8_quant: MeasuredOp::build(
@@ -962,25 +1204,24 @@ impl Glm53DsaAttnLocalWorklet {
             output_copy: ew("output_copy", r.output_copy)?,
             v_up: atomic(n, "v_up", r.v_up, BatchedGemmKernel::build, bridge)?,
             o_proj: gemm("o_proj", r.o_proj)?,
-            glue: ew("glue", r.glue)?,
-            prefill_glue: ew("prefill_glue", r.prefill_glue)?,
-            fork_glue: r
-                .fork_glue
-                .map(|g| -> Result<DsaForkGlue, BuildError> {
-                    Ok(DsaForkGlue {
-                        hidden_fp32_cast: ew("glue.hidden_fp32_cast", g.hidden_fp32_cast)?,
-                        topk_buffer_fill: ew("glue.topk_buffer_fill", g.topk_buffer_fill)?,
-                        positions_to_int32: ew("glue.positions_to_int32", g.positions_to_int32)?,
-                        pool_ids_to_int64: ew("glue.pool_ids_to_int64", g.pool_ids_to_int64)?,
-                        seq_lens_plus_one: ew("glue.seq_lens_plus_one", g.seq_lens_plus_one)?,
-                        topk_buffer_copy: ew("glue.topk_buffer_copy", g.topk_buffer_copy)?,
-                        short_decode_causal_fill: ew(
-                            "glue.short_decode_causal_fill",
-                            g.short_decode_causal_fill,
-                        )?,
-                    })
-                })
-                .transpose()?,
+            glue: match r.glue {
+                DsaGlueConfigs::Placeholder {
+                    every_iteration,
+                    with_prefill,
+                } => DsaGlueOps::Placeholder {
+                    every_iteration: ew("glue", every_iteration)?,
+                    with_prefill: ew("prefill_glue", with_prefill)?,
+                },
+                DsaGlueConfigs::ForkLaunchList(launches) => DsaGlueOps::ForkLaunchList(
+                    launches
+                        .into_iter()
+                        .map(|launch| {
+                            let op = ew(launch.slot, launch.kernel.clone())?;
+                            Ok((launch, op))
+                        })
+                        .collect::<Result<_, BuildError>>()?,
+                ),
+            },
             hidden_gemm: r
                 .hidden_gemm
                 .map(|c| atomic(n, "hidden_gemm", c, GemmFp32OutputKernel::build, bridge))
@@ -1088,8 +1329,7 @@ impl Glm53DsaAttnLocalWorklet {
     }
 
     /// The fork's launches, then each enabled [`Glm53DsaFront`] fusion (the
-    /// launches it replaces bill zero in `eval`), then the fork's glue launch
-    /// list when it replaces the placeholder (`glue` then bills zero).
+    /// launches it replaces bill zero in `eval`), then the glue.
     fn compile_slots(&self, builder: &mut CostTreeBuilder) -> Vec<CostNode> {
         let mut slots = vec![
             self.fused_qkv_a.compile(builder),
@@ -1110,7 +1350,9 @@ impl Glm53DsaAttnLocalWorklet {
             self.topk_decode.compile(builder),
             self.mqa_logits_prefill.compile(builder),
             self.topk_prefill.compile(builder),
+            self.prefill_expand_pools.compile(builder),
             self.expand_pools.compile(builder),
+            self.mla_cache_append.compile(builder),
             self.q_absorb.compile(builder),
             self.q_concat.compile(builder),
             self.q_fp8_quant.compile(builder),
@@ -1118,8 +1360,6 @@ impl Glm53DsaAttnLocalWorklet {
             self.output_copy.compile(builder),
             self.v_up.compile(builder),
             self.o_proj.compile(builder),
-            repeated(&self.glue, GLUE_LAUNCHES, builder),
-            repeated(&self.prefill_glue, PREFILL_GLUE_LAUNCHES, builder),
         ];
         slots.extend(self.hidden_gemm.as_ref().map(|op| op.compile(builder)));
         slots.extend(self.hidden_row_split.as_ref().map(|op| op.compile(builder)));
@@ -1132,20 +1372,21 @@ impl Glm53DsaAttnLocalWorklet {
         slots.extend(self.q_lora_epilogue.as_ref().map(|op| op.compile(builder)));
         slots.extend(self.q_absorb_fp8.as_ref().map(|op| op.compile(builder)));
         slots.extend(self.topk_page_table.as_ref().map(|op| op.compile(builder)));
-        if let Some(g) = &self.fork_glue {
-            slots.extend([
-                g.hidden_fp32_cast.compile(builder),
-                g.topk_buffer_fill.compile(builder),
-                repeated(&g.positions_to_int32, self.position_casts(), builder),
-                g.pool_ids_to_int64.compile(builder),
-                g.seq_lens_plus_one.compile(builder),
-                g.topk_buffer_copy.compile(builder),
-                repeated(
-                    &g.short_decode_causal_fill,
-                    SHORT_DECODE_CAUSAL_FILL_LAUNCHES,
-                    builder,
-                ),
-            ]);
+        match &self.glue {
+            DsaGlueOps::Placeholder {
+                every_iteration,
+                with_prefill,
+            } => slots.extend([
+                repeated(every_iteration, GLUE_LAUNCHES, builder),
+                repeated(with_prefill, PREFILL_GLUE_LAUNCHES, builder),
+            ]),
+            DsaGlueOps::ForkLaunchList(launches) => {
+                slots.extend(
+                    launches
+                        .iter()
+                        .map(|(launch, op)| repeated(op, launch.launches, builder)),
+                );
+            }
         }
         slots
     }
@@ -1259,16 +1500,33 @@ impl Glm53DsaAttnLocalWorklet {
         );
         self.eval_decode_topk(&input.decode_kv_lens, &w, short_decode, ev);
         self.eval_prefill_indexer(&w.prefill_indexer_chunks, ev);
-        let expand_rows = w.prefill_indexer_rows
-            + if page_table || short_decode {
-                0
-            } else {
-                w.decode_rows
-            };
+        push_launches(
+            &self.prefill_expand_pools,
+            w.prefill_indexer_chunks.iter().map(|chunk| chunk.rows),
+            ev,
+        );
+        let expand_rows = if page_table || short_decode {
+            0
+        } else {
+            w.decode_rows
+        };
         push_or_zero(
             &self.expand_pools,
             tokens(expand_rows),
             expand_rows == 0,
+            ev,
+        );
+        let append_rows = if split_writer {
+            w.prefill_tokens
+        } else {
+            w.total_tokens
+        };
+        push_or_zero(
+            &self.mla_cache_append,
+            MlaCacheAppendKernelInput {
+                num_tokens: append_rows,
+            },
+            append_rows == 0,
             ev,
         );
         push_or_zero(
@@ -1297,9 +1555,7 @@ impl Glm53DsaAttnLocalWorklet {
                     &input.decode_kv_lens,
                     cfg.decode_next_n,
                 ),
-                decode_cache_append_elsewhere: split_writer,
                 decode_remap_elsewhere: page_table,
-                ..Default::default()
             },
             ev,
         );
@@ -1311,8 +1567,6 @@ impl Glm53DsaAttnLocalWorklet {
             ev,
         );
         push_or_zero(&self.o_proj, rows.clone(), false, ev);
-        push_or_zero(&self.glue, all.clone(), self.fork_glue.is_some(), ev);
-        push_or_zero(&self.prefill_glue, all.clone(), no_prefill, ev);
         if let Some(op) = &self.hidden_gemm {
             let input = GemmFp32OutputKernelInput { m: w.total_tokens };
             push_or_zero(op, input, false, ev);
@@ -1349,17 +1603,44 @@ impl Glm53DsaAttnLocalWorklet {
             };
             push_or_zero(op, input, no_decode, ev);
         }
-        if let Some(g) = &self.fork_glue {
-            let decode = tokens(w.decode_rows);
-            let post_topk_gone = no_decode || page_table;
-            let topk_out_gone = post_topk_gone || short_decode;
-            push_or_zero(&g.hidden_fp32_cast, all, split_writer, ev);
-            push_or_zero(&g.topk_buffer_fill, decode.clone(), post_topk_gone, ev);
-            push_or_zero(&g.positions_to_int32, decode.clone(), no_decode, ev);
-            push_or_zero(&g.pool_ids_to_int64, decode.clone(), topk_out_gone, ev);
-            push_or_zero(&g.seq_lens_plus_one, decode.clone(), topk_out_gone, ev);
-            push_or_zero(&g.topk_buffer_copy, decode.clone(), topk_out_gone, ev);
-            push_or_zero(&g.short_decode_causal_fill, decode, !short_decode, ev);
+        match &self.glue {
+            DsaGlueOps::Placeholder {
+                every_iteration,
+                with_prefill,
+            } => {
+                push_or_zero(every_iteration, all.clone(), false, ev);
+                push_or_zero(with_prefill, all, no_prefill, ev);
+            }
+            DsaGlueOps::ForkLaunchList(launches) => {
+                let chunks = &w.prefill_indexer_chunks;
+                let when = |runs: bool, rows: u32| if runs { rows } else { 0 };
+                for (launch, op) in launches {
+                    let rows = match launch.rows {
+                        GlueRows::IndexerChunks => {
+                            push_launches(op, chunks.iter().map(|chunk| chunk.rows), ev);
+                            continue;
+                        }
+                        GlueRows::IndexerPacks => {
+                            push_launches(op, chunks.iter().map(|chunk| chunk.gathered_keys), ev);
+                            continue;
+                        }
+                        GlueRows::HiddenCast => when(!split_writer, w.total_tokens),
+                        GlueRows::TopkBuffer => w.prefill_tokens + when(!page_table, w.decode_rows),
+                        GlueRows::Prefill => w.prefill_tokens,
+                        GlueRows::PrefillQuarter => w.prefill_tokens.div_ceil(4),
+                        GlueRows::OnePool => when(!no_prefill, cfg.index_kpool),
+                        GlueRows::ShortPrefill => {
+                            when(w.prefill_indexer_rows == 0, w.prefill_tokens)
+                        }
+                        GlueRows::Decode => w.decode_rows,
+                        GlueRows::SelectedDecode => {
+                            when(!page_table && !short_decode, w.decode_rows)
+                        }
+                        GlueRows::ShortDecode => when(short_decode, w.decode_rows),
+                    };
+                    push_or_zero(op, tokens(rows), rows == 0, ev);
+                }
+            }
         }
     }
 }
@@ -1415,22 +1696,6 @@ impl Glm53DsaAttnLocalWorklet {
             }
         }
         Ok(())
-    }
-
-    /// Fork-glue position casts per decode step; the split state writer
-    /// reads the int64 positions, so the kpool update's cast is gone.
-    fn position_casts(&self) -> u32 {
-        if self
-            .resolved
-            .raw_cfg
-            .front
-            .hidden_split_state_writer
-            .is_some()
-        {
-            POSITION_CASTS - 1
-        } else {
-            POSITION_CASTS
-        }
     }
 
     fn indexer_budget(&self) -> VllmPrefillBudget {
@@ -1504,7 +1769,9 @@ impl Glm53DsaAttnLocalWorklet {
         };
         let time_ms = fixed_ms
             + list_schedule_ms(
-                kv_lens.iter().map(|&kv| kv.div_ceil(cfg.index_kpool)),
+                kv_lens
+                    .iter()
+                    .map(|&kv| decode_pool_count(kv, cfg.index_kpool)),
                 next_n,
                 slots,
                 per_row_ms,
@@ -1554,9 +1821,9 @@ struct Work {
     /// `decode_requests * decode_next_n`.
     decode_rows: u32,
     decode_requests: u32,
-    /// `ceil(max decode context / index_kpool)`.
+    /// Pools of the longest decode context ([`decode_pool_count`]).
     decode_pools: u32,
-    /// `ceil(sum of ceil(decode context / index_kpool) / decode_requests)`:
+    /// `ceil(sum of the requests' pool counts / decode_requests)`:
     /// the uniform context with the batch's total pools. Ragged B200 batches
     /// of DeepGEMM's paged MQA logits match a uniform batch at this mean
     /// within a few percent, against 3-5x at the max context.
@@ -1577,16 +1844,16 @@ struct Work {
 /// chain. `deep_select` there is the same chain with its long-row kernel
 /// swapped, not the fork's explicit `deep_select` setting, which runs every
 /// batch on DeepSelect. Any other backend runs every batch on itself.
-const LONG_ROW_BACKENDS: [&str; 2] = ["vllm_cuda", "deep_select"];
+pub(crate) const LONG_ROW_BACKENDS: [&str; 2] = ["vllm_cuda", "deep_select"];
 
 /// Rows of the one-wave uniform launch `eval_decode_topk` prices each row
 /// from: below the SM count, so the measured batch axis does not straddle a
 /// wave edge (next_n 4 at 32 requests, next_n 8 at 16, both grid knots).
-const TOPK_WAVE_ROWS: u32 = 128;
+pub(crate) const TOPK_WAVE_ROWS: u32 = 128;
 
 /// Greedy in-order dispatch of each request's `next_n` rows onto `slots`
 /// parallel slots, a row costing `row_ms(pools)`; the makespan.
-fn list_schedule_ms(
+pub(crate) fn list_schedule_ms(
     pools: impl Iterator<Item = u32>,
     next_n: u32,
     slots: u32,
@@ -1707,7 +1974,7 @@ fn derive_work(
     let total_decode_pools: u64 = input
         .decode_kv_lens
         .iter()
-        .map(|&context| u64::from(context.div_ceil(index_kpool)))
+        .map(|&context| u64::from(decode_pool_count(context, index_kpool)))
         .sum();
     let decode_mean_pools = if decode_requests == 0 {
         0
@@ -1726,12 +1993,18 @@ fn derive_work(
         prefill_tokens,
         decode_rows,
         decode_requests,
-        decode_pools: max_decode.div_ceil(index_kpool),
+        decode_pools: decode_pool_count(max_decode, index_kpool),
         decode_mean_pools,
         prefill_indexer_rows,
         prefill_indexer_chunks,
         max_seq_len: max_decode.max(max_prefill_seq_len),
     })
+}
+
+/// Pools a decode request scores: the completed ones (vLLM's indexer metadata
+/// floors `seq_lens //= compress_ratio`), at least one so the launch has a shape.
+fn decode_pool_count(context: u32, kpool: u32) -> u32 {
+    (context / kpool).max(u32::from(context > 0))
 }
 
 /// Each request's query rows, at its last `next_n` positions.
@@ -1934,7 +2207,7 @@ mod tests {
         .unwrap();
         let kind = |worklet: &Glm53DsaAttnLocalWorklet, name: &str| {
             let slots = slots(worklet);
-            assert_eq!(slots.len(), 24 + 4 + 3);
+            assert_eq!(slots.len(), 32);
             slots.into_iter().find(|(n, _)| n == name).unwrap().1
         };
         let (placeholder_inputs, measured_inputs) = (
@@ -1997,9 +2270,9 @@ mod tests {
             (w.decode_requests, w.decode_rows, w.total_tokens),
             (2, 16, 16)
         );
-        assert_eq!(w.decode_pools, 1001);
-        // 250 + 1001 pools over two requests.
-        assert_eq!(w.decode_mean_pools, 626);
+        assert_eq!(w.decode_pools, 1000);
+        // 250 + 1000 complete pools over two requests; the partial one is not scored.
+        assert_eq!(w.decode_mean_pools, 625);
         assert_eq!(
             decode_row_context_lens(&[10, 50], 4),
             [7, 8, 9, 10, 47, 48, 49, 50]
@@ -2123,18 +2396,18 @@ mod tests {
             (w.total_tokens, w.prefill_tokens, w.decode_rows),
             (2021, 2019, 2)
         );
-        assert_eq!(w.decode_pools, 1001);
+        assert_eq!(w.decode_pools, 1000);
         assert_eq!(w.prefill_indexer_rows, 0);
         assert!(w.prefill_indexer_chunks.is_empty());
         let long = work(vec![(2000, 100)], Vec::new());
         assert_eq!(long.prefill_indexer_rows, 100);
-        // Rows at positions 2000..2099 span 500..=525 pools (51225 pairs); a
-        // 100-row causal tail over 562 keys holds the same count.
+        // Rows at positions 2000..2099 span 500..=525 pools, the pooled tail
+        // over the request's 525 pools.
         assert_eq!(
             long.prefill_indexer_chunks,
             vec![PrefillChunk {
                 rows: 100,
-                keys: 562,
+                keys: 525,
                 gathered_keys: 525,
                 single_request: true
             }]
@@ -2150,23 +2423,18 @@ mod tests {
         let [short, long] = w.prefill_indexer_chunks[..] else {
             panic!("expected two launches, got {:?}", w.prefill_indexer_chunks);
         };
-        // The fresh request spans fewer pools than rows: the contract
-        // `rows <= keys` lifts it to a 1000 x 1000 tail.
         assert_eq!(
             (short.rows, short.keys, short.single_request),
-            (1000, 1000, true)
+            (1000, 250, true)
         );
-        let pairs = (key_prefix_sum(262_168, 4) - key_prefix_sum(261_120, 4)) as f64;
-        let (rows, keys) = (f64::from(long.rows), f64::from(long.keys));
-        assert_eq!(long.rows, 1048);
-        assert!((rows * keys - rows * (rows - 1.0) / 2.0 - pairs).abs() < rows);
-        // A short context alone keeps the contract `rows <= keys`.
+        // 262,168 tokens are 65,542 pools.
+        assert_eq!((long.rows, long.keys), (1048, 65_542));
         let short = work(vec![(2048, 2048)], Vec::new());
         assert_eq!(
             short.prefill_indexer_chunks,
             vec![PrefillChunk {
                 rows: 2048,
-                keys: 2048,
+                keys: 1024,
                 gathered_keys: 1024,
                 single_request: true
             }]
@@ -2185,10 +2453,10 @@ mod tests {
         assert!(chunks[..30].iter().all(|c| c.rows == 546));
         assert_eq!(chunks[30].rows, 16_384 - 30 * 546);
         assert!(chunks.iter().all(|c| c.single_request));
-        // A slice's equivalent tail is its rows' mean pool span plus half its
-        // rows, rounded up: 242,005 keys for the first, 245,761 for the last.
-        assert_eq!(chunks[0].keys, 242_005);
-        assert_eq!(chunks[30].keys, 245_761);
+        // A slice spans the pools completed at its last row: position 967,201
+        // for the first (its partial pool rounds up), 983,039 for the last.
+        assert_eq!(chunks[0].keys, 241_801);
+        assert_eq!(chunks[30].keys, 245_760);
         // Every slice's logits fit the budget.
         assert!(chunks
             .iter()
@@ -2208,7 +2476,7 @@ mod tests {
         // Per request: rows at 7000..7999 span 1750..=2000 pools.
         let pairs = 3 * (key_prefix_sum(8000, 4) - key_prefix_sum(7000, 4));
         let (r, k) = (3000_u64, u64::from(chunk.keys));
-        assert!((r * k - r * (r - 1) / 2).abs_diff(pairs) < r);
+        assert!((r * k - key_prefix_sum(3000 + 2, 4)).abs_diff(pairs) < r);
     }
 
     #[test]
@@ -2244,7 +2512,7 @@ mod tests {
         let mut builder = CostTreeBuilder::new();
         let root = worklet.compile(&mut builder);
         let tree = builder.finish(root);
-        assert_eq!(tree.slots.len(), 24 + 4 + 3);
+        assert_eq!(tree.slots.len(), 32);
         assert!(tree
             .slots
             .iter()
@@ -2255,42 +2523,92 @@ mod tests {
             .any(|slot| slot.name == "m.dsa.sparse_mla.decode"));
     }
 
-    /// Catches a launch list that loses a launch: seven fork launches (the
-    /// two position casts folded into one scaled leaf) and the short decode's
-    /// causal fill in their place, decode rows only except the hidden cast.
+    /// The launch list on the fork's three host-side paths: which launches run,
+    /// how often, and over how many rows.
     #[test]
-    fn fork_glue_lists_the_seven_decode_launches() {
+    fn fork_glue_lists_each_launch_with_its_rows() {
         let w = build_with(|c| c.glue = DsaGlue::ForkLaunchList, &[]).unwrap();
-        let names: Vec<String> = slots(&w)
-            .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| name.starts_with("m.dsa.glue."))
-            .collect();
-        assert_eq!(
-            names,
+        let DsaGlueOps::ForkLaunchList(launches) = &w.glue else {
+            panic!("launch list")
+        };
+        let run = |prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>| {
+            let inputs = eval_inputs(
+                &w,
+                &Glm53DsaAttnLocalWorkletInput {
+                    prefill_chunk_pairs,
+                    decode_kv_lens,
+                    decode_graph_replay: false,
+                },
+            );
+            launches
+                .iter()
+                .map(|(launch, op)| {
+                    let rows = inputs[op.name.as_str()]["num_tokens"].as_u64().unwrap();
+                    (launch.slot, launch.launches, rows)
+                })
+                .filter(|&(_, _, rows)| rows > 0)
+                .collect::<Vec<_>>()
+        };
+        let pool_write = |rows: u64| {
             [
-                "m.dsa.glue.hidden_fp32_cast",
-                "m.dsa.glue.topk_buffer_fill",
-                "m.dsa.glue.positions_to_int32",
-                "m.dsa.glue.pool_ids_to_int64",
-                "m.dsa.glue.seq_lens_plus_one",
-                "m.dsa.glue.topk_buffer_copy",
-                "m.dsa.glue.short_decode_causal_fill",
+                ("prefill_glue.row_arange", 1, rows),
+                ("prefill_glue.pool_mask_compares", 2, rows),
+                ("prefill_glue.pool_mask_and", 1, rows / 4),
+                ("prefill_glue.pool_offsets_arange", 1, 4),
+                ("prefill_glue.pool_first_row", 2, rows),
+                ("prefill_glue.pool_rows", 1, rows),
+            ]
+        };
+        let selected = |rows: u64| {
+            [
+                ("glue.positions_to_int32", 2, rows),
+                ("glue.pool_ids_to_int64", 1, rows),
+                ("glue.seq_lens_plus_one", 1, rows),
+                ("glue.topk_buffer_copy", 1, rows),
+            ]
+        };
+        let mut expected = vec![("glue.hidden_fp32_cast", 1, 4098)];
+        expected.extend(pool_write(4096));
+        expected.extend([
+            ("glue.topk_buffer_fill", 1, 4098),
+            ("prefill_glue.pool_key_gather", 1, 1024),
+            ("prefill_glue.row_pool_counts", 1, 4096),
+            ("prefill_glue.row_starts", 1, 4096),
+            ("prefill_glue.pool_ids_to_int64", 1, 4096),
+            ("prefill_glue.positions_to_int32", 1, 4096),
+            ("prefill_glue.seq_lens_plus_one", 1, 4096),
+            ("prefill_glue.topk_buffer_copy", 1, 4096),
+        ]);
+        expected.extend(selected(2));
+        assert_eq!(run(vec![(0, 4096)], vec![4000, 5000]), expected);
+
+        let mut expected = vec![("glue.hidden_fp32_cast", 1, 1000)];
+        expected.extend(pool_write(1000));
+        expected.extend([
+            ("glue.topk_buffer_fill", 1, 1000),
+            ("prefill_glue.short_positions_to_int32", 1, 1000),
+            ("prefill_glue.short_causal_fill", 4, 1000),
+        ]);
+        assert_eq!(run(vec![(0, 1000)], Vec::new()), expected);
+
+        assert_eq!(
+            run(Vec::new(), vec![1000, 2000]),
+            [
+                ("glue.hidden_fp32_cast", 1, 2),
+                ("glue.topk_buffer_fill", 1, 2),
+                ("glue.positions_to_int32", 2, 2),
+                ("glue.short_decode_causal_fill", 4, 2),
             ]
         );
-        let g = w.resolved.fork_glue.as_ref().unwrap();
-        assert_eq!(g.topk_buffer_fill.input_bytes_per_token.get(), 0);
-        assert_eq!(g.topk_buffer_copy.output_bytes_per_token.get(), 4 * 2051);
-        let inputs = eval_inputs(
-            &w,
-            &Glm53DsaAttnLocalWorkletInput {
-                prefill_chunk_pairs: vec![(0, 5)],
-                decode_kv_lens: vec![4000, 5000],
-                decode_graph_replay: true,
-            },
-        );
-        assert_eq!(inputs["m.dsa.glue.hidden_fp32_cast"]["num_tokens"], 7);
-        assert_eq!(inputs["m.dsa.glue.topk_buffer_copy"]["num_tokens"], 2);
+    }
+
+    /// A request sliced along its queries gathers its pool keys once.
+    #[test]
+    fn a_sliced_request_gathers_its_pool_keys_once() {
+        let chunks = plan_prefill_chunks(&[(983_040 - 16_384, 16_384)], &budget()).unwrap();
+        let gathered: Vec<u32> = chunks.iter().map(|chunk| chunk.gathered_keys).collect();
+        assert_eq!((chunks.len(), gathered[0]), (31, 245_760));
+        assert!(gathered[1..].iter().all(|&pools| pools == 0));
     }
 
     /// Catches a q-latent concat that drops or double-counts a projection, an
@@ -2433,7 +2751,15 @@ mod tests {
                 ("m.dsa.hidden_state_writer", "dsa_fp32_split_state_update"),
             ]
         );
-        assert_eq!((fork.position_casts(), w.position_casts()), (2, 1));
+        let position_casts = |worklet: &Glm53DsaAttnLocalWorklet| {
+            let DsaGlueOps::ForkLaunchList(launches) = &worklet.glue else {
+                panic!("launch list")
+            };
+            let cast =
+                |(launch, _): &&(GlueLaunchConfig, _)| launch.slot == "glue.positions_to_int32";
+            launches.iter().find(cast).unwrap().0.launches
+        };
+        assert_eq!((position_casts(&fork), position_casts(&w)), (2, 1));
 
         let decode = Glm53DsaAttnLocalWorkletInput {
             prefill_chunk_pairs: Vec::new(),
@@ -2642,15 +2968,17 @@ mod tests {
         };
         let inputs = eval_inputs(&w, &one_long);
         let fork_inputs = eval_inputs(&fork, &one_long);
-        assert_eq!(
-            inputs["m.dsa.indexer.expand_pools"]["num_tokens"]
-                .as_u64()
-                .unwrap()
-                + 2,
-            fork_inputs["m.dsa.indexer.expand_pools"]["num_tokens"]
-                .as_u64()
-                .unwrap()
-        );
+        let rows = |inputs: &HashMap<String, serde_json::Value>, slot: &str| {
+            inputs[&format!("m.dsa.{slot}")]["num_tokens"].as_u64()
+        };
+        for (slot, fused, separate) in [
+            ("indexer.expand_pools", 0, 2),
+            ("indexer.prefill_expand_pools", 8000, 8000),
+            ("glue.topk_buffer_fill", 8000, 8002),
+        ] {
+            assert_eq!(rows(&inputs, slot), Some(fused), "{slot}");
+            assert_eq!(rows(&fork_inputs, slot), Some(separate), "{slot}");
+        }
         assert!(matches!(
             build_with(edit(front), &[("m.dsa.indexer.topk_page_table", "torch")]),
             Err(BuildError::NoBackendForLaunch { .. })
@@ -2760,7 +3088,7 @@ mod tests {
         // Its time lands in the topk_decode slot: no extra leaf.
         let mut builder = CostTreeBuilder::new();
         let root = worklet.compile(&mut builder);
-        assert_eq!(builder.finish(root).slots.len(), 24 + 4 + 3);
+        assert_eq!(builder.finish(root).slots.len(), 25 + 4 + 3);
     }
 
     #[test]
@@ -2791,7 +3119,7 @@ mod tests {
         assert_eq!(packed.config.backends, vec!["vllm_cuda"]);
         let mut builder = CostTreeBuilder::new();
         let root = worklet.compile(&mut builder);
-        assert_eq!(builder.finish(root).slots.len(), 24 + 4 + 3);
+        assert_eq!(builder.finish(root).slots.len(), 25 + 4 + 3);
         assert!(matches!(
             build(Some(vec!["deep_select"])),
             Err(BuildError::NoBackendForLaunch { .. })

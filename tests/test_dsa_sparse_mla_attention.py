@@ -1113,3 +1113,42 @@ def test_trtllm_fp8_operands_are_seeded_standard_normal_per_token_and_head() -> 
     assert not torch.equal(cache[0, 0, 0], cache[1, 0, 5])
     assert abs(float(cache.std()) - 1.0) < 0.05
     assert abs(float(query.mean())) < 0.05
+
+
+# GLM-5.3-Flash's rope-free BF16 latent (the training forward): d_qk 512.
+_BF16_NOPE_SPEC = _BASE_SPEC | {"rope_dim": 0, "cache_layout": "token_major_mqa_bf16_latent"}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        # Catches a rope-free shape accepted with the paged FP8 layout tag.
+        ({"cache_layout": "hnd_paged_mqa_fp8_latent"}, "cache_layout must be"),
+        # Catches the rope layout tag accepted for a rope-free shape.
+        ({"cache_layout": "token_major_mqa_bf16_latent_rope"}, "cache_layout must be"),
+        ({}, "reached allocation with score_dim 512"),
+    ],
+)
+def test_bf16_rope_free_layout_builds_512_wide_operands(monkeypatch, overrides, match) -> None:
+    from profiling.runners.attention import dsa_sparse_mla_attention as runner
+
+    def reached(*_args, score_dim, **_kwargs):
+        raise ProfilerNotImplemented(f"reached allocation with score_dim {score_dim}")
+
+    monkeypatch.setattr(runner, "_build_operands", reached)
+    monkeypatch.setattr("torch.cuda.current_device", lambda: 0)
+    with pytest.raises(ProfilerNotImplemented, match=match):
+        runner.profile_dsa_sparse_mla_attention_torch(**(_BF16_NOPE_SPEC | overrides))
+
+
+def test_rope_free_composite_matches_reference() -> None:
+    """Catches the composite or reference still assuming the 576-wide latent+rope score."""
+    from profiling.runners.attention import dsa_sparse_mla_attention as runner
+
+    q = torch.linspace(-0.8, 0.9, 3 * 2 * 512).reshape(3, 2, 512).to(torch.bfloat16)
+    cache = torch.linspace(-1.0, 0.7, 7 * 512).reshape(7, 1, 512).to(torch.bfloat16)
+    indices = torch.tensor([[[-1, 6, 2]], [[0, 3, -1]], [[6, 1, 4]]], dtype=torch.int32)
+    actual = runner._torch_composite(torch, q, cache, indices, softmax_scale=0.0625)
+    expected = dsa_sparse_mla_attention_reference(q, cache, indices, softmax_scale=0.0625)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert actual.shape == (3, 2, 512)

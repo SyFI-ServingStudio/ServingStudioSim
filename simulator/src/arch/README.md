@@ -126,6 +126,12 @@ scratch allocation. Homogeneous iter-wise layers use
 Deployment-specific code validates legal arch/worker pairings but does not
 reimplement model assembly.
 
+`arch.unison: true` (on any tag) prices the arch with its Unison DSL program
+instead. `unison/deployment.rs` is the one map from tag to program; both sides
+expand the selector with the same `<family>_inputs` function of `build.rs`. A
+tag, or an option of a tag, without a program is a build error.
+`tests/test_unison_simulation.py` runs every mapped tag both ways.
+
 ## Dimensions and parallel layout
 
 - `ModelCfg` loads dense-decoder dimensions.
@@ -160,7 +166,7 @@ variant's parameters.
 | `FfnArchSel` | `qwen3_ffn_moe`, `qwen3_fp8_ffn_moe` |
 
 `ModelSpec` is flattened into every tag and carries `model_config`, layer
-controls, and `fp8`. `ParamStruct`/`ProviderSchema` generate the launcher
+controls, `fp8` and `unison`. `ParamStruct`/`ProviderSchema` generate the launcher
 schema; no second hand-maintained config union belongs here.
 
 ## Production pairings

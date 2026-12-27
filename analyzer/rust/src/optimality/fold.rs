@@ -2,7 +2,7 @@
 //!
 //! R0/R1 are exact SQL sums over every row ([`read_exact_worker_totals`]). R2..R5 fold
 //! a stride-sampled set of rows ([`accumulate_fold`]): each rung substitutes its
-//! leaf values and re-evaluates the section's tree with [`BalancedFold`] (rank
+//! leaf values and re-evaluates the section's tree with [`Attribution`] (rank
 //! `Max` → mean, stream `Parallel` → max), one tree walk per row for all six
 //! rungs (R2, R3, R4a, R4b, R5). Unlocked analysis selects one grid throughput
 //! basis for R3 and reuses it for R4a, R4b and R5. Locked-batch analysis sets R3=R2 and selects R5's
@@ -23,7 +23,7 @@ use arrow_array::{Array, Float32Array, ListArray, RecordBatch, StringArray};
 use datafusion::prelude::SessionContext;
 
 use crate::session::{col, collect, value_f64};
-use crate::trace::manifest::BalancedFold;
+use crate::trace::manifest::{Attribution, RankFold, TieBreak};
 
 use super::prepare::SectionFoldPlan;
 use super::{FOLD_RUNGS, MAX_STRIDE, TARGET_SAMPLED_ITERS};
@@ -268,8 +268,8 @@ async fn accumulate_fold_query(
 ) -> Result<u64> {
     let record_batches = collect(ctx, &sql).await?;
     let mut sampled_rows = 0u64;
-    let mut balanced_fold = BalancedFold::<FOLD_RUNGS>::default();
-    let mut observed_fold = BalancedFold::<1>::default();
+    let mut balanced_fold = Attribution::<FOLD_RUNGS>::default();
+    let mut observed_fold = Attribution::<1>::default();
     let mut leaf_rungs_by_slot: Vec<[f64; FOLD_RUNGS]> = Vec::new();
     let mut observed_ms_by_slot: Vec<[f64; 1]> = Vec::new();
     // Per routed-expert slot: the local share of its R5, and its resource.
@@ -349,12 +349,14 @@ async fn accumulate_fold_query(
                 }
             }
             let has_imbalance = row_imbalances.is_some();
-            let row_rungs_ms = balanced_fold.fold(
-                &fold_plan.manifest,
+            let row_rungs_ms = fold_plan.manifest.attribute(
+                &mut balanced_fold,
                 0,
+                RankFold::Balanced,
+                TieBreak::Split,
                 1.0,
-                &|slot| leaf_rungs_by_slot.get(slot).copied().unwrap_or([0.0; FOLD_RUNGS]),
-                &mut |slot, contribution_ms| {
+                |slot| leaf_rungs_by_slot.get(slot).copied().unwrap_or([0.0; FOLD_RUNGS]),
+                |slot, contribution_ms| {
                     let Some(&location_id) = fold_plan.location_id_by_slot.get(slot) else {
                         return;
                     };
@@ -387,12 +389,14 @@ async fn accumulate_fold_query(
                         .map(|value_index| [times.value(value_index) as f64]),
                 );
                 observed_ms_by_slot.resize(num_slots, [0.0]);
-                let [observed_row_ms] = observed_fold.fold(
-                    &fold_plan.manifest,
+                let [observed_row_ms] = fold_plan.manifest.attribute(
+                    &mut observed_fold,
                     0,
+                    RankFold::Balanced,
+                    TieBreak::Split,
                     1.0,
-                    &|slot| observed_ms_by_slot.get(slot).copied().unwrap_or([0.0]),
-                    &mut |slot, [contribution_ms]| {
+                    |slot| observed_ms_by_slot.get(slot).copied().unwrap_or([0.0]),
+                    |slot, [contribution_ms]| {
                         let Some(&location_id) = fold_plan.location_id_by_slot.get(slot) else {
                             return;
                         };
@@ -844,7 +848,8 @@ mod routing_imbalance_tests {
     use super::super::spec::load_gpu_spec;
     use super::super::{achievable, grid_peaks};
     use super::{accumulate_fold, LocationFold, WorkerFoldAccumulator};
-    use crate::trace::manifest::{FlatCostNode, LeafDesc, Manifest, ManifestDoc, ManifestSection};
+    use crate::trace::manifest::{FlatCostNode, Manifest, ManifestDoc, ManifestSection};
+    use cost_tree::LeafDesc;
 
     type Plans = HashMap<(String, u16, String), SectionFoldPlan>;
 
@@ -868,6 +873,7 @@ mod routing_imbalance_tests {
                 FlatCostNode::Leaf(1),
             ],
             node_labels: vec![None; 5],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
         };
         let doc = ManifestDoc {
             sections: vec![ManifestSection {

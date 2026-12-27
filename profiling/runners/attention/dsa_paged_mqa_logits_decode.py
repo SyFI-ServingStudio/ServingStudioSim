@@ -528,7 +528,8 @@ def _prepare_varlen_mx_call(
     with the query scale folded into the fp32 weights, and each cached key's
     power-of-two scale stored as four equal UE8M0 bytes. The cache is rewritten
     to that format in place; the returned kernel carries `check_operands`,
-    whose fp32 scales decode the rewritten bytes for the Torch check.
+    whose fp32 scales decode the rewritten bytes for the Torch check. A caller
+    with its own query passes ``kernel((q, q_scale), weights)``.
     """
     import inspect
 
@@ -561,9 +562,9 @@ def _prepare_varlen_mx_call(
     decoded = torch.exp2((exponents - 127).to(torch.float32))
     scale_words.copy_(ue8m0_x4(torch, decoded))
 
-    def kernel() -> Any:
+    def kernel(query: Any = (q, q_scale), weights: Any = weights) -> Any:
         return entry_point(
-            (q, q_scale),
+            query,
             operands.cache,
             weights,
             context_lens,

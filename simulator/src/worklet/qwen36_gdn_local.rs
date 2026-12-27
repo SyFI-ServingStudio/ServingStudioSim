@@ -174,6 +174,7 @@ impl Qwen36GdnLocalWorklet {
                 kernel_size: cfg.conv_kernel_size.clone(),
                 dtype: cfg.activation_dtype,
                 state_dtype: cfg.conv_state_dtype,
+                weight_dtype: None,
             },
             post_conv: GdnPrefillPostConvKernelConfig {
                 backends: cfg.prefill_post_conv_backends.clone(),
@@ -202,6 +203,7 @@ impl Qwen36GdnLocalWorklet {
                 kernel_size: cfg.conv_kernel_size.clone(),
                 dtype: cfg.activation_dtype,
                 state_dtype: cfg.conv_state_dtype,
+                weight_dtype: None,
                 tokens_per_request: None,
             },
             recurrent: GdnRecurrentDecodeKernelConfig {

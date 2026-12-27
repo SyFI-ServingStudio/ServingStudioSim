@@ -118,6 +118,11 @@ pub struct MoeAlltoallKernelConfig {
     pub direction: MoeAlltoallDirection,
     /// Row/cache key only: MNNVL is NVLink by construction.
     pub fabric: Fabric,
+    /// 训练用：两条行轴要扫到的上界（含）。训练一个 micro-batch 每 rank 的线上行数是 8.6–10.7 万（128k 序列、CP8），
+    /// 256k 翻倍，超过推理行轴的 65536；超出网格只能按拟合斜率外推。设了就在 65536 之后按同样的 1.25 倍率
+    /// （取 256 的倍数）接到不小于上界的那一点。`None`（推理）不改网格，也不进序列化的 config 身份，已有的推理行不用重测。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -157,13 +162,23 @@ pub struct MoeAlltoallKernelInput {
 /// decode already read within a few percent — then goes geometric at `r = 1.25`,
 /// which holds every bandwidth-bound cell at <=5.6% for 10 points instead of the
 /// 21 a fixed stride would need.
-fn row_axis() -> Vec<f64> {
+fn row_axis(max_rows: Option<u32>) -> Vec<f64> {
+    const INFERENCE_TOP_ROWS: u32 = 65_536;
+    let mut training_rows = Vec::new();
+    if let Some(max_rows) = max_rows {
+        let mut rows = INFERENCE_TOP_ROWS;
+        while rows < max_rows {
+            rows = (rows + rows / 4).div_ceil(256) * 256;
+            training_rows.push(rows);
+        }
+    }
     Axis::chain([
         Axis::values([1, 4, 8, 16]),
         Axis::pow2(5, 13),
         Axis::values([
-            10_240, 12_800, 16_000, 20_000, 25_088, 31_232, 39_168, 48_896, 61_184, 65_536,
+            10_240, 12_800, 16_000, 20_000, 25_088, 31_232, 39_168, 48_896, 61_184, INFERENCE_TOP_ROWS,
         ]),
+        Axis::values(training_rows),
     ])
 }
 
@@ -175,8 +190,8 @@ impl KernelSpec for MoeAlltoallSpec {
 
     const KIND: KernelKind = "moe_alltoall";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        SweepGrid::new(vec![row_axis(), row_axis()])
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        SweepGrid::new(vec![row_axis(config.max_rows), row_axis(config.max_rows)])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -257,6 +272,7 @@ mod tests {
             hidden_bytes: 12_288.into(),
             direction: MoeAlltoallDirection::Dispatch,
             fabric: Fabric::Nvlink,
+            max_rows: None,
         }
     }
 
@@ -294,6 +310,25 @@ mod tests {
                 "fabric": "nvlink",
             })
         );
+    }
+
+    #[test]
+    fn training_max_rows_extends_both_axes_past_the_inference_top_without_changing_identity() {
+        let inference = config();
+        let inference_axis = MoeAlltoallSpec::sweep_grid(&inference).axes()[0].clone();
+        assert!(inference.identity().get("max_rows").is_none());
+
+        let mut training = config();
+        training.max_rows = Some(1 << 18);
+        let grid = MoeAlltoallSpec::sweep_grid(&training);
+        for axis in grid.axes() {
+            assert_eq!(axis[..inference_axis.len()], inference_axis[..]);
+            assert_eq!(
+                axis[inference_axis.len()..],
+                [81_920.0, 102_400.0, 128_000.0, 160_000.0, 200_192.0, 250_368.0, 313_088.0]
+            );
+        }
+        assert_eq!(training.identity()["max_rows"], serde_json::json!(1 << 18));
     }
 
     #[test]

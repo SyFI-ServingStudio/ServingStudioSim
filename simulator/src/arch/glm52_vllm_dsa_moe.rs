@@ -46,7 +46,7 @@ use crate::common::Fabric;
 use crate::op::Op;
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, GroupedGemmKernelInput,
+    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
     MoeAlltoallDirection, MoeAlltoallKernel, MoeAlltoallKernelConfig, MoeAlltoallKernelInput,
     MoeAlltoallPrepareKernel, MoeAlltoallPrepareKernelConfig, MoeAlltoallPrepareKernelInput,
     MoeFinalizeRoutingKernel, MoeFinalizeRoutingKernelConfig, MoeFinalizeRoutingKernelInput,
@@ -419,6 +419,7 @@ pub fn build_configs(
         hidden_bytes: hidden_bytes.into(),
         direction,
         fabric: Fabric::Nvlink,
+        max_rows: None,
     };
     // Combine stages one row per (token, selected expert) before reducing.
     let top_k_hidden_bytes = hidden_bytes
@@ -1510,23 +1511,23 @@ impl IterwiseUnifiedModel for Glm52VllmDsaMoeModel {
 }
 
 #[derive(Clone, Debug)]
-struct NormalizedGroup {
-    batch_tokens: u32,
+pub(crate) struct NormalizedGroup {
+    pub(crate) batch_tokens: u32,
     decode_tokens: u32,
-    request_count: u32,
+    pub(crate) request_count: u32,
     decode_context: Option<u32>,
-    attention_input: VllmGlm52DsaAttnLocalWorkletInput,
+    pub(crate) attention_input: VllmGlm52DsaAttnLocalWorkletInput,
 }
 
 #[derive(Clone, Debug)]
-struct NormalizedBatch {
-    groups: Vec<NormalizedGroup>,
+pub(crate) struct NormalizedBatch {
+    pub(crate) groups: Vec<NormalizedGroup>,
     total_tokens: u32,
-    routed_selections: u32,
+    pub(crate) routed_selections: u32,
 }
 
 impl NormalizedBatch {
-    fn decode_only(&self) -> Self {
+    pub(crate) fn decode_only(&self) -> Self {
         let groups: Vec<NormalizedGroup> = self
             .groups
             .iter()
@@ -1592,7 +1593,7 @@ fn attention_input(
     }
 }
 
-fn normalize_input(
+pub(crate) fn normalize_input(
     input: &UnifiedArchInput,
     ep_size: u16,
 ) -> std::result::Result<NormalizedBatch, String> {
@@ -1732,7 +1733,7 @@ where
 /// dispatch send buffer (`_destinations_per_token` in
 /// `profiling/runners/moe/flashinfer_mnnvl_alltoall.py`); the two are the model
 /// and the measurement of one quantity.
-fn destinations_per_token(ep_size: u32, top_k: u32, slot_count: u32) -> f64 {
+pub(crate) fn destinations_per_token(ep_size: u32, top_k: u32, slot_count: u32) -> f64 {
     let experts_per_rank = slot_count / ep_size;
     let mut miss = 1.0_f64;
     for i in 0..top_k {
@@ -1747,14 +1748,14 @@ fn destinations_per_token(ep_size: u32, top_k: u32, slot_count: u32) -> f64 {
 
 /// Wire rows for `tokens` tokens at `rows_per_token`, never rounding a live
 /// transfer down to nothing.
-fn rows_from_tokens(tokens: u32, rows_per_token: f64) -> u32 {
+pub(crate) fn rows_from_tokens(tokens: u32, rows_per_token: f64) -> u32 {
     if tokens == 0 {
         return 0;
     }
     ((f64::from(tokens) * rows_per_token).round() as u32).max(1)
 }
 
-fn rows_for_rank(global_expert_selections: u32, local_ppm: &[u32]) -> u32 {
+pub(crate) fn rows_for_rank(global_expert_selections: u32, local_ppm: &[u32]) -> u32 {
     RoutingDistribution::to_per_expert_counts(global_expert_selections, local_ppm)
         .into_iter()
         .sum()
@@ -1765,22 +1766,18 @@ fn eval_expert_or_zero(
     global_expert_selections: u32,
     ev: &mut Evaluator,
 ) {
-    if global_expert_selections != 0 {
-        expert.eval(
-            &MoeExpertComputeLocalWorkletInput {
-                global_expert_selections,
-            },
-            ev,
-        );
-        return;
+    // Walked even without rows, so every slot the worklet compiled (FP8 adds two
+    // quantisation leaves) is written.
+    let expert_slots = ev.filled();
+    expert.eval(
+        &MoeExpertComputeLocalWorkletInput {
+            global_expert_selections,
+        },
+        ev,
+    );
+    if global_expert_selections == 0 {
+        ev.zero_from(expert_slots);
     }
-    let grouped = GroupedGemmKernelInput {
-        global_expert_selections: 0,
-    };
-    let activation = ElementwiseKernelInput { num_tokens: 0 };
-    ev.push(LeafMetrics::ZERO, || grouped.clone().into());
-    ev.push(LeafMetrics::ZERO, || activation.into());
-    ev.push(LeafMetrics::ZERO, || grouped.into());
 }
 
 fn expected_slot_count(ep_size: u16, fp8: bool, mtp_mode: Glm52MtpMode) -> usize {
@@ -1825,7 +1822,7 @@ fn expected_slot_count(ep_size: u16, fp8: bool, mtp_mode: Glm52MtpMode) -> usize
 /// and an FP8 index key plus FP32 scale in the full-index layers. The MTP layer
 /// adds its latent and its key: vLLM always builds the MTP layer's indexer,
 /// even when later draft steps share its index.
-fn kv_cache_layout(mtp_mode: Glm52MtpMode) -> KvCacheLayout {
+pub(crate) fn kv_cache_layout(mtp_mode: Glm52MtpMode) -> KvCacheLayout {
     let full_index_layers = FULL_INDEX_LAYERS.len() as u64;
     let (mtp_mla, mtp_index, model) = match mtp_mode {
         Glm52MtpMode::Off => (0, 0, ModelRole::Target),

@@ -23,7 +23,31 @@
       ]
     },
     {
-      "location": "pp.dsa_moe.dsa.glue",
+      "location": "pp.dsa_moe.dsa.glue.hidden_fp32_cast",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.glue.pool_ids_to_int64",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.glue.positions_to_int32",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.glue.seq_lens_plus_one",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.glue.short_decode_causal_fill",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.glue.topk_buffer_copy",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.glue.topk_buffer_fill",
       "semantics": []
     },
     {
@@ -72,6 +96,10 @@
       ]
     },
     {
+      "location": "pp.dsa_moe.dsa.indexer.prefill_expand_pools",
+      "semantics": []
+    },
+    {
       "location": "pp.dsa_moe.dsa.indexer.prefill_gather",
       "semantics": []
     },
@@ -116,7 +144,63 @@
       "semantics": []
     },
     {
-      "location": "pp.dsa_moe.dsa.prefill_glue",
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_first_row",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_ids_to_int64",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_key_gather",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_mask_and",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_mask_compares",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_offsets_arange",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.pool_rows",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.positions_to_int32",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.row_arange",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.row_pool_counts",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.row_starts",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.seq_lens_plus_one",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.short_causal_fill",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.short_positions_to_int32",
+      "semantics": []
+    },
+    {
+      "location": "pp.dsa_moe.dsa.prefill_glue.topk_buffer_copy",
       "semantics": []
     },
     {
@@ -186,10 +270,6 @@
     },
     {
       "location": "pp.dsa_moe.moe.combine_glue",
-      "semantics": []
-    },
-    {
-      "location": "pp.dsa_moe.moe.input_glue",
       "semantics": []
     },
     {
@@ -618,10 +698,6 @@
     },
     {
       "location": "pp.kda_moe.moe.combine_glue",
-      "semantics": []
-    },
-    {
-      "location": "pp.kda_moe.moe.input_glue",
       "semantics": []
     },
     {

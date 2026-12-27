@@ -21,6 +21,9 @@ main process.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -120,6 +123,62 @@ def _requires_int64_offsets(input_size_bytes: int, output_size_bytes: int) -> bo
     return max(effective_input, output_size_bytes) > _INT32_MAX
 
 
+@dataclass(frozen=True)
+class ElementwiseLaunch:
+    """One byte-level launch: ``fan_in`` chunks of ``input_tensor`` into
+    ``output_tensor`` (both uint8), or a zero fill when ``fan_in`` is 0."""
+
+    input_tensor: Any
+    output_tensor: Any
+    output_size_bytes: int
+    fan_in: int
+    use_int64: bool
+
+    @property
+    def kernel_name(self) -> str:
+        return _FAN_KERNEL_NAME if self.fan_in else _ZERO_KERNEL_NAME
+
+    def run(self) -> None:
+        output_size_bytes = self.output_size_bytes
+
+        def grid(meta):
+            return (triton.cdiv(output_size_bytes, meta["BLOCK_SIZE"]),)
+
+        if self.fan_in == 0:
+            _elementwise_zero_kernel[grid](
+                self.output_tensor,
+                OUTPUT_SIZE=output_size_bytes,
+                USE_INT64=self.use_int64,
+            )
+        else:
+            _elementwise_fan_kernel[grid](
+                self.input_tensor,
+                self.output_tensor,
+                OUTPUT_SIZE=output_size_bytes,
+                FAN_IN=self.fan_in,
+                USE_INT64=self.use_int64,
+            )
+
+
+def prepare_elementwise(
+    torch: Any, input_size_bytes: int, output_size_bytes: int
+) -> ElementwiseLaunch:
+    if _TRITON_IMPORT_ERROR is not None:
+        raise ProfilerNotImplemented(
+            "triton is required for the triton elementwise runner"
+        ) from _TRITON_IMPORT_ERROR
+    fan_in = _rounded_fan_in(input_size_bytes, output_size_bytes) if input_size_bytes else 0
+    output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
+    input_tensor = torch.empty(fan_in * output_size_bytes or 1, dtype=torch.uint8, device="cuda")
+    return ElementwiseLaunch(
+        input_tensor,
+        output_tensor,
+        output_size_bytes,
+        fan_in,
+        _requires_int64_offsets(input_size_bytes, output_size_bytes),
+    )
+
+
 def profile_elementwise(
     input_size_bytes: int,
     output_size_bytes: int,
@@ -131,47 +190,14 @@ def profile_elementwise(
     if output_size_bytes <= 0:
         raise ValueError("output_size_bytes must be > 0")
 
-    if _TRITON_IMPORT_ERROR is not None:
-        raise ProfilerNotImplemented(
-            "triton is required for the triton elementwise runner"
-        ) from _TRITON_IMPORT_ERROR
-
     try:
         import torch
     except ImportError as exc:
         raise ProfilerNotImplemented("torch is required for the triton elementwise runner") from exc
 
     try:
-        output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
-        if input_size_bytes == 0:
-            fan_in = 0
-            effective_input = 1
-            kernel_name = _ZERO_KERNEL_NAME
-        else:
-            fan_in = _rounded_fan_in(input_size_bytes, output_size_bytes)
-            effective_input = fan_in * output_size_bytes
-            kernel_name = _FAN_KERNEL_NAME
-        input_tensor = torch.empty(effective_input, dtype=torch.uint8, device="cuda")
-        use_int64 = _requires_int64_offsets(input_size_bytes, output_size_bytes)
-
-        def grid(meta):
-            return (triton.cdiv(output_size_bytes, meta["BLOCK_SIZE"]),)
-
-        def run_once():
-            if fan_in == 0:
-                _elementwise_zero_kernel[grid](
-                    output_tensor,
-                    OUTPUT_SIZE=output_size_bytes,
-                    USE_INT64=use_int64,
-                )
-            else:
-                _elementwise_fan_kernel[grid](
-                    input_tensor,
-                    output_tensor,
-                    OUTPUT_SIZE=output_size_bytes,
-                    FAN_IN=fan_in,
-                    USE_INT64=use_int64,
-                )
+        launch = prepare_elementwise(torch, input_size_bytes, output_size_bytes)
+        run_once = launch.run
 
         # The @autotune'd Triton kernel benchmarks every config on its FIRST
         # launch for a new (OUTPUT_SIZE, FAN_IN) key. Those trial launches would
@@ -182,7 +208,7 @@ def profile_elementwise(
         # before its capture. Autotune caches after one launch; a few warmups are
         # cheap insurance. (Other runners skip warmup safely because flashinfer /
         # deepgemm kernels aren't Triton-autotuned.)
-        time_ms = Timer.cupti(run_once, warmup=5, kernel_name=kernel_name)
+        time_ms = Timer.cupti(run_once, warmup=5, kernel_name=launch.kernel_name)
         energy_j = Energy.perf(
             run_once,
             warmup=5,

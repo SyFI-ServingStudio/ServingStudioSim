@@ -1,5 +1,6 @@
 //! L1 Rust timing layer: Python bridge, cache fitting, and per-kind kernels.
 
+pub mod backend_defaults;
 pub mod bridge;
 pub mod cache;
 pub mod cost_tree;
@@ -14,14 +15,15 @@ pub mod slot_input;
 pub mod sweep;
 pub mod token_corpus;
 
+pub use backend_defaults::BackendDefaults;
 pub use bridge::{
     BackendOverrideGuard, BuildError, DType, KernelEnum, KernelMissing, PerfApiBridge,
 };
 pub use cache::interp::{CoverageFlags, LeafMetrics, Metrics4};
 pub use cache::PeakRates;
 pub use cost_tree::{
-    CostManifest, CostManifestDoc, CostManifestSection, CostNode, CostTree, CostTreeBuilder,
-    Evaluator, FlatCostNode, LeafDesc,
+    ContentionRule, CostManifest, CostManifestDoc, CostManifestSection, CostNode, CostTree,
+    CostTreeBuilder, Evaluator, FlatCostNode, LeafDesc,
 };
 pub use dims::Dim;
 pub use expert_demand::ExpertDemand;

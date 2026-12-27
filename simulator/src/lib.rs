@@ -14,6 +14,7 @@ pub mod schema;
 pub mod sim;
 pub mod timing;
 pub mod timing_predict;
+pub mod unison;
 pub mod worker;
 pub mod worklet;
 

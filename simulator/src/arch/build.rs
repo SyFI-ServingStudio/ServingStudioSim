@@ -16,16 +16,20 @@ use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use crate::arch::config::{AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind};
+use crate::arch::config::{
+    AttnArchSel, DsaGluePricing, FfnArchSel, IterArchSel, ModelSpec, RoutingKind,
+};
 use crate::arch::contract::SpeculativeUnifiedModel;
-use crate::arch::glm53_flash_vllm_nvfp4_dflash2::{self, Glm53FlashDflash2Model};
-use crate::arch::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2;
+use crate::arch::glm53_flash_vllm_nvfp4_dflash2::{
+    self, Glm53FlashDflash2Kernels, Glm53FlashDflash2Model,
+};
 use crate::arch::glm53_flash_weights::Glm53FlashWeightPlacement;
+use crate::arch::glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2;
 use crate::arch::glm53_vllm_nvfp4_dsa_moe_dflash2::Dflash2DraftChain;
+use crate::arch::hisparse::HisparseConfig;
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::model_cfg::{DenseWeightPlacement, ModelCfg};
 use crate::arch::moe_model_cfg::MoeModelCfg;
-use crate::arch::qwen4_exp_model_cfg::{PleTableResidency, Qwen4ExpCacheDtype};
 use crate::arch::weight_layout::WeightLayout;
 use crate::arch::{
     deepseek_v41_vllm, deepseek_v41_vllm_dp_attn_ep_moe, deepseek_v41_vllm_dp_attn_ep_moe_dspark,
@@ -64,11 +68,12 @@ use crate::timing::kernels::AllReduceKernelConfig;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::ExpertDemand;
 use crate::timing::{Dim, PerfApiBridge};
+use crate::unison::deployment as unison;
 use crate::worklet::dflash2_checkpoint::{Dflash2Checkpoint, GLM53_DFLASH2, GLM53_FLASH_DFLASH2};
 use crate::worklet::{
     Dflash2ContextKvLocalWorklet, Dflash2ContextKvLocalWorkletConfig, Dflash2DraftAttnLocalWorklet,
     Dflash2DraftFfnLocalWorklet, Dflash2DraftLayerLocalWorkletConfig, Dflash2SelectorLocalWorklet,
-    Dflash2SelectorLocalWorkletConfig,
+    Dflash2SelectorLocalWorkletConfig, Glm53DsaFront, KdaSpecVerify,
 };
 
 /// `ModelSpec` → dense [`ModelCfg`], applying the `sim_num_layers` / `num_layers`
@@ -758,234 +763,392 @@ pub fn resolve_routing_source(
     resolve_routing(kind, seed, num_experts)
 }
 
+/// What an arch selector expands to before any kernel is priced: the
+/// hand-written arch and its Unison program (`unison::deployment`) are built
+/// from the same one.
+pub(crate) struct ArchInputs<Model, Parallel, Demand = ()> {
+    /// The model config, with the drafter's beside it for a drafting arch.
+    pub model: Model,
+    pub parallel: Parallel,
+    pub demand: Demand,
+    /// The weights it keeps, for an arch whose builder does not derive them.
+    pub weights: Option<WeightLayout>,
+}
+
 /// Build the dense (single-GPU) Llama3 model.
 pub fn dense(
-    model_spec: &ModelSpec,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Llama3DenseModel> {
-    let model_cfg = dense_model_cfg(model_spec)?;
-    let parallel = DenseParallel {
-        gpu_name: gpu.to_string(),
-    };
-    let resolved =
-        llama3_dense::resolve_configs(&llama3_dense::build_configs(&model_cfg, &parallel));
+    let inputs = dense_inputs(sel, gpu)?;
+    let resolved = llama3_dense::resolve_configs(&llama3_dense::build_configs(
+        &inputs.model,
+        &inputs.parallel,
+    ));
     let mut model = llama3_dense::build(name.to_string(), resolved, bridge)
         .context("building Llama3-dense model (often a missing profile.db row)")?;
-    model.weights = Some(model_cfg.weight_layout(DenseWeightPlacement {
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn dense_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<ModelCfg, DenseParallel>> {
+    let IterArchSel::Llama3Dense { model: model_spec } = sel else {
+        bail!("{sel:?} is not llama3_dense");
+    };
+    let model = dense_model_cfg(model_spec)?;
+    let weights = Some(model.weight_layout(DenseWeightPlacement {
         attn_tp: 1,
         attn_dp: 1,
     }));
-    Ok(model)
+    let parallel = DenseParallel {
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand: (),
+        weights,
+    })
 }
 
 /// Build the tensor-parallel dense Llama3 model.
 pub fn dense_tp(
-    model_spec: &ModelSpec,
-    tp_size: u16,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Llama3DenseTpModel> {
-    let model_cfg = dense_model_cfg(model_spec)?;
-    let parallel = DenseTpParallel {
-        tp_size,
-        gpu_name: gpu.to_string(),
-    };
-    let resolved =
-        llama3_dense_tp::resolve_configs(&llama3_dense_tp::build_configs(&model_cfg, &parallel));
+    let inputs = dense_tp_inputs(sel, gpu)?;
+    let resolved = llama3_dense_tp::resolve_configs(&llama3_dense_tp::build_configs(
+        &inputs.model,
+        &inputs.parallel,
+    ));
     let mut model = llama3_dense_tp::build(name.to_string(), resolved, bridge)
         .context("building Llama3-dense-TP model (often a missing profile.db row)")?;
-    model.weights = Some(model_cfg.weight_layout(DenseWeightPlacement {
-        attn_tp: u32::from(tp_size),
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn dense_tp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<ModelCfg, DenseTpParallel>> {
+    let IterArchSel::Llama3DenseTp {
+        model: model_spec,
+        tp_size,
+    } = sel
+    else {
+        bail!("{sel:?} is not llama3_dense_tp");
+    };
+    let model = dense_model_cfg(model_spec)?;
+    let weights = Some(model.weight_layout(DenseWeightPlacement {
+        attn_tp: u32::from(*tp_size),
         attn_dp: 1,
     }));
-    Ok(model)
+    let parallel = DenseTpParallel {
+        tp_size: *tp_size,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand: (),
+        weights,
+    })
 }
 
 /// Build the exact local TP1/EP1 Qwen3.6 heterogeneous model. The nested
 /// checkpoint parser validates the pinned identity before applying the
 /// `ModelSpec` layer controls.
 pub fn qwen36_local(
-    model_spec: &ModelSpec,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen36LocalModel> {
-    let model_cfg = Qwen36ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact Qwen3.6-35B-A3B FP8 model config")?;
-    // EP1: the single rank owns every expert, so the "local" shard the grouped
-    // GEMM sees is the whole global distribution.
-    let routing = resolve_routing_source(
-        routing_kind,
-        routing_seed,
-        model_cfg.num_experts.get(),
-        1,
-        model_cfg.num_layers,
-        model_cfg.top_k,
-        expert_popularity_file,
-    )?;
-    let parallel = Qwen36LocalParallel {
-        gpu_name: gpu.to_string(),
-    };
-    let configs = qwen36_local::build_configs(&model_cfg, &parallel, &routing);
+    let inputs = qwen36_local_inputs(sel, gpu)?;
+    let configs = qwen36_local::build_configs(&inputs.model, &inputs.parallel, &inputs.demand);
     let resolved = qwen36_local::resolve_configs(&configs);
     qwen36_local::build(name.to_string(), resolved, bridge)
         .context("building local Qwen3.6 TP1/EP1 model (often a missing profile.db row)")
 }
 
+pub(crate) fn qwen36_local_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<Qwen36ModelCfg, Qwen36LocalParallel, RoutingDistribution>> {
+    let IterArchSel::Qwen36Local {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen36_local");
+    };
+    let model = Qwen36ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
+        .context("loading exact Qwen3.6-35B-A3B FP8 model config")?;
+    // EP1: the single rank owns every expert, so the "local" shard the grouped
+    // GEMM sees is the whole global distribution.
+    let demand = resolve_routing_source(
+        *routing,
+        *routing_seed,
+        model.num_experts.get(),
+        1,
+        model.num_layers,
+        model.top_k,
+        expert_popularity_file.as_deref(),
+    )?;
+    let parallel = Qwen36LocalParallel {
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
 /// Build the DP-attention + TP-FFN dense Llama3 model.
 pub fn dp_attn_tp_ffn(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
-    ffn_tp_size: u16,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Llama3DpAttnTpFfnModel> {
-    let model_cfg = dense_model_cfg(model_spec)?;
-    let parallel = DpAttnTpFfnParallel {
-        attn_tp_size,
-        ffn_tp_size,
-        gpu_name: gpu.to_string(),
-    };
+    let inputs = dp_attn_tp_ffn_inputs(sel, gpu)?;
     let resolved = llama3_dp_attn_tp_ffn::resolve_configs(&llama3_dp_attn_tp_ffn::build_configs(
-        &model_cfg, &parallel,
+        &inputs.model,
+        &inputs.parallel,
     ));
     let mut model = llama3_dp_attn_tp_ffn::build(name.to_string(), resolved, bridge)
         .context("building Llama3 DP-attn TP-ffn model (often a missing profile.db row)")?;
-    model.weights = Some(model_cfg.weight_layout(DenseWeightPlacement {
-        attn_tp: u32::from(attn_tp_size),
-        attn_dp: u32::from(ffn_tp_size / attn_tp_size),
-    }));
+    model.weights = inputs.weights;
     Ok(model)
 }
 
+pub(crate) fn dp_attn_tp_ffn_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<ModelCfg, DpAttnTpFfnParallel>> {
+    let IterArchSel::Llama3DpAttnTpFfn {
+        model: model_spec,
+        attn_tp_size,
+        ffn_tp_size,
+    } = sel
+    else {
+        bail!("{sel:?} is not llama3_dp_attn_tp_ffn");
+    };
+    let model = dense_model_cfg(model_spec)?;
+    let weights = Some(model.weight_layout(DenseWeightPlacement {
+        attn_tp: u32::from(*attn_tp_size),
+        attn_dp: u32::from(ffn_tp_size / attn_tp_size),
+    }));
+    let parallel = DpAttnTpFfnParallel {
+        attn_tp_size: *attn_tp_size,
+        ffn_tp_size: *ffn_tp_size,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand: (),
+        weights,
+    })
+}
+
 /// Build the Qwen3-MoE DP-attention + EP-FFN model.
-#[allow(clippy::too_many_arguments)]
 pub fn qwen3_moe(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
-    ep_size: u16,
-    hp_size: u16,
-    nvl_num_gpu: u16,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen3MoeDpAttnEpFfnModel> {
-    let model_cfg = moe_model_cfg(model_spec)?;
-    let routing = resolve_routing_source(
-        routing_kind,
-        routing_seed,
-        model_cfg.num_experts.get(),
-        ep_size,
-        model_cfg.num_layers,
-        model_cfg.top_k,
-        expert_popularity_file,
-    )?;
-    let parallel = Qwen3MoeParallel {
+    let inputs = qwen3_moe_inputs(sel, gpu)?;
+    let resolved = qwen3_moe_dp_attn_ep_ffn::resolve_configs(
+        &qwen3_moe_dp_attn_ep_ffn::build_configs(&inputs.model, &inputs.parallel, &inputs.demand),
+    );
+    let mut model = qwen3_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
+        .context("building native BF16 Qwen3-MoE model")?;
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn qwen3_moe_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MoeModelCfg, Qwen3MoeParallel, RoutingDistribution>> {
+    let IterArchSel::Qwen3MoeDpAttnEpFfn {
+        model: model_spec,
         attn_tp_size,
         ep_size,
         hp_size,
         nvl_num_gpu,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen3_moe_dp_attn_ep_ffn");
+    };
+    let model = moe_model_cfg(model_spec)?;
+    let demand = resolve_routing_source(
+        *routing,
+        *routing_seed,
+        model.num_experts.get(),
+        *ep_size,
+        model.num_layers,
+        model.top_k,
+        expert_popularity_file.as_deref(),
+    )?;
+    let parallel = Qwen3MoeParallel {
+        attn_tp_size: *attn_tp_size,
+        ep_size: *ep_size,
+        hp_size: *hp_size,
+        nvl_num_gpu: *nvl_num_gpu,
         gpu_name: gpu.to_string(),
     };
-    let resolved = qwen3_moe_dp_attn_ep_ffn::resolve_configs(
-        &qwen3_moe_dp_attn_ep_ffn::build_configs(&model_cfg, &parallel, &routing),
-    );
-    let mut model = qwen3_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
-        .context("building native BF16 Qwen3-MoE model")?;
-    model.weights = Some(model_cfg.weight_layout(u32::from(attn_tp_size), u32::from(ep_size)));
-    Ok(model)
+    let weights = Some(model.weight_layout(u32::from(*attn_tp_size), u32::from(*ep_size)));
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn qwen3_moe_fp8(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
-    ep_size: u16,
-    hp_size: u16,
-    nvl_num_gpu: u16,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen3MoeFp8DpAttnEpFfnModel> {
-    let model_cfg = moe_model_cfg(model_spec)?;
-    let routing = resolve_routing_source(
-        routing_kind,
-        routing_seed,
-        model_cfg.num_experts.get(),
-        ep_size,
-        model_cfg.num_layers,
-        model_cfg.top_k,
-        expert_popularity_file,
-    )?;
-    let parallel = Qwen3MoeFp8Parallel {
+    let inputs = qwen3_moe_fp8_inputs(sel, gpu)?;
+    let resolved = qwen3_moe_fp8_dp_attn_ep_ffn::resolve_configs(
+        &qwen3_moe_fp8_dp_attn_ep_ffn::build_configs(
+            &inputs.model,
+            &inputs.parallel,
+            &inputs.demand,
+        ),
+    );
+    let mut model = qwen3_moe_fp8_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
+        .context("building native FP8 Qwen3-MoE model")?;
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn qwen3_moe_fp8_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MoeModelCfg, Qwen3MoeFp8Parallel, RoutingDistribution>> {
+    let IterArchSel::Qwen3MoeFp8DpAttnEpFfn {
+        model: model_spec,
         attn_tp_size,
         ep_size,
         hp_size,
         nvl_num_gpu,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen3_moe_fp8_dp_attn_ep_ffn");
+    };
+    let model = moe_model_cfg(model_spec)?;
+    let demand = resolve_routing_source(
+        *routing,
+        *routing_seed,
+        model.num_experts.get(),
+        *ep_size,
+        model.num_layers,
+        model.top_k,
+        expert_popularity_file.as_deref(),
+    )?;
+    let parallel = Qwen3MoeFp8Parallel {
+        attn_tp_size: *attn_tp_size,
+        ep_size: *ep_size,
+        hp_size: *hp_size,
+        nvl_num_gpu: *nvl_num_gpu,
         gpu_name: gpu.to_string(),
     };
-    let resolved = qwen3_moe_fp8_dp_attn_ep_ffn::resolve_configs(
-        &qwen3_moe_fp8_dp_attn_ep_ffn::build_configs(&model_cfg, &parallel, &routing),
-    );
-    let mut model = qwen3_moe_fp8_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
-        .context("building native FP8 Qwen3-MoE model")?;
-    model.weights = Some(model_cfg.weight_layout(u32::from(attn_tp_size), u32::from(ep_size)));
-    Ok(model)
+    let weights = Some(model.weight_layout(u32::from(*attn_tp_size), u32::from(*ep_size)));
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights,
+    })
 }
 
 /// Build the vLLM-alignment Qwen recipe while sharing model dimensions and
 /// partitioning with the generic Qwen arch.
-#[allow(clippy::too_many_arguments)]
 pub fn qwen3_vllm_moe(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
-    ep_size: u16,
-    hp_size: u16,
-    nvl_num_gpu: u16,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen3VllmMoeDpAttnEpFfnModel> {
-    let model_cfg = moe_model_cfg(model_spec)?;
-    let routing = resolve_routing_source(
-        routing_kind,
-        routing_seed,
-        model_cfg.num_experts.get(),
-        ep_size,
-        model_cfg.num_layers,
-        model_cfg.top_k,
-        expert_popularity_file,
-    )?;
-    let parallel = Qwen3VllmMoeParallel {
+    let inputs = qwen3_vllm_moe_inputs(sel, gpu)?;
+    let resolved = qwen3_vllm_moe_dp_attn_ep_ffn::resolve_configs(
+        &qwen3_vllm_moe_dp_attn_ep_ffn::build_configs(
+            &inputs.model,
+            &inputs.parallel,
+            &inputs.demand,
+        ),
+    );
+    let mut model = qwen3_vllm_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
+        .context("building vLLM-aligned FP8 Qwen3-MoE model")?;
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn qwen3_vllm_moe_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MoeModelCfg, Qwen3VllmMoeParallel, RoutingDistribution>> {
+    let IterArchSel::Qwen3VllmMoeDpAttnEpFfn {
+        model: model_spec,
         attn_tp_size,
         ep_size,
         hp_size,
         nvl_num_gpu,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen3_vllm_moe_dp_attn_ep_ffn");
+    };
+    let model = moe_model_cfg(model_spec)?;
+    let demand = resolve_routing_source(
+        *routing,
+        *routing_seed,
+        model.num_experts.get(),
+        *ep_size,
+        model.num_layers,
+        model.top_k,
+        expert_popularity_file.as_deref(),
+    )?;
+    let parallel = Qwen3VllmMoeParallel {
+        attn_tp_size: *attn_tp_size,
+        ep_size: *ep_size,
+        hp_size: *hp_size,
+        nvl_num_gpu: *nvl_num_gpu,
         gpu_name: gpu.to_string(),
     };
-    let resolved = qwen3_vllm_moe_dp_attn_ep_ffn::resolve_configs(
-        &qwen3_vllm_moe_dp_attn_ep_ffn::build_configs(&model_cfg, &parallel, &routing),
-    );
-    let mut model = qwen3_vllm_moe_dp_attn_ep_ffn::build(name.to_string(), resolved, bridge)
-        .context("building vLLM-aligned FP8 Qwen3-MoE model")?;
-    model.weights = Some(model_cfg.weight_layout(u32::from(attn_tp_size), u32::from(ep_size)));
-    Ok(model)
+    let weights = Some(model.weight_layout(u32::from(*attn_tp_size), u32::from(*ep_size)));
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights,
+    })
 }
 
 /// The one expert-parallel width the DeepSeek V4 selectors model, over one
@@ -993,159 +1156,185 @@ pub fn qwen3_vllm_moe(
 /// and the parallel layout both read it from here.
 const DEEPSEEK_V4_EP_SIZE: u16 = 4;
 
-/// Build DeepSeek V4 through the same routing-profile loader used by Qwen and
-/// GLM. `serialize_streams` changes only CostTree composition; kernel inputs and
-/// profile identities remain identical. `step_tokens` is the most tokens one
-/// step runs: a chunked-prefill worker's chunk, or None when steps are not
-/// chunked, where a whole prompt runs at once and vLLM sizes for max_model_len.
-#[allow(clippy::too_many_arguments)]
+/// Build DeepSeek V4 (`deepseek_v4_vllm`, or `_serial_streams`, which changes
+/// only CostTree composition; kernel inputs and profile identities remain
+/// identical). `step_tokens` is the most tokens one step runs: a
+/// chunked-prefill worker's chunk, or None when steps are not chunked, where a
+/// whole prompt runs at once and vLLM sizes for max_model_len.
 pub fn deepseek_v4_vllm(
-    model_spec: &ModelSpec,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    serialize_streams: bool,
+    sel: &IterArchSel,
     step_tokens: Option<u32>,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<DeepseekV4VllmModel> {
-    let model_cfg = DeepseekV4ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact DeepSeek V4 model config")?;
-    let routing = resolve_routing_source(
-        routing_kind,
-        routing_seed,
-        model_cfg.num_experts.get(),
-        DEEPSEEK_V4_EP_SIZE,
-        model_cfg.num_layers,
-        model_cfg.top_k,
-        expert_popularity_file,
-    )?;
-    let parallel = DeepseekV4VllmParallel {
-        ep_size: DEEPSEEK_V4_EP_SIZE,
-        nvl_num_gpu: DEEPSEEK_V4_EP_SIZE,
-        gpu_name: gpu.to_string(),
-        serialize_streams,
-        max_num_batched_tokens: step_tokens.unwrap_or(model_cfg.max_model_len),
-    };
-    let configs = deepseek_v4_vllm::build_configs(&model_cfg, &parallel, &routing)
+    let inputs = deepseek_v4_inputs(sel, step_tokens, gpu)?;
+    let configs = deepseek_v4_vllm::build_configs(&inputs.model, &inputs.parallel, &inputs.demand)
         .context("expanding DeepSeek V4 architecture configs")?;
     let resolved = deepseek_v4_vllm::resolve_configs(&configs);
     deepseek_v4_vllm::build(name.to_string(), resolved, bridge)
         .context("building DeepSeek V4 vLLM model (often a missing profile.db row)")
 }
 
-/// Build DeepSeek-V4.1-Flash (B200, TP4 attention + EP4 experts). Routed demand
-/// resolves through the shared [`ExpertDemandSource`]: one binding over all 40
-/// routed layers, verify width 1 (no speculative decoding). The MoE rows were
-/// profiled on the capture's token corpus, so `routing = corpus` is the
-/// production choice. `serialize_streams` changes only CostTree composition;
-/// `decoder_swa_bounded_replay` (vLLM's default, see
+/// Routing goes through the same profile loader Qwen and GLM use.
+pub(crate) fn deepseek_v4_inputs(
+    sel: &IterArchSel,
+    step_tokens: Option<u32>,
+    gpu: &str,
+) -> Result<ArchInputs<DeepseekV4ModelCfg, DeepseekV4VllmParallel, RoutingDistribution>> {
+    let (IterArchSel::DeepseekV4Vllm {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+    }
+    | IterArchSel::DeepseekV4VllmSerialStreams {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+    }) = sel
+    else {
+        bail!("{sel:?} is not a DeepSeek V4 arch");
+    };
+    let model = DeepseekV4ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
+        .context("loading exact DeepSeek V4 model config")?;
+    let demand = resolve_routing_source(
+        *routing,
+        *routing_seed,
+        model.num_experts.get(),
+        DEEPSEEK_V4_EP_SIZE,
+        model.num_layers,
+        model.top_k,
+        expert_popularity_file.as_deref(),
+    )?;
+    let parallel = DeepseekV4VllmParallel {
+        ep_size: DEEPSEEK_V4_EP_SIZE,
+        nvl_num_gpu: DEEPSEEK_V4_EP_SIZE,
+        gpu_name: gpu.to_string(),
+        serialize_streams: matches!(sel, IterArchSel::DeepseekV4VllmSerialStreams { .. }),
+        max_num_batched_tokens: step_tokens.unwrap_or(model.max_model_len),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
+/// Build DeepSeek-V4.1-Flash (B200, TP4 attention + EP4 experts):
+/// `deepseek_v41_vllm`, or `_serial_streams`, which changes only CostTree
+/// composition. `decoder_swa_bounded_replay` (vLLM's default, see
 /// [`deepseek_v41_vllm::BoundedReplay`]) adds the replay boundary and runs the
 /// layers from the cut on the replay batch.
-#[allow(clippy::too_many_arguments)]
 pub fn deepseek_v41_vllm(
-    model_spec: &ModelSpec,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    serialize_streams: bool,
-    decoder_swa_bounded_replay: bool,
-    max_model_len: Option<u32>,
-    max_num_batched_tokens: u32,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<DeepseekV41VllmModel> {
-    let model_cfg = DeepseekV41ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact DeepSeek-V4.1-Flash model config")?;
-    let parallel = DeepseekV41VllmParallel {
-        tp_size: deepseek_v41_vllm::TP_SIZE,
-        ep_size: deepseek_v41_vllm::EP_SIZE,
-        gpu_name: gpu.to_string(),
-        serialize_streams,
-        decoder_swa_bounded_replay,
-        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
-            max_model_len,
-            model_cfg.max_position_embeddings,
-        )?,
-        max_num_batched_tokens,
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-    };
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts,
-        experts_per_token: model_cfg.top_k,
-        ep_size: parallel.ep_size as u16,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: model_cfg.num_layers,
-    };
-    let demand = source.demand(0..model_cfg.num_layers as usize, 1)?;
-    let configs = deepseek_v41_vllm::build_configs(&model_cfg, &parallel, &demand)
+    let inputs = deepseek_v41_inputs(sel, gpu)?;
+    let configs = deepseek_v41_vllm::build_configs(&inputs.model, &inputs.parallel, &inputs.demand)
         .context("expanding DeepSeek-V4.1-Flash architecture configs")?;
     let resolved = deepseek_v41_vllm::resolve_configs(&configs);
     deepseek_v41_vllm::build(name.to_string(), resolved, bridge)
         .context("building DeepSeek-V4.1-Flash vLLM model (often a missing profile.db row)")
 }
 
-/// Build DeepSeek-V4.1-Flash + DSpark: the TP4/EP4 target priced at verify
-/// width `draft_tokens + 1`, plus the DSpark proposer.
-#[allow(clippy::too_many_arguments)]
-pub fn deepseek_v41_vllm_dspark(
-    model_spec: &ModelSpec,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    max_model_len: Option<u32>,
-    draft_tokens: u32,
-    decoder_swa_bounded_replay: bool,
-    max_num_batched_tokens: u32,
-    cudagraph_capture_sizes: &[u32],
+/// Routed demand resolves through the shared [`ExpertDemandSource`]: one
+/// binding over all 40 routed layers. The routed kernel is profiled on the
+/// capture's token corpus, so `routing = corpus` is the production choice.
+pub(crate) fn deepseek_v41_inputs(
+    sel: &IterArchSel,
     gpu: &str,
-    name: &str,
-    bridge: &PerfApiBridge,
-) -> Result<DeepseekV41VllmDsparkModel> {
-    let config_path = Path::new(&model_spec.model_config);
-    let model_cfg = DeepseekV41ModelCfg::from_json(config_path, model_spec)
-        .context("loading exact DeepSeek-V4.1-Flash model config")?;
-    let dspark = DsparkCfg::from_json(config_path).context("loading the DSpark config")?;
+) -> Result<ArchInputs<DeepseekV41ModelCfg, DeepseekV41VllmParallel, ExpertDemand>> {
+    let (IterArchSel::DeepseekV41Vllm {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        decoder_swa_bounded_replay,
+        max_model_len,
+        max_num_batched_tokens,
+        cudagraph_capture_sizes,
+    }
+    | IterArchSel::DeepseekV41VllmSerialStreams {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        decoder_swa_bounded_replay,
+        max_model_len,
+        max_num_batched_tokens,
+        cudagraph_capture_sizes,
+    }) = sel
+    else {
+        bail!("{sel:?} is not a DeepSeek-V4.1 TP arch");
+    };
+    let model = deepseek_v41_model_cfg(model_spec)?;
     let parallel = DeepseekV41VllmParallel {
         tp_size: deepseek_v41_vllm::TP_SIZE,
         ep_size: deepseek_v41_vllm::EP_SIZE,
         gpu_name: gpu.to_string(),
-        serialize_streams: false,
-        decoder_swa_bounded_replay,
+        serialize_streams: matches!(sel, IterArchSel::DeepseekV41VllmSerialStreams { .. }),
+        decoder_swa_bounded_replay: *decoder_swa_bounded_replay,
         max_model_len: deepseek_v41_vllm::resolve_max_model_len(
-            max_model_len,
-            model_cfg.max_position_embeddings,
+            *max_model_len,
+            model.max_position_embeddings,
         )?,
-        max_num_batched_tokens,
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
+        max_num_batched_tokens: *max_num_batched_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
     };
-    let (target_demand, draft_demand) = dspark_demands(
-        &model_cfg,
-        &dspark,
-        parallel.ep_size as u16,
-        routing_kind,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        draft_tokens,
-    )?;
-    let target = deepseek_v41_vllm::build_configs(&model_cfg, &parallel, &target_demand)
+    let demand = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.top_k,
+        ep_size: parallel.ep_size as u16,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: model.num_layers,
+    }
+    .demand(0..model.num_layers as usize, 1)?;
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
+fn deepseek_v41_model_cfg(model_spec: &ModelSpec) -> Result<DeepseekV41ModelCfg> {
+    DeepseekV41ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
+        .context("loading exact DeepSeek-V4.1-Flash model config")
+}
+
+/// Build DeepSeek-V4.1-Flash + DSpark: the TP4/EP4 target priced at verify
+/// width `draft_tokens + 1`, plus the DSpark proposer.
+pub fn deepseek_v41_vllm_dspark(
+    sel: &IterArchSel,
+    gpu: &str,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<DeepseekV41VllmDsparkModel> {
+    let ArchInputs {
+        model: (model_cfg, dspark),
+        parallel,
+        demand,
+        ..
+    } = deepseek_v41_dspark_inputs(sel, gpu)?;
+    let target = deepseek_v41_vllm::build_configs(&model_cfg, &parallel, &demand)
         .context("expanding DeepSeek-V4.1-Flash target configs")?;
     let configs = deepseek_v41_vllm_dspark::build_configs(
         &model_cfg,
-        &dspark,
+        &dspark.cfg,
         &parallel,
         target,
-        &draft_demand,
-        draft_tokens,
+        &dspark.demand,
+        dspark.draft_tokens,
     )
     .context("expanding the DSpark proposer configs")?;
     let resolved = deepseek_v41_vllm_dspark::resolve_configs(configs);
@@ -1153,121 +1342,187 @@ pub fn deepseek_v41_vllm_dspark(
         .context("building DeepSeek-V4.1-Flash + DSpark (often a missing profile.db row)")
 }
 
-/// Build DeepSeek-V4.1-Flash under vLLM DP4 attention + EP4 experts (B200,
-/// TP1 per rank). Routed demand resolves as for [`deepseek_v41_vllm`]: one
-/// binding over all 40 routed layers, verify width 1.
+pub(crate) fn deepseek_v41_dspark_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<(DeepseekV41ModelCfg, DsparkDraft), DeepseekV41VllmParallel, ExpertDemand>> {
+    let IterArchSel::DeepseekV41VllmDspark {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        max_model_len,
+        draft_tokens,
+        decoder_swa_bounded_replay,
+        max_num_batched_tokens,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not deepseek_v41_vllm_dspark");
+    };
+    let model = deepseek_v41_model_cfg(model_spec)?;
+    let parallel = DeepseekV41VllmParallel {
+        tp_size: deepseek_v41_vllm::TP_SIZE,
+        ep_size: deepseek_v41_vllm::EP_SIZE,
+        gpu_name: gpu.to_string(),
+        serialize_streams: false,
+        decoder_swa_bounded_replay: *decoder_swa_bounded_replay,
+        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
+            *max_model_len,
+            model.max_position_embeddings,
+        )?,
+        max_num_batched_tokens: *max_num_batched_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+    };
+    let (demand, dspark) = deepseek_v41_dspark_demand(
+        &model,
+        model_spec,
+        parallel.ep_size as u16,
+        *routing,
+        *routing_seed,
+        expert_popularity_file.as_deref(),
+        token_corpus_file.as_deref(),
+        *draft_tokens,
+    )?;
+    Ok(ArchInputs {
+        model: (model, dspark),
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
+/// Build DeepSeek-V4.1-Flash under vLLM DP attention + EP experts (B200, TP1
+/// per rank).
 pub fn deepseek_v41_vllm_dp_attn_ep_moe(
-    model_spec: &ModelSpec,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    max_model_len: Option<u32>,
-    decoder_swa_bounded_replay: bool,
-    max_num_batched_tokens: u32,
-    cudagraph_capture_sizes: &[u32],
-    deepinfer: Option<deepseek_v41_vllm_dp_attn_ep_moe::DeepInferEngine>,
-    engram_fetch: EngramFetch,
-    dp_size: u32,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpModel> {
-    let model_cfg = DeepseekV41ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact DeepSeek-V4.1-Flash model config")?;
-    let parallel = deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpParallel {
-        gpu_name: gpu.to_string(),
-        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
-            max_model_len,
-            model_cfg.max_position_embeddings,
-        )?,
-        decoder_swa_bounded_replay,
-        max_num_batched_tokens,
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-        deepinfer,
-        dp_size,
-    };
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts,
-        experts_per_token: model_cfg.top_k,
-        ep_size: dp_size as u16,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: model_cfg.num_layers,
-    };
-    let demand = source.demand(0..model_cfg.num_layers as usize, 1)?;
-    let mut configs =
-        deepseek_v41_vllm_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &demand)
-            .context("expanding DeepSeek-V4.1-Flash DP/EP architecture configs")?;
-    if !engram_fetch.fetches() {
-        configs.engram_prefetch = None;
-    }
-    if engram_fetch == EngramFetch::None {
-        let layers = std::iter::once(&mut configs.layer0).chain(configs.bodies.iter_mut());
-        for engram in layers.filter_map(|layer| layer.engram.as_mut()) {
-            engram.consumer = false;
-        }
-    }
+    let ArchInputs {
+        model,
+        parallel: (parallel, engram_fetch),
+        demand,
+        ..
+    } = deepseek_v41_dp_inputs(sel, gpu)?;
+    let mut configs = deepseek_v41_vllm_dp_attn_ep_moe::build_configs(&model, &parallel, &demand)
+        .context("expanding DeepSeek-V4.1-Flash DP/EP architecture configs")?;
+    apply_engram_fetch(&mut configs, engram_fetch);
     let resolved = deepseek_v41_vllm_dp_attn_ep_moe::resolve_configs(&configs);
     deepseek_v41_vllm_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
         .context("building DeepSeek-V4.1-Flash DP4/EP4 model (often a missing profile.db row)")
 }
 
+/// Routed demand resolves as for [`deepseek_v41_inputs`]: one binding over all
+/// 40 routed layers, verify width 1.
+pub(crate) fn deepseek_v41_dp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        DeepseekV41ModelCfg,
+        (
+            deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpParallel,
+            EngramFetch,
+        ),
+        ExpertDemand,
+    >,
+> {
+    let IterArchSel::DeepseekV41VllmDpAttnEpMoe {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        max_model_len,
+        decoder_swa_bounded_replay,
+        max_num_batched_tokens,
+        cudagraph_capture_sizes,
+        engine,
+        num_redundant_experts,
+        yoco_keep_tokens,
+        engram_fetch,
+        dp_size,
+        force_load_balance,
+        prefill_chunk_tokens,
+        deepinfer_max_num_seqs,
+    } = sel
+    else {
+        bail!("{sel:?} is not deepseek_v41_vllm_dp_attn_ep_moe");
+    };
+    let model = deepseek_v41_model_cfg(model_spec)?;
+    let parallel = deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpParallel {
+        gpu_name: gpu.to_string(),
+        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
+            *max_model_len,
+            model.max_position_embeddings,
+        )?,
+        decoder_swa_bounded_replay: *decoder_swa_bounded_replay,
+        max_num_batched_tokens: *max_num_batched_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        deepinfer: super::config::deepseek_v41_dp_engine(
+            *engine,
+            *num_redundant_experts,
+            *yoco_keep_tokens,
+            *engram_fetch,
+            *force_load_balance,
+            *prefill_chunk_tokens,
+            *deepinfer_max_num_seqs,
+        )?,
+        dp_size: *dp_size,
+    };
+    let demand = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.top_k,
+        ep_size: *dp_size as u16,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: model.num_layers,
+    }
+    .demand(0..model.num_layers as usize, 1)?;
+    Ok(ArchInputs {
+        model,
+        parallel: (parallel, *engram_fetch),
+        demand,
+        weights: None,
+    })
+}
+
+/// Drop the Engram work `fetch` leaves out of a DP graph.
+fn apply_engram_fetch(
+    configs: &mut deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpConfigs,
+    fetch: EngramFetch,
+) {
+    if !fetch.fetches() {
+        configs.engram_prefetch = None;
+    }
+    if fetch == EngramFetch::None {
+        let layers = std::iter::once(&mut configs.layer0).chain(configs.bodies.iter_mut());
+        for engram in layers.filter_map(|layer| layer.engram.as_mut()) {
+            engram.consumer = false;
+        }
+    }
+}
+
 /// Build DeepSeek-V4.1-Flash under plain pipeline parallelism (B200, one
-/// TP1/EP1 GPU per stage). Routed demand is one binding over all 40 routed
-/// layers at EP1, verify width 1.
-#[allow(clippy::too_many_arguments)]
+/// TP1/EP1 GPU per stage).
 pub fn deepseek_v41_vllm_pp(
-    model_spec: &ModelSpec,
-    pp_size: u16,
-    layer_partition: &[u32],
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    max_model_len: Option<u32>,
-    decoder_swa_bounded_replay: bool,
-    max_num_batched_tokens: u32,
-    cudagraph_capture_sizes: &[u32],
-    stage_layers: &str,
-    cut_handoff: deepseek_v41_vllm_pp::CutHandoff,
-    deepinfer: Option<deepseek_v41_vllm_dp_attn_ep_moe::DeepInferEngine>,
-    engram_fetch: EngramFetch,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<deepseek_v41_vllm_pp::DeepseekV41VllmPpModel> {
-    let model_cfg = DeepseekV41ModelCfg::from_json(Path::new(&model_spec.model_config), model_spec)
-        .context("loading exact DeepSeek-V4.1-Flash model config")?;
-    let parallel = deepseek_v41_vllm_pp::DeepseekV41VllmPpParallel {
-        pp_size,
-        layer_partition: layer_partition.to_vec(),
-        gpu_name: gpu.to_string(),
-        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
-            max_model_len,
-            model_cfg.max_position_embeddings,
-        )?,
-        decoder_swa_bounded_replay,
-        max_num_batched_tokens,
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-        stage_layers: deepseek_v41_vllm_pp::parse_stage_layers(stage_layers)?,
-        cut_handoff,
-        deepinfer,
-    };
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts,
-        experts_per_token: model_cfg.top_k,
-        ep_size: 1,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: model_cfg.num_layers,
-    };
-    let demand = source.demand(0..model_cfg.num_layers as usize, 1)?;
-    let mut configs = deepseek_v41_vllm_pp::build_configs(&model_cfg, &parallel, &demand)
+    let ArchInputs {
+        model,
+        parallel: (parallel, engram_fetch),
+        demand,
+        ..
+    } = deepseek_v41_pp_inputs(sel, gpu)?;
+    let mut configs = deepseek_v41_vllm_pp::build_configs(&model, &parallel, &demand)
         .context("expanding DeepSeek-V4.1-Flash PP architecture configs")?;
     if !engram_fetch.fetches() {
         configs.engram_prefetch = None;
@@ -1285,77 +1540,110 @@ pub fn deepseek_v41_vllm_pp(
         .context("building DeepSeek-V4.1-Flash PP model (often a missing profile.db row)")
 }
 
+/// Routed demand is one binding over all 40 routed layers at EP1, verify
+/// width 1.
+pub(crate) fn deepseek_v41_pp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        DeepseekV41ModelCfg,
+        (deepseek_v41_vllm_pp::DeepseekV41VllmPpParallel, EngramFetch),
+        ExpertDemand,
+    >,
+> {
+    let IterArchSel::DeepseekV41VllmPp {
+        model: model_spec,
+        pp_size,
+        layer_partition,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        max_model_len,
+        decoder_swa_bounded_replay,
+        max_num_batched_tokens,
+        cudagraph_capture_sizes,
+        stage_layers,
+        cut_handoff,
+        engine,
+        yoco_keep_tokens,
+        engram_fetch,
+        deepinfer_max_num_seqs,
+    } = sel
+    else {
+        bail!("{sel:?} is not deepseek_v41_vllm_pp");
+    };
+    let model = deepseek_v41_model_cfg(model_spec)?;
+    let parallel = deepseek_v41_vllm_pp::DeepseekV41VllmPpParallel {
+        pp_size: *pp_size,
+        layer_partition: layer_partition.clone(),
+        gpu_name: gpu.to_string(),
+        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
+            *max_model_len,
+            model.max_position_embeddings,
+        )?,
+        decoder_swa_bounded_replay: *decoder_swa_bounded_replay,
+        max_num_batched_tokens: *max_num_batched_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        stage_layers: deepseek_v41_vllm_pp::parse_stage_layers(stage_layers)?,
+        cut_handoff: *cut_handoff,
+        deepinfer: super::config::deepseek_v41_dp_engine(
+            *engine,
+            0,
+            *yoco_keep_tokens,
+            *engram_fetch,
+            false,
+            0,
+            *deepinfer_max_num_seqs,
+        )?,
+    };
+    let demand = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.top_k,
+        ep_size: 1,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: model.num_layers,
+    }
+    .demand(0..model.num_layers as usize, 1)?;
+    Ok(ArchInputs {
+        model,
+        parallel: (parallel, *engram_fetch),
+        demand,
+        weights: None,
+    })
+}
+
 /// Build DeepSeek-V4.1-Flash + DSpark under DP4 attention + EP4 experts: the
 /// DP target priced at verify width `draft_tokens + 1`, plus the proposer with
 /// its EP-sharded draft MoE.
-#[allow(clippy::too_many_arguments)]
 pub fn deepseek_v41_vllm_dp_attn_ep_moe_dspark(
-    model_spec: &ModelSpec,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    max_model_len: Option<u32>,
-    draft_tokens: u32,
-    decoder_swa_bounded_replay: bool,
-    max_num_batched_tokens: u32,
-    cudagraph_capture_sizes: &[u32],
-    deepinfer: Option<(
-        deepseek_v41_vllm_dp_attn_ep_moe::DeepInferEngine,
-        deepseek_v41_vllm_dp_attn_ep_moe_dspark::DflashDeepInfer,
-    )>,
-    engram_fetch: EngramFetch,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<DeepseekV41VllmDpDsparkModel> {
-    let config_path = Path::new(&model_spec.model_config);
-    let model_cfg = DeepseekV41ModelCfg::from_json(config_path, model_spec)
-        .context("loading exact DeepSeek-V4.1-Flash model config")?;
-    let dspark = DsparkCfg::from_json(config_path).context("loading the DSpark config")?;
-    let parallel = deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpParallel {
-        gpu_name: gpu.to_string(),
-        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
-            max_model_len,
-            model_cfg.max_position_embeddings,
-        )?,
-        decoder_swa_bounded_replay,
-        max_num_batched_tokens,
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-        deepinfer: deepinfer.map(|(engine, _)| engine),
-        dp_size: deepseek_v41_vllm_dp_attn_ep_moe::DP_SIZE,
-    };
-    let ep_size = deepseek_v41_vllm_dp_attn_ep_moe::DP_SIZE as u16;
-    let (target_demand, draft_demand) = dspark_demands(
-        &model_cfg,
-        &dspark,
-        ep_size,
-        routing_kind,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-        draft_tokens,
-    )?;
+    let ArchInputs {
+        model: (model_cfg, dspark),
+        parallel,
+        demand,
+        ..
+    } = deepseek_v41_dp_dspark_inputs(sel, gpu)?;
     let mut target =
-        deepseek_v41_vllm_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &target_demand)
+        deepseek_v41_vllm_dp_attn_ep_moe::build_configs(&model_cfg, &parallel.target, &demand)
             .context("expanding DeepSeek-V4.1-Flash DP4/EP4 target configs")?;
-    if !engram_fetch.fetches() {
-        target.engram_prefetch = None;
-    }
-    if engram_fetch == EngramFetch::None {
-        let layers = std::iter::once(&mut target.layer0).chain(target.bodies.iter_mut());
-        for engram in layers.filter_map(|layer| layer.engram.as_mut()) {
-            engram.consumer = false;
-        }
-    }
+    apply_engram_fetch(&mut target, parallel.engram_fetch);
     let configs = deepseek_v41_vllm_dp_attn_ep_moe_dspark::build_configs(
         &model_cfg,
-        &dspark,
-        &parallel,
+        &dspark.cfg,
+        &parallel.target,
         target,
-        &draft_demand,
-        draft_tokens,
-        deepinfer.map(|(_, dflash)| dflash),
+        &dspark.demand,
+        dspark.draft_tokens,
+        parallel.dflash,
     )
     .context("expanding the DP DSpark proposer configs")?;
     let resolved = deepseek_v41_vllm_dp_attn_ep_moe_dspark::resolve_configs(configs);
@@ -1363,19 +1651,121 @@ pub fn deepseek_v41_vllm_dp_attn_ep_moe_dspark(
         .context("building DeepSeek-V4.1-Flash DP4 + DSpark (often a missing profile.db row)")
 }
 
-/// The target's routed demand at the verify width and the draft MoE's
-/// uniform demand (draft routes are not captured, design D1).
+/// How a `deepseek_v41_vllm_dp_attn_ep_moe_dspark` deployment runs.
+pub(crate) struct DeepseekV41DpDsparkParallel {
+    pub target: deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpParallel,
+    pub engram_fetch: EngramFetch,
+    /// The proposer's DeepInfer options; None under vLLM.
+    pub dflash: Option<deepseek_v41_vllm_dp_attn_ep_moe_dspark::DflashDeepInfer>,
+}
+
+pub(crate) fn deepseek_v41_dp_dspark_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<(DeepseekV41ModelCfg, DsparkDraft), DeepseekV41DpDsparkParallel, ExpertDemand>>
+{
+    let IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark {
+        model: model_spec,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        max_model_len,
+        draft_tokens,
+        decoder_swa_bounded_replay,
+        max_num_batched_tokens,
+        cudagraph_capture_sizes,
+        engine,
+        num_redundant_experts,
+        draft_num_redundant_experts,
+        yoco_keep_tokens,
+        engram_fetch,
+        deepinfer_max_num_seqs,
+        deepinfer_graph_interval,
+        deepinfer_draft_graph_interval,
+        force_load_balance,
+        sampler_top_p,
+        sampler_top_k,
+        sampler_top_logprobs,
+    } = sel
+    else {
+        bail!("{sel:?} is not deepseek_v41_vllm_dp_attn_ep_moe_dspark");
+    };
+    let model = deepseek_v41_model_cfg(model_spec)?;
+    let (deepinfer, dflash) = super::config::deepseek_v41_dp_dspark_engine(
+        *engine,
+        *num_redundant_experts,
+        *draft_num_redundant_experts,
+        *yoco_keep_tokens,
+        *engram_fetch,
+        *force_load_balance,
+        *deepinfer_max_num_seqs,
+        *deepinfer_graph_interval,
+        *deepinfer_draft_graph_interval,
+        crate::arch::deepseek_v41_deepinfer_dflash::DeepInferSampling {
+            top_p: *sampler_top_p,
+            top_k: *sampler_top_k,
+            top_logprobs: *sampler_top_logprobs,
+        },
+    )?
+    .unzip();
+    let target = deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpParallel {
+        gpu_name: gpu.to_string(),
+        max_model_len: deepseek_v41_vllm::resolve_max_model_len(
+            *max_model_len,
+            model.max_position_embeddings,
+        )?,
+        decoder_swa_bounded_replay: *decoder_swa_bounded_replay,
+        max_num_batched_tokens: *max_num_batched_tokens,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        deepinfer,
+        dp_size: deepseek_v41_vllm_dp_attn_ep_moe::DP_SIZE,
+    };
+    let (demand, dspark) = deepseek_v41_dspark_demand(
+        &model,
+        model_spec,
+        target.dp_size as u16,
+        *routing,
+        *routing_seed,
+        expert_popularity_file.as_deref(),
+        token_corpus_file.as_deref(),
+        *draft_tokens,
+    )?;
+    Ok(ArchInputs {
+        model: (model, dspark),
+        parallel: DeepseekV41DpDsparkParallel {
+            target,
+            engram_fetch: *engram_fetch,
+            dflash,
+        },
+        demand,
+        weights: None,
+    })
+}
+
+/// The DSpark proposer of a DeepSeek-V4.1 deployment.
+pub(crate) struct DsparkDraft {
+    pub cfg: DsparkCfg,
+    /// The draft MoE's demand, uniform: draft routes are not captured (design
+    /// D1).
+    pub demand: ExpertDemand,
+    pub draft_tokens: u32,
+}
+
+/// The target's routed demand at the verify width, and the proposer.
 #[allow(clippy::too_many_arguments)]
-fn dspark_demands(
+fn deepseek_v41_dspark_demand(
     model_cfg: &DeepseekV41ModelCfg,
-    dspark: &DsparkCfg,
+    model_spec: &ModelSpec,
     ep_size: u16,
     routing_kind: RoutingKind,
     routing_seed: Option<u64>,
     expert_popularity_file: Option<&str>,
     token_corpus_file: Option<&str>,
     draft_tokens: u32,
-) -> Result<(ExpertDemand, ExpertDemand)> {
+) -> Result<(ExpertDemand, DsparkDraft)> {
+    let cfg = DsparkCfg::from_json(Path::new(&model_spec.model_config))
+        .context("loading the DSpark config")?;
     let verify_width = draft_tokens
         .checked_add(1)
         .context("speculative draft_tokens + 1 overflows u32")?;
@@ -1390,122 +1780,191 @@ fn dspark_demands(
         num_routed_layers: model_cfg.num_layers,
     }
     .demand(0..model_cfg.num_layers as usize, verify_width)?;
-    let draft = ExpertDemandSource {
+    let demand = ExpertDemandSource {
         kind: RoutingKind::Uniform,
         seed: None,
-        num_experts: dspark.num_experts,
-        experts_per_token: dspark.top_k,
+        num_experts: cfg.num_experts,
+        experts_per_token: cfg.top_k,
         ep_size,
         expert_popularity_file: None,
         token_corpus_file: None,
         num_routed_layers: 1,
     }
     .demand(0..1, 1)?;
-    Ok((target, draft))
+    Ok((
+        target,
+        DsparkDraft {
+            cfg,
+            demand,
+            draft_tokens,
+        },
+    ))
 }
 
 /// Build the GLM-5.2 model in aligned vLLM kernel granularity.
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_vllm_dsa_moe(
-    model_spec: &ModelSpec,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    mtp_mode: Glm52MtpMode,
-    expert_popularity_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmDsaMoeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 model config")?;
-    let routing = resolve_routing_source(
-        routing_kind,
-        routing_seed,
-        model_cfg.num_experts.get(),
-        ep_size,
-        // GLM's first three decoder layers are dense, so the MoE-layer count a
-        // popularity profile is keyed by is NOT `num_layers` (unlike Qwen,
-        // where every layer is sparse).
-        num_sparse_layers(&model_cfg),
-        model_cfg.router_top_k,
-        expert_popularity_file,
-    )?;
-    let parallel = Glm52VllmDsaMoeParallel {
-        ep_size,
-        nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    let configs = glm52_vllm_dsa_moe::build_configs(
-        &model_cfg,
-        &parallel,
-        &routing,
-        model_spec.fp8,
-        mtp_mode,
-    )
-    .context("expanding vLLM-granularity GLM-5.2 architecture configs")?;
+    let ArchInputs {
+        model: (model, mtp_mode),
+        parallel,
+        demand,
+        ..
+    } = glm52_all_to_all_inputs(sel, gpu)?;
+    let configs =
+        glm52_vllm_dsa_moe::build_configs(&model, &parallel, &demand, sel.model().fp8, mtp_mode)
+            .context("expanding vLLM-granularity GLM-5.2 architecture configs")?;
     let resolved = glm52_vllm_dsa_moe::resolve_configs(&configs);
     glm52_vllm_dsa_moe::build(name.to_string(), resolved, bridge)
         .context("building vLLM-granularity GLM-5.2 model (often a missing profile.db row)")
 }
 
+pub(crate) fn glm52_all_to_all_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<(Glm52ModelCfg, Glm52MtpMode), Glm52VllmDsaMoeParallel, RoutingDistribution>>
+{
+    let IterArchSel::Glm52VllmDsaMoe {
+        model: model_spec,
+        ep_size,
+        nvl_num_gpu,
+        routing,
+        routing_seed,
+        mtp_mode,
+        expert_popularity_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not glm52_vllm_dsa_moe");
+    };
+    let model = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 model config")?;
+    let demand = resolve_routing_source(
+        *routing,
+        *routing_seed,
+        model.num_experts.get(),
+        *ep_size,
+        // GLM's first three decoder layers are dense, so the MoE-layer count a
+        // popularity profile is keyed by is NOT `num_layers` (unlike Qwen,
+        // where every layer is sparse).
+        num_sparse_layers(&model),
+        model.router_top_k,
+        expert_popularity_file.as_deref(),
+    )?;
+    let parallel = Glm52VllmDsaMoeParallel {
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model: (model, *mtp_mode),
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
 /// Build the B200 GLM-5.2 NVFP4 graph. `ep_size` is also the tensor-parallel
 /// degree; the architecture derives each rank-local workload from one global
 /// routing sample.
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_vllm_nvfp4_dsa_moe(
-    model_spec: &ModelSpec,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    mtp_mode: Glm52MtpMode,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmNvfp4DsaMoeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
-        ep_size,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    // Ordinary decode submits one row per request, so a verify block is one
-    // token wide and a contiguous draw is a single draw.
-    let body = num_sparse_layers(&model_cfg) as usize;
-    let body_demand = source.demand(0..body, 1)?;
-    // Only when the layer exists: a marginal has no layer axis left to slice,
-    // so resolving one for an `mtp_mode: off` build could only fail on evidence
-    // that build never reads.
-    let mtp_demand = (mtp_mode != Glm52MtpMode::Off)
-        .then(|| source.demand(body..body + 1, 1))
-        .transpose()?;
-    let parallel = Glm52VllmNvfp4DsaMoeParallel {
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-    };
+    let ArchInputs {
+        model,
+        parallel,
+        demand,
+        ..
+    } = glm52_nvfp4_inputs(sel, gpu)?;
     let configs = glm52_vllm_nvfp4_dsa_moe::build_configs(
-        &model_cfg,
+        &model,
         &parallel,
-        &body_demand,
-        mtp_demand.as_ref(),
-        model_spec.fp8,
-        mtp_mode,
+        &demand.body,
+        demand.mtp.as_ref(),
+        false,
+        demand.mtp_mode,
     )
     .context("expanding B200 GLM-5.2 NVFP4 architecture configs")?;
     let resolved = glm52_vllm_nvfp4_dsa_moe::resolve_configs(&configs);
     glm52_vllm_nvfp4_dsa_moe::build(name.to_string(), resolved, bridge)
         .context("building B200 GLM-5.2 NVFP4 model (often a missing profile.db row)")
+}
+
+/// The routed demand of a `glm52_vllm_nvfp4_dsa_moe` deployment.
+pub(crate) struct Glm52Nvfp4Demand {
+    pub body: ExpertDemand,
+    pub mtp_mode: Glm52MtpMode,
+    /// Only when the layer exists: a marginal has no layer axis left to slice,
+    /// so resolving one for an `mtp_mode: off` build could only fail on
+    /// evidence that build never reads.
+    pub mtp: Option<ExpertDemand>,
+}
+
+pub(crate) fn glm52_nvfp4_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<Glm52ModelCfg, Glm52VllmNvfp4DsaMoeParallel, Glm52Nvfp4Demand>> {
+    let IterArchSel::Glm52VllmNvfp4DsaMoe {
+        model: model_spec,
+        ep_size,
+        nvl_num_gpu,
+        max_model_len,
+        routing,
+        routing_seed,
+        mtp_mode,
+        expert_popularity_file,
+        token_corpus_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not glm52_vllm_nvfp4_dsa_moe");
+    };
+    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts.get(),
+        experts_per_token: model.router_top_k,
+        ep_size: *ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: num_sparse_layers(&model),
+    };
+    // Ordinary decode submits one row per request, so a verify block is one
+    // token wide and a contiguous draw is a single draw.
+    let body = num_sparse_layers(&model) as usize;
+    let demand = Glm52Nvfp4Demand {
+        body: source.demand(0..body, 1)?,
+        mtp_mode: *mtp_mode,
+        mtp: (*mtp_mode != Glm52MtpMode::Off)
+            .then(|| source.demand(body..body + 1, 1))
+            .transpose()?,
+    };
+    let parallel = Glm52VllmNvfp4DsaMoeParallel {
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
+/// [`glm52_model_cfg`] of an NVFP4 arch: the arch encodes the routed weights'
+/// quantization itself, so `fp8` must be off.
+fn glm52_nvfp4_model_cfg(model_spec: &ModelSpec) -> Result<Glm52ModelCfg> {
+    ensure!(
+        !model_spec.fp8,
+        "a GLM NVFP4 arch requires fp8=false; it encodes the routed weights itself"
+    );
+    glm52_model_cfg(model_spec).context("loading exact GLM NVFP4 config")
 }
 
 /// Build the B200 GLM-5.2/5.3 NVFP4 graph under data-parallel attention and
@@ -1517,15 +1976,48 @@ pub fn glm52_vllm_nvfp4_dsa_moe(
 /// that many consecutive rows). Its `hisparse_*` params serve the cache
 /// through SGLang HiSparse
 /// ([`Glm52VllmNvfp4DpAttnDsaMoeModel::with_hisparse`]).
-///
-/// Routing is folded over `ep_size` ranks, so a popularity profile must have
-/// been captured at that `expert_parallel_size`.
 pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
     sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmNvfp4DpAttnDsaMoeModel> {
+    let ArchInputs {
+        model,
+        parallel: (parallel, hisparse),
+        demand,
+        ..
+    } = glm52_dp_inputs(sel, gpu)?;
+    let configs = match sel.draft_tokens() {
+        None => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(&model, &parallel, &demand, false),
+        Some(draft_tokens) => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_verify_configs(
+            &model,
+            &parallel,
+            &demand,
+            false,
+            draft_tokens,
+        ),
+    }
+    .context("expanding B200 GLM-5.2 NVFP4 DP-attention + EP architecture configs")?;
+    let resolved = glm52_vllm_nvfp4_dp_attn_dsa_moe::resolve_configs(&configs);
+    let model = glm52_vllm_nvfp4_dp_attn_dsa_moe::build(name.to_string(), resolved, bridge)
+        .context(
+            "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
+        )?;
+    match hisparse {
+        None => Ok(model),
+        Some(config) => Ok(model.with_hisparse(config, parallel.nvl_num_gpu)?),
+    }
+}
+
+/// Routing is folded over `ep_size` ranks, so a popularity profile must have
+/// been captured at that `expert_parallel_size`.
+pub(crate) fn glm52_dp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<Glm52ModelCfg, (Glm52VllmNvfp4DpAttnParallel, Option<HisparseConfig>), ExpertDemand>,
+> {
     let (IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe {
         model: model_spec,
         ep_size,
@@ -1561,28 +2053,23 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
     else {
         bail!("{sel:?} is not a GLM-5.2/5.3 NVFP4 DP-attention selector");
     };
-    let draft_tokens = match sel {
-        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => Some(*draft_tokens),
-        _ => None,
-    };
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
+    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let verify_width = sel
+        .draft_tokens()
+        .unwrap_or(0)
+        .checked_add(1)
+        .context("speculative draft_tokens + 1 overflows u32")?;
+    let demand = ExpertDemandSource {
         kind: *routing,
         seed: *routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
+        num_experts: model.num_experts.get(),
+        experts_per_token: model.router_top_k,
         ep_size: *ep_size,
         expert_popularity_file: expert_popularity_file.as_deref(),
         token_corpus_file: token_corpus_file.as_deref(),
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    let verify_width = match draft_tokens {
-        None => 1,
-        Some(draft_tokens) => draft_tokens
-            .checked_add(1)
-            .context("speculative draft_tokens + 1 overflows u32")?,
-    };
-    let body_demand = source.demand(0..num_sparse_layers(&model_cfg) as usize, verify_width)?;
+        num_routed_layers: num_sparse_layers(&model),
+    }
+    .demand(0..num_sparse_layers(&model) as usize, verify_width)?;
     let parallel = Glm52VllmNvfp4DpAttnParallel {
         ep_size: *ep_size,
         nvl_num_gpu: *nvl_num_gpu,
@@ -1599,31 +2086,13 @@ pub fn glm52_vllm_nvfp4_dp_attn_dsa_moe(
         indexer_shard_min_context: *indexer_shard_min_context,
         indexer_shard_candidates: indexer_shard_candidates.unwrap_or(2_048),
     };
-    let configs = match draft_tokens {
-        None => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_configs(
-            &model_cfg,
-            &parallel,
-            &body_demand,
-            model_spec.fp8,
-        ),
-        Some(draft_tokens) => glm52_vllm_nvfp4_dp_attn_dsa_moe::build_verify_configs(
-            &model_cfg,
-            &parallel,
-            &body_demand,
-            model_spec.fp8,
-            draft_tokens,
-        ),
-    }
-    .context("expanding B200 GLM-5.2 NVFP4 DP-attention + EP architecture configs")?;
-    let resolved = glm52_vllm_nvfp4_dp_attn_dsa_moe::resolve_configs(&configs);
-    let model = glm52_vllm_nvfp4_dp_attn_dsa_moe::build(name.to_string(), resolved, bridge)
-        .context(
-            "building B200 GLM-5.2 NVFP4 DP-attention + EP model (often a missing profile.db row)",
-        )?;
-    match sel.hisparse().map_err(anyhow::Error::msg)? {
-        None => Ok(model),
-        Some(config) => Ok(model.with_hisparse(config, *nvl_num_gpu)?),
-    }
+    let hisparse = sel.hisparse().map_err(anyhow::Error::msg)?;
+    Ok(ArchInputs {
+        model,
+        parallel: (parallel, hisparse),
+        demand,
+        weights: None,
+    })
 }
 
 /// GLM-5.3 NVFP4 (DP-attention/EP graph) verifying the GLM-5.3 DFlash2
@@ -1638,91 +2107,100 @@ pub fn glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::Glm53VllmNvfp4DpAttnDflash2Model> {
-    let IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
-        draft_tokens,
-        draft_sliding_window,
-        draft_attention,
-        draft_topk,
-        draft_context_kv_store,
-        draft_qk_norm_rope_kv_write,
-        draft_conv_residual_norm,
-        ..
-    } = sel
-    else {
-        bail!("{sel:?} is not glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2");
-    };
-    let checkpoint = &GLM53_DFLASH2;
-    anyhow::ensure!(
-        (1..=checkpoint.draft_tokens()).contains(draft_tokens),
+    let proposer = glm53_dflash2_draft(sel)?;
+    let target = glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?;
+    let draft = dflash2_draft_resolved(
+        &GLM53_DFLASH2,
+        1,
+        gpu,
+        proposer.draft_tokens,
+        proposer.sliding_window,
+        &proposer.chain,
+    )
+    .context("expanding the DFlash2 draft configs")?;
+    glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::build(
+        name,
+        target,
+        proposer.draft_tokens,
+        &draft,
+        bridge,
+    )
+    .context("building GLM-5.3 NVFP4 DP + DFlash2 (often a missing profile.db row)")
+}
+
+/// The GLM-5.3 DFlash2 proposer of a deployment.
+pub(crate) struct Glm53Dflash2Draft {
+    pub draft_tokens: u32,
+    pub sliding_window: u32,
+    pub chain: Dflash2DraftChain,
+}
+
+pub(crate) fn glm53_dflash2_draft(sel: &IterArchSel) -> Result<Glm53Dflash2Draft> {
+    match sel {
+        // vLLM's draft chain, no option of it a param.
+        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
+            draft_tokens,
+            draft_sliding_window,
+            ..
+        } => Ok(Glm53Dflash2Draft {
+            draft_tokens: *draft_tokens,
+            sliding_window: *draft_sliding_window,
+            chain: Dflash2DraftChain::default(),
+        }),
+        IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 {
+            draft_tokens,
+            draft_sliding_window,
+            draft_attention,
+            draft_topk,
+            draft_context_kv_store,
+            draft_qk_norm_rope_kv_write,
+            draft_conv_residual_norm,
+            ..
+        } => {
+            ensure_dflash2_depth(&GLM53_DFLASH2, *draft_tokens)?;
+            Ok(Glm53Dflash2Draft {
+                draft_tokens: *draft_tokens,
+                sliding_window: *draft_sliding_window,
+                chain: Dflash2DraftChain {
+                    attention: *draft_attention,
+                    topk: *draft_topk,
+                    context_kv_store: *draft_context_kv_store,
+                    qk_norm_rope_kv_write: *draft_qk_norm_rope_kv_write,
+                    conv_residual_norm: *draft_conv_residual_norm,
+                },
+            })
+        }
+        other => bail!("{other:?} does not draft with the GLM-5.3 DFlash2 checkpoint"),
+    }
+}
+
+fn ensure_dflash2_depth(checkpoint: &Dflash2Checkpoint, draft_tokens: u32) -> Result<()> {
+    ensure!(
+        (1..=checkpoint.draft_tokens()).contains(&draft_tokens),
         "the {} draft has block_size {} and drafts 1..={} tokens, not {draft_tokens}",
         checkpoint.name,
         checkpoint.block_size,
         checkpoint.draft_tokens()
     );
-    let target = glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?;
-    let chain = Dflash2DraftChain {
-        attention: *draft_attention,
-        topk: *draft_topk,
-        context_kv_store: *draft_context_kv_store,
-        qk_norm_rope_kv_write: *draft_qk_norm_rope_kv_write,
-        conv_residual_norm: *draft_conv_residual_norm,
-    };
-    let draft = dflash2_draft_resolved(
-        checkpoint,
-        1,
-        gpu,
-        *draft_tokens,
-        *draft_sliding_window,
-        &chain,
-    )
-    .context("expanding the DFlash2 draft configs")?;
-    glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::build(name, target, *draft_tokens, &draft, bridge)
-        .context("building GLM-5.3 NVFP4 DP + DFlash2 (often a missing profile.db row)")
+    Ok(())
 }
 
 /// Build the B200 GLM-5.2/5.3 NVFP4 graph under pure pipeline parallelism:
 /// `pp_size` one-GPU stages at EP1, as the whole-pipeline view over them.
-///
-/// Routing is resolved at EP1 because one GPU owns all experts, so a
-/// popularity profile must have been captured with `expert_parallel_size == 1`.
 /// A deployment shares the built stages with its workers through
 /// [`Glm52VllmNvfp4PpDsaMoeModel::stages`].
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_vllm_nvfp4_pp_dsa_moe(
-    model_spec: &ModelSpec,
-    pp_size: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmNvfp4PpDsaMoeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
-        // EP1: each stage's GPU owns all experts, so the fold sees one rank.
-        ep_size: 1,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    let body_demand = source.demand(0..num_sparse_layers(&model_cfg) as usize, 1)?;
-    let parallel = Glm52VllmNvfp4PpParallel {
-        pp_size,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-    };
+    let inputs = glm52_pp_inputs(sel, gpu)?;
     let configs = glm52_vllm_nvfp4_pp_dsa_moe::build_configs(
-        &model_cfg,
-        &parallel,
-        &body_demand,
-        model_spec.fp8,
+        &inputs.model,
+        &inputs.parallel,
+        &inputs.demand,
+        false,
     )
     .context("expanding B200 GLM-5.2 NVFP4 pipeline-parallel architecture configs")?;
     let resolved = glm52_vllm_nvfp4_pp_dsa_moe::resolve_configs(&configs);
@@ -1731,69 +2209,154 @@ pub fn glm52_vllm_nvfp4_pp_dsa_moe(
     )
 }
 
+/// Routing is resolved at EP1 because one GPU owns all experts, so a
+/// popularity profile must have been captured with `expert_parallel_size == 1`.
+pub(crate) fn glm52_pp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<Glm52ModelCfg, Glm52VllmNvfp4PpParallel, ExpertDemand>> {
+    let IterArchSel::Glm52VllmNvfp4PpDsaMoe {
+        model: model_spec,
+        pp_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not glm52_vllm_nvfp4_pp_dsa_moe");
+    };
+    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let demand = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts.get(),
+        experts_per_token: model.router_top_k,
+        ep_size: 1,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: num_sparse_layers(&model),
+    }
+    .demand(0..num_sparse_layers(&model) as usize, 1)?;
+    let parallel = Glm52VllmNvfp4PpParallel {
+        pp_size: *pp_size,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
 /// Build the B200 GLM-5.2 NVFP4 target-verify graph with its MTP proposer.
 ///
 /// The result is a different type from [`glm52_vllm_nvfp4_dsa_moe`]'s, not the
 /// same one with speculation switched on, so a deployment that binds it has
 /// committed to speculating.
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_vllm_nvfp4_dsa_moe_speculative(
-    model_spec: &ModelSpec,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    mtp_mode: Glm52MtpMode,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    draft_tokens: u32,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52VllmNvfp4DsaMoeSpeculativeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
-        ep_size,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    // The target verifies the drafted positions plus the token they extend, so
-    // one request contributes `draft_tokens + 1` consecutive rows to a body
-    // step. The proposer's first call forwards those same rows through the MTP
-    // layer; only its later calls submit one row per request.
-    let verify_width = draft_tokens
-        .checked_add(1)
-        .context("speculative draft_tokens + 1 overflows u32")?;
-    let body = num_sparse_layers(&model_cfg) as usize;
-    let body_demand = source.demand(0..body, verify_width)?;
-    let mtp_demand = source.demand(body..body + 1, verify_width)?;
-    let mtp_recurrent_demand = source.demand(body..body + 1, 1)?;
-    let parallel = Glm52VllmNvfp4DsaMoeParallel {
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-    };
+    let ArchInputs {
+        model: (model, mtp),
+        parallel,
+        demand,
+        ..
+    } = glm52_mtp_inputs(sel, gpu)?;
     let configs = glm52_vllm_nvfp4_dsa_moe::build_speculative_configs(
-        &model_cfg,
+        &model,
         &parallel,
-        &body_demand,
-        &mtp_demand,
-        &mtp_recurrent_demand,
-        model_spec.fp8,
-        mtp_mode,
-        draft_tokens,
+        &demand,
+        &mtp.first_demand,
+        &mtp.recurrent_demand,
+        false,
+        mtp.mode,
+        mtp.draft_tokens,
     )
     .context("expanding speculative B200 GLM-5.2 NVFP4 architecture configs")?;
     let resolved = glm52_vllm_nvfp4_dsa_moe::resolve_configs(&configs);
     glm52_vllm_nvfp4_dsa_moe::build_speculative(name.to_string(), resolved, bridge)
         .context("building speculative B200 GLM-5.2 NVFP4 model (often a missing profile.db row)")
+}
+
+/// The MTP proposer of a `glm52_vllm_nvfp4_dsa_moe_speculative` deployment.
+pub(crate) struct Glm52MtpDraft {
+    pub mode: Glm52MtpMode,
+    pub draft_tokens: u32,
+    /// The proposer's first call forwards the target's verify rows through the
+    /// MTP layer; only its later calls submit one row per request.
+    pub first_demand: ExpertDemand,
+    pub recurrent_demand: ExpertDemand,
+}
+
+pub(crate) fn glm52_mtp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<(Glm52ModelCfg, Glm52MtpDraft), Glm52VllmNvfp4DsaMoeParallel, ExpertDemand>>
+{
+    let IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
+        model: model_spec,
+        ep_size,
+        nvl_num_gpu,
+        max_model_len,
+        routing,
+        routing_seed,
+        mtp_mode,
+        draft_tokens,
+        expert_popularity_file,
+        token_corpus_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not glm52_vllm_nvfp4_dsa_moe_speculative");
+    };
+    ensure!(
+        *mtp_mode != Glm52MtpMode::Off,
+        "a speculative GLM must run its MTP layer; mtp_mode=off leaves it with nothing to \
+         draft with"
+    );
+    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let source = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts.get(),
+        experts_per_token: model.router_top_k,
+        ep_size: *ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: num_sparse_layers(&model),
+    };
+    // The target verifies the drafted positions plus the token they extend, so
+    // one request contributes `draft_tokens + 1` consecutive rows to a body
+    // step.
+    let verify_width = draft_tokens
+        .checked_add(1)
+        .context("speculative draft_tokens + 1 overflows u32")?;
+    let body = num_sparse_layers(&model) as usize;
+    let demand = source.demand(0..body, verify_width)?;
+    let mtp = Glm52MtpDraft {
+        mode: *mtp_mode,
+        draft_tokens: *draft_tokens,
+        first_demand: source.demand(body..body + 1, verify_width)?,
+        recurrent_demand: source.demand(body..body + 1, 1)?,
+    };
+    let parallel = Glm52VllmNvfp4DsaMoeParallel {
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model: (model, mtp),
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// Build the B200 GLM-5.3-Flash FP8 KDA/DSA/MoE model (vLLM fork; routed
@@ -1802,52 +2365,86 @@ pub fn glm52_vllm_nvfp4_dsa_moe_speculative(
 /// The checkpoint's layer schedule is exact, so layer-count overrides are
 /// rejected. Routing is resolved over the 42 routed layers; a corpus captured
 /// with MTP off records exactly those.
-#[allow(clippy::too_many_arguments)]
 pub fn glm53_flash_vllm_fp8_kda_dsa_moe(
-    model_spec: &ModelSpec,
-    quant: Glm53FlashQuant,
-    tp_size: u16,
-    enable_expert_parallel: bool,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
-    kernel_path: Glm53FlashKernelPath,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashVllmModel> {
-    let (model_cfg, demand) = glm53_flash_model_and_demand(
-        model_spec,
-        quant,
-        if enable_expert_parallel { tp_size } else { 1 },
-        routing_kind,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-    )?;
-    let parallel = Glm53FlashVllmParallel {
-        tp_size,
-        enable_expert_parallel,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-        kernel_path,
-    };
-    let configs = glm53_flash_vllm_fp8_kda_dsa_moe::build_configs(&model_cfg, &parallel, &demand)
-        .context("expanding GLM-5.3-Flash architecture configs")?;
+    let inputs = glm53_flash_tp_inputs(sel, gpu)?;
+    let configs = glm53_flash_vllm_fp8_kda_dsa_moe::build_configs(
+        &inputs.model,
+        &inputs.parallel,
+        &inputs.demand,
+    )
+    .context("expanding GLM-5.3-Flash architecture configs")?;
     let resolved = glm53_flash_vllm_fp8_kda_dsa_moe::resolve_configs(&configs);
     let mut model = glm53_flash_vllm_fp8_kda_dsa_moe::build(name.to_string(), resolved, bridge)
         .context("building GLM-5.3-Flash model (often a missing profile.db row)")?;
-    model.weights = Some(
-        model_cfg.weight_layout(&Glm53FlashWeightPlacement::tensor_parallel(
-            u32::from(tp_size),
-            enable_expert_parallel,
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn glm53_flash_tp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<Glm53FlashModelCfg, Glm53FlashVllmParallel, ExpertDemand>> {
+    let (IterArchSel::Glm53FlashVllmFp8KdaDsaMoe {
+        model: model_spec,
+        tp_size,
+        enable_expert_parallel,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        ..
+    }
+    | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe {
+        model: model_spec,
+        tp_size,
+        enable_expert_parallel,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        ..
+    }) = sel
+    else {
+        bail!("{sel:?} is not a GLM-5.3-Flash tensor-parallel arch");
+    };
+    let (model, demand) = glm53_flash_model_and_demand(
+        model_spec,
+        glm53_flash_quant(sel),
+        if *enable_expert_parallel { *tp_size } else { 1 },
+        *routing,
+        *routing_seed,
+        expert_popularity_file.as_deref(),
+        token_corpus_file.as_deref(),
+    )?;
+    let parallel = Glm53FlashVllmParallel {
+        tp_size: *tp_size,
+        enable_expert_parallel: *enable_expert_parallel,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
+        kernel_path: glm53_flash_kernel_path(sel)?,
+    };
+    let weights = Some(
+        model.weight_layout(&Glm53FlashWeightPlacement::tensor_parallel(
+            u32::from(*tp_size),
+            *enable_expert_parallel,
         )),
     );
-    Ok(model)
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights,
+    })
 }
 
 /// The exact GLM-5.3-Flash config, which must declare the arch tag's
@@ -1919,21 +2516,42 @@ fn glm53_flash_model_and_demand(
 /// slice of the MoE layer axis (Inkling-Small: layer 2's BF16 experts are
 /// corpus layer 0, the NVFP4 layers 3..41 are corpus layers 1..40); a corpus
 /// captured with MTP off records exactly the MoE layers.
-#[allow(clippy::too_many_arguments)]
 pub fn inkling_vllm_nvfp4_rel_attn_moe(
-    model_spec: &ModelSpec,
-    tp_size: u16,
-    enable_expert_parallel: bool,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<InklingVllmModel> {
+    let inputs = inkling_inputs(sel, gpu)?;
+    let configs = inkling_vllm_nvfp4_rel_attn_moe::build_configs(
+        &inputs.model,
+        &inputs.parallel,
+        &inputs.demand,
+    )
+    .context("expanding Inkling architecture configs")?;
+    let resolved = inkling_vllm_nvfp4_rel_attn_moe::resolve_configs(&configs);
+    inkling_vllm_nvfp4_rel_attn_moe::build(name.to_string(), resolved, bridge)
+        .context("building Inkling model (often a missing profile.db row)")
+}
+
+pub(crate) fn inkling_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<InklingModelCfg, InklingVllmParallel, InklingExpertDemand>> {
+    let IterArchSel::InklingVllmNvfp4RelAttnMoe {
+        model: model_spec,
+        tp_size,
+        enable_expert_parallel,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not inkling_vllm_nvfp4_rel_attn_moe");
+    };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
         bail!(
             "Inkling architecture rejects num_layers/sim_num_layers overrides; the exact \
@@ -1947,13 +2565,13 @@ pub fn inkling_vllm_nvfp4_rel_attn_moe(
     let model_cfg = InklingModelCfg::from_json(Path::new(&model_spec.model_config))
         .context("loading Inkling config")?;
     let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
+        kind: *routing,
+        seed: *routing_seed,
         num_experts: model_cfg.n_routed_experts,
         experts_per_token: model_cfg.num_experts_per_tok,
-        ep_size: if enable_expert_parallel { tp_size } else { 1 },
-        expert_popularity_file,
-        token_corpus_file,
+        ep_size: if *enable_expert_parallel { *tp_size } else { 1 },
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
         num_routed_layers: model_cfg.num_moe_layers(),
     };
     // Ordinary decode: one row per request, so a verify block is one token.
@@ -1968,17 +2586,18 @@ pub fn inkling_vllm_nvfp4_rel_attn_moe(
         bf16: demand_for(InklingExpertPrecision::Bf16)?,
     };
     let parallel = InklingVllmParallel {
-        tp_size,
-        enable_expert_parallel,
-        max_model_len,
+        tp_size: *tp_size,
+        enable_expert_parallel: *enable_expert_parallel,
+        max_model_len: *max_model_len,
         gpu_name: gpu.to_string(),
         cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
     };
-    let configs = inkling_vllm_nvfp4_rel_attn_moe::build_configs(&model_cfg, &parallel, &demand)
-        .context("expanding Inkling architecture configs")?;
-    let resolved = inkling_vllm_nvfp4_rel_attn_moe::resolve_configs(&configs);
-    inkling_vllm_nvfp4_rel_attn_moe::build(name.to_string(), resolved, bridge)
-        .context("building Inkling model (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model: model_cfg,
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// Build a MiMo-V2 FP8 checkpoint's graph under one vLLM TP group with the
@@ -1987,20 +2606,38 @@ pub fn inkling_vllm_nvfp4_rel_attn_moe(
 /// The checkpoint's global / sliding-window and dense / MoE layer schedule is
 /// exact, so layer-count overrides are rejected. Routing is resolved over the
 /// MoE layers (a corpus captured with MTP off records exactly those).
-#[allow(clippy::too_many_arguments)]
 pub fn mimo_v2_vllm_fp8_swa_moe(
-    model_spec: &ModelSpec,
-    tp_size: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<MimoV2VllmModel> {
+    let inputs = mimo_v2_inputs(sel, gpu)?;
+    let configs =
+        mimo_v2_vllm_fp8_swa_moe::build_configs(&inputs.model, &inputs.parallel, &inputs.demand)
+            .context("expanding MiMo-V2 architecture configs")?;
+    let resolved = mimo_v2_vllm_fp8_swa_moe::resolve_configs(&configs);
+    mimo_v2_vllm_fp8_swa_moe::build(name.to_string(), resolved, bridge)
+        .context("building MiMo-V2 model (often a missing profile.db row)")
+}
+
+pub(crate) fn mimo_v2_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MimoV2ModelCfg, MimoV2VllmParallel, ExpertDemand>> {
+    let IterArchSel::MimoV2VllmFp8SwaMoe {
+        model: model_spec,
+        tp_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not mimo_v2_vllm_fp8_swa_moe");
+    };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
         bail!(
             "MiMo-V2 architecture rejects num_layers/sim_num_layers overrides; the exact \
@@ -2014,28 +2651,29 @@ pub fn mimo_v2_vllm_fp8_swa_moe(
     let model_cfg = MimoV2ModelCfg::from_json(Path::new(&model_spec.model_config))
         .context("loading MiMo-V2 config")?;
     let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
+        kind: *routing,
+        seed: *routing_seed,
         num_experts: model_cfg.n_routed_experts,
         experts_per_token: model_cfg.num_experts_per_tok,
-        ep_size: tp_size,
-        expert_popularity_file,
-        token_corpus_file,
+        ep_size: *tp_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
         num_routed_layers: model_cfg.num_moe_layers(),
     };
     // Ordinary decode: one row per request, so a verify block is one token.
     let demand = source.demand(0..model_cfg.num_moe_layers() as usize, 1)?;
     let parallel = MimoV2VllmParallel {
-        tp_size,
-        max_model_len,
+        tp_size: *tp_size,
+        max_model_len: *max_model_len,
         gpu_name: gpu.to_string(),
         cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
     };
-    let configs = mimo_v2_vllm_fp8_swa_moe::build_configs(&model_cfg, &parallel, &demand)
-        .context("expanding MiMo-V2 architecture configs")?;
-    let resolved = mimo_v2_vllm_fp8_swa_moe::resolve_configs(&configs);
-    mimo_v2_vllm_fp8_swa_moe::build(name.to_string(), resolved, bridge)
-        .context("building MiMo-V2 model (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model: model_cfg,
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// Build a Qwen3.5-family ModelOpt mixed-precision checkpoint on one GPU under
@@ -2043,13 +2681,31 @@ pub fn mimo_v2_vllm_fp8_swa_moe(
 /// layer-count overrides are rejected; the linears' precisions come from its
 /// `quantization_config`.
 pub fn qwen35_vllm_nvfp4_gdn_dense(
-    model_spec: &ModelSpec,
-    max_model_len: u32,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen35VllmModel> {
+    let inputs = qwen35_inputs(sel, gpu)?;
+    let configs = qwen35_vllm_nvfp4_gdn_dense::build_configs(&inputs.model, &inputs.parallel)
+        .context("expanding Qwen3.5 architecture configs")?;
+    let resolved = qwen35_vllm_nvfp4_gdn_dense::resolve_configs(&configs);
+    qwen35_vllm_nvfp4_gdn_dense::build(name.to_string(), resolved, bridge)
+        .context("building Qwen3.5 model (often a missing profile.db row)")
+}
+
+pub(crate) fn qwen35_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<Qwen35ModelCfg, Qwen35VllmParallel>> {
+    let IterArchSel::Qwen35VllmNvfp4GdnDense {
+        model: model_spec,
+        max_model_len,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen35_vllm_nvfp4_gdn_dense");
+    };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
         bail!(
             "Qwen3.5 GDN architecture rejects num_layers/sim_num_layers overrides; the exact \
@@ -2059,57 +2715,85 @@ pub fn qwen35_vllm_nvfp4_gdn_dense(
     let model_cfg = Qwen35ModelCfg::from_json(Path::new(&model_spec.model_config))
         .context("loading Qwen3.5 config")?;
     let parallel = Qwen35VllmParallel {
-        max_model_len,
+        max_model_len: *max_model_len,
         gpu_name: gpu.to_string(),
         cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
     };
-    let configs = qwen35_vllm_nvfp4_gdn_dense::build_configs(&model_cfg, &parallel)
-        .context("expanding Qwen3.5 architecture configs")?;
-    let resolved = qwen35_vllm_nvfp4_gdn_dense::resolve_configs(&configs);
-    qwen35_vllm_nvfp4_gdn_dense::build(name.to_string(), resolved, bridge)
-        .context("building Qwen3.5 model (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model: model_cfg,
+        parallel,
+        demand: (),
+        weights: None,
+    })
 }
 
 /// Build the one-GPU Qwen4Exp (Qwen3.8-Flash-Next) NVFP4 model with its MTP
 /// layer drafting `draft_tokens` per request.
-///
-/// The checkpoint's layer schedule is exact, so layer-count overrides are
-/// rejected. Routing is resolved over the body's routed layers; a corpus
-/// captured with MTP on records the MTP layer as one more.
-#[allow(clippy::too_many_arguments)]
 pub fn qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
-    model_spec: &ModelSpec,
-    max_model_len: u32,
-    draft_tokens: u32,
-    kv_cache_dtype: Qwen4ExpCacheDtype,
-    indexer_kv_dtype: Qwen4ExpCacheDtype,
-    ple_table_residency: PleTableResidency,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen4ExpVllmSpeculativeModel> {
+    let ArchInputs {
+        model,
+        parallel,
+        demand,
+        ..
+    } = qwen4_exp_inputs(sel, gpu)?;
+    let configs = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build_configs(&model, &parallel, demand)
+        .context("expanding Qwen4Exp architecture configs")?;
+    let resolved = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::resolve_configs(&configs);
+    qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build(name.to_string(), resolved, bridge)
+        .context("building Qwen4Exp model (often a missing profile.db row)")
+}
+
+/// The checkpoint's layer schedule is exact, so layer-count overrides are
+/// rejected. Routing is resolved over the body's routed layers; a corpus
+/// captured with MTP on records the MTP layer as one more.
+pub(crate) fn qwen4_exp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        Qwen4ExpModelCfg,
+        Qwen4ExpVllmParallel,
+        qwen4_exp_vllm_nvfp4_gdn_qsa_moe::Qwen4ExpDemand,
+    >,
+> {
+    let IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
+        model: model_spec,
+        max_model_len,
+        draft_tokens,
+        kv_cache_dtype,
+        indexer_kv_dtype,
+        ple_table_residency,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative");
+    };
     if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
         bail!(
             "Qwen4Exp architecture rejects num_layers/sim_num_layers overrides; the exact \
              GDN/QSA layer schedule is required"
         );
     }
-    let model_cfg = Qwen4ExpModelCfg::from_json(Path::new(&model_spec.model_config))
+    let model = Qwen4ExpModelCfg::from_json(Path::new(&model_spec.model_config))
         .context("loading Qwen4Exp config")?;
-    let routed_layers = model_cfg.num_layers();
+    let routed_layers = model.num_layers();
     let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts,
-        experts_per_token: model_cfg.experts_per_token,
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts,
+        experts_per_token: model.experts_per_token,
         ep_size: 1,
-        expert_popularity_file,
-        token_corpus_file,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
         num_routed_layers: routed_layers,
     };
     // A verify step carries `draft_tokens + 1` rows per request, as does the
@@ -2124,172 +2808,269 @@ pub fn qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
         mtp_recurrent: source.demand(body..body + 1, 1)?,
     };
     let parallel = Qwen4ExpVllmParallel {
-        max_model_len,
+        max_model_len: *max_model_len,
         gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-        draft_tokens,
-        kv_cache_dtype,
-        indexer_kv_dtype,
-        ple_table_residency,
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        draft_tokens: *draft_tokens,
+        kv_cache_dtype: *kv_cache_dtype,
+        indexer_kv_dtype: *indexer_kv_dtype,
+        ple_table_residency: *ple_table_residency,
     };
-    let configs = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build_configs(&model_cfg, &parallel, demand)
-        .context("expanding Qwen4Exp architecture configs")?;
-    let resolved = qwen4_exp_vllm_nvfp4_gdn_qsa_moe::resolve_configs(&configs);
-    qwen4_exp_vllm_nvfp4_gdn_qsa_moe::build(name.to_string(), resolved, bridge)
-        .context("building Qwen4Exp model (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
-/// Build the B200 GLM-5.3-Flash FP8 graph under pure pipeline parallelism:
-/// `pp_size` one-GPU stages at TP1 / EP1, as the whole-pipeline view over them.
-///
-/// Routing is resolved at EP1 because one GPU owns all 288 experts. A
-/// deployment shares the built stages with its workers through
-/// [`Glm53FlashVllmFp8PpModel::stages`].
-#[allow(clippy::too_many_arguments)]
+/// Build the B200 GLM-5.3-Flash FP8 or NVFP4 graph under pure pipeline
+/// parallelism: `pp_size` one-GPU stages at TP1 / EP1, as the whole-pipeline
+/// view over them. A deployment shares the built stages with its workers
+/// through [`Glm53FlashVllmFp8PpModel::stages`].
 pub fn glm53_flash_vllm_fp8_pp_kda_dsa_moe(
-    model_spec: &ModelSpec,
-    quant: Glm53FlashQuant,
-    pp_size: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
-    layer_partition: &[u32],
-    kernel_path: Glm53FlashKernelPath,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashVllmFp8PpModel> {
-    let (model_cfg, demand) = glm53_flash_model_and_demand(
-        model_spec,
-        quant,
-        1,
-        routing_kind,
-        routing_seed,
-        expert_popularity_file,
-        token_corpus_file,
-    )?;
-    let parallel = Glm53FlashVllmFp8PpParallel {
-        pp_size,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-        cudagraph_capture_sizes: cudagraph_capture_sizes.to_vec(),
-        layer_partition: layer_partition.to_vec(),
-        kernel_path,
-    };
-    let configs =
-        glm53_flash_vllm_fp8_pp_kda_dsa_moe::build_configs(&model_cfg, &parallel, &demand)
-            .context("expanding GLM-5.3-Flash pipeline-parallel architecture configs")?;
+    let inputs = glm53_flash_pp_inputs(sel, gpu)?;
+    let configs = glm53_flash_vllm_fp8_pp_kda_dsa_moe::build_configs(
+        &inputs.model,
+        &inputs.parallel,
+        &inputs.demand,
+    )
+    .context("expanding GLM-5.3-Flash pipeline-parallel architecture configs")?;
     let resolved = glm53_flash_vllm_fp8_pp_kda_dsa_moe::resolve_configs(&configs);
     let mut model = glm53_flash_vllm_fp8_pp_kda_dsa_moe::build(name.to_string(), resolved, bridge)
         .context(
             "building GLM-5.3-Flash pipeline-parallel model (often a missing profile.db row)",
         )?;
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+/// Routing is resolved at EP1 because one GPU owns all 288 experts.
+pub(crate) fn glm53_flash_pp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<Glm53FlashModelCfg, Glm53FlashVllmFp8PpParallel, ExpertDemand>> {
+    let (IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe {
+        model: model_spec,
+        pp_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        layer_partition,
+        ..
+    }
+    | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe {
+        model: model_spec,
+        pp_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        layer_partition,
+        ..
+    }) = sel
+    else {
+        bail!("{sel:?} is not a GLM-5.3-Flash pipeline arch");
+    };
+    let (model, demand) = glm53_flash_model_and_demand(
+        model_spec,
+        glm53_flash_quant(sel),
+        1,
+        *routing,
+        *routing_seed,
+        expert_popularity_file.as_deref(),
+        token_corpus_file.as_deref(),
+    )?;
+    let parallel = Glm53FlashVllmFp8PpParallel {
+        pp_size: *pp_size,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+        cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
+        layer_partition: layer_partition.clone(),
+        kernel_path: glm53_flash_kernel_path(sel)?,
+    };
     let mut layer_stages = Vec::new();
     for (stage, (start, end)) in
-        glm53_flash_vllm_fp8_pp_kda_dsa_moe::stage_ranges(model_cfg.num_layers, &parallel)?
+        glm53_flash_vllm_fp8_pp_kda_dsa_moe::stage_ranges(model.num_layers, &parallel)?
             .into_iter()
             .enumerate()
     {
         layer_stages.extend((start..end).map(|_| stage as u32));
     }
-    model.weights =
-        Some(model_cfg.weight_layout(&Glm53FlashWeightPlacement::pipeline(layer_stages)));
-    Ok(model)
+    let weights = Some(model.weight_layout(&Glm53FlashWeightPlacement::pipeline(layer_stages)));
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights,
+    })
 }
 
 /// Build the B200 GLM-5.3-Flash FP8 model under data-parallel attention and
 /// expert-parallel MoE (vLLM `--data-parallel-size ep_size
 /// --enable-expert-parallel`, TP1).
-#[allow(clippy::too_many_arguments)]
 pub fn glm53_flash_vllm_fp8_dp_attn_ep_moe(
-    model_spec: &ModelSpec,
-    quant: Glm53FlashQuant,
-    ep_size: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    cudagraph_capture_sizes: &[u32],
-    kernel_path: Glm53FlashKernelPath,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpModel> {
-    if model_spec.num_layers.is_some() || model_spec.sim_num_layers.is_some() {
-        bail!(
-            "GLM-5.3-Flash architecture rejects num_layers/sim_num_layers overrides; the exact hybrid 45-layer schedule is required"
-        );
-    }
-    let model_cfg = glm53_flash_model_cfg(model_spec, quant)?;
-    let routed_layers = model_cfg.num_moe_layers();
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.n_routed_experts,
-        experts_per_token: model_cfg.num_experts_per_tok,
-        ep_size,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: routed_layers,
-    };
-    let demand = source.demand(0..routed_layers as usize, 1)?;
-    let parallel = glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel::new(
-        ep_size,
-        max_model_len,
-        gpu.to_string(),
-        cudagraph_capture_sizes.to_vec(),
-        kernel_path,
-    );
-    let configs =
-        glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &demand)
-            .context("expanding GLM-5.3-Flash DP-attention/EP architecture configs")?;
+    let inputs = glm53_flash_dp_ep_inputs(sel, gpu)?;
+    let configs = glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(
+        &inputs.model,
+        &inputs.parallel,
+        &inputs.demand,
+    )
+    .context("expanding GLM-5.3-Flash DP-attention/EP architecture configs")?;
     let resolved = glm53_flash_vllm_fp8_dp_attn_ep_moe::resolve_configs(&configs);
     let mut model = glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
         .context("building GLM-5.3-Flash DP-attention/EP model (often a missing profile.db row)")?;
-    model.weights = Some(
-        model_cfg.weight_layout(&Glm53FlashWeightPlacement::data_parallel(
-            u32::from(ep_size),
+    model.weights = inputs.weights;
+    Ok(model)
+}
+
+pub(crate) fn glm53_flash_dp_ep_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        Glm53FlashModelCfg,
+        glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel,
+        ExpertDemand,
+    >,
+> {
+    let (IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe {
+        model: model_spec,
+        ep_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        ..
+    }
+    | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe {
+        model: model_spec,
+        ep_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        cudagraph_capture_sizes,
+        ..
+    }) = sel
+    else {
+        bail!("{sel:?} is not a GLM-5.3-Flash DP-attention/EP arch");
+    };
+    let (model, demand) = glm53_flash_model_and_demand(
+        model_spec,
+        glm53_flash_quant(sel),
+        *ep_size,
+        *routing,
+        *routing_seed,
+        expert_popularity_file.as_deref(),
+        token_corpus_file.as_deref(),
+    )?;
+    let parallel = glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel::new(
+        *ep_size,
+        *max_model_len,
+        gpu.to_string(),
+        cudagraph_capture_sizes.to_vec(),
+        glm53_flash_kernel_path(sel)?,
+    );
+    let weights = Some(
+        model.weight_layout(&Glm53FlashWeightPlacement::data_parallel(
+            u32::from(*ep_size),
             1,
         )),
     );
-    Ok(model)
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights,
+    })
 }
 
 /// GLM-5.3-Flash NVFP4 (DP-attention/EP graph) verifying the
 /// `incoai/GLM-5.3-Flash-DFlash2` proposer: one TP1 draft per attention DP
-/// rank, the target compiled at verify width `draft_tokens + 1`, on the
-/// kernels the vLLM fork calls.
-pub fn glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2(
+/// rank, the target compiled at verify width `draft_tokens + 1`. `sel` is the
+/// vLLM fork's tag, on the kernels the fork calls, or the
+/// `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2` design, the
+/// knob-by-knob selector it fixes on its own kernels
+/// (`arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`).
+pub fn glm53_flash_nvfp4_dflash2(
     sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashDflash2Model> {
-    glm53_flash_nvfp4_dflash2_on(
-        sel,
-        &glm53_flash_vllm_nvfp4_dflash2::VLLM_FORK_KERNELS,
-        gpu,
-        name,
-        bridge,
-    )
+    glm53_flash_dflash2_from(glm53_flash_dflash2_inputs(sel, gpu)?, name, bridge)
 }
 
-/// [`glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2`]'s selector built on
+/// The vLLM fork's DFlash2 selector built on
 /// `kernels`.
 pub fn glm53_flash_nvfp4_dflash2_on(
     sel: &IterArchSel,
-    kernels: &glm53_flash_vllm_nvfp4_dflash2::Glm53FlashDflash2Kernels,
+    kernels: &Glm53FlashDflash2Kernels,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm53FlashDflash2Model> {
-    use crate::arch::config::{DsaGluePricing, DsaHiddenGemmMode, DsaQLoraGemmMode};
+    glm53_flash_dflash2_from(glm53_flash_dflash2_knobs(sel, *kernels, gpu)?, name, bridge)
+}
+
+/// How a GLM-5.3-Flash NVFP4 + DFlash2 deployment runs: the target's layout
+/// and what its verify, its DSA chain and its draft run on.
+pub(crate) struct Glm53FlashDflash2Parallel {
+    pub target: glm53_flash_vllm_fp8_dp_attn_ep_moe::Glm53FlashDpAttnEpParallel,
+    pub draft_tokens: u32,
+    pub kda_state_dtype: DType,
+    pub kda_spec_verify: KdaSpecVerify,
+    pub dsa_glue: DsaGluePricing,
+    pub dsa_front: Glm53DsaFront,
+    pub draft_chain: Dflash2DraftChain,
+    pub kernels: Glm53FlashDflash2Kernels,
+}
+
+type Glm53FlashDflash2Inputs =
+    ArchInputs<Glm53FlashModelCfg, Glm53FlashDflash2Parallel, ExpertDemand>;
+
+/// Of either GLM-5.3-Flash DFlash2 tag.
+pub(crate) fn glm53_flash_dflash2_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<Glm53FlashDflash2Inputs> {
+    use crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2::{
+        design_kernels, target_selector,
+    };
+    let IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } = sel else {
+        let kernels = glm53_flash_vllm_nvfp4_dflash2::VLLM_FORK_KERNELS;
+        return glm53_flash_dflash2_knobs(sel, kernels, gpu);
+    };
+    glm53_flash_dflash2_knobs(&target_selector(sel)?, design_kernels(*draft_tokens), gpu)
+}
+
+/// [`IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2`]'s knobs on `kernels`.
+fn glm53_flash_dflash2_knobs(
+    sel: &IterArchSel,
+    kernels: Glm53FlashDflash2Kernels,
+    gpu: &str,
+) -> Result<Glm53FlashDflash2Inputs> {
+    use crate::arch::config::{DsaHiddenGemmMode, DsaQLoraGemmMode};
     use crate::timing::bridge::intern_backend;
-    use crate::worklet::{DsaDecodeIndexer, DsaGlue, Glm53DsaFront};
     let IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
         model: model_spec,
         ep_size,
@@ -2337,13 +3118,7 @@ pub fn glm53_flash_nvfp4_dflash2_on(
         );
     }
     let checkpoint = &GLM53_FLASH_DFLASH2;
-    anyhow::ensure!(
-        (1..=checkpoint.draft_tokens()).contains(draft_tokens),
-        "the {} draft has block_size {} and drafts 1..={} tokens, not {draft_tokens}",
-        checkpoint.name,
-        checkpoint.block_size,
-        checkpoint.draft_tokens()
-    );
+    ensure_dflash2_depth(checkpoint, *draft_tokens)?;
     let verify_width = draft_tokens + 1;
     if let Some(us) = mhc_fused_saving_us {
         anyhow::ensure!(*us >= 0.0, "mhc_fused_saving_us must be >= 0, got {us}");
@@ -2391,13 +3166,13 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     };
 
     let quant = Glm53FlashQuant::Nvfp4;
-    let model_cfg = glm53_flash_model_cfg(model_spec, quant)?;
-    let routed_layers = model_cfg.num_moe_layers();
+    let model = glm53_flash_model_cfg(model_spec, quant)?;
+    let routed_layers = model.num_moe_layers();
     let source = ExpertDemandSource {
         kind: *routing,
         seed: *routing_seed,
-        num_experts: model_cfg.n_routed_experts,
-        experts_per_token: model_cfg.num_experts_per_tok,
+        num_experts: model.n_routed_experts,
+        experts_per_token: model.num_experts_per_tok,
         ep_size: *ep_size,
         expert_popularity_file: expert_popularity_file.as_deref(),
         token_corpus_file: token_corpus_file.as_deref(),
@@ -2421,16 +3196,56 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     parallel.moe_combine_add_in_mhc_post = *moe_combine_add_in_mhc_post;
     parallel.dsa_context_parallel = *dsa_context_parallel;
     parallel.layer_context_parallel = *layer_context_parallel;
+    parallel.moe_shared_overlap = kernels.moe_shared_overlap;
+    let target_weights = model.weight_layout(&Glm53FlashWeightPlacement {
+        kda_state_dtype: kda_state_dtype.dtype().as_str(),
+        ..Glm53FlashWeightPlacement::data_parallel(u32::from(*ep_size), u32::from(*kda_tp_gpus))
+    });
+    let draft_weights = crate::arch::glm53_flash_weights::dflash2_draft_weights(
+        checkpoint,
+        u32::from(*ep_size),
+        "fp8_e4m3",
+    );
+    Ok(ArchInputs {
+        model,
+        parallel: Glm53FlashDflash2Parallel {
+            target: parallel,
+            draft_tokens: *draft_tokens,
+            kda_state_dtype: kda_state_dtype.dtype(),
+            kda_spec_verify: *kda_spec_verify,
+            dsa_glue: *dsa_glue,
+            dsa_front: front,
+            draft_chain: chain,
+            kernels,
+        },
+        demand,
+        weights: Some(target_weights.with_draft(draft_weights)),
+    })
+}
+
+fn glm53_flash_dflash2_from(
+    inputs: Glm53FlashDflash2Inputs,
+    name: &str,
+    bridge: &PerfApiBridge,
+) -> Result<Glm53FlashDflash2Model> {
+    use crate::worklet::{DsaDecodeIndexer, DsaGlue};
+    let ArchInputs {
+        model: model_cfg,
+        parallel,
+        demand,
+        weights,
+    } = inputs;
+    let verify_width = parallel.draft_tokens + 1;
     let mut configs =
-        glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(&model_cfg, &parallel, &demand)
+        glm53_flash_vllm_fp8_dp_attn_ep_moe::build_configs(&model_cfg, &parallel.target, &demand)
             .context("expanding GLM-5.3-Flash DP-attention/EP architecture configs")?;
-    kernels.apply(&mut configs);
+    parallel.kernels.apply(&mut configs);
     // The verify: every decode request presents `verify_width` rows to DSA and
     // KDA, on the KDA pool's dtype and verify mode.
     for kda in [&mut configs.local.kda, &mut configs.kda_tp1] {
         kda.decode_query_len = verify_width;
-        kda.ssm_state_dtype = kda_state_dtype.dtype();
-        kda.spec_verify = *kda_spec_verify;
+        kda.ssm_state_dtype = parallel.kda_state_dtype;
+        kda.spec_verify = parallel.kda_spec_verify;
     }
     // The vLLM fork's decode-indexer path at verify widths: its cooperative
     // top-k, each request's indexer priced by its own context.
@@ -2438,59 +3253,32 @@ pub fn glm53_flash_nvfp4_dflash2_on(
     dsa.decode_next_n = verify_width;
     dsa.decode_indexer = DsaDecodeIndexer::PerRequest;
     dsa.cooperative_topk_backends = vec!["vllm_cuda_cooperative"];
-    dsa.glue = match dsa_glue {
+    dsa.glue = match parallel.dsa_glue {
         DsaGluePricing::Placeholder => DsaGlue::Placeholder,
         DsaGluePricing::ForkLaunchList => DsaGlue::ForkLaunchList,
     };
-    dsa.front = front;
+    dsa.front = parallel.dsa_front;
     let resolved = glm53_flash_vllm_fp8_dp_attn_ep_moe::resolve_configs(&configs);
-    let mut target = glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
+    let target = glm53_flash_vllm_fp8_dp_attn_ep_moe::build(name.to_string(), resolved, bridge)
         .context("building GLM-5.3-Flash DP-attention/EP model (often a missing profile.db row)")?;
-    target.weights = Some(model_cfg.weight_layout(&Glm53FlashWeightPlacement {
-        kda_state_dtype: kda_state_dtype.dtype().as_str(),
-        ..Glm53FlashWeightPlacement::data_parallel(u32::from(*ep_size), u32::from(*kda_tp_gpus))
-    }));
     // Each DP rank drafts its own requests at TP1; the query block's own K/V
     // goes through the same insert as the context rows.
     let draft = dflash2_draft_resolved(
-        checkpoint,
+        &GLM53_FLASH_DFLASH2,
         1,
-        gpu,
-        *draft_tokens,
-        checkpoint.sliding_window,
-        &chain,
+        &parallel.target.gpu_name,
+        parallel.draft_tokens,
+        GLM53_FLASH_DFLASH2.sliding_window,
+        &parallel.draft_chain,
     )
     .context("expanding the DFlash2 draft configs")?;
     let mut model =
-        glm53_flash_vllm_nvfp4_dflash2::build(name, target, *draft_tokens, &draft, bridge)
+        glm53_flash_vllm_nvfp4_dflash2::build(name, target, parallel.draft_tokens, &draft, bridge)
             .context(
                 "building GLM-5.3-Flash NVFP4 DP + DFlash2 (often a missing profile.db row)",
             )?;
-    model.draft_weights = Some(crate::arch::glm53_flash_weights::dflash2_draft_weights(
-        checkpoint,
-        u32::from(*ep_size),
-        "fp8_e4m3",
-    ));
+    model.weights = weights;
     Ok(model)
-}
-
-/// The `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2` design: the
-/// knob-by-knob selector it fixes
-/// (`arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2`).
-pub fn glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
-    sel: &IterArchSel,
-    gpu: &str,
-    name: &str,
-    bridge: &PerfApiBridge,
-) -> Result<Glm53FlashDflash2Model> {
-    use crate::arch::glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2::{
-        design_kernels, target_selector,
-    };
-    let target = target_selector(sel)?;
-    let IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } = &target else {
-        unreachable!("target_selector returns the DP DFlash2 selector")
-    };
-    glm53_flash_nvfp4_dflash2_on(&target, &design_kernels(*draft_tokens), gpu, name, bridge)
 }
 
 /// Build the GLM target graph driven by a DFlash2 block-parallel proposer.
@@ -2498,53 +3286,27 @@ pub fn glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
 /// The draft is a separate dense checkpoint, so its dimensions come from that
 /// checkpoint rather than from the GLM config expansion, and it routes nothing:
 /// six GQA layers with a plain SwiGLU MLP.
-#[allow(clippy::too_many_arguments)]
 pub fn glm53_vllm_nvfp4_dsa_moe_dflash2(
-    model_spec: &ModelSpec,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
-    draft_tokens: u32,
-    draft_sliding_window: u32,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm53VllmNvfp4DsaMoeDflash2Model> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM NVFP4 target config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
-        ep_size,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    let verify_width = draft_tokens
-        .checked_add(1)
-        .context("speculative draft_tokens + 1 overflows u32")?;
-    let body = num_sparse_layers(&model_cfg) as usize;
-    let body_demand = source.demand(0..body, verify_width)?;
-    let parallel = Glm52VllmNvfp4DsaMoeParallel {
-        ep_size,
-        nvl_num_gpu,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-    };
+    let ArchInputs {
+        model: (model, proposer),
+        parallel,
+        demand,
+        ..
+    } = glm53_dflash2_inputs(sel, gpu)?;
     // The GLM-5.3 checkpoint does carry `num_nextn_predict_layers: 1`, but
     // `--speculative-config {"method": "dflash", ...}` never instantiates it --
     // the capture's server log mentions no MTP or nextn layer at all.
     let configs = glm52_vllm_nvfp4_dsa_moe::build_verify_configs(
-        &model_cfg,
+        &model,
         &parallel,
-        &body_demand,
-        model_spec.fp8,
-        draft_tokens,
+        &demand,
+        false,
+        proposer.draft_tokens,
     )
     .context("expanding GLM NVFP4 target configs for a DFlash2 deployment")?;
     let resolved = glm52_vllm_nvfp4_dsa_moe::resolve_configs(&configs);
@@ -2552,13 +3314,64 @@ pub fn glm53_vllm_nvfp4_dsa_moe_dflash2(
         &GLM53_DFLASH2,
         parallel.ep_size,
         &parallel.gpu_name,
-        draft_tokens,
-        draft_sliding_window,
-        &Dflash2DraftChain::default(),
+        proposer.draft_tokens,
+        proposer.sliding_window,
+        &proposer.chain,
     )
     .context("expanding the DFlash2 draft configs")?;
     glm53_vllm_nvfp4_dsa_moe_dflash2::build_dflash2(name.to_string(), resolved, draft, bridge)
         .context("building GLM-5.3 NVFP4 + DFlash2 (often a missing profile.db row)")
+}
+
+pub(crate) fn glm53_dflash2_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<(Glm52ModelCfg, Glm53Dflash2Draft), Glm52VllmNvfp4DsaMoeParallel, ExpertDemand>,
+> {
+    let IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
+        model: model_spec,
+        ep_size,
+        nvl_num_gpu,
+        max_model_len,
+        routing,
+        routing_seed,
+        expert_popularity_file,
+        token_corpus_file,
+        ..
+    } = sel
+    else {
+        bail!("{sel:?} is not glm53_vllm_nvfp4_dsa_moe_dflash2");
+    };
+    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let proposer = glm53_dflash2_draft(sel)?;
+    let verify_width = proposer
+        .draft_tokens
+        .checked_add(1)
+        .context("speculative draft_tokens + 1 overflows u32")?;
+    let demand = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts.get(),
+        experts_per_token: model.router_top_k,
+        ep_size: *ep_size,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: num_sparse_layers(&model),
+    }
+    .demand(0..num_sparse_layers(&model) as usize, verify_width)?;
+    let parallel = Glm52VllmNvfp4DsaMoeParallel {
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model: (model, proposer),
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// One DFlash2 draft checkpoint's worklet configs at `tp_size`, every shape
@@ -2566,7 +3379,7 @@ pub fn glm53_vllm_nvfp4_dsa_moe_dflash2(
 /// Each draft layer's attention writes its own query block's K/V into the
 /// draft cache ahead of the call (vLLM `Attention.forward` ->
 /// `unified_kv_cache_update`), the same insert the context rows go through.
-fn dflash2_draft_resolved(
+pub(crate) fn dflash2_draft_resolved(
     checkpoint: &Dflash2Checkpoint,
     tp_size: u16,
     gpu: &str,
@@ -2670,129 +3483,201 @@ fn dflash2_draft_resolved(
 }
 
 /// Build SGLang's B200 GLM-5.2 NVFP4 graph under pure tensor parallelism.
-/// Routing is resolved at EP1 because every TP rank owns all experts.
-#[allow(clippy::too_many_arguments)]
 pub fn glm52_sglang_nvfp4_tp_dsa_moe(
-    model_spec: &ModelSpec,
-    tp_size: u16,
-    max_model_len: u32,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
-    mtp_mode: Glm52MtpMode,
-    expert_popularity_file: Option<&str>,
-    token_corpus_file: Option<&str>,
+    sel: &IterArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Glm52SglangNvfp4TpDsaMoeModel> {
-    let model_cfg = glm52_model_cfg(model_spec).context("loading exact GLM-5.2 NVFP4 config")?;
-    let source = ExpertDemandSource {
-        kind: routing_kind,
-        seed: routing_seed,
-        num_experts: model_cfg.num_experts.get(),
-        experts_per_token: model_cfg.router_top_k,
-        // EP1: every TP rank owns all experts, so the fold sees one whole rank.
-        ep_size: 1,
-        expert_popularity_file,
-        token_corpus_file,
-        num_routed_layers: num_sparse_layers(&model_cfg),
-    };
-    let demand = source.demand(0..num_sparse_layers(&model_cfg) as usize, 1)?;
-    let parallel = Glm52SglangNvfp4TpDsaMoeParallel {
-        tp_size,
-        max_model_len,
-        gpu_name: gpu.to_string(),
-    };
-    let configs = glm52_sglang_nvfp4_tp_dsa_moe::build_configs(
-        &model_cfg,
-        &parallel,
-        &demand,
-        model_spec.fp8,
-        mtp_mode,
-    )
-    .context("expanding B200 GLM-5.2 NVFP4 pure-TP architecture configs")?;
+    let ArchInputs {
+        model: (model, mtp_mode),
+        parallel,
+        demand,
+        ..
+    } = glm52_sglang_inputs(sel, gpu)?;
+    let configs =
+        glm52_sglang_nvfp4_tp_dsa_moe::build_configs(&model, &parallel, &demand, false, mtp_mode)
+            .context("expanding B200 GLM-5.2 NVFP4 pure-TP architecture configs")?;
     let resolved = glm52_sglang_nvfp4_tp_dsa_moe::resolve_configs(&configs);
     glm52_sglang_nvfp4_tp_dsa_moe::build(name.to_string(), resolved, bridge)
         .context("building B200 GLM-5.2 NVFP4 pure-TP model (often a missing profile.db row)")
+}
+
+/// Routing is resolved at EP1 because every TP rank owns all experts.
+pub(crate) fn glm52_sglang_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<(Glm52ModelCfg, Glm52MtpMode), Glm52SglangNvfp4TpDsaMoeParallel, ExpertDemand>>
+{
+    let IterArchSel::Glm52SglangNvfp4TpDsaMoe {
+        model: model_spec,
+        tp_size,
+        max_model_len,
+        routing,
+        routing_seed,
+        mtp_mode,
+        expert_popularity_file,
+        token_corpus_file,
+    } = sel
+    else {
+        bail!("{sel:?} is not glm52_sglang_nvfp4_tp_dsa_moe");
+    };
+    let model = glm52_nvfp4_model_cfg(model_spec)?;
+    let demand = ExpertDemandSource {
+        kind: *routing,
+        seed: *routing_seed,
+        num_experts: model.num_experts.get(),
+        experts_per_token: model.router_top_k,
+        ep_size: 1,
+        expert_popularity_file: expert_popularity_file.as_deref(),
+        token_corpus_file: token_corpus_file.as_deref(),
+        num_routed_layers: num_sparse_layers(&model),
+    }
+    .demand(0..num_sparse_layers(&model) as usize, 1)?;
+    let parallel = Glm52SglangNvfp4TpDsaMoeParallel {
+        tp_size: *tp_size,
+        max_model_len: *max_model_len,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model: (model, *mtp_mode),
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// Build the AFD attn-side (layer-wise) Qwen3-MoE model — attention only, for ONE
 /// DP shard (`attn_tp_size` head-parallel ranks). The attn pool runs one of these
 /// per DP shard (its `replicas`). Pairs with [`qwen3_ffn_moe`].
 pub fn qwen3_attn(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
+    sel: &AttnArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen3AttnLayerwiseModel> {
-    let model_cfg = moe_model_cfg(model_spec)?;
-    let parallel = Qwen3AttnParallel {
-        attn_tp_size,
-        gpu_name: gpu.to_string(),
-    };
+    let inputs = qwen3_attn_inputs(sel, gpu)?;
     let resolved = qwen3_attn_layerwise::resolve_configs(&qwen3_attn_layerwise::build_configs(
-        &model_cfg, &parallel,
+        &inputs.model,
+        &inputs.parallel,
     ));
     qwen3_attn_layerwise::build(name.to_string(), resolved, bridge)
         .context("building Qwen3 AFD attn-side model (often a missing profile.db row)")
 }
 
+pub(crate) fn qwen3_attn_inputs(
+    sel: &AttnArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MoeModelCfg, Qwen3AttnParallel>> {
+    let AttnArchSel::Qwen3AttnTp {
+        model: model_spec,
+        attn_tp_size,
+    } = sel;
+    Ok(ArchInputs {
+        model: moe_model_cfg(model_spec)?,
+        parallel: Qwen3AttnParallel {
+            attn_tp_size: *attn_tp_size,
+            gpu_name: gpu.to_string(),
+        },
+        demand: (),
+        weights: None,
+    })
+}
+
 /// Build the AFD ffn-side (layer-wise) Qwen3-MoE model — qkv / o_proj / router /
 /// EP MoE / embed / lm_head. Reuses the iter-wise arch's `build_configs` +
 /// `resolve_configs` (so the split conserves every leaf). Pairs with [`qwen3_attn`].
-#[allow(clippy::too_many_arguments)]
 pub fn qwen3_ffn_moe(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
+    sel: &FfnArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen3FfnMoeLayerwiseModel> {
-    let model_cfg = moe_model_cfg(model_spec)?;
-    let routing = resolve_routing(routing_kind, routing_seed, model_cfg.num_experts.get())?;
-    let parallel = Qwen3FfnMoeParallel {
-        attn_tp_size,
-        ep_size,
-        nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
+    let inputs = qwen3_ffn_moe_inputs(sel, gpu)?;
     let resolved = qwen3_ffn_moe_layerwise::resolve_configs(
-        &qwen3_ffn_moe_layerwise::build_configs(&model_cfg, &parallel, &routing),
+        &qwen3_ffn_moe_layerwise::build_configs(&inputs.model, &inputs.parallel, &inputs.demand),
     );
     qwen3_ffn_moe_layerwise::build(name.to_string(), resolved, bridge)
         .context("building Qwen3 AFD ffn-side model (often a missing profile.db row)")
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen3_ffn_moe_inputs(
+    sel: &FfnArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MoeModelCfg, Qwen3FfnMoeParallel, RoutingDistribution>> {
+    let FfnArchSel::Qwen3FfnMoe {
+        model: model_spec,
+        attn_tp_size,
+        ep_size,
+        nvl_num_gpu,
+        routing,
+        routing_seed,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen3_ffn_moe");
+    };
+    let model = moe_model_cfg(model_spec)?;
+    let demand = resolve_routing(*routing, *routing_seed, model.num_experts.get())?;
+    let parallel = Qwen3FfnMoeParallel {
+        attn_tp_size: *attn_tp_size,
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
+        gpu_name: gpu.to_string(),
+    };
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
+}
+
 pub fn qwen3_fp8_ffn_moe(
-    model_spec: &ModelSpec,
-    attn_tp_size: u16,
-    ep_size: u16,
-    nvl_num_gpu: u16,
-    routing_kind: RoutingKind,
-    routing_seed: Option<u64>,
+    sel: &FfnArchSel,
     gpu: &str,
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Qwen3Fp8FfnMoeLayerwiseModel> {
-    let model_cfg = moe_model_cfg(model_spec)?;
-    let routing = resolve_routing(routing_kind, routing_seed, model_cfg.num_experts.get())?;
-    let parallel = Qwen3Fp8FfnMoeParallel {
+    let inputs = qwen3_fp8_ffn_moe_inputs(sel, gpu)?;
+    let resolved =
+        qwen3_fp8_ffn_moe_layerwise::resolve_configs(&qwen3_fp8_ffn_moe_layerwise::build_configs(
+            &inputs.model,
+            &inputs.parallel,
+            &inputs.demand,
+        ));
+    qwen3_fp8_ffn_moe_layerwise::build(name.to_string(), resolved, bridge)
+        .context("building native FP8 Qwen3 AFD ffn-side model")
+}
+
+pub(crate) fn qwen3_fp8_ffn_moe_inputs(
+    sel: &FfnArchSel,
+    gpu: &str,
+) -> Result<ArchInputs<MoeModelCfg, Qwen3Fp8FfnMoeParallel, RoutingDistribution>> {
+    let FfnArchSel::Qwen3Fp8FfnMoe {
+        model: model_spec,
         attn_tp_size,
         ep_size,
         nvl_num_gpu,
+        routing,
+        routing_seed,
+    } = sel
+    else {
+        bail!("{sel:?} is not qwen3_fp8_ffn_moe");
+    };
+    let model = moe_model_cfg(model_spec)?;
+    let demand = resolve_routing(*routing, *routing_seed, model.num_experts.get())?;
+    let parallel = Qwen3Fp8FfnMoeParallel {
+        attn_tp_size: *attn_tp_size,
+        ep_size: *ep_size,
+        nvl_num_gpu: *nvl_num_gpu,
         gpu_name: gpu.to_string(),
     };
-    let resolved = qwen3_fp8_ffn_moe_layerwise::resolve_configs(
-        &qwen3_fp8_ffn_moe_layerwise::build_configs(&model_cfg, &parallel, &routing),
-    );
-    qwen3_fp8_ffn_moe_layerwise::build(name.to_string(), resolved, bridge)
-        .context("building native FP8 Qwen3 AFD ffn-side model")
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// The vLLM code path a GLM-5.3-Flash arch tag's layers follow.
@@ -2870,535 +3755,69 @@ pub fn build_iter_model(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Box<dyn IterwiseUnifiedModel>> {
+    if sel.model().unison {
+        return Ok(Box::new(unison::iterwise(sel, None, gpu, name, bridge)?));
+    }
     Ok(match sel {
-        IterArchSel::Qwen36Local {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-        } => Box::new(qwen36_local(
-            model,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Llama3Dense { model } => Box::new(dense(model, gpu, name, bridge)?),
-        IterArchSel::Llama3DenseTp { model, tp_size } => {
-            Box::new(dense_tp(model, *tp_size, gpu, name, bridge)?)
+        IterArchSel::Qwen36Local { .. } => Box::new(qwen36_local(sel, gpu, name, bridge)?),
+        IterArchSel::Llama3Dense { .. } => Box::new(dense(sel, gpu, name, bridge)?),
+        IterArchSel::Llama3DenseTp { .. } => Box::new(dense_tp(sel, gpu, name, bridge)?),
+        IterArchSel::Llama3DpAttnTpFfn { .. } => Box::new(dp_attn_tp_ffn(sel, gpu, name, bridge)?),
+        IterArchSel::Qwen3MoeDpAttnEpFfn { .. } => Box::new(qwen3_moe(sel, gpu, name, bridge)?),
+        IterArchSel::Qwen3MoeFp8DpAttnEpFfn { .. } => {
+            Box::new(qwen3_moe_fp8(sel, gpu, name, bridge)?)
         }
-        IterArchSel::Llama3DpAttnTpFfn {
-            model,
-            attn_tp_size,
-            ffn_tp_size,
-        } => Box::new(dp_attn_tp_ffn(
-            model,
-            *attn_tp_size,
-            *ffn_tp_size,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Qwen3MoeDpAttnEpFfn {
-            model,
-            attn_tp_size,
-            ep_size,
-            hp_size,
-            nvl_num_gpu,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-        } => Box::new(qwen3_moe(
-            model,
-            *attn_tp_size,
-            *ep_size,
-            *hp_size,
-            *nvl_num_gpu,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Qwen3MoeFp8DpAttnEpFfn {
-            model,
-            attn_tp_size,
-            ep_size,
-            hp_size,
-            nvl_num_gpu,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-        } => Box::new(qwen3_moe_fp8(
-            model,
-            *attn_tp_size,
-            *ep_size,
-            *hp_size,
-            *nvl_num_gpu,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Qwen3VllmMoeDpAttnEpFfn {
-            model,
-            attn_tp_size,
-            ep_size,
-            hp_size,
-            nvl_num_gpu,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-        } => Box::new(qwen3_vllm_moe(
-            model,
-            *attn_tp_size,
-            *ep_size,
-            *hp_size,
-            *nvl_num_gpu,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::DeepseekV4Vllm {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-        } => Box::new(deepseek_v4_vllm(
-            model,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            false,
-            None,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::DeepseekV4VllmSerialStreams {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-        } => Box::new(deepseek_v4_vllm(
-            model,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            true,
-            None,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::DeepseekV41Vllm {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            decoder_swa_bounded_replay,
-            max_model_len,
-            max_num_batched_tokens,
-            cudagraph_capture_sizes,
-        } => Box::new(deepseek_v41_vllm(
-            model,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            false,
-            *decoder_swa_bounded_replay,
-            *max_model_len,
-            *max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::DeepseekV41VllmSerialStreams {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            decoder_swa_bounded_replay,
-            max_model_len,
-            max_num_batched_tokens,
-            cudagraph_capture_sizes,
-        } => Box::new(deepseek_v41_vllm(
-            model,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            true,
-            *decoder_swa_bounded_replay,
-            *max_model_len,
-            *max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::DeepseekV41VllmPp {
-            model,
-            pp_size,
-            layer_partition,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            max_model_len,
-            decoder_swa_bounded_replay,
-            max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            stage_layers,
-            cut_handoff,
-            engine,
-            yoco_keep_tokens,
-            engram_fetch,
-            deepinfer_max_num_seqs,
-        } => Box::new(deepseek_v41_vllm_pp(
-            model,
-            *pp_size,
-            layer_partition,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            *max_model_len,
-            *decoder_swa_bounded_replay,
-            *max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            stage_layers,
-            *cut_handoff,
-            super::config::deepseek_v41_dp_engine(
-                *engine,
-                0,
-                *yoco_keep_tokens,
-                *engram_fetch,
-                false,
-                0,
-                *deepinfer_max_num_seqs,
-            )?,
-            *engram_fetch,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::DeepseekV41VllmDpAttnEpMoe {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            max_model_len,
-            decoder_swa_bounded_replay,
-            max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            engine,
-            num_redundant_experts,
-            yoco_keep_tokens,
-            engram_fetch,
-            dp_size,
-            force_load_balance,
-            prefill_chunk_tokens,
-            deepinfer_max_num_seqs,
-        } => Box::new(deepseek_v41_vllm_dp_attn_ep_moe(
-            model,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            *max_model_len,
-            *decoder_swa_bounded_replay,
-            *max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            super::config::deepseek_v41_dp_engine(
-                *engine,
-                *num_redundant_experts,
-                *yoco_keep_tokens,
-                *engram_fetch,
-                *force_load_balance,
-                *prefill_chunk_tokens,
-                *deepinfer_max_num_seqs,
-            )?,
-            *engram_fetch,
-            *dp_size,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Glm52VllmDsaMoe {
-            model,
-            ep_size,
-            nvl_num_gpu,
-            routing,
-            routing_seed,
-            mtp_mode,
-            expert_popularity_file,
-        } => Box::new(glm52_vllm_dsa_moe(
-            model,
-            *ep_size,
-            *nvl_num_gpu,
-            *routing,
-            *routing_seed,
-            *mtp_mode,
-            expert_popularity_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Glm52VllmNvfp4DsaMoe {
-            model,
-            ep_size,
-            nvl_num_gpu,
-            max_model_len,
-            routing,
-            routing_seed,
-            mtp_mode,
-            expert_popularity_file,
-            token_corpus_file,
-        } => Box::new(glm52_vllm_nvfp4_dsa_moe(
-            model,
-            *ep_size,
-            *nvl_num_gpu,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            *mtp_mode,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
+        IterArchSel::Qwen3VllmMoeDpAttnEpFfn { .. } => {
+            Box::new(qwen3_vllm_moe(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::DeepseekV4Vllm { .. } | IterArchSel::DeepseekV4VllmSerialStreams { .. } => {
+            Box::new(deepseek_v4_vllm(sel, None, gpu, name, bridge)?)
+        }
+        IterArchSel::DeepseekV41Vllm { .. } | IterArchSel::DeepseekV41VllmSerialStreams { .. } => {
+            Box::new(deepseek_v41_vllm(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::DeepseekV41VllmPp { .. } => {
+            Box::new(deepseek_v41_vllm_pp(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::DeepseekV41VllmDpAttnEpMoe { .. } => {
+            Box::new(deepseek_v41_vllm_dp_attn_ep_moe(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::Glm52VllmDsaMoe { .. } => {
+            Box::new(glm52_vllm_dsa_moe(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::Glm52VllmNvfp4DsaMoe { .. } => {
+            Box::new(glm52_vllm_nvfp4_dsa_moe(sel, gpu, name, bridge)?)
+        }
         sel @ IterArchSel::Glm52VllmNvfp4DpAttnDsaMoe { .. } => {
             Box::new(glm52_vllm_nvfp4_dp_attn_dsa_moe(sel, gpu, name, bridge)?)
         }
-        IterArchSel::Glm52VllmNvfp4PpDsaMoe {
-            model,
-            pp_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-        } => Box::new(glm52_vllm_nvfp4_pp_dsa_moe(
-            model,
-            *pp_size,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Glm52SglangNvfp4TpDsaMoe {
-            model,
-            tp_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            mtp_mode,
-            expert_popularity_file,
-            token_corpus_file,
-        } => Box::new(glm52_sglang_nvfp4_tp_dsa_moe(
-            model,
-            *tp_size,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            *mtp_mode,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Glm53FlashVllmFp8KdaDsaMoe {
-            model,
-            tp_size,
-            enable_expert_parallel,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-            ..
+        IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } => {
+            Box::new(glm52_vllm_nvfp4_pp_dsa_moe(sel, gpu, name, bridge)?)
         }
-        | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe {
-            model,
-            tp_size,
-            enable_expert_parallel,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-            ..
-        } => Box::new(glm53_flash_vllm_fp8_kda_dsa_moe(
-            model,
-            glm53_flash_quant(sel),
-            *tp_size,
-            *enable_expert_parallel,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            glm53_flash_kernel_path(sel)?,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::InklingVllmNvfp4RelAttnMoe {
-            model,
-            tp_size,
-            enable_expert_parallel,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-        } => Box::new(inkling_vllm_nvfp4_rel_attn_moe(
-            model,
-            *tp_size,
-            *enable_expert_parallel,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::MimoV2VllmFp8SwaMoe {
-            model,
-            tp_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-        } => Box::new(mimo_v2_vllm_fp8_swa_moe(
-            model,
-            *tp_size,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Qwen35VllmNvfp4GdnDense {
-            model,
-            max_model_len,
-            cudagraph_capture_sizes,
-        } => Box::new(qwen35_vllm_nvfp4_gdn_dense(
-            model,
-            *max_model_len,
-            cudagraph_capture_sizes,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe {
-            model,
-            pp_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-            layer_partition,
-            ..
+        IterArchSel::Glm52SglangNvfp4TpDsaMoe { .. } => {
+            Box::new(glm52_sglang_nvfp4_tp_dsa_moe(sel, gpu, name, bridge)?)
         }
-        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe {
-            model,
-            pp_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-            layer_partition,
-            ..
-        } => Box::new(glm53_flash_vllm_fp8_pp_kda_dsa_moe(
-            model,
-            glm53_flash_quant(sel),
-            *pp_size,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            layer_partition,
-            glm53_flash_kernel_path(sel)?,
-            gpu,
-            name,
-            bridge,
-        )?),
-        IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe {
-            model,
-            ep_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-            ..
+        IterArchSel::Glm53FlashVllmFp8KdaDsaMoe { .. }
+        | IterArchSel::Glm53FlashVllmNvfp4KdaDsaMoe { .. } => {
+            Box::new(glm53_flash_vllm_fp8_kda_dsa_moe(sel, gpu, name, bridge)?)
         }
-        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe {
-            model,
-            ep_size,
-            max_model_len,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-            ..
-        } => Box::new(glm53_flash_vllm_fp8_dp_attn_ep_moe(
-            model,
-            glm53_flash_quant(sel),
-            *ep_size,
-            *max_model_len,
-            *routing,
-            *routing_seed,
-            expert_popularity_file.as_deref(),
-            token_corpus_file.as_deref(),
-            cudagraph_capture_sizes,
-            glm53_flash_kernel_path(sel)?,
-            gpu,
-            name,
-            bridge,
-        )?),
+        IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
+            Box::new(inkling_vllm_nvfp4_rel_attn_moe(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::MimoV2VllmFp8SwaMoe { .. } => {
+            Box::new(mimo_v2_vllm_fp8_swa_moe(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::Qwen35VllmNvfp4GdnDense { .. } => {
+            Box::new(qwen35_vllm_nvfp4_gdn_dense(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. }
+        | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
+            Box::new(glm53_flash_vllm_fp8_pp_kda_dsa_moe(sel, gpu, name, bridge)?)
+        }
+        IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe { .. }
+        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe { .. } => {
+            Box::new(glm53_flash_vllm_fp8_dp_attn_ep_moe(sel, gpu, name, bridge)?)
+        }
         sel @ IterArchSel::ErgoVllmMxfp4Pp { .. } => {
             Box::new(ergo_vllm_mxfp4_pp(sel, gpu, name, bridge)?)
         }
@@ -3447,62 +3866,23 @@ pub fn build_speculative_iter_model(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<(Box<dyn SpeculativeUnifiedModel>, u32)> {
+    if selector.model().unison {
+        let draft_tokens = selector
+            .draft_tokens()
+            .context("timing-predict speculative_iter requires a speculative architecture")?;
+        let model = unison::speculative(selector, gpu, name, bridge)?;
+        return Ok((Box::new(model), draft_tokens));
+    }
     match selector {
-        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative {
-            model,
-            ep_size,
-            nvl_num_gpu,
-            max_model_len,
-            routing,
-            routing_seed,
-            mtp_mode,
-            draft_tokens,
-            expert_popularity_file,
-            token_corpus_file,
-        } => Ok((
+        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. } => Ok((
             Box::new(glm52_vllm_nvfp4_dsa_moe_speculative(
-                model,
-                *ep_size,
-                *nvl_num_gpu,
-                *max_model_len,
-                *routing,
-                *routing_seed,
-                *mtp_mode,
-                expert_popularity_file.as_deref(),
-                token_corpus_file.as_deref(),
-                *draft_tokens,
-                gpu,
-                name,
-                bridge,
+                selector, gpu, name, bridge,
             )?),
             *draft_tokens,
         )),
-        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
-            model,
-            ep_size,
-            nvl_num_gpu,
-            max_model_len,
-            routing,
-            routing_seed,
-            draft_tokens,
-            draft_sliding_window,
-            expert_popularity_file,
-            token_corpus_file,
-        } => Ok((
+        IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. } => Ok((
             Box::new(glm53_vllm_nvfp4_dsa_moe_dflash2(
-                model,
-                *ep_size,
-                *nvl_num_gpu,
-                *max_model_len,
-                *routing,
-                *routing_seed,
-                expert_popularity_file.as_deref(),
-                token_corpus_file.as_deref(),
-                *draft_tokens,
-                *draft_sliding_window,
-                gpu,
-                name,
-                bridge,
+                selector, gpu, name, bridge,
             )?),
             *draft_tokens,
         )),
@@ -3512,133 +3892,24 @@ pub fn build_speculative_iter_model(
             )?),
             *draft_tokens,
         )),
-        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. } => Ok((
-            Box::new(glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2(
-                selector, gpu, name, bridge,
-            )?),
+        IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
+        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => Ok((
+            Box::new(glm53_flash_nvfp4_dflash2(selector, gpu, name, bridge)?),
             *draft_tokens,
         )),
-        IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. } => Ok((
-            Box::new(glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2(
-                selector, gpu, name, bridge,
-            )?),
+        IterArchSel::DeepseekV41VllmDspark { draft_tokens, .. } => Ok((
+            Box::new(deepseek_v41_vllm_dspark(selector, gpu, name, bridge)?),
             *draft_tokens,
         )),
-        IterArchSel::DeepseekV41VllmDspark {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            max_model_len,
-            draft_tokens,
-            decoder_swa_bounded_replay,
-            max_num_batched_tokens,
-            cudagraph_capture_sizes,
-        } => Ok((
-            Box::new(deepseek_v41_vllm_dspark(
-                model,
-                *routing,
-                *routing_seed,
-                expert_popularity_file.as_deref(),
-                token_corpus_file.as_deref(),
-                *max_model_len,
-                *draft_tokens,
-                *decoder_swa_bounded_replay,
-                *max_num_batched_tokens,
-                cudagraph_capture_sizes,
-                gpu,
-                name,
-                bridge,
-            )?),
-            *draft_tokens,
-        )),
-        IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark {
-            model,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            max_model_len,
-            draft_tokens,
-            decoder_swa_bounded_replay,
-            max_num_batched_tokens,
-            cudagraph_capture_sizes,
-            engine,
-            num_redundant_experts,
-            draft_num_redundant_experts,
-            yoco_keep_tokens,
-            engram_fetch,
-            deepinfer_max_num_seqs,
-            deepinfer_graph_interval,
-            deepinfer_draft_graph_interval,
-            force_load_balance,
-            sampler_top_p,
-            sampler_top_k,
-            sampler_top_logprobs,
-        } => Ok((
+        IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. } => Ok((
             Box::new(deepseek_v41_vllm_dp_attn_ep_moe_dspark(
-                model,
-                *routing,
-                *routing_seed,
-                expert_popularity_file.as_deref(),
-                token_corpus_file.as_deref(),
-                *max_model_len,
-                *draft_tokens,
-                *decoder_swa_bounded_replay,
-                *max_num_batched_tokens,
-                cudagraph_capture_sizes,
-                super::config::deepseek_v41_dp_dspark_engine(
-                    *engine,
-                    *num_redundant_experts,
-                    *draft_num_redundant_experts,
-                    *yoco_keep_tokens,
-                    *engram_fetch,
-                    *force_load_balance,
-                    *deepinfer_max_num_seqs,
-                    *deepinfer_graph_interval,
-                    *deepinfer_draft_graph_interval,
-                    crate::arch::deepseek_v41_deepinfer_dflash::DeepInferSampling {
-                        top_p: *sampler_top_p,
-                        top_k: *sampler_top_k,
-                        top_logprobs: *sampler_top_logprobs,
-                    },
-                )?,
-                *engram_fetch,
-                gpu,
-                name,
-                bridge,
+                selector, gpu, name, bridge,
             )?),
             *draft_tokens,
         )),
-        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
-            model,
-            max_model_len,
-            draft_tokens,
-            kv_cache_dtype,
-            indexer_kv_dtype,
-            ple_table_residency,
-            routing,
-            routing_seed,
-            expert_popularity_file,
-            token_corpus_file,
-            cudagraph_capture_sizes,
-        } => Ok((
+        IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. } => Ok((
             Box::new(qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative(
-                model,
-                *max_model_len,
-                *draft_tokens,
-                *kv_cache_dtype,
-                *indexer_kv_dtype,
-                *ple_table_residency,
-                *routing,
-                *routing_seed,
-                expert_popularity_file.as_deref(),
-                token_corpus_file.as_deref(),
-                cudagraph_capture_sizes,
-                gpu,
-                name,
-                bridge,
+                selector, gpu, name, bridge,
             )?),
             *draft_tokens,
         )),
@@ -3681,8 +3952,29 @@ pub fn minimax_m4_official(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::minimax_m4_official::OfficialModel> {
-    use crate::arch::minimax_m4_official::{self as msa, OfficialStack, Plan};
-    let (model, draft, depth, plan) = match sel {
+    let inputs = minimax_m4_official_inputs(sel)?;
+    crate::arch::minimax_m4_official::build(
+        name,
+        gpu,
+        Path::new(&inputs.target_config),
+        Path::new(&inputs.draft_config),
+        inputs.plan,
+        inputs.draft_tokens,
+        bridge,
+    )
+}
+
+/// What an official decode selector expands to (cf. [`ArchInputs`]).
+pub(crate) struct MinimaxM4OfficialInputs {
+    pub target_config: String,
+    pub draft_config: String,
+    pub plan: crate::arch::minimax_m4_official::Plan,
+    pub draft_tokens: u32,
+}
+
+pub(crate) fn minimax_m4_official_inputs(sel: &IterArchSel) -> Result<MinimaxM4OfficialInputs> {
+    use crate::arch::minimax_m4_official::{OfficialStack, Plan};
+    let (model, draft, draft_tokens, plan) = match sel {
         IterArchSel::MinimaxM4OfficialDcp8 {
             model,
             draft_config,
@@ -3734,15 +4026,12 @@ pub fn minimax_m4_official(
         model.num_layers.is_none() && model.sim_num_layers.is_none(),
         "the official graphs run the full checkpoint depth"
     );
-    msa::build(
-        name,
-        gpu,
-        std::path::Path::new(&model.model_config),
-        std::path::Path::new(draft),
+    Ok(MinimaxM4OfficialInputs {
+        target_config: model.model_config.clone(),
+        draft_config: draft.clone(),
         plan,
-        depth,
-        bridge,
-    )
+        draft_tokens,
+    })
 }
 
 /// Build ONE AFD attn-side model from its selector, boxed as `dyn` — the
@@ -3758,11 +4047,11 @@ pub fn build_attn_model(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Box<dyn AttnLayerwiseModel>> {
+    if sel.model().unison {
+        return Ok(Box::new(unison::attention_side(sel, gpu, name, bridge)?));
+    }
     Ok(match sel {
-        AttnArchSel::Qwen3AttnTp {
-            model,
-            attn_tp_size,
-        } => Box::new(qwen3_attn(model, *attn_tp_size, gpu, name, bridge)?),
+        AttnArchSel::Qwen3AttnTp { .. } => Box::new(qwen3_attn(sel, gpu, name, bridge)?),
     })
 }
 
@@ -3774,43 +4063,12 @@ pub fn build_ffn_model(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Box<dyn FfnLayerwiseModel>> {
+    if sel.model().unison {
+        return Ok(Box::new(unison::ffn_side(sel, gpu, name, bridge)?));
+    }
     Ok(match sel {
-        FfnArchSel::Qwen3FfnMoe {
-            model,
-            attn_tp_size,
-            ep_size,
-            nvl_num_gpu,
-            routing,
-            routing_seed,
-        } => Box::new(qwen3_ffn_moe(
-            model,
-            *attn_tp_size,
-            *ep_size,
-            *nvl_num_gpu,
-            *routing,
-            *routing_seed,
-            gpu,
-            name,
-            bridge,
-        )?),
-        FfnArchSel::Qwen3Fp8FfnMoe {
-            model,
-            attn_tp_size,
-            ep_size,
-            nvl_num_gpu,
-            routing,
-            routing_seed,
-        } => Box::new(qwen3_fp8_ffn_moe(
-            model,
-            *attn_tp_size,
-            *ep_size,
-            *nvl_num_gpu,
-            *routing,
-            *routing_seed,
-            gpu,
-            name,
-            bridge,
-        )?),
+        FfnArchSel::Qwen3FfnMoe { .. } => Box::new(qwen3_ffn_moe(sel, gpu, name, bridge)?),
+        FfnArchSel::Qwen3Fp8FfnMoe { .. } => Box::new(qwen3_fp8_ffn_moe(sel, gpu, name, bridge)?),
     })
 }
 
@@ -3882,33 +4140,7 @@ impl PredictShape {
 /// Whether `selector` builds a [`SpeculativeUnifiedModel`] (the target's
 /// verify pass plus its draft passes) rather than an iter-wise model.
 pub fn builds_speculative_model(selector: &IterArchSel) -> bool {
-    matches!(
-        selector,
-        IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
-            | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
-            | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
-            | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
-            | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
-            | IterArchSel::DeepseekV41VllmDspark { .. }
-            | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
-            | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. }
-            | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
-            | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
-            | IterArchSel::MinimaxM4OfficialDcp8 { .. }
-            | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
-            | IterArchSel::MinimaxM4TpAttnEpMoeDspark {
-                draft_tokens: 1..,
-                ..
-            }
-            | IterArchSel::MinimaxM4DpAttnEpMoeDspark {
-                draft_tokens: 1..,
-                ..
-            }
-            | IterArchSel::MinimaxM4OwnerAttnEpMoeDspark {
-                draft_tokens: 1..,
-                ..
-            }
-    )
+    selector.draft_tokens().is_some()
 }
 
 /// The weights an iter-wise arch selector keeps on one replica, built
@@ -4297,6 +4529,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
+            unison: false,
         };
         let selector = IterArchSel::Qwen36Local {
             model,
@@ -4774,6 +5007,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: false,
+            unison: false,
         }
     }
 
@@ -4788,6 +5022,7 @@ mod tests {
                 num_layers: None,
                 sim_num_layers: None,
                 fp8: false,
+                unison: false,
             },
             ep_size: 4,
             nvl_num_gpu: 4,
@@ -4861,22 +5096,21 @@ mod tests {
             .map(|row| row["location"].as_str().unwrap())
             .collect();
         for ep in [4, 8] {
-            let built = glm53_vllm_nvfp4_dsa_moe_dflash2(
-                &spec,
-                ep,
-                ep,
-                8192,
-                RoutingKind::Uniform,
-                None,
-                None,
-                None,
-                7,
-                2048,
-                "NVIDIA B200",
-                "unified",
-                &bridge,
-            )
-            .unwrap();
+            let selector = IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 {
+                model: spec.clone(),
+                ep_size: ep,
+                nvl_num_gpu: ep,
+                max_model_len: 8192,
+                routing: RoutingKind::Uniform,
+                routing_seed: None,
+                draft_tokens: 7,
+                draft_sliding_window: 2048,
+                expert_popularity_file: None,
+                token_corpus_file: None,
+            };
+            let built =
+                glm53_vllm_nvfp4_dsa_moe_dflash2(&selector, "NVIDIA B200", "unified", &bridge)
+                    .unwrap();
             let manifest = built.cost_log_manifest();
             let actual: BTreeSet<_> = manifest
                 .slots
@@ -5550,6 +5784,33 @@ pub fn kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31Model> {
     use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark as kimi;
+    let inputs = kimi_k31_inputs(sel, gpu)?;
+    let (model, draft) = &inputs.model;
+    kimi::build(
+        name.to_string(),
+        model,
+        draft,
+        inputs.parallel,
+        &inputs.demand,
+        bridge,
+    )
+    .context("building Kimi-K3.1 TP-attention/EP + DSpark (often a missing profile.db row)")
+}
+
+pub(crate) fn kimi_k31_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        (
+            crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31ModelCfg,
+            crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiDsparkCfg,
+        ),
+        crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark::KimiK31Parallel,
+        ExpertDemand,
+    >,
+> {
+    use crate::arch::kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark as kimi;
     let IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark {
         model: model_spec,
         draft_config,
@@ -5611,8 +5872,12 @@ pub fn kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark(
         draft_tokens: *draft_tokens,
         backends: Default::default(),
     };
-    kimi::build(name.to_string(), &model, &draft, parallel, &demand, bridge)
-        .context("building Kimi-K3.1 TP-attention/EP + DSpark (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model: (model, draft),
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under vLLM (`deep_gemm_mega_moe`,
@@ -5624,6 +5889,35 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModel> {
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
+    let inputs = ergo_dspark_inputs(sel, gpu)?;
+    let (model, draft) = &inputs.model;
+    ergo::build(
+        name.to_string(),
+        model,
+        draft,
+        inputs.parallel,
+        &inputs.demand,
+        bridge,
+    )
+    .context(
+        "building Ergo MXFP4 TP-attention/EP-MegaMoE + DSpark (often a missing profile.db row)",
+    )
+}
+
+pub(crate) fn ergo_dspark_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        (
+            crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModelCfg,
+            crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg,
+        ),
+        crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoParallel,
+        ExpertDemand,
+    >,
+> {
     use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
     let IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark {
         model: model_spec,
@@ -5690,9 +5984,12 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe_dspark(
         fused_rs_min_rows: *fused_rs_min_rows,
         backends: Default::default(),
     };
-    ergo::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
-        "building Ergo MXFP4 TP-attention/EP-MegaMoE + DSpark (often a missing profile.db row)",
-    )
+    Ok(ArchInputs {
+        model: (model, draft),
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// Amazon Ergo MXFP4 (`ErgoForCausalLM`) under vLLM WITHOUT speculative
@@ -5704,6 +6001,28 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoNoSpecModel> {
+    use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
+    let inputs = ergo_inputs(sel, gpu)?;
+    ergo::build_nospec(
+        name.to_string(),
+        &inputs.model,
+        inputs.parallel,
+        &inputs.demand,
+        bridge,
+    )
+    .context("building Ergo MXFP4 TP-attention/EP-MegaMoE non-speculative (often a missing profile.db row)")
+}
+
+pub(crate) fn ergo_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModelCfg,
+        crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoParallel,
+        ExpertDemand,
+    >,
+> {
     use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark as ergo;
     let IterArchSel::ErgoVllmMxfp4TpAttnEpMoe {
         model: model_spec,
@@ -5758,8 +6077,12 @@ pub fn ergo_vllm_mxfp4_tp_attn_ep_moe(
         fused_rs_min_rows: *fused_rs_min_rows,
         backends: Default::default(),
     };
-    ergo::build_nospec(name.to_string(), &model, parallel, &demand, bridge)
-        .context("building Ergo MXFP4 TP-attention/EP-MegaMoE non-speculative (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 pub fn ergo_vllm_mxfp4_pp(
@@ -5768,6 +6091,28 @@ pub fn ergo_vllm_mxfp4_pp(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::ergo_vllm_mxfp4_pp::ErgoVllmMxfp4PpModel> {
+    use crate::arch::ergo_vllm_mxfp4_pp as ergo_pp;
+    let inputs = ergo_pp_inputs(sel, gpu)?;
+    ergo_pp::build(
+        name.to_string(),
+        &inputs.model,
+        inputs.parallel,
+        &inputs.demand,
+        bridge,
+    )
+    .context("building Ergo MXFP4 PP (often a missing profile.db row)")
+}
+
+pub(crate) fn ergo_pp_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModelCfg,
+        crate::arch::ergo_vllm_mxfp4_pp::ErgoPpParallel,
+        ExpertDemand,
+    >,
+> {
     use crate::arch::ergo_vllm_mxfp4_pp as ergo_pp;
     use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoModelCfg;
     let IterArchSel::ErgoVllmMxfp4Pp {
@@ -5808,8 +6153,12 @@ pub fn ergo_vllm_mxfp4_pp(
         cudagraph_capture_sizes: cudagraph_capture_sizes.clone(),
         backends: Default::default(),
     };
-    ergo_pp::build(name.to_string(), &model, parallel, &demand, bridge)
-        .context("building Ergo MXFP4 PP (often a missing profile.db row)")
+    Ok(ArchInputs {
+        model,
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// GPUs of a MiniMax-M4 context-parallel prefill group: one NVLink board.
@@ -5829,6 +6178,39 @@ pub fn minimax_m4_ep_moe_dspark(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4Model> {
+    use crate::arch::minimax_m4_ep_moe_dspark as m4;
+    let inputs = minimax_m4_inputs(sel, gpu)?;
+    let (model, draft) = &inputs.model;
+    let built = m4::build(
+        name.to_string(),
+        model,
+        draft,
+        inputs.parallel,
+        &inputs.demand,
+        bridge,
+    )
+    .context(
+        "building MiniMax-M4 TP/DP-attention + EP-MegaMoE + DSpark (often a missing profile.db row)",
+    )?;
+    match sel.minimax_m4_hisparse().map_err(anyhow::Error::msg)? {
+        None => Ok(built),
+        Some(config) => Ok(built.with_hisparse(model, config)?),
+    }
+}
+
+pub(crate) fn minimax_m4_inputs(
+    sel: &IterArchSel,
+    gpu: &str,
+) -> Result<
+    ArchInputs<
+        (
+            crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4ModelCfg,
+            crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg,
+        ),
+        crate::arch::minimax_m4_ep_moe_dspark::MinimaxM4Parallel,
+        ExpertDemand,
+    >,
+> {
     use crate::arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark::ErgoDsparkCfg;
     use crate::arch::minimax_m4_ep_moe_dspark as m4;
     use crate::worklet::minimax_m4_attn_tp::IndexerSplit;
@@ -6043,13 +6425,12 @@ pub fn minimax_m4_ep_moe_dspark(
         num_routed_layers: routed_layers,
     };
     let demand = source.demand(0..routed_layers as usize, parallel.draft_tokens + 1)?;
-    let built = m4::build(name.to_string(), &model, &draft, parallel, &demand, bridge).context(
-        "building MiniMax-M4 TP/DP-attention + EP-MegaMoE + DSpark (often a missing profile.db row)",
-    )?;
-    match sel.minimax_m4_hisparse().map_err(anyhow::Error::msg)? {
-        None => Ok(built),
-        Some(config) => Ok(built.with_hisparse(&model, config)?),
-    }
+    Ok(ArchInputs {
+        model: (model, draft),
+        parallel,
+        demand,
+        weights: None,
+    })
 }
 
 /// `minimax_m4_pp`: `pp_size` stages of the DP-attention target graph.

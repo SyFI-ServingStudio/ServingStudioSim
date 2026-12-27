@@ -89,10 +89,11 @@ timing-predict-only milestone — the arch still predicts; only a real run bails
 
 - `arch/mod.rs` — `pub use <family>::{<Model>, <Parallel>};` so `build.rs` can name
   the concrete type (the `pub mod` line is already there from the precondition).
-- `arch/build.rs` — a concrete builder `pub fn <family>(model_spec, <parallel
-  params>, gpu, name, bridge) -> Result<<Model>>` mirroring the closest existing
-  one (`ModelSpec` → `dense_model_cfg`/`moe_model_cfg`, build the `*Parallel`
-  struct, `resolve_configs(build_configs(...))`, `build(name, resolved, bridge)`
+- `arch/build.rs` — a concrete builder `pub fn <family>(sel, gpu, name, bridge)
+  -> Result<<Model>>` mirroring the closest existing one (`<family>_inputs(sel,
+  gpu)` expands the selector: `ModelSpec` → `dense_model_cfg`/`moe_model_cfg`,
+  the `*Parallel` struct, routing, weights; a Unison program of the arch in
+  `unison/deployment.rs` starts from the same function; then `resolve_configs(build_configs(...))`, `build(name, resolved, bridge)`
   with a `.context(...)` naming the likely missing-`profile.db`-row failure). Then
   add its **predictor arm** to the matching `build_iter_model` / `build_attn_model`
   / `build_ffn_model` (`Box::new(<family>(...)?)`) — the uniform seam both the

@@ -188,6 +188,7 @@ impl DeepseekV41IndexerOp {
                 output_dtype: DType::Fp32,
                 span_mode: "single_causal_tail".to_string(),
                 clean_logits: false,
+                queries_per_key: None,
             },
             prefill_topk: elementwise(LOGIT_TILE_BYTES, READ_TILE_OUTPUT_BYTES),
             decode_logits: DsaPagedMqaLogitsDecodeKernelConfig {

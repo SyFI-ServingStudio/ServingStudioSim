@@ -1,6 +1,23 @@
 //! Per-kind L1 kernel structs.
 
 pub mod all_reduce;
+// 训练 kernel（Rust 侧先定契约，Python runner 待实现）。
+pub mod all_gather;
+pub mod reduce_scatter;
+pub mod gemm_dgrad;
+pub mod gemm_wgrad;
+pub mod rms_norm_backward;
+pub mod flash_attention_train_forward;
+pub mod flash_attention_train_backward;
+pub mod multi_tensor_adam;
+pub mod multi_tensor_l2norm;
+pub mod kda_chunk_train_backward;
+pub mod dsa_sparse_mla_train_backward;
+pub mod grouped_gemm_wgrad;
+// 稠密的 latent attention（Rust 侧先定契约，还没有 Python runner 和 profile.db 的行）。
+pub mod contiguous_varlen_attention;
+pub mod mla_cache_gather_dequant;
+pub mod attention_state_merge;
 pub mod all_reduce_fusion;
 pub mod all_reduce_residual_rms_norm;
 pub mod batched_gemm;
@@ -171,6 +188,21 @@ pub mod vllm_fused_moe;
 pub mod vllm_mla_rope;
 
 pub use all_reduce::{AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput, AllReduceSpec};
+pub use all_gather::{AllGatherKernel, AllGatherKernelConfig, AllGatherKernelInput, AllGatherSpec};
+pub use reduce_scatter::{ReduceScatterKernel, ReduceScatterKernelConfig, ReduceScatterKernelInput, ReduceScatterSpec};
+pub use gemm_dgrad::{GemmDgradKernel, GemmDgradKernelConfig, GemmDgradKernelInput, GemmDgradSpec};
+pub use gemm_wgrad::{GemmWgradKernel, GemmWgradKernelConfig, GemmWgradKernelInput, GemmWgradSpec};
+pub use rms_norm_backward::{RmsNormBackwardKernel, RmsNormBackwardKernelConfig, RmsNormBackwardKernelInput, RmsNormBackwardSpec};
+pub use contiguous_varlen_attention::{ContiguousVarlenAttentionKernel, ContiguousVarlenAttentionKernelConfig, ContiguousVarlenAttentionKernelInput, ContiguousVarlenAttentionSpec};
+pub use mla_cache_gather_dequant::{MlaCacheGatherDequantKernel, MlaCacheGatherDequantKernelConfig, MlaCacheGatherDequantKernelInput, MlaCacheGatherDequantSpec};
+pub use attention_state_merge::{AttentionStateMergeKernel, AttentionStateMergeKernelConfig, AttentionStateMergeKernelInput, AttentionStateMergeSpec};
+pub use flash_attention_train_forward::{FlashAttentionTrainForwardKernel, FlashAttentionTrainForwardKernelConfig, FlashAttentionTrainForwardKernelInput, FlashAttentionTrainForwardSpec};
+pub use flash_attention_train_backward::{FlashAttentionTrainBackwardKernel, FlashAttentionTrainBackwardKernelConfig, FlashAttentionTrainBackwardKernelInput, FlashAttentionTrainBackwardSpec};
+pub use multi_tensor_adam::{MultiTensorAdamKernel, MultiTensorAdamKernelConfig, MultiTensorAdamKernelInput, MultiTensorAdamSpec};
+pub use multi_tensor_l2norm::{MultiTensorL2normKernel, MultiTensorL2normKernelConfig, MultiTensorL2normKernelInput, MultiTensorL2normSpec};
+pub use kda_chunk_train_backward::{KdaChunkTrainBackwardKernel, KdaChunkTrainBackwardKernelConfig, KdaChunkTrainBackwardKernelInput, KdaChunkTrainBackwardSpec};
+pub use dsa_sparse_mla_train_backward::{DsaSparseMlaTrainBackwardKernel, DsaSparseMlaTrainBackwardKernelConfig, DsaSparseMlaTrainBackwardKernelInput, DsaSparseMlaTrainBackwardSpec};
+pub use grouped_gemm_wgrad::{GroupedGemmWgradKernel, GroupedGemmWgradKernelConfig, GroupedGemmWgradKernelInput, GroupedGemmWgradSpec};
 pub use all_reduce_fusion::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput,
     AllReduceFusionSpec,

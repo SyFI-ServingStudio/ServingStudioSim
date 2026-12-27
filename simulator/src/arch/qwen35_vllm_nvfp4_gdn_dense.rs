@@ -540,7 +540,7 @@ pub fn build(
 /// hybrid block. For Qwen3.8-27B: 2,048 B per token per GQA layer and a
 /// 3,207,168 B mamba page give the logged 1568-token block and its 0.13%
 /// padding.
-fn kv_cache_layout(model: &Qwen35ModelCfg) -> KvCacheLayout {
+pub(crate) fn kv_cache_layout(model: &Qwen35ModelCfg) -> KvCacheLayout {
     let attn_page_per_token = 2
         * u64::from(model.gqa_kv_heads)
         * u64::from(model.gqa_head_dim)

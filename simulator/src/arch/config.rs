@@ -52,6 +52,13 @@ pub struct ModelSpec {
     /// Use FP8 precision (DeepGEMM / fp8 prefill, halved transfers).
     #[param(cache_key)]
     pub fp8: bool,
+    /// Price the arch with its Unison DSL program (`unison::deployment` maps
+    /// the arch tag to it) instead of the hand-written one. Both answer the
+    /// same worker contract. A tag, or an option of a tag, with no Unison
+    /// program is a build error, never a fallback.
+    #[serde(default)]
+    #[param(default = false, cache_key)]
+    pub unison: bool,
 }
 
 impl ModelSpec {
@@ -1945,10 +1952,9 @@ pub enum IterArchSel {
         #[serde(default = "default_true")]
         #[param(default = true, cache_key)]
         router_gate_once: bool,
-        /// Price a bf16 copy of the routed input ahead of the dispatch quant
-        /// (`moe.input_glue`, from the 2026-09 FP8 TP4/EP4 capture). The
-        /// fork's NVFP4 naive DP/EP path quantizes the hidden directly, so
-        /// `false` drops the leaf.
+        /// Price the FP8 scale transpose ahead of each EP rank's fused MoE
+        /// (`moe.routed_scale_transpose`; vLLM 3f667d7eb, the 2026-09
+        /// capture). Later versions and the NVFP4 path do not launch it.
         #[serde(default)]
         #[param(default = false, cache_key)]
         moe_input_copy: bool,
@@ -3051,6 +3057,34 @@ impl IterArchSel {
         }))
     }
 
+    /// The verify width less one of an arch that runs on the `speculative`
+    /// worker (it builds a
+    /// [`SpeculativeUnifiedModel`](super::contract::SpeculativeUnifiedModel));
+    /// `None` for any other arch.
+    pub fn draft_tokens(&self) -> Option<u32> {
+        match self {
+            Self::Glm52VllmNvfp4DsaMoeSpeculative { draft_tokens, .. }
+            | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
+            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
+            | Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { draft_tokens, .. }
+            | Self::Glm53VllmNvfp4DsaMoeDflash2 { draft_tokens, .. }
+            | Self::Glm53VllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
+            | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
+            | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
+            | Self::DeepseekV41VllmDspark { draft_tokens, .. }
+            | Self::DeepseekV41VllmDpAttnEpMoeDspark { draft_tokens, .. }
+            | Self::MinimaxM4OfficialDcp8 { draft_tokens, .. }
+            | Self::MinimaxM4OfficialTp7Batch { draft_tokens, .. } => Some(*draft_tokens),
+            // At draft_tokens 0 the M4 archs run the target alone on the chunked worker.
+            Self::MinimaxM4TpAttnEpMoeDspark { draft_tokens, .. }
+            | Self::MinimaxM4DpAttnEpMoeDspark { draft_tokens, .. }
+            | Self::MinimaxM4OwnerAttnEpMoeDspark { draft_tokens, .. } => {
+                (*draft_tokens > 0).then_some(*draft_tokens)
+            }
+            _ => None,
+        }
+    }
+
     /// The model identity/dims this arch operates on (every variant carries it).
     pub fn model(&self) -> &ModelSpec {
         match self {
@@ -3254,7 +3288,13 @@ mod iter_tests {
             .collect::<Vec<_>>();
         assert_eq!(
             names,
-            ["model_config", "num_layers", "sim_num_layers", "fp8"]
+            [
+                "model_config",
+                "num_layers",
+                "sim_num_layers",
+                "fp8",
+                "unison"
+            ]
         );
     }
 

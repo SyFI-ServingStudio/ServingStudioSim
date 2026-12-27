@@ -36,7 +36,7 @@ use crate::arch::deepseek_v41_deepinfer_dflash::{
     DeepInferSampling, DflashShape,
 };
 /// DeepInfer's TileLang `fused_sample`.
-const DEEPINFER_SAMPLE_BACKENDS: &[&str] = &["tilelang"];
+pub(crate) const DEEPINFER_SAMPLE_BACKENDS: &[&str] = &["tilelang"];
 use crate::arch::deepseek_v41_dspark_plumbing::{
     PlumbingShape, StepPlumbing, StepPlumbingConfig,
 };
@@ -331,18 +331,18 @@ struct VllmEdges {
 
 /// One rank's draft call.
 #[derive(Clone, Debug)]
-struct RankDraft {
+pub(crate) struct RankDraft {
     /// Verified rows sampled on this rank (0 on an idle rank).
-    logits_rows: u32,
+    pub(crate) logits_rows: u32,
     /// Decode requests resampled on this rank.
-    decode_requests: u32,
+    pub(crate) decode_requests: u32,
     /// Target rows this rank scheduled (the context-KV rows).
-    context_tokens: u32,
+    pub(crate) context_tokens: u32,
     /// Requests the draft graph runs (padded).
-    requests: u32,
-    layer: LayerInput,
-    plumbing: PlumbingShape,
-    dflash: DflashShape,
+    pub(crate) requests: u32,
+    pub(crate) layer: LayerInput,
+    pub(crate) plumbing: PlumbingShape,
+    pub(crate) dflash: DflashShape,
 }
 
 /// DeepSeek-V4.1-Flash + DSpark, DP4 attention + EP4 experts.
@@ -624,7 +624,7 @@ impl DeepseekV41VllmDpDsparkModel {
 
 /// Split one DP speculative step (one group per rank) into the target's DP
 /// step, each rank's sample/draft shapes, and the draft layers' DP batch.
-fn normalize_dp_dspark_input(
+pub(crate) fn normalize_dp_dspark_input(
     graphs: &DeepseekV41CudaGraphs,
     deepinfer_graphs: Option<&(Vec<u32>, Vec<u32>)>,
     input: &SpeculativeArchInput,
@@ -908,6 +908,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
+            unison: false,
         };
         DeepseekV41ModelCfg::from_json(Path::new(CONFIG), &spec).unwrap()
     }

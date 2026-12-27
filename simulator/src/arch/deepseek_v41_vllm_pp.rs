@@ -159,7 +159,7 @@ pub enum CutHandoff {
 /// The KV source whose compressed cache `layer` reads: the latest source at
 /// or below it, for a compressed layer (fork `attention.py`
 /// `kv_source_layer_id`).
-fn kv_source_of(model: &DeepseekV41ModelCfg, layer: u32) -> Option<u32> {
+pub(crate) fn kv_source_of(model: &DeepseekV41ModelCfg, layer: u32) -> Option<u32> {
     if model.compress_ratios[layer as usize] == 0 {
         return None;
     }
@@ -172,7 +172,7 @@ fn kv_source_of(model: &DeepseekV41ModelCfg, layer: u32) -> Option<u32> {
 }
 
 /// An index source that scores against another layer's index K cache.
-fn is_index_non_owner(model: &DeepseekV41ModelCfg, layer: u32) -> bool {
+pub(crate) fn is_index_non_owner(model: &DeepseekV41ModelCfg, layer: u32) -> bool {
     model.index_source_layer_ids.contains(&layer) && !model.kv_source_layer_ids.contains(&layer)
 }
 
@@ -280,7 +280,7 @@ pub fn stage_layer_lists(
 }
 
 /// The stage of every layer.
-fn layer_places(num_layers: u32, lists: &[Vec<(u32, u32)>]) -> Vec<u16> {
+pub(crate) fn layer_places(num_layers: u32, lists: &[Vec<(u32, u32)>]) -> Vec<u16> {
     let mut place = vec![0_u16; num_layers as usize];
     for (stage, list) in lists.iter().enumerate() {
         for &(start, end) in list {

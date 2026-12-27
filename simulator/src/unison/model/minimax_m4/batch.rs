@@ -1,0 +1,317 @@
+//! 引擎规则：每次迭代由调度器的输入算出各份批次（补齐、短 append、按 rank 切行、draft 的行数）。模型代码只引用这里的名字。
+//!
+//! 批次的树：
+//! ```text
+//! 整个迭代
+//! ├─ rank_batches[g]      第 g 个投影组（head-parallel 时就是一个 DP 组）；组里各 rank 行不同的部署再带 rank_batches[r]
+//! ├─ EXPERT_RANKS         MoE 看的划分：rank_batches 是全部 EP rank，自己的 PaddedTokens 是行最多的 rank
+//! └─ PREFIX_BROADCAST     context-parallel prefill：要广播的前缀
+//! ```
+
+use crate::arch::contract::{split_short_appends, SpeculativeArchInput, UnifiedArchInput};
+use crate::arch::minimax_m4_ep_moe_dspark::{AttentionPlacement, MinimaxM4Parallel};
+use crate::unison::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use crate::unison::model::dspark_draft::with_draft_rows;
+
+// ───── 批次名 ─────
+pub const EXPERT_RANKS: &str = "expert_ranks";
+pub const PREFIX_BROADCAST: &str = "prefix_broadcast";
+/// 组批次里：按 rank 切 indexer 行时，活最重的那个 rank 的请求。
+pub const INDEXER_SLICE: &str = "indexer_slice";
+/// 组批次里：decode context parallel 时，一个 rank 自己那片 cache 看到的上下文 / attention 实际读的块。
+pub const LOCAL_CONTEXTS: &str = "local_contexts";
+pub const ATTENDED_CONTEXTS: &str = "attended_contexts";
+
+// ───── 组批次的行数（PaddedTokens 是组里全部行，Tokens 是补齐前的） ─────
+/// 残差流在组里最忙的 rank 上的行数。
+pub const SHARD_ROWS: RowCountSource = RowCountSource::Named("shard_rows");
+/// 每个 rank 都补齐到 SHARD_ROWS 时的总行数：通信并进 GEMM 的 kernel 按它计价。
+pub const EVEN_GROUP_ROWS: RowCountSource = RowCountSource::Named("even_group_rows");
+/// 要算 logits 的行：decode 的全部验证行，加每个 prefill 请求一行。
+pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
+/// 采样按 batch 切到组内各 rank：最忙的 rank 采的行、汇报的请求。
+pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
+pub const SAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("sampled_requests");
+/// 按 rank 切 indexer 行时，最忙的 rank 的行。
+pub const INDEXER_SLICE_ROWS: RowCountSource = RowCountSource::Named("indexer_slice_rows");
+/// decode context parallel：每个 rank 自己写 cache 的行，合并候选时一行的长度。
+pub const OWN_CACHE_ROWS: RowCountSource = RowCountSource::Named("own_cache_rows");
+pub const MERGED_CANDIDATES: RowCountSource = RowCountSource::Named("merged_candidates");
+/// EP rank 批次里：这个 rank 这次填满的 index key。
+pub const INDEX_KEYS: RowCountSource = RowCountSource::Named("index_keys");
+
+/// 当前批次有行（没有请求的组整段写零）。
+pub fn has_rows(rows: RowCountSource) -> BatchPredicate {
+    BatchPredicate::row_count_at_most(rows, 0).negated()
+}
+
+/// 部署里和批次有关的几个数。
+#[derive(Clone, Debug)]
+pub struct BatchRules {
+    pub parallel: MinimaxM4Parallel,
+    pub block_tokens: u32,
+    pub selected_blocks: u32,
+    pub index_pool_tokens: u32,
+    pub draft_window: u32,
+}
+
+/// 一个投影组或一个 rank 的行：批次本身和 draft 要的平均上下文。
+struct Step {
+    batch: IterationBatch,
+    logits_rows: u32,
+    mean_context: u32,
+}
+
+impl BatchRules {
+    fn tensor_parallel_size(&self) -> u32 {
+        u32::from(self.parallel.tp_size)
+    }
+
+    fn rows_per_request(&self) -> u32 {
+        self.parallel.draft_tokens + 1
+    }
+
+    /// 投机解码（或 draft_tokens = 0）的一次迭代。拒绝的输入与原 arch 的 `normalize` 相同。
+    pub fn speculative(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
+        let parallel = &self.parallel;
+        if input.draft_tokens != parallel.draft_tokens {
+            return Err(format!("built for {} draft tokens, got {}", parallel.draft_tokens, input.draft_tokens));
+        }
+        if parallel.attention == AttentionPlacement::ContextParallel {
+            return Err("context-parallel prefill takes the iter-wise input".into());
+        }
+        let expected = usize::from(parallel.attn_dp_groups());
+        if input.groups.len() != expected {
+            return Err(format!("expected {expected} attention DP group(s), got {}", input.groups.len()));
+        }
+        let steps = input.groups.iter().map(|group| self.attention_step(IterationBatch::from_speculative_group(group))).collect::<Result<Vec<_>, _>>()?;
+        if steps.iter().all(|step| step.batch.token_count == 0) {
+            return Err("an iteration must carry at least one token".into());
+        }
+        let tensor_parallel_size = self.tensor_parallel_size();
+        if parallel.attention == AttentionPlacement::RequestOwned {
+            let expert_ranks = steps.iter().map(|step| expert_rank(step.batch.padded_token_count)).collect();
+            let groups = into_chunks(steps, tensor_parallel_size as usize).into_iter().map(|owners| self.finish_group(merge_ranks(owners))).collect();
+            return Ok(iteration(groups, expert_ranks));
+        }
+        let expert_ranks = steps.iter()
+            .flat_map(|step| std::iter::repeat_n(step.batch.padded_token_count.div_ceil(tensor_parallel_size), tensor_parallel_size as usize))
+            .map(expert_rank)
+            .collect();
+        Ok(iteration(steps.into_iter().map(|step| self.finish_group(step)).collect(), expert_ranks))
+    }
+
+    /// 一个 attention DP 组自己的步：检查、短 append 变 decode、补齐到捕获尺寸。
+    fn attention_step(&self, batch: IterationBatch) -> Result<Step, String> {
+        let max_model_len = self.parallel.max_model_len;
+        let mut context_sum = 0_u64;
+        for &(prefix, append) in &batch.prefill_chunk_pairs {
+            if append == 0 {
+                return Err("a prefill chunk appends no tokens".into());
+            }
+            let context = prefix.checked_add(append).filter(|&context| context <= max_model_len)
+                .ok_or_else(|| format!("prefill context {prefix} + {append} exceeds max_model_len"))?;
+            context_sum += u64::from(context);
+        }
+        for request in &batch.decode_requests {
+            if !(1..=max_model_len).contains(&request.kv_len) {
+                return Err(format!("decode context {} out of range", request.kv_len));
+            }
+            context_sum += u64::from(request.kv_len);
+        }
+        let rows = batch.prefill_token_count() + batch.decode_row_count();
+        if rows != batch.token_count {
+            return Err(format!("batch_tokens {} != prefill+decode rows {rows}", batch.token_count));
+        }
+        let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
+        let mean_context = if batch.request_count == 0 { 0 } else { (context_sum / u64::from(batch.request_count)) as u32 };
+        // 短 append 按 decode 跑：和 decode 请求一样占 k + 1 行的位置，所以上下文不短于它。
+        let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
+        let decode_context_parallel = matches!(self.parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
+        if decode_context_parallel && !prefills.is_empty() {
+            return Err("decode context parallelism runs decode rows only, got a prefill chunk".into());
+        }
+        let mut batch = batch;
+        batch.prefill_chunk_pairs = prefills;
+        batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(self.rows_per_request()))));
+        // 没有行的组不补齐：它什么都不跑。
+        if rows > 0 {
+            // 捕获尺寸按给出的顺序找第一个放得下的（同 `graph_padded`）。
+            batch.padded_token_count = self.parallel.cudagraph_capture_sizes.iter().copied().find(|&size| size >= rows).unwrap_or(rows);
+        }
+        Ok(Step { batch, logits_rows, mean_context })
+    }
+
+    /// 给一个投影组补上模型引用的行数和子批次。
+    fn finish_group(&self, step: Step) -> IterationBatch {
+        let tensor_parallel_size = self.tensor_parallel_size();
+        let Step { batch, logits_rows, mean_context } = step;
+        let shard_rows = match batch.rank_batches.iter().map(|rank_batch| rank_batch.padded_token_count).max() {
+            Some(busiest) => busiest,
+            None => batch.padded_token_count.div_ceil(tensor_parallel_size),
+        };
+        let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(tensor_parallel_size).max(1) };
+        let batch = with_draft_rows(batch, mean_context, self.parallel.draft_tokens, self.draft_window)
+            .with_row_count(name(SHARD_ROWS), shard_rows)
+            .with_row_count(name(EVEN_GROUP_ROWS), shard_rows * tensor_parallel_size)
+            .with_row_count(name(LOGITS_ROWS), logits_rows)
+            .with_row_count(name(SAMPLED_ROWS), logits_rows.div_ceil(tensor_parallel_size))
+            .with_row_count(name(SAMPLED_REQUESTS), sampled_requests);
+        match self.parallel.attention {
+            AttentionPlacement::HeadParallel => self.with_indexer_slice(batch),
+            AttentionPlacement::DecodeContextParallel { .. } => self.with_context_shards(batch),
+            AttentionPlacement::RequestOwned | AttentionPlacement::ContextParallel => batch,
+        }
+    }
+
+    /// 组里各 rank 都存着全部 key，indexer 的行切给各 rank：每个 prefill chunk 切成连续几段（最后一个 rank 拿满段，
+    /// 它的上下文最长），decode 请求按上下文从长到短轮流发，从最后一个 rank 开始。所以最后一个 rank 的活最重。
+    fn with_indexer_slice(&self, batch: IterationBatch) -> IterationBatch {
+        let ranks = self.tensor_parallel_size();
+        let last = ranks as usize - 1;
+        let mut rank_rows = vec![0_u32; ranks as usize];
+        let mut slice = IterationBatch::default();
+        for &(prefix, append) in &batch.prefill_chunk_pairs {
+            let rows = append.div_ceil(ranks);
+            let mut left = append;
+            for rank in rank_rows.iter_mut().rev() {
+                let taken = rows.min(left);
+                *rank += taken;
+                left -= taken;
+            }
+            slice.prefill_chunk_pairs.push((prefix + append - rows, rows));
+        }
+        let mut longest_first = batch.decode_requests.clone();
+        longest_first.sort_unstable_by_key(|request| std::cmp::Reverse(request.kv_len));
+        for (index, request) in longest_first.into_iter().enumerate() {
+            let rank = last - index % ranks as usize;
+            rank_rows[rank] += self.rows_per_request();
+            if rank == last {
+                slice.decode_requests.push(request);
+            }
+        }
+        batch.with_named_batch(INDEXER_SLICE, slice)
+            .with_row_count(name(INDEXER_SLICE_ROWS), rank_rows.into_iter().max().unwrap_or(0))
+    }
+
+    /// 每个请求的 KV 和 index key 按选择块切给组里各 rank。
+    fn with_context_shards(&self, batch: IterationBatch) -> IterationBatch {
+        let ranks = self.tensor_parallel_size();
+        let with_contexts = |context: &dyn Fn(u32) -> u32| IterationBatch {
+            decode_requests: batch.decode_requests.iter().map(|request| DecodeRequest { kv_len: context(request.kv_len), ..*request }).collect(),
+            ..IterationBatch::default()
+        };
+        let local = with_contexts(&|kv_len| kv_len.div_ceil(ranks));
+        let attended = with_contexts(&|kv_len| self.block_tokens * kv_len.div_ceil(self.block_tokens).min(self.selected_blocks).div_ceil(ranks));
+        let merged_candidates = batch.decode_requests.iter()
+            .map(|request| ranks * request.kv_len.div_ceil(self.block_tokens).div_ceil(ranks).min(self.selected_blocks))
+            .max().unwrap_or(0).max(1);
+        let own_cache_rows = batch.padded_token_count.div_ceil(ranks);
+        batch.with_named_batch(LOCAL_CONTEXTS, local)
+            .with_named_batch(ATTENDED_CONTEXTS, attended)
+            .with_row_count(name(MERGED_CANDIDATES), merged_candidates)
+            .with_row_count(name(OWN_CACHE_ROWS), own_cache_rows)
+    }
+
+    /// context-parallel prefill 的一次迭代：一个 attention 组的 prefill 批次按行切给全部 rank，只有 chunk 结束的 rank 采样。
+    /// 拒绝的输入与原 arch 的 `context_parallel_step` 相同。
+    pub fn context_parallel(&self, input: &UnifiedArchInput) -> Result<IterationBatch, String> {
+        let parallel = &self.parallel;
+        let [group] = input.groups.as_slice() else {
+            return Err("context-parallel prefill is one attention group".into());
+        };
+        if !group.decode_kv_lens.is_empty() || group.decode_tokens != 0 {
+            return Err("context-parallel prefill runs prefill rows only".into());
+        }
+        let mut total = 0_u32;
+        for &(prefix, append) in &group.prefill_chunk_pairs {
+            if append == 0 || prefix.checked_add(append).is_none_or(|end| end > parallel.max_model_len) {
+                return Err(format!("invalid prefill chunk ({prefix}, {append})"));
+            }
+            total = total.saturating_add(append);
+        }
+        if total == 0 || total != group.batch_tokens || total != group.prefill_tokens || total > parallel.max_batch_tokens {
+            return Err(format!("{total} prefill rows do not make the declared batch of {} (budget {})", group.batch_tokens, parallel.max_batch_tokens));
+        }
+        let mut resident: Vec<u32> = group.prefill_chunk_pairs.iter().map(|&(prefix, _)| prefix).collect();
+        for &prefix in &input.redistributed_prefix_tokens {
+            let request = resident.iter().position(|&resident| resident == prefix && prefix > 0)
+                .ok_or_else(|| format!("prefix broadcast of {prefix} tokens matches no request's prefix"))?;
+            resident.swap_remove(request);
+        }
+        let ranks = self.split_chunks(&group.prefill_chunk_pairs, usize::from(parallel.ep_size()));
+        let expert_ranks = ranks.iter()
+            .map(|rank| {
+                let keys = rank.batch.prefill_chunk_pairs.iter()
+                    .map(|&(prefix, append)| (prefix + append) / self.index_pool_tokens - prefix / self.index_pool_tokens).sum();
+                expert_rank(rank.batch.padded_token_count).with_row_count(name(INDEX_KEYS), keys)
+            })
+            .collect();
+        let groups = into_chunks(ranks, usize::from(parallel.tp_size)).into_iter().map(|ranks| self.finish_group(merge_ranks(ranks))).collect();
+        let broadcast = IterationBatch {
+            prefill_chunk_pairs: input.redistributed_prefix_tokens.iter().map(|&prefix| (prefix, 0)).collect(),
+            ..IterationBatch::default()
+        };
+        Ok(iteration(groups, expert_ranks).with_named_batch(PREFIX_BROADCAST, broadcast))
+    }
+
+    /// 每个 chunk 切成 rank_count 段连续的行，边界向下对齐到 index key 的汇聚窗口（一个窗口不跨 rank）；第 i 个请求从第 i 个
+    /// rank 开始放，把不均匀的段摊开。请求记在它结束的 rank 上。
+    fn split_chunks(&self, chunks: &[(u32, u32)], rank_count: usize) -> Vec<Step> {
+        let mut ranks = vec![IterationBatch::default(); rank_count];
+        for (request, &(prefix, append)) in chunks.iter().enumerate() {
+            let end = prefix + append;
+            let mut start = prefix;
+            for segment in 1..=rank_count {
+                let even = (u64::from(append) * segment as u64 / rank_count as u64) as u32;
+                let stop = if segment == rank_count { end } else { ((prefix + even) / self.index_pool_tokens * self.index_pool_tokens).max(start) };
+                if stop > start {
+                    let rank = &mut ranks[(request + segment - 1) % rank_count];
+                    rank.prefill_chunk_pairs.push((start, stop - start));
+                    rank.token_count += stop - start;
+                    rank.padded_token_count += stop - start;
+                    rank.request_count += u32::from(stop == end);
+                    start = stop;
+                }
+            }
+        }
+        ranks.into_iter().map(|batch| Step { logits_rows: batch.request_count, batch, mean_context: 0 }).collect()
+    }
+}
+
+/// 组里各 rank 自己的步并成一个投影组：请求列表留在各 rank 的批次里，组级的 kernel 看它们的并集。
+fn merge_ranks(ranks: Vec<Step>) -> Step {
+    let requests: u32 = ranks.iter().map(|rank| rank.batch.request_count).sum();
+    let weighted_context: u64 = ranks.iter().map(|rank| u64::from(rank.mean_context) * u64::from(rank.batch.request_count)).sum();
+    Step {
+        logits_rows: ranks.iter().map(|rank| rank.logits_rows).sum(),
+        mean_context: if requests == 0 { 0 } else { (weighted_context / u64::from(requests)) as u32 },
+        batch: IterationBatch::from_rank_batches(ranks.into_iter().map(|rank| rank.batch).collect()),
+    }
+}
+
+fn into_chunks(steps: Vec<Step>, size: usize) -> Vec<Vec<Step>> {
+    let mut steps = steps.into_iter();
+    let mut chunks = Vec::new();
+    while steps.len() > 0 {
+        chunks.push(steps.by_ref().take(size).collect());
+    }
+    chunks
+}
+
+fn expert_rank(rows: u32) -> IterationBatch {
+    IterationBatch { token_count: rows, padded_token_count: rows, ..IterationBatch::default() }
+}
+
+fn iteration(groups: Vec<IterationBatch>, expert_ranks: Vec<IterationBatch>) -> IterationBatch {
+    let busiest = expert_ranks.iter().map(|rank| rank.padded_token_count).max().unwrap_or(0);
+    let expert_ranks = IterationBatch { rank_batches: expert_ranks, ..expert_rank(busiest) };
+    IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANKS, expert_ranks)
+}
+
+fn name(source: RowCountSource) -> &'static str {
+    match source {
+        RowCountSource::Named(name) => name,
+        other => panic!("{other:?} 不是部署给的行数"),
+    }
+}

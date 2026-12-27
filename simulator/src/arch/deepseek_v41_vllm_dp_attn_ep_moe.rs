@@ -93,7 +93,7 @@ const ARCH_KIND: &str = "deepseek_v41_vllm_dp_attn_ep_moe";
 /// DP ranks of the captured deployment (also its EP group); the default of
 /// [`DeepseekV41VllmDpParallel::dp_size`] and the DSpark wrapper's size.
 pub(crate) const DP_SIZE: u32 = 4;
-const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
+pub(crate) const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
 /// Rows of the whole Engram table at TP1 (DP4 server log `engram.py:1134`,
 /// layer 1: "384006168 rows x 256"): the lookup kind's table identity.
 pub(crate) const ENGRAM_TABLE_ROWS_TP1: u64 = 384_006_168;
@@ -319,41 +319,41 @@ fn lcm_u64(a: u64, b: u64) -> u64 {
 pub(crate) const DEEPINFER_GEMM_BACKENDS: &[&str] = &["deepgemm_mxfp8"];
 /// The grouped o_a projection: DeepGEMM `fp8_einsum` with an FP8 output pair
 /// (DeepInfer's V4 attention `wv`).
-const DEEPINFER_WO_A_BACKENDS: &[&str] = &["deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out"];
-const DEEPINFER_MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_sm100"];
+pub(crate) const DEEPINFER_WO_A_BACKENDS: &[&str] = &["deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out"];
+pub(crate) const DEEPINFER_MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_sm100"];
 /// DeepGEMM `bf16_mega_gate` (DeepInfer `v4_modules/mlp.py` `use_mega_gate`).
-const DEEPINFER_MEGA_GATE_BACKENDS: &[&str] = &["deepgemm_sm100"];
+pub(crate) const DEEPINFER_MEGA_GATE_BACKENDS: &[&str] = &["deepgemm_sm100"];
 /// TileKernels `engram_gate_fwd` (DeepInfer `v4_modules/engram.py`).
-const DEEPINFER_ENGRAM_GATE_BACKENDS: &[&str] = &["tile_kernels"];
+pub(crate) const DEEPINFER_ENGRAM_GATE_BACKENDS: &[&str] = &["tile_kernels"];
 /// DeepGEMM `mega_mhc` with the FP8 cast (DeepInfer `hc.py` `_mega_mhc`).
-const DEEPINFER_MEGA_MHC_BACKENDS: &[&str] = &["deepgemm_sm100"];
+pub(crate) const DEEPINFER_MEGA_MHC_BACKENDS: &[&str] = &["deepgemm_sm100"];
 /// TileKernels' unfused `mhc_post_fwd` and shifted pre (DeepInfer `hc.py`).
 pub(crate) const DEEPINFER_MHC_UNFUSED_BACKENDS: &[&str] = &["tile_kernels"];
 /// FlashMLA `fused_norm_rope_attn_rope_cast.prefill`.
-const DEEPINFER_PREFILL_ATTN_BACKENDS: &[&str] = &["flashmla_deepinfer"];
+pub(crate) const DEEPINFER_PREFILL_ATTN_BACKENDS: &[&str] = &["flashmla_deepinfer"];
 /// DeepGEMM `fp8_fp4_(sparse_)mqa_logits` and the sparse schedule.
-const DEEPINFER_INDEX_LOGITS_BACKENDS: &[&str] = &["deepgemm_sm100"];
+pub(crate) const DEEPINFER_INDEX_LOGITS_BACKENDS: &[&str] = &["deepgemm_sm100"];
 /// `deep_gemm.bf16_gemm_nt` into fp32 logits: DeepGEMM hands the plain-store
 /// case to cuBLASLt (`smxx_cublaslt.hpp`).
 pub(crate) const DEEPINFER_LM_HEAD_BACKENDS: &[&str] = &["deepgemm_cublaslt"];
 /// DeepInfer's FlashMLA decode (`compressed_sparse_mla_rope_cast` mode decode).
-const DEEPINFER_DECODE_ATTN_BACKENDS: &[&str] = &["flashmla_deepinfer"];
+pub(crate) const DEEPINFER_DECODE_ATTN_BACKENDS: &[&str] = &["flashmla_deepinfer"];
 /// DeepGEMM's FP4 paged decode logits (`fp8_fp4_paged_mqa_logits`).
-const DEEPINFER_INDEX_DECODE_LOGITS_BACKENDS: &[&str] = &["deepgemm_fp4"];
-const DEEPINFER_CANDIDATE_BLOCK_MAX_BACKENDS: &[&str] = &["tilelang"];
+pub(crate) const DEEPINFER_INDEX_DECODE_LOGITS_BACKENDS: &[&str] = &["deepgemm_fp4"];
+pub(crate) const DEEPINFER_CANDIDATE_BLOCK_MAX_BACKENDS: &[&str] = &["tilelang"];
 pub(crate) const DEEPINFER_TOPK_BACKENDS: &[&str] = &["deep_select"];
 /// DeepInfer's TileLang KV launches around the prefill attention (paged loads
 /// and stores, fused norm/RoPE/cast, compressor, index assembly, `_norm_kernel`).
 pub(crate) const DEEPINFER_KV_BACKENDS: &[&str] = &["tilelang"];
 /// The `kv_swa_cur.copy_` DtoD memcpy.
-const DEEPINFER_MEMCPY_BACKENDS: &[&str] = &["torch_memcpy_deepinfer"];
+pub(crate) const DEEPINFER_MEMCPY_BACKENDS: &[&str] = &["torch_memcpy_deepinfer"];
 /// DeepInfer's KV page (`ModelMetadata.resolved_tokens_per_block`).
 pub(crate) const DEEPINFER_BLOCK_SIZE: u32 = 128;
 /// DeepInfer's HF loader (`hugging_face/config.py` defaults, a679bb8) sets
 /// `use_qnorm: False` and no field of the checkpoint's config overrides it, so
 /// `attn.py` builds the prefill attention with `enable_q_norm=False`
 /// (job 22878's capture: every `fwd_kernel` instance is `Config{...,64,false}`).
-const DEEPINFER_Q_B_NORM: bool = false;
+pub(crate) const DEEPINFER_Q_B_NORM: bool = false;
 /// `DEEPINFER_MAX_BACKTRACKING_TOKENS`' default, `max(v, nextn + 1)` with
 /// `nextn` 5 (`environ.py`): each request's SWA ring holds this many tokens
 /// past the window.
@@ -1711,7 +1711,7 @@ fn normalize_input(
     normalize_ranks(graphs, input, DP_SIZE as usize, max_model_len, replay)
 }
 
-fn normalize_ranks(
+pub(crate) fn normalize_ranks(
     graphs: &DeepseekV41CudaGraphs,
     input: &UnifiedArchInput,
     dp: usize,
@@ -1791,6 +1791,7 @@ mod tests {
             num_layers: None,
             sim_num_layers: None,
             fp8: true,
+            unison: false,
         })
         .unwrap()
     }

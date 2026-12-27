@@ -1,0 +1,128 @@
+//! 整迭代推理模型接到 Sim 的公共外壳：一个编译好的 forward、一条把迭代输入变成批次的部署规则，和部署给的事实
+//! （KV 布局、权重布局、GPU 数）。模型文件只写 forward 和批次规则。
+
+use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::kv_layout::{gqa_kv_bytes_per_token, gqa_placement, KvCacheLayout, KvCachePart, KvPrecision};
+use crate::arch::weight_layout::WeightLayout;
+use crate::timing::bridge::DType;
+use crate::timing::{CostManifest, LeafMetrics, SlotInput};
+use crate::unison::batch::{IterationBatch, RowCountSource};
+use crate::unison::compile::CompiledProgram;
+
+/// 部署的批次规则：检查输入并构造这一迭代的批次（补齐、短 append、各 rank 的行数、条件）。
+pub type BatchRule = Box<dyn Fn(&UnifiedArchInput) -> Result<IterationBatch, String> + Send + Sync>;
+
+pub struct UnisonIterwiseModel {
+    pub name: String,
+    pub forward: CompiledProgram,
+    pub batch_rule: BatchRule,
+    pub kv_cache_layout: KvCacheLayout,
+    pub weight_layout: Option<WeightLayout>,
+    pub gpus_per_replica: u16,
+    pub attention_dp_groups: u16,
+    /// cost_log 是否记每个 decode 请求的上下文长度（计价用到它的模型才记）。
+    pub logs_decode_kv_lens: bool,
+}
+
+impl UnisonIterwiseModel {
+    fn batch(&self, input: &UnifiedArchInput) -> IterationBatch {
+        (self.batch_rule)(input).unwrap_or_else(|reason| panic!("{}: {reason}", self.name))
+    }
+}
+
+impl IterwiseUnifiedModel for UnisonIterwiseModel {
+    fn check_input(&self, input: &UnifiedArchInput) -> Result<(), String> {
+        (self.batch_rule)(input).map(drop)
+    }
+    fn eval_iter(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
+        self.forward.eval(&self.batch(input), slots, scratch)
+    }
+    fn eval_iter_with_inputs(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>, inputs: &mut Vec<SlotInput>) -> LeafMetrics {
+        self.forward.eval_with_inputs(&self.batch(input), slots, scratch, inputs)
+    }
+    fn cost_log_manifest(&self) -> CostManifest {
+        self.forward.manifest()
+    }
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        self.kv_cache_layout.clone()
+    }
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        self.weight_layout.clone()
+    }
+    fn logs_decode_kv_lens(&self) -> bool {
+        self.logs_decode_kv_lens
+    }
+    fn gpus_per_replica(&self) -> u16 {
+        self.gpus_per_replica
+    }
+    fn num_attn_dp_groups(&self) -> u16 {
+        self.attention_dp_groups
+    }
+}
+
+/// 每个 DP 组一份批次；组数不对是接线错误。
+pub fn one_batch_per_group(input: &UnifiedArchInput, group_count: u16) -> Result<IterationBatch, String> {
+    if input.groups.len() != usize::from(group_count) {
+        return Err(format!("应有 {group_count} 个组，给了 {}", input.groups.len()));
+    }
+    Ok(IterationBatch::from_rank_batches(input.groups.iter().map(IterationBatch::from_group).collect()))
+}
+
+/// 只有一个 TP 组的部署：检查输入自洽、每个请求的上下文不超过 max_model_len，返回这一组的批次。
+pub fn single_group(input: &UnifiedArchInput, max_model_len: u32) -> Result<IterationBatch, String> {
+    let [group] = input.groups.as_slice() else { return Err(format!("应有 1 个组，给了 {}", input.groups.len())) };
+    let mut prefill_tokens = 0_u32;
+    for (request, &(prefix_tokens, appended_tokens)) in group.prefill_chunk_pairs.iter().enumerate() {
+        if appended_tokens == 0 {
+            return Err(format!("prefill 请求 {request} 没有追加 token"));
+        }
+        let context = prefix_tokens.checked_add(appended_tokens).ok_or_else(|| format!("prefill 请求 {request} 的上下文超出 u32"))?;
+        if context > max_model_len {
+            return Err(format!("prefill 请求 {request} 的上下文 {context} 超过 {max_model_len}"));
+        }
+        prefill_tokens = prefill_tokens.checked_add(appended_tokens).ok_or("prefill token 数超出 u32")?;
+    }
+    if let Some((request, context)) = group.decode_kv_lens.iter().enumerate().find(|(_, context)| !(1..=max_model_len).contains(*context)) {
+        return Err(format!("decode 请求 {request} 的上下文 {context} 应在 1..={max_model_len}"));
+    }
+    let given = (group.prefill_tokens, group.decode_tokens, group.batch_tokens);
+    let decode_tokens = group.decode_kv_lens.len() as u32;
+    let batch_tokens = prefill_tokens.checked_add(decode_tokens).ok_or("token 数超出 u32")?;
+    let expected = (prefill_tokens, decode_tokens, batch_tokens);
+    if given != expected {
+        return Err(format!("(prefill, decode, 合计) token 数 {given:?} 与请求列表的 {expected:?} 不符"));
+    }
+    if batch_tokens == 0 {
+        return Err("一次迭代至少一个 token".to_string());
+    }
+    Ok(IterationBatch::from_group(group))
+}
+
+/// 变长 attention 的发射行数：全部请求都只有一个 query token 时是补齐后的行数，否则 0。
+pub const UNIFORM_DECODE_ROWS: RowCountSource = RowCountSource::Named("uniform_decode_rows");
+
+/// 每个请求都只有一个 query token（只追加一个 token 的 prefill 也算）。
+pub fn is_uniform_decode(batch: &IterationBatch) -> bool {
+    batch.prefill_chunk_pairs.iter().all(|&(_, appended_tokens)| appended_tokens == 1)
+}
+
+/// 补齐之后调用：加上 [`UNIFORM_DECODE_ROWS`]。
+pub fn with_uniform_decode_rows(batch: IterationBatch) -> IterationBatch {
+    let rows = if is_uniform_decode(&batch) { batch.padded_token_count } else { 0 };
+    batch.with_row_count("uniform_decode_rows", rows)
+}
+
+/// 部署给的 CUDA graph 捕获尺寸，升序去重。
+pub fn sorted_capture_sizes(capture_sizes: &[u32]) -> Vec<u32> {
+    let mut sizes = capture_sizes.to_vec();
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
+}
+
+/// 每层都是 GQA、KV 只按 token 数增长的布局：每 token 字节是全部层、一个 attention TP 组合计。
+pub fn gqa_kv_cache_layout(num_layers: u32, kv_heads: u32, head_dim: u32, kv_dtype: DType, attention_tp: u16) -> KvCacheLayout {
+    let bytes_per_token = gqa_kv_bytes_per_token(u64::from(num_layers), u64::from(kv_heads), u64::from(head_dim), u64::from(head_dim), u64::from(kv_dtype.size_bytes()));
+    let part = KvCachePart::per_token("gqa", bytes_per_token, KvPrecision::of(kv_dtype)).placed(gqa_placement(u64::from(kv_heads), u64::from(attention_tp)));
+    KvCacheLayout::new().with_part(part)
+}

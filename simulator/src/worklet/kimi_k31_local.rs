@@ -59,6 +59,14 @@ use crate::timing::PerfApiBridge;
 
 use super::glm53_common::{atomic, push_or_zero};
 
+/// `weight_dtype` of the short convolution's profile rows. `None` reads the
+/// rows measured with a BF16 weight, which is known to be LOW:
+/// `kimi_k3/nvidia/kda.py` creates `conv1d` with `params_dtype=torch.float32`.
+/// The GB200 deployment has no FP32-weight rows (144 prefill and 13 decode
+/// specs, `vllm_triton`, 2304 channels). Set `Some(DType::Fp32)` once they are
+/// measured.
+const CONV_WEIGHT_DTYPE: Option<DType> = None;
+
 /// Pushes one slot that sums the leaf over `inputs` (a request-local fan-in in
 /// one launch slot). An empty list pushes zero, logged at `empty`.
 fn push_fanin<K>(op: &Op<K>, inputs: &[K::Input], empty: K::Input, ev: &mut Evaluator)
@@ -271,6 +279,7 @@ impl KimiKdaAttnLocal {
                     kernel_size: cfg.conv_kernel_size.into(),
                     dtype: bf16,
                     state_dtype: cfg.state_dtype,
+                    weight_dtype: CONV_WEIGHT_DTYPE,
                     tokens_per_request: (cfg.verify_width > 1).then(|| cfg.verify_width.into()),
                 },
                 GdnCausalConvDecodeKernel::build,
@@ -301,6 +310,7 @@ impl KimiKdaAttnLocal {
                     kernel_size: cfg.conv_kernel_size.into(),
                     dtype: bf16,
                     state_dtype: bf16,
+                    weight_dtype: CONV_WEIGHT_DTYPE,
                 },
                 GdnCausalConvPrefillKernel::build,
                 bridge,
@@ -617,6 +627,7 @@ impl KimiMlaAttnLocal {
                     output_dtype: DType::Fp32,
                     span_mode: "single_causal_tail".into(),
                     clean_logits: false,
+                    queries_per_key: None,
                 },
                 DsaMqaLogitsPrefillKernel::build,
                 bridge,
@@ -632,6 +643,7 @@ impl KimiMlaAttnLocal {
                     logits_dtype: DType::Fp32,
                     index_dtype: "int32".into(),
                     span_mode: "single_causal_tail".into(),
+                    queries_per_key: None,
                 },
                 DsaTopkPrefillKernel::build,
                 bridge,

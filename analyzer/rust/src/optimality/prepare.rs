@@ -434,7 +434,8 @@ mod tests {
     use crate::optimality::compute_dtype::ComputeDtypeFields;
     use crate::optimality::grid_peaks::{GridPeakCatalog, GridPeakRates};
     use crate::optimality::spec::GpuSpec;
-    use crate::trace::manifest::{FlatCostNode, LeafDesc, Manifest, ManifestDoc, ManifestSection};
+    use crate::trace::manifest::{FlatCostNode, Manifest, ManifestDoc, ManifestSection};
+    use cost_tree::LeafDesc;
 
     #[test]
     fn cross_node_communication_r5_is_its_measured_rate() {
@@ -459,6 +460,7 @@ mod tests {
                         FlatCostNode::Leaf(2),
                     ],
                     node_labels: vec![None; 4],
+                    contention_rule: cost_tree::ContentionRule::CURRENT,
                 },
             }],
         };

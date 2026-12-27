@@ -137,18 +137,18 @@ const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 /// One engine's scheduler budget (vLLM's default `max_num_batched_tokens`).
 /// It bounds the collective grids at `ep_size` times this many gathered
 /// tokens; a larger budget extrapolates past the grid.
-const MAX_RANK_BATCH_TOKENS: u32 = 8_192;
+pub(crate) const MAX_RANK_BATCH_TOKENS: u32 = 8_192;
 const COLLECTIVE_BACKENDS: &[&str] = &["vllm_pynccl"];
 const ROUTED_MOE_BACKENDS: &[&str] = &["flashinfer_trtllm_routed_sm100"];
 /// vLLM's DeepGEMM `nvfp4_mega_moe` (`expert_exchange: mega_moe`).
 const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_nvfp4_sm100"];
 /// The sharded indexer's exchange rows: 8 KB as bf16 values (the profiled
 /// fixed-pattern row width).
-const INDEXER_SHARD_ROW_VALUES: u32 = 4_096;
+pub(crate) const INDEXER_SHARD_ROW_VALUES: u32 = 4_096;
 /// Indexer query row out: 32 heads x 128 FP8 + 32 FP32 weights = 4,224 B.
-const INDEXER_SHARD_QUERY_BYTES: u32 = 4_224;
+pub(crate) const INDEXER_SHARD_QUERY_BYTES: u32 = 4_224;
 /// Bytes per returned candidate: int32 index + fp32 score.
-const INDEXER_SHARD_CANDIDATE_BYTES: u32 = 8;
+pub(crate) const INDEXER_SHARD_CANDIDATE_BYTES: u32 = 8;
 
 pub use crate::arch::expert_exchange::{ExpertExchange, EXPERT_EXCHANGES};
 
@@ -880,23 +880,23 @@ fn labeled_max(label: String, children: Vec<CostNode>) -> CostNode {
 
 /// One iteration's attention groups, one per DP rank, and what the expert
 /// exchange sees of them.
-struct DpBatch {
-    groups: Vec<NormalizedGroup>,
+pub(crate) struct DpBatch {
+    pub(crate) groups: Vec<NormalizedGroup>,
     /// Rows each rank's kernels outside attention run on: the shared CUDA
     /// graph size when the step replays graphs, else the rank's own batch
     /// (zero on an idle rank, whose dummy compute is not billed).
-    rows: Vec<u32>,
+    pub(crate) rows: Vec<u32>,
     /// Tokens each rank contributes to the gather and receives from the
     /// scatter: the shared graph size when padded, else its batch, or vLLM's
     /// one-token dummy batch when it has none.
-    collective_tokens: Vec<u32>,
+    pub(crate) collective_tokens: Vec<u32>,
     /// Every token the routed experts see on each rank; zero only when no
     /// rank has work.
-    gathered_tokens: u32,
+    pub(crate) gathered_tokens: u32,
     /// Each rank's HiSparse miss copy; empty without HiSparse.
-    hisparse: Vec<HisparseRankStep>,
+    pub(crate) hisparse: Vec<HisparseRankStep>,
     /// Each rank's sharded indexer query rows (empty without sharding).
-    shard_rows: Vec<u32>,
+    pub(crate) shard_rows: Vec<u32>,
 }
 
 /// vLLM's DP step agreement (`vllm/v1/worker/dp_utils.py`
@@ -911,7 +911,7 @@ fn dp_graph_rows(sorted_capture_sizes: &[u32], collective_tokens: &[u32]) -> Opt
     (busiest > 0 && busiest <= largest).then(|| graph_padded_tokens(sorted_capture_sizes, busiest))
 }
 
-fn normalize_input(
+pub(crate) fn normalize_input(
     input: &UnifiedArchInput,
     ep_size: u16,
     verify_width: u32,
@@ -975,7 +975,7 @@ fn normalize_input(
 /// indexer then scores its own unsharded chunks, every sharded query
 /// against its 1/8 of the keys, and merges its own sharded queries'
 /// candidates. Returns each rank's sharded query rows.
-fn shard_indexer(groups: &mut [NormalizedGroup], min_context: u32, per_rank: u32) -> Vec<u32> {
+pub(crate) fn shard_indexer(groups: &mut [NormalizedGroup], min_context: u32, per_rank: u32) -> Vec<u32> {
     let ranks = groups.len() as u32;
     let merge_keys = ranks * per_rank;
     let sharded = |(queries, cache): (u32, u32)| {

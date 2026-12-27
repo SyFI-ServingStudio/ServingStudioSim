@@ -229,6 +229,7 @@ impl VllmQwen35GdnLocalWorklet {
                     kernel_size: cfg.conv_kernel_size.into(),
                     dtype: cfg.activation_dtype,
                     state_dtype: cfg.conv_state_dtype,
+                    weight_dtype: None,
                     tokens_per_request: None,
                 },
                 recurrent: recurrent(&cfg.packed_decode_backends),
@@ -241,6 +242,7 @@ impl VllmQwen35GdnLocalWorklet {
                     kernel_size: cfg.conv_kernel_size.into(),
                     dtype: cfg.activation_dtype,
                     state_dtype: cfg.conv_state_dtype,
+                    weight_dtype: None,
                 },
                 post_conv: GdnPrefillPostConvKernelConfig {
                     backends: cfg.prefill_post_conv_backends.clone(),

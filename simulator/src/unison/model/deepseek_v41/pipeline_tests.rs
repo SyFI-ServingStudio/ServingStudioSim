@@ -1,0 +1,219 @@
+//! 流水线并行对照原 arch：每个 stage 的 slot 和总量、stage 之间传的字节、接受和拒绝的输入、KV 布局。比较方法见 [`comparison`](super::comparison)。
+
+use std::collections::BTreeSet;
+
+use super::comparison::{active_keys, compare, slot_keys, tree_from};
+use super::pipeline::Pipeline;
+use crate::unison::config_constants::ConfigConstants;
+use crate::unison::model::arch_comparison::comparison_bridge;
+use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, evaluate, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
+use crate::arch::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::deepseek_v41_engram_fetch::EngramFetch;
+use crate::arch::deepseek_v41_vllm_dp_attn_ep_moe::DeepInferEngine;
+use crate::arch::deepseek_v41_vllm as tp_arch;
+use crate::arch::deepseek_v41_vllm_pp::{self as pp_arch, CutHandoff, DeepseekV41VllmPpModel, DeepseekV41VllmPpParallel};
+use crate::timing::expert_demand::ExpertDemand;
+use crate::timing::PerfApiBridge;
+
+struct Case {
+    name: String,
+    parallel: DeepseekV41VllmPpParallel,
+    fetch: EngramFetch,
+}
+
+fn contiguous(partition: &[u32]) -> DeepseekV41VllmPpParallel {
+    DeepseekV41VllmPpParallel {
+        pp_size: partition.len() as u16,
+        layer_partition: partition.to_vec(),
+        gpu_name: GPU.into(),
+        max_model_len: 1_048_576,
+        decoder_swa_bounded_replay: true,
+        max_num_batched_tokens: 8192,
+        cudagraph_capture_sizes: tp_arch::vllm_default_cudagraph_capture_sizes(2048),
+        stage_layers: Vec::new(),
+        cut_handoff: CutHandoff::V1,
+        deepinfer: None,
+    }
+}
+
+/// GPU0 拿 0–9 和 20–back，GPU1 拿 10–19 和 back–39。
+fn folded(back: u32, cut_handoff: CutHandoff) -> DeepseekV41VllmPpParallel {
+    DeepseekV41VllmPpParallel { stage_layers: vec![vec![(0, 10), (20, back)], vec![(10, 20), (back, 40)]], cut_handoff, ..contiguous(&[20, 20]) }
+}
+
+/// profile.db 里一个 GPU 放全部专家的行是按 DSpark 那份 corpus 测的；DeepInfer 的 mega MoE 只测了一步 16384 的网格。
+fn engine() -> DeepInferEngine {
+    DeepInferEngine { num_redundant_experts: 0, max_num_seqs: 256, ..deepinfer_engine(Some(140), false, false) }
+}
+
+fn cases() -> Vec<Case> {
+    let case = |name: &str, parallel| Case { name: name.into(), parallel, fetch: EngramFetch::Uva };
+    let mut cases = vec![
+        case("pp4_8_6_6_20", contiguous(&[8, 6, 6, 20])),
+        case("pp6_1_1_6_6_6_20", contiguous(&[1, 1, 6, 6, 6, 20])),
+        case("pp8_1_2_4_3_4_3_7_16", contiguous(&[1, 2, 4, 3, 4, 3, 7, 16])),
+        case("pp4_no_replay", DeepseekV41VllmPpParallel { decoder_swa_bounded_replay: false, ..contiguous(&[5, 7, 6, 22]) }),
+        Case { name: "pp2_deepinfer".into(), parallel: DeepseekV41VllmPpParallel { deepinfer: Some(engine()), max_num_batched_tokens: 16_384, ..contiguous(&[20, 20]) }, fetch: EngramFetch::Off },
+        Case { name: "fold30_v3_deepinfer".into(), parallel: DeepseekV41VllmPpParallel { deepinfer: Some(engine()), max_num_batched_tokens: 16_384, ..folded(30, CutHandoff::V3) }, fetch: EngramFetch::Off },
+        Case { name: "fold30_v3_no_engram".into(), parallel: folded(30, CutHandoff::V3), fetch: EngramFetch::None },
+    ];
+    for (suffix, handoff) in [("v1", CutHandoff::V1), ("v2", CutHandoff::V2), ("v3", CutHandoff::V3)] {
+        cases.push(case(&format!("pp2_20_20_{suffix}"), DeepseekV41VllmPpParallel { cut_handoff: handoff, ..contiguous(&[20, 20]) }));
+        cases.push(case(&format!("fold30_{suffix}"), folded(30, handoff)));
+    }
+    // 不捕获图：每一步都 eager。
+    for (name, parallel) in [("pp4_8_6_6_20_eager", contiguous(&[8, 6, 6, 20])), ("fold30_v2_eager", folded(30, CutHandoff::V2))] {
+        cases.push(case(name, DeepseekV41VllmPpParallel { cudagraph_capture_sizes: Vec::new(), ..parallel }));
+    }
+    cases.push(Case { name: "pp2_deepinfer_eager".into(), parallel: DeepseekV41VllmPpParallel { deepinfer: Some(engine()), max_num_batched_tokens: 16_384, cudagraph_capture_sizes: Vec::new(), ..contiguous(&[20, 20]) }, fetch: EngramFetch::Off });
+    cases
+}
+
+/// 照 `arch::build` 的步骤。
+fn build_original(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> DeepseekV41VllmPpModel {
+    let mut configs = pp_arch::build_configs(&model_cfg(), &case.parallel, demand).unwrap();
+    if !case.fetch.fetches() {
+        configs.engram_prefetch = None;
+    }
+    if case.fetch == EngramFetch::None {
+        configs.stages.iter_mut().flat_map(|stage| stage.layer0.iter_mut().chain(&mut stage.bodies)).filter_map(|body| body.engram.as_mut()).for_each(|engram| engram.consumer = false);
+    }
+    pp_arch::build("v41".into(), pp_arch::resolve_configs(&configs), bridge).unwrap()
+}
+
+fn build_unison(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> Pipeline {
+    Pipeline::build("v41", &model_cfg(), &case.parallel, demand, &ConfigConstants::default(), case.fetch, bridge).unwrap()
+}
+
+fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
+    let is_folded = !case.parallel.stage_layers.is_empty();
+    // 折叠的切法里 prefill 只能带 back pass。
+    let mut batches: Vec<_> = groups().into_iter().filter(|(_, group)| !is_folded || group.prefill_chunk_pairs.is_empty())
+        .map(|(name, group)| (name.to_string(), input(vec![group], None))).collect();
+    // 超过一步的预算，也超过最大的捕获：eager 执行。
+    let eager = || group(&[(100, case.parallel.max_num_batched_tokens + 100)], &[5000, 6000]);
+    if is_folded {
+        batches.push(("deferred_eager".into(), input(vec![eager()], Some(vec![vec![(300, 128)]]))));
+    } else {
+        batches.push(("eager_above_budget".into(), input(vec![eager()], None)));
+    }
+    if case.parallel.decoder_swa_bounded_replay {
+        batches.extend(deferred_groups().into_iter().map(|(name, group, stash)| (name.to_string(), input(vec![group], Some(vec![stash])))));
+        // 滑窗里要带的更早记录：不到一个窗口、一个窗口以上、和短于窗口的请求。
+        batches.push(("deferred_window_records".into(), input(vec![group(&[(4096, 150), (77, 1000), (31, 40)], &[501, 502])], Some(vec![vec![(300, 128)]]))));
+    }
+    batches
+}
+
+#[test]
+fn pipeline_structure_and_hop_bytes_match_original_arch() {
+    let bridge = PerfApiBridge::structure_only();
+    let demand = uniform_demand();
+    for case in cases() {
+        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        assert_eq!((before.pp_size(), before.fork_accepts(), before.activation_bytes_per_token()), (after.pp_size(), after.fork_accepts(), after.activation_bytes_per_token()), "{}", case.name);
+        let json = |value: serde_json::Result<serde_json::Value>| value.unwrap();
+        assert_eq!(json(serde_json::to_value(before.kv_cache_layout())), json(serde_json::to_value(after.kv_cache_layout())));
+        assert_eq!(json(serde_json::to_value(before.pipeline_kv_cache_layout())), json(serde_json::to_value(after.pipeline_kv_cache_layout())));
+        assert_eq!(format!("{:?}", before.pipeline_kv_shares()), format!("{:?}", after.pipeline_kv_shares()));
+        let shape = |model: &dyn IterwiseUnifiedModel| (model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards(), model.back_pass_window());
+        assert_eq!(shape(&before), shape(&after), "{}", case.name);
+
+        let mut largest = Vec::new();
+        for (index, (expected, actual)) in before.stages().iter().zip(after.stages()).enumerate() {
+            let context = format!("{} stage {index}", case.name);
+            assert_eq!(shape(expected.as_ref()), shape(actual.as_ref()), "{context}");
+            let keys = |model: &dyn IterwiseUnifiedModel| slot_keys(&tree_from(model.cost_log_manifest())).into_iter().filter(|key| !key.starts_with("mega_moe ")).collect::<BTreeSet<_>>();
+            let (left, right) = (keys(expected.as_ref()), keys(actual.as_ref()));
+            let added: Vec<_> = right.difference(&left).collect();
+            assert!(added.is_empty(), "{context}: DSL 多出 {added:#?}");
+            let mut hops = (0, 0);
+            for (name, batch) in batches(&case) {
+                assert_eq!((expected.check_input(&batch), actual.check_input(&batch)), (Ok(()), Ok(())), "{context} {name}");
+                let bytes = (actual.send_bytes(&batch), actual.return_bytes(&batch));
+                assert_eq!((expected.send_bytes(&batch), expected.return_bytes(&batch)), bytes, "{context} {name}");
+                hops = (hops.0.max(bytes.0.unwrap_or(0)), hops.1.max(bytes.1.unwrap_or(0)));
+            }
+            largest.push(hops);
+            for batch in [input(vec![group(&[(0, 10)], &[])], None), input(vec![group(&[], &[])], None), input(vec![group(&[(7, 0)], &[])], None)] {
+                assert_eq!(expected.check_input(&batch), actual.check_input(&batch), "{context}");
+            }
+        }
+        println!("{}: slots {} → {}；各 stage 最大的（发送, 送回）字节 {largest:?}", case.name, before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len());
+    }
+}
+
+#[test]
+#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的 corpus"]
+fn v41_pipeline_metrics_match() {
+    metrics_match(|case| case.parallel.deepinfer.is_none());
+}
+
+#[test]
+#[ignore = "同上；profile.db 里缺 EP1 mega_moe 在 num_tokens=192 的行，这时只比 Input 和次数"]
+fn v41_pipeline_deepinfer_metrics_match() {
+    metrics_match(|case| case.parallel.deepinfer.is_some());
+}
+
+fn metrics_match(selected: impl Fn(&Case) -> bool) {
+    let demand = corpus_demand(DSPARK_CAPTURE, 1);
+    let mut failures = Vec::new();
+    for case in cases().into_iter().filter(selected) {
+        let bridge = comparison_bridge(&case.name, |bridge| drop(build_original(&case, &demand, bridge)));
+        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        let mut never = BTreeSet::new();
+        let mut models: Vec<(String, &dyn IterwiseUnifiedModel, &dyn IterwiseUnifiedModel)> = vec![("whole".into(), &before, &after)];
+        for (index, (expected, actual)) in before.stages().iter().zip(after.stages()).enumerate() {
+            models.push((format!("stage{index}"), expected.as_ref(), actual.as_ref()));
+        }
+        for (part, expected, actual) in models {
+            let mut idle: BTreeSet<_> = slot_keys(&tree_from(actual.cost_log_manifest())).into_iter().collect();
+            let kinds = idle.len();
+            for (name, batch) in batches(&case) {
+                let context = format!("{} {part} {name}", case.name);
+                let (expected, actual) = (evaluate(expected, &batch), evaluate(actual, &batch));
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&context, &expected, &actual))) {
+                    Ok(line) => println!("{line}"),
+                    Err(_) => failures.push(context),
+                }
+                active_keys(&actual).iter().for_each(|key| { idle.remove(key); });
+            }
+            assert!(idle.len() < kinds, "{} {part}: 没有批次执行过任何 kernel，什么也没比到", case.name);
+            never.extend(idle.into_iter().map(|key| format!("{part}: {key}")));
+        }
+        println!("{}: 批次没走到的 (stage, kind, config) {}：{never:#?}", case.name, never.len());
+    }
+    assert!(failures.is_empty(), "不一致：{failures:#?}");
+}
+
+#[test]
+#[ignore = "同上"]
+fn v41_pipeline_missing_profile_rows() {
+    let demand = corpus_demand(DSPARK_CAPTURE, 1);
+    for case in cases() {
+        let missing = |build: &dyn Fn(&PerfApiBridge)| {
+            let bridge = PerfApiBridge::new().unwrap();
+            bridge.enable_dry_run();
+            build(&bridge);
+            bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect::<BTreeSet<_>>()
+        };
+        println!("{}: 缺行 原 {:?}  DSL {:?}", case.name, missing(&|bridge| drop(build_original(&case, &demand, bridge))), missing(&|bridge| drop(build_unison(&case, &demand, bridge))));
+    }
+}
+
+/// 整条流水线求值一次的中位数时间（release）。
+#[test]
+#[ignore = "计时：同上，加 --release"]
+fn v41_pipeline_eval_time() {
+    let bridge = PerfApiBridge::new().unwrap();
+    let demand = corpus_demand(DSPARK_CAPTURE, 1);
+    for case in cases().into_iter().filter(|case| ["pp4_8_6_6_20", "fold30_v3"].contains(&case.name.as_str())) {
+        let (before, after) = (build_original(&case, &demand, &bridge), build_unison(&case, &demand, &bridge));
+        for (name, batch) in batches(&case).into_iter().filter(|(name, _)| ["decode_33_long", "prefill_2048", "deferred_flush"].contains(&name.as_str())) {
+            let (mut slots, mut scratch) = (Vec::new(), Vec::new());
+            let before_us = median_us(|| { std::hint::black_box(before.eval_iter(&batch, &mut slots, &mut scratch)); });
+            let after_us = median_us(|| { std::hint::black_box(after.eval_iter(&batch, &mut slots, &mut scratch)); });
+            println!("{} {name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us", case.name, before.cost_log_manifest().slots.len(), after.cost_log_manifest().slots.len());
+        }
+    }
+}

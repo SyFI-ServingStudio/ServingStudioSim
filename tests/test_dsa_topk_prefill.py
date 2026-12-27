@@ -74,6 +74,7 @@ def test_args_field_order_and_dtype_coercion() -> None:
         "logits_dtype",
         "index_dtype",
         "span_mode",
+        "queries_per_key",
     ]
     args = coerce_args(DsaTopkPrefillArgs, _BASE_SPEC)
     assert args == DsaTopkPrefillArgs(

@@ -608,6 +608,17 @@ def image_cache_dir(image: str, gpu_uuids: Sequence[str]) -> Path:
     return cache_dir
 
 
+# What the container's interpreter runs, on the exchange directory mounted at /io.
+_LOCAL_WORKER_ARGUMENTS = (
+    "-m",
+    "profiling.exec.local_worker",
+    "--worker-input",
+    "/io/input.json",
+    "--worker-output",
+    "/io/output.json",
+)
+
+
 def _container_worker_command(
     profiler_env: ContainerProfileEnv,
     gpus: list[int],
@@ -619,6 +630,7 @@ def _container_worker_command(
     cache_dir: Path | None = None,
     gpu_uuids: Sequence[str] | None = None,
     container_name: str | None = None,
+    worker_arguments: Sequence[str] = _LOCAL_WORKER_ARGUMENTS,
 ) -> tuple[list[str], dict[str, str]]:
     # Address the cards by UUID, never by index, and twice: in the runtime's
     # device request and in CUDA_VISIBLE_DEVICES. See gpu_uuids_for_indices.
@@ -736,12 +748,7 @@ def _container_worker_command(
             *source_volume_args,
             *volume_args,
             profiler_env.image,
-            "-m",
-            "profiling.exec.local_worker",
-            "--worker-input",
-            "/io/input.json",
-            "--worker-output",
-            "/io/output.json",
+            *worker_arguments,
         ],
         os.environ.copy(),
     )

@@ -1,0 +1,16 @@
+{
+  "export": {
+    "model": "glm53-flash-tp",
+    "tp_size": 1,
+    "mla_layout_copies": "false",
+    "router_gate_once": "true",
+    "moe_input_copy": "false",
+    "call_backends": "kda.chunk_prefill=flashkda",
+    "layer": 4,
+    "requests": 512,
+    "context_length": 4096,
+    "token_corpus_file": "~/.cache/huggingface/hub/datasets--UW-SyFI--servingstudio-workload/snapshots/c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json"
+  },
+  "profile_env": "vllm_env",
+  "substitutions": {}
+}

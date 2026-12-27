@@ -86,6 +86,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "cost-tree",
  "csv",
  "datafusion",
  "flate2",
@@ -785,6 +786,14 @@ name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
+name = "cost-tree"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -2940,6 +2949,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "clap",
+ "cost-tree",
  "criterion",
  "csv",
  "dhat",
@@ -2957,6 +2967,7 @@ dependencies = [
  "timing-kernel-derive",
  "tracing",
  "tracing-subscriber",
+ "unison-derive",
 ]
 
 [[package]]
@@ -3388,6 +3399,15 @@ name = "unindent"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
+
+[[package]]
+name = "unison-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "unsafe-libyaml"

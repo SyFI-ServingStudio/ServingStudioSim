@@ -1,0 +1,254 @@
+//! 压缩 KV 上的 token indexer：每行对它能看到的 index key 打分、取 top-k，可选地经过候选块。
+//! 两个引擎的实现各包一个复合 L2 op：vLLM → `DeepseekV41IndexerOp`，DeepInfer → `DeepseekV41DeepInferIndexerOp`。
+
+use crate::op::attention::deepseek_v41_deepinfer_indexer::{chunk_plan, decode_work, ChunkWork, DecodeWork, DeepseekV41DeepInferIndexerOpResolved};
+use crate::op::attention::deepseek_v41_indexer::derive_work;
+use crate::op::attention::{
+    DeepseekV41CandidateRole, DeepseekV41DeepInferIndexerOp, DeepseekV41DeepInferIndexerOpConfig, DeepseekV41DeepInferIndexerOpInput, DeepseekV41IndexerOp,
+    DeepseekV41IndexerOpConfig, DeepseekV41IndexerOpInput,
+};
+use crate::timing::bridge::DType;
+use crate::timing::kernels::{
+    CandidateBlockMaxKernelInput, CandidateBlockMaxSpec, DeepSelectTopkKernelInput, DeepSelectTopkSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeKernelInput,
+    DsaPagedMqaLogitsDecodeSpec, ElementwiseKernelInput, ElementwiseSpec, MqaLogitsPrefillChunkKernelInput, MqaLogitsPrefillChunkSpec, PagedMqaLogitsMetadataKernelInput,
+    SparseMqaLogitsDecodeKernelInput, SparseMqaLogitsDecodeMetadataKernelInput, SparseMqaLogitsMetadataKernelInput, SparseMqaLogitsPrefillKernelInput,
+};
+use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, SlotInput};
+use crate::unison::batch::{IterationBatch, RowCountSource};
+use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
+use crate::unison::op::{BuiltOp, OpDescription, SlotLaunches};
+
+/// 层在候选块方案里的角色（写候选、读候选、不参与）。
+pub type CandidateRole = DeepseekV41CandidateRole;
+
+/// indexer 的几何。
+#[derive(Clone, Debug)]
+pub struct CompressedTokenIndexer {
+    pub heads: Dim,
+    pub head_dim: Dim,
+    pub top_k: u32,
+    pub compress_ratio: u32,
+    pub candidate: CandidateRole,
+    pub max_model_len: u32,
+}
+
+/// DeepInfer 的 indexer 另外要的：候选块的几何、这一层要不要建本步的打分 schedule、每个 decode 请求几行、KV 页大小。
+#[derive(Clone, Debug)]
+pub struct ChunkedIndexerSchedule {
+    pub candidate_topk_blocks: u32,
+    pub candidate_block_size: u32,
+    pub builds_candidate_schedule: bool,
+    pub builds_paged_schedule: bool,
+    pub decode_rows_per_request: u32,
+    pub kv_page_tokens: u32,
+}
+
+/// prefill 请求 (query 行数, 含 query 的上下文)，和每个 decode 行之前已有的 KV。
+fn split_requests(batch: &IterationBatch) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let prefill = batch.prefill_chunk_pairs.iter().map(|&(prefix, append)| (append, prefix + append)).collect();
+    let decode = batch.decode_requests.iter()
+        .flat_map(|request| (0..request.query_len).map(|row| request.kv_len - request.query_len + row))
+        .collect();
+    (prefill, decode)
+}
+
+fn index_output(name: &str, query: Tensor, top_k: u32) -> NewOutput {
+    // 下标是 int32，Sim 的 DType 没有，借 Fp32 表示 4 字节。
+    NewOutput { name: format!("{name}.topk_index"), shape: vec![dsl::tensor_info(query).shape[0].clone(), Extent::Fixed(top_k.into())], dtype: DType::Fp32 }
+}
+
+/// vLLM 的 indexer：prefill 每个请求 gather key、打分、top-k；decode 对分页 cache 打分、top-k。query 是量化并 RoPE 过的 [rows, heads·head_dim]，
+/// weights 是每头权重。返回每行的 top-k 下标 [rows, top_k]。index_page_keys 是一页放几个 key。
+pub fn paged_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, index_page_keys: u32) -> Tensor {
+    let description = PagedTokenIndexerOpDescription {
+        config: DeepseekV41IndexerOpConfig {
+            gpu_name: dsl::gpu_name(),
+            compress_ratio: indexer.compress_ratio,
+            num_heads: indexer.heads.clone(),
+            head_dim: indexer.head_dim.clone(),
+            index_topk: indexer.top_k,
+            page_block_size: index_page_keys,
+            max_model_len: indexer.max_model_len,
+            candidate: indexer.candidate,
+            logits_prefill_backends: Vec::new(),
+            logits_decode_backends: Vec::new(),
+            elementwise_backends: Vec::new(),
+        },
+    };
+    dsl::record_op(name, Box::new(description), vec![query, weights], vec![index_output(name, query, indexer.top_k)], vec![])[0]
+}
+
+struct PagedTokenIndexerOpDescription {
+    config: DeepseekV41IndexerOpConfig,
+}
+
+impl OpDescription for PagedTokenIndexerOpDescription {
+    fn fold_key(&self) -> String {
+        format!("paged_token_indexer {:?}", self.config)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.logits_prefill_backends = backend_defaults.backends_for::<DsaMqaLogitsPrefillSpec>(call_name, Some(DType::Fp8E4m3))?;
+        config.logits_decode_backends = backend_defaults.backends_for::<DsaPagedMqaLogitsDecodeSpec>(call_name, Some(DType::Fp8E4m3))?;
+        config.elementwise_backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, None)?;
+        Ok(Box::new(BuiltPagedTokenIndexerOp { op: DeepseekV41IndexerOp::build(name, DeepseekV41IndexerOp::resolve(&config), bridge)?, compress_ratio: config.compress_ratio }))
+    }
+}
+
+struct BuiltPagedTokenIndexerOp {
+    op: DeepseekV41IndexerOp,
+    compress_ratio: u32,
+}
+
+impl BuiltPagedTokenIndexerOp {
+    /// 每个 slot 的发射，照 `DeepseekV41IndexerOp::compile` 铸 slot 的顺序；空的是不发射。
+    fn launches(&self, batch: &IterationBatch) -> Vec<Vec<SlotInput>> {
+        let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
+        let work = derive_work(&DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }, self.compress_ratio);
+        let copy = |input: ElementwiseKernelInput| if input.num_tokens > 0 { vec![input.into()] } else { vec![] };
+        let mut slots = vec![
+            copy(work.prefill_k_gather),
+            work.prefill_logits.into_iter().map(Into::into).collect(),
+            copy(work.prefill_topk),
+            work.decode_logits.into_iter().map(Into::into).collect(),
+        ];
+        slots.extend(self.op.candidates.is_some().then(|| copy(work.candidates)));
+        slots.push(copy(work.decode_topk));
+        slots
+    }
+}
+
+impl BuiltOp for BuiltPagedTokenIndexerOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        self.op.compile(builder)
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let input = if active {
+            let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
+            DeepseekV41IndexerOpInput { prefill_query_context_pairs, decode_kv_lens }
+        } else {
+            // 没执行：这个复合 op 对空输入的每个 slot 都写零、不求时，Input 记空的一步。
+            DeepseekV41IndexerOpInput::default()
+        };
+        self.op.eval(&input, evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        !self.launches(batch)[slot].is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1 })
+    }
+}
+
+/// DeepInfer 的 indexer：prefill 行跨请求切块打分（候选层走稀疏打分），decode 每 rows_per_request 行一个请求。
+/// decode_rows 是 decode 段发射的行数（图里是补齐后的）。返回每行的 top-k 下标。
+pub fn chunked_token_indexer(name: &str, query: Tensor, weights: Tensor, indexer: &CompressedTokenIndexer, schedule: &ChunkedIndexerSchedule,
+    decode_rows: RowCountSource) -> Tensor {
+    let description = ChunkedTokenIndexerOpDescription {
+        config: DeepseekV41DeepInferIndexerOpConfig {
+            gpu_name: dsl::gpu_name(),
+            compress_ratio: indexer.compress_ratio,
+            num_heads: indexer.heads.clone(),
+            head_dim: indexer.head_dim.clone(),
+            index_topk: indexer.top_k,
+            candidate: indexer.candidate,
+            candidate_metadata: schedule.builds_candidate_schedule,
+            candidate_topk_blocks: schedule.candidate_topk_blocks,
+            candidate_block_size: schedule.candidate_block_size,
+            max_model_len: indexer.max_model_len,
+            logits_backends: Vec::new(),
+            candidate_block_max_backends: Vec::new(),
+            topk_backends: Vec::new(),
+            decode_logits_backends: Vec::new(),
+            paged_metadata: schedule.builds_paged_schedule,
+            decode_next_n: schedule.decode_rows_per_request,
+            block_size: schedule.kv_page_tokens,
+        },
+        decode_rows,
+    };
+    dsl::record_op(name, Box::new(description), vec![query, weights], vec![index_output(name, query, indexer.top_k)], vec![])[0]
+}
+
+struct ChunkedTokenIndexerOpDescription {
+    config: DeepseekV41DeepInferIndexerOpConfig,
+    decode_rows: RowCountSource,
+}
+
+impl OpDescription for ChunkedTokenIndexerOpDescription {
+    fn fold_key(&self) -> String {
+        format!("chunked_token_indexer {:?} decode_rows={:?}", self.config, self.decode_rows)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        // 打分和它的 schedule 是同一组 kernel，用打分 kind 的条目。
+        config.logits_backends = backend_defaults.backends_for::<MqaLogitsPrefillChunkSpec>(call_name, None)?;
+        config.candidate_block_max_backends = backend_defaults.backends_for::<CandidateBlockMaxSpec>(call_name, None)?;
+        config.topk_backends = backend_defaults.backends_for::<DeepSelectTopkSpec>(call_name, None)?;
+        config.decode_logits_backends = backend_defaults.backends_for::<DsaPagedMqaLogitsDecodeSpec>(call_name, None)?;
+        let shape = DeepseekV41DeepInferIndexerOp::resolve(&config);
+        Ok(Box::new(BuiltChunkedTokenIndexerOp {
+            op: DeepseekV41DeepInferIndexerOp::build(name, shape.clone(), bridge)?,
+            shape,
+            decode_rows: self.decode_rows,
+        }))
+    }
+}
+
+struct BuiltChunkedTokenIndexerOp {
+    op: DeepseekV41DeepInferIndexerOp,
+    shape: DeepseekV41DeepInferIndexerOpResolved,
+    decode_rows: RowCountSource,
+}
+
+impl BuiltChunkedTokenIndexerOp {
+    /// 每个 slot 的发射，照 `DeepseekV41DeepInferIndexerOp::compile` 铸 slot 的顺序；空的是不发射。prefill 每块一次，decode 一次。
+    fn launches(&self, batch: &IterationBatch) -> Vec<Vec<SlotInput>> {
+        let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
+        let input = DeepseekV41DeepInferIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) };
+        let (op, shape) = (&self.op, &self.shape);
+        let chunks: Vec<ChunkWork> = chunk_plan(&input.prefill_query_context_pairs, shape.chunk_rows).iter()
+            .map(|pieces| ChunkWork::new(pieces, shape.compress_ratio, shape.candidate_tokens))
+            .collect();
+        let decode = decode_work(&input, shape);
+        let block = shape.candidate_block.max(1);
+        let mut slots: Vec<Vec<SlotInput>> = Vec::new();
+        let mut prefill = |present: bool, launch: &dyn Fn(&ChunkWork) -> SlotInput| slots.extend(present.then(|| chunks.iter().map(launch).collect()));
+        prefill(op.dense_logits.is_some(), &|chunk| MqaLogitsPrefillChunkKernelInput { num_queries: chunk.rows, context_len: chunk.context }.into());
+        prefill(op.sparse_metadata.is_some(), &|chunk| SparseMqaLogitsMetadataKernelInput { num_queries: chunk.rows, context_len: chunk.context }.into());
+        prefill(op.sparse_logits.is_some(), &|chunk| SparseMqaLogitsPrefillKernelInput { num_queries: chunk.rows, context_len: chunk.context }.into());
+        prefill(op.candidate_block_max.is_some(), &|chunk| CandidateBlockMaxKernelInput { num_queries: chunk.rows, context_len: chunk.context }.into());
+        prefill(op.candidate_topk.is_some(), &|chunk| DeepSelectTopkKernelInput { num_rows: chunk.rows, row_len: chunk.row_len.div_ceil(block) }.into());
+        prefill(true, &|chunk| DeepSelectTopkKernelInput { num_rows: chunk.rows, row_len: chunk.row_len }.into());
+        let mut decode = |present: bool, launch: &dyn Fn(&DecodeWork) -> SlotInput| slots.extend(present.then(|| decode.iter().map(launch).collect()));
+        decode(op.decode_metadata.is_some(), &|work| PagedMqaLogitsMetadataKernelInput { batch_size: work.requests }.into());
+        decode(op.decode_logits.is_some(), &|work| DsaPagedMqaLogitsDecodeKernelInput { batch_size: work.requests, context_len: work.keys }.into());
+        decode(op.decode_sparse_metadata.is_some(), &|work| SparseMqaLogitsDecodeMetadataKernelInput { batch_size: work.requests, context_len: work.keys }.into());
+        decode(op.decode_sparse_logits.is_some(), &|work| SparseMqaLogitsDecodeKernelInput { batch_size: work.requests, context_len: work.keys }.into());
+        decode(op.decode_candidate_block_max.is_some(), &|work| CandidateBlockMaxKernelInput { num_queries: work.rows, context_len: work.context }.into());
+        decode(op.decode_candidate_topk.is_some(), &|work| DeepSelectTopkKernelInput { num_rows: work.rows, row_len: work.keys.div_ceil(block) }.into());
+        decode(true, &|work| DeepSelectTopkKernelInput { num_rows: work.rows, row_len: work.row_len }.into());
+        slots
+    }
+}
+
+impl BuiltOp for BuiltChunkedTokenIndexerOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        self.op.compile(builder)
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let input = if active {
+            let (prefill_query_context_pairs, decode_kv_lens) = split_requests(batch);
+            DeepseekV41DeepInferIndexerOpInput { prefill_query_context_pairs, decode_kv_lens, decode_rows: batch.resolve_row_count(self.decode_rows) }
+        } else {
+            // 没执行：这个复合 op 对空输入的每个 slot 都写零、不求时，Input 记空的一步。
+            DeepseekV41DeepInferIndexerOpInput::default()
+        };
+        self.op.eval(&input, evaluator);
+    }
+    fn launches_slot(&self, batch: &IterationBatch, slot: usize) -> bool {
+        !self.launches(batch)[slot].is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<SlotLaunches> {
+        Some(SlotLaunches { inputs: self.launches(batch).swap_remove(slot), repeat: 1 })
+    }
+}

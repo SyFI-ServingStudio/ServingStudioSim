@@ -8,6 +8,8 @@
 //! at the per-layer attn/ffn boundary so the two disaggregated worker pools can
 //! interleave attn-of-layer-N with ffn-of-layer-(N-1).
 
+use std::sync::Arc;
+
 use crate::arch::kv_layout::KvCacheLayout;
 use crate::arch::weight_layout::WeightLayout;
 use crate::timing::{CostManifest, CostManifestDoc, LeafMetrics, SlotInput};
@@ -260,11 +262,7 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
     /// Empty (default) means the model has no compiled CostTree; models with one
     /// override it.
     fn cost_log_manifest(&self) -> CostManifest {
-        CostManifest {
-            slots: Vec::new(),
-            nodes: Vec::new(),
-            node_labels: Vec::new(),
-        }
+        CostManifest::empty()
     }
 
     /// What one request keeps in the KV cache, part by part (global attention,
@@ -333,6 +331,67 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
     /// prefill worker nor the PD flow re-derives the formula.
     fn num_attn_shards(&self) -> u16 {
         (self.gpus_per_replica() / self.num_attn_dp_groups().max(1)).max(1)
+    }
+}
+
+/// A model picked at run time by its selector (`unison::deployment`), for the
+/// generic workers: one virtual call per iteration, none per slot. Every
+/// method is forwarded, the defaulted ones too: a new trait method must be
+/// added here (clippy checks it), or the default would hide the model's.
+#[deny(clippy::missing_trait_methods)]
+impl IterwiseUnifiedModel for Arc<dyn IterwiseUnifiedModel> {
+    fn check_input(&self, batch: &UnifiedArchInput) -> Result<(), String> {
+        (**self).check_input(batch)
+    }
+    fn prefix_redistribution(&self) -> PrefixRedistribution {
+        (**self).prefix_redistribution()
+    }
+    fn back_pass_window(&self) -> Option<u32> {
+        (**self).back_pass_window()
+    }
+    fn eval_iter(
+        &self,
+        batch: &UnifiedArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+    ) -> LeafMetrics {
+        (**self).eval_iter(batch, slots, scratch)
+    }
+    fn eval_iter_with_inputs(
+        &self,
+        batch: &UnifiedArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+        inputs: &mut Vec<SlotInput>,
+    ) -> LeafMetrics {
+        (**self).eval_iter_with_inputs(batch, slots, scratch, inputs)
+    }
+    fn cost_log_manifest(&self) -> CostManifest {
+        (**self).cost_log_manifest()
+    }
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        (**self).kv_cache_layout()
+    }
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        (**self).weight_layout()
+    }
+    fn pipeline_send_bytes(&self, batch: &UnifiedArchInput) -> Option<u64> {
+        (**self).pipeline_send_bytes(batch)
+    }
+    fn logs_decode_kv_lens(&self) -> bool {
+        (**self).logs_decode_kv_lens()
+    }
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        (**self).kv_host_offload()
+    }
+    fn gpus_per_replica(&self) -> u16 {
+        (**self).gpus_per_replica()
+    }
+    fn num_attn_dp_groups(&self) -> u16 {
+        (**self).num_attn_dp_groups()
+    }
+    fn num_attn_shards(&self) -> u16 {
+        (**self).num_attn_shards()
     }
 }
 
@@ -591,11 +650,7 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// model's manifest is not the ordinary model's: the draft passes are real
     /// slots, so the two are structurally distinguishable in a cost-log row.
     fn cost_log_manifest(&self) -> CostManifest {
-        CostManifest {
-            slots: Vec::new(),
-            nodes: Vec::new(),
-            node_labels: Vec::new(),
-        }
+        CostManifest::empty()
     }
 
     /// The target model's layout plus the drafter's own cache parts. See
@@ -693,6 +748,81 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
     /// yet drop the block. Inert for a layout without resumable recurrent state.
     fn prunes_last_prefix_block(&self) -> bool {
         true
+    }
+}
+
+/// A model picked at run time by its selector (`unison::deployment`), for the
+/// generic workers: one virtual call per iteration, none per slot. Every
+/// method is forwarded, the defaulted ones too: a new trait method must be
+/// added here (clippy checks it), or the default would hide the model's.
+#[deny(clippy::missing_trait_methods)]
+impl SpeculativeUnifiedModel for Arc<dyn SpeculativeUnifiedModel> {
+    fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
+        (**self).check_input(batch)
+    }
+    fn eval_speculative_iter(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+    ) -> LeafMetrics {
+        (**self).eval_speculative_iter(batch, slots, scratch)
+    }
+    fn eval_speculative_iter_with_inputs(
+        &self,
+        batch: &SpeculativeArchInput,
+        slots: &mut Vec<LeafMetrics>,
+        scratch: &mut Vec<LeafMetrics>,
+        inputs: &mut Vec<SlotInput>,
+    ) -> LeafMetrics {
+        (**self).eval_speculative_iter_with_inputs(batch, slots, scratch, inputs)
+    }
+    fn cost_log_manifest(&self) -> CostManifest {
+        (**self).cost_log_manifest()
+    }
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        (**self).kv_cache_layout()
+    }
+    fn handoff_receiver_layout(&self) -> KvCacheLayout {
+        (**self).handoff_receiver_layout()
+    }
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        (**self).kv_host_offload()
+    }
+    fn weight_layout(&self) -> Option<WeightLayout> {
+        (**self).weight_layout()
+    }
+    fn max_model_len(&self) -> u32 {
+        (**self).max_model_len()
+    }
+    fn gpus_per_replica(&self) -> u16 {
+        (**self).gpus_per_replica()
+    }
+    fn num_attn_dp_groups(&self) -> u16 {
+        (**self).num_attn_dp_groups()
+    }
+    fn num_attn_shards(&self) -> u16 {
+        (**self).num_attn_shards()
+    }
+    fn drafting_slots_per_request(&self) -> u32 {
+        (**self).drafting_slots_per_request()
+    }
+    fn max_running_requests(&self) -> Option<u32> {
+        (**self).max_running_requests()
+    }
+    fn dsa_context_parallel(&self) -> Option<DsaCpFacts> {
+        (**self).dsa_context_parallel()
+    }
+    fn dsa_rank_time_ms(
+        &self,
+        prefill_chunk_pairs: &[(u32, u32)],
+        segments: &[(u32, u32)],
+        decode_kv_lens: &[u32],
+    ) -> f64 {
+        (**self).dsa_rank_time_ms(prefill_chunk_pairs, segments, decode_kv_lens)
+    }
+    fn prunes_last_prefix_block(&self) -> bool {
+        (**self).prunes_last_prefix_block()
     }
 }
 

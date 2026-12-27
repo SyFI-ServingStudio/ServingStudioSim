@@ -51,6 +51,7 @@ class _ValidatedArgs:
     kernel_size: int
     dtype: DType
     state_dtype: DType
+    weight_dtype: DType
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ def _validate_args(
     kernel_size: int,
     dtype: DType | str,
     state_dtype: DType | str,
+    weight_dtype: DType | str | None = None,
 ) -> _ValidatedArgs:
     validated = _ValidatedArgs(
         batch_size=int(batch_size),
@@ -83,6 +85,7 @@ def _validate_args(
         kernel_size=int(kernel_size),
         dtype=DType.from_value(dtype),
         state_dtype=DType.from_value(state_dtype),
+        weight_dtype=DType.from_value(dtype if weight_dtype is None else weight_dtype),
     )
     if validated.batch_size <= 0 or validated.channels <= 0:
         raise ValueError(
@@ -102,6 +105,10 @@ def _validate_args(
             "vllm_triton gdn_causal_conv_decode requires dtype=bf16 and "
             "state_dtype=bf16 or fp32, got "
             f"{validated.dtype.value} and {validated.state_dtype.value}"
+        )
+    if validated.weight_dtype not in (DType.BF16, DType.FP32):
+        raise ValueError(
+            f"{_BACKEND} requires weight_dtype=bf16 or fp32, got {validated.weight_dtype.value}"
         )
     return validated
 
@@ -143,7 +150,7 @@ def _build_operands(
     x = torch.empty(shapes.x, dtype=activation_dtype, device=device).uniform_(
         -0.25, 0.25, generator=generator
     )
-    weight = torch.empty(shapes.weight, dtype=activation_dtype, device=device).uniform_(
+    weight = torch.empty(shapes.weight, dtype=args.weight_dtype.torch(), device=device).uniform_(
         -0.125, 0.125, generator=generator
     )
     state = conv_state_pool(
@@ -252,9 +259,10 @@ def profile_gdn_causal_conv_decode_vllm_triton(
     dtype: DType | str,
     state_dtype: DType | str,
     num_tokens: int | None = None,
+    weight_dtype: DType | str | None = None,
 ) -> ComputeMetrics:
     """Profile vLLM's fused causal-convolution decode (or verify, ``num_tokens``)."""
-    args = _validate_args(batch_size, channels, kernel_size, dtype, state_dtype)
+    args = _validate_args(batch_size, channels, kernel_size, dtype, state_dtype, weight_dtype)
     per_request = tokens_per_request(args.batch_size, num_tokens)
     try:
         import torch
@@ -282,6 +290,7 @@ def profile_gdn_causal_conv_decode_vllm_triton(
                 kernel_size=args.kernel_size,
                 dtype=args.dtype.torch(),
                 state_dtype=args.state_dtype.torch(),
+                weight_dtype=args.weight_dtype.torch(),
                 device=device,
                 state_dim_first=conv_state_dim_first(),
             )
@@ -315,6 +324,7 @@ def profile_gdn_causal_conv_decode_vllm_triton(
         kernel_size=args.kernel_size,
         dtype=args.dtype,
         state_dtype=args.state_dtype,
+        weight_dtype=args.weight_dtype,
         per_request=per_request,
     )
     elapsed_s = time_ms / 1000.0

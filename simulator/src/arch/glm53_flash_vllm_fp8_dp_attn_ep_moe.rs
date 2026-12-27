@@ -191,9 +191,10 @@ pub struct Glm53FlashDpAttnEpParallel {
     /// Compute the router gate once per MoE layer (the fork since #55736)
     /// instead of twice (the 2026-09 alignment capture's line).
     pub router_gate_once: bool,
-    /// Price the routed-input bf16 copy ahead of the dispatch quant
-    /// (`moe.input_glue`, from the 2026-09 FP8 TP4/EP4 capture). The fork's
-    /// NVFP4 naive DP/EP path has no such copy; `false` drops the leaf.
+    /// Price the scale transpose between the FP8 dispatch and each EP rank's
+    /// fused MoE (`moe.routed_scale_transpose`; vLLM 3f667d7eb, the 2026-09
+    /// capture). Later versions quantize straight into the transposed layout
+    /// and the NVFP4 path has none; `false` drops the leaf.
     pub moe_input_copy: bool,
     /// Fold the MoE block's shared + routed add into the next mHC post
     /// (`MHC_POST_ADDEND_BACKENDS`): the boundary after each MoE layer and the
@@ -561,13 +562,14 @@ enum Attention {
 struct MoeBlock {
     name: String,
     router: Glm53MoeRouterLocalWorklet,
-    /// `None` under `moe_input_copy: false`.
-    input_glue: Option<Op<ElementwiseKernel>>,
     /// `None` under the mega MoE, which runs it inside the kernel.
     shared_expert: Option<Glm53MlpLocalWorklet>,
     router_select: Option<Op<ElementwiseKernel>>,
     dispatch_quant: Glm53ActivationQuant,
     exchange: Exchange,
+    /// Ahead of each EP rank's fused MoE, over the gathered rows. `None` under
+    /// `moe_input_copy: false`.
+    scale_transpose: Option<Op<ElementwiseKernel>>,
     /// One per EP rank, ranked by routed workload.
     fused_moe: Vec<Op<Nvfp4FusedMoeKernel>>,
     /// `Glm53FlashDpAttnEpParallel::moe_shared_overlap`.
@@ -1146,16 +1148,12 @@ impl MoeBlock {
         sections
     }
 
-    /// The main-stream chain: each rank's gate, top-k select, routed-input
-    /// copy and dispatch quant, then the dispatch, the routed experts (max
-    /// over EP ranks) and the combine.
-    /// Each rank's gate, top-k select, routed-input copy and dispatch quant.
+    /// Each rank's gate, top-k select and dispatch quant.
     fn compile_pre_dispatch(&self, dp: usize, builder: &mut CostTreeBuilder) -> CostNode {
         let ranks = (0..dp)
             .map(|_| {
                 let mut leaves = vec![self.router.compile(builder)];
                 leaves.extend(self.router_select.as_ref().map(|op| op.compile(builder)));
-                leaves.extend(self.input_glue.as_ref().map(|op| op.compile(builder)));
                 leaves.push(self.dispatch_quant.compile(builder));
                 CostNode::Sum(leaves)
             })
@@ -1172,6 +1170,8 @@ impl MoeBlock {
         }
     }
 
+    /// The main-stream chain: [`Self::compile_pre_dispatch`], then the dispatch,
+    /// the routed experts (max over EP ranks) and the combine.
     fn compile_routed_chain(&self, dp: usize, builder: &mut CostTreeBuilder) -> CostNode {
         let pre_dispatch = self.compile_pre_dispatch(dp, builder);
         let dispatch = match &self.exchange {
@@ -1186,7 +1186,13 @@ impl MoeBlock {
                 children: self
                     .fused_moe
                     .iter()
-                    .map(|op| op.compile(builder))
+                    .map(|op| match &self.scale_transpose {
+                        Some(transpose) => CostNode::Sum(vec![
+                            transpose.compile(builder),
+                            op.compile(builder),
+                        ]),
+                        None => op.compile(builder),
+                    })
                     .collect(),
             }),
         };
@@ -1248,9 +1254,6 @@ impl MoeBlock {
             if let Some(select) = &self.router_select {
                 push(select, ElementwiseKernelInput { num_tokens: rows }, ev);
             }
-            if let Some(glue) = &self.input_glue {
-                push(glue, ElementwiseKernelInput { num_tokens: rows }, ev);
-            }
             self.dispatch_quant.eval_or_zero(rows, false, ev);
         }
     }
@@ -1271,6 +1274,10 @@ impl MoeBlock {
             num_tokens: batch.gathered_tokens,
         };
         for op in &self.fused_moe {
+            if let Some(transpose) = &self.scale_transpose {
+                let num_tokens = batch.gathered_tokens;
+                push(transpose, ElementwiseKernelInput { num_tokens }, ev);
+            }
             push(op, input.clone(), ev);
         }
         match &self.exchange {
@@ -1335,7 +1342,7 @@ struct DsaCpModel {
 }
 
 /// The KV parts a DSA context-parallel peer copies.
-const DSA_COPY_PARTS: [&str; 3] = ["mla", "indexer", "kpool_tail"];
+pub(crate) const DSA_COPY_PARTS: [&str; 3] = ["mla", "indexer", "kpool_tail"];
 
 impl DsaCpModel {
     /// Bytes of the DSA KV of `tokens` context tokens, every DSA layer: the
@@ -1602,22 +1609,23 @@ fn build_moe(
     let cfg = &resolved.raw_cfg;
     let local = &cfg.local;
     let m = moe.as_str();
-    // Built in launch order: router, input copy, shared expert, select,
-    // dispatch quant, dispatch, experts, combine, combine add.
+    // Built in launch order: router, shared expert, select, dispatch quant,
+    // dispatch, scale transpose, experts, combine, combine add.
     let router = Glm53MoeRouterLocalWorklet::build(
         format!("{m}.router"),
         Glm53MoeRouterLocalWorklet::resolve_config(&local.router),
         cfg.parallel.router_gate_once,
         bridge,
     )?;
-    let input_glue = cfg
-        .parallel
-        .moe_input_copy
-        .then(|| {
+    let scale_transpose = local
+        .routed_scale_transpose
+        .clone()
+        .filter(|_| cfg.parallel.moe_input_copy)
+        .map(|transpose| {
             atomic(
                 m,
-                "input_glue",
-                local.moe_input_glue.clone(),
+                "routed_scale_transpose",
+                transpose,
                 ElementwiseKernel::build,
                 bridge,
             )
@@ -1716,7 +1724,7 @@ fn build_moe(
         .transpose()?;
     Ok(MoeBlock {
         router,
-        input_glue,
+        scale_transpose,
         shared_expert,
         router_select,
         dispatch_quant,
@@ -2556,7 +2564,7 @@ mod tests {
     fn compiled_tree_has_a_fixed_slot_count() {
         for dp in [4_usize, 8] {
             let model = built(dp as u16);
-            // Per rank: boundaries 2 + attention (KDA 12 / DSA 31) + FFN-local
+            // Per rank: boundaries 2 + attention (KDA 12 / DSA 52) + FFN-local
             // (dense 5; MoE main-stream shared 5). MoE expert sections: two
             // copies of the routed chain (per rank router 2 + glue 1 + quant
             // 1, then dispatch + dp fused + combine), dp x 5 aux-stream shared
@@ -2564,7 +2572,7 @@ mod tests {
             let chain = 4 * dp + 1 + dp + 1;
             let moe_global = 2 * chain + 5 * dp + dp;
             let kda_dense = dp * (2 + 12 + 5);
-            let dsa_moe = dp * (2 + 31 + 5) + moe_global;
+            let dsa_moe = dp * (2 + 52 + 5) + moe_global;
             let kda_moe = dp * (2 + 12 + 5) + moe_global;
             assert_eq!(
                 model.n_slots,
@@ -2615,21 +2623,22 @@ mod tests {
 
     #[test]
     fn necessary_work_maps_cover_the_compiled_locations() {
-        // The TP map's 125 less 8 per-rank input quants, plus per MoE kind
+        // The TP map's 146 less 8 per-rank input quants, plus per MoE kind
         // the dispatch quant and ranks 4..dp (the gather and scatter are
         // communication, which no map lists).
         assert_maps_cover(&model_cfg(), ARCH_KIND, |dp| {
-            125 - 8 + 2 * (1 + usize::from(dp) - 4)
+            146 - 8 + 2 * (1 + usize::from(dp) - 4)
         });
     }
 
     #[test]
     fn nvfp4_maps_add_the_router_select_and_drop_the_shared_expert_quant() {
-        // Per MoE kind: +1 vLLM top-k select, -2 BF16 shared-expert quants.
+        // Per MoE kind: +1 vLLM top-k select, -2 BF16 shared-expert quants,
+        // -1 scale transpose.
         assert_maps_cover(
             &config("glm53_flash_nvfp4"),
             "glm53_flash_vllm_nvfp4_dp_attn_ep_moe",
-            |dp| 125 - 8 + 2 * (1 + usize::from(dp) - 4) - 2,
+            |dp| 146 - 8 + 2 * (1 + usize::from(dp) - 4) - 4,
         );
     }
 
@@ -2976,7 +2985,7 @@ mod tests {
             serde_json::to_string(&built(8).cost_log_manifest()).unwrap()
         );
         assert!(off.dsa_context_parallel().is_none());
-        // Per DSA layer group: a second copy of the rank leaves (2 + 31 + 5
+        // Per DSA layer group: a second copy of the rank leaves (2 + 52 + 5
         // per rank) and the 4 collectives; one broadcast for the model.
         let dsa_groups = on
             .groups
@@ -2986,7 +2995,7 @@ mod tests {
         assert!(dsa_groups > 0);
         assert_eq!(
             on.n_slots,
-            off.n_slots + dsa_groups * (8 * (2 + 31 + 5) + 4) + 1
+            off.n_slots + dsa_groups * (8 * (2 + 52 + 5) + 4) + 1
         );
         let kinds: Vec<String> = on
             .cost_log_manifest()

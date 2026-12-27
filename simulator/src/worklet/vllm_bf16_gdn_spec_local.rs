@@ -246,6 +246,7 @@ impl VllmBf16GdnSpecLocalWorklet {
             kernel_size: cfg.conv_kernel_size.into(),
             dtype: cfg.activation_dtype,
             state_dtype: cfg.conv_state_dtype,
+            weight_dtype: None,
             tokens_per_request: Some(q.into()),
         };
         VllmBf16GdnSpecLocalWorkletResolved {
@@ -308,6 +309,7 @@ impl VllmBf16GdnSpecLocalWorklet {
                     kernel_size: cfg.conv_kernel_size.into(),
                     dtype: cfg.activation_dtype,
                     state_dtype: cfg.conv_state_dtype,
+                    weight_dtype: None,
                 },
                 post_conv: GdnPrefillPostConvKernelConfig {
                     backends: cfg.prefill_post_conv_backends.clone(),

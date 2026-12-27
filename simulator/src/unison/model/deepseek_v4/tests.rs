@@ -1,0 +1,183 @@
+//! 对照原 arch，比较方法见 [`comparison`](crate::unison::model::deepseek_v41::comparison)。
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::Instant;
+
+use super::model::{DeepseekV4Model, Deployment};
+use crate::arch::config::ModelSpec;
+use crate::arch::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::arch::deepseek_v4_vllm::{self as arch, DeepseekV4ModelCfg, DeepseekV4VllmModel, DeepseekV4VllmParallel};
+use crate::timing::routing::RoutingDistribution;
+use crate::timing::PerfApiBridge;
+use crate::unison::model::deepseek_v41::comparison::{active_keys, check_launches, compare, exact_totals, slot_keys, tree_from, Evaluated};
+
+fn model_cfg() -> DeepseekV4ModelCfg {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config/deepseek_v4_flash_0731.json");
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true, unison: false };
+    DeepseekV4ModelCfg::from_json(&config, &spec).unwrap()
+}
+
+/// 两个公开 preset（stream 重叠和串行，一步的 token 数不设上限），和两个 public_sim preset（一步 8192）。
+fn cases() -> Vec<(&'static str, DeepseekV4VllmParallel)> {
+    let parallel = |serialize_streams, max_num_batched_tokens| DeepseekV4VllmParallel { ep_size: 4, nvl_num_gpu: 4, gpu_name: "NVIDIA H200".into(), serialize_streams, max_num_batched_tokens };
+    vec![
+        ("streams", parallel(false, 1_048_576)),
+        ("serial_streams", parallel(true, 1_048_576)),
+        ("streams_step8192", parallel(false, 8192)),
+        ("serial_streams_step8192", parallel(true, 8192)),
+    ]
+}
+
+fn build_both(parallel: &DeepseekV4VllmParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> (DeepseekV4VllmModel, DeepseekV4Model) {
+    let model = model_cfg();
+    let configs = arch::build_configs(&model, parallel, routing).unwrap();
+    let before = arch::build("v4".into(), arch::resolve_configs(&configs), bridge).unwrap();
+    (before, DeepseekV4Model::build("v4", Deployment::new(&model, parallel, routing).unwrap(), bridge).unwrap())
+}
+
+fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
+    let prefill_tokens: u32 = prefill.iter().map(|&(_, append)| append).sum();
+    ArchGroupInput {
+        prefill_chunk_pairs: prefill.to_vec(),
+        decode_kv_lens: decode.to_vec(),
+        prefill_tokens,
+        decode_tokens: decode.len() as u32,
+        batch_tokens: prefill_tokens + decode.len() as u32,
+        ..Default::default()
+    }
+}
+
+fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
+    UnifiedArchInput { tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, ..Default::default() }
+}
+
+fn contexts(count: u32, first: u32) -> Vec<u32> {
+    (0..count).map(|index| first + 397 * index % 40_000).collect()
+}
+
+fn batches() -> Vec<(&'static str, UnifiedArchInput)> {
+    let same = |group: ArchGroupInput| input(vec![group; 4]);
+    let idle = || group(&[], &[]);
+    vec![
+        ("decode_1", same(group(&[], &contexts(1, 900)))),
+        ("decode_inside_window", same(group(&[], &[0, 2, 3, 126, 127, 128]))),
+        ("decode_64", same(group(&[], &contexts(64, 1200)))),
+        ("prefill_1", same(group(&[(0, 1)], &[]))),
+        ("prefill_128", same(group(&[(0, 128)], &[]))),
+        ("prefill_2048", same(group(&[(8192, 2048)], &[]))),
+        ("prefill_many", same(group(&[(0, 300), (8192, 900), (512, 77), (60_000, 501), (3, 130)], &[]))),
+        ("short_append_mixed", same(group(&[(4000, 1), (9000, 3)], &contexts(4, 1500)))),
+        ("mixed", same(group(&[(1024, 1024)], &contexts(24, 7001)))),
+        ("uneven_decode", input(vec![group(&[], &contexts(3, 2500)), group(&[], &contexts(30, 9000)), group(&[], &contexts(12, 700)), idle()])),
+        ("prefill_beside_decode", input(vec![group(&[], &contexts(16, 5000)), idle(), group(&[(2048, 1500)], &[]), group(&[(0, 90)], &contexts(3, 800))])),
+        ("busiest_rank_tied", input(vec![group(&[(0, 8)], &[]), group(&[], &contexts(8, 800)), idle(), idle()])),
+        ("idle", same(idle())),
+    ]
+}
+
+fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
+    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+    let total = model.eval_iter_with_inputs(input, &mut slots, &mut scratch, &mut inputs);
+    Evaluated { tree: tree_from(model.cost_log_manifest()), slots, inputs, total }
+}
+
+#[test]
+fn v4_structure_matches_original_arch() {
+    let bridge = PerfApiBridge::structure_only();
+    for (case, parallel) in cases() {
+        let (before, after) = build_both(&parallel, &RoutingDistribution::uniform(256), &bridge);
+        let keys = |model: &dyn IterwiseUnifiedModel| slot_keys(&tree_from(model.cost_log_manifest())).into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(keys(&before), keys(&after), "{case}");
+        println!("{case}: slots {} → {}", before.cost_log_manifest().slots.len(), after.compiled.n_slots());
+        assert_eq!(serde_json::to_value(before.kv_cache_layout()).unwrap(), serde_json::to_value(after.kv_cache_layout()).unwrap());
+        let shape = |model: &dyn IterwiseUnifiedModel| (model.gpus_per_replica(), model.num_attn_dp_groups(), model.num_attn_shards());
+        assert_eq!(shape(&before), shape(&after));
+        for (name, batch) in batches() {
+            assert_eq!((before.check_input(&batch), after.check_input(&batch)), (Ok(()), Ok(())), "{case} {name}");
+        }
+        let mut wrong_rows = input(vec![group(&[(0, 10)], &[]); 4]);
+        wrong_rows.groups[0].batch_tokens = 11;
+        let rejected = [
+            input(vec![group(&[(0, 10)], &[]); 3]),
+            wrong_rows,
+            input(vec![group(&[(7, 0)], &[]); 4]),
+            input(vec![group(&[(1_048_576, 1)], &[]); 4]),
+            input(vec![group(&[], &[1_048_576]); 4]),
+        ];
+        for batch in &rejected {
+            assert!(before.check_input(batch).is_err() && after.check_input(batch).is_err(), "{case}");
+        }
+    }
+}
+
+/// 公开 preset 的热度文件（本地 HF 缓存）。
+fn popularity() -> RoutingDistribution {
+    let hub_cache = std::env::var("HF_HUB_CACHE")
+        .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
+        .unwrap_or_else(|_| format!("{}/.cache/huggingface/hub", std::env::var("HOME").unwrap()));
+    let path = format!("{hub_cache}/datasets--UW-SyFI--servingstudio-workload/snapshots/c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v4_flash/vllm/shape_grid_128/capture/20260822/popularity.json");
+    crate::arch::build::resolve_routing_source(crate::arch::config::RoutingKind::Popularity, None, 256, 4, 43, 6, Some(&path)).unwrap()
+}
+
+#[test]
+#[ignore = "需要 profile.db、Python perf_api 和本地 HF 缓存里的热度文件"]
+fn v4_metrics_match() {
+    let bridge = PerfApiBridge::new().unwrap();
+    let mut failures = Vec::new();
+    for (case, parallel) in cases() {
+        let (before, after) = build_both(&parallel, &popularity(), &bridge);
+        let mut never: BTreeSet<_> = slot_keys(after.compiled.tree()).into_iter().collect();
+        for (name, batch) in batches() {
+            let context = format!("{case} {name}");
+            let (expected, actual) = (evaluate(&before, &batch), evaluate(&after, &batch));
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(&context, &expected, &actual))) {
+                Ok(line) => println!("{line}"),
+                Err(_) => failures.push(context.clone()),
+            }
+            let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
+            check_launches(&context, &after.compiled, &after.valid_batch(&batch), &actual, priced);
+            let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
+            let scheduled = after.compiled.schedule_from_slots(&actual.slots).total_ms;
+            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: 按 stream 排 {scheduled} vs cost tree {exact}");
+            active_keys(&actual).iter().for_each(|key| { never.remove(key); });
+        }
+        println!("{case}: slots {} → {}；批次没走到的 (kind, config) {}：{never:#?}", before.cost_log_manifest().slots.len(), after.compiled.n_slots(), never.len());
+    }
+    assert!(failures.is_empty(), "不一致：{failures:#?}");
+}
+
+#[test]
+#[ignore = "同上"]
+fn v4_missing_profile_rows() {
+    for (case, parallel) in cases() {
+        let bridge = PerfApiBridge::new().unwrap();
+        bridge.enable_dry_run();
+        drop(build_both(&parallel, &popularity(), &bridge));
+        let missing: BTreeSet<_> = bridge.take_dry_run_report().iter().filter(|entry| entry.missing > 0).map(|entry| format!("{} {}/{}", entry.kind, entry.missing, entry.total)).collect();
+        println!("{case}: 缺行（两边合计）{missing:?}");
+    }
+}
+
+/// 每次求值的中位数时间（release）。
+#[test]
+#[ignore = "计时：同上，加 --release"]
+fn v4_eval_time() {
+    fn median_us(mut evaluate: impl FnMut()) -> f64 {
+        let mut samples: Vec<f64> = (0..4001).map(|_| {
+            let start = Instant::now();
+            evaluate();
+            start.elapsed().as_secs_f64() * 1e6
+        }).collect();
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+    let bridge = PerfApiBridge::new().unwrap();
+    let (before, after) = build_both(&cases()[0].1, &popularity(), &bridge);
+    for (name, batch) in batches().into_iter().filter(|(name, _)| ["decode_64", "prefill_2048", "mixed"].contains(name)) {
+        let (mut slots, mut scratch) = (Vec::new(), Vec::new());
+        let before_us = median_us(|| { std::hint::black_box(before.eval_iter(&batch, &mut slots, &mut scratch)); });
+        let after_us = median_us(|| { std::hint::black_box(after.eval_iter(&batch, &mut slots, &mut scratch)); });
+        println!("{name}: slots {} → {}  median {before_us:.2} → {after_us:.2} us", before.cost_log_manifest().slots.len(), after.compiled.n_slots());
+    }
+}

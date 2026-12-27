@@ -44,6 +44,40 @@ def _rounded_fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
     return max(1, int(input_size_bytes / output_size_bytes + 0.5))
 
 
+def prepare_elementwise(torch, input_size_bytes: int, output_size_bytes: int):
+    """One launch of the byte contract, as a callable."""
+    output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
+    fan_in = (
+        0 if input_size_bytes == 0 else _rounded_fan_in(input_size_bytes, output_size_bytes)
+    )
+    input_tensor = torch.empty(
+        max(fan_in, 1) * output_size_bytes, dtype=torch.uint8, device="cuda"
+    )
+
+    if fan_in == 0:
+        # Zero-fill: TensorIterator's FillFunctor, one write pass.
+        def run_once():
+            output_tensor.zero_()
+
+    elif fan_in == 1:
+        # Unary map. `bitwise_not` is chosen because it is a genuine
+        # TensorIterator unary that stays in uint8 — no dtype promotion, so
+        # the measured bytes match the requested contract exactly.
+        def run_once():
+            torch.bitwise_not(input_tensor, out=output_tensor)
+
+    else:
+        # Fan-in reduce. `amax` keeps the uint8 output dtype (`sum` would
+        # promote and silently change the write width), and dispatches to
+        # the same `reduce_kernel` a framework-side reduction lands on.
+        fan_view = input_tensor.view(fan_in, output_size_bytes)
+
+        def run_once():
+            torch.amax(fan_view, dim=0, out=output_tensor)
+
+    return run_once
+
+
 def profile_elementwise(
     input_size_bytes: int,
     output_size_bytes: int,
@@ -61,36 +95,7 @@ def profile_elementwise(
         raise ProfilerNotImplemented("torch is required for the torch elementwise runner") from exc
 
     try:
-        output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
-        fan_in = (
-            0
-            if input_size_bytes == 0
-            else _rounded_fan_in(input_size_bytes, output_size_bytes)
-        )
-        input_tensor = torch.empty(
-            max(fan_in, 1) * output_size_bytes, dtype=torch.uint8, device="cuda"
-        )
-
-        if fan_in == 0:
-            # Zero-fill: TensorIterator's FillFunctor, one write pass.
-            def run_once():
-                output_tensor.zero_()
-
-        elif fan_in == 1:
-            # Unary map. `bitwise_not` is chosen because it is a genuine
-            # TensorIterator unary that stays in uint8 — no dtype promotion, so
-            # the measured bytes match the requested contract exactly.
-            def run_once():
-                torch.bitwise_not(input_tensor, out=output_tensor)
-
-        else:
-            # Fan-in reduce. `amax` keeps the uint8 output dtype (`sum` would
-            # promote and silently change the write width), and dispatches to
-            # the same `reduce_kernel` a framework-side reduction lands on.
-            fan_view = input_tensor.view(fan_in, output_size_bytes)
-
-            def run_once():
-                torch.amax(fan_view, dim=0, out=output_tensor)
+        run_once = prepare_elementwise(torch, input_size_bytes, output_size_bytes)
 
         # No autotune to warm out of the capture window (unlike the Triton
         # runner), but torch still resolves its TensorIterator config and any

@@ -168,6 +168,7 @@ mod tests {
                     slots: Vec::new(),
                     nodes: Vec::new(),
                     node_labels: vec![Some(root_label.to_string())],
+                    contention_rule: cost_tree::ContentionRule::CURRENT,
                 },
             }],
         }

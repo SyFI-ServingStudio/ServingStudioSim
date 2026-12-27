@@ -32,6 +32,13 @@ pub struct GroupedGemmKernelConfig {
     /// `RoutingDistribution`, so `Σ < TOTAL_PPM`). Identity: distinct shards are
     /// distinct kernels/caches. `len` == this GPU's local expert count.
     pub local_ppm: Vec<u32>,
+    /// 训练用：`global_expert_selections` 要扫到的上界（含）。训练的一个 micro-batch 在 EP 组里有上百万次分配
+    /// （GLM-5.3-Flash 128k、CP8、EP16：16384 token × top_k 8 × 16 = 2^21），远超推理的 token 轴（到 65536）；
+    /// 超出网格时 1D 线性外推用的是最后两个点的斜率，而那一段每 rank 只有几千行、时间还在随噪声起伏，外推会得出
+    /// 负值（被钳成 0，视为没覆盖）。设了就在 token 轴后接 2^17 .. 不小于上界的 2 的幂。`None`（推理）不改网格，
+    /// 也不进序列化的 config 身份，已有的推理行不用重测。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_global_expert_selections: Option<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -47,17 +54,25 @@ impl KernelSpec for GroupedGemmSpec {
 
     const KIND: KernelKind = "grouped_gemm";
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // grouped_gemm sweeps `global_expert_selections`, which on a per-GPU MoE
         // expert worklet is often tiny (decode / small batch / skewed routing),
         // so this kernel needs low-end points the shared `token_axis` (starts at
         // 32) lacks. Prepend [1,4,8,16,32,48]; 32 is included only so 48 lands
         // between 32 and 64 in the merged strictly-increasing axis (it dedupes
         // against token_axis's leading 32).
-        SweepGrid::new(vec![Axis::chain([
+        let inference_axis = Axis::chain([
             Axis::values([1, 4, 8, 16, 32, 48]),
             Axis::token_axis(),
-        ])])
+        ]);
+        match config.max_global_expert_selections {
+            // 训练规模：token 轴（到 2^16）之后按 2 的幂接到上界。
+            Some(max_global_expert_selections) if max_global_expert_selections > 1 << 16 => {
+                let max_log2 = max_global_expert_selections.next_power_of_two().trailing_zeros();
+                SweepGrid::new(vec![Axis::chain([inference_axis, Axis::pow2(17, max_log2)])])
+            }
+            _ => SweepGrid::new(vec![inference_axis]),
+        }
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -106,6 +121,7 @@ mod tests {
             k: 8192.into(),
             dtype: DType::Bf16,
             local_ppm: vec![300_000, 200_000],
+            max_global_expert_selections: None,
         }
     }
 
@@ -178,6 +194,21 @@ mod tests {
             axis.windows(2).all(|w| w[0] < w[1]),
             "axis must be strictly increasing"
         );
+    }
+
+    /// 推理（None）的网格不变、身份里没有这个字段；训练的上界把轴接到不小于上界的 2 的幂。
+    #[test]
+    fn training_upper_bound_extends_axis_without_touching_inference_identity() {
+        let inference_axis = GroupedGemmSpec::sweep_grid(&config()).axes()[0].clone();
+        assert_eq!(*inference_axis.last().unwrap(), 65536.0);
+        assert!(config().identity().get("max_global_expert_selections").is_none());
+
+        let mut training = config();
+        training.max_global_expert_selections = Some(3_000_000);
+        let training_axis = GroupedGemmSpec::sweep_grid(&training).axes()[0].clone();
+        assert_eq!(training_axis[..inference_axis.len()], inference_axis[..]);
+        assert_eq!(training_axis[inference_axis.len()..], [131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, 4194304.0]);
+        assert_eq!(training.identity()["max_global_expert_selections"], serde_json::json!(3_000_000));
     }
 
     #[test]

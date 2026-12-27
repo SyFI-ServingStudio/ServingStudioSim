@@ -554,7 +554,7 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::log::CostLogEntry;
-    use crate::timing::{CostManifest, CoverageFlags, FlatCostNode, LeafDesc, Metrics4};
+    use crate::timing::{CostManifest, CostNode, CoverageFlags, LeafDesc, Metrics4};
 
     /// Slots per row on the GLM-5.2 EP8 unified run whose writer thread showed
     /// backpressure (`logs/20260810_1_*`: 975,624 rows x 1,271 slots).
@@ -848,15 +848,14 @@ mod tests {
         use crate::timing::kernels::SingleGemmKernelInput;
 
         let dir = tempdir().unwrap();
-        let manifest = CostManifest {
-            slots: vec![LeafDesc {
+        let manifest = CostManifest::of_tree(
+            vec![LeafDesc {
                 name: "m.test".to_owned(),
                 kind: "unit".to_owned(),
                 kernel_config: serde_json::json!({"shape": 1, "backends": ["torch"]}),
             }],
-            nodes: vec![FlatCostNode::Leaf(0)],
-            node_labels: vec![None],
-        };
+            &CostNode::Leaf(0),
+        );
         let doc = CostManifestDoc::single("iter", manifest);
         let mut logger = CostLogger::open(dir.path(), "main", WorkerId(0), &doc).unwrap();
         for iter_id in 0..64u64 {
@@ -952,15 +951,14 @@ mod tests {
     #[test]
     fn writes_pool_worker_scoped_cost_artifacts() {
         let dir = tempdir().unwrap();
-        let manifest = CostManifest {
-            slots: vec![LeafDesc {
+        let manifest = CostManifest::of_tree(
+            vec![LeafDesc {
                 name: "m.test".to_owned(),
                 kind: "unit".to_owned(),
                 kernel_config: serde_json::json!({"shape": 1, "backends": ["torch"]}),
             }],
-            nodes: vec![FlatCostNode::Leaf(0)],
-            node_labels: vec![None],
-        };
+            &CostNode::Leaf(0),
+        );
 
         let doc = CostManifestDoc::single("iter", manifest);
         let mut logger = CostLogger::open(dir.path(), "decode", WorkerId(7), &doc).unwrap();
@@ -1031,15 +1029,14 @@ mod tests {
     fn one_slot_doc() -> CostManifestDoc {
         CostManifestDoc::single(
             "iter",
-            CostManifest {
-                slots: vec![LeafDesc {
+            CostManifest::of_tree(
+                vec![LeafDesc {
                     name: "m.test".to_owned(),
                     kind: "unit".to_owned(),
                     kernel_config: serde_json::json!({"shape": 1, "backends": ["torch"]}),
                 }],
-                nodes: vec![FlatCostNode::Leaf(0)],
-                node_labels: vec![None],
-            },
+                &CostNode::Leaf(0),
+            ),
         )
     }
 

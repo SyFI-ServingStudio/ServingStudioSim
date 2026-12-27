@@ -89,6 +89,7 @@ impl NativeMoeExpertComputeLocalWorklet {
                 k: cfg.hidden.clone(),
                 dtype: cfg.dtype,
                 local_ppm: cfg.local_ppm.clone(),
+                max_global_expert_selections: None,
             },
             act: ElementwiseKernelConfig {
                 backends: cfg.act_backends.clone(),
@@ -103,6 +104,7 @@ impl NativeMoeExpertComputeLocalWorklet {
                 k: cfg.moe_intermediate.clone(),
                 dtype: cfg.dtype,
                 local_ppm: cfg.local_ppm.clone(),
+                max_global_expert_selections: None,
             },
             experts_per_gpu,
             activation_dtype_bytes,

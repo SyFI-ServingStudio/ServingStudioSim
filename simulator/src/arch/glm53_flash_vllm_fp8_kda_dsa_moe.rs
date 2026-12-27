@@ -83,7 +83,8 @@ use crate::timing::kernels::all_reduce_fusion::fused_all_reduce_refusal;
 use crate::timing::kernels::{
     AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput,
     AllReduceFusionSpec, AllReduceKernel, AllReduceKernelConfig, AllReduceKernelInput,
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, GemmFp32OutputKernel,
+    GemmFp32OutputKernelInput,
     KdaRecoverSSMCommitKernelConfig, MhcFusedPostPreRmsNormKernel, MhcPreRmsNormKernel,
     MhcRmsNormKernelConfig, MhcRmsNormKernelInput, RmsNormKernel, RmsNormKernelConfig,
     RmsNormKernelInput, SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
@@ -92,13 +93,15 @@ use crate::timing::{
     BuildError, CostManifest, CostNode, CostTree, CostTreeBuilder, Dim, Evaluator, FlatCostNode,
     LeafMetrics, PerfApiBridge, Probe, SlotInput,
 };
+use crate::worklet::glm53_common::push_or_zero;
 use crate::worklet::{
-    Glm53DsaAttnLocalWorklet, Glm53DsaAttnLocalWorkletConfig, Glm53DsaAttnLocalWorkletInput,
-    Glm53DsaAttnLocalWorkletResolved, Glm53KdaAttnLocalWorklet, Glm53KdaAttnLocalWorkletConfig,
-    Glm53KdaAttnLocalWorkletInput, Glm53KdaAttnLocalWorkletResolved, Glm53MlpLocalWorklet,
-    Glm53MlpLocalWorkletConfig, Glm53MlpLocalWorkletInput, Glm53MlpLocalWorkletResolved,
-    Glm53MoeRouterLocalWorklet, Glm53MoeRouterLocalWorkletConfig, Glm53MoeRouterLocalWorkletInput,
-    Glm53RoutedMoeLocalWorklet, Glm53RoutedMoeLocalWorkletConfig, Glm53RoutedMoeLocalWorkletInput,
+    DsaGlue, Glm53DsaAttnLocalWorklet, Glm53DsaAttnLocalWorkletConfig,
+    Glm53DsaAttnLocalWorkletInput, Glm53DsaAttnLocalWorkletResolved, Glm53KdaAttnLocalWorklet,
+    Glm53KdaAttnLocalWorkletConfig, Glm53KdaAttnLocalWorkletInput,
+    Glm53KdaAttnLocalWorkletResolved, Glm53MlpLocalWorklet, Glm53MlpLocalWorkletConfig,
+    Glm53MlpLocalWorkletInput, Glm53MlpLocalWorkletResolved, Glm53MoeRouterLocalWorklet,
+    Glm53MoeRouterLocalWorkletConfig, Glm53MoeRouterLocalWorkletInput, Glm53RoutedMoeLocalWorklet,
+    Glm53RoutedMoeLocalWorkletConfig, Glm53RoutedMoeLocalWorkletInput,
     Glm53RoutedMoeLocalWorkletResolved, Glm53WeightPrecision, RECOVERSSM_CUTE_BACKENDS,
 };
 
@@ -123,6 +126,11 @@ const FP8_QUANT_BACKENDS: &[&str] = &["vllm_cuda"];
 const ROUTER_GEMM_BACKENDS: &[&str] = &["torch_cublas"];
 const FP32_GEMM_BACKENDS: &[&str] = &["torch_cublas"];
 const ELEMENTWISE_BACKENDS: &[&str] = &["triton"];
+/// The fork runs the DSA index plumbing as eager torch ops.
+pub const EAGER_TORCH_BACKENDS: &[&str] = &["torch_vllm"];
+/// `a1q_scale.t().contiguous()` is a strided torch copy.
+const SCALE_TRANSPOSE_BACKENDS: &[&str] = &["torch_strided_copy"];
+const FP8_QUANT_GROUP_SIZE: u32 = 128;
 pub(crate) const MHC_BACKENDS: &[&str] = &["vllm_tilelang"];
 const RMS_NORM_BACKENDS: &[&str] = &["vllm_cuda"];
 const KDA_BACKENDS: &[&str] = &["vllm_triton"];
@@ -630,7 +638,10 @@ pub struct Glm53FlashVllmConfigs {
     /// The all-reduce vLLM falls back to above FlashInfer's workspace cap.
     pub large_all_reduce: AllReduceKernelConfig,
     /// Routed-input copy ahead of routing, and the shared + routed combine.
-    pub moe_input_glue: ElementwiseKernelConfig,
+    /// The FP32 scale transpose between the routed input quant and the FP8
+    /// fused MoE: `[rows, hidden / 128]` to `[hidden / 128, rows]`
+    /// (`trtllm_fp8_moe.py:474`, vLLM 3f667d7eb). The NVFP4 path has none.
+    pub routed_scale_transpose: Option<ElementwiseKernelConfig>,
     pub moe_combine_glue: ElementwiseKernelConfig,
     pub hc_contract_mean: ElementwiseKernelConfig,
     pub final_norm: RmsNormKernelConfig,
@@ -795,14 +806,14 @@ pub fn build_configs(
             static_quant_backends: STATIC_QUANT_BACKENDS.to_vec(),
             pooled_index_update_backends: POOLED_INDEX_UPDATE_BACKENDS.to_vec(),
             elementwise_backends: ELEMENTWISE_BACKENDS.to_vec(),
-            fork_glue_backends: Vec::new(),
+            fork_glue_backends: EAGER_TORCH_BACKENDS.to_vec(),
             mla_layout_copies: parallel.kernel_path.mla_layout_copies,
             indexer_max_logits_bytes: u64::from(parallel.kernel_path.indexer_max_logits_mb)
                 * 1024
                 * 1024,
             decode_next_n: 1,
             decode_indexer: Default::default(),
-            glue: Default::default(),
+            glue: DsaGlue::ForkLaunchList,
             front: Default::default(),
         },
         dense_ffn: mlp(
@@ -844,7 +855,13 @@ pub fn build_configs(
             num_gpus: tp,
             fabric: Fabric::Nvlink,
         },
-        moe_input_glue: ew(hidden_bytes, hidden_bytes),
+        routed_scale_transpose: matches!(model.quant, Glm53FlashQuant::Fp8Block).then(|| {
+            let scale_bytes = model.hidden / FP8_QUANT_GROUP_SIZE * DType::Fp32.size_bytes();
+            ElementwiseKernelConfig {
+                backends: SCALE_TRANSPOSE_BACKENDS.to_vec(),
+                ..ew(scale_bytes, scale_bytes)
+            }
+        }),
         moe_combine_glue: ew(2 * hidden_bytes, hidden_bytes),
         hc_contract_mean: ew(stream_bytes, hidden_bytes),
         final_norm: RmsNormKernelConfig {
@@ -920,7 +937,10 @@ enum Attention {
 struct MoeBlock {
     name: String,
     router: Glm53MoeRouterLocalWorklet,
-    input_glue: Op<ElementwiseKernel>,
+    /// The routed experts compute the gate again from the same input.
+    gate_recompute: Op<GemmFp32OutputKernel>,
+    /// `None` for NVFP4 routed experts.
+    scale_transpose: Option<Op<ElementwiseKernel>>,
     shared_expert: Glm53MlpLocalWorklet,
     routed: Vec<Glm53RoutedMoeLocalWorklet>,
     combine_glue: Op<ElementwiseKernel>,
@@ -928,26 +948,28 @@ struct MoeBlock {
 
 impl MoeBlock {
     /// Router, then per EP rank: that rank's shared expert concurrent with its
-    /// routed slice (a contended `Max`), plus serial copies of both for
+    /// routed branch (a contended `Max`), plus serial copies of both for
     /// batches too large for the aux stream. One of the two pairs is filled
-    /// per iteration; INV-1 fixes the shape.
+    /// per iteration; INV-1 fixes the shape. The routed branch is the gate
+    /// recompute, the routed slice and the scale transpose, which launches
+    /// between the slice's quant and its fused call; the order inside a `Sum`
+    /// does not change the cost.
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let ep = self.routed.len();
         let router = self.router.compile(builder);
-        let input_glue = self.input_glue.compile(builder);
         let ranks = self
             .routed
             .iter()
             .map(|routed| {
                 let concurrent_shared = self.shared_expert.compile(builder);
-                let concurrent_routed = routed.compile(builder);
+                let concurrent_routed = self.compile_routed_branch(routed, builder);
                 CostNode::Sum(vec![
                     CostNode::Parallel {
                         overlap: SHARED_EXPERTS_STREAM_OVERLAP,
                         children: vec![concurrent_shared, concurrent_routed],
                     },
-                    routed.compile(builder),
                     self.shared_expert.compile(builder),
+                    self.compile_routed_branch(routed, builder),
                 ])
             })
             .collect();
@@ -959,7 +981,6 @@ impl MoeBlock {
             ),
             child: Box::new(CostNode::Sum(vec![
                 router,
-                input_glue,
                 CostNode::Labeled {
                     label: format!("{}.ep_ranks (max over EP ranks)", self.name),
                     child: Box::new(CostNode::Max {
@@ -972,11 +993,39 @@ impl MoeBlock {
         }
     }
 
+    fn compile_routed_branch(
+        &self,
+        routed: &Glm53RoutedMoeLocalWorklet,
+        builder: &mut CostTreeBuilder,
+    ) -> CostNode {
+        let mut leaves = vec![
+            self.gate_recompute.compile(builder),
+            routed.compile(builder),
+        ];
+        leaves.extend(self.scale_transpose.as_ref().map(|op| op.compile(builder)));
+        CostNode::Sum(leaves)
+    }
+
+    /// Zero `num_tokens` pushes zeros.
+    fn eval_routed_branch(
+        &self,
+        routed: &Glm53RoutedMoeLocalWorklet,
+        num_tokens: u32,
+        ev: &mut Evaluator,
+    ) {
+        let zero = num_tokens == 0;
+        let gate = GemmFp32OutputKernelInput { m: num_tokens };
+        push_or_zero(&self.gate_recompute, gate, zero, ev);
+        routed.eval(&Glm53RoutedMoeLocalWorkletInput { num_tokens }, ev);
+        if let Some(transpose) = &self.scale_transpose {
+            push_or_zero(transpose, ElementwiseKernelInput { num_tokens }, zero, ev);
+        }
+    }
+
     fn eval(&self, num_tokens: u32, ev: &mut Evaluator) {
         let overlapped = num_tokens <= SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD;
         self.router
             .eval(&Glm53MoeRouterLocalWorkletInput { num_tokens }, ev);
-        push(&self.input_glue, ElementwiseKernelInput { num_tokens }, ev);
         let shared = Glm53MlpLocalWorkletInput { num_tokens };
         // Zero tokens pushes zeros: exactly one of the two copies runs.
         let (concurrent_tokens, serial_tokens) = if overlapped {
@@ -986,19 +1035,9 @@ impl MoeBlock {
         };
         for routed in &self.routed {
             self.shared_expert.eval_or_zero(&shared, !overlapped, ev);
-            routed.eval(
-                &Glm53RoutedMoeLocalWorkletInput {
-                    num_tokens: concurrent_tokens,
-                },
-                ev,
-            );
-            routed.eval(
-                &Glm53RoutedMoeLocalWorkletInput {
-                    num_tokens: serial_tokens,
-                },
-                ev,
-            );
+            self.eval_routed_branch(routed, concurrent_tokens, ev);
             self.shared_expert.eval_or_zero(&shared, overlapped, ev);
+            self.eval_routed_branch(routed, serial_tokens, ev);
         }
         push(
             &self.combine_glue,
@@ -1217,16 +1256,29 @@ pub(crate) fn build_layer_group(
                 router: Glm53MoeRouterLocalWorklet::build(
                     format!("{m}.router"),
                     Glm53MoeRouterLocalWorklet::resolve_config(&cfg.router),
-                    false,
+                    true,
                     bridge,
                 )?,
-                input_glue: atomic(
+                gate_recompute: atomic(
                     m,
-                    "input_glue",
-                    cfg.moe_input_glue.clone(),
-                    ElementwiseKernel::build,
+                    "router.gate_recompute",
+                    Glm53MoeRouterLocalWorklet::resolve_config(&cfg.router),
+                    GemmFp32OutputKernel::build,
                     bridge,
                 )?,
+                scale_transpose: cfg
+                    .routed_scale_transpose
+                    .clone()
+                    .map(|transpose| {
+                        atomic(
+                            m,
+                            "routed_scale_transpose",
+                            transpose,
+                            ElementwiseKernel::build,
+                            bridge,
+                        )
+                    })
+                    .transpose()?,
                 shared_expert: Glm53MlpLocalWorklet::build(
                     format!("{m}.shared_expert"),
                     resolved.shared_expert.clone(),
@@ -2237,9 +2289,9 @@ mod tests {
             Some(4 * block_bytes)
         );
         assert_eq!((ep8.gpus_per_replica(), ep8.num_attn_shards()), (8, 8));
-        let moe = |ranks: usize| 2 + 2 + ranks * 14;
+        let moe = |ranks: usize| 2 + ranks * 18;
         let kda_dense = 6 + 12 + 5;
-        let total = |ranks| 4 + 2 * kda_dense + (6 + 31 + moe(ranks)) + (6 + 12 + moe(ranks)) + 4;
+        let total = |ranks| 4 + 2 * kda_dense + (6 + 52 + moe(ranks)) + (6 + 12 + moe(ranks)) + 4;
         assert_eq!(ep8.n_slots, total(8));
         assert_eq!(built_with(layout(4, false)).n_slots, total(1));
         assert_eq!(built_with(layout(8, false)).n_slots, total(1));
@@ -2354,12 +2406,12 @@ mod tests {
     fn compiled_tree_has_a_fixed_slot_count() {
         let model = built();
         // Prologue 4 (the all-reduce is a fused + large pair); per group:
-        // 2 boundaries + 2 all-reduce pairs + attention (KDA 12, DSA 31) +
-        // FFN (dense 5; MoE 2 router + 2 glue + 4 ranks x (concurrent 5 + 2,
-        // serial 2 + 5)); epilogue 4.
+        // 2 boundaries + 2 all-reduce pairs + attention (KDA 12, DSA 52) +
+        // FFN (dense 5; MoE router + add + 4 ranks x 2 x (shared 5 + routed
+        // branch 4: gate recompute, quant, scale transpose, fused MoE)); epilogue 4.
         let kda_dense = 6 + 12 + 5;
-        let dsa_moe = 6 + 31 + 60;
-        let kda_moe = 6 + 12 + 60;
+        let dsa_moe = 6 + 52 + 74;
+        let kda_moe = 6 + 12 + 74;
         assert_eq!(model.n_slots, 4 + 2 * kda_dense + dsa_moe + kda_moe + 4);
         assert_eq!(model.cost_log_manifest().slots.len(), model.n_slots);
     }
@@ -2382,17 +2434,17 @@ mod tests {
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_fp8_kda_dsa_moe_unified.json"
                     ),
-                    125,
+                    146,
                 ),
                 (
                     layout(8, true),
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_fp8_kda_dsa_moe_unified_ep8.json"
                     ),
-                    141,
+                    162,
                 ),
-                (layout(4, false), moe_tp, 113),
-                (layout(8, false), moe_tp, 113),
+                (layout(4, false), moe_tp, 134),
+                (layout(8, false), moe_tp, 134),
             ],
         );
     }
@@ -2402,8 +2454,8 @@ mod tests {
         let moe_tp = include_str!(
             "../../../model/work/location_maps/glm53_flash_vllm_nvfp4_kda_dsa_moe_unified_moe_tp.json"
         );
-        // Each MoE layer group's shared expert loses its two quant leaves:
-        // 2 groups x 2 leaves fewer than FP8.
+        // Each MoE layer group loses its shared expert's two quant leaves and
+        // the scale transpose: 2 groups x 3 leaves fewer than FP8.
         assert_map_covers(
             &nvfp4_model_cfg(),
             "glm53_flash_vllm_nvfp4_kda_dsa_moe",
@@ -2413,17 +2465,17 @@ mod tests {
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_nvfp4_kda_dsa_moe_unified.json"
                     ),
-                    121,
+                    140,
                 ),
                 (
                     layout(8, true),
                     include_str!(
                         "../../../model/work/location_maps/glm53_flash_vllm_nvfp4_kda_dsa_moe_unified_ep8.json"
                     ),
-                    137,
+                    156,
                 ),
-                (layout(4, false), moe_tp, 109),
-                (layout(8, false), moe_tp, 109),
+                (layout(4, false), moe_tp, 128),
+                (layout(8, false), moe_tp, 128),
             ],
         );
     }

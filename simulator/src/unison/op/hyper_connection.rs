@@ -1,0 +1,201 @@
+//! 低秩门控的 hyper-connection（HC）→ L1 `hc_combine_norm`、`hc_combine`、`grouped_rms_norm`、`scaled_silu`、`hc_gate_mix`。
+//!
+//! 残差流是 [rows, stream_count·hidden]，每 hidden 列是一路。子层的输出不马上写回流，留成 [`PendingCombine`]，由下一个 HC 模块的
+//! 第一个 kernel 写回，顺便做每路各自的 RMSNorm。三个 `hc_*` kernel 和 mHC 共用同一套 config 和 Input。
+
+use std::marker::PhantomData;
+
+use crate::timing::kernels::engine::{Kernel, KernelSpec};
+use crate::timing::kernels::{
+    GroupedRmsNormKernel, GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineNormSpec, HcCombineSpec, HcGateMixSpec,
+    MhcRmsNormKernelConfig, MhcRmsNormKernelInput, ScaledSiluKernel, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,
+};
+use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use crate::unison::batch::{IterationBatch, RowCountSource};
+use crate::unison::dsl::{self, Extent, NewOutput, Tensor};
+use crate::unison::op::{eval_atomic_op, BuiltOp, OpDescription};
+
+/// 还没写回残差流的子层输出。
+#[derive(Clone, Copy, Debug)]
+pub struct PendingCombine {
+    /// [rows, hidden]。
+    pub sublayer_output: Tensor,
+    /// 每路的写回 logits [rows, stream_count]；None 是每路系数都为 1。
+    pub injection: Option<Tensor>,
+}
+
+impl PendingCombine {
+    fn reads(self) -> impl Iterator<Item = Tensor> {
+        [Some(self.sublayer_output), self.injection].into_iter().flatten()
+    }
+}
+
+/// 把 pending 写回流（原地），同时给每路做 RMSNorm。weight 是 [stream_count, hidden]。返回归一化后的流 [rows, stream_count·hidden]。
+pub fn hc_combine_norm(name: &str, pending: PendingCombine, streams: Tensor, weight: Tensor) -> Tensor {
+    let info = dsl::tensor_info(streams);
+    let output = NewOutput { name: format!("{name}.output"), shape: info.shape.clone(), dtype: info.dtype };
+    let reads = pending.reads().chain([streams, weight]).collect();
+    let stream_count = dsl::tensor_info(weight).shape[0].fixed().get();
+    dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineNormSpec>::new(name, streams, stream_count)), reads, vec![output], vec![streams])[0]
+}
+
+/// 只把 pending 写回流（原地）：下一个用流的不是 HC 模块。
+pub fn hc_combine(name: &str, pending: PendingCombine, streams: Tensor, stream_count: u32) {
+    let reads = pending.reads().chain([streams]).collect();
+    dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineSpec>::new(name, streams, stream_count)), reads, vec![], vec![streams]);
+}
+
+/// 归一化后的各路按门加权平均成子层的输入 [rows, hidden]。gate 与 normed_streams 同形。
+pub fn hc_gate_mix(name: &str, normed_streams: Tensor, gate: Tensor, stream_count: u32) -> Tensor {
+    let info = dsl::tensor_info(normed_streams);
+    dsl::expect_shape(name, gate, &info.shape);
+    let output = NewOutput { name: format!("{name}.output"), shape: vec![info.shape[0].clone(), Extent::Fixed(info.last_fixed_dimension().clone() / stream_count)], dtype: info.dtype };
+    dsl::record_op(name, Box::new(StreamOpDescription::<HcGateMixSpec>::new(name, normed_streams, stream_count)), vec![normed_streams, gate], vec![output], vec![])[0]
+}
+
+/// 一行分成几段、每段各自做 RMSNorm。weight 是 [段数, 段宽]。返回同形的张量。
+pub fn grouped_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
+    let info = dsl::tensor_info(input);
+    let (group_count, group_width) = weight_groups(weight);
+    assert_eq!(info.last_fixed_dimension().get(), group_count * group_width.get(), "{name}: 输入宽度应为段数·段宽");
+    let op_description = GroupedRmsNormOpDescription {
+        config: GroupedRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: group_width, num_groups: group_count, hidden_dtype: info.dtype },
+        row_count_source: info.row_count_source(),
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: info.shape.clone(), dtype: info.dtype };
+    dsl::record_op(name, Box::new(op_description), vec![input, weight], vec![output], vec![])[0]
+}
+
+/// 输入除以一个常数再过 SiLU。常数不影响时间，不进 config。
+pub fn scaled_silu(name: &str, input: Tensor) -> Tensor {
+    let info = dsl::tensor_info(input);
+    let op_description = ScaledSiluOpDescription {
+        config: ScaledSiluKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), width: info.last_fixed_dimension().clone(), hidden_dtype: info.dtype },
+        row_count_source: info.row_count_source(),
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: info.shape.clone(), dtype: info.dtype };
+    dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
+}
+
+fn weight_groups(weight: Tensor) -> (u32, Dim) {
+    let info = dsl::tensor_info(weight);
+    let [group_count, group_width] = info.shape.as_slice() else { panic!("{} 应为 [段数, 段宽]", info.name) };
+    (group_count.fixed().get(), group_width.fixed().clone())
+}
+
+/// 三个 `hc_*` kernel：config 都是流的形状，Input 都是行数，只有 L1 kind 不同。
+struct StreamOpDescription<Spec> {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+    spec: PhantomData<fn() -> Spec>,
+}
+
+impl<Spec> StreamOpDescription<Spec> {
+    fn new(name: &str, streams: Tensor, stream_count: u32) -> Self {
+        let info = dsl::tensor_info(streams);
+        let width = info.last_fixed_dimension().clone();
+        assert_eq!(width.get() % stream_count, 0, "{name}: 流的宽度 {} 不是路数 {stream_count} 的整数倍", width.get());
+        StreamOpDescription {
+            config: MhcRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden_size: width / stream_count, hc_mult: stream_count, hidden_dtype: info.dtype },
+            row_count_source: info.row_count_source(),
+            spec: PhantomData,
+        }
+    }
+}
+
+impl<Spec> OpDescription for StreamOpDescription<Spec>
+where
+    Spec: KernelSpec<Config = MhcRmsNormKernelConfig, Input = MhcRmsNormKernelInput>,
+{
+    fn fold_key(&self) -> String {
+        format!("{} {:?} num_tokens={:?}", Spec::KIND, self.config, self.row_count_source)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<Spec>(call_name, config.compute_dtype())?;
+        let kernel = Kernel::<Spec>::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltStreamOp { name, kernel, row_count_source: self.row_count_source }))
+    }
+}
+
+struct BuiltStreamOp<Spec: KernelSpec> {
+    name: String,
+    kernel: Kernel<Spec>,
+    row_count_source: RowCountSource,
+}
+
+impl<Spec> BuiltOp for BuiltStreamOp<Spec>
+where
+    Spec: KernelSpec<Config = MhcRmsNormKernelConfig, Input = MhcRmsNormKernelInput>,
+{
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+}
+
+struct GroupedRmsNormOpDescription {
+    config: GroupedRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl OpDescription for GroupedRmsNormOpDescription {
+    fn fold_key(&self) -> String {
+        format!("grouped_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<GroupedRmsNormSpec>(call_name, config.compute_dtype())?;
+        let kernel = GroupedRmsNormKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltGroupedRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
+    }
+}
+
+struct BuiltGroupedRmsNormOp {
+    name: String,
+    kernel: GroupedRmsNormKernel,
+    row_count_source: RowCountSource,
+}
+
+impl BuiltOp for BuiltGroupedRmsNormOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        eval_atomic_op(&self.kernel, GroupedRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+}
+
+struct ScaledSiluOpDescription {
+    config: ScaledSiluKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl OpDescription for ScaledSiluOpDescription {
+    fn fold_key(&self) -> String {
+        format!("scaled_silu {:?} num_tokens={:?}", self.config, self.row_count_source)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<ScaledSiluSpec>(call_name, config.compute_dtype())?;
+        let kernel = ScaledSiluKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltScaledSiluOp { name, kernel, row_count_source: self.row_count_source }))
+    }
+}
+
+struct BuiltScaledSiluOp {
+    name: String,
+    kernel: ScaledSiluKernel,
+    row_count_source: RowCountSource,
+}
+
+impl BuiltOp for BuiltScaledSiluOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        eval_atomic_op(&self.kernel, ScaledSiluKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    }
+}

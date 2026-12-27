@@ -40,6 +40,8 @@ tower-http = { version = "0.6", features = ["compression-br", "compression-gzip"
 # Per-iteration alignment shards are one zstd frame per record (12x smaller on
 # a large capture); already in the tree through parquet.
 zstd = "0.13"
+# 计时规则的唯一实现和 cost_manifest 的格式，和 simulator 共用（不依赖 PyO3）。
+cost-tree = { path = "../../simulator/cost-tree" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
 # Pure-Rust linear algebra — used only by `src/pca.rs` for the symmetric

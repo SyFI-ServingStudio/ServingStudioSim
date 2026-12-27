@@ -207,7 +207,7 @@ selected node's CostTree wall fold times its physical-GPU count, read from
 idle), then `r2_balanced`, `r3_per_config_best`,
 `r4a_sustained_limit`, `r4b_achievable_limit` and `r5_hardware_limit`, which
 are the whole-run per-leaf substitution (`fold::leaf_limits`) folded from the
-selected node with the same `BalancedFold`, so a rung means the same at every
+selected node with the same balanced attribution, so a rung means the same at every
 scope, communication leaves included (limited by link rates). Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
 locked R3 = R2. `r6_segmented_necessary` and `r7_scope_fused_necessary` require
 an exact semantic location map plus a reconciling `model.work` label for every
@@ -232,7 +232,7 @@ saturated-batch basis as unlocked R3..R5; locked mode labels the actual batch.
 - R0/R1 are exact SQL sums over every row; R2..R5 fold a 1-in-`stride`-iteration
   sample (rates are near-constant across iterations) **anchored to the exact R1**
   by the sampled ratio, so the ladder stays monotone and the buckets stay exact.
-- The balanced fold (`trace::manifest::BalancedFold`) re-evaluates each sampled
+- The balanced fold (`cost_tree::Attribution` with `RankFold::Balanced`) re-evaluates each sampled
   row's tree once for R2..R5: rank `Max` → mean/overlap, stream `Parallel` →
   max/overlap (its slowest child for that rung). The same walk attributes each
   rung to the leaves, so per-worker totals and the per-kernel attribution add up.

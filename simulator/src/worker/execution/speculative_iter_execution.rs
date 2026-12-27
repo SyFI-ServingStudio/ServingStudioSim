@@ -356,11 +356,7 @@ mod tests {
         }
 
         fn cost_log_manifest(&self) -> CostManifest {
-            CostManifest {
-                slots: Vec::new(),
-                nodes: Vec::new(),
-                node_labels: Vec::new(),
-            }
+            CostManifest::empty()
         }
 
         fn kv_cache_layout(&self) -> crate::arch::kv_layout::KvCacheLayout {

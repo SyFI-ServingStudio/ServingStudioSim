@@ -84,7 +84,7 @@ const SOFTMAX_SCALE_DENOMINATOR: u32 = 16;
 /// `layers/communicator.py:162-179`); the workspace is pre-sized for it
 /// (`model_executor/runner/base_runner.py:265-276`). vLLM's byte cap (1 MiB =
 /// 85 tokens at TP8) does not apply to SGLang.
-const SGLANG_MAX_FUSED_TOKENS: u32 = 2_048;
+pub(crate) const SGLANG_MAX_FUSED_TOKENS: u32 = 2_048;
 const FULL_INDEX_LAYERS: [u32; 21] = [
     0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74,
 ];
@@ -1132,6 +1132,7 @@ impl Glm52SglangNvfp4TpDsaMoeModel {
         );
 
         if let Some(mtp) = &self.mtp {
+            let mtp_slots = ev.filled();
             mtp.prelude.eval(
                 &Glm52MtpPreludeLocalWorkletInput {
                     batch_tokens: group.decode_tokens,
@@ -1145,6 +1146,11 @@ impl Glm52SglangNvfp4TpDsaMoeModel {
                 },
                 ev,
             );
+            // The MTP layer drafts for decode requests only; without one it launches
+            // nothing, while the routed experts price 0 rows by extrapolation.
+            if group.decode_tokens == 0 {
+                ev.zero_from(mtp_slots);
+            }
         }
     }
 }
@@ -1207,22 +1213,22 @@ impl IterwiseUnifiedModel for Glm52SglangNvfp4TpDsaMoeModel {
 }
 
 #[derive(Clone, Debug)]
-struct NormalizedGroup {
-    batch_tokens: u32,
+pub(crate) struct NormalizedGroup {
+    pub(crate) batch_tokens: u32,
     decode_tokens: u32,
-    request_count: u32,
+    pub(crate) request_count: u32,
     decode_context: Option<u32>,
-    attention_input: SglangGlm52DsaAttnLocalWorkletInput,
+    pub(crate) attention_input: SglangGlm52DsaAttnLocalWorkletInput,
 }
 
 #[derive(Clone, Debug)]
-struct NormalizedBatch {
-    group: NormalizedGroup,
+pub(crate) struct NormalizedBatch {
+    pub(crate) group: NormalizedGroup,
     total_tokens: u32,
 }
 
 impl NormalizedBatch {
-    fn decode_only(&self) -> Self {
+    pub(crate) fn decode_only(&self) -> Self {
         let context_lens = self
             .group
             .attention_input
@@ -1255,7 +1261,7 @@ impl NormalizedBatch {
     }
 }
 
-fn normalize_input(
+pub(crate) fn normalize_input(
     input: &UnifiedArchInput,
     max_model_len: u32,
 ) -> std::result::Result<NormalizedBatch, String> {
@@ -1406,7 +1412,7 @@ where
 /// every TP rank, but give every layer an index key (`IndexKeyCache` spans the
 /// pool's `layer_num`), shared or not. The MTP layer adds its latent and,
 /// unless it shares the previous layer's index, its key.
-fn kv_cache_layout(tp_size: u16, mtp_mode: Glm52MtpMode) -> KvCacheLayout {
+pub(crate) fn kv_cache_layout(tp_size: u16, mtp_mode: Glm52MtpMode) -> KvCacheLayout {
     let (mtp_mla, mtp_index) = match mtp_mode {
         Glm52MtpMode::Off => (0, 0),
         Glm52MtpMode::FullIndex => (1, 1),
