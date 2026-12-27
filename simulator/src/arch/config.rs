@@ -281,9 +281,8 @@ const fn default_glm53_flash_mla_layout_copies() -> bool {
     true
 }
 
-/// vLLM's default `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (`vllm/envs.py`).
 const fn default_glm53_flash_indexer_max_logits_mb() -> u32 {
-    512
+    crate::op::attention::vllm_prefill_chunks::VLLM_INDEXER_MAX_LOGITS_MB
 }
 
 /// A speculative GLM must actually run its MTP layer, so unlike the ordinary

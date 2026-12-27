@@ -43,12 +43,14 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{compute_capability, sm_count};
+use crate::op::attention::vllm_prefill_chunks::{
+    build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget,
+};
 use crate::op::attention::{
     Glm53KpoolSparseMlaConfig, Glm53KpoolSparseMlaInput, Glm53KpoolSparseMlaOp,
 };
 use crate::op::Op;
 use crate::timing::bridge::DType;
-use crate::timing::kernels::dsa_topk_prefill::takes_row_starts;
 use crate::timing::kernels::sparse_indexer_topk::COOPERATIVE_MAX_ROWS;
 use crate::timing::kernels::{
     BatchedGemmKernel, BatchedGemmKernelConfig, BatchedGemmKernelInput,
@@ -62,11 +64,11 @@ use crate::timing::kernels::{
     DsaPooledIndexCacheUpdateKernel, DsaPooledIndexCacheUpdateKernelConfig,
     DsaPooledIndexCacheUpdateKernelInput, DsaPooledTopkPageTableKernel,
     DsaPooledTopkPageTableKernelConfig, DsaPooledTopkPageTableKernelInput, DsaTopkPrefillKernel,
-    DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, ElementwiseKernel,
-    ElementwiseKernelConfig, ElementwiseKernelInput, Fp32RowSplitLayerNormKernel,
-    Fp32RowSplitLayerNormKernelConfig, Fp32RowSplitLayerNormKernelInput, GemmFp32OutputKernel,
-    GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput, HadamardFp8QuantKernel,
-    HadamardFp8QuantKernelConfig, HadamardFp8QuantKernelInput, HadamardFp8QuantWeightScaleKernel,
+    DsaTopkPrefillKernelConfig, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    Fp32RowSplitLayerNormKernel, Fp32RowSplitLayerNormKernelConfig,
+    Fp32RowSplitLayerNormKernelInput, GemmFp32OutputKernel, GemmFp32OutputKernelConfig,
+    GemmFp32OutputKernelInput, HadamardFp8QuantKernel, HadamardFp8QuantKernelConfig,
+    HadamardFp8QuantKernelInput, HadamardFp8QuantWeightScaleKernel,
     HadamardFp8QuantWeightScaleKernelConfig, HadamardFp8QuantWeightScaleKernelInput,
     QKvRmsNormKernel, QKvRmsNormKernelConfig, QKvRmsNormKernelInput, SingleGemmKernel,
     SingleGemmKernelConfig, SingleGemmKernelInput, StaticFp8QuantKernel,
@@ -1048,32 +1050,8 @@ impl Glm53DsaAttnLocalWorklet {
             resolved,
         };
         worklet.check_front_backends()?;
-        // The backends as built, after any run-config override.
         let topk = &worklet.topk_prefill;
-        let backends = topk.kernel.config.backends.clone();
-        let packed: Vec<&'static str> = backends
-            .iter()
-            .copied()
-            .filter(|&backend| takes_row_starts(backend))
-            .collect();
-        if packed.is_empty() {
-            return Err(BuildError::NoBackendForLaunch {
-                kind: "dsa_topk_prefill",
-                role: topk.name.clone(),
-                backends,
-                launch: "a launch packing several requests (row starts)",
-            });
-        }
-        if packed.len() < backends.len() {
-            worklet.topk_prefill_packed = Some(Arc::new(DsaTopkPrefillKernel::build(
-                format!("{}.packed", topk.name),
-                DsaTopkPrefillKernelConfig {
-                    backends: packed,
-                    ..topk.kernel.config.clone()
-                },
-                bridge,
-            )?));
-        }
+        worklet.topk_prefill_packed = build_packed_topk(&topk.kernel, &topk.name, bridge)?;
         // The fork's "auto" chain runs `cooperative_topk` up to 64 rows and
         // its long-row kernel past it; checked on the backends as built, after
         // any run-config override.
@@ -1174,8 +1152,13 @@ impl Glm53DsaAttnLocalWorklet {
 
     pub fn eval(&self, input: &Glm53DsaAttnLocalWorkletInput, ev: &mut Evaluator) {
         let cfg = &self.resolved.raw_cfg;
-        let w = derive_work(input, cfg.decode_next_n, &self.indexer_budget())
-            .unwrap_or_else(|reason| panic!("invalid Glm53DsaAttnLocalWorkletInput: {reason}"));
+        let w = derive_work(
+            input,
+            cfg.decode_next_n,
+            cfg.index_topk,
+            &self.indexer_budget(),
+        )
+        .unwrap_or_else(|reason| panic!("invalid Glm53DsaAttnLocalWorkletInput: {reason}"));
         let rows = SingleGemmKernelInput { m: w.total_tokens };
         let tokens = |num_tokens| ElementwiseKernelInput { num_tokens };
         let all = tokens(w.total_tokens);
@@ -1450,14 +1433,13 @@ impl Glm53DsaAttnLocalWorklet {
         }
     }
 
-    fn indexer_budget(&self) -> IndexerBudget {
+    fn indexer_budget(&self) -> VllmPrefillBudget {
         let cfg = &self.resolved.raw_cfg;
-        IndexerBudget {
-            index_topk: cfg.index_topk,
-            index_kpool: cfg.index_kpool,
-            max_logits_elems: cfg.indexer_max_logits_bytes / u64::from(DType::Fp32.size_bytes()),
-            max_keys: PREFILL_KEY_WORKSPACE_PER_MODEL_LEN * u64::from(cfg.max_model_len),
-        }
+        VllmPrefillBudget::new(
+            cfg.index_kpool,
+            cfg.indexer_max_logits_bytes,
+            cfg.max_model_len,
+        )
     }
 
     /// The decode top-k runs one CTA per row. A batch that fits one wave of
@@ -1540,7 +1522,7 @@ impl Glm53DsaAttnLocalWorklet {
     /// One MQA-logits and one top-k launch per indexer chunk, each slot summing
     /// its launches. A chunk packing several requests runs its top-k on
     /// `topk_prefill_packed` when the configured backends cannot take it.
-    fn eval_prefill_indexer(&self, chunks: &[IndexerChunk], ev: &mut Evaluator) {
+    fn eval_prefill_indexer(&self, chunks: &[PrefillChunk], ev: &mut Evaluator) {
         let mut logits = LeafMetrics::ZERO;
         let mut topk = LeafMetrics::ZERO;
         for chunk in chunks {
@@ -1550,27 +1532,11 @@ impl Glm53DsaAttnLocalWorklet {
                     num_keys: chunk.keys,
                 },
             ));
-            let input = DsaTopkPrefillKernelInput {
-                num_queries: chunk.rows,
-                num_keys: chunk.keys,
-            };
-            topk.add_fanin(match (&self.topk_prefill_packed, chunk.single_request) {
-                (Some(packed), false) => {
-                    let mut metrics = packed.eval(&input);
-                    // Report the pick against the slot's own backend list.
-                    let picked = packed.config.backends[usize::from(metrics.backend_index)];
-                    metrics.backend_index = self
-                        .topk_prefill
-                        .kernel
-                        .config
-                        .backends
-                        .iter()
-                        .position(|&backend| backend == picked)
-                        .map_or(LeafMetrics::NO_BACKEND, |index| index as u8);
-                    metrics
-                }
-                _ => self.topk_prefill.kernel.eval(&input),
-            });
+            topk.add_fanin(eval_chunk_topk(
+                &self.topk_prefill.kernel,
+                self.topk_prefill_packed.as_deref(),
+                chunk,
+            ));
         }
         let shapes = || {
             SlotInput::from(DsaIndexerPrefillLog {
@@ -1600,15 +1566,11 @@ struct Work {
     /// otherwise scores and selects for all prefill rows.
     prefill_indexer_rows: u32,
     /// The logits + top-k launches over those rows (empty when skipped).
-    prefill_indexer_chunks: Vec<IndexerChunk>,
+    prefill_indexer_chunks: Vec<PrefillChunk>,
     /// vLLM's `max_seq_len`: the longest context of any request in the
     /// batch, prefill or decode.
     max_seq_len: u32,
 }
-
-/// vLLM `get_max_prefill_buffer_size`: the gathered index-K workspace holds
-/// `40 * max_model_len` keys, and a request pack never exceeds it.
-const PREFILL_KEY_WORKSPACE_PER_MODEL_LEN: u64 = 40;
 
 /// The `topk_decode` backends that run past [`COOPERATIVE_MAX_ROWS`] behind
 /// the cooperative kernel. `vllm_cuda` (persistent_topk) is the fork's "auto"
@@ -1701,110 +1663,13 @@ fn list_schedule_ms(
         .fold(0.0, f64::max)
 }
 
-/// What bounds the prefill indexer's launches.
-struct IndexerBudget {
-    index_topk: u32,
-    index_kpool: u32,
-    /// fp32 logits elements one call may hold.
-    max_logits_elems: u64,
-    /// Pools one request pack may gather.
-    max_keys: u64,
-}
-
-/// One MQA-logits call and the top-k over its rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IndexerChunk {
-    rows: u32,
-    /// The single-causal-tail key count whose `rows x keys` triangle holds as
-    /// many (row, pool) pairs as the chunk, where the row at position `pos`
-    /// spans `(pos + 1) / index_kpool` completed pools. Never below `rows`
-    /// (the kernel contract `rows <= keys`).
-    keys: u32,
-    /// Every row starts at key 0: one request, or a query slice of one. A
-    /// pack of several requests offsets each later request's rows.
-    single_request: bool,
-}
-
-/// vLLM's `_split_indexer_prefill_chunks` (`v1/attention/backends/mla/
-/// indexer.py`, which the fork's kpool indexer loops over): pack requests in
-/// order while the pack's `rows x pools` stays within the logits budget and
-/// its pools within the workspace; a request that alone exceeds the budget is
-/// split along its queries into `max_logits_elems / pools`-row slices. Pools
-/// are `context / index_kpool` per request; a pack with none is skipped.
-fn plan_indexer_chunks(
-    pairs: &[(u32, u32)],
-    budget: &IndexerBudget,
-) -> Result<Vec<IndexerChunk>, String> {
-    let kpool = budget.index_kpool;
-    let pools = |&(prefix, append): &(u32, u32)| u64::from((prefix + append) / kpool);
-    let mut chunks = Vec::new();
-    let mut end = 0;
-    while end < pairs.len() {
-        let start = end;
-        let (mut rows, mut keys) = (0_u64, 0_u64);
-        while end < pairs.len() {
-            let (new_rows, new_keys) = (rows + u64::from(pairs[end].1), keys + pools(&pairs[end]));
-            if new_keys > budget.max_keys || new_rows * new_keys > budget.max_logits_elems {
-                break;
-            }
-            (rows, keys) = (new_rows, new_keys);
-            end += 1;
-        }
-        if end == start {
-            (rows, keys) = (u64::from(pairs[end].1), pools(&pairs[end]));
-            end += 1;
-        }
-        if keys == 0 {
-            continue;
-        }
-        let pack = &pairs[start..end];
-        let slice_rows = (budget.max_logits_elems / keys).max(1);
-        let mut offset = 0;
-        while offset < rows {
-            let slice = slice_rows.min(rows - offset);
-            chunks.push(indexer_chunk(pack, offset, slice, kpool)?);
-            offset += slice;
-        }
-    }
-    Ok(chunks)
-}
-
-/// The chunk over rows `[offset, offset + slice)` of a pack's concatenated
-/// queries.
-fn indexer_chunk(
-    pack: &[(u32, u32)],
-    offset: u64,
-    slice: u64,
-    kpool: u32,
-) -> Result<IndexerChunk, String> {
-    let mut pooled_pairs = 0_u64;
-    let mut first_row = 0_u64;
-    for &(prefix, append) in pack {
-        let lo = offset.max(first_row);
-        let hi = (offset + slice).min(first_row + u64::from(append));
-        if lo < hi {
-            // Rows of this request at positions prefix + (lo..hi) - first_row.
-            let from = u64::from(prefix) + lo - first_row;
-            let to = u64::from(prefix) + hi - first_row;
-            pooled_pairs += pool_prefix_sum(to as u32, kpool) - pool_prefix_sum(from as u32, kpool);
-        }
-        first_row += u64::from(append);
-    }
-    // rows * keys - rows * (rows - 1) / 2 == pooled_pairs, solved for keys.
-    let keys = (2 * pooled_pairs + slice * (slice - 1)).div_ceil(2 * slice);
-    Ok(IndexerChunk {
-        rows: u32::try_from(slice).map_err(|_| "prefill indexer rows overflow u32")?,
-        keys: u32::try_from(keys.max(slice)).map_err(|_| "prefill indexer keys overflow u32")?,
-        single_request: pack.len() == 1,
-    })
-}
-
 fn derive_work(
     input: &Glm53DsaAttnLocalWorkletInput,
     decode_next_n: u32,
-    budget: &IndexerBudget,
+    index_topk: u32,
+    budget: &VllmPrefillBudget,
 ) -> Result<Work, String> {
-    let (index_topk, index_kpool) = (budget.index_topk, budget.index_kpool);
+    let index_kpool = budget.index_kpool;
     let mut prefill_tokens = 0_u32;
     let mut needs_prefill_indexer = false;
     let mut max_prefill_seq_len = 0_u32;
@@ -1824,7 +1689,7 @@ fn derive_work(
     let (prefill_indexer_rows, prefill_indexer_chunks) = if needs_prefill_indexer {
         (
             prefill_tokens,
-            plan_indexer_chunks(&input.prefill_chunk_pairs, budget)?,
+            plan_prefill_chunks(&input.prefill_chunk_pairs, budget)?,
         )
     } else {
         (0, Vec::new())
@@ -1877,14 +1742,6 @@ fn decode_row_context_lens(kv_lens: &[u32], next_n: u32) -> Vec<u32> {
         .collect()
 }
 
-/// `sum over x in 1..=n of x / kpool`: the pools spanned by the rows at
-/// positions `0..n`.
-fn pool_prefix_sum(n: u32, kpool: u32) -> u64 {
-    let (n, kpool) = (u64::from(n), u64::from(kpool));
-    let (q, r) = (n / kpool, n % kpool);
-    kpool * q * q.saturating_sub(1) / 2 + q * (r + 1)
-}
-
 fn integer_sqrt(value: u32) -> u32 {
     let root = f64::from(value).sqrt().round() as u32;
     assert_eq!(root * root, value, "softmax scale needs a square head dim");
@@ -1896,6 +1753,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::op::attention::vllm_prefill_chunks::key_prefix_sum;
     use crate::timing::CoverageFlags;
 
     pub(crate) fn cfg() -> Glm53DsaAttnLocalWorkletConfig {
@@ -1943,13 +1801,8 @@ mod tests {
     }
 
     /// vLLM's defaults: 512 MiB of fp32 logits, `40 * 1M` workspace pools.
-    fn budget() -> IndexerBudget {
-        IndexerBudget {
-            index_topk: 2048,
-            index_kpool: 4,
-            max_logits_elems: (512 << 20) / 4,
-            max_keys: 40 << 20,
-        }
+    fn budget() -> VllmPrefillBudget {
+        VllmPrefillBudget::new(4, 512 << 20, 1 << 20)
     }
 
     fn work(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>) -> Work {
@@ -1960,6 +1813,7 @@ mod tests {
                 decode_graph_replay: true,
             },
             1,
+            2048,
             &budget(),
         )
         .unwrap()
@@ -2138,7 +1992,7 @@ mod tests {
             decode_kv_lens: vec![1000, 4001],
             decode_graph_replay: true,
         };
-        let w = derive_work(&input, 8, &budget()).unwrap();
+        let w = derive_work(&input, 8, 2048, &budget()).unwrap();
         assert_eq!(
             (w.decode_requests, w.decode_rows, w.total_tokens),
             (2, 16, 16)
@@ -2155,7 +2009,7 @@ mod tests {
             decode_kv_lens: vec![7],
             decode_graph_replay: true,
         };
-        assert!(derive_work(&short, 8, &budget()).is_err());
+        assert!(derive_work(&short, 8, 2048, &budget()).is_err());
         let mut config = cfg();
         config.decode_next_n = 8;
         let r = Glm53DsaAttnLocalWorklet::resolve_config(&config);
@@ -2278,9 +2132,10 @@ mod tests {
         // 100-row causal tail over 562 keys holds the same count.
         assert_eq!(
             long.prefill_indexer_chunks,
-            vec![IndexerChunk {
+            vec![PrefillChunk {
                 rows: 100,
                 keys: 562,
+                gathered_keys: 525,
                 single_request: true
             }]
         );
@@ -2301,7 +2156,7 @@ mod tests {
             (short.rows, short.keys, short.single_request),
             (1000, 1000, true)
         );
-        let pairs = (pool_prefix_sum(262_168, 4) - pool_prefix_sum(261_120, 4)) as f64;
+        let pairs = (key_prefix_sum(262_168, 4) - key_prefix_sum(261_120, 4)) as f64;
         let (rows, keys) = (f64::from(long.rows), f64::from(long.keys));
         assert_eq!(long.rows, 1048);
         assert!((rows * keys - rows * (rows - 1.0) / 2.0 - pairs).abs() < rows);
@@ -2309,9 +2164,10 @@ mod tests {
         let short = work(vec![(2048, 2048)], Vec::new());
         assert_eq!(
             short.prefill_indexer_chunks,
-            vec![IndexerChunk {
+            vec![PrefillChunk {
                 rows: 2048,
                 keys: 2048,
+                gathered_keys: 1024,
                 single_request: true
             }]
         );
@@ -2350,7 +2206,7 @@ mod tests {
         assert_eq!(chunk.rows, 3000);
         assert!(!chunk.single_request);
         // Per request: rows at 7000..7999 span 1750..=2000 pools.
-        let pairs = 3 * (pool_prefix_sum(8000, 4) - pool_prefix_sum(7000, 4));
+        let pairs = 3 * (key_prefix_sum(8000, 4) - key_prefix_sum(7000, 4));
         let (r, k) = (3000_u64, u64::from(chunk.keys));
         assert!((r * k - r * (r - 1) / 2).abs_diff(pairs) < r);
     }
@@ -2373,14 +2229,6 @@ mod tests {
         assert!(w.prefill_indexer_chunks.iter().all(|c| c.single_request));
         let rows: u32 = w.prefill_indexer_chunks.iter().map(|c| c.rows).sum();
         assert_eq!(rows, 16_384);
-    }
-
-    #[test]
-    fn pool_prefix_sum_counts_completed_pools() {
-        let brute = |n: u32| (1..=n).map(|x| u64::from(x / 4)).sum::<u64>();
-        for n in [0, 1, 3, 4, 5, 7, 8, 9, 2047, 2048, 2049] {
-            assert_eq!(pool_prefix_sum(n, 4), brute(n), "n = {n}");
-        }
     }
 
     #[test]

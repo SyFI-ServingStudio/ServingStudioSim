@@ -202,6 +202,10 @@ impl SglangGlm52DsaAttnLocalWorklet {
             decode_page_mapping: cfg.index_decode_page_mapping.clone(),
             clean_logits: cfg.index_clean_logits,
             launch_graph: DsaIndexerLaunchGraph::FusedQueryRopeAndKeyStore,
+            // SGLang splits only past a share of the free memory
+            // (`mqa_logits_utils.py`): its TP4 captures run 2,048 rows over
+            // 458,752 keys in one launch.
+            prefill_budget: None,
         });
 
         SglangGlm52DsaAttnLocalWorkletResolved {
@@ -726,6 +730,7 @@ mod tests {
             indexer.launch_graph,
             DsaIndexerLaunchGraph::FusedQueryRopeAndKeyStore
         );
+        assert_eq!(indexer.prefill_budget, None);
         assert_eq!(
             r.sparse_mla.launch_graph,
             DsaSparseMlaLaunchGraph::FusedQueryConcatAndIndexRemap

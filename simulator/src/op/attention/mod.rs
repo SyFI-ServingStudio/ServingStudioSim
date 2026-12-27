@@ -11,6 +11,7 @@ pub mod flashinfer;
 pub mod glm53_kpool_sparse_mla;
 pub mod sparse_gqa;
 pub mod sparse_gqa_indexer;
+pub mod vllm_prefill_chunks;
 
 pub use attention_prologue::{
     pooled_index_prologue_config, shared_kv_norm_rope_write_config, AttentionPrologueConfig,

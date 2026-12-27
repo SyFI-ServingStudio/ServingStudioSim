@@ -16,6 +16,9 @@
 
 use std::sync::Arc;
 
+use super::vllm_prefill_chunks::{
+    build_packed_topk, eval_chunk_topk, plan_prefill_chunks, PrefillChunk, VllmPrefillBudget,
+};
 use crate::timing::bridge::DType;
 use crate::timing::kernels::{
     DsaIndexCacheAppendKernel, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput,
@@ -24,9 +27,8 @@ use crate::timing::kernels::{
     DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig,
     DsaPagedMqaLogitsDecodeKernelInput, DsaPersistentTopkDecodeKernel,
     DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput, DsaTopkPrefillKernel,
-    DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, ElementwiseKernel,
-    ElementwiseKernelConfig, ElementwiseKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
-    SingleGemmKernelInput,
+    DsaTopkPrefillKernelConfig, ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput,
+    SingleGemmKernel, SingleGemmKernelConfig, SingleGemmKernelInput,
 };
 use crate::timing::slot_input::DsaIndexerPrefillLog;
 use crate::timing::{
@@ -112,6 +114,9 @@ pub struct DsaIndexerConfig {
     pub decode_page_mapping: String,
     pub clean_logits: bool,
     pub launch_graph: DsaIndexerLaunchGraph,
+    /// vLLM's packing and row split of the prefill launches. `None` (SGLang)
+    /// runs one launch per prefill pair.
+    pub prefill_budget: Option<VllmPrefillBudget>,
 }
 
 /// Measured launch boundary for the indexer prologue. This is an L2 graph
@@ -158,6 +163,10 @@ pub struct DsaIndexerOp {
     pub prefill_cache_gather: Arc<ElementwiseKernel>,
     pub prefill_logits: Arc<DsaMqaLogitsPrefillKernel>,
     pub prefill_topk: Arc<DsaTopkPrefillKernel>,
+    /// `prefill_topk`'s backends for launches packing several requests, when
+    /// not all of them take row starts.
+    prefill_topk_packed: Option<Arc<DsaTopkPrefillKernel>>,
+    prefill_budget: Option<VllmPrefillBudget>,
     pub decode_pack: Arc<ElementwiseKernel>,
     pub decode_logits: Arc<DsaPagedMqaLogitsDecodeKernel>,
     pub decode_topk: Arc<DsaPersistentTopkDecodeKernel>,
@@ -234,6 +243,10 @@ impl DsaIndexerOp {
             subcfg.prefill_topk,
             bridge,
         )?);
+        let prefill_topk_packed = match cfg.prefill_budget {
+            Some(_) => build_packed_topk(&prefill_topk, &slot_name(&name, 10), bridge)?,
+            None => None,
+        };
         let decode_pack = Arc::new(ElementwiseKernel::build(
             slot_name(&name, 11),
             subcfg.decode_pack,
@@ -268,6 +281,8 @@ impl DsaIndexerOp {
             prefill_cache_gather,
             prefill_logits,
             prefill_topk,
+            prefill_topk_packed,
+            prefill_budget: cfg.prefill_budget,
             decode_pack,
             decode_logits,
             decode_topk,
@@ -309,6 +324,24 @@ impl DsaIndexerOp {
             leaf(builder, &self.name, 14, &*self.decode_unpack),
         ]);
         CostNode::Sum(slots)
+    }
+
+    /// The prefill gather / logits / top-k launches over `(queries, keys)`.
+    pub(crate) fn prefill_chunks(&self, pairs: &[(u32, u32)]) -> Vec<PrefillChunk> {
+        let Some(budget) = &self.prefill_budget else {
+            return pairs
+                .iter()
+                .map(|&(rows, keys)| PrefillChunk {
+                    rows,
+                    keys,
+                    gathered_keys: keys,
+                    single_request: true,
+                })
+                .collect();
+        };
+        let requests: Vec<(u32, u32)> = pairs.iter().map(|&(q, keys)| (keys - q, q)).collect();
+        plan_prefill_chunks(&requests, budget)
+            .unwrap_or_else(|reason| panic!("invalid DsaIndexerInput: {reason}"))
     }
 
     /// Push the same provider-specific slots emitted by `compile`, in order.
@@ -365,37 +398,44 @@ impl DsaIndexerOp {
 
         push_elementwise(&self.topk_buffer_fill, normalized.active_query_rows, ev);
 
-        let logits_pairs = input
-            .logits_pairs
-            .as_deref()
-            .unwrap_or(&input.prefill_query_key_pairs);
+        let chunks = self.prefill_chunks(
+            input
+                .logits_pairs
+                .as_deref()
+                .unwrap_or(&input.prefill_query_key_pairs),
+        );
+        let gathers: Vec<(u32, u32)> = chunks
+            .iter()
+            .filter(|chunk| chunk.gathered_keys > 0)
+            .map(|chunk| (chunk.rows, chunk.gathered_keys))
+            .collect();
         let mut gather_metrics = LeafMetrics::ZERO;
-        for &(_, num_keys) in logits_pairs {
-            gather_metrics.add_fanin(self.prefill_cache_gather.eval(&ElementwiseKernelInput {
-                num_tokens: num_keys,
-            }));
+        for &(_, num_tokens) in &gathers {
+            gather_metrics.add_fanin(
+                self.prefill_cache_gather
+                    .eval(&ElementwiseKernelInput { num_tokens }),
+            );
         }
-        push_prefill_log(ev, gather_metrics, logits_pairs);
+        push_prefill_log(ev, gather_metrics, &gathers);
 
+        let launches: Vec<(u32, u32)> = chunks.iter().map(|c| (c.rows, c.keys)).collect();
         let mut prefill_logits_metrics = LeafMetrics::ZERO;
-        for &(num_queries, num_keys) in logits_pairs {
+        let mut prefill_topk_metrics = LeafMetrics::ZERO;
+        for chunk in &chunks {
             prefill_logits_metrics.add_fanin(self.prefill_logits.eval(
                 &DsaMqaLogitsPrefillKernelInput {
-                    num_queries,
-                    num_keys,
+                    num_queries: chunk.rows,
+                    num_keys: chunk.keys,
                 },
             ));
+            prefill_topk_metrics.add_fanin(eval_chunk_topk(
+                &self.prefill_topk,
+                self.prefill_topk_packed.as_deref(),
+                chunk,
+            ));
         }
-        push_prefill_log(ev, prefill_logits_metrics, logits_pairs);
-
-        let mut prefill_topk_metrics = LeafMetrics::ZERO;
-        for &(num_queries, num_keys) in logits_pairs {
-            prefill_topk_metrics.add_fanin(self.prefill_topk.eval(&DsaTopkPrefillKernelInput {
-                num_queries,
-                num_keys,
-            }));
-        }
-        push_prefill_log(ev, prefill_topk_metrics, logits_pairs);
+        push_prefill_log(ev, prefill_logits_metrics, &launches);
+        push_prefill_log(ev, prefill_topk_metrics, &launches);
 
         push_elementwise(&self.decode_pack, normalized.padded_decode_rows, ev);
 
@@ -938,6 +978,7 @@ mod tests {
             decode_page_mapping: "unique_scattered".to_string(),
             clean_logits: false,
             launch_graph: DsaIndexerLaunchGraph::Separate,
+            prefill_budget: None,
         }
     }
 

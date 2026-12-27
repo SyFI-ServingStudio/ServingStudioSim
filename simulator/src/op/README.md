@@ -72,6 +72,22 @@ measurement behind that claim lives in the workspace-level (out-of-repo)
 - **`op/attention/`** — `FlashInferAttentionOp` (dense MHA/GQA),
   `DsaIndexerOp` and `DsaSparseMlaAttentionOp` (GLM-5.2's DSA: the sparse
   index selection and the sparse MLA that consumes its top-k).
+  `vllm_prefill_chunks` is vLLM's split of the prefill indexer, used by the
+  GLM-5.2 / 5.3 vLLM worklet and the GLM-5.3-Flash one:
+  `_split_indexer_prefill_chunks` (`vllm/v1/attention/backends/mla/indexer.py`)
+  packs requests, and slices one long request by query rows, so that a launch's
+  fp32 logits fit `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (512). Logits and top-k
+  are priced per launch from measured cells; the keys are gathered once per
+  pack. The SGLang worklet runs one launch per request: SGLang splits only past
+  a share of the free GPU memory (`sglang/srt/layers/attention/
+  mqa_logits_utils.py`, `dsa/dsa_indexer.py`), and its TP4 captures run 2,048
+  rows over 458,752 keys unsplit.
+  **Not modeled:** `fused_mqa_topk`. These prices are vLLM with
+  `VLLM_USE_FUSED_MQA_TOPK=0`. vLLM c5db9bd turns it on by default and would
+  use it for long prefill chunks of both models (up to 16,384 rows a call, no
+  logits matrix); the GLM-5.2 and GLM-5.3 captures behind the goldens did not
+  run it. Modeling it needs a kernel kind over (rows, keys) with top-k 2,048
+  and 512, its B200 rows, and one long-context capture with the switch on.
 - **`op/gemm/`** — `SingleFp8GemmWithQuantOp`: the activation quantize kernel
   and the FP8 GEMM as one named operation.
 - **`op/moe/`** — `MoeDispatchOp` / `MoeCombineOp`, both leaf views over the one
