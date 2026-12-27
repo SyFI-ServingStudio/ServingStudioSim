@@ -307,3 +307,103 @@ fn a_flow_without_work_lands_after_its_latency_and_uses_no_port() {
     let landed = run(&[pair(0, 0, 1, 1_000_000), empty]);
     assert_eq!(landed, [1_000_000 + LATENCY, 510]);
 }
+
+/// A PD decode on the engine: an early hand-off's last chunk leaves the
+/// prefill's link at the first token, not at the decode's next formation, and
+/// shares that link with the transfer already on it.
+#[test]
+fn an_early_hand_offs_remainder_starts_at_the_first_token_and_shares_its_link() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::common::{
+        AcceptanceProfile, DecodingStrategy, PdStage, PoolId, RequestId, WorkerId,
+    };
+    use crate::test_helpers::{prefilled_store, FakeSpeculativeModel};
+    use crate::worker::types::{PdDecodeMsg, WorkerConfig};
+    use crate::worker::workers::iter::build_pd_speculative_decode_worker;
+    use crate::worker::{CostSource, GpuCluster, KvSource};
+
+    let (request, prefill, ms) = (RequestId(0), WorkerId(9), Time::from_ms);
+    // 100 bytes per ms on each link.
+    let cluster = Rc::new(RefCell::new(GpuCluster::new(CostSource::analytic(1e-4))));
+    let store = prefilled_store(&[(0, 200, 5)]);
+    {
+        let record = &mut store.borrow_mut()[request];
+        record.request.definition.decoding = DecodingStrategy::Speculative {
+            accept_rate: AcceptanceProfile::Uniform(1.0),
+        };
+        record.telemetry.first_output_time = None;
+    }
+    let mut decode = build_pd_speculative_decode_worker(
+        WorkerId(0),
+        "decode",
+        Arc::new(FakeSpeculativeModel {
+            ms: 1.0,
+            dp_groups: 1,
+            draft_tokens: 3,
+        }),
+        Rc::clone(&store),
+        WorkerConfig {
+            attn_kv_bytes: 1_000,
+            max_batch_tokens: Some(256),
+            speculative_draft_tokens: 3,
+            speculative_acceptance_seed: Some(3),
+            ..WorkerConfig::default()
+        },
+        None,
+        PoolId(1),
+        "test-gpu",
+        Rc::clone(&cluster),
+    );
+    let (sender, elsewhere) = {
+        let mut cluster = cluster.borrow_mut();
+        (
+            cluster.register_comm_group(1_000, 1, "prefill", prefill.0),
+            cluster.register_comm_group(1_001, 1, "other", 10),
+        )
+    };
+    let held = |bytes| KvSource::Slices(vec![(sender, bytes)].into());
+    let mut events = Vec::new();
+
+    // All but the last 50 bytes, pulled alone over [0, 1.5) ms.
+    decode.enqueue(PdDecodeMsg::EarlyHandoff {
+        req: request,
+        source: Some(held(150)),
+        tokens: 200,
+        prefill_worker: prefill,
+        reservable: true,
+    });
+    decode.tick(ms(0.0), &mut events);
+    // Another 100 bytes on the prefill's link from 2 ms; alone it lands at 3 ms.
+    let other = cluster
+        .borrow_mut()
+        .submit_transfer(ms(2.0), sender, elsewhere, 100, "other", "");
+    // The prefill ends at 2.3 ms. The decode forms its next step at 4 ms only.
+    store.borrow_mut()[request].telemetry.first_output_time = Some(ms(2.3));
+    decode.enqueue(PdDecodeMsg::Handoff {
+        req: request,
+        source: held(200),
+        tokens: 200,
+        prefill_worker: prefill,
+    });
+    {
+        let cluster = cluster.borrow();
+        let rest = cluster.flows.iter().flatten().find(|f| f.tag == "final");
+        let rest = rest.expect("the remainder is on its way before the decode's next step");
+        assert_eq!((rest.submitted, rest.solo), (ms(2.3), ms(0.5)));
+    }
+    // From 2.3 ms the two share the link: 50 bytes each by 3.3 ms, then the
+    // other's last 20 alone.
+    assert_eq!(cluster.borrow_mut().landed(other, ms(3.9)), Some(ms(3.5)));
+    decode.tick(ms(4.0), &mut events);
+    let store = store.borrow();
+    let entered = |stage: PdStage| {
+        let mut log = store[request].lifecycle.stage_log.iter();
+        log.find(|event| event.code == stage as u16)
+            .map(|event| event.time)
+    };
+    assert_eq!(entered(PdStage::PendingDecode), Some(ms(3.3)));
+    assert_eq!(entered(PdStage::Decode), Some(ms(4.0)));
+}
