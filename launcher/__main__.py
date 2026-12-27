@@ -9,6 +9,7 @@ Modes:
     python -m launcher alignment {sim,profile,timing-predict,analyze} ...
     python -m launcher alignment-campaign {check,render,run,label,extract,compare} ...
     python -m launcher list-params [--human] [--build-type PROFILE]
+    python -m launcher analyzer view RESULT_DIR [...] [--port N] [--background] | --stop
 
 The default mode runs or sweeps deployment simulations. Its run options also
 expose validation-only (`--dry-run`), cache coverage (`--cache-report`), backend
