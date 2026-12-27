@@ -749,7 +749,12 @@ python -m launcher alignment timing-predict <timing_predict.yaml|json> [--build-
 python -m launcher alignment analyze <analyze.yaml|json> [--build-type ...]
 python -m launcher alignment-campaign {check,render,run,label,extract,compare} ...
 python -m launcher migrate-artifact-kinds (--check|--apply) [--registry PATH]
+python -m launcher analyzer view <result-dir> [...] [--port N] [--host H] [--ui-dir DIR]
+                   [--no-build] [--background] [--open] | analyzer view --stop [--port N] | --list
 ```
+
+`analyzer view` opens finished results in the ServingStudio UI without the
+Agent stack; see `analyzer/README.md`, "Viewing results without the full stack".
 
 Global options may be added anywhere to any of these commands (`launcher/cli.py`
 takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
