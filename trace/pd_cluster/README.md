@@ -8,6 +8,21 @@ everything from the repo root, after `source <workspace>/.env` (the script's hea
 AGENTX_PY=<agentx-harness 1.0.7 venv>/bin/python V31=<tracelab-v3.1-pd dir> bash trace/pd_cluster/make_all.sh   # CPU only
 ```
 
+The two recommended GLM deployments need one trace each, made by name (public inputs only, 5-10 min each, about 15 GB
+and 11 GB with the `.requests.csv` sidecar):
+
+| Preset | Trace |
+| --- | --- |
+| `presets/glm53_pd_b200.yaml` | `agentx_full_turn0_150k_xprefix` |
+| `presets/glm53_flash_pd_b200.yaml` | `agentx_turn0_150k` |
+
+```bash
+uv venv --python 3.12 <venv> && uv pip install --python <venv>/bin/python agentx-harness==1.0.7
+hf download --repo-type dataset semianalysisai/cc-traces-weka-062126 traces.jsonl --revision 23f152f6f0f9399a85901b89a6458def0ef16729
+hf download --repo-type dataset semianalysisai/cc-traces-weka-062126-256k traces.jsonl --revision 8fecd2fc56694469f758f0afbbb6335ad3043740
+AGENTX_PY=<venv>/bin/python bash trace/pd_cluster/make_all.sh agentx_full_turn0_150k_xprefix agentx_turn0_150k
+```
+
 Every file carries an `accept_rate` column (the `speculative` tag), the GLM-5.3 DFlash2 per-position chain of
 `presets/glm53_dflash2_smoke.csv`: the speculative worker refuses a request without one.
 

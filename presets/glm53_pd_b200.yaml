@@ -1,0 +1,234 @@
+# GLM-5.3 (non-Flash) NVFP4 PD on B200, the recommended deployment: 3 prefill nodes (PP8, 32K-token steps, 150 GB DRAM
+# + 8 TB SSD prefix tier per GPU) to 4 decode nodes (attention DP8, MoE EP8, DFlash2 with 7 draft tokens, HiSparse with
+# a 64K-token buffer and 150 GB host memory per GPU). A decode rank holds at most 16 requests. Each finished round's
+# new KV is written back to its prefill node (writeback_payload: delta). 56 GPUs, 992 concurrent AgentX sessions.
+#
+# Simulated on the uncapped AgentX trace, requests finishing in 60-180 min, per GPU over all 56: 768.3 output tok/s,
+# 0.731 req/s, TTFT mean 1.66 s and p90 2.65 s, TPOT mean 8.48 ms, P90 user speed (1000 / TPOT p90) 108.0 tok/s.
+# The limits are P90 >= 100 tok/s per user and TTFT p90 <= 3 s; c1008 reaches 778.6 with TTFT p90 at 2.998 s.
+#
+# Trace: generated, not tracked. `make_all.sh agentx_full_turn0_150k_xprefix` makes it (trace/pd_cluster/README.md).
+#
+# Not aligned with a real engine: PD, HiSparse and the prefix tiers are modeled only. The prefill model against
+# GLM-5.2 on hardware is 2-3 % low in TTFT at 262K context and 5-7 % high from 393K. vLLM's fused MQA top-k kernel is
+# off (VLLM_USE_FUSED_MQA_TOPK=0; vLLM c5db9bd turns it on by default). Decode top-k is priced with DeepSelect, not
+# vLLM's kernel. HiSparse misses past 254K context are held at their 254K value. Prefill expert popularity is
+# GLM-5.2's, captured on SGLang. Prefill KV memory is derived. Cross-node links use the H200 InfiniBand curve.
+deployment: pd
+
+workload:
+  trace_files: ["trace/pd_cluster/agentx_full_turn0_150k_xprefix.csv"]
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [dependency, speculative]
+  arrival_mode: saturated
+  max_concurrency: 992
+  run_to_end: false
+  duration_ms: 12600000.0
+
+network:
+  inter_fabric: infiniband
+  inter_profile_gpu: NVIDIA H200
+
+pools:
+  prefill:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 3
+      arch:
+        type: glm52_vllm_nvfp4_pp_dsa_moe
+        model_config: model/config/glm52_nvfp4.json
+        fp8: false
+        pp_size: 8
+        max_model_len: 1048576
+        routing: popularity
+        routing_seed: null
+        expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm52_nvfp4/sglang/diverse_100/capture/20260829/popularity.json
+      worker:
+        type: pipeline_chunked_prefill
+        pd_release: retain
+        gpu_time_multiplier: 1.0
+        attn_gpu_memory_gb: 100.08
+        kv_block_tokens: 128
+        max_batch_tokens: 32768
+        microbatch_split: even
+        min_microbatch_tokens: 512
+        long_prefill_token_threshold: 0
+        pending_order: shortest-prefill-first
+        srpt: true
+        load_budget_low_tokens: 4096
+        load_budget_backlog_lo_tokens: 1000000
+        load_budget_backlog_hi_tokens: 3000000
+        force_schedule_after_ms: 60000.0
+        dram_tier_gb: 150.0
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        ssd_tier_gb: 8000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        prefix_tier_balanced_load: true
+        prefix_tier_loading_area: 0.1
+        prefix_tier_max_read_wait_ms: 0.0
+        writeback_target: sticky-prefill
+        writeback_payload: delta
+  decode:
+    groups:
+    - gpu: NVIDIA B200
+      replicas: 4
+      arch:
+        type: glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2
+        model_config: model/config/glm52_nvfp4.json
+        fp8: false
+        ep_size: 8
+        nvl_num_gpu: 8
+        max_model_len: 1048576
+        routing: corpus
+        token_corpus_file: "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_nvfp4/vllm_dflash2_k7/diverse_100/capture/20260922/manifest.json"
+        cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
+        expert_exchange: mega_moe
+        dsa_topk_decode: best_of_deep_select_measured
+        draft_tokens: 7
+        draft_sliding_window: 2048
+        draft_attention: fa4_fp8_nosplit_from16
+        draft_topk: threshold_small_rows
+        draft_context_kv_store: true
+        draft_qk_norm_rope_kv_write: true
+        draft_conv_residual_norm: true
+        hisparse_buffer_tokens: 65536
+        hisparse_miss_table: model/hisparse/glm53_swe_rebench_lru_warm.json
+        hisparse_kernel_model: model/hisparse/glm53_hisparse_widetile512_B200_costmodel.json
+        hisparse_top_k: 2048
+        hisparse_host_dram_gb_per_node: 1200.0
+        hisparse_h2d_gb_per_s: 50.0
+        hisparse_exposed_io_fraction: 0.5
+        hisparse_intra_step_overlap: 0.5
+      worker:
+        type: speculative
+        max_batch_tokens: 8192
+        batch_policy: mix
+        draft_tokens: 7
+        gpu_time_multiplier: 1.0
+        attn_gpu_memory_gb: 83.881
+        dp_placement: vllm-least-loaded
+        pd_decode_rank_cap: 16
+
+io:
+  cost_log_mode: stride
+  cost_log_stride_iterations: 64
+  log_dir: logs/glm53_pd_b200
+
+# Prefill kernels: a launch takes the fastest of the backends listed. Decode roles keep their defaults.
+backends:
+  prefill/pd.main.embedding: [triton]
+  prefill/pd.body.dense_full_index.attention.input_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.dense_full_index.attention.fused_qkv_a_proj: &dense_gemm [torch_linear, torch_linear_vllm, flashinfer_cutedsl_bf16]
+  prefill/pd.body.dense_full_index.attention.q_a_rms_norm: [flashinfer]
+  prefill/pd.body.dense_full_index.attention.q_b_proj: *dense_gemm
+  prefill/pd.body.dense_full_index.attention.kv_a_rms_norm: [flashinfer]
+  prefill/pd.body.dense_full_index.attention.main_rope: [vllm_inductor]
+  prefill/pd.body.dense_full_index.attention.indexer.q_proj: *dense_gemm
+  prefill/pd.body.dense_full_index.attention.indexer.wk_weights_proj: *dense_gemm
+  prefill/pd.body.dense_full_index.attention.indexer.k_layernorm: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.rope: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.q_quant: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.weight_scale: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.index_cache_append: [vllm_cuda]
+  prefill/pd.body.dense_full_index.attention.indexer.topk_buffer_fill: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.prefill_cache_gather: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.prefill_logits: [deepgemm_fp8]
+  prefill/pd.body.dense_full_index.attention.indexer.prefill_topk: &prefill_topk [deep_select, vllm_cuda]
+  prefill/pd.body.dense_full_index.attention.indexer.decode_pack: [triton]
+  prefill/pd.body.dense_full_index.attention.indexer.decode_logits: [deepgemm_fp8]
+  prefill/pd.body.dense_full_index.attention.indexer.decode_topk: [vllm_cuda]
+  prefill/pd.body.dense_full_index.attention.indexer.decode_unpack: [triton]
+  prefill/pd.body.dense_full_index.attention.q_absorb: [torch_mla_q_absorb]
+  prefill/pd.body.dense_full_index.attention.sparse_mla.query_concat: [triton]
+  prefill/pd.body.dense_full_index.attention.sparse_mla.mla_cache_append: [vllm_cuda]
+  prefill/pd.body.dense_full_index.attention.sparse_mla.index_remap: [vllm_triton]
+  prefill/pd.body.dense_full_index.attention.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  prefill/pd.body.dense_full_index.attention.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  prefill/pd.body.dense_full_index.attention.v_up: [torch_mla_v_up]
+  prefill/pd.body.dense_full_index.attention.o_proj: *dense_gemm
+  prefill/pd.body.dense_full_index.ffn.post_attn_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.dense_full_index.ffn.gate_up_proj: *dense_gemm
+  prefill/pd.body.dense_full_index.ffn.silu_and_mul: [triton]
+  prefill/pd.body.dense_full_index.ffn.down_proj: *dense_gemm
+  prefill/pd.body.sparse_initial_index_share.moe.routed_experts.input_quant: &fp4_input_quant [vllm_cuda, flashinfer_cutedsl]
+  prefill/pd.body.sparse_initial_index_share.moe.routed_experts.fused_moe: &routed_moe [flashinfer_trtllm_sm100, flashinfer_trtllm_routed_sm100, flashinfer_trtllm_routed_sm100_fork]
+  prefill/pd.body.sparse_initial_index_share.attention.input_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.sparse_initial_index_share.attention.fused_qkv_a_proj: *dense_gemm
+  prefill/pd.body.sparse_initial_index_share.attention.q_a_rms_norm: [flashinfer]
+  prefill/pd.body.sparse_initial_index_share.attention.q_b_proj: *dense_gemm
+  prefill/pd.body.sparse_initial_index_share.attention.kv_a_rms_norm: [flashinfer]
+  prefill/pd.body.sparse_initial_index_share.attention.main_rope: [vllm_inductor]
+  prefill/pd.body.sparse_initial_index_share.attention.q_absorb: [torch_mla_q_absorb]
+  prefill/pd.body.sparse_initial_index_share.attention.sparse_mla.query_concat: [triton]
+  prefill/pd.body.sparse_initial_index_share.attention.sparse_mla.mla_cache_append: [vllm_cuda]
+  prefill/pd.body.sparse_initial_index_share.attention.sparse_mla.index_remap: [vllm_triton]
+  prefill/pd.body.sparse_initial_index_share.attention.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  prefill/pd.body.sparse_initial_index_share.attention.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  prefill/pd.body.sparse_initial_index_share.attention.v_up: [torch_mla_v_up]
+  prefill/pd.body.sparse_initial_index_share.attention.o_proj: *dense_gemm
+  prefill/pd.body.sparse_initial_index_share.moe.router.post_attn_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy: *dense_gemm
+  prefill/pd.body.sparse_initial_index_share.moe.shared_expert.gate_up_proj: *dense_gemm
+  prefill/pd.body.sparse_initial_index_share.moe.shared_expert.silu_and_mul: [triton]
+  prefill/pd.body.sparse_initial_index_share.moe.shared_expert.down_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.moe.routed_experts.input_quant: *fp4_input_quant
+  prefill/pd.body.sparse_cycle_full_index.moe.routed_experts.fused_moe: *routed_moe
+  prefill/pd.body.sparse_cycle_full_index.attention.input_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_full_index.attention.fused_qkv_a_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.attention.q_a_rms_norm: [flashinfer]
+  prefill/pd.body.sparse_cycle_full_index.attention.q_b_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.attention.kv_a_rms_norm: [flashinfer]
+  prefill/pd.body.sparse_cycle_full_index.attention.main_rope: [vllm_inductor]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.q_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.wk_weights_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.k_layernorm: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.rope: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.q_quant: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.weight_scale: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.index_cache_append: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.topk_buffer_fill: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.prefill_cache_gather: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.prefill_logits: [deepgemm_fp8]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.prefill_topk: *prefill_topk
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.decode_pack: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.decode_logits: [deepgemm_fp8]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.decode_topk: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_full_index.attention.indexer.decode_unpack: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.q_absorb: [torch_mla_q_absorb]
+  prefill/pd.body.sparse_cycle_full_index.attention.sparse_mla.query_concat: [triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.sparse_mla.mla_cache_append: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_full_index.attention.sparse_mla.index_remap: [vllm_triton]
+  prefill/pd.body.sparse_cycle_full_index.attention.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  prefill/pd.body.sparse_cycle_full_index.attention.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  prefill/pd.body.sparse_cycle_full_index.attention.v_up: [torch_mla_v_up]
+  prefill/pd.body.sparse_cycle_full_index.attention.o_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.moe.router.post_attn_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul: [triton]
+  prefill/pd.body.sparse_cycle_full_index.moe.shared_expert.down_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_index_share.moe.routed_experts.input_quant: *fp4_input_quant
+  prefill/pd.body.sparse_cycle_index_share.moe.routed_experts.fused_moe: *routed_moe
+  prefill/pd.body.sparse_cycle_index_share.attention.input_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_index_share.attention.fused_qkv_a_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_index_share.attention.q_a_rms_norm: [flashinfer]
+  prefill/pd.body.sparse_cycle_index_share.attention.q_b_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_index_share.attention.kv_a_rms_norm: [flashinfer]
+  prefill/pd.body.sparse_cycle_index_share.attention.main_rope: [vllm_inductor]
+  prefill/pd.body.sparse_cycle_index_share.attention.q_absorb: [torch_mla_q_absorb]
+  prefill/pd.body.sparse_cycle_index_share.attention.sparse_mla.query_concat: [triton]
+  prefill/pd.body.sparse_cycle_index_share.attention.sparse_mla.mla_cache_append: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_index_share.attention.sparse_mla.index_remap: [vllm_triton]
+  prefill/pd.body.sparse_cycle_index_share.attention.sparse_mla.prefill: [flashinfer_trtllm_fp8]
+  prefill/pd.body.sparse_cycle_index_share.attention.sparse_mla.decode: [flashinfer_trtllm_fp8]
+  prefill/pd.body.sparse_cycle_index_share.attention.v_up: [torch_mla_v_up]
+  prefill/pd.body.sparse_cycle_index_share.attention.o_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_index_share.moe.router.post_attn_add_rms_norm: [vllm_cuda]
+  prefill/pd.body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy: *dense_gemm
+  prefill/pd.body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj: *dense_gemm
+  prefill/pd.body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul: [triton]
+  prefill/pd.body.sparse_cycle_index_share.moe.shared_expert.down_proj: *dense_gemm
+  prefill/pd.main.final_residual_rms_norm: [vllm_cuda]
+  prefill/pd.main.lm_head: *dense_gemm
