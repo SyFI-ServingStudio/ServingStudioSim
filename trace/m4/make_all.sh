@@ -48,4 +48,9 @@ for name in full_k0 full_k7 full_chain_k1 full_chain_k2 full_chain_k3 full_chain
   uv run python $DEC/tile.py $DEC/v31_$name.csv 8
 done
 
+# PD trace: AgentX x20 (31,440 trees, enough for 25 prefill nodes over 3 h) with the depth-7 chain on every row.
+CHAIN=$(uv run python -c "import json; print(json.load(open('$DEC/agentx_full_chain_k7.manifest.json'))['accept_rate'])")
+uv run python $OUT/agentx_source/extend.py $OUT/agentx.csv $OUT/agentx_x20.csv --copies 20
+uv run python $OUT/accept_column.py $OUT/agentx_x20.csv $OUT/agentx_pd_k7.csv --add "$CHAIN"
+
 (cd $OUT && sha256sum -c SHA256SUMS)

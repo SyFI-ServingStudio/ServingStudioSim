@@ -28,7 +28,7 @@ backends:
   stage/pp.first_kda_dense.kda.state_scatter:
   - triton
   stage/pp.first_kda_dense.kda.gated_norm:
-  - triton
+  - vllm_fla_triton
   stage/pp.first_kda_dense.kda.o_proj:
   - torch_linear_vllm
   stage/pp.first_kda_dense.dense_ffn.gate_up_input_quant:
@@ -66,7 +66,7 @@ backends:
   stage/pp.kda_dense.kda.state_scatter:
   - triton
   stage/pp.kda_dense.kda.gated_norm:
-  - triton
+  - vllm_fla_triton
   stage/pp.kda_dense.kda.o_proj:
   - torch_linear_vllm
   stage/pp.kda_dense.dense_ffn.gate_up_input_quant:
@@ -98,7 +98,7 @@ backends:
   stage/pp.dsa_moe.dsa.indexer.k_norm:
   - triton
   stage/pp.dsa_moe.dsa.indexer.q_fwht_quant:
-  - triton
+  - vllm_triton
   stage/pp.dsa_moe.dsa.indexer.weight_scale:
   - triton
   stage/pp.dsa_moe.dsa.indexer.kpool_gate_score:
@@ -106,7 +106,7 @@ backends:
   stage/pp.dsa_moe.dsa.indexer.prefill_gather:
   - triton
   stage/pp.dsa_moe.dsa.indexer.kpool_decode_update:
-  - triton
+  - vllm_fork_triton
   stage/pp.dsa_moe.dsa.indexer.kpool_prefill_write:
   - triton
   stage/pp.dsa_moe.dsa.indexer.kpool_tail_seed:
@@ -127,7 +127,7 @@ backends:
   stage/pp.dsa_moe.dsa.q_concat:
   - triton
   stage/pp.dsa_moe.dsa.q_fp8_quant:
-  - triton
+  - vllm_cuda
   stage/pp.dsa_moe.dsa.sparse_mla.mla_cache_append:
   - vllm_cuda
   stage/pp.dsa_moe.dsa.sparse_mla.index_remap:
@@ -189,7 +189,7 @@ backends:
   stage/pp.kda_moe.kda.state_scatter:
   - triton
   stage/pp.kda_moe.kda.gated_norm:
-  - triton
+  - vllm_fla_triton
   stage/pp.kda_moe.kda.o_proj:
   - torch_linear_vllm
   stage/pp.kda_moe.moe.router.gate:

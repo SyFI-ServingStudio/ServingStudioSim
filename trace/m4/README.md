@@ -37,6 +37,12 @@ GRAPH=<agentx_graph_062126_full.json.gz> bash trace/m4/make_all.sh   # CPU only,
 `agentx_long_k7.csv`, `v31w300r10_k7.csv` (`accept_column.py --add 0.825871`): the prefill traces plus the decode
 traces' DSpark acceptance on every row.
 
+## PD (`input_file_tags: [dependency, speculative]`)
+
+`agentx_pd_k7.csv` (`presets/minimax_m4_pd_b300.yaml`): `agentx.csv` x20 with disjoint tree ids (`agentx_x20.csv`,
+31,440 trees, 7,906,160 requests) plus the decode traces' depth-7 acceptance chain on every row. With `agentx.csv`
+and `decode/agentx_full_chain_k7.manifest.json` in place, the last two commands of `make_all.sh` make it alone.
+
 ## Decode (`decode/`, `text-generation-independent`)
 
 - `decode/fold.py`: every round of a source becomes one request with its whole prompt cached (prefix = prompt - 1,

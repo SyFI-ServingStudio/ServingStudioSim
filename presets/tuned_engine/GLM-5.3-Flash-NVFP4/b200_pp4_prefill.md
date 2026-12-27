@@ -81,6 +81,10 @@ for this preset (`uv run python -m launcher presets/tuned_engine/GLM-5.3-Flash-N
 The other 97 roles are at their defaults (`first_kda_dense.attn_mhc_pre` stays `vllm_tilelang`, the only option the
 emitted skeleton lists for it).
 
+The results in this file predate four default changes that the backends file now follows: `kda.gated_norm`
+(`vllm_fla_triton`), `dsa.q_fp8_quant` (`vllm_cuda`), `dsa.indexer.q_fwht_quant` (`vllm_triton`) and
+`dsa.indexer.kpool_decode_update` (`vllm_fork_triton`). They were not rerun on these prices.
+
 ## Scope, and where the simulation is not trusted
 
 - Model and hardware: GLM-5.3-Flash NVFP4 on one B200 PP4 pipeline, layers [12, 11, 11, 11].
