@@ -265,89 +265,34 @@ for frag in ("_compute_local_logits_stats_kernel", "_rejection_kernel", "_resamp
     R(frag, "sample.verify", ["sample.rejection_logits_stats", "sample.resample"],
       "model", "speculative verification: logits stats, rejection, resample", phase="sample", excl=None)
 
-# ---------------- DSpark draft ----------------
-# The three draft layers price through the target layers' slots (attn.*, ffn.*), so their kernels
-# write the target operations. The context KV, the embedding, the head and the Markov steps have slots
-# of their own: one compute operation and, under TP, one collective operation.
-COLLECTIVE_KINDS = ("all_reduce", "all_reduce_fusion", "moe_ep_all_gather", "moe_ep_quantized_all_gather",
-                    "moe_ep_reduce_scatter")
+# ---------------- DSpark draft (one compute op + one collective op) ----------------
 DRAFT_SLOTS = sorted({sl["name"][len("unified."):] for sec in MANIFEST["sections"] for sl in sec["slots"]
                       if sl["name"].startswith(("unified.draft.", "unified.context_kv."))
-                      and sl["kind"] not in COLLECTIVE_KINDS and not sl["name"].endswith("aux_hc_mean")})
-DRAFT_ROLE = "DSpark draft outside its layers: context KV, embedding, head and Markov steps"
-LAYER_LABEL = {r["operation"]: r for r in rules}
-
-
-def L(name, op, **m):
-    """A draft-layer kernel: the label of the target operation `op`, matched in the draft phase."""
-    label = LAYER_LABEL[op]
-    R(name, op, label["slot_suffixes"], label["type"], label["role"], phase="draft",
-      sync=label["cross_rank"] == "synchronizing", **m)
-
-
-def D(name, **m):
-    R(name, "dspark.draft", DRAFT_SLOTS, "model", DRAFT_ROLE, phase="draft", excl=None, **m)
-
-
-if DRAFT_SLOTS:
-    # layers: attention
-    for frag in ("sm100_mega_mhc_impl", "sm100_tf32_hc_prenorm_gemm", "mhc_pre_big_fuse"):
-        L(frag, "mhc.boundary")
-    for frag in (QS5120, W + "1792256025601"):
-        L(frag, "attn.fused_wqa_wkv", **({"before": "attn.fused_wqa_wkv"} if frag == QS5120 else {}))
-    L(GEMM, "attn.fused_wqa_wkv", after_name=QS5120, before_name="_q_kv_norm_quant_kernel")
-    L("_q_kv_norm_quant_kernel", "attn.qk_rmsnorm")
-    L(W + ("81926406401" if TP else "327686406401"), "attn.wq_b")
-    L(GEMM, "attn.wq_b", after_name="_q_kv_norm_quant_kernel")
-    L("fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel", "attn.kv_insert",
-      before_name="fused_norm_rope_attn_rope_cast_fwd")
-    L("fused_norm_rope_attn_rope_cast_fwd::core_attn::fwd_kernel", "attn.mega_attn")
-    L("sm100_fp8_fp4_gemm_1d1d_impl", "attn.wo_a")
-    L(GEMM, "attn.wo_b", after_name="sm100_fp8_fp4_gemm_1d1d_impl")
-    if TP:
-        L(W + "5120102410241", "attn.wo_b")
-        L(GEMM, "attn.wo_b", after_name="<none>", before_name="Allreduce",
-          note="a folded body can open on wo_b; the FFN's all-reduce follows the residual add instead")
-    # layers: FFN
-    L(QS5120, "ffn.shared.gate_up", before="ffn.shared.gate_up")
-    L(W + ("1152256025601" if TP else "4608256025601"), "ffn.shared.gate_up")
-    L(GEMM, "ffn.shared.gate_up", after_name=QS5120, before_name="act_and_mul_kernel")
-    L("act_and_mul_kernel", "ffn.shared.act_and_mul")
-    L(QS_DOWN, "ffn.shared.down")
-    L(GEMM, "ffn.shared.down", after_name=QS_DOWN_TAIL)
-    if not TP:
-        L(W + "5120115211521", "ffn.shared.down")
-    L("cute_dsl_ll_bf16", "proj.small")
-    L("nvjet_sm100_tss", "proj.small", note="fp32-output cuBLAS GEMM: the router gate")
-    L("splitKreduce_kernel", "proj.small", before_name="topkGatingSoftplusSqrt")
-    L("topkGatingSoftplusSqrt", "ffn.routed.topk")
-    L("QuantizeLinear", "ffn.routed.input_quant")
-    for frag in ("routingCustom::routingIndices", "bmm_MxE4m3_MxE2m1", "bmm_Bfloat16_MxE2m1", "finalizeKernel"):
-        L(frag, "ffn.routed.fused_moe")
-    L("CUDAFunctor_add", "ffn.residual_add", **({"before_name": "Allreduce"} if TP else {"after_name": "finalizeKernel"}))
-    if TP:
-        for nxt in ("sm100_mega_mhc_impl", "mhc_post_tilelang_kernel"):
-            L("Allreduce", "layer.tp_all_reduce", before_name=nxt)
-    else:
-        L("ncclDevKernel_AllGather", "ffn.routed.dispatch_all_gather")
-        L("ncclDevKernel_ReduceScatter", "ffn.routed.combine_reduce_scatter")
-    # context KV, embedding, head, Markov
-    for frag in ("vocab_parallel_embedding_kernel", "CatArrayBatchedCopy", "rms_norm_kernel", "mhc_post_tilelang",
-                 "_hc_head_reduce_store_kernel", "nvjet_sm100_tst", "indexSelectSmallIndex", "_argmax_partial",
-                 "_argmax_finish", "QuantizeSwizzledKernel_object_at__tensorptrbf16gmemalign16o15360153601",
-                 W + "1536256025601"):
-        D(frag)
-    D(QS5120, after_name="rms_norm_kernel", note="context wkv input; a layer's quant follows an mHC boundary")
-    D(GEMM, after="dspark.draft")
-    D("fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel", after_name="rms_norm_kernel")
-    D("splitKreduce_kernel", before_name="index_elementwise_kernel")
-    D("CUDAFunctor_add", after_name="nvjet_sm100_tst")
-    D("CUDAFunctor_add", before_name="_argmax_partial")
-    if TP:
-        for frag, m in (("Allreduce", {"after_name": "vocab_parallel_embedding_kernel"}), ("ncclDevKernel_AllGather", {})):
-            R(frag, "dspark.collectives", ["draft.embedding_all_reduce", "draft.head.logits_all_gather"],
-              "collective", "DSpark draft embedding all-reduce and logits all-gather", phase="draft", sync=True,
-              excl=None, **m)
+                      and sl["kind"] not in ("all_reduce", "all_reduce_fusion", "moe_ep_all_gather",
+                                             "moe_ep_quantized_all_gather", "moe_ep_reduce_scatter")
+                      and not sl["name"].endswith("aux_hc_mean")})
+DRAFT_ROLE = "DSpark draft: context KV, three SWA-only layers, head and Markov steps"
+for frag in ("vocab_parallel_embedding_kernel", "QuantizeSwizzled", "QuantizeLinear", GEMM, "dense_mxfp8_gemm_warp",
+             "rms_norm_kernel", "fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel", "sm100_tf32_hc_prenorm_gemm",
+             "mhc_pre_big_fuse", "sm100_mega_mhc_impl", "mhc_post_tilelang", "_q_kv_norm_quant_kernel",
+             "fused_norm_rope_attn_rope_cast_fwd::core_attn::fwd_kernel", "sm100_fp8_fp4_gemm_1d1d_impl",
+             "act_and_mul_kernel", "CUDAFunctor_add", "cute_dsl_ll_bf16", "topkGatingSoftplusSqrt",
+             "routingCustom::routingIndices", "bmm_MxE4m3_MxE2m1", "bmm_Bfloat16_MxE2m1", "finalizeKernel",
+             "_hc_head_reduce_store_kernel", "nvjet_sm100_", "splitKreduce_kernel", "_argmax_partial", "_argmax_finish",
+             "CatArrayBatchedCopy", "indexSelectSmallIndex"):
+    R(frag, "dspark.draft", DRAFT_SLOTS,
+      "model", DRAFT_ROLE, phase="draft", excl=None)
+if TP:
+    for frag in ("Allreduce", "ncclDevKernel_AllGather"):
+        R(frag, "dspark.collectives",
+          ["draft.embedding_all_reduce", "draft.attn.tp_all_reduce", "draft.ffn.tp_all_reduce",
+           "draft.head.logits_all_gather"], "collective",
+          "DSpark draft all-reduces and logits all-gather", phase="draft", sync=True, excl=None)
+else:
+    for frag in ("ncclDevKernel_AllGather", "ncclDevKernel_ReduceScatter"):
+        R(frag, "dspark.collectives", ["draft.ffn.routed.all_gather", "draft.ffn.routed.reduce_scatter"],
+          "collective", "DSpark draft MoE EP dispatch all-gather and combine reduce-scatter", phase="draft",
+          sync=True, excl=None)
 
 # ---------------- step plumbing (elementwise placeholders, one op per phase) ----------------
 # Only kernels whose call site is pinned down are claimed; the forward bf16 copies, `_apply_write_kernel` and the mixed-step int

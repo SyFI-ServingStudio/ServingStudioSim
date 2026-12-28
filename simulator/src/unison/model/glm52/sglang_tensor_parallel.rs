@@ -90,8 +90,10 @@ impl Glm52Sglang {
         let input_norm = mtp.layer.attention.input_norm;
         let fused = BatchPredicate::row_count_at_most(RowCountSource::Tokens, self.fused_max_rows(combined));
         let normed = dsl::if_else(&fused, "mtp.layer_input", || combined, || op::residual_rms_norm("mtp.input_norm", combined, combined, input_norm));
-        let (partial, residual) = self.sublayers(&mtp.layer, combined, normed, &mut selected);
-        let (residual, output) = self.all_reduce_and_norm("ffn", partial, residual, input_norm, |summed| summed);
+        let (residual, output) = dsl::call_prefix("mtp", || {
+            let (partial, residual) = self.sublayers(&mtp.layer, combined, normed, &mut selected);
+            self.all_reduce_and_norm("ffn", partial, residual, input_norm, |summed| summed)
+        });
         dsl::output_port("draft_logits", vec![mtp.ends.logits(Hidden { sublayer_output: output, residual })]);
     }
 

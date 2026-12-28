@@ -112,7 +112,7 @@ impl Glm52AllToAll {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
             indexer_query: None,
         }));
-        let hidden = self.layer(&mtp.layer, &hidden, &mut selected);
+        let hidden = dsl::call_prefix("mtp", || self.layer(&mtp.layer, &hidden, &mut selected));
         dsl::output_port("draft_logits", self.each_rank(|rank| mtp.ends.logits(hidden[rank])));
     }
 

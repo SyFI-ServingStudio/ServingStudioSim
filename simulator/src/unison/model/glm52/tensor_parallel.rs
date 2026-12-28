@@ -203,7 +203,7 @@ impl MtpPass {
     /// Takes the previous pass's hidden, returns this pass's, not normalized. Only each request's last row enters the sampling head.
     fn forward(&self, tensor_parallel: &TensorParallel, previous_hidden: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
         let combined = tensor_parallel.each_rank(|_| self.ends.combine_inputs(previous_hidden));
-        let hidden = tensor_parallel.layer(&self.layer, Hidden { sublayer_output: combined, residual: combined }, selected);
+        let hidden = dsl::call_prefix("mtp", || tensor_parallel.layer(&self.layer, Hidden { sublayer_output: combined, residual: combined }, selected));
         tensor_parallel.each_rank(|_| self.ends.logits(hidden));
         hidden.sublayer_output
     }

@@ -514,7 +514,7 @@ impl Compiler<'_> {
         let built_op = match self.built_ops.entry((call.name.clone(), op_description.fold_key())) {
             Entry::Occupied(built) => built.get().clone(),
             Entry::Vacant(vacant) => {
-                let built = op_description.build(format!("{}.{}", self.model_name, call.name), &call.name, self.backend_defaults, self.bridge)?;
+                let built = op_description.build(format!("{}.{}", self.model_name, call.name), call.local_name(), self.backend_defaults, self.bridge)?;
                 vacant.insert(Arc::from(built)).clone()
             }
         };
@@ -561,7 +561,7 @@ fn split_by_child(scopes: &[Vec<TreeScope>], region_call_indices: &[usize], dept
 /// Otherwise returns `BuildError::InvalidProgram`, so a misspelled name cannot silently fall back to the kind entry.
 fn reject_unknown_backend_calls(recording: &Recording, backend_defaults: &BackendDefaults, program: &str) -> Result<(), BuildError> {
     let unknown: Vec<&str> = backend_defaults.call_names()
-        .filter(|call_name| !recording.calls.iter().any(|call| call.name == *call_name))
+        .filter(|call_name| !recording.calls.iter().any(|call| call.local_name() == *call_name))
         .collect();
     if unknown.is_empty() {
         return Ok(());
@@ -1134,6 +1134,26 @@ mod tests {
         assert_eq!(slot_backends(&compile(&recording, &with_dtype).unwrap())[0].1, serde_json::json!(["torch_linear"]));
         let other_dtype = BackendDefaults::new().kind::<SingleGemmSpec>(&["torch"]).kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["deepgemm"]);
         assert_eq!(slot_backends(&compile(&recording, &other_dtype).unwrap())[0].1, serde_json::json!(["torch"]));
+    }
+
+    /// A prefixed call has its own slot and takes the backend entry written for the plain name; inside a composite only the merged
+    /// call has the prefix.
+    #[test]
+    fn call_prefix_names_slots_and_keeps_backends() {
+        let recording = record(|input, weight| {
+            let hidden = projection("o_proj", input, weight);
+            let run = || op::repeat("steps", 2, || { projection("gemm", input, weight); });
+            run();
+            dsl::call_prefix("mtp", || {
+                projection("o_proj", input, weight);
+                run();
+            });
+            vec![hidden]
+        });
+        let compiled = compile(&recording, &backend_defaults().call("o_proj", &["cublas"])).unwrap();
+        let (o_proj, gemm) = (serde_json::json!(["cublas"]), serde_json::json!(["transformer_engine"]));
+        assert_eq!(slot_backends(&compiled), [("test.o_proj", &o_proj), ("test.steps.gemm", &gemm), ("test.mtp.o_proj", &o_proj), ("test.mtp.steps.gemm", &gemm)]
+            .map(|(name, backends)| (name.to_string(), backends.clone())));
     }
 
     #[test]

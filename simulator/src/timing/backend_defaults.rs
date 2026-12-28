@@ -43,8 +43,8 @@ impl BackendDefaults {
         self
     }
 
-    /// Entry for a call name (`RecordedCall.name`, without the layer number). Each name may appear once.
-    /// Compiling a program fails when the name matches no call in the recording, which catches typos.
+    /// Entry for a call name (`RecordedCall::local_name`, without the layer number). Each name may appear once.
+    /// It also covers the calls of this name inside a `dsl::call_prefix`. Compiling a program fails when the name matches no call in the recording, which catches typos.
     pub fn call(mut self, call_name: &str, backends: &[&'static str]) -> Self {
         assert!(!backends.is_empty(), "the default backends of call {call_name} are empty");
         assert!(self.by_call.iter().all(|(name, _)| name != call_name), "call {call_name} has two entries");

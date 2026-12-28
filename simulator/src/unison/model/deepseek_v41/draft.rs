@@ -206,14 +206,14 @@ impl DeepseekV41 {
         });
         for (index, (attention, ffn)) in proposer.layers.iter().enumerate() {
             // Numbered after the target's layers.
-            states = dsl::in_layer(geometry.model.num_layers as usize + index, || {
+            states = dsl::in_layer(geometry.model.num_layers as usize + index, || dsl::call_prefix("draft", || {
                 let ranks = self.on_ranks(|rank| dsl::when(&runs, || {
                     let mut stream = if index == 0 { geometry.open_stream(states[rank].pending) } else { states[rank] };
                     let local = sublayers(attention, ffn, &mut stream, None, false);
                     (RankState { stream, engram: Vec::new() }, local)
                 }));
                 exchange(ffn, ranks).into_iter().map(|state| state.stream).collect()
-            });
+            }));
         }
         let drafted = self.on_ranks(|rank| dsl::when(&runs, || {
             let base_logits = self.draft_head(states[rank]);

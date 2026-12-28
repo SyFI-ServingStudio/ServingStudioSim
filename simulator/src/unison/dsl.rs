@@ -224,8 +224,10 @@ pub enum Scope {
 /// One recorded call.
 pub struct RecordedCall {
     pub kind: CallKind,
-    /// The name within its layer, such as "qkv_proj.gemm".
+    /// The name within its layer, such as "qkv_proj.gemm"; in [`call_prefix`], with the prefix.
     pub name: String,
+    /// Of the enclosing [`call_prefix`].
+    pub prefix: Option<&'static str>,
     pub reads: Vec<Tensor>,
     pub writes: Vec<Tensor>,
     /// The launched op: its config and the expression of its per-iteration Input. Every call of kind Op has one.
@@ -251,6 +253,13 @@ pub struct RecordedCall {
     pub include_in_total: bool,
     /// The batch it is evaluated on: the path of the enclosing `dsl::per_rank_with_local_batch` and [`on_batch`] regions.
     pub batch_path: BatchPath,
+}
+
+impl RecordedCall {
+    /// The name without its [`call_prefix`]. [`BackendDefaults`](crate::timing::BackendDefaults) entries match this one.
+    pub fn local_name(&self) -> &str {
+        self.prefix.map_or(&self.name, |prefix| &self.name[prefix.len() + 1..])
+    }
 }
 
 /// The outputs [`own_rank`] was given, by rank: the program goes on with the first rank's, rank r with `ranks[r]`.
@@ -319,6 +328,7 @@ pub struct Recording {
     pub element_count_checks: Vec<ElementCountCheck>,
     current_program: Option<usize>,
     current_layer: Option<usize>,
+    current_call_prefix: Option<&'static str>,
     current_micro_batch: Option<usize>,
     current_scopes: Vec<Scope>,
     current_predicates: Vec<(BatchPredicate, BatchPath)>,
@@ -341,13 +351,13 @@ impl Recording {
     /// A copy without what the ops say (config, Input), only their math: enough for the accounts of `report` and `listing`.
     pub(crate) fn without_ops(&self) -> Recording {
         let calls = self.calls.iter().map(|call| RecordedCall {
-            kind: call.kind, name: call.name.clone(), reads: call.reads.clone(), writes: call.writes.clone(), op_description: None, math: call.math.clone(),
+            kind: call.kind, name: call.name.clone(), prefix: call.prefix, reads: call.reads.clone(), writes: call.writes.clone(), op_description: None, math: call.math.clone(),
             approximations: call.approximations.clone(), note: call.note, rank_choice: call.rank_choice, layer_index: call.layer_index, micro_batch_index: call.micro_batch_index, program_index: call.program_index, scopes: call.scopes.clone(),
             predicates: call.predicates.clone(), include_in_total: call.include_in_total, batch_path: call.batch_path.clone(),
         }).collect();
         Recording {
             gpu_name: self.gpu_name.clone(), tensors: self.tensors.clone(), calls, programs: self.programs.clone(),
-            current_program: None, current_layer: None, current_micro_batch: None, current_scopes: Vec::new(), current_predicates: Vec::new(),
+            current_program: None, current_layer: None, current_call_prefix: None, current_micro_batch: None, current_scopes: Vec::new(), current_predicates: Vec::new(),
             excluded_depth: 0, current_batch_path: Vec::new(), regions: self.regions, segment_variants: self.segment_variants.clone(), own_outputs: self.own_outputs.clone(), attached_buffers: self.attached_buffers.clone(),
             part_cache: HashMap::new(), parameter_gradient_buffers: HashMap::new(),
             element_count_checks: Vec::new(), provided_row_counts: self.provided_row_counts.clone(),
@@ -401,6 +411,7 @@ pub fn record(gpu_name: &str, region: impl FnOnce()) -> Recording {
             element_count_checks: Vec::new(),
             current_program: None,
             current_layer: None,
+            current_call_prefix: None,
             current_micro_batch: None,
             current_scopes: Vec::new(),
             current_predicates: Vec::new(),
@@ -648,6 +659,16 @@ pub fn in_layer<Output>(layer_index: usize, region: impl FnOnce() -> Output) -> 
     let previous = with_recording(|recording| recording.current_layer.replace(layer_index));
     let output = region();
     with_recording(|recording| recording.current_layer = previous);
+    output
+}
+
+/// Names the calls in region `{prefix}.{name}`: a draft layer runs the target's modules, and its slots must be told apart from the
+/// target's. Tensor names do not change. Cannot be nested.
+pub fn call_prefix<Output>(prefix: &'static str, region: impl FnOnce() -> Output) -> Output {
+    let previous = with_recording(|recording| recording.current_call_prefix.replace(prefix));
+    assert!(previous.is_none(), "call_prefix cannot be nested");
+    let output = region();
+    with_recording(|recording| recording.current_call_prefix = None);
     output
 }
 
@@ -1037,7 +1058,8 @@ pub fn record_call(kind: CallKind, name: &str, reads: Vec<Tensor>, writes: Vec<T
         let program_index = recording.current_program.unwrap_or_else(|| panic!("{name}: a call must be in a program"));
         let call = RecordedCall {
             kind,
-            name: name.to_string(),
+            name: recording.current_call_prefix.map_or_else(|| name.to_string(), |prefix| format!("{prefix}.{name}")),
+            prefix: recording.current_call_prefix,
             reads,
             writes,
             op_description,
@@ -1077,9 +1099,11 @@ pub fn attach_loaded_buffer(parameter: Tensor, suffix: &str, bytes_per_row: u64,
 /// Runs region and takes its calls out of the recording, for ops made of other ops (`op::fastest`, `op::repeat`). They must share the
 /// region, batch and predicates outside, because they are merged into one call.
 pub fn take_calls<Output>(name: &str, region: impl FnOnce() -> Output) -> (Output, Vec<RecordedCall>) {
-    let first = with_recording(|recording| recording.calls.len());
+    // The merged call takes the prefix, not the calls inside it.
+    let (first, prefix) = with_recording(|recording| (recording.calls.len(), recording.current_call_prefix.take()));
     let output = region();
     let calls = with_recording(|recording| {
+        recording.current_call_prefix = prefix;
         let calls = recording.calls.split_off(first);
         for attached in &mut recording.attached_buffers {
             attached.call = attached.call.map(|call| call.min(first));

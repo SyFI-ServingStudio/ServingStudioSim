@@ -328,7 +328,7 @@ impl RankGraph<'_> {
                 feature_layers: draft.num_aux_layers,
                 vocab_size: draft.vocab_size,
             };
-            official_dspark(&format!("{path}.{name}"), config, work, rows, output)
+            official_dspark(&format!("draft.{path}.{name}"), config, work, rows, output)
         };
         let hidden = || rows_of(self.hidden_size());
         let mut rows = launch("commit", "commit", Some(RETIRED_ROWS), accepted_hidden, hidden());

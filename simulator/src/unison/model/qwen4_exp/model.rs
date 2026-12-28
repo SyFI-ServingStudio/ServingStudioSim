@@ -249,9 +249,12 @@ impl<'a> Qwen4Exp<'a> {
         let streams = op::reshape("mtp.streams", projected, streams_shape);
         // The embedding is added to every stream with factor 1.
         let residual = ResidualStreams { streams, pending: Some(PendingCombine { sublayer_output: embedded, injection: None }) };
-        let residual = mtp.attention_input.around(residual, |input| mtp.attention.forward(input, query_len));
-        let residual = mtp.mlp_input.around(residual, |input| mtp.moe.forward(input, demand));
-        let logits = self.lm_head("mtp.head", mtp.final_mixer.merge(residual), RowCountSource::Requests);
+        let (residual, merged) = dsl::call_prefix("mtp", || {
+            let residual = mtp.attention_input.around(residual, |input| mtp.attention.forward(input, query_len));
+            let residual = mtp.mlp_input.around(residual, |input| mtp.moe.forward(input, demand));
+            (residual, mtp.final_mixer.merge(residual))
+        });
+        let logits = self.lm_head("mtp.head", merged, RowCountSource::Requests);
         self.greedy_reduce("mtp.head", logits);
         residual.streams
     }

@@ -31,8 +31,7 @@ forward (one step, FULL graph for a pure verify step, breakable piecewise otherw
              shared + routed add
 draft: MTP step 0 then 2 endpoint passes: input prep (unmodeled), embed, Gemma RMSNorm (native launches) -> fc_embedding,
   Gemma RMSNorm over the 4 streams -> fc_hidden, then an HC + QSA + HC + FP8-block MoE layer, the final mixer and the
-  greedy head (row gather, lm_head, argmax). The MTP layer's HC / QSA / MoE kernels share the target layers' simulated
-  slots, so both phases write the same operations; only the MTP prelude, head and scale transpose have their own.
+  greedy head (row gather, lm_head, argmax). The MTP layer has its own `mtp.` slots and operations.
 sample: logits row gather, lm_head, logits stats, rejection / resample / insert / count kernels.
 preprocess: the input build (placeholder input_prep), the QSA metadata build and the Mamba align pre-copy.
 
@@ -79,8 +78,8 @@ FINALIZE = "moe::dev::finalize::"
 ARGMAX = "ArgMaxOps"
 
 
-def op(operation, type_, role, slots, phase="forward", exclude_mtp=False):
-    key = (type_, role, tuple(slots))
+def op(operation, type_, role, slots, phase="forward", exclude_mtp=True):
+    key = (type_, role, tuple(slots), phase)
     assert bodies.setdefault(operation, key) == key, operation
 
     def rule(name, **evidence):
@@ -112,10 +111,13 @@ def gemm_before(rule, operation, before_name=None, before=None):
 
 # ======================================================================================== forward + draft (shared)
 def layer(phase):
-    """The HC / QSA / MoE kernels both the target layers and the MTP layer launch, one operation for both."""
+    """The HC / QSA / MoE kernels both the target layers and the MTP layer launch."""
     draft = phase == "draft"
+    P = "mtp." if draft else ""
 
     def o(name, type_, role, suffixes):
+        if draft:
+            return op(P + name, type_, role, ["mtp." + x for x in suffixes], phase=phase, exclude_mtp=False)
         return op(name, type_, role, suffixes, phase=phase)
 
     # HC module
@@ -123,24 +125,24 @@ def layer(phase):
       ["attn_hc.combine_norm", "mlp_hc.combine_norm", "final_mixer.combine_norm"])(COMBINE_NORM)
     down = o("hc.down", "model", "HC mix down-projection BF16 GEMM (10240 -> 336, final mixer 320)",
              ["attn_hc.down", "mlp_hc.down", "final_mixer.down"])
-    gemm(down, "hc.down", after_name=COMBINE_NORM)
+    gemm(down, P + "hc.down", after_name=COMBINE_NORM)
     if not draft:
         for g in GEMMS:
             down(g, after_name=GROUPED_NORM)
     o("hc.silu", "model", "hc_silu (x/4 then SiLU)", ["attn_hc.silu", "mlp_hc.silu", "final_mixer.silu"])(HC_SILU)
     up = o("hc.up", "model", "HC mix up-projection BF16 GEMM (320 -> 10240)",
            ["attn_hc.up", "mlp_hc.up", "final_mixer.up"])
-    gemm(up, "hc.up", after_name=HC_SILU)
+    gemm(up, P + "hc.up", after_name=HC_SILU)
     o("hc.gate_mix", "model", "hc_gate_mix: sigmoid-gated mean over the 4 streams",
       ["attn_hc.gate_mix", "mlp_hc.gate_mix", "final_mixer.gate_mix"])(GATE_MIX)
 
     # QSA
     qkv = o("qsa.qkv_proj", "attention", "q/k/v + gate BF16 GEMM (2560 -> 13312)", ["qsa.qkv_proj"])
-    gemm_before(qkv, "qsa.qkv_proj", before_name=QK_ROPE)
+    gemm_before(qkv, P + "qsa.qkv_proj", before_name=QK_ROPE)
     o("qsa.qk_norm_rope_gate", "attention", "q/k RMSNorm + partial RoPE + gate split",
       ["qsa.qk_norm_rope_gate"])(QK_ROPE)
     idx = o("qsa.index_qk_proj", "attention", "indexer q/k BF16 GEMM (2560 -> 640)", ["qsa.index_qk_proj"])
-    gemm(idx, "qsa.index_qk_proj", after_name=QK_ROPE)
+    gemm(idx, P + "qsa.index_qk_proj", after_name=QK_ROPE)
     o("qsa.indexer.prepare", "attention", "qsa_pre_indexer: indexer q norm + RoPE, compressed key cache, ring",
       ["qsa.indexer.prepare"])("_qsa_pre_indexer_kernel")
     o("qsa.indexer.logits_decode", "attention", "indexer ReLU-sum logits over the paged compressed keys (uniform rows)",
@@ -158,43 +160,43 @@ def layer(phase):
     o("qsa.attention.kv_append", "attention", "FP8 paged KV append (reshape_and_cache_flash)",
       ["qsa.attention.kv_append"])("vllm::reshape_and_cache_flash_kernel")
     o("qsa.attention.out_zero", "attention", "output.zero_() before the sparse attention",
-      ["qsa.attention.out_zero"])(FILL_BF16, after="qsa.attention.kv_append")
+      ["qsa.attention.out_zero"])(FILL_BF16, after=P + "qsa.attention.kv_append")
     attn = o("qsa.attention", "attention", "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
              ["qsa.attention.attn_uniform", "qsa.attention.attn_prefill_cfg"])
     attn(ATTN)
     attn(MERGE)
     o_proj = o("qsa.o_proj", "attention", "o_proj BF16 GEMM (6144 -> 2560)", ["qsa.o_proj"])
-    gemm(o_proj, "qsa.o_proj", after_name=MERGE)
-    gemm(o_proj, "qsa.o_proj", after_name=ATTN)
+    gemm(o_proj, P + "qsa.o_proj", after_name=MERGE)
+    gemm(o_proj, P + "qsa.o_proj", after_name=ATTN)
 
     # MoE: router, routed experts, BF16 gated shared expert, shared + routed add
     quant = FP8_QUANT if draft else FP4_QUANT
     router = o("moe.router", "ffn", "router BF16 GEMM (2560 -> 512)", ["moe.router"])
-    gemm_before(router, "moe.router", before_name=quant)
+    gemm_before(router, P + "moe.router", before_name=quant)
     for g in GEMMS:
-        router(g, before="moe.shared.gate_up", before_name=g)
+        router(g, before=P + "moe.shared.gate_up", before_name=g)
     o("moe.routed.input_quant", "ffn",
-      "activation quant: NVFP4 (swizzled scales) in the target, FP8 block-128 in the MTP layer",
+      "FP8 block-128 activation quant" if draft else "NVFP4 activation quant (swizzled scales)",
       ["moe.input_quant"])(quant)
     fused = o("moe.routed.fused_moe", "ffn",
-              "trtllm-gen MoE, NVFP4 in the target and FP8 block-scale in the MTP layer: routing, FC1, (activation,) "
-              "FC2, finalize", ["moe.routed"])
+              "trtllm-gen " + ("FP8 block-scale" if draft else "NVFP4") + " MoE: routing, FC1, (activation,) FC2, finalize",
+              ["moe.routed"])
     fused(ROUTING)
     fused("bmm_")
     fused(FINALIZE)
     if draft:
         fused("moe::dev::activation::")
-        o("mtp.moe.routed_scale_transpose", "ffn", "FP8 activation-scale transpose copy",
+        o("moe.routed_scale_transpose", "ffn", "FP8 activation-scale transpose copy",
           ["moe.scale_transpose"])(SCALE_COPY, after_name=FP8_QUANT)
     gate_up = o("moe.shared.gate_up", "ffn", "shared expert gate_up BF16 GEMM (2560 -> 1280)", ["moe.shared.gate_up"])
-    gemm_before(gate_up, "moe.shared.gate_up", before_name=ACT_MUL)
+    gemm_before(gate_up, P + "moe.shared.gate_up", before_name=ACT_MUL)
     o("moe.shared.act_and_mul", "ffn", "shared expert SiluAndMul (CUDA op)", ["moe.shared.silu_and_mul"])(ACT_MUL)
     sdown = o("moe.shared.down", "ffn", "shared expert down BF16 GEMM (640 -> 2560)", ["moe.shared.down"])
-    gemm(sdown, "moe.shared.down", after_name=ACT_MUL)
+    gemm(sdown, P + "moe.shared.down", after_name=ACT_MUL)
     sgate = o("moe.shared.gate", "ffn", "shared_expert_gate BF16 GEMM / gemv (2560 -> 1)", ["moe.shared.gate"])
-    gemm(sgate, "moe.shared.gate", after="moe.shared.down")
-    sgate(GEMV, after="moe.shared.down")
-    sgate(GEMV_REDUCE, after="moe.shared.gate")
+    gemm(sgate, P + "moe.shared.gate", after=P + "moe.shared.down")
+    sgate(GEMV, after=P + "moe.shared.down")
+    sgate(GEMV_REDUCE, after=P + "moe.shared.gate")
     o("moe.shared.gate_sigmoid", "ffn", "sigmoid of the shared-expert gate", ["moe.shared.gate_sigmoid"])(SIGMOID)
     o("moe.shared.gate_mul", "ffn", "sigmoid(gate) * shared output (broadcast mul)",
       ["moe.shared.gate_mul"])(MUL_BF16, after_name=SIGMOID)
@@ -306,41 +308,41 @@ gemm(outp, "gdn.out_proj", after_name=POST_CONV_MTP)
 # ---------------------------------------------------------------- draft-only
 dr = layer("draft")
 tok = op("mtp.prelude.token_embedding", "model", "MTP embed_tokens row gather", ["mtp.token_embedding"],
-         phase="draft")
+         phase="draft", exclude_mtp=False)
 tok(GATHER, before_name=UNROLLED_COPY)
 tok(ISEL, before_name=UNROLLED_COPY)
 en = op("mtp.prelude.embedding_norm", "model", "pre_fc_norm_embedding: Gemma RMSNorm as native torch launches",
-        ["mtp.embedding_norm"], phase="draft")
+        ["mtp.embedding_norm"], phase="draft", exclude_mtp=False)
 en("at::native::", after="mtp.prelude.token_embedding")
 en("at::native::", after="mtp.prelude.embedding_norm")
 fce = op("mtp.prelude.fc_embedding", "model", "fc_embedding BF16 GEMM (2560 -> 2560)", ["mtp.embedding_proj"],
-         phase="draft")
+         phase="draft", exclude_mtp=False)
 gemm(fce, "mtp.prelude.fc_embedding", after="mtp.prelude.embedding_norm")
 hn = op("mtp.prelude.hidden_norm", "model", "pre_fc_norm_hidden over the 4 streams: native Gemma RMSNorm",
-        ["mtp.streams_norm"], phase="draft")
+        ["mtp.streams_norm"], phase="draft", exclude_mtp=False)
 hn("at::native::", after="mtp.prelude.fc_embedding")
 hn("at::native::", after="mtp.prelude.hidden_norm")
 fch = op("mtp.prelude.fc_hidden", "model", "fc_hidden BF16 GEMM (2560 -> 2560 per stream)", ["mtp.streams_proj"],
-         phase="draft")
+         phase="draft", exclude_mtp=False)
 gemm(fch, "mtp.prelude.fc_hidden", after="mtp.prelude.hidden_norm")
 lg = op("mtp.head.logits_gather", "model", "endpoint row gather before the draft lm_head", ["mtp.head.logits_gather"],
-        phase="draft")
+        phase="draft", exclude_mtp=False)
 for g in GEMMS:
     lg(GATHER, before_name=g)
     lg(ISEL, before_name=g)
-dlm = op("mtp.head.lm_head", "model", "draft lm_head BF16 GEMM (2560 -> 248320)", ["mtp.head.lm_head"], phase="draft")
+dlm = op("mtp.head.lm_head", "model", "draft lm_head BF16 GEMM (2560 -> 248320)", ["mtp.head.lm_head"], phase="draft",
+         exclude_mtp=False)
 gemm_before(dlm, "mtp.head.lm_head", before_name=ARGMAX)
 op("mtp.head.logits_reduce", "model", "greedy argmax over the draft logits", ["mtp.head.logits_reduce"],
-   phase="draft")(ARGMAX)
+   phase="draft", exclude_mtp=False)(ARGMAX)
 
 # ---------------------------------------------------------------- sample (target head + rejection sampler)
 sel_rows = op("head.logits_gather", "model", "hidden[logits_indices] row gather", ["head.logits_gather"],
-              phase="sample", exclude_mtp=True)
+              phase="sample")
 for g in GEMMS:
     sel_rows(GATHER, before_name=g)
     sel_rows("index_kernel_impl", before_name=g)
-lm = op("head.lm_head", "model", "target lm_head BF16 GEMM (2560 -> 248320)", ["head.lm_head"], phase="sample",
-        exclude_mtp=True)
+lm = op("head.lm_head", "model", "target lm_head BF16 GEMM (2560 -> 248320)", ["head.lm_head"], phase="sample")
 for g in GEMMS:
     lm(g)
 lm(SPLITK, after="head.lm_head")
