@@ -8,16 +8,16 @@ use common::gpu::sm_count;
 use crate::compound::mhc_terminal_post::SPLIT_POST_MIN_TOKENS;
 use crate::compound::mhc_terminal_post::{MhcTerminalPostConfig, MhcTerminalPostInput, MhcTerminalPostOp};
 use kernel::bridge::DType;
-use kernel::kernels::{MhcFusedPostPreRmsNormKernel, MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormKernel, MhcFusedSumPostPreRmsNormSpec, MhcPreRmsNormKernel, MhcRmsNormKernelConfig, MhcRmsNormKernelInput};
-use kernel::kernels::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostKernel, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreKernel, MhcShiftedPreSpec, MhcTerminalHeadSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge, Probe};
+use kernel::kernels::{MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormSpec, MhcRmsNormKernelConfig, MhcRmsNormKernelInput};
+use kernel::kernels::{MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreSpec, MhcTerminalHeadSpec};
+use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
 use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, Approximation, Extent, NewOutput, Stash, Tensor};
 use language::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
 use crate::single_launch::{LaunchRule, Rows, SingleLaunch};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Where post writes the new streams when it adds the sublayer output to the residual stream.
@@ -145,7 +145,7 @@ fn pre_outputs(name: &str, residual_stream: Tensor) -> Vec<NewOutput> {
 pub fn mhc_pre_rms_norm(name: &str, residual_stream: Tensor, boundary: &MhcBoundary) -> (Tensor, MhcMix) {
     let (config, row_count_source) = config(residual_stream);
     let reads = [residual_stream].into_iter().chain(boundary.weights()).collect();
-    let description = MhcPreRmsNormOpDescription { config, row_count_source, has_weights: true };
+    let description = MhcPreRmsNorm { config, row_count_source, has_weights: true };
     let outputs = dsl::record_op_with_math(name, Box::new(description), OpMath::Mhc(boundary.math), reads, pre_outputs(name, residual_stream), vec![]);
     (outputs[0], MhcMix { post: outputs[1], comb: outputs[2] })
 }
@@ -156,7 +156,7 @@ pub fn mhc_pre_rms_norm(name: &str, residual_stream: Tensor, boundary: &MhcBound
 pub fn mhc_pre_rms_norm_without_weights(name: &str, residual_stream: Tensor) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
-    dsl::record_op(name, Box::new(MhcPreRmsNormOpDescription { config, row_count_source, has_weights: false }), vec![residual_stream], vec![output], vec![])[0]
+    dsl::record_op(name, Box::new(MhcPreRmsNorm { config, row_count_source, has_weights: false }), vec![residual_stream], vec![output], vec![])[0]
 }
 
 /// Between sublayers: writes sublayer_output back to the streams with the previous boundary's mix (see [`StreamUpdate`]), then
@@ -165,14 +165,14 @@ pub fn mhc_fused_post_pre_rms_norm(name: &str, sublayer_output: Tensor, residual
     let (config, row_count_source) = config(residual_stream);
     assert_eq!(dsl::tensor_info(sublayer_output).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: the sublayer output must be hidden wide");
     let reads = [sublayer_output, residual_stream, mix.post, mix.comb].into_iter().chain(boundary.weights()).collect();
-    record_post_pre(name, Box::new(MhcFusedPostPreRmsNormOpDescription { config, row_count_source }), reads, residual_stream, boundary)
+    record_post_pre(name, Box::new(MhcFusedPostPreRmsNorm { config, row_count_source }), reads, residual_stream, boundary)
 }
 
 /// [`mhc_fused_post_pre_rms_norm`] when the previous sublayer's output is not summed yet: post also sums the partials and shared.
 pub fn mhc_fused_sum_post_pre_rms_norm(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, boundary: &MhcBoundary)
     -> (Tensor, Tensor, MhcMix) {
     let (config, row_count_source) = config(residual_stream);
-    let op_description = MhcFusedSumPostPreRmsNormOpDescription { config: sum_config(name, config, partials, shared, residual_stream), row_count_source };
+    let op_description = MhcFusedSumPostPreRmsNorm { config: sum_config(name, config, partials, shared, residual_stream), row_count_source };
     let reads = partials.iter().copied().chain([shared, residual_stream, mix.post, mix.comb]).chain(boundary.weights()).collect();
     record_post_pre(name, Box::new(op_description), reads, residual_stream, boundary)
 }
@@ -260,16 +260,22 @@ pub fn residual_stream_shape(row_count_source: RowCountSource, hc_mult: kernel::
     vec![Extent::BatchRows(row_count_source), Extent::Fixed(hc_mult), Extent::Fixed(hidden)]
 }
 
-struct MhcPreRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct MhcPreRmsNorm {
     config: MhcRmsNormKernelConfig,
     row_count_source: RowCountSource,
     /// Only affects operand names.
     has_weights: bool,
 }
 
-impl OpDescription for MhcPreRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mhc_pre_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for MhcPreRmsNorm {
+    type Spec = MhcPreRmsNormSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         if !self.has_weights {
@@ -277,11 +283,10 @@ impl OpDescription for MhcPreRmsNormOpDescription {
         }
         OperandNames { reads: &["residual_stream", "fn", "scale", "base", "norm"], writes: &["output", "next_post_mix", "next_comb_mix"] }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MhcPreRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = MhcPreRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMhcPreRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
+    /// See [`split_k_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = query.batch.resolve_row_count(self.row_count_source);
+        (query.backend == "vllm_tilelang").then(|| split_k_workspace(&self.config, rows)).flatten()
     }
 }
 
@@ -296,34 +301,20 @@ pub(super) fn split_k_workspace(config: &MhcRmsNormKernelConfig, rows: u32) -> O
     Some(vec![Workspace::during_launch("split_k", splits * u64::from(rows) * (outputs + 1) * 4)])
 }
 
-struct BuiltMhcPreRmsNormOp {
-    name: String,
-    kernel: MhcPreRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMhcPreRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-    /// See [`split_k_workspace`].
-    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        let rows = query.batch.resolve_row_count(self.row_count_source);
-        (query.backend == "vllm_tilelang").then(|| split_k_workspace(&self.kernel.config, rows)).flatten()
-    }
-}
-
-struct MhcFusedPostPreRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct MhcFusedPostPreRmsNorm {
     config: MhcRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MhcFusedPostPreRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mhc_fused_post_pre_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for MhcFusedPostPreRmsNorm {
+    type Spec = MhcFusedPostPreRmsNormSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames {
@@ -331,42 +322,27 @@ impl OpDescription for MhcFusedPostPreRmsNormOpDescription {
             writes: &["output", "next_post_mix", "next_comb_mix", "residual_stream"],
         }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MhcFusedPostPreRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = MhcFusedPostPreRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMhcFusedPostPreRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltMhcFusedPostPreRmsNormOp {
-    name: String,
-    kernel: MhcFusedPostPreRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMhcFusedPostPreRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
     /// See [`split_k_workspace`]. Up to 32 rows vLLM runs another kernel, which is not read yet.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         let rows = query.batch.resolve_row_count(self.row_count_source);
-        (query.backend == "vllm_tilelang" && rows > 32).then(|| split_k_workspace(&self.kernel.config, rows)).flatten()
+        (query.backend == "vllm_tilelang" && rows > 32).then(|| split_k_workspace(&self.config, rows)).flatten()
     }
 }
 
-struct MhcFusedSumPostPreRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct MhcFusedSumPostPreRmsNorm {
     config: MhcFusedSumKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MhcFusedSumPostPreRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mhc_fused_sum_post_pre_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for MhcFusedSumPostPreRmsNorm {
+    type Spec = MhcFusedSumPostPreRmsNormSpec;
+
+    fn config(&self) -> &MhcFusedSumKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         // The number of partials varies; the operands have names only when there is one.
@@ -377,27 +353,6 @@ impl OpDescription for MhcFusedSumPostPreRmsNormOpDescription {
             reads: &["routed_output", "shared_output", "residual_stream", "post_mix", "comb_mix", "fn", "scale", "base", "norm"],
             writes: &["output", "next_post_mix", "next_comb_mix", "residual_stream"],
         }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MhcFusedSumPostPreRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = MhcFusedSumPostPreRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMhcFusedSumPostPreRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltMhcFusedSumPostPreRmsNormOp {
-    name: String,
-    kernel: MhcFusedSumPostPreRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMhcFusedSumPostPreRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
 }
 
@@ -468,38 +423,23 @@ impl BuiltOp for BuiltMhcTerminalPostOp {
 /// coefficients, of which it reads post and res.
 pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor) {
     let (config, row_count_source) = config(residual_stream);
-    dsl::record_op(name, Box::new(MhcPostOpDescription { config, row_count_source }), vec![sublayer_output, residual_stream, mixes], vec![], vec![residual_stream]);
+    dsl::record_op(name, Box::new(MhcPostOp { config, row_count_source }), vec![sublayer_output, residual_stream, mixes], vec![], vec![residual_stream]);
 }
 
-struct MhcPostOpDescription {
+#[derive(Clone, Debug)]
+struct MhcPostOp {
     config: MhcRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MhcPostOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mhc_post {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MhcPostSpec>(call_name, config.compute_dtype())?;
-        let kernel = MhcPostKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMhcPostOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MhcPostOp {
+    type Spec = MhcPostSpec;
 
-struct BuiltMhcPostOp {
-    name: String,
-    kernel: MhcPostKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMhcPostOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -508,38 +448,23 @@ impl BuiltOp for BuiltMhcPostOp {
 pub fn mhc_shifted_pre(name: &str, residual_stream: Tensor, mixes: Tensor) -> Tensor {
     let (config, row_count_source) = config(residual_stream);
     let output = sublayer_input(name, residual_stream);
-    dsl::record_op(name, Box::new(MhcShiftedPreOpDescription { config, row_count_source }), vec![residual_stream, mixes], vec![output], vec![mixes])[0]
+    dsl::record_op(name, Box::new(MhcShiftedPre { config, row_count_source }), vec![residual_stream, mixes], vec![output], vec![mixes])[0]
 }
 
-struct MhcShiftedPreOpDescription {
+#[derive(Clone, Debug)]
+struct MhcShiftedPre {
     config: MhcRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MhcShiftedPreOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mhc_shifted_pre {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MhcShiftedPreSpec>(call_name, config.compute_dtype())?;
-        let kernel = MhcShiftedPreKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMhcShiftedPreOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MhcShiftedPre {
+    type Spec = MhcShiftedPreSpec;
 
-struct BuiltMhcShiftedPreOp {
-    name: String,
-    kernel: MhcShiftedPreKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMhcShiftedPreOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -547,7 +472,7 @@ impl BuiltOp for BuiltMhcShiftedPreOp {
 /// (bf16, MXFP8). Reads the previous coefficients in mixes and replaces them in place with the new ones.
 pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor, scale_layout: &str) -> (Tensor, Tensor) {
     let (mhc, row_count_source) = config(residual_stream);
-    let description = MegaMhcOpDescription {
+    let description = MegaMhc {
         config: MegaMhcKernelConfig {
             backends: Vec::new(),
             gpu_name: mhc.gpu_name,
@@ -564,34 +489,20 @@ pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mi
     (written[0], written[1])
 }
 
-struct MegaMhcOpDescription {
+#[derive(Clone, Debug)]
+struct MegaMhc {
     config: MegaMhcKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MegaMhcOpDescription {
-    fn fold_key(&self) -> String {
-        format!("mega_mhc {:?} rows={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for MegaMhc {
+    type Spec = MegaMhcSpec;
+
+    fn config(&self) -> &MegaMhcKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MegaMhcSpec>(call_name, config.compute_dtype())?;
-        let kernel = MegaMhcKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMegaMhcOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> MegaMhcKernelInput {
+        MegaMhcKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltMegaMhcOp {
-    name: String,
-    kernel: MegaMhcKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMegaMhcOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, MegaMhcKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

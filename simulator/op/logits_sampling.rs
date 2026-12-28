@@ -2,19 +2,19 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    DeepSelectLogitsTopkKernel, DeepSelectLogitsTopkKernelConfig, DeepSelectLogitsTopkKernelInput, DeepSelectLogitsTopkSpec, FusedSampleKernel, FusedSampleKernelConfig,
+    DeepSelectLogitsTopkKernelConfig, DeepSelectLogitsTopkKernelInput, DeepSelectLogitsTopkSpec, FusedSampleKernelConfig,
     FusedSampleKernelInput, FusedSampleSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// Each row's top_k largest logits → `deep_select_logits_topk`. logits: [rows, columns]. Returns scores [rows, top_k] (the IDs
 /// are as large).
 pub fn select_logits_topk(name: &str, logits: Tensor, top_k: u32, sorted: bool) -> Tensor {
     let info = dsl::tensor_info(logits);
-    let description = SelectLogitsTopkOpDescription {
+    let description = SelectLogitsTopk {
         config: DeepSelectLogitsTopkKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_columns: info.last_fixed_dimension().clone(), top_k, sorted, dtype: info.dtype },
         row_count_source: info.row_count_source(),
     };
@@ -22,35 +22,20 @@ pub fn select_logits_topk(name: &str, logits: Tensor, top_k: u32, sorted: bool) 
     dsl::record_op(name, Box::new(description), vec![logits], vec![output], vec![])[0]
 }
 
-struct SelectLogitsTopkOpDescription {
+#[derive(Clone, Debug)]
+struct SelectLogitsTopk {
     config: DeepSelectLogitsTopkKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for SelectLogitsTopkOpDescription {
-    fn fold_key(&self) -> String {
-        format!("deep_select_logits_topk {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DeepSelectLogitsTopkSpec>(call_name, config.compute_dtype())?;
-        let kernel = DeepSelectLogitsTopkKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSelectLogitsTopkOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for SelectLogitsTopk {
+    type Spec = DeepSelectLogitsTopkSpec;
 
-struct BuiltSelectLogitsTopkOp {
-    name: String,
-    kernel: DeepSelectLogitsTopkKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltSelectLogitsTopkOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &DeepSelectLogitsTopkKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, DeepSelectLogitsTopkKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> DeepSelectLogitsTopkKernelInput {
+        DeepSelectLogitsTopkKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -65,7 +50,7 @@ pub struct SamplingFilters {
 /// draft token. candidates: [rows, candidate count]. Returns one token per row.
 pub fn fused_sample(name: &str, candidates: Tensor, filters: SamplingFilters, rejects: bool) -> Tensor {
     let info = dsl::tensor_info(candidates);
-    let description = FusedSampleOpDescription {
+    let description = FusedSample {
         config: FusedSampleKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -81,34 +66,20 @@ pub fn fused_sample(name: &str, candidates: Tensor, filters: SamplingFilters, re
     dsl::record_op(name, Box::new(description), vec![candidates], vec![output], vec![])[0]
 }
 
-struct FusedSampleOpDescription {
+#[derive(Clone, Debug)]
+struct FusedSample {
     config: FusedSampleKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for FusedSampleOpDescription {
-    fn fold_key(&self) -> String {
-        format!("fused_sample {:?} rows={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for FusedSample {
+    type Spec = FusedSampleSpec;
+
+    fn config(&self) -> &FusedSampleKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FusedSampleSpec>(call_name, config.compute_dtype())?;
-        let kernel = FusedSampleKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFusedSampleOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> FusedSampleKernelInput {
+        FusedSampleKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltFusedSampleOp {
-    name: String,
-    kernel: FusedSampleKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltFusedSampleOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, FusedSampleKernelInput { num_rows: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

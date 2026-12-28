@@ -4,20 +4,19 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    ResidualRmsNormKernel, ResidualRmsNormKernelConfig, ResidualRmsNormKernelInput, ResidualRmsNormSpec, RmsNormMxfp8Kernel, RmsNormMxfp8KernelConfig,
-    RmsNormMxfp8KernelInput, RmsNormMxfp8Spec, SandwichGatedResidualRmsNormKernel, SandwichGatedResidualRmsNormKernelConfig,
+    ResidualRmsNormKernelConfig, ResidualRmsNormKernelInput, ResidualRmsNormSpec, RmsNormMxfp8KernelConfig,
+    RmsNormMxfp8KernelInput, RmsNormMxfp8Spec, SandwichGatedResidualRmsNormKernelConfig,
     SandwichGatedResidualRmsNormKernelInput, SandwichGatedResidualRmsNormSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// residual += sublayer_output (in place), normed = rms_norm(residual)·weight in bf16. Returns normed.
 pub fn residual_rms_norm(name: &str, sublayer_output: Tensor, residual: Tensor, weight: Tensor) -> Tensor {
     let residual_info = dsl::tensor_info(residual);
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);
-    let description = ResidualRmsNormOpDescription {
+    let description = ResidualRmsNorm {
         config: ResidualRmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -30,35 +29,20 @@ pub fn residual_rms_norm(name: &str, sublayer_output: Tensor, residual: Tensor, 
     dsl::record_op(name, Box::new(description), vec![sublayer_output, residual, weight], vec![output], vec![residual])[0]
 }
 
-struct ResidualRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct ResidualRmsNorm {
     config: ResidualRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for ResidualRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("residual_rms_norm {:?} row_count_source={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ResidualRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = ResidualRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltResidualRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for ResidualRmsNorm {
+    type Spec = ResidualRmsNormSpec;
 
-struct BuiltResidualRmsNormOp {
-    name: String,
-    kernel: ResidualRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltResidualRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &ResidualRmsNormKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ResidualRmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> ResidualRmsNormKernelInput {
+        ResidualRmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -85,7 +69,7 @@ pub struct NormCast {
 pub fn residual_rms_norm_cast(name: &str, sublayer_output: Tensor, residual: Tensor, weight: Tensor, outputs: &NormCastOutputs) -> NormCast {
     let residual_info = dsl::tensor_info(residual);
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);
-    let description = RmsNormMxfp8OpDescription {
+    let description = RmsNormMxfp8 {
         config: RmsNormMxfp8KernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -122,7 +106,7 @@ pub fn rms_norm_cast(name: &str, input: Tensor, weight: Tensor, return_bf16: boo
     let input_info = dsl::tensor_info(input);
     let hidden = input_info.last_fixed_dimension();
     assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), hidden, "{name}: the norm weight's width differs from the input's");
-    let description = RmsNormMxfp8OpDescription {
+    let description = RmsNormMxfp8 {
         config: RmsNormMxfp8KernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -143,35 +127,20 @@ pub fn rms_norm_cast(name: &str, input: Tensor, weight: Tensor, return_bf16: boo
     (written[0], written.get(1).copied())
 }
 
-struct RmsNormMxfp8OpDescription {
+#[derive(Clone, Debug)]
+struct RmsNormMxfp8 {
     config: RmsNormMxfp8KernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for RmsNormMxfp8OpDescription {
-    fn fold_key(&self) -> String {
-        format!("rms_norm_mxfp8 {:?} row_count_source={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<RmsNormMxfp8Spec>(call_name, config.compute_dtype())?;
-        let kernel = RmsNormMxfp8Kernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltRmsNormMxfp8Op { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for RmsNormMxfp8 {
+    type Spec = RmsNormMxfp8Spec;
 
-struct BuiltRmsNormMxfp8Op {
-    name: String,
-    kernel: RmsNormMxfp8Kernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltRmsNormMxfp8Op {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &RmsNormMxfp8KernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, RmsNormMxfp8KernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> RmsNormMxfp8KernelInput {
+        RmsNormMxfp8KernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -192,7 +161,7 @@ pub struct SandwichNormWeights {
 pub fn sandwich_gated_residual_rms_norm(name: &str, sublayer_output: Tensor, residual: Tensor, weights: SandwichNormWeights) -> (Tensor, Tensor) {
     let (output_info, residual_info) = (dsl::tensor_info(sublayer_output), dsl::tensor_info(residual));
     dsl::expect_shape(name, sublayer_output, &residual_info.shape);
-    let description = SandwichNormOpDescription {
+    let description = SandwichNorm {
         config: SandwichGatedResidualRmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -209,34 +178,20 @@ pub fn sandwich_gated_residual_rms_norm(name: &str, sublayer_output: Tensor, res
     (written[0], written[1])
 }
 
-struct SandwichNormOpDescription {
+#[derive(Clone, Debug)]
+struct SandwichNorm {
     config: SandwichGatedResidualRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for SandwichNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("sandwich_gated_residual_rms_norm {:?} row_count_source={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for SandwichNorm {
+    type Spec = SandwichGatedResidualRmsNormSpec;
+
+    fn config(&self) -> &SandwichGatedResidualRmsNormKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<SandwichGatedResidualRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = SandwichGatedResidualRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSandwichNormOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> SandwichGatedResidualRmsNormKernelInput {
+        SandwichGatedResidualRmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltSandwichNormOp {
-    name: String,
-    kernel: SandwichGatedResidualRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltSandwichNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, SandwichGatedResidualRmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

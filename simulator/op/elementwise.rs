@@ -5,13 +5,13 @@
 
 use crate::compound::deepseek_v41_indexer::byte_rate_placeholder_shape;
 use kernel::bridge::DType;
-use kernel::kernels::{ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput};
+use kernel::kernels::{ElementwiseKernelConfig, ElementwiseKernelInput};
 use kernel::kernels::ElementwiseSpec;
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, GATHER_STATE_KERNEL, SCATTER_STATE_KERNEL};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// Embedding lookup: each token reads one row of table and writes one. Priced as an elementwise byte placeholder
 /// (reads hidden·bytes, writes hidden·bytes).
@@ -20,7 +20,7 @@ pub fn embedding(name: &str, token_ids: Tensor, table: Tensor) -> Tensor {
     let hidden = table_info.last_fixed_dimension().clone();
     let bytes = Dim::param("bytes", table_info.dtype.size_bytes());
     let row_count_source = dsl::tensor_info(token_ids).row_count_source();
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -39,7 +39,7 @@ pub fn embedding_with_token_ids(name: &str, token_ids: Tensor, table: Tensor) ->
     let (id_info, table_info) = (dsl::tensor_info(token_ids), dsl::tensor_info(table));
     let hidden = table_info.last_fixed_dimension().clone();
     let row_bytes = hidden.clone() * table_info.dtype.size_bytes();
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -64,7 +64,7 @@ pub fn elementwise_in_units(name: &str, reads: &[Tensor], output_row: Vec<Dim>, 
         })
         .sum();
     let written_bytes = u64::from(row_elements(output_row.iter().cloned()).get()) * u64::from(output_dtype.size_bytes());
-    let op_description = ElementwiseInUnitsOpDescription {
+    let op_description = ElementwiseInUnits {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -79,43 +79,26 @@ pub fn elementwise_in_units(name: &str, reads: &[Tensor], output_row: Vec<Dim>, 
     shape.extend(output_row.into_iter().map(Extent::Fixed));
     dsl::record_op(name, Box::new(op_description), reads.to_vec(), vec![NewOutput { name: format!("{name}.output"), shape, dtype: output_dtype }], vec![])[0]
 }
-struct ElementwiseInUnitsOpDescription {
+#[derive(Clone, Debug)]
+struct ElementwiseInUnits {
     config: ElementwiseKernelConfig,
     row_count_source: RowCountSource,
     bytes_per_row: u64,
     bytes_per_unit: u64,
 }
 
-impl OpDescription for ElementwiseInUnitsOpDescription {
+impl SingleKernelOp for ElementwiseInUnits {
+    type Spec = ElementwiseSpec;
+
+    fn config(&self) -> &ElementwiseKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> ElementwiseKernelInput {
+        let units = (u64::from(batch.resolve_row_count(self.row_count_source)) * self.bytes_per_row).div_ceil(self.bytes_per_unit);
+        ElementwiseKernelInput { num_tokens: u32::try_from(units).unwrap_or(u32::MAX) }
+    }
     fn approximation(&self) -> Option<dsl::Approximation> {
         Some(dsl::ONLY_BYTES_KNOWN)
-    }
-    fn fold_key(&self) -> String {
-        format!("elementwise in_units {:?} row_count_source={:?} bytes_per_row={:?} bytes_per_unit={:?}", self.config, self.row_count_source, self.bytes_per_row, self.bytes_per_unit)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
-        let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltElementwiseInUnitsOp { name, kernel, row_count_source: self.row_count_source, bytes_per_row: self.bytes_per_row, bytes_per_unit: self.bytes_per_unit }))
-    }
-}
-
-struct BuiltElementwiseInUnitsOp {
-    name: String,
-    kernel: ElementwiseKernel,
-    row_count_source: RowCountSource,
-    bytes_per_row: u64,
-    bytes_per_unit: u64,
-}
-
-impl BuiltOp for BuiltElementwiseInUnitsOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let units = (u64::from(batch.resolve_row_count(self.row_count_source)) * self.bytes_per_row).div_ceil(self.bytes_per_unit);
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: u32::try_from(units).unwrap_or(u32::MAX) }, active, evaluator);
     }
 }
 
@@ -125,7 +108,7 @@ pub fn row_reduction(name: &str, input: Tensor, output_width: Dim, output_dtype:
     let input_info = dsl::tensor_info(input);
     let (input_bytes, output_bytes) = byte_rate_placeholder_shape(
         input_info.last_fixed_dimension().get() * input_info.dtype.size_bytes(), output_width.get() * output_dtype.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -144,7 +127,7 @@ pub fn swiglu(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     let gate_up_info = dsl::tensor_info(gate_up);
     assert_eq!(gate_up_info.last_fixed_dimension().get(), 2 * intermediate.get(), "{name}: width of {} should be 2·intermediate", gate_up_info.name);
     let bytes = Dim::param("bytes", gate_up_info.dtype.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -171,7 +154,7 @@ fn elementwise_with_math(name: &str, math: OpMath, reads: &[Tensor], output_row:
     dsl::record_op_with_math(name, Box::new(op_description), math, reads.to_vec(), vec![output], vec![])[0]
 }
 
-fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, output_dtype: DType) -> (ElementwiseOpDescription, NewOutput) {
+fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, output_dtype: DType) -> (ElementwiseOp, NewOutput) {
     let first_input_info = dsl::tensor_info(reads[0]);
     let mut input_bytes: Option<Dim> = None;
     for &read in reads {
@@ -183,7 +166,7 @@ fn describe_elementwise(name: &str, reads: &[Tensor], output_row: Vec<Dim>, outp
     let output_bytes = row_elements(output_row.iter().cloned()) * output_dtype.size_bytes();
     let mut output_shape = vec![first_input_info.shape[0].clone()];
     output_shape.extend(output_row.into_iter().map(Extent::Fixed));
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -241,7 +224,7 @@ pub enum StateCopy {
 pub fn copy_request_state(name: &str, state: Tensor, direction: StateCopy, unit_bytes: u32) -> Tensor {
     let bytes_per_request = dsl::bytes_per_request(state);
     assert_eq!(bytes_per_request % u64::from(unit_bytes), 0, "{name}: state of {bytes_per_request} bytes per request is not a multiple of {unit_bytes}");
-    let op_description = CopyRequestStateOpDescription {
+    let op_description = CopyRequestState {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -266,7 +249,7 @@ pub fn rope_backward(name: &str, packed_gradient: Tensor, rotated_parts: &[&str]
     let rotated_width = rotated_parts.iter().map(|part| packed_info.part_width(part).clone()).reduce(|sum, width| sum + width)
         .expect("rope_backward rotates at least one part");
     let bytes = Dim::param("bytes", packed_info.dtype.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -293,7 +276,7 @@ pub fn embedding_backward(name: &str, output_grad: Tensor, token_ids: Tensor, ta
     assert_eq!(gradient_info.shape[0], dsl::tensor_info(token_ids).shape[0], "{name}: output gradient and token ids have different row counts");
     let gradient_bytes = Dim::param("bytes", gradient_info.dtype.size_bytes());
     let buffer_bytes = Dim::param("buffer_bytes", table_info.dtype.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -317,7 +300,7 @@ pub fn embedding_backward_new_gradient(name: &str, output_grad: Tensor, token_id
     assert_eq!(gradient_info.shape[0], dsl::tensor_info(token_ids).shape[0], "{name}: output gradient and token ids have different row counts");
     let gradient_bytes = Dim::param("bytes", gradient_info.dtype.size_bytes());
     let buffer_bytes = Dim::param("buffer_bytes", DType::Fp32.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -341,7 +324,7 @@ pub fn cross_entropy(name: &str, logits: Tensor, labels: Tensor) -> (Tensor, Ten
     let logits_bytes = Dim::param("bytes", logits_info.dtype.size_bytes());
     let label_bytes = Dim::param("label_bytes", labels_info.dtype.size_bytes());
     let fp32_bytes = Dim::param("fp32_bytes", DType::Fp32.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -369,7 +352,7 @@ pub fn cross_entropy_backward(name: &str, loss_grad: Tensor, softmax: Tensor, la
     let loss_grad_bytes = Dim::param("loss_grad_bytes", loss_grad_info.dtype.size_bytes());
     let label_bytes = Dim::param("label_bytes", labels_info.dtype.size_bytes());
     let logits_bytes = Dim::param("bytes", DType::Bf16.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -393,7 +376,7 @@ pub fn cross_entropy_chunk_forward(name: &str, logits: Tensor, labels: Tensor) -
     let logits_bytes = Dim::param("bytes", logits_info.dtype.size_bytes());
     let label_bytes = Dim::param("label_bytes", labels_info.dtype.size_bytes());
     let fp32_bytes = Dim::param("fp32_bytes", DType::Fp32.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -420,7 +403,7 @@ pub fn cross_entropy_chunk_backward(name: &str, loss_grad: Tensor, logits: Tenso
     let fp32_bytes = Dim::param("fp32_bytes", DType::Fp32.size_bytes());
     let label_bytes = Dim::param("label_bytes", dsl::tensor_info(labels).dtype.size_bytes());
     let gradient_bytes = Dim::param("gradient_bytes", DType::Bf16.size_bytes());
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -433,81 +416,51 @@ pub fn cross_entropy_chunk_backward(name: &str, loss_grad: Tensor, logits: Tenso
     dsl::record_op(name, Box::new(op_description), vec![loss_grad, logits, logsumexp, labels], vec![logits_grad], vec![])[0].approximated(dsl::PRICED_BY_BYTES)
 }
 
-struct CopyRequestStateOpDescription {
+#[derive(Clone, Debug)]
+struct CopyRequestState {
     config: ElementwiseKernelConfig,
     units_per_request: u32,
 }
 
-impl OpDescription for CopyRequestStateOpDescription {
-    fn approximation(&self) -> Option<dsl::Approximation> {
-        Some(dsl::ONLY_BYTES_KNOWN)
-    }
-    fn fold_key(&self) -> String {
-        format!("elementwise {:?} num_tokens=Requests×{}", self.config, self.units_per_request)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
-        let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltCopyRequestStateOp { name, kernel, units_per_request: self.units_per_request }))
-    }
-}
+impl SingleKernelOp for CopyRequestState {
+    type Spec = ElementwiseSpec;
 
-struct BuiltCopyRequestStateOp {
-    name: String,
-    kernel: ElementwiseKernel,
-    units_per_request: u32,
-}
-
-impl BuiltOp for BuiltCopyRequestStateOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &ElementwiseKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> ElementwiseKernelInput {
         let num_tokens = batch.resolve_row_count(RowCountSource::Requests) * self.units_per_request;
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens }, active, evaluator);
+        ElementwiseKernelInput { num_tokens }
+    }
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
     }
 }
 
-struct ElementwiseOpDescription {
+#[derive(Clone, Debug)]
+struct ElementwiseOp {
     config: ElementwiseKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for ElementwiseOpDescription {
+impl SingleKernelOp for ElementwiseOp {
+    type Spec = ElementwiseSpec;
+
+    fn config(&self) -> &ElementwiseKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> ElementwiseKernelInput {
+        ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
     fn approximation(&self) -> Option<dsl::Approximation> {
         Some(dsl::ONLY_BYTES_KNOWN)
-    }
-    fn fold_key(&self) -> String {
-        format!("elementwise {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
-        let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltElementwiseOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltElementwiseOp {
-    name: String,
-    kernel: ElementwiseKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltElementwiseOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
 }
 
 /// Row-wise glue with read and write bytes given by the caller, for when shapes do not determine them (cast then copy, moving state in
 /// fixed units, a placeholder model counting another dtype). Output [rows, output_width] in output_dtype; the caller's bytes set the price.
 pub fn elementwise_with_bytes(name: &str, reads: &[Tensor], rows: RowCountSource, input_bytes: Dim, output_bytes: Dim, output_width: Dim, output_dtype: DType) -> Tensor {
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), input_bytes_per_token: input_bytes, output_bytes_per_token: output_bytes },
         row_count_source: rows,
     };
@@ -517,7 +470,7 @@ pub fn elementwise_with_bytes(name: &str, reads: &[Tensor], rows: RowCountSource
 
 /// Rewrites part of tensor in place: each row reads and writes row_bytes bytes.
 pub(super) fn record_in_place_elementwise(name: &str, tensor: Tensor, row_bytes: Dim) {
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), input_bytes_per_token: row_bytes.clone(), output_bytes_per_token: row_bytes },
         row_count_source: dsl::tensor_info(tensor).row_count_source(),
     };
@@ -540,7 +493,7 @@ pub fn row_stream(name: &str, rows: RowCountSource, reads: &[Tensor], outputs: &
         .sum();
     let written_bytes = outputs.iter().map(|(_, shape, dtype)| row_bytes(&mut shape.iter().map(Dim::get), *dtype)).sum();
     let (input_bytes, output_bytes) = byte_rate_placeholder_shape(read_bytes, written_bytes);
-    let op_description = ElementwiseOpDescription {
+    let op_description = ElementwiseOp {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),

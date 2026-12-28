@@ -4,19 +4,19 @@
 //! out, zeroing and writing back per-request recurrent state, and selecting and writing back token rows → `indexed_row_copy`.
 
 use kernel::kernels::{
-    GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvDecodeSpec, GdnGatedRmsNormKernel, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput, GdnGatedRmsNormSpec, GdnRecurrentDecodeKernel, GdnRecurrentDecodeKernelConfig, GdnRecurrentDecodeKernelInput, GdnRecurrentDecodeSpec, IndexedRowCopyKernel, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput, IndexedRowCopySpec,
+    GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvDecodeSpec, GdnGatedRmsNormKernelConfig, GdnGatedRmsNormKernelInput, GdnGatedRmsNormSpec, GdnRecurrentDecodeKernelConfig, GdnRecurrentDecodeKernelInput, GdnRecurrentDecodeSpec, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput, IndexedRowCopySpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::kda::ShortConvWeight;
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 use crate::compound::gdn_prefill::{GdnPrefillOp, GdnPrefillOpConfig, GdnPrefillOpInput};
 use kernel::kernels::{GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleKernelConfig, GdnChunkDeltaRuleKernelInput, GdnChunkDeltaRuleSpec};
 use kernel::kernels::{GdnPrefillPostConvKernelConfig, GdnPrefillPostConvKernelInput, GdnPrefillPostConvSpec};
 use kernel::kernels::{
-    GdnRecurrentDecodeGatedNormKernel, GdnRecurrentDecodeGatedNormKernelConfig, GdnRecurrentDecodeGatedNormKernelInput, GdnRecurrentDecodeGatedNormSpec,
+    GdnRecurrentDecodeGatedNormKernelConfig, GdnRecurrentDecodeGatedNormKernelInput, GdnRecurrentDecodeGatedNormSpec,
 };
 use kernel::{GdnCausalConvPrefillLog, LeafMetrics};
 
@@ -144,7 +144,7 @@ pub fn gdn_recurrent_decode(name: &str, qkv: Tensor, beta_gate: Tensor, recurren
     let info = dsl::tensor_info(qkv);
     let (row_count_source, tokens_per_request) = decode_launch(info.row_count_source(), verify);
     assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
-    let op_description = GdnRecurrentDecodeOpDescription {
+    let op_description = GdnRecurrentDecode {
         config: GdnRecurrentDecodeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -169,7 +169,7 @@ pub fn gdn_recurrent_decode_gated_norm(name: &str, qkv: Tensor, beta_gate: Tenso
     let info = dsl::tensor_info(qkv);
     assert_eq!(info.last_fixed_dimension().get(), heads.conv_channels().get(), "{name}: input width should be 2·key + value");
     dsl::expect_shape(name, output_gate, &[info.shape[0].clone(), Extent::Fixed(heads.value_width())]);
-    let op_description = GdnRecurrentDecodeGatedNormOpDescription {
+    let op_description = GdnRecurrentDecodeGatedNorm {
         config: GdnRecurrentDecodeGatedNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -193,7 +193,7 @@ pub fn gdn_gated_rms_norm(name: &str, core_output: Tensor, gate: Tensor, weight:
     let info = dsl::tensor_info(core_output);
     dsl::expect_shape(name, gate, &info.shape);
     let head_dim = dsl::tensor_info(weight).shape[0].fixed().clone();
-    let op_description = GdnGatedRmsNormOpDescription {
+    let op_description = GdnGatedRmsNorm {
         heads_per_row: info.last_fixed_dimension().get() / head_dim.get(),
         config: GdnGatedRmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden: head_dim, dtype: info.dtype },
         row_count_source: info.row_count_source(),
@@ -216,7 +216,7 @@ pub enum RowCopyOutput {
 pub fn indexed_row_copy(name: &str, source: Tensor, rows: RowCountSource, operation: &str, output: RowCopyOutput) -> Tensor {
     let info = dsl::tensor_info(source);
     let row_elements = info.shape[1..].iter().map(|extent| extent.fixed().clone()).reduce(|product, extent| product * extent).expect("at least two dimensions");
-    let op_description = IndexedRowCopyOpDescription {
+    let op_description = IndexedRowCopy {
         config: IndexedRowCopyKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), row_elements, dtype: info.dtype, operation: operation.to_string() },
         row_count_source: rows,
     };
@@ -317,135 +317,75 @@ impl BuiltOp for BuiltGdnCausalConvDecodeOp {
     }
 }
 
-struct GdnRecurrentDecodeOpDescription {
+#[derive(Clone, Debug)]
+struct GdnRecurrentDecode {
     config: GdnRecurrentDecodeKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GdnRecurrentDecodeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gdn_recurrent_decode {:?} batch_size={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GdnRecurrentDecodeSpec>(call_name, config.compute_dtype())?;
-        let kernel = GdnRecurrentDecodeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGdnRecurrentDecodeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for GdnRecurrentDecode {
+    type Spec = GdnRecurrentDecodeSpec;
 
-struct BuiltGdnRecurrentDecodeOp {
-    name: String,
-    kernel: GdnRecurrentDecodeKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGdnRecurrentDecodeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &GdnRecurrentDecodeKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> GdnRecurrentDecodeKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, GdnRecurrentDecodeKernelInput { batch_size: rows }, active, evaluator);
+        GdnRecurrentDecodeKernelInput { batch_size: rows }
     }
 }
 
-struct GdnRecurrentDecodeGatedNormOpDescription {
+#[derive(Clone, Debug)]
+struct GdnRecurrentDecodeGatedNorm {
     config: GdnRecurrentDecodeGatedNormKernelConfig,
     requests: RowCountSource,
 }
 
-impl OpDescription for GdnRecurrentDecodeGatedNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gdn_recurrent_decode_gated_norm {:?} batch_size={:?}", self.config, self.requests)
+impl SingleKernelOp for GdnRecurrentDecodeGatedNorm {
+    type Spec = GdnRecurrentDecodeGatedNormSpec;
+
+    fn config(&self) -> &GdnRecurrentDecodeGatedNormKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GdnRecurrentDecodeGatedNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = GdnRecurrentDecodeGatedNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGdnRecurrentDecodeGatedNormOp { name, kernel, requests: self.requests }))
+    fn input(&self, batch: &IterationBatch) -> GdnRecurrentDecodeGatedNormKernelInput {
+        GdnRecurrentDecodeGatedNormKernelInput { batch_size: batch.resolve_row_count(self.requests) }
     }
 }
 
-struct BuiltGdnRecurrentDecodeGatedNormOp {
-    name: String,
-    kernel: GdnRecurrentDecodeGatedNormKernel,
-    requests: RowCountSource,
-}
-
-impl BuiltOp for BuiltGdnRecurrentDecodeGatedNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GdnRecurrentDecodeGatedNormKernelInput { batch_size: batch.resolve_row_count(self.requests) }, active, evaluator);
-    }
-}
-
-struct GdnGatedRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct GdnGatedRmsNorm {
     config: GdnGatedRmsNormKernelConfig,
     row_count_source: RowCountSource,
     heads_per_row: u32,
 }
 
-impl OpDescription for GdnGatedRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gdn_gated_rms_norm {:?} rows={:?} heads_per_row={:?}", self.config, self.row_count_source, self.heads_per_row)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GdnGatedRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = GdnGatedRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGdnGatedRmsNormOp { name, kernel, row_count_source: self.row_count_source, heads_per_row: self.heads_per_row }))
-    }
-}
+impl SingleKernelOp for GdnGatedRmsNorm {
+    type Spec = GdnGatedRmsNormSpec;
 
-struct BuiltGdnGatedRmsNormOp {
-    name: String,
-    kernel: GdnGatedRmsNormKernel,
-    row_count_source: RowCountSource,
-    heads_per_row: u32,
-}
-
-impl BuiltOp for BuiltGdnGatedRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &GdnGatedRmsNormKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> GdnGatedRmsNormKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, GdnGatedRmsNormKernelInput { m: rows * self.heads_per_row }, active, evaluator);
+        GdnGatedRmsNormKernelInput { m: rows * self.heads_per_row }
     }
 }
 
-struct IndexedRowCopyOpDescription {
+#[derive(Clone, Debug)]
+struct IndexedRowCopy {
     config: IndexedRowCopyKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for IndexedRowCopyOpDescription {
-    fn fold_key(&self) -> String {
-        format!("indexed_row_copy {:?} num_rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<IndexedRowCopySpec>(call_name, config.compute_dtype())?;
-        let kernel = IndexedRowCopyKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltIndexedRowCopyOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for IndexedRowCopy {
+    type Spec = IndexedRowCopySpec;
 
-struct BuiltIndexedRowCopyOp {
-    name: String,
-    kernel: IndexedRowCopyKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltIndexedRowCopyOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &IndexedRowCopyKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> IndexedRowCopyKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, IndexedRowCopyKernelInput { num_rows: rows }, active, evaluator);
+        IndexedRowCopyKernelInput { num_rows: rows }
     }
 }
+

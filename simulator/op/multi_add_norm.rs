@@ -3,12 +3,11 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    MultiAddRmsNormKernel, MultiAddRmsNormKernelConfig, MultiAddRmsNormKernelInput, MultiAddRmsNormSpec,
+    MultiAddRmsNormKernelConfig, MultiAddRmsNormKernelInput, MultiAddRmsNormSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// Which results [`multi_add_rms_norm`] writes.
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +30,7 @@ pub struct MultiAddNormOutput {
 pub fn multi_add_rms_norm(name: &str, addends: &[Tensor], norm_weight: Tensor, stores: MultiAddNormStores) -> MultiAddNormOutput {
     let info = dsl::tensor_info(addends[0]);
     addends.iter().for_each(|&addend| dsl::expect_shape(name, addend, &info.shape));
-    let op_description = MultiAddRmsNormOpDescription {
+    let op_description = MultiAddRmsNorm {
         config: MultiAddRmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -53,35 +52,21 @@ pub fn multi_add_rms_norm(name: &str, addends: &[Tensor], norm_weight: Tensor, s
     MultiAddNormOutput { sum, normed, fp8 }
 }
 
-struct MultiAddRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct MultiAddRmsNorm {
     config: MultiAddRmsNormKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MultiAddRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("multi_add_rms_norm {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MultiAddRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = MultiAddRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMultiAddRmsNormOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MultiAddRmsNorm {
+    type Spec = MultiAddRmsNormSpec;
 
-struct BuiltMultiAddRmsNormOp {
-    name: String,
-    kernel: MultiAddRmsNormKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMultiAddRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MultiAddRmsNormKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> MultiAddRmsNormKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, MultiAddRmsNormKernelInput { num_tokens: rows }, active, evaluator);
+        MultiAddRmsNormKernelInput { num_tokens: rows }
     }
 }
+

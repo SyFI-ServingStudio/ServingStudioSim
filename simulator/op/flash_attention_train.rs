@@ -6,14 +6,12 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    FlashAttentionTrainBackwardKernel, FlashAttentionTrainBackwardKernelConfig, FlashAttentionTrainBackwardKernelInput,
-    FlashAttentionTrainForwardKernel, FlashAttentionTrainForwardKernelConfig, FlashAttentionTrainForwardKernelInput,
+    FlashAttentionTrainBackwardKernelConfig, FlashAttentionTrainBackwardKernelInput, FlashAttentionTrainForwardKernelConfig, FlashAttentionTrainForwardKernelInput,
 };
 use kernel::kernels::{FlashAttentionTrainBackwardSpec, FlashAttentionTrainForwardSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, AttentionHeads, BuiltOp, OpDescription};
+use crate::{AttentionHeads, SingleKernelOp};
 
 fn check_widths(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &AttentionHeads) {
     let query_width = heads.query_heads.get() * heads.head_dim.get();
@@ -29,7 +27,7 @@ pub fn flash_attention_train_forward(name: &str, query: Tensor, key: Tensor, val
     -> (Tensor, Tensor) {
     check_widths(name, query, key, value, heads);
     let query_info = dsl::tensor_info(query);
-    let op_description = FlashAttentionTrainForwardOpDescription {
+    let op_description = FlashAttentionTrainForward {
         config: FlashAttentionTrainForwardKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -60,7 +58,7 @@ pub fn flash_attention_train_backward(name: &str, output_grad: Tensor, query: Te
     check_widths(name, query, key, value, heads);
     dsl::expect_shape(name, output_grad, &dsl::tensor_info(output).shape);
     let query_info = dsl::tensor_info(query);
-    let op_description = FlashAttentionTrainBackwardOpDescription {
+    let op_description = FlashAttentionTrainBackward {
         config: FlashAttentionTrainBackwardKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -85,64 +83,37 @@ pub fn flash_attention_train_backward(name: &str, output_grad: Tensor, query: Te
     packed_gradient
 }
 
-struct FlashAttentionTrainForwardOpDescription {
+#[derive(Clone, Debug)]
+struct FlashAttentionTrainForward {
     config: FlashAttentionTrainForwardKernelConfig,
 }
 
-impl OpDescription for FlashAttentionTrainForwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("flash_attention_train_forward {:?} num_sequences=Requests", self.config)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FlashAttentionTrainForwardSpec>(call_name, config.compute_dtype())?;
-        let kernel = FlashAttentionTrainForwardKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFlashAttentionTrainForwardOp { name, kernel }))
-    }
-}
+impl SingleKernelOp for FlashAttentionTrainForward {
+    type Spec = FlashAttentionTrainForwardSpec;
 
-struct BuiltFlashAttentionTrainForwardOp {
-    name: String,
-    kernel: FlashAttentionTrainForwardKernel,
-}
-
-impl BuiltOp for BuiltFlashAttentionTrainForwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FlashAttentionTrainForwardKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> FlashAttentionTrainForwardKernelInput {
         let num_sequences = batch.resolve_row_count(RowCountSource::Requests);
-        eval_atomic_op(&self.kernel, FlashAttentionTrainForwardKernelInput { num_sequences }, active, evaluator);
+        FlashAttentionTrainForwardKernelInput { num_sequences }
     }
 }
 
-struct FlashAttentionTrainBackwardOpDescription {
+#[derive(Clone, Debug)]
+struct FlashAttentionTrainBackward {
     config: FlashAttentionTrainBackwardKernelConfig,
 }
 
-impl OpDescription for FlashAttentionTrainBackwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("flash_attention_train_backward {:?} num_sequences=Requests", self.config)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<FlashAttentionTrainBackwardSpec>(call_name, config.compute_dtype())?;
-        let kernel = FlashAttentionTrainBackwardKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFlashAttentionTrainBackwardOp { name, kernel }))
-    }
-}
+impl SingleKernelOp for FlashAttentionTrainBackward {
+    type Spec = FlashAttentionTrainBackwardSpec;
 
-struct BuiltFlashAttentionTrainBackwardOp {
-    name: String,
-    kernel: FlashAttentionTrainBackwardKernel,
-}
-
-impl BuiltOp for BuiltFlashAttentionTrainBackwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &FlashAttentionTrainBackwardKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> FlashAttentionTrainBackwardKernelInput {
         let num_sequences = batch.resolve_row_count(RowCountSource::Requests);
-        eval_atomic_op(&self.kernel, FlashAttentionTrainBackwardKernelInput { num_sequences }, active, evaluator);
+        FlashAttentionTrainBackwardKernelInput { num_sequences }
     }
 }
+

@@ -12,20 +12,20 @@
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::kernels::{
-    ElementwiseKernel, ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpAllGatherKernel, MoeEpAllGatherKernelConfig,
-    MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernel, MoeEpQuantizedAllGatherKernelConfig,
-    MoeEpReduceScatterKernelConfig, Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput,
+    ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpAllGatherKernelConfig,
+    MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernelConfig,
+    MoeEpReduceScatterKernelConfig, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput,
 };
 use kernel::kernels::{ElementwiseSpec, MoeEpAllGatherSpec, MoeEpQuantizedAllGatherSpec, Nvfp4FusedMoeSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::tensor_parallel::{RowReduceScatterOpDescription, RowsPerRank};
 use language::math::OpMath;
 use crate::quant::record_scale;
 use crate::moe::trtllm_moe_workspace;
-use crate::{ExpertRouting, ExpertWeights};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{ExpertRouting, ExpertWeights, SingleKernelOp};
+use crate::OperandNames;
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Ranks that hold different rows (EP's DP ranks, or TP ranks that split the residual stream by row): rank count, fabric, and the
@@ -83,7 +83,7 @@ pub fn moe_ep_all_gather(name: &str, activations: &[Tensor], router_logits: &[Te
     let row_count_source = rank_rows(name, activations, group);
     assert_eq!(rank_rows(name, router_logits, group), row_count_source, "{name}: activations and logits have different row counts");
     let (activation_info, logits_info) = (dsl::tensor_info(activations[0]), dsl::tensor_info(router_logits[0]));
-    let op_description = MoeEpAllGatherOpDescription {
+    let op_description = MoeEpAllGather {
         config: MoeEpAllGatherKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -105,35 +105,20 @@ pub fn moe_ep_all_gather(name: &str, activations: &[Tensor], router_logits: &[Te
     (gathered[0], gathered[1])
 }
 
-struct MoeEpAllGatherOpDescription {
+#[derive(Clone, Debug)]
+struct MoeEpAllGather {
     config: MoeEpAllGatherKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MoeEpAllGatherOpDescription {
-    fn fold_key(&self) -> String {
-        format!("moe_ep_all_gather {:?} per_rank_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MoeEpAllGatherSpec>(call_name, config.compute_dtype())?;
-        let kernel = MoeEpAllGatherKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMoeEpAllGatherOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MoeEpAllGather {
+    type Spec = MoeEpAllGatherSpec;
 
-struct BuiltMoeEpAllGatherOp {
-    name: String,
-    kernel: MoeEpAllGatherKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMoeEpAllGatherOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MoeEpAllGatherKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, per_rank_tokens(batch, self.row_count_source), active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MoeEpCollectiveKernelInput {
+        per_rank_tokens(batch, self.row_count_source)
     }
 }
 
@@ -149,7 +134,7 @@ pub fn moe_ep_quantized_all_gather(name: &str, activations: &[Tensor], topk_weig
     let activation_info = dsl::tensor_info(activations[0]);
     let top_k = dsl::tensor_info(topk_weights[0]).last_fixed_dimension().clone();
     assert_eq!(dsl::tensor_info(topk_ids[0]).last_fixed_dimension(), &top_k, "{name}: top-k weights and IDs have different widths");
-    let op_description = MoeEpQuantizedAllGatherOpDescription {
+    let op_description = MoeEpQuantizedAllGather {
         config: MoeEpQuantizedAllGatherKernelConfig {
             backends: Vec::new(),
             extra_total_tokens: group.extra_total_tokens.clone(),
@@ -176,35 +161,20 @@ pub fn moe_ep_quantized_all_gather(name: &str, activations: &[Tensor], topk_weig
     (gathered[0], gathered[1], gathered[2])
 }
 
-struct MoeEpQuantizedAllGatherOpDescription {
+#[derive(Clone, Debug)]
+struct MoeEpQuantizedAllGather {
     config: MoeEpQuantizedAllGatherKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MoeEpQuantizedAllGatherOpDescription {
-    fn fold_key(&self) -> String {
-        format!("moe_ep_quantized_all_gather {:?} per_rank_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MoeEpQuantizedAllGatherSpec>(call_name, config.compute_dtype())?;
-        let kernel = MoeEpQuantizedAllGatherKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMoeEpQuantizedAllGatherOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MoeEpQuantizedAllGather {
+    type Spec = MoeEpQuantizedAllGatherSpec;
 
-struct BuiltMoeEpQuantizedAllGatherOp {
-    name: String,
-    kernel: MoeEpQuantizedAllGatherKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMoeEpQuantizedAllGatherOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MoeEpQuantizedAllGatherKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, per_rank_tokens(batch, self.row_count_source), active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> MoeEpCollectiveKernelInput {
+        per_rank_tokens(batch, self.row_count_source)
     }
 }
 
@@ -267,7 +237,7 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
         let width = routing_info.last_fixed_dimension().get();
         assert!(width == routing.num_experts.get() || width == routing.top_k, "{name}: the routing input must be as wide as the expert count (logits) or top_k (already selected)");
     }
-    let op_description = GatheredFusedMoeOpDescription {
+    let op_description = GatheredFusedMoe {
         config: Nvfp4FusedMoeKernelConfig {
             backends: Vec::new(),
             extra_token_points: routing.extra_token_points.clone(),
@@ -303,39 +273,24 @@ pub fn gathered_fused_moe(name: &str, quantized: Tensor, activation_dtype: DType
     dsl::record_op_with_math(name, Box::new(op_description), routing.math(), reads, vec![output], vec![])[0]
 }
 
-struct GatheredFusedMoeOpDescription {
+#[derive(Clone, Debug)]
+struct GatheredFusedMoe {
     config: Nvfp4FusedMoeKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GatheredFusedMoeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("nvfp4_fused_moe {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<Nvfp4FusedMoeSpec>(call_name, config.compute_dtype())?;
-        let kernel = Nvfp4FusedMoeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGatheredFusedMoeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for GatheredFusedMoe {
+    type Spec = Nvfp4FusedMoeSpec;
 
-struct BuiltGatheredFusedMoeOp {
-    name: String,
-    kernel: Nvfp4FusedMoeKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGatheredFusedMoeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &Nvfp4FusedMoeKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> Nvfp4FusedMoeKernelInput {
+        Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     /// See [`trtllm_moe_workspace`].
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        trtllm_moe_workspace(&self.kernel.config, query, query.batch.resolve_row_count(self.row_count_source))
+        trtllm_moe_workspace(&self.config, query, query.batch.resolve_row_count(self.row_count_source))
     }
 }
 
@@ -352,7 +307,7 @@ pub fn grouped_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor
     let logits_row_bytes = logits_info.last_fixed_dimension().clone() * logits_info.dtype.size_bytes();
     let bias_row_bytes = bias_info.shape[0].fixed().clone() * bias_info.dtype.size_bytes();
     let (weight_bytes, id_bytes) = (DType::Fp32.size_bytes(), 4);
-    let op_description = GroupedTopkSelectOpDescription {
+    let op_description = GroupedTopkSelect {
         config: ElementwiseKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -370,41 +325,26 @@ pub fn grouped_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor
     (selected[0], selected[1])
 }
 
-struct GroupedTopkSelectOpDescription {
+#[derive(Clone, Debug)]
+struct GroupedTopkSelect {
     config: ElementwiseKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GroupedTopkSelectOpDescription {
-    fn approximation(&self) -> Option<dsl::Approximation> {
-        Some(dsl::ONLY_BYTES_KNOWN)
+impl SingleKernelOp for GroupedTopkSelect {
+    type Spec = ElementwiseSpec;
+
+    fn config(&self) -> &ElementwiseKernelConfig {
+        &self.config
     }
-    fn fold_key(&self) -> String {
-        format!("elementwise {:?} num_tokens={:?}", self.config, self.row_count_source)
+    fn input(&self, batch: &IterationBatch) -> ElementwiseKernelInput {
+        ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["router_logits", "score_bias"], writes: &["topk_weights", "topk_ids"] }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<ElementwiseSpec>(call_name, config.compute_dtype())?;
-        let kernel = ElementwiseKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGroupedTopkSelectOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltGroupedTopkSelectOp {
-    name: String,
-    kernel: ElementwiseKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGroupedTopkSelectOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, ElementwiseKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn approximation(&self) -> Option<dsl::Approximation> {
+        Some(dsl::ONLY_BYTES_KNOWN)
     }
 }
 

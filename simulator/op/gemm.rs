@@ -3,17 +3,15 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    GemmDgradKernel, GemmDgradKernelConfig, GemmDgradKernelInput, GemmWgradKernel, GemmWgradKernelConfig, GemmWgradKernelInput,
-    GemmFp32OutputKernel, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput, SingleGemmKernel, SingleGemmKernelConfig,
-    SingleGemmKernelInput, GemmFp32AccumulateKernel, GemmFp32AccumulateKernelConfig, GemmFp32AccumulateKernelInput, GemmFp32AccumulateSpec,
+    GemmDgradKernelConfig, GemmDgradKernelInput, GemmWgradKernelConfig, GemmWgradKernelInput, GemmFp32OutputKernelConfig, GemmFp32OutputKernelInput, SingleGemmKernelConfig,
+    SingleGemmKernelInput, GemmFp32AccumulateKernelConfig, GemmFp32AccumulateKernelInput, GemmFp32AccumulateSpec,
 };
 use kernel::kernels::{GemmDgradSpec, GemmFp32OutputSpec, GemmWgradSpec, SingleGemmSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, GemmOperand, NewOutput, Tensor};
 use language::math::{OpMath, ROUTER_GATE_LOW_LATENCY_KERNEL, ROUTER_GATE_LOW_LATENCY_MAX_ROWS};
 use language::workspace::{Workspace, WorkspaceQuery};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{OperandNames, SingleKernelOp};
 
 /// Where the output goes.
 pub enum GemmOutput {
@@ -46,7 +44,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
     match (left.transposed, right.transposed, write) {
         // NT: forward linear.
         (false, true, GemmOutput::New) => {
-            let op_description = GemmOpDescription {
+            let op_description = Gemm {
                 config: SingleGemmKernelConfig {
                     backends: Vec::new(),
                     gpu_name: dsl::gpu_name(),
@@ -62,7 +60,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
         // NN: dgrad. L1's n is the forward linear's output width (here the inner dimension, weight's rows); k is its input width (here the
         // output columns).
         (false, false, GemmOutput::New) => {
-            let op_description = GemmDgradOpDescription {
+            let op_description = GemmDgrad {
                 config: GemmDgradKernelConfig {
                     backends: Vec::new(),
                     gpu_name: dsl::gpu_name(),
@@ -80,7 +78,7 @@ pub fn gemm(name: &str, left: impl Into<GemmOperand>, right: impl Into<GemmOpera
             let buffer_info = dsl::tensor_info(gradient_buffer);
             dsl::expect_shape(name, gradient_buffer, &[output_rows.clone(), output_columns.clone()]);
             assert_eq!(buffer_info.dtype, DType::Fp32, "{name}: gradient buffer {} should be fp32", buffer_info.name);
-            let op_description = GemmWgradOpDescription {
+            let op_description = GemmWgrad {
                 config: GemmWgradKernelConfig {
                     backends: Vec::new(),
                     gpu_name: dsl::gpu_name(),
@@ -115,7 +113,7 @@ pub fn gemm_wgrad_new_gradient(name: &str, output_grad: Tensor, input: Tensor) -
     });
     assert_eq!(gradient_rows, input_rows, "{name}: output gradient and input have different row counts");
     assert_eq!(gradient_info.dtype, input_info.dtype, "{name}: the operands have different dtypes");
-    let op_description = GemmWgradOpDescription {
+    let op_description = GemmWgrad {
         config: GemmWgradKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -147,7 +145,7 @@ fn record_gemm_fp32_output(name: &str, input: Tensor, weight: Tensor, math: Opti
     let inner_dimension = input_info.last_fixed_dimension().clone();
     assert_eq!(weight_info.shape[1].fixed(), &inner_dimension, "{name}: inner dimensions do not match");
     let output_columns = weight_info.shape[0].clone();
-    let op_description = GemmFp32OutputOpDescription {
+    let op_description = GemmFp32Output {
         config: GemmFp32OutputKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -170,38 +168,23 @@ pub fn router_gate(name: &str, hidden: Tensor, weight: Tensor) -> Tensor {
     record_gemm_fp32_output(name, hidden, weight, Some(math))
 }
 
-struct GemmFp32OutputOpDescription {
+#[derive(Clone, Debug)]
+struct GemmFp32Output {
     config: GemmFp32OutputKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GemmFp32OutputOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gemm_fp32_output {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for GemmFp32Output {
+    type Spec = GemmFp32OutputSpec;
+
+    fn config(&self) -> &GemmFp32OutputKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> GemmFp32OutputKernelInput {
+        GemmFp32OutputKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input", "weight"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GemmFp32OutputSpec>(call_name, config.compute_dtype())?;
-        let kernel = GemmFp32OutputKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGemmFp32OutputOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltGemmFp32OutputOp {
-    name: String,
-    kernel: GemmFp32OutputKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGemmFp32OutputOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GemmFp32OutputKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
     /// No memory beside the operands, measured on a B200 with vLLM 5629b2614 (Slurm job 33484, 512, 768 and 1024 rows): 0 bytes above
     /// the output in torch's allocator, no change outside it at the driver's 2 MiB steps. cuBLAS
@@ -218,78 +201,48 @@ pub fn gemm_fp32_accumulate(name: &str, input: Tensor, weight: Tensor, accumulat
     let (n, k) = (weight_info.shape[0].fixed().clone(), input_info.last_fixed_dimension().clone());
     assert_eq!(weight_info.shape[1].fixed(), &k, "{name}: inner dimensions do not match");
     assert_eq!((accumulated.last_dim().get(), accumulated.dtype()), (n.get(), DType::Fp32), "{name}: the accumulated tensor should be [rows, n] fp32");
-    let op_description = GemmFp32AccumulateOpDescription {
+    let op_description = GemmFp32Accumulate {
         config: GemmFp32AccumulateKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), n, k, input_dtype: input_info.dtype },
         row_count_source: input_info.row_count_source(),
     };
     dsl::record_op(name, Box::new(op_description), vec![input, weight, accumulated], vec![], vec![accumulated]);
 }
 
-struct GemmFp32AccumulateOpDescription {
+#[derive(Clone, Debug)]
+struct GemmFp32Accumulate {
     config: GemmFp32AccumulateKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GemmFp32AccumulateOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gemm_fp32_accumulate {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for GemmFp32Accumulate {
+    type Spec = GemmFp32AccumulateSpec;
+
+    fn config(&self) -> &GemmFp32AccumulateKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GemmFp32AccumulateSpec>(call_name, config.compute_dtype())?;
-        let kernel = GemmFp32AccumulateKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGemmFp32AccumulateOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> GemmFp32AccumulateKernelInput {
+        GemmFp32AccumulateKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltGemmFp32AccumulateOp {
-    name: String,
-    kernel: GemmFp32AccumulateKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGemmFp32AccumulateOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GemmFp32AccumulateKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}
-
-struct GemmOpDescription {
+#[derive(Clone, Debug)]
+struct Gemm {
     config: SingleGemmKernelConfig,
     /// m: the iteration's row count.
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GemmOpDescription {
-    fn fold_key(&self) -> String {
-        format!("single_gemm {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for Gemm {
+    type Spec = SingleGemmSpec;
+
+    fn config(&self) -> &SingleGemmKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> SingleGemmKernelInput {
+        SingleGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input", "weight"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<SingleGemmSpec>(call_name, config.compute_dtype())?;
-        let kernel = SingleGemmKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGemmOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
-
-struct BuiltGemmOp {
-    name: String,
-    kernel: SingleGemmKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGemmOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, SingleGemmKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
     }
     /// No memory beside the operands, measured on a B200 with vLLM 5629b2614 (Slurm job 33484, 512, 768 and 1024 rows): 0 bytes above
     /// the output in torch's allocator, no change outside it at the driver's 2 MiB steps. DeepGEMM
@@ -299,69 +252,39 @@ impl BuiltOp for BuiltGemmOp {
     }
 }
 
-struct GemmDgradOpDescription {
+#[derive(Clone, Debug)]
+struct GemmDgrad {
     config: GemmDgradKernelConfig,
     /// m: the iteration's row count.
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GemmDgradOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gemm_dgrad {:?} m={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for GemmDgrad {
+    type Spec = GemmDgradSpec;
+
+    fn config(&self) -> &GemmDgradKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GemmDgradSpec>(call_name, config.compute_dtype())?;
-        let kernel = GemmDgradKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGemmDgradOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> GemmDgradKernelInput {
+        GemmDgradKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltGemmDgradOp {
-    name: String,
-    kernel: GemmDgradKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGemmDgradOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GemmDgradKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}
-
-struct GemmWgradOpDescription {
+#[derive(Clone, Debug)]
+struct GemmWgrad {
     config: GemmWgradKernelConfig,
     /// m: the inner dimension (tokens), which varies by iteration.
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for GemmWgradOpDescription {
-    fn fold_key(&self) -> String {
-        format!("gemm_wgrad {:?} m={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<GemmWgradSpec>(call_name, config.compute_dtype())?;
-        let kernel = GemmWgradKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltGemmWgradOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for GemmWgrad {
+    type Spec = GemmWgradSpec;
 
-struct BuiltGemmWgradOp {
-    name: String,
-    kernel: GemmWgradKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltGemmWgradOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &GemmWgradKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, GemmWgradKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> GemmWgradKernelInput {
+        GemmWgradKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -373,7 +296,7 @@ pub fn gemm_quantizing_input(name: &str, input: Tensor, weight: Tensor) -> Tenso
     let weight_info = dsl::tensor_info(weight);
     assert_eq!(weight_info.shape[1].fixed(), input_info.last_fixed_dimension(), "{name}: inner dimensions do not match");
     assert_ne!(input_info.dtype, weight_info.dtype, "{name}: both operands have the same dtype, use gemm");
-    let op_description = GemmOpDescription {
+    let op_description = Gemm {
         config: SingleGemmKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),

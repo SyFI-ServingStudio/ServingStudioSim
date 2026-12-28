@@ -4,12 +4,12 @@
 use kernel::bridge::DType;
 use kernel::kernels::mxfp4_marlin_moe_gemm::marlin_block_size_m;
 use kernel::kernels::{
-    MoeAlignBlockSizeKernel, MoeAlignBlockSizeKernelConfig, MoeAlignBlockSizeKernelInput, MoeAlignBlockSizeSpec, MoeSinkGateSelectKernel, MoeSinkGateSelectKernelConfig, MoeSinkGateSelectKernelInput, MoeSinkGateSelectSpec,
+    MoeAlignBlockSizeKernelConfig, MoeAlignBlockSizeKernelInput, MoeAlignBlockSizeSpec, MoeSinkGateSelectKernelConfig, MoeSinkGateSelectKernelInput, MoeSinkGateSelectSpec,
 };
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::{OpDescription, SingleKernelOp};
 
 /// How many rows each expert is padded to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl ExpertBlockRows {
 /// Turns each row's selected expert IDs into indices ordered by expert, each expert padded to whole blocks, for the grouped GEMM.
 pub fn moe_align_block_size(name: &str, expert_ids: Tensor, num_experts: Dim, block_size: ExpertBlockRows) -> Tensor {
     let info = dsl::tensor_info(expert_ids);
-    let op_description = MoeAlignBlockSizeOpDescription {
+    let op_description = MoeAlignBlockSize {
         config: MoeAlignBlockSizeKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_experts, top_k: info.last_fixed_dimension().get() },
         row_count_source: info.row_count_source(),
         block_size,
@@ -49,7 +49,7 @@ pub fn moe_sink_gate_select(name: &str, router_logits: Tensor, routed_experts: u
     let info = dsl::tensor_info(router_logits);
     let logits_row_stride = info.last_fixed_dimension().get();
     assert!(logits_row_stride >= routed_experts + shared_experts, "{name}: a logits row must hold every expert");
-    let op_description = MoeSinkGateSelectOpDescription {
+    let op_description = MoeSinkGateSelect {
         config: MoeSinkGateSelectKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -75,70 +75,40 @@ fn record_selection(name: &str, op_description: Box<dyn OpDescription>, reads: V
     (outputs[0], outputs[1])
 }
 
-struct MoeAlignBlockSizeOpDescription {
+#[derive(Clone, Debug)]
+struct MoeAlignBlockSize {
     config: MoeAlignBlockSizeKernelConfig,
     row_count_source: RowCountSource,
     block_size: ExpertBlockRows,
 }
 
-impl OpDescription for MoeAlignBlockSizeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("moe_align_block_size {:?} num_tokens={:?} block_size={:?}", self.config, self.row_count_source, self.block_size)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MoeAlignBlockSizeSpec>(call_name, config.compute_dtype())?;
-        let kernel = MoeAlignBlockSizeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMoeAlignBlockSizeOp { name, kernel, row_count_source: self.row_count_source, block_size: self.block_size }))
-    }
-}
+impl SingleKernelOp for MoeAlignBlockSize {
+    type Spec = MoeAlignBlockSizeSpec;
 
-struct BuiltMoeAlignBlockSizeOp {
-    name: String,
-    kernel: MoeAlignBlockSizeKernel,
-    row_count_source: RowCountSource,
-    block_size: ExpertBlockRows,
-}
-
-impl BuiltOp for BuiltMoeAlignBlockSizeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MoeAlignBlockSizeKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> MoeAlignBlockSizeKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, MoeAlignBlockSizeKernelInput { num_tokens: rows, block_size: self.block_size.resolve(rows, self.kernel.config.top_k) }, active, evaluator);
+        MoeAlignBlockSizeKernelInput { num_tokens: rows, block_size: self.block_size.resolve(rows, self.config.top_k) }
     }
 }
 
-struct MoeSinkGateSelectOpDescription {
+#[derive(Clone, Debug)]
+struct MoeSinkGateSelect {
     config: MoeSinkGateSelectKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for MoeSinkGateSelectOpDescription {
-    fn fold_key(&self) -> String {
-        format!("moe_sink_gate_select {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<MoeSinkGateSelectSpec>(call_name, config.compute_dtype())?;
-        let kernel = MoeSinkGateSelectKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltMoeSinkGateSelectOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for MoeSinkGateSelect {
+    type Spec = MoeSinkGateSelectSpec;
 
-struct BuiltMoeSinkGateSelectOp {
-    name: String,
-    kernel: MoeSinkGateSelectKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltMoeSinkGateSelectOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &MoeSinkGateSelectKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> MoeSinkGateSelectKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, MoeSinkGateSelectKernelInput { num_tokens: rows }, active, evaluator);
+        MoeSinkGateSelectKernelInput { num_tokens: rows }
     }
 }
+

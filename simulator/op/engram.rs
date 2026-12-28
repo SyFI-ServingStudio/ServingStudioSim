@@ -2,11 +2,10 @@
 //! (write the values into the residual stream through a gate).
 
 use kernel::bridge::DType;
-use kernel::kernels::{EngramLookupKernel, EngramLookupKernelConfig, EngramLookupKernelInput, EngramLookupSpec, EngramGateKernel, EngramGateKernelConfig, EngramGateKernelInput, EngramGateSpec};
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, KernelConfig, PerfApiBridge, Probe};
+use kernel::kernels::{EngramLookupKernelConfig, EngramLookupKernelInput, EngramLookupSpec, EngramGateKernelConfig, EngramGateKernelInput, EngramGateSpec};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{eval_atomic_op, BuiltOp, OpDescription};
+use crate::SingleKernelOp;
 
 /// This rank's shard of one Engram table.
 #[derive(Clone, Debug)]
@@ -24,7 +23,7 @@ pub struct EngramTable {
 /// The table is not a DSL tensor (it is in host memory and takes no GPU memory).
 pub fn engram_lookup(name: &str, hash_ids: Tensor, table: &EngramTable) -> Tensor {
     let ids_info = dsl::tensor_info(hash_ids);
-    let description = EngramLookupOpDescription {
+    let description = EngramLookup {
         config: EngramLookupKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -41,35 +40,20 @@ pub fn engram_lookup(name: &str, hash_ids: Tensor, table: &EngramTable) -> Tenso
     dsl::record_op(name, Box::new(description), vec![hash_ids], vec![NewOutput { name: format!("{name}.output"), shape, dtype: DType::Bf16 }], vec![])[0]
 }
 
-struct EngramLookupOpDescription {
+#[derive(Clone, Debug)]
+struct EngramLookup {
     config: EngramLookupKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for EngramLookupOpDescription {
-    fn fold_key(&self) -> String {
-        format!("engram_lookup {:?} rows={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<EngramLookupSpec>(call_name, config.compute_dtype())?;
-        let kernel = EngramLookupKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltEngramLookupOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for EngramLookup {
+    type Spec = EngramLookupSpec;
 
-struct BuiltEngramLookupOp {
-    name: String,
-    kernel: EngramLookupKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltEngramLookupOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &EngramLookupKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, EngramLookupKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> EngramLookupKernelInput {
+        EngramLookupKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -78,7 +62,7 @@ impl BuiltOp for BuiltEngramLookupOp {
 pub fn engram_gate(name: &str, key_value: Tensor, residual_stream: Tensor, max_rows: u32) {
     let stream_info = dsl::tensor_info(residual_stream);
     let [_, hc_mult, hidden] = stream_info.shape.as_slice() else { panic!("{name}: residual stream should be [rows, hc_mult, hidden]") };
-    let description = EngramGateOpDescription {
+    let description = EngramGate {
         config: EngramGateKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -92,34 +76,20 @@ pub fn engram_gate(name: &str, key_value: Tensor, residual_stream: Tensor, max_r
     dsl::record_op(name, Box::new(description), vec![key_value, residual_stream], vec![], vec![residual_stream]);
 }
 
-struct EngramGateOpDescription {
+#[derive(Clone, Debug)]
+struct EngramGate {
     config: EngramGateKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for EngramGateOpDescription {
-    fn fold_key(&self) -> String {
-        format!("engram_gate {:?} rows={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for EngramGate {
+    type Spec = EngramGateSpec;
+
+    fn config(&self) -> &EngramGateKernelConfig {
+        &self.config
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<EngramGateSpec>(call_name, config.compute_dtype())?;
-        let kernel = EngramGateKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltEngramGateOp { name, kernel, row_count_source: self.row_count_source }))
+    fn input(&self, batch: &IterationBatch) -> EngramGateKernelInput {
+        EngramGateKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
-struct BuiltEngramGateOp {
-    name: String,
-    kernel: EngramGateKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltEngramGateOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, EngramGateKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-}

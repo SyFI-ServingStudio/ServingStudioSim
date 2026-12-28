@@ -2,15 +2,13 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    RmsNormBackwardKernel, RmsNormBackwardKernelConfig, RmsNormBackwardKernelInput, RmsNormKernelConfig, RmsNormKernelInput,
-    SigmoidGatedRmsNormKernel, SigmoidGatedRmsNormKernelConfig, SigmoidGatedRmsNormKernelInput,
+    RmsNormBackwardKernelConfig, RmsNormBackwardKernelInput, RmsNormKernelConfig, RmsNormKernelInput, SigmoidGatedRmsNormKernelConfig, SigmoidGatedRmsNormKernelInput,
 };
 use kernel::kernels::{RmsNormBackwardSpec, RmsNormSpec, SigmoidGatedRmsNormSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
+use crate::{OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Inference RMSNorm: output = input / rms(input) · weight. hidden and dtype come from input.
@@ -57,7 +55,7 @@ pub fn sigmoid_gated_rms_norm(name: &str, input: Tensor, gate: Tensor, weight: T
     let width = input_info.last_fixed_dimension().get();
     assert_eq!(width % head_dim.get(), 0, "{name}: {} has width {width}, not a multiple of head_dim {}", input_info.name, head_dim.get());
     dsl::expect_shape(name, gate, &input_info.shape);
-    let op_description = SigmoidGatedRmsNormOpDescription {
+    let op_description = SigmoidGatedRmsNormOp {
         config: SigmoidGatedRmsNormKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -101,7 +99,7 @@ pub fn rms_norm_backward(name: &str, output_grad: Tensor, input: Tensor, rstd: T
     dsl::expect_shape(name, output_grad, &input_info.shape);
     dsl::expect_shape(name, rstd, &[input_info.shape[0].clone()]);
     dsl::expect_shape(name, weight_gradient, &[Extent::Fixed(hidden.clone())]);
-    let op_description = RmsNormBackwardOpDescription {
+    let op_description = RmsNormBackward {
         config: RmsNormBackwardKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -122,7 +120,7 @@ pub fn rms_norm_backward_new_gradient(name: &str, output_grad: Tensor, input: Te
     let hidden = input_info.last_fixed_dimension().clone();
     dsl::expect_shape(name, output_grad, &input_info.shape);
     dsl::expect_shape(name, rstd, &[input_info.shape[0].clone()]);
-    let op_description = RmsNormBackwardOpDescription {
+    let op_description = RmsNormBackward {
         config: RmsNormBackwardKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -137,35 +135,20 @@ pub fn rms_norm_backward_new_gradient(name: &str, output_grad: Tensor, input: Te
     (outputs[0], outputs[1])
 }
 
-struct RmsNormBackwardOpDescription {
+#[derive(Clone, Debug)]
+struct RmsNormBackward {
     config: RmsNormBackwardKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for RmsNormBackwardOpDescription {
-    fn fold_key(&self) -> String {
-        format!("rms_norm_backward {:?} m={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<RmsNormBackwardSpec>(call_name, config.compute_dtype())?;
-        let kernel = RmsNormBackwardKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltRmsNormBackwardOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for RmsNormBackward {
+    type Spec = RmsNormBackwardSpec;
 
-struct BuiltRmsNormBackwardOp {
-    name: String,
-    kernel: RmsNormBackwardKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltRmsNormBackwardOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &RmsNormBackwardKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, RmsNormBackwardKernelInput { m: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
+    fn input(&self, batch: &IterationBatch) -> RmsNormBackwardKernelInput {
+        RmsNormBackwardKernelInput { m: batch.resolve_row_count(self.row_count_source) }
     }
 }
 
@@ -191,41 +174,25 @@ impl SingleKernelOp for RmsNorm {
     }
 }
 
-struct SigmoidGatedRmsNormOpDescription {
+#[derive(Clone, Debug)]
+struct SigmoidGatedRmsNormOp {
     config: SigmoidGatedRmsNormKernelConfig,
     row_count_source: RowCountSource,
     heads_per_row: u32,
 }
 
-impl OpDescription for SigmoidGatedRmsNormOpDescription {
-    fn fold_key(&self) -> String {
-        format!("sigmoid_gated_rms_norm {:?} m={:?}×{}", self.config, self.row_count_source, self.heads_per_row)
+impl SingleKernelOp for SigmoidGatedRmsNormOp {
+    type Spec = SigmoidGatedRmsNormSpec;
+
+    fn config(&self) -> &SigmoidGatedRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> SigmoidGatedRmsNormKernelInput {
+        let m = batch.resolve_row_count(self.row_count_source) * self.heads_per_row;
+        SigmoidGatedRmsNormKernelInput { m }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input", "gate", "weight"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<SigmoidGatedRmsNormSpec>(call_name, config.compute_dtype())?;
-        let kernel = SigmoidGatedRmsNormKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSigmoidGatedRmsNormOp { name, kernel, row_count_source: self.row_count_source, heads_per_row: self.heads_per_row }))
-    }
-}
-
-struct BuiltSigmoidGatedRmsNormOp {
-    name: String,
-    kernel: SigmoidGatedRmsNormKernel,
-    row_count_source: RowCountSource,
-    heads_per_row: u32,
-}
-
-impl BuiltOp for BuiltSigmoidGatedRmsNormOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let m = batch.resolve_row_count(self.row_count_source) * self.heads_per_row;
-        eval_atomic_op(&self.kernel, SigmoidGatedRmsNormKernelInput { m }, active, evaluator);
     }
     /// vLLM `third_party/flash_linear_attention/ops/kda.py`: `rstd`, one fp32 per row and head.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
@@ -233,3 +200,4 @@ impl BuiltOp for BuiltSigmoidGatedRmsNormOp {
         (query.backend == "vllm_fla_triton").then(|| vec![Workspace::during_launch("rstd", rows * 4)])
     }
 }
+

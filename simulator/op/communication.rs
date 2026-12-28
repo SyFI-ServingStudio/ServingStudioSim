@@ -7,7 +7,7 @@
 use common::gpu::compute_capability;
 use common::Fabric;
 use kernel::kernels::{
-    AllReduceFusionKernel, AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec, AllReduceKernel,
+    AllReduceFusionKernelConfig, AllReduceFusionKernelInput, AllReduceFusionSpec, AllReduceKernel,
     AllReduceKernelConfig, AllReduceKernelInput,
 };
 use kernel::kernels::{
@@ -19,7 +19,7 @@ use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilde
 use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, CallKind, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceKind, WorkspaceQuery};
 
 /// A communication group: how many ranks, over which interconnect. Set by the deployment.
@@ -36,7 +36,7 @@ pub fn all_reduce(name: &str, input: Tensor, group: CommunicationGroup) -> Tenso
         return input;
     }
     let input_info = dsl::tensor_info(input);
-    let op_description = AllReduceOpDescription {
+    let op_description = AllReduce {
         config: AllReduceKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -60,7 +60,7 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
     let full_width = shard_info.last_fixed_dimension().clone() * group.rank_count;
     let full_bytes_per_row = u64::from(full_width.get()) * u64::from(shard_info.dtype.size_bytes());
     assert!(full_bytes_per_row % 2 == 0, "{name}: {full_bytes_per_row} bytes per row cannot be halved");
-    let op_description = AllReduceOpDescription {
+    let op_description = AllReduce {
         config: AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
         row_count_source: shard_info.row_count_source(),
         bytes_per_row: full_bytes_per_row / 2,
@@ -165,15 +165,15 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
     let max_fused_tokens = AllReduceFusionSpec::max_fused_tokens(&fused);
     if max_rows <= max_fused_tokens {
         let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
-        return dsl::record_op(name, Box::new(AllReduceFusionOpDescription { config: fused, row_count_source }), vec![input], vec![output], vec![])[0];
+        return dsl::record_op(name, Box::new(AllReduceFusion { config: fused, row_count_source }), vec![input], vec![output], vec![])[0];
     }
     let fits = BatchPredicate::row_count_at_most(row_count_source, max_fused_tokens);
     dsl::if_else(&fits, &format!("{name}.reduced"), || {
         let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
-        dsl::record_op(name, Box::new(AllReduceFusionOpDescription { config: fused, row_count_source }), vec![input], vec![output], vec![])[0]
+        dsl::record_op(name, Box::new(AllReduceFusion { config: fused, row_count_source }), vec![input], vec![output], vec![])[0]
     }, || {
         let large_name = format!("{name}_large");
-        let op_description = AllReduceOpDescription {
+        let op_description = AllReduce {
             config: AllReduceKernelConfig {
                 backends: Vec::new(),
                 gpu_name: dsl::gpu_name(),
@@ -189,23 +189,27 @@ fn fusion_or_nccl(name: &str, input: Tensor, group: CommunicationGroup, max_rows
     })
 }
 
-struct AllReduceFusionOpDescription {
+#[derive(Clone, Debug)]
+struct AllReduceFusion {
     config: AllReduceFusionKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for AllReduceFusionOpDescription {
-    fn fold_key(&self) -> String {
-        format!("all_reduce_fusion {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for AllReduceFusion {
+    type Spec = AllReduceFusionSpec;
+
+    fn config(&self) -> &AllReduceFusionKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> AllReduceFusionKernelInput {
+        AllReduceFusionKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input"], writes: &["output"] }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<AllReduceFusionSpec>(call_name, config.compute_dtype())?;
-        let kernel = AllReduceFusionKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltAllReduceFusionOp { name, kernel, row_count_source: self.row_count_source }))
+    /// See [`mnnvl_all_reduce_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        mnnvl_all_reduce_workspace(&self.config, query.backend)
     }
 }
 
@@ -225,60 +229,25 @@ pub(super) fn mnnvl_all_reduce_workspace(config: &AllReduceFusionKernelConfig, b
     Some(vec![Workspace::shared("fi_allreduce", 3 * buffer.next_multiple_of(32), WorkspaceKind::Persistent)])
 }
 
-struct BuiltAllReduceFusionOp {
-    name: String,
-    kernel: AllReduceFusionKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltAllReduceFusionOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, AllReduceFusionKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-    /// See [`mnnvl_all_reduce_workspace`].
-    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        mnnvl_all_reduce_workspace(&self.kernel.config, query.backend)
-    }
-}
-
-struct AllReduceOpDescription {
+#[derive(Clone, Debug)]
+struct AllReduce {
     config: AllReduceKernelConfig,
     row_count_source: RowCountSource,
     bytes_per_row: u64,
 }
 
-impl OpDescription for AllReduceOpDescription {
-    fn fold_key(&self) -> String {
-        format!("all_reduce {:?} message={:?}×{}", self.config, self.row_count_source, self.bytes_per_row)
+impl SingleKernelOp for AllReduce {
+    type Spec = AllReduceSpec;
+
+    fn config(&self) -> &AllReduceKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> AllReduceKernelInput {
+        let message_size_bytes = u64::from(batch.resolve_row_count(self.row_count_source)) * self.bytes_per_row;
+        AllReduceKernelInput { message_size_bytes }
     }
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["input"], writes: &["output"] }
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<AllReduceSpec>(call_name, config.compute_dtype())?;
-        let kernel = AllReduceKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltAllReduceOp { name, kernel, row_count_source: self.row_count_source, bytes_per_row: self.bytes_per_row }))
-    }
-}
-
-struct BuiltAllReduceOp {
-    name: String,
-    kernel: AllReduceKernel,
-    row_count_source: RowCountSource,
-    bytes_per_row: u64,
-}
-
-impl BuiltOp for BuiltAllReduceOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let message_size_bytes = u64::from(batch.resolve_row_count(self.row_count_source)) * self.bytes_per_row;
-        eval_atomic_op(&self.kernel, AllReduceKernelInput { message_size_bytes }, active, evaluator);
     }
 }
 

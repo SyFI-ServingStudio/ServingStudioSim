@@ -2,13 +2,13 @@
 //! block, NVFP4 and MXFP4), or L1 `bf16_fused_moe` when the weights are not quantized.
 
 use kernel::expert_demand::ExpertDemand;
-use kernel::kernels::{Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput};
-use kernel::kernels::{Bf16FusedMoeKernel, Bf16FusedMoeKernelConfig, Bf16FusedMoeKernelInput, Bf16FusedMoeSpec, Nvfp4FusedMoeSpec};
-use kernel::{BackendDefaults, BuildError, KernelConfig, CostNode, CostTreeBuilder, Dim, Evaluator, PerfApiBridge, Probe};
+use kernel::kernels::{Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput};
+use kernel::kernels::{Bf16FusedMoeKernelConfig, Bf16FusedMoeKernelInput, Bf16FusedMoeSpec, Nvfp4FusedMoeSpec};
+use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, NewOutput, Stash, Tensor};
 use language::math::{FusedMoeMath, OpMath, RouterMath, RoutingRule};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames};
+use crate::{OperandNames, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// Routing: the model's top-k rule and the deployment's expert load distribution.
@@ -92,7 +92,7 @@ pub fn fused_moe(name: &str, hidden: Tensor, quantized: Tensor, group_size: u32,
     let routing_width = routing_input.last_dim().get();
     assert!(routing_width == routing.num_experts.get() || routing_width == routing.top_k, "{name}: the routing input must be as wide as the expert count (logits) or top_k (already selected)");
     let quantized_info = dsl::tensor_info(quantized);
-    let op_description = FusedMoeOpDescription {
+    let op_description = FusedMoeOp {
         config: Nvfp4FusedMoeKernelConfig {
             backends: Vec::new(),
             extra_token_points: routing.extra_token_points.clone(),
@@ -123,26 +123,30 @@ pub fn fused_moe(name: &str, hidden: Tensor, quantized: Tensor, group_size: u32,
     dsl::record_op_with_math(name, Box::new(op_description), routing.math(), reads, vec![output], vec![])[0]
 }
 
-struct FusedMoeOpDescription {
+#[derive(Clone, Debug)]
+struct FusedMoeOp {
     config: Nvfp4FusedMoeKernelConfig,
     row_count_source: RowCountSource,
     /// Only affects operand names.
     has_score_bias: bool,
 }
 
-impl OpDescription for FusedMoeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("nvfp4_fused_moe {:?} num_tokens={:?}", self.config, self.row_count_source)
+impl SingleKernelOp for FusedMoeOp {
+    type Spec = Nvfp4FusedMoeSpec;
+
+    fn config(&self) -> &Nvfp4FusedMoeKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> Nvfp4FusedMoeKernelInput {
+        Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
     }
     fn operand_names(&self) -> OperandNames {
         let reads: &[&str] = if self.has_score_bias { &["quantized", "router_logits", "gate_up", "down", "score_bias"] } else { &["quantized", "router_logits", "gate_up", "down"] };
         OperandNames { reads, writes: &["output"] }
     }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<Nvfp4FusedMoeSpec>(call_name, config.compute_dtype())?;
-        let kernel = Nvfp4FusedMoeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltFusedMoeOp { name, kernel, row_count_source: self.row_count_source }))
+    /// See [`trtllm_moe_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        trtllm_moe_workspace(&self.config, query, query.batch.resolve_row_count(self.row_count_source))
     }
 }
 
@@ -186,25 +190,6 @@ pub(super) fn trtllm_moe_workspace(config: &Nvfp4FusedMoeKernelConfig, query: &W
     Some(vec![Workspace::during_launch("trtllm_moe", bytes)])
 }
 
-struct BuiltFusedMoeOp {
-    name: String,
-    kernel: Nvfp4FusedMoeKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltFusedMoeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
-    }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        eval_atomic_op(&self.kernel, Nvfp4FusedMoeKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }, active, evaluator);
-    }
-    /// See [`trtllm_moe_workspace`].
-    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        trtllm_moe_workspace(&self.kernel.config, query, query.batch.resolve_row_count(self.row_count_source))
-    }
-}
-
 /// Routed experts with bf16 weights and activations; otherwise as [`fused_moe`].
 pub fn bf16_fused_moe(name: &str, hidden: Tensor, routing_input: Tensor, weights: ExpertWeights, routing: &ExpertRouting, rank_by_load: u32) -> Tensor {
     let hidden_info = dsl::tensor_info(hidden);
@@ -212,7 +197,7 @@ pub fn bf16_fused_moe(name: &str, hidden: Tensor, routing_input: Tensor, weights
     let intermediate = dsl::tensor_info(weights.down).shape[2].fixed().clone();
     assert_eq!((gate_up_info.dtype, gate_up_info.shape[1].fixed().get()), (hidden_info.dtype, 2 * intermediate.get()), "{name}: gate_up must have the activation's dtype and be 2·intermediate wide");
     assert!(routing.gated_activation.is_none() && routing.extra_token_points.is_empty(), "{name}: this kernel only has SwiGLU and the common grid");
-    let op_description = Bf16FusedMoeOpDescription {
+    let op_description = Bf16FusedMoe {
         config: Bf16FusedMoeKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
@@ -237,35 +222,21 @@ pub fn bf16_fused_moe(name: &str, hidden: Tensor, routing_input: Tensor, weights
     dsl::record_op_with_math(name, Box::new(op_description), routing.math(), reads, vec![output], vec![])[0]
 }
 
-struct Bf16FusedMoeOpDescription {
+#[derive(Clone, Debug)]
+struct Bf16FusedMoe {
     config: Bf16FusedMoeKernelConfig,
     row_count_source: RowCountSource,
 }
 
-impl OpDescription for Bf16FusedMoeOpDescription {
-    fn fold_key(&self) -> String {
-        format!("bf16_fused_moe {:?} num_tokens={:?}", self.config, self.row_count_source)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<Bf16FusedMoeSpec>(call_name, config.compute_dtype())?;
-        let kernel = Bf16FusedMoeKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltBf16FusedMoeOp { name, kernel, row_count_source: self.row_count_source }))
-    }
-}
+impl SingleKernelOp for Bf16FusedMoe {
+    type Spec = Bf16FusedMoeSpec;
 
-struct BuiltBf16FusedMoeOp {
-    name: String,
-    kernel: Bf16FusedMoeKernel,
-    row_count_source: RowCountSource,
-}
-
-impl BuiltOp for BuiltBf16FusedMoeOp {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &Bf16FusedMoeKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+    fn input(&self, batch: &IterationBatch) -> Bf16FusedMoeKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
-        eval_atomic_op(&self.kernel, Bf16FusedMoeKernelInput { num_tokens: rows }, active, evaluator);
+        Bf16FusedMoeKernelInput { num_tokens: rows }
     }
 }
+
