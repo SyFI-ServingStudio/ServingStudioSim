@@ -38,19 +38,6 @@
    "phase": "forward",
    "source_experiment": "20261009_1_inkling_nvfp4_tp8_campaign (cases 01-15, Slurm jobs 5273-5292)",
    "name": "nvjet_sm100",
-   "after": "moe.rs_sconv_ag_norm",
-   "note": "QKVR GEMM of the layer after a MoE layer. Mapped nvjet after moe.rs_sconv_ag_norm: 1176/1176 qkvr_proj."
-  },
-  {
-   "operation": "attn.qkvr_proj",
-   "type": "attention",
-   "role": "fused QKV + relative-position projection GEMM (cuBLAS)",
-   "slot_suffixes": [
-    "attn.qkvr_proj"
-   ],
-   "phase": "forward",
-   "source_experiment": "20261009_1_inkling_nvfp4_tp8_campaign (cases 01-15, Slurm jobs 5273-5292)",
-   "name": "nvjet_sm100",
    "before_name": "_q_kernel",
    "note": "QKVR GEMM launched on the q/rel stream: at some TP8 batch sizes vLLM issues it on the concurrent track, right before _q_kernel."
   },

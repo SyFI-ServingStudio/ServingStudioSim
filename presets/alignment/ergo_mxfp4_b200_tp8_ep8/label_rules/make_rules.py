@@ -6,7 +6,7 @@ Usage:
 
 The rules map every Ergo / DSpark nsys kernel from the Phase 0 capture
 (logs/20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys) to the exact
-CostTree leaf locations emitted by simulator/src/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs.
+CostTree slot names of the ergo_vllm_mxfp4_tp_attn_ep_moe_dspark deployment.
 
 Every rule set is order-independent: ambiguous kernel families (nvjet_sm100_tst_*,
 splitKreduce_kernel) are disambiguated by stream_role and immediate neighbours so no
@@ -91,7 +91,7 @@ def build_rules() -> list[dict]:
     R(
         "embedding_ergo_sp_reduce_scatter",
         "prologue.embed_lookup",
-        ["prologue.embed_lookup"],
+        ["embed_lookup"],
         "model",
         "vocab-parallel token embedding lookup (fused Triton SP prep)",
     )
@@ -102,7 +102,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "prologue.embed_rs",
-            ["prologue.embed_rs"],
+            ["embed_rs"],
             "collective",
             "embedding FP32 TP reduce-scatter into sequence-parallel layout",
             sync=True,
@@ -110,7 +110,7 @@ def build_rules() -> list[dict]:
     R(
         "triton_red_fused__fused_rms_norm__to_copy_ergo_sp_all_gather_linear",
         "prologue.l0_in_norm",
-        ["prologue.l0_in_norm"],
+        ["l0_in_norm"],
         "model",
         "layer-0 input RMSNorm before first attention projection",
     )
@@ -120,7 +120,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "sp.all_gather",
-            ["wqkv_ag", "up_ag", "aux_gather.row_all_gather", "epilogue.final_ag"],
+            ["wqkv_ag", "up_ag", "aux_gather.row_all_gather", "final_ag"],
             "collective",
             "sequence-parallel BF16 row all-gather (wqkv_ag, layer-0 up_ag, aux_gather, final_ag)",
             sync=True,
@@ -132,7 +132,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "sp.reduce_scatter",
-            ["attn.wo_rs", "layer_0.dense_mlp.down_rs"],
+            ["wo_rs", "down_rs"],
             "collective",
             "sequence-parallel BF16 reduce-scatter after attention o_proj and layer-0 dense down_proj",
             sync=True,
@@ -146,7 +146,7 @@ def build_rules() -> list[dict]:
     R(
         "c10d::symmetric_memory::barrier_kernel",
         "attn.wqkv_fused_ag",
-        ["attn.wqkv_fused_ag"],
+        ["wqkv_fused_ag"],
         "attention",
         "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
     )
@@ -154,7 +154,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "attn.wqkv_fused_ag",
-            ["attn.wqkv_fused_ag"],
+            ["wqkv_fused_ag"],
             "attention",
             "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
             stream_role="concurrent",
@@ -172,7 +172,7 @@ def build_rules() -> list[dict]:
         R(
             "nvjet_sm100_tst_",
             "attn.wqkv_fused_ag",
-            ["attn.wqkv_fused_ag"],
+            ["wqkv_fused_ag"],
             "attention",
             "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
             stream_role="primary",
@@ -182,7 +182,7 @@ def build_rules() -> list[dict]:
         R(
             "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
             "attn.wqkv_fused_ag",
-            ["attn.wqkv_fused_ag"],
+            ["wqkv_fused_ag"],
             "attention",
             "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
             stream_role="primary",
@@ -201,7 +201,7 @@ def build_rules() -> list[dict]:
         R(
             "nvjet_sm100_tst_",
             "attn.wqkv_gemm",
-            ["attn.wqkv_gemm"],
+            ["wqkv_gemm"],
             "attention",
             WQKV_ROLE,
             stream_role="primary",
@@ -212,7 +212,7 @@ def build_rules() -> list[dict]:
         R(
             "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
             "attn.wqkv_gemm",
-            ["attn.wqkv_gemm"],
+            ["wqkv_gemm"],
             "attention",
             WQKV_ROLE,
             stream_role="primary",
@@ -224,28 +224,28 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "attn.qk_norm_rope",
-            ["attn.qk_norm_rope"],
+            ["qk_norm_rope"],
             "attention",
             "QK RMSNorm + RoPE (fused SWA kernel and global-layer Triton reduction)",
         )
     R(
         "reshape_and_cache_flash_kernel",
         "attn.kv_append",
-        ["attn.kv_append"],
+        ["kv_append"],
         "attention",
         "KV cache append (BF16 on SWA layers, FP8 E4M3 on global layers)",
     )
     R(
         "_trtllm_prefill_attn_kvfp8_dequant",
         "attn.prefill_kv_dequant",
-        ["attn.prefill_kv_dequant"],
+        ["prefill_kv_dequant"],
         "attention",
         "global-layer FP8 KV cache dequantization ahead of BF16 prefill attention",
     )
     R(
         "PersistentContext",
         "attn.prefill",
-        ["attn.attn_prefill"],
+        ["attn_prefill"],
         "attention",
         "TRT-LLM SM100 persistent-context prefill attention (global P64 and SWA P32)",
     )
@@ -258,7 +258,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "attn.decode",
-            ["attn.attn_decode", "attn.attn_decode_tier0", "attn.attn_decode_tier1"],
+            ["attn_decode", "attn_decode_tier0", "attn_decode_tier1"],
             "attention",
             "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
         )
@@ -267,7 +267,7 @@ def build_rules() -> list[dict]:
     R(
         "Sm100GemmRsAr",
         "attn.wo_fused_rs",
-        ["attn.wo_fused_rs"],
+        ["wo_fused_rs"],
         "attention",
         "fused CuTe-DSL SM100 attention o_proj GEMM + reduce-scatter",
         sync=True,
@@ -277,7 +277,7 @@ def build_rules() -> list[dict]:
         R(
             "nvjet_sm100_tst_",
             "attn.wo_gemm",
-            ["attn.wo_gemm"],
+            ["wo_gemm"],
             "attention",
             WO_ROLE,
             stream_role="primary",
@@ -288,7 +288,7 @@ def build_rules() -> list[dict]:
     R(
         "nvjet_sm100_tst_",
         "layer_0.dense_mlp.up_proj",
-        ["layer_0.dense_mlp.up_proj"],
+        ["up_proj"],
         "ffn",
         "layer-0 dense non-gated MLP up_proj BF16 GEMM",
         stream_role="primary",
@@ -297,14 +297,14 @@ def build_rules() -> list[dict]:
     R(
         "triton_poi_fused__to_copy_pow_relu_0",
         "layer_0.dense_mlp.relu2",
-        ["layer_0.dense_mlp.relu2"],
+        ["relu2"],
         "ffn",
         "layer-0 dense MLP ReLU^2 activation",
     )
     R(
         "nvjet_sm100_tst_",
         "layer_0.dense_mlp.down_proj",
-        ["layer_0.dense_mlp.down_proj"],
+        ["down_proj"],
         "ffn",
         "layer-0 dense non-gated MLP down_proj BF16 GEMM",
         stream_role="primary",
@@ -328,7 +328,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "mega_moe.router",
-            ["mega_moe.router"],
+            ["router"],
             "ffn",
             "MoE router FP32-output GEMM (nvjet_sm100_tss + FP32 splitKreduce)",
             stream_role="primary",
@@ -337,14 +337,14 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "mega_moe.topk",
-            ["mega_moe.topk"],
+            ["topk"],
             "ffn",
             "MoE top-8 routing + Mega-MoE input preparation",
         )
     R(
         "sm100_fp8_fp4_mega_moe_impl",
         "mega_moe.fused",
-        ["mega_moe.mega_moe"],
+        ["mega_moe"],
         "ffn",
         "DeepGEMM SM100 FP8/MXFP4 Mega-MoE (NVLink dispatch + non-gated ReLU^2 FC1/FC2 + combine)",
         sync=True,
@@ -355,7 +355,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "epilogue.lm_head",
-            ["epilogue.lm_head"],
+            ["lm_head"],
             "model",
             "target lm_head vocab-parallel logits GEMM",
             phase="sample",
@@ -364,7 +364,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "epilogue.batch_sharded_comm",
-            ["epilogue.batch_sharded_all_to_all", "epilogue.batch_sharded_gather"],
+            ["batch_sharded_all_to_all", "batch_sharded_gather"],
             "collective",
             "batch-sharded sampling logits all-gather / all-to-all redistribution",
             phase="sample",
@@ -388,7 +388,7 @@ def build_rules() -> list[dict]:
         R(
             frag,
             "epilogue.batch_sharded_sample",
-            ["epilogue.batch_sharded_sample"],
+            ["batch_sharded_sample"],
             "model",
             "batch-sharded speculative verification and Gumbel/rejection sampling",
             phase="sample",

@@ -15,8 +15,8 @@ def test_minimax_m4_dspark_preset_builds_its_cost_tree(tmp_path):
     assert launcher_main(["--emit-backends", str(skeleton), str(preset)]) == 0
     text = skeleton.read_text()
     for location in (
-        "main/unified.moe_layers.moe.mega_moe",
-        "main/unified.moe_layers.attn.qk_norm_rope_fp8_kv_write_pooled_index",
+        "main/unified.moe.mega_moe",
+        "main/unified.attn_decode",
         "main/unified.draft.lm_head",
     ):
         assert location in text, location

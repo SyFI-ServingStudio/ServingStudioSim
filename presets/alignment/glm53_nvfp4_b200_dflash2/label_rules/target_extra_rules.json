@@ -11,10 +11,7 @@
       "role": "attention TP all-reduce fused with the following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "Keyed on the operation of the preceding position, not on its tile name: o_proj's `nvjet_*` variant changes with the batch, and this capture shows at least eight of them in front of this collective."
     },
@@ -27,10 +24,7 @@
       "role": "attention TP all-reduce fused with the following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "All 108 `rmsNormLamport` positions in the capture follow a `twoshotAllreduceKernel`, so the owner is whichever reduction that one is. The simulated slot is one fused `all_reduce_residual_rms_norm` leaf, so both measured kernels belong to it."
     },
@@ -43,15 +37,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "Among this capture's `twoshotAllreduceKernel` positions the predecessor partitions them exactly three ways: `vectorized_elementwise_kernel` (54, the expert block), an o_proj `nvjet_*` tile (attention), and `vocab_parallel_embedding_kernel` (the embedding). So the generic predecessor name is a sound discriminator here even though it would not be in general."
     },
@@ -64,15 +52,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ]
     },
     {
@@ -84,8 +66,8 @@
       "role": "vocabulary-parallel embedding output all-reduce",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "main.embedding.tp_allreduce",
-        "main.embedding.tp_allreduce_fallback"
+        "embedding_all_reduce",
+        "embedding_all_reduce_large"
       ],
       "note": "This one is followed by a plain `rms_norm_kernel`, not `rmsNormLamport`: the embedding reduction is not fused with a residual add."
     },
@@ -98,10 +80,7 @@
       "role": "attention TP all-reduce fused with the following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "The one-shot path fuses what the two-shot path splits across `twoshotAllreduceKernel` and `rmsNormLamport`, so there is a single position to label and no Lamport rule to pair with it. Which path runs is a batch-size decision inside FlashInfer; the simulated slot is the same fused leaf either way."
     },
@@ -114,15 +93,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ]
     },
     {
@@ -134,8 +107,8 @@
       "role": "vocabulary-parallel embedding output all-reduce",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "main.embedding.tp_allreduce",
-        "main.embedding.tp_allreduce_fallback"
+        "embedding_all_reduce",
+        "embedding_all_reduce_large"
       ]
     },
     {
@@ -146,8 +119,7 @@
       "role": "DSA indexer MQA logits over the prefill query rows",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_logits",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_logits"
+        "indexer.prefill_logits"
       ],
       "note": "Only the two `full_index` families own an indexer; the `index_share` families reuse a previous layer's top-k and run none of these kernels."
     },
@@ -159,8 +131,7 @@
       "role": "DSA indexer MQA logits over the paged decode rows",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_logits",
-        "body.sparse_cycle_full_index.attention.indexer.decode_logits"
+        "indexer.decode_logits"
       ]
     },
     {
@@ -171,8 +142,7 @@
       "role": "cooperative top-k over the decode indexer logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_topk",
-        "body.sparse_cycle_full_index.attention.indexer.decode_topk"
+        "indexer.decode_topk"
       ],
       "note": "The `_cs2` and `_cs4` template variants are the same selection at different cluster sizes, so the shared prefix is the right predicate."
     },
@@ -184,20 +154,11 @@
       "role": "fused Q and latent-KV norm and rope on the main attention path",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.main_rope",
-        "body.sparse_cycle_full_index.attention.main_rope",
-        "body.sparse_cycle_index_share.attention.main_rope",
-        "body.sparse_initial_index_share.attention.main_rope",
-        "body.dense_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.q_a_rms_norm",
-        "body.sparse_initial_index_share.attention.q_a_rms_norm",
-        "body.dense_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.kv_a_rms_norm",
-        "body.sparse_initial_index_share.attention.kv_a_rms_norm"
+        "attention.rope",
+        "attention.q_a_norm",
+        "attention.kv_a_norm"
       ],
-      "note": "Three simulated leaves, one measured kernel, and the argument is exhaustion rather than the name. Every layer in this capture runs exactly one `_fused_norm_rope_kernel`, between the A projection and `q_b_proj`. The manifest puts `q_a_rms_norm` in that same span, so it is certainly part of this kernel. `kv_a_rms_norm` and `main_rope` sit after `q_b_proj` in the manifest -- but the capture goes straight from `q_b_proj` to `q_absorb` with no kernel in between, so there is nothing else left to own them. Claiming only `main_rope`, which is what this rule did before, left 570 ms of simulated norm time with no measured counterpart and made the operation read -21.6 ms on the decode iterations for no physical reason."
+      "note": "Three simulated slots, one measured kernel. Every layer in this capture runs exactly one `_fused_norm_rope_kernel`, between the A projection and `q_b_proj`, and the capture goes straight from `q_b_proj` to `q_absorb` with no kernel in between. The one kernel therefore owns `q_a_norm`, `kv_a_norm` and `rope`."
     },
     {
       "operation": "attention.indexer.q_proj",
@@ -207,8 +168,7 @@
       "role": "DSA indexer query projection, CuTe-DSL fused",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.q_proj",
-        "body.sparse_cycle_full_index.attention.indexer.q_proj"
+        "indexer.q_proj"
       ],
       "note": "Immediately precedes `cp_gather_indexer_k_quant_cache_kernel`, which the ported rules already own as `attention.indexer.prefill_cache_gather`, so it is on the indexer path and not the main one."
     },
@@ -220,10 +180,8 @@
       "role": "SiLU and multiply between the shared expert's two projections",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul",
-        "body.dense_full_index.ffn.silu_and_mul"
+        "moe.shared_experts.act_and_mul",
+        "dense_ffn.act_and_mul"
       ],
       "note": "The three dense layers run the same kernel as their FFN activation, which is why the dense suffix is listed too."
     },
@@ -236,15 +194,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "Identified from the successor instead of the predecessor, for the reductions that open a folded segment body and so have no predecessor at all. The three reduction sites are distinguishable either way: only the expert block's is followed by the next layer's first projection. The attention one is followed by the router, and the embedding one by a plain `rms_norm_kernel` rather than the Lamport variant."
     },
@@ -258,15 +210,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "Fires after the rule above: the Lamport norm names the reduction it completes."
     },
@@ -279,15 +225,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "The dense layers' FFN reduction. The rule above keys this operation on an `at::native::vectorized_elementwise_kernel` predecessor, which is the sum of the shared and routed expert outputs -- a step the dense layers do not have, since they have no routed experts. There the projection reduces directly, so the predecessor is the down_proj itself."
     },
@@ -300,15 +240,9 @@
       "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "Same reduction at the one-shot collective, which this capture uses for the smaller batches."
     }

@@ -1,6 +1,6 @@
 {
  "schema_version": 2,
- "note": "Generate the Amazon Ergo MXFP4 + DSpark label rules for TP8 attention / EP8 MoE (B200).\n\nUsage:\n  uv run python presets/alignment/ergo_mxfp4_b200_tp8_ep8/label_rules/make_rules.py       > presets/alignment/ergo_mxfp4_b200_tp8_ep8/label_rules/rules.json\n\nThe rules map every Ergo / DSpark nsys kernel from the Phase 0 capture\n(logs/20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys) to the exact\nCostTree leaf locations emitted by simulator/src/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs.\n\nEvery rule set is order-independent: ambiguous kernel families (nvjet_sm100_tst_*,\nsplitKreduce_kernel) are disambiguated by stream_role and immediate neighbours so no\nposition is claimed by two different operations and subsumptions() is empty.",
+ "note": "Generate the Amazon Ergo MXFP4 + DSpark label rules for TP8 attention / EP8 MoE (B200).\n\nUsage:\n  uv run python presets/alignment/ergo_mxfp4_b200_tp8_ep8/label_rules/make_rules.py       > presets/alignment/ergo_mxfp4_b200_tp8_ep8/label_rules/rules.json\n\nThe rules map every Ergo / DSpark nsys kernel from the Phase 0 capture\n(logs/20261202_ergo_phase0_c8192_pw/01_tp8_ep8_diverse_100/profile_nsys) to the exact\nCostTree slot names of the ergo_vllm_mxfp4_tp_attn_ep_moe_dspark deployment.\n\nEvery rule set is order-independent: ambiguous kernel families (nvjet_sm100_tst_*,\nsplitKreduce_kernel) are disambiguated by stream_role and immediate neighbours so no\nposition is claimed by two different operations and subsumptions() is empty.",
  "rules": [
   {
    "name": "embedding_ergo_sp_reduce_scatter",
@@ -8,7 +8,7 @@
    "type": "model",
    "role": "vocab-parallel token embedding lookup (fused Triton SP prep)",
    "slot_suffixes": [
-    "prologue.embed_lookup"
+    "embed_lookup"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -23,7 +23,7 @@
    "type": "collective",
    "role": "embedding FP32 TP reduce-scatter into sequence-parallel layout",
    "slot_suffixes": [
-    "prologue.embed_rs"
+    "embed_rs"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -38,7 +38,7 @@
    "type": "collective",
    "role": "embedding FP32 TP reduce-scatter into sequence-parallel layout",
    "slot_suffixes": [
-    "prologue.embed_rs"
+    "embed_rs"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -53,7 +53,7 @@
    "type": "model",
    "role": "layer-0 input RMSNorm before first attention projection",
    "slot_suffixes": [
-    "prologue.l0_in_norm"
+    "l0_in_norm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -71,7 +71,7 @@
     "wqkv_ag",
     "up_ag",
     "aux_gather.row_all_gather",
-    "epilogue.final_ag"
+    "final_ag"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -89,7 +89,7 @@
     "wqkv_ag",
     "up_ag",
     "aux_gather.row_all_gather",
-    "epilogue.final_ag"
+    "final_ag"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -104,8 +104,8 @@
    "type": "collective",
    "role": "sequence-parallel BF16 reduce-scatter after attention o_proj and layer-0 dense down_proj",
    "slot_suffixes": [
-    "attn.wo_rs",
-    "layer_0.dense_mlp.down_rs"
+    "wo_rs",
+    "down_rs"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -120,8 +120,8 @@
    "type": "collective",
    "role": "sequence-parallel BF16 reduce-scatter after attention o_proj and layer-0 dense down_proj",
    "slot_suffixes": [
-    "attn.wo_rs",
-    "layer_0.dense_mlp.down_rs"
+    "wo_rs",
+    "down_rs"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -136,7 +136,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -151,7 +151,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -167,7 +167,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -183,7 +183,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -200,7 +200,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -217,7 +217,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -234,7 +234,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -251,7 +251,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -269,7 +269,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -287,7 +287,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -305,7 +305,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -323,7 +323,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -340,7 +340,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -357,7 +357,7 @@
    "type": "attention",
    "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
    "slot_suffixes": [
-    "attn.wqkv_fused_ag"
+    "wqkv_fused_ag"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -374,7 +374,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -392,7 +392,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -410,7 +410,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -428,7 +428,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -446,7 +446,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -464,7 +464,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -481,7 +481,7 @@
    "type": "attention",
    "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
    "slot_suffixes": [
-    "attn.wqkv_gemm"
+    "wqkv_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -498,7 +498,7 @@
    "type": "attention",
    "role": "QK RMSNorm + RoPE (fused SWA kernel and global-layer Triton reduction)",
    "slot_suffixes": [
-    "attn.qk_norm_rope"
+    "qk_norm_rope"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -513,7 +513,7 @@
    "type": "attention",
    "role": "QK RMSNorm + RoPE (fused SWA kernel and global-layer Triton reduction)",
    "slot_suffixes": [
-    "attn.qk_norm_rope"
+    "qk_norm_rope"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -528,7 +528,7 @@
    "type": "attention",
    "role": "KV cache append (BF16 on SWA layers, FP8 E4M3 on global layers)",
    "slot_suffixes": [
-    "attn.kv_append"
+    "kv_append"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -543,7 +543,7 @@
    "type": "attention",
    "role": "global-layer FP8 KV cache dequantization ahead of BF16 prefill attention",
    "slot_suffixes": [
-    "attn.prefill_kv_dequant"
+    "prefill_kv_dequant"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -558,7 +558,7 @@
    "type": "attention",
    "role": "TRT-LLM SM100 persistent-context prefill attention (global P64 and SWA P32)",
    "slot_suffixes": [
-    "attn.attn_prefill"
+    "attn_prefill"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -573,9 +573,9 @@
    "type": "attention",
    "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
    "slot_suffixes": [
-    "attn.attn_decode",
-    "attn.attn_decode_tier0",
-    "attn.attn_decode_tier1"
+    "attn_decode",
+    "attn_decode_tier0",
+    "attn_decode_tier1"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -590,9 +590,9 @@
    "type": "attention",
    "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
    "slot_suffixes": [
-    "attn.attn_decode",
-    "attn.attn_decode_tier0",
-    "attn.attn_decode_tier1"
+    "attn_decode",
+    "attn_decode_tier0",
+    "attn_decode_tier1"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -607,9 +607,9 @@
    "type": "attention",
    "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
    "slot_suffixes": [
-    "attn.attn_decode",
-    "attn.attn_decode_tier0",
-    "attn.attn_decode_tier1"
+    "attn_decode",
+    "attn_decode_tier0",
+    "attn_decode_tier1"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -624,9 +624,9 @@
    "type": "attention",
    "role": "TRT-LLM SM100 decode attention (SWA SwapsAbForGen + global balanced-decode Tier 0/1 KeepsAbForGen)",
    "slot_suffixes": [
-    "attn.attn_decode",
-    "attn.attn_decode_tier0",
-    "attn.attn_decode_tier1"
+    "attn_decode",
+    "attn_decode_tier0",
+    "attn_decode_tier1"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -641,7 +641,7 @@
    "type": "attention",
    "role": "fused CuTe-DSL SM100 attention o_proj GEMM + reduce-scatter",
    "slot_suffixes": [
-    "attn.wo_fused_rs"
+    "wo_fused_rs"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -656,7 +656,7 @@
    "type": "attention",
    "role": "unfused attention o_proj BF16 GEMM (followed by SP reduce-scatter)",
    "slot_suffixes": [
-    "attn.wo_gemm"
+    "wo_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -673,7 +673,7 @@
    "type": "attention",
    "role": "unfused attention o_proj BF16 GEMM (followed by SP reduce-scatter)",
    "slot_suffixes": [
-    "attn.wo_gemm"
+    "wo_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -690,7 +690,7 @@
    "type": "attention",
    "role": "unfused attention o_proj BF16 GEMM (followed by SP reduce-scatter)",
    "slot_suffixes": [
-    "attn.wo_gemm"
+    "wo_gemm"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -707,7 +707,7 @@
    "type": "ffn",
    "role": "layer-0 dense non-gated MLP up_proj BF16 GEMM",
    "slot_suffixes": [
-    "layer_0.dense_mlp.up_proj"
+    "up_proj"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -724,7 +724,7 @@
    "type": "ffn",
    "role": "layer-0 dense MLP ReLU^2 activation",
    "slot_suffixes": [
-    "layer_0.dense_mlp.relu2"
+    "relu2"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -739,7 +739,7 @@
    "type": "ffn",
    "role": "layer-0 dense non-gated MLP down_proj BF16 GEMM",
    "slot_suffixes": [
-    "layer_0.dense_mlp.down_proj"
+    "down_proj"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -772,7 +772,7 @@
    "type": "ffn",
    "role": "MoE router FP32-output GEMM (nvjet_sm100_tss + FP32 splitKreduce)",
    "slot_suffixes": [
-    "mega_moe.router"
+    "router"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -788,7 +788,7 @@
    "type": "ffn",
    "role": "MoE router FP32-output GEMM (nvjet_sm100_tss + FP32 splitKreduce)",
    "slot_suffixes": [
-    "mega_moe.router"
+    "router"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -804,7 +804,7 @@
    "type": "ffn",
    "role": "MoE top-8 routing + Mega-MoE input preparation",
    "slot_suffixes": [
-    "mega_moe.topk"
+    "topk"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -819,7 +819,7 @@
    "type": "ffn",
    "role": "MoE top-8 routing + Mega-MoE input preparation",
    "slot_suffixes": [
-    "mega_moe.topk"
+    "topk"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -834,7 +834,7 @@
    "type": "ffn",
    "role": "DeepGEMM SM100 FP8/MXFP4 Mega-MoE (NVLink dispatch + non-gated ReLU^2 FC1/FC2 + combine)",
    "slot_suffixes": [
-    "mega_moe.mega_moe"
+    "mega_moe"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -849,7 +849,7 @@
    "type": "model",
    "role": "target lm_head vocab-parallel logits GEMM",
    "slot_suffixes": [
-    "epilogue.lm_head"
+    "lm_head"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -864,7 +864,7 @@
    "type": "model",
    "role": "target lm_head vocab-parallel logits GEMM",
    "slot_suffixes": [
-    "epilogue.lm_head"
+    "lm_head"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -879,8 +879,8 @@
    "type": "collective",
    "role": "batch-sharded sampling logits all-gather / all-to-all redistribution",
    "slot_suffixes": [
-    "epilogue.batch_sharded_all_to_all",
-    "epilogue.batch_sharded_gather"
+    "batch_sharded_all_to_all",
+    "batch_sharded_gather"
    ],
    "phase": "sample",
    "cross_rank": "synchronizing",
@@ -895,8 +895,8 @@
    "type": "collective",
    "role": "batch-sharded sampling logits all-gather / all-to-all redistribution",
    "slot_suffixes": [
-    "epilogue.batch_sharded_all_to_all",
-    "epilogue.batch_sharded_gather"
+    "batch_sharded_all_to_all",
+    "batch_sharded_gather"
    ],
    "phase": "sample",
    "cross_rank": "synchronizing",
@@ -911,7 +911,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -926,7 +926,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -941,7 +941,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -956,7 +956,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -971,7 +971,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -986,7 +986,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1001,7 +1001,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1016,7 +1016,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1031,7 +1031,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1046,7 +1046,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1061,7 +1061,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1076,7 +1076,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",
@@ -1091,7 +1091,7 @@
    "type": "model",
    "role": "batch-sharded speculative verification and Gumbel/rejection sampling",
    "slot_suffixes": [
-    "epilogue.batch_sharded_sample"
+    "batch_sharded_sample"
    ],
    "phase": "sample",
    "cross_rank": "independent",

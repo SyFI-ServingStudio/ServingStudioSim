@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
 
     slots = subcommands.add_parser("slots", help="simulated slots under one prefix, in order")
     slots.add_argument("manifest", type=Path, help="timing_predict/raw/cost_manifest/*.json")
-    slots.add_argument("prefix", help="e.g. unified.body.sparse_cycle_full_index")
+    slots.add_argument("prefix", help="e.g. unified.moe.router")
     slots.set_defaults(handler=_slots)
 
     check_command = subcommands.add_parser("check", help="defects that reach a published number")

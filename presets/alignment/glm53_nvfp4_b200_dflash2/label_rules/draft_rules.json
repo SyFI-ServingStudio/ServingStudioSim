@@ -10,7 +10,7 @@
       "role": "projection of the six collected target hidden states down to the draft width",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.context_kv.aux_hidden_fc"
+        "dflash2.aux_hidden_fc"
       ],
       "note": "The GEMM that consumes the concatenated target hidden states. Its tile changes with the batch (split-K at small ones), so it is keyed on the concatenation, not the tile.",
       "after_name": "CatArrayBatchedCopy"
@@ -23,7 +23,7 @@
       "role": "projection of the six collected target hidden states down to the draft width",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.context_kv.aux_hidden_fc"
+        "dflash2.aux_hidden_fc"
       ],
       "note": "The reduction of the split-K form of the GEMM above.",
       "after": "dflash2.context_kv.aux_hidden_fc"
@@ -37,7 +37,7 @@
       "role": "one GEMM emitting K and V for all six draft layers",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.context_kv.fused_kv_proj"
+        "dflash2.fused_kv_proj"
       ],
       "note": "The reduction of the split-K form the GEMM takes at small batches."
     },
@@ -50,7 +50,7 @@
       "role": "norm of the projected hidden state before the fused KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.context_kv.hidden_norm"
+        "dflash2.hidden_norm"
       ],
       "note": "The same rms_norm template also runs in the draft's input embedding; the input-prep kernel in front of this one is what separates them."
     },
@@ -62,7 +62,7 @@
       "role": "per-head K norm over tokens x layers x KV heads",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.context_kv.grouped_k_norm"
+        "dflash2.grouped_k_norm"
       ],
       "note": "The (8, 4) template occurs once in the draft; the layer's q_norm and k_norm use a different one."
     },
@@ -75,7 +75,7 @@
       "role": "rope on the draft layer's own Q and K",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.rope"
+        "dflash2.rope"
       ],
       "note": "The fp8 query quantization only follows the layer's rope, never the context-KV one."
     },
@@ -87,7 +87,7 @@
       "role": "scheduler setup for the non-causal draft attention",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.attention"
+        "dflash2.attention"
       ]
     },
     {
@@ -98,7 +98,7 @@
       "role": "the non-causal (q_len, kv_len) draft attention itself",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.attention"
+        "dflash2.attention"
       ],
       "note": "The measured identity is vLLM's CuTe SM100 FlashAttention. The simulator prices this slot through `flashinfer_attn_rect` on `fa2` in bf16 because no rect backend can measure fp8 non-causal attention on B200; see the worklet's note."
     },
@@ -110,7 +110,7 @@
       "role": "split-KV combine for the draft attention",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.attention"
+        "dflash2.attention"
       ]
     },
     {
@@ -121,7 +121,7 @@
       "role": "SiLU and multiply between the draft FFN's two projections",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.silu_and_mul"
+        "dflash2.silu_and_mul"
       ],
       "note": "Occurs once per draft layer and nowhere else in the phase."
     },
@@ -134,7 +134,7 @@
       "role": "draft FFN down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.down_proj"
+        "dflash2.down_proj"
       ],
       "note": "The same non-splitK tile is also the layer's o_proj; the activation in front of it is what separates them."
     },
@@ -147,7 +147,7 @@
       "role": "draft attention output projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.o_proj"
+        "dflash2.o_proj"
       ]
     },
     {
@@ -158,7 +158,7 @@
       "role": "radix select of this rank's top candidates out of its own vocabulary shard",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.candidate_topk"
+        "dflash2.candidate_topk"
       ],
       "note": "The vocabulary top-k is two selections, not one. `LogitsProcessor.get_top_k_tokens` never all-gathers the logits: each rank selects `top_k` from its own 38720-column shard, the ranks all-gather the values and the ids, and a second selection takes the global `top_k` out of the 64 gathered candidates. flashinfer's `top_k` dispatches on width, so the two calls land on different kernels and the capture separates them by name alone: the radix path here for the shard, the filtered path below for the gathered block. Both occur exactly once per draft program position in all 18 draft sequences."
     },
@@ -171,7 +171,7 @@
       "role": "on-device value sort of the shard selection's output",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.candidate_topk"
+        "dflash2.candidate_topk"
       ],
       "note": "`_topk` passes `sorted=True`, so each of the two selections ends in this sort; the same template instantiation runs for both, 36 launches against 18 draft sequences. Name alone cannot say which selection a launch belongs to, so each rule names the selection kernel immediately in front of it. The two predicates are disjoint and neither can fire on the other's position, so the order the rules are tried in does not matter. The simulator prices the sort inside the `logits_topk` leaf, because the profiled callable is the whole `flashinfer.top_k(..., sorted=True)` launch sequence rather than the select kernel alone."
     },
@@ -183,7 +183,7 @@
       "role": "filtered select of the global top candidates out of the all-gathered block",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.candidate_topk_merge"
+        "dflash2.candidate_topk_merge"
       ],
       "note": "The second `_topk`, over `top_k * tp_size` = 64 columns. flashinfer takes its filtered path at this width instead of the radix path, which is why no neighbour predicate is needed to tell the merge select from the shard select."
     },
@@ -195,7 +195,7 @@
       "role": "resolves the merge selection's column indices",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.candidate_topk_merge"
+        "dflash2.candidate_topk_merge"
       ],
       "note": "Second launch of the filtered path, so it belongs to the same merge selection as the kernel above. The radix path the shard select takes has no equivalent index pass."
     },
@@ -208,7 +208,7 @@
       "role": "on-device value sort of the merge selection's output",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.candidate_topk_merge"
+        "dflash2.candidate_topk_merge"
       ],
       "note": "The merge selection's half of the sorted=True pair; see the shard selection's sort rule for why the predicate is the preceding kernel."
     }

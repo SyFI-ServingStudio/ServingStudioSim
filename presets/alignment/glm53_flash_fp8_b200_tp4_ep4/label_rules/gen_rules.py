@@ -1,9 +1,8 @@
 """Generate the GLM-5.3-Flash FP8 TP4/EP4 label rules (one order-free set).
 
-Operations are named after the simulated slot suffix they own; one slot suffix
-covers every layer tag (first_kda_dense, kda_dense, dsa_moe, kda_moe) and every
-EP rank's routed leaf, so a measured kernel is compared with its slot summed
-over all layers of the iteration.
+Operations are named after the simulated slot suffix they own. A slot name carries
+no layer kind and a routed-expert suffix covers every EP rank, so a measured kernel
+is compared with its slot summed over all layers of the iteration.
 """
 import json, sys
 
@@ -84,7 +83,7 @@ for s, role in [("in_proj", "KDA in_proj_qkvbfg_a BF16 projection"),
                 ("state_scatter", "KDA prefill SSM state scatter"),
                 ("gated_norm", "KDA sigmoid-gated RMSNorm"),
                 ("o_proj", "KDA output projection")]:
-    op(K + s, role, [K + s])
+    op(K + s, role, [K + s.replace("short_conv_", "short_conv.")])
 
 for nxt in GEMMS:
     M(K + "in_proj", NVJ, after_name=BIGFUSE, before_name=nxt)

@@ -19,7 +19,7 @@
    "type": "collective",
    "role": "embedding all-reduce + layer-0 input RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "embed.ar_norm"
+    "embed.ar_norm.fused"
    ],
    "phase": "forward",
    "after_name": "triton_poi_fused_zeros_like_0",
@@ -32,7 +32,7 @@
    "type": "collective",
    "role": "embedding all-reduce + layer-0 input RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "embed.ar_norm"
+    "embed.ar_norm.fused"
    ],
    "phase": "forward",
    "after_name": "triton_poi_fused_zeros_like_0",
@@ -45,7 +45,7 @@
    "type": "collective",
    "role": "embedding all-reduce + layer-0 input RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "embed.ar_norm"
+    "embed.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "prologue.embed_ar_norm",
@@ -58,7 +58,7 @@
    "type": "collective",
    "role": "unfused all-reduce above the fused cap (NCCL)",
    "slot_suffixes": [
-    "embed.ar_norm_all_reduce"
+    "embed.ar_norm.all_reduce"
    ],
    "phase": "forward",
    "after": "prologue.embed",
@@ -71,7 +71,7 @@
    "type": "model",
    "role": "unfused residual add + RMSNorm above the fused cap (Inductor Triton)",
    "slot_suffixes": [
-    "embed.ar_norm_residual_norm"
+    "embed.ar_norm.norm"
    ],
    "phase": "forward",
    "after": "prologue.embed_ar_norm_all_reduce",
@@ -123,30 +123,6 @@
    ],
    "phase": "forward",
    "after": "ffn.ar_norm_residual_norm",
-   "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
-  },
-  {
-   "operation": "attn.qkv_input_quant",
-   "name": "per_token_group_quant_8bit_packed_register_kernel",
-   "type": "attention",
-   "role": "FP8 per-token-group activation quant of the QKV input",
-   "slot_suffixes": [
-    "attn.qkv_proj.input_quant"
-   ],
-   "phase": "forward",
-   "after": "moe.ar_norm",
-   "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
-  },
-  {
-   "operation": "attn.qkv_input_quant",
-   "name": "per_token_group_quant_8bit_packed_register_kernel",
-   "type": "attention",
-   "role": "FP8 per-token-group activation quant of the QKV input",
-   "slot_suffixes": [
-    "attn.qkv_proj.input_quant"
-   ],
-   "phase": "forward",
-   "after": "moe.ar_norm_residual_norm",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
@@ -271,7 +247,7 @@
    "type": "collective",
    "role": "attention all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "attn.ar_norm"
+    "attn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "attn.o_proj",
@@ -284,7 +260,7 @@
    "type": "collective",
    "role": "attention all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "attn.ar_norm"
+    "attn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "attn.o_proj",
@@ -297,7 +273,7 @@
    "type": "collective",
    "role": "attention all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "attn.ar_norm"
+    "attn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "attn.ar_norm",
@@ -310,7 +286,7 @@
    "type": "collective",
    "role": "unfused all-reduce above the fused cap (NCCL)",
    "slot_suffixes": [
-    "attn.ar_norm_all_reduce"
+    "attn.ar_norm.all_reduce"
    ],
    "phase": "forward",
    "after": "attn.o_proj",
@@ -323,7 +299,7 @@
    "type": "model",
    "role": "unfused residual add + RMSNorm above the fused cap (Inductor Triton)",
    "slot_suffixes": [
-    "attn.ar_norm_residual_norm"
+    "attn.ar_norm.norm"
    ],
    "phase": "forward",
    "after": "attn.ar_norm_all_reduce",
@@ -371,7 +347,10 @@
    "type": "moe",
    "role": "FlashInfer TRT-LLM MXFP4 x BF16 routed MoE: routing, FC1, FC2, finalize",
    "slot_suffixes": [
-    "fused_moe"
+    "moe.routed_rank0",
+    "moe.routed_rank1",
+    "moe.routed_rank2",
+    "moe.routed_rank3"
    ],
    "phase": "forward",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
@@ -382,7 +361,10 @@
    "type": "moe",
    "role": "FlashInfer TRT-LLM MXFP4 x BF16 routed MoE: routing, FC1, FC2, finalize",
    "slot_suffixes": [
-    "fused_moe"
+    "moe.routed_rank0",
+    "moe.routed_rank1",
+    "moe.routed_rank2",
+    "moe.routed_rank3"
    ],
    "phase": "forward",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
@@ -393,18 +375,21 @@
    "type": "moe",
    "role": "FlashInfer TRT-LLM MXFP4 x BF16 routed MoE: routing, FC1, FC2, finalize",
    "slot_suffixes": [
-    "fused_moe"
+    "moe.routed_rank0",
+    "moe.routed_rank1",
+    "moe.routed_rank2",
+    "moe.routed_rank3"
    ],
    "phase": "forward",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm",
+   "operation": "ffn.ar_norm",
    "name": "oneshotAllreduceFusionKernel",
    "type": "collective",
-   "role": "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "moe.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "moe.routed",
@@ -412,12 +397,12 @@
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm",
+   "operation": "ffn.ar_norm",
    "name": "twoshotAllreduceKernel",
    "type": "collective",
-   "role": "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "moe.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "moe.routed",
@@ -425,25 +410,25 @@
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm",
+   "operation": "ffn.ar_norm",
    "name": "rmsNormLamport",
    "type": "collective",
-   "role": "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "moe.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
-   "after": "moe.ar_norm",
+   "after": "ffn.ar_norm",
    "cross_rank": "synchronizing",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm_all_reduce",
+   "operation": "ffn.ar_norm_all_reduce",
    "name": "ncclDevKernel_AllReduce_Sum",
    "type": "collective",
    "role": "unfused all-reduce above the fused cap (NCCL)",
    "slot_suffixes": [
-    "moe.ar_norm_all_reduce"
+    "ffn.ar_norm.all_reduce"
    ],
    "phase": "forward",
    "after": "moe.routed",
@@ -451,24 +436,24 @@
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm_residual_norm",
+   "operation": "ffn.ar_norm_residual_norm",
    "name": "rms_norm",
    "type": "model",
    "role": "unfused residual add + RMSNorm above the fused cap (Inductor Triton)",
    "slot_suffixes": [
-    "moe.ar_norm_residual_norm"
+    "ffn.ar_norm.norm"
    ],
    "phase": "forward",
-   "after": "moe.ar_norm_all_reduce",
+   "after": "ffn.ar_norm_all_reduce",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm",
+   "operation": "ffn.ar_norm",
    "name": "oneshotAllreduceFusionKernel",
    "type": "collective",
-   "role": "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "moe.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
    "after_name": "<none>",
@@ -476,12 +461,12 @@
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm",
+   "operation": "ffn.ar_norm",
    "name": "twoshotAllreduceKernel",
    "type": "collective",
-   "role": "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "moe.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
    "after_name": "<none>",
@@ -489,12 +474,12 @@
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {
-   "operation": "moe.ar_norm_all_reduce",
+   "operation": "ffn.ar_norm_all_reduce",
    "name": "ncclDevKernel_AllReduce_Sum",
    "type": "collective",
    "role": "unfused all-reduce above the fused cap (NCCL)",
    "slot_suffixes": [
-    "moe.ar_norm_all_reduce"
+    "ffn.ar_norm.all_reduce"
    ],
    "phase": "forward",
    "after_name": "<none>",
@@ -576,9 +561,9 @@
    "operation": "ffn.ar_norm",
    "name": "oneshotAllreduceFusionKernel",
    "type": "collective",
-   "role": "dense FFN all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "ffn.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "ffn.down",
@@ -589,25 +574,12 @@
    "operation": "ffn.ar_norm",
    "name": "twoshotAllreduceKernel",
    "type": "collective",
-   "role": "dense FFN all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
+   "role": "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
    "slot_suffixes": [
-    "ffn.ar_norm"
+    "ffn.ar_norm.fused"
    ],
    "phase": "forward",
    "after": "ffn.down",
-   "cross_rank": "synchronizing",
-   "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
-  },
-  {
-   "operation": "ffn.ar_norm",
-   "name": "rmsNormLamport",
-   "type": "collective",
-   "role": "dense FFN all-reduce + residual + RMSNorm (FlashInfer MNNVL)",
-   "slot_suffixes": [
-    "ffn.ar_norm"
-   ],
-   "phase": "forward",
-   "after": "ffn.ar_norm",
    "cross_rank": "synchronizing",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
@@ -617,23 +589,11 @@
    "type": "collective",
    "role": "unfused all-reduce above the fused cap (NCCL)",
    "slot_suffixes": [
-    "ffn.ar_norm_all_reduce"
+    "ffn.ar_norm.all_reduce"
    ],
    "phase": "forward",
    "after": "ffn.down",
    "cross_rank": "synchronizing",
-   "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
-  },
-  {
-   "operation": "ffn.ar_norm_residual_norm",
-   "name": "rms_norm",
-   "type": "model",
-   "role": "unfused residual add + RMSNorm above the fused cap (Inductor Triton)",
-   "slot_suffixes": [
-    "ffn.ar_norm_residual_norm"
-   ],
-   "phase": "forward",
-   "after": "ffn.ar_norm_all_reduce",
    "source_experiment": "20261012_1_mimo_fused_ar_nsys/profile_nsys (Slurm job 6264)"
   },
   {

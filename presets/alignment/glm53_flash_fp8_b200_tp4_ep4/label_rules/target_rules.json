@@ -321,7 +321,7 @@
    "type": "model",
    "role": "KDA merged q/k/v causal conv (varlen prefill)",
    "slot_suffixes": [
-    "kda.short_conv_prefill"
+    "kda.short_conv.prefill"
    ],
    "source_experiment": "logs/20260924_0_glm53_flash_b200_tp4_ep4_nsys",
    "phase": "forward"
@@ -332,7 +332,7 @@
    "type": "model",
    "role": "KDA merged q/k/v causal conv update (decode)",
    "slot_suffixes": [
-    "kda.short_conv_decode"
+    "kda.short_conv.decode"
    ],
    "source_experiment": "logs/20260924_0_glm53_flash_b200_tp4_ep4_nsys",
    "phase": "forward"

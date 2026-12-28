@@ -10,10 +10,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -27,10 +24,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -43,7 +37,7 @@
       "type": "model",
       "role": "fused Q and latent KV projection",
       "slot_suffixes": [
-        "attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "The Q/KV split-K reduction is immediately followed by q_a RMSNorm.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -58,10 +52,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -77,10 +68,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used. Narrowed to the reduction of its own producer; the otherwise identical reduction after the router belongs to the router.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -93,10 +81,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -108,10 +93,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -125,10 +107,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -141,10 +120,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -160,10 +136,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used. Split by predecessor. The fused QKV GEMM opens a decoder body, so it either follows the previous layer's MoE collective or starts the body. The GEMM that follows the fused QKV reduction is q_b_proj, not another fused QKV.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -176,7 +149,7 @@
       "type": "model",
       "role": "fused Q and latent KV projection",
       "slot_suffixes": [
-        "attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Non-split-K fused Q/KV GEMM.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -189,10 +162,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -207,10 +177,7 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used. Split by predecessor. The fused QKV GEMM opens a decoder body, so it either follows the previous layer's MoE collective or starts the body. The GEMM that follows the fused QKV reduction is q_b_proj, not another fused QKV.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -220,15 +187,12 @@
       "name": "nvjet_sm100_tst_",
       "phase": "forward",
       "stream_role": "primary",
-      "after": "moe.tp_allreduce",
+      "after": "ffn.tp_allreduce",
       "type": "model",
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "First GEMM of the next decoder block after the sparse-layer MoE collective.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -237,12 +201,12 @@
       "operation": "attention.fused_qkv_a_proj",
       "name": "nvjet_sm100_tst_",
       "phase": "forward",
-      "after": "moe.tp_allreduce",
+      "after": "ffn.tp_allreduce",
       "before": "attention.fused_qkv_a_proj",
       "type": "model",
       "role": "fused Q and latent KV projection",
       "slot_suffixes": [
-        "attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
       "note": "Producer half of the next-layer Q/KV split-K assembly after a sparse boundary.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -256,8 +220,7 @@
       "role": "DSA decode index logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_logits",
-        "body.sparse_cycle_full_index.attention.indexer.decode_logits"
+        "indexer.decode_logits"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -269,8 +232,7 @@
       "role": "DSA decode index logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_logits",
-        "body.sparse_cycle_full_index.attention.indexer.decode_logits"
+        "indexer.decode_logits"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -284,8 +246,7 @@
       "role": "DSA decode top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_topk",
-        "body.sparse_cycle_full_index.attention.indexer.decode_topk"
+        "indexer.decode_topk"
       ],
       "note": "Current vLLM decode top-k implementation between DSA logits and MLA cache append.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -299,8 +260,7 @@
       "role": "DSA decode top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_topk",
-        "body.sparse_cycle_full_index.attention.indexer.decode_topk"
+        "indexer.decode_topk"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -314,8 +274,7 @@
       "role": "DSA index cache append",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.index_cache_append",
-        "body.sparse_cycle_full_index.attention.indexer.index_cache_append"
+        "indexer.cache_append"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -329,8 +288,7 @@
       "role": "DSA prefill cache gather",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_cache_gather",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_cache_gather"
+        "indexer.prefill_key_gather"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -344,8 +302,7 @@
       "role": "DSA prefill index logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_logits",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_logits"
+        "indexer.prefill_logits"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -357,8 +314,7 @@
       "role": "DSA prefill index logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_logits",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_logits"
+        "indexer.prefill_logits"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -371,8 +327,7 @@
       "role": "DSA prefill top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_topk",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_topk"
+        "indexer.prefill_topk"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -384,8 +339,7 @@
       "role": "DSA prefill top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_topk",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_topk"
+        "indexer.prefill_topk"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -396,15 +350,12 @@
       "stream_role": "primary",
       "after": "attention.indexer.wk_weights_proj",
       "type": "model",
-      "role": "fused main RoPE and DSA indexer key normalization and RoPE",
+      "role": "main RoPE; a full-index layer fuses it with the DSA indexer key normalization and RoPE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.k_layernorm",
-        "body.dense_full_index.attention.indexer.rope",
-        "body.dense_full_index.attention.main_rope",
-        "body.sparse_cycle_full_index.attention.indexer.k_layernorm",
-        "body.sparse_cycle_full_index.attention.indexer.rope",
-        "body.sparse_cycle_full_index.attention.main_rope"
+        "indexer.key_layer_norm",
+        "indexer.rope",
+        "attention.rope"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -420,8 +371,7 @@
       "role": "DSA indexer query projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.q_proj",
-        "body.sparse_cycle_full_index.attention.indexer.q_proj"
+        "indexer.q_proj"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -435,8 +385,7 @@
       "role": "DSA indexer FP8 query quantization",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.q_quant",
-        "body.sparse_cycle_full_index.attention.indexer.q_quant"
+        "indexer.q_quant"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -451,8 +400,7 @@
       "role": "DSA top-k workspace initialization",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.topk_buffer_fill",
-        "body.sparse_cycle_full_index.attention.indexer.topk_buffer_fill"
+        "indexer.topk_buffer_fill"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -466,8 +414,7 @@
       "role": "DSA indexer weight-scale preparation",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.weight_scale",
-        "body.sparse_cycle_full_index.attention.indexer.weight_scale"
+        "indexer.weight_scale"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -482,8 +429,7 @@
       "role": "DSA indexer key-weight projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.wk_weights_proj",
-        "body.sparse_cycle_full_index.attention.indexer.wk_weights_proj"
+        "indexer.key_and_weights"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -497,10 +443,7 @@
       "role": "latent KV RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.kv_a_rms_norm",
-        "body.sparse_initial_index_share.attention.kv_a_rms_norm"
+        "attention.kv_a_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -512,10 +455,7 @@
       "role": "latent KV RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.kv_a_rms_norm",
-        "body.sparse_initial_index_share.attention.kv_a_rms_norm"
+        "attention.kv_a_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -528,10 +468,7 @@
       "role": "latent KV RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.kv_a_rms_norm",
-        "body.sparse_initial_index_share.attention.kv_a_rms_norm"
+        "attention.kv_a_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -543,37 +480,36 @@
       "role": "latent KV RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.kv_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.kv_a_rms_norm",
-        "body.sparse_initial_index_share.attention.kv_a_rms_norm"
+        "attention.kv_a_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
     {
-      "operation": "attention.main_rope",
+      "operation": "attention.indexer.preprocess",
       "name": "triton_poi_fused_add_copy_index_select",
       "phase": "forward",
       "stream_role": "primary",
       "type": "model",
-      "role": "sparse index-share main query RoPE",
+      "role": "main RoPE; a full-index layer fuses it with the DSA indexer key normalization and RoPE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_index_share.attention.main_rope",
-        "body.sparse_initial_index_share.attention.main_rope"
+        "indexer.key_layer_norm",
+        "indexer.rope",
+        "attention.rope"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
     },
     {
-      "operation": "attention.main_rope",
+      "operation": "attention.indexer.preprocess",
       "name": "triton_poi_fused_add_copy_index_select",
       "type": "model",
-      "role": "sparse index-share main query RoPE",
+      "role": "main RoPE; a full-index layer fuses it with the DSA indexer key normalization and RoPE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_index_share.attention.main_rope",
-        "body.sparse_initial_index_share.attention.main_rope"
+        "indexer.key_layer_norm",
+        "indexer.rope",
+        "attention.rope"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -586,10 +522,7 @@
       "role": "attention output projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.o_proj",
-        "body.sparse_cycle_full_index.attention.o_proj",
-        "body.sparse_cycle_index_share.attention.o_proj",
-        "body.sparse_initial_index_share.attention.o_proj"
+        "attention.o_proj"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -603,10 +536,7 @@
       "role": "attention output projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.o_proj",
-        "body.sparse_cycle_full_index.attention.o_proj",
-        "body.sparse_cycle_index_share.attention.o_proj",
-        "body.sparse_initial_index_share.attention.o_proj"
+        "attention.o_proj"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -619,10 +549,7 @@
       "role": "attention output projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.o_proj",
-        "body.sparse_cycle_full_index.attention.o_proj",
-        "body.sparse_cycle_index_share.attention.o_proj",
-        "body.sparse_initial_index_share.attention.o_proj"
+        "attention.o_proj"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -635,10 +562,7 @@
       "role": "query latent RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.q_a_rms_norm",
-        "body.sparse_initial_index_share.attention.q_a_rms_norm"
+        "attention.q_a_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -650,10 +574,7 @@
       "role": "query latent RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.q_a_rms_norm",
-        "body.sparse_initial_index_share.attention.q_a_rms_norm"
+        "attention.q_a_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -666,10 +587,7 @@
       "role": "query latent RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.q_a_rms_norm",
-        "body.sparse_initial_index_share.attention.q_a_rms_norm"
+        "attention.q_a_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -681,10 +599,7 @@
       "role": "query latent RMSNorm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_full_index.attention.q_a_rms_norm",
-        "body.sparse_cycle_index_share.attention.q_a_rms_norm",
-        "body.sparse_initial_index_share.attention.q_a_rms_norm"
+        "attention.q_a_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -695,10 +610,7 @@
       "role": "MLA query absorb projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_absorb",
-        "body.sparse_cycle_full_index.attention.q_absorb",
-        "body.sparse_cycle_index_share.attention.q_absorb",
-        "body.sparse_initial_index_share.attention.q_absorb"
+        "attention.q_absorb"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -712,10 +624,7 @@
       "role": "MLA query absorb projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_absorb",
-        "body.sparse_cycle_full_index.attention.q_absorb",
-        "body.sparse_cycle_index_share.attention.q_absorb",
-        "body.sparse_initial_index_share.attention.q_absorb"
+        "attention.q_absorb"
       ],
       "note": "Segment-leading MLA q-absorb GEMM immediately followed by the query concatenate-and-scale kernel.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -730,10 +639,7 @@
       "role": "MLA query absorb projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_absorb",
-        "body.sparse_cycle_full_index.attention.q_absorb",
-        "body.sparse_cycle_index_share.attention.q_absorb",
-        "body.sparse_initial_index_share.attention.q_absorb"
+        "attention.q_absorb"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -748,10 +654,7 @@
       "role": "query up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_b_proj",
-        "body.sparse_cycle_full_index.attention.q_b_proj",
-        "body.sparse_cycle_index_share.attention.q_b_proj",
-        "body.sparse_initial_index_share.attention.q_b_proj"
+        "attention.q_b"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -764,10 +667,7 @@
       "role": "query up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_b_proj",
-        "body.sparse_cycle_full_index.attention.q_b_proj",
-        "body.sparse_cycle_index_share.attention.q_b_proj",
-        "body.sparse_initial_index_share.attention.q_b_proj"
+        "attention.q_b"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -782,10 +682,7 @@
       "role": "query up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_b_proj",
-        "body.sparse_cycle_full_index.attention.q_b_proj",
-        "body.sparse_cycle_index_share.attention.q_b_proj",
-        "body.sparse_initial_index_share.attention.q_b_proj"
+        "attention.q_b"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used. Narrowed by its consumer: q_b_proj's GEMM is the one feeding the fused QKV reduction.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -797,14 +694,8 @@
       "role": "sparse MLA attention",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.decode",
-        "body.dense_full_index.attention.sparse_mla.prefill",
-        "body.sparse_cycle_full_index.attention.sparse_mla.decode",
-        "body.sparse_cycle_full_index.attention.sparse_mla.prefill",
-        "body.sparse_cycle_index_share.attention.sparse_mla.decode",
-        "body.sparse_cycle_index_share.attention.sparse_mla.prefill",
-        "body.sparse_initial_index_share.attention.sparse_mla.decode",
-        "body.sparse_initial_index_share.attention.sparse_mla.prefill"
+        "attention.sparse_decode",
+        "attention.sparse_prefill"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -818,14 +709,8 @@
       "role": "sparse MLA attention",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.decode",
-        "body.dense_full_index.attention.sparse_mla.prefill",
-        "body.sparse_cycle_full_index.attention.sparse_mla.decode",
-        "body.sparse_cycle_full_index.attention.sparse_mla.prefill",
-        "body.sparse_cycle_index_share.attention.sparse_mla.decode",
-        "body.sparse_cycle_index_share.attention.sparse_mla.prefill",
-        "body.sparse_initial_index_share.attention.sparse_mla.decode",
-        "body.sparse_initial_index_share.attention.sparse_mla.prefill"
+        "attention.sparse_decode",
+        "attention.sparse_prefill"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -839,10 +724,7 @@
       "role": "MLA KV cache append",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.mla_cache_append",
-        "body.sparse_cycle_full_index.attention.sparse_mla.mla_cache_append",
-        "body.sparse_cycle_index_share.attention.sparse_mla.mla_cache_append",
-        "body.sparse_initial_index_share.attention.sparse_mla.mla_cache_append"
+        "attention.mla_cache_append"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -854,10 +736,7 @@
       "role": "MLA KV cache append",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.mla_cache_append",
-        "body.sparse_cycle_full_index.attention.sparse_mla.mla_cache_append",
-        "body.sparse_cycle_index_share.attention.sparse_mla.mla_cache_append",
-        "body.sparse_initial_index_share.attention.sparse_mla.mla_cache_append"
+        "attention.mla_cache_append"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -870,10 +749,7 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -885,10 +761,7 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -901,10 +774,7 @@
       "role": "sparse MLA query concatenate and scale",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.query_concat",
-        "body.sparse_cycle_full_index.attention.sparse_mla.query_concat",
-        "body.sparse_cycle_index_share.attention.sparse_mla.query_concat",
-        "body.sparse_initial_index_share.attention.sparse_mla.query_concat"
+        "attention.query_concat"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -916,10 +786,7 @@
       "role": "sparse MLA query concatenate and scale",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.query_concat",
-        "body.sparse_cycle_full_index.attention.sparse_mla.query_concat",
-        "body.sparse_cycle_index_share.attention.sparse_mla.query_concat",
-        "body.sparse_initial_index_share.attention.sparse_mla.query_concat"
+        "attention.query_concat"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -932,10 +799,7 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -947,10 +811,7 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -964,10 +825,7 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "Graph-segment boundary form of the fused attention collective, identified by the following mapped router operation.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -982,35 +840,10 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce",
-        "body.dense_full_index.ffn.post_attn_add_rms_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce",
-        "body.sparse_cycle_full_index.moe.router.post_attn_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.router.post_attn_add_rms_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce",
-        "body.sparse_initial_index_share.moe.router.post_attn_add_rms_norm"
+        "attention.all_reduce_residual_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
-    },
-    {
-      "operation": "attention.tp_allreduce",
-      "name": "allreduce_fusion_kernel_",
-      "phase": "forward",
-      "stream_role": "primary",
-      "after": "attention.o_proj",
-      "type": "collective",
-      "role": "attention TP all-reduce fused with following residual RMSNorm",
-      "cross_rank": "synchronizing",
-      "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
-      ],
-      "note": "The architecture now emits one fused all-reduce plus residual-RMSNorm leaf instead of the retired split slots.",
-      "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
     },
     {
       "operation": "attention.v_up",
@@ -1020,10 +853,7 @@
       "role": "MLA value up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.v_up",
-        "body.sparse_cycle_full_index.attention.v_up",
-        "body.sparse_cycle_index_share.attention.v_up",
-        "body.sparse_initial_index_share.attention.v_up"
+        "attention.v_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1037,10 +867,7 @@
       "role": "MLA value up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.v_up",
-        "body.sparse_cycle_full_index.attention.v_up",
-        "body.sparse_cycle_index_share.attention.v_up",
-        "body.sparse_initial_index_share.attention.v_up"
+        "attention.v_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1054,7 +881,7 @@
       "role": "dense FFN down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.down_proj"
+        "dense_ffn.down"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1068,7 +895,7 @@
       "role": "dense FFN down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.down_proj"
+        "dense_ffn.down"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1081,7 +908,7 @@
       "role": "dense FFN down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.down_proj"
+        "dense_ffn.down"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1093,7 +920,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "A split-K reduction immediately followed by dense SiLU is the tail of dense gate/up, not fused QKV.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1105,7 +932,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1120,7 +947,7 @@
       "role": "dense FFN gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used. Narrowed to the reduction of its own producer, which is what separates it from the shared expert's identically-named reduction.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1133,7 +960,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1147,7 +974,7 @@
       "role": "dense FFN gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1159,7 +986,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1170,7 +997,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1185,7 +1012,7 @@
       "role": "dense FFN gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used. Narrowed to the dense body: `triton_poi_fused_mul_silu_slice_0` is the activation of both the dense FFN and the shared expert, so the successor name cannot separate them; only the dense gate/up follows the attention collective.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1199,7 +1026,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Producer half of the dense gate/up split-K assembly; the following reduction was identified from the SiLU successor in the prior pass.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1213,7 +1040,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
+        "dense_ffn.gate_up"
       ],
       "note": "Non-split-K dense gate/up GEMM.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1226,7 +1053,7 @@
       "role": "dense FFN SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.silu_and_mul"
+        "dense_ffn.act_and_mul"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1240,7 +1067,7 @@
       "role": "dense FFN SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.silu_and_mul"
+        "dense_ffn.act_and_mul"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1251,11 +1078,11 @@
       "after_name": "nvjet_sm100_tst_",
       "before_name": "<none>",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1264,11 +1091,11 @@
       "name": "allreduce_fusion",
       "after": "ffn.down_proj",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1278,11 +1105,11 @@
       "phase": "forward",
       "after": "ffn.down_proj",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "The collective is the only launch between dense down-projection and the next layer's QKV projection. Pattern 1 owns residual addition and RMSNorm. The folded dense slot includes layer 0, whose norm is fused with the embedding boundary; that boundary exception is recorded separately.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1294,10 +1121,11 @@
       "stream_role": "primary",
       "after": "ffn.down_proj",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with next residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1311,7 +1139,7 @@
       "role": "distributed token embedding lookup",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.embedding"
+        "embedding"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1326,8 +1154,8 @@
       "role": "vocabulary-parallel embedding output all-reduce",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "main.embedding.tp_allreduce_fallback",
-        "main.embedding.tp_allreduce"
+        "embedding_all_reduce_large",
+        "embedding_all_reduce"
       ],
       "note": "VocabParallelEmbedding reduces partial vocabulary-shard outputs before layer 0.",
       "source_experiment": "20260825_33_glm52_b200_ep4_embedding_allreduce_alignment"
@@ -1341,7 +1169,7 @@
       "role": "tensor-parallel language-model head projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.lm_head"
+        "lm_head"
       ],
       "note": "Full-capture review: postprocess GEMM or split-K reduction is the language-model head; phase prevents decoder tile reuse from aliasing it.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1355,7 +1183,7 @@
       "role": "tensor-parallel language-model head projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.lm_head"
+        "lm_head"
       ],
       "note": "Full-capture review: postprocess GEMM or split-K reduction is the language-model head; phase prevents decoder tile reuse from aliasing it.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1369,9 +1197,7 @@
       "role": "fused routed-expert MoE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.fused_moe",
-        "body.sparse_cycle_index_share.moe.routed_experts.fused_moe",
-        "body.sparse_initial_index_share.moe.routed_experts.fused_moe"
+        "moe.routed_experts"
       ],
       "note": "Migrate the reviewed gate/up and down BMM launches from retired component slots to the whole fused-MoE slot emitted by the current cost manifest.",
       "source_experiment": "20260825_2_glm52_nvfp4_b200_ep4_serial_shared_alignment"
@@ -1383,9 +1209,7 @@
       "role": "fused routed-expert MoE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.fused_moe",
-        "body.sparse_cycle_index_share.moe.routed_experts.fused_moe",
-        "body.sparse_initial_index_share.moe.routed_experts.fused_moe"
+        "moe.routed_experts"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1398,9 +1222,7 @@
       "role": "fused routed-expert MoE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.fused_moe",
-        "body.sparse_cycle_index_share.moe.routed_experts.fused_moe",
-        "body.sparse_initial_index_share.moe.routed_experts.fused_moe"
+        "moe.routed_experts"
       ],
       "note": "Migrate the reviewed finalize launches from retired component slots to the whole fused-MoE slot emitted by the current cost manifest.",
       "source_experiment": "20260825_2_glm52_nvfp4_b200_ep4_serial_shared_alignment"
@@ -1412,9 +1234,7 @@
       "role": "fused routed-expert MoE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.fused_moe",
-        "body.sparse_cycle_index_share.moe.routed_experts.fused_moe",
-        "body.sparse_initial_index_share.moe.routed_experts.fused_moe"
+        "moe.routed_experts"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1427,9 +1247,7 @@
       "role": "fused routed-expert MoE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.fused_moe",
-        "body.sparse_cycle_index_share.moe.routed_experts.fused_moe",
-        "body.sparse_initial_index_share.moe.routed_experts.fused_moe"
+        "moe.routed_experts"
       ],
       "note": "Migrate the reviewed routing launches from retired component slots to the whole fused-MoE slot emitted by the current cost manifest.",
       "source_experiment": "20260825_2_glm52_nvfp4_b200_ep4_serial_shared_alignment"
@@ -1441,9 +1259,7 @@
       "role": "fused routed-expert MoE",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.fused_moe",
-        "body.sparse_cycle_index_share.moe.routed_experts.fused_moe",
-        "body.sparse_initial_index_share.moe.routed_experts.fused_moe"
+        "moe.routed_experts"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1456,9 +1272,7 @@
       "role": "routed-expert NVFP4 activation quantization",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.input_quant",
-        "body.sparse_cycle_index_share.moe.routed_experts.input_quant",
-        "body.sparse_initial_index_share.moe.routed_experts.input_quant"
+        "moe.routed_input_quant"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1470,9 +1284,7 @@
       "role": "routed-expert NVFP4 activation quantization",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.routed_experts.input_quant",
-        "body.sparse_cycle_index_share.moe.routed_experts.input_quant",
-        "body.sparse_initial_index_share.moe.routed_experts.input_quant"
+        "moe.routed_input_quant"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1487,9 +1299,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "At a sparse-layer boundary, the TNN GEMM immediately after the attention collective is the 256-way router projection. Split by consumer. After the attention collective a TNN GEMM is the router when it feeds the router's split-K reduction, the shared expert, or nothing; when it feeds the dense activation it is the dense FFN gate/up.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1505,9 +1315,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "At a sparse-layer boundary, the TNN GEMM immediately after the attention collective is the 256-way router projection. Split by consumer. After the attention collective a TNN GEMM is the router when it feeds the router's split-K reduction, the shared expert, or nothing; when it feeds the dense activation it is the dense FFN gate/up.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1523,9 +1331,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "At a sparse-layer boundary, the TNN GEMM immediately after the attention collective is the 256-way router projection. Split by consumer. After the attention collective a TNN GEMM is the router when it feeds the router's split-K reduction, the shared expert, or nothing; when it feeds the dense activation it is the dense FFN gate/up.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1540,12 +1346,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_fp32_cast",
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_fp32_cast",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_fp32_cast",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1558,9 +1359,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1574,12 +1373,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_fp32_cast",
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_fp32_cast",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_fp32_cast",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "GLM computes router logits before the no-overlap shared-expert path; this split-K reduction immediately precedes the reviewed shared gate/up producer.",
       "source_experiment": "20260824_1_glm52_nvfp4_b200_ep4_c32_serial_shared"
@@ -1592,9 +1386,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1606,9 +1398,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1622,8 +1412,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "moe.router.router_fp32_cast",
-        "moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Split-K reduction tail of the router projection selected by its producer and following shared-expert projection.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1638,12 +1427,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_fp32_cast",
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_fp32_cast",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_fp32_cast",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1651,34 +1435,12 @@
     {
       "operation": "moe.router",
       "name": "nvjet_sm100_tst_",
-      "phase": "forward",
-      "stream_role": "primary",
       "before": "moe.router",
       "type": "model",
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_fp32_cast",
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_fp32_cast",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_fp32_cast",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
-      ],
-      "note": "Split-K producer for the reviewed router-logits reduction.",
-      "source_experiment": "20260824_1_glm52_nvfp4_b200_ep4_c32_serial_shared"
-    },
-    {
-      "operation": "moe.router",
-      "name": "nvjet_sm100_tst_",
-      "before": "moe.router",
-      "type": "model",
-      "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
-      "cross_rank": "independent",
-      "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1693,9 +1455,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "SplitK producer immediately feeding a reviewed cublasLt router reduction; corrects stale producer labels after the reduction owner changes.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1711,9 +1471,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "No-splitK router GEMM immediately precedes a distinct NVJET shared gate/up GEMM; a splitK producer instead precedes cublasLt reduction.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1727,9 +1485,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_cycle_index_share.moe.router.router_gemm_bf16_proxy",
-        "body.sparse_initial_index_share.moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1743,8 +1499,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "moe.router.router_fp32_cast",
-        "moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "Producer half of the router split-K assembly after its reduction tail has been identified.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1759,8 +1514,7 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "moe.router.router_fp32_cast",
-        "moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
       "note": "The first split-K GEMM assembly after the sparse attention boundary is the 6144x256 router. The following assembly is shared-expert gate/up. GateLinear emits FP32 output from the GEMM, so there is no separate cast launch.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -1773,9 +1527,7 @@
       "role": "shared-expert down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
+        "moe.shared_experts.down"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1789,9 +1541,7 @@
       "role": "shared-expert down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
+        "moe.shared_experts.down"
       ],
       "note": "Serialized shared-expert down projection immediately precedes routed-expert input quantization.",
       "source_experiment": "20260824_1_glm52_nvfp4_b200_ep4_c32_serial_shared"
@@ -1806,29 +1556,10 @@
       "role": "shared-expert down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
+        "moe.shared_experts.down"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
-    },
-    {
-      "operation": "moe.shared_expert.down_proj",
-      "name": "nvjet_sm100_tst_",
-      "phase": "forward",
-      "stream_role": "concurrent",
-      "after": "moe.shared_expert.silu_and_mul",
-      "type": "model",
-      "role": "shared-expert down projection",
-      "cross_rank": "independent",
-      "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
-      ],
-      "note": "Final GEMM of the concurrent shared-expert gate/up, activation, down assembly.",
-      "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
     },
     {
       "operation": "moe.shared_expert.gate_up_proj",
@@ -1840,9 +1571,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1857,9 +1586,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Final serialized shared gate/up reduction feeding the reviewed activation.",
       "source_experiment": "20260824_1_glm52_nvfp4_b200_ep4_c32_serial_shared"
@@ -1874,9 +1601,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Concurrent three-kernel shared-expert assembly: GEMM is immediately followed by the shared SiLU/multiply kernel.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1890,9 +1615,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1906,9 +1629,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1923,9 +1644,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -1941,9 +1660,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "No-splitK serialized shared gate/up GEMM immediately feeding the reviewed shared activation.",
       "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
@@ -1956,9 +1673,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
@@ -1973,9 +1688,7 @@
       "role": "shared-expert gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.gate_up_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.gate_up_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Serialized split-K producer feeding a reviewed shared gate/up reduction. Narrowed to the GEMM after the router: the one before it is the router's own split-K producer.",
       "source_experiment": "20260824_1_glm52_nvfp4_b200_ep4_c32_serial_shared"
@@ -1989,7 +1702,7 @@
       "type": "model",
       "role": "shared-expert gate and up projection",
       "slot_suffixes": [
-        "moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
       "note": "Mixed sparse bodies use one direct shared-expert gate/up GEMM after the router assembly.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
@@ -2004,9 +1717,7 @@
       "role": "shared-expert SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul"
+        "moe.shared_experts.act_and_mul"
       ],
       "note": "Serialized shared-expert activation feeding the reviewed down projection.",
       "source_experiment": "20260824_1_glm52_nvfp4_b200_ep4_c32_serial_shared"
@@ -2021,9 +1732,7 @@
       "role": "shared-expert SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul"
+        "moe.shared_experts.act_and_mul"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -2038,9 +1747,7 @@
       "role": "shared-expert SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul"
+        "moe.shared_experts.act_and_mul"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
@@ -2048,86 +1755,55 @@
     {
       "operation": "moe.shared_expert.silu_and_mul",
       "name": "triton_poi_fused_mul_silu_slice_0",
-      "phase": "forward",
-      "stream_role": "concurrent",
       "after": "moe.shared_expert.gate_up_proj",
       "type": "model",
       "role": "shared-expert SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul"
-      ],
-      "note": "Middle kernel of the concurrent shared-expert gate/up, activation, down assembly.",
-      "source_experiment": "20260825_34_glm52_b200_ep4_workload_matrix"
-    },
-    {
-      "operation": "moe.shared_expert.silu_and_mul",
-      "name": "triton_poi_fused_mul_silu_slice_0",
-      "after": "moe.shared_expert.gate_up_proj",
-      "type": "model",
-      "role": "shared-expert SiLU and multiply",
-      "cross_rank": "independent",
-      "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul"
+        "moe.shared_experts.act_and_mul"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
     {
-      "operation": "moe.tp_allreduce",
+      "operation": "ffn.tp_allreduce",
       "name": "allreduce_fusion",
       "after_name": "triton_poi_fused_add_mul_0",
       "type": "collective",
-      "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "Structural seed: reads kernel names only, so it fires on the first sweep and gives the neighbour-dependent rules for this operation something to start from. Synthesized under the same soundness test as the rest."
     },
     {
-      "operation": "moe.tp_allreduce",
+      "operation": "ffn.tp_allreduce",
       "name": "allreduce_fusion_kernel",
       "phase": "forward",
       "after_name": "triton_poi_fused_add_mul_0",
       "type": "collective",
-      "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "The intervening add/multiply kernel combines routed and shared outputs; the following Pattern-1 collective owns the residual/RMSNorm boundary. Sparse-initial layer 3 is the one folded boundary whose predecessor is dense FFN rather than MoE.",
       "source_experiment": "20260825_8_glm52_nvfp4_b200_ep4_serial_shared_fused_alignment"
     },
     {
-      "operation": "moe.tp_allreduce",
+      "operation": "ffn.tp_allreduce",
       "name": "allreduce_fusion_kernel_",
       "phase": "forward",
       "stream_role": "primary",
       "after_name": "triton_poi_fused_add_mul_0",
       "type": "collective",
-      "role": "MoE TP all-reduce fused with next attention residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "main.final_residual_rms_norm"
+        "ffn.all_reduce",
+        "final_norm"
       ],
       "note": "Full-capture review: physical tile or launch variant identified by same-stream model-operation neighbors; no sequence, rank, EP offset, or iteration identifier is used.",
       "source_experiment": "20260823_2_glm52_nvfp4_b200_ep4_c32_long_enwik9"
