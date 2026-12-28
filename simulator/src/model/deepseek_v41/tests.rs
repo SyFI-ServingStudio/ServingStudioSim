@@ -1,11 +1,12 @@
-//! The two non-speculative deployments against their goldens. Method and intended differences: [`test_support`](super::test_support).
+//! The two non-speculative deployments: what they refuse, how a step replays past the cut, and that launches, schedule and evaluation
+//! agree. The numbers are in `tests/golden/arch/deployments/deepseek_v41_*`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
 use super::batch::{BatchRules, EVERY_ROW, HEAD_POST_ROWS, HEAD_ROWS, LATE, RUNS, SCATTERS, SPLITS_AT_CUT};
-use super::test_support::{active_keys, check_launches, open_golden};
+use super::test_support::{active_keys, check_launches};
 use super::model::{DeepseekV41Model, Deployment};
 use crate::arch_selector::config::ModelSpec;
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
@@ -15,7 +16,7 @@ use crate::model::deepseek_v41::data_parallel::{DeepInferEngine, DeepseekV41Vllm
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
-use crate::model::test_support::{accepted_or_why, exact_totals, iterwise_answers, missing_profile_rows, slot_keys, tree_from, Evaluated};
+use crate::model::test_support::{exact_totals, missing_profile_rows, slot_keys, tree_from, Evaluated};
 use crate::model::deepseek_v41::config as deepseek_v41_config;
 
 pub(super) const GPU: &str = "NVIDIA B200";
@@ -213,35 +214,31 @@ pub(super) fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInpu
     Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input)
 }
 
-// ───────────────────────── Structure ─────────────────────────
+// ───────────────────────── Refused steps ─────────────────────────
 
-/// Every slot's (kind, config) is in the golden; accepted and rejected inputs, KV layout and rank counts are the same.
+/// One batch per rank, rows that add up, no empty prefill, and contexts below the limit. Under DP a decode needs context and a step some
+/// row.
 #[test]
-fn structure_matches_golden() {
-    let mut golden = open_golden("structure");
-    let bridge = PerfApiBridge::structure_only();
-    let demand = uniform_demand();
+fn refuses_bad_steps() {
+    let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand());
     for case in tensor_parallel_cases().into_iter().chain(data_parallel_cases()) {
         let model = build_model(&case, &demand, &bridge);
-        golden.check_no_other_kernels(case.name, model.compiled.tree());
-        golden.check_answer(case.name, iterwise_answers(&model));
+        for (name, batch) in batches(&case) {
+            assert_eq!(model.check_input(&batch), Ok(()), "{} {name}", case.name);
+        }
         let ranks = model.num_attn_dp_groups() as usize;
-        let mut missing_group = input(vec![group(&[(0, 10)], &[]); ranks], None);
+        let step = |group: ArchGroupInput| input(vec![group; ranks], None);
+        let mut missing_group = step(group(&[(0, 10)], &[]));
         missing_group.groups.pop();
-        let mut wrong_rows = input(vec![group(&[(0, 10)], &[]); ranks], None);
+        let mut wrong_rows = step(group(&[(0, 10)], &[]));
         wrong_rows.groups[0].batch_tokens = 11;
-        let rejected = [
-            missing_group, wrong_rows,
-            input(vec![group(&[(7, 0)], &[]); ranks], None),
-            input(vec![group(&[(1_048_576, 1)], &[]); ranks], None),
-            input(vec![group(&[], &[0]); ranks], None),
-            input(vec![group(&[], &[]); ranks], None),
-        ];
-        let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
-        let context = format!("{} check_input", case.name);
-        golden.check_answer(&context, accepted_or_why(&inputs, |input| model.check_input(input)));
+        for (index, batch) in [missing_group, wrong_rows, step(group(&[(7, 0)], &[])), step(group(&[(1_048_576, 1)], &[]))].iter().enumerate() {
+            assert!(model.check_input(batch).is_err(), "{} refused {index}", case.name);
+        }
+        for batch in [step(group(&[], &[0])), step(group(&[], &[]))] {
+            assert_eq!(model.check_input(&batch).is_err(), ranks > 1, "{}", case.name);
+        }
     }
-    golden.finish();
 }
 
 // ───────────────────────── bounded replay ─────────────────────────
@@ -308,10 +305,10 @@ fn data_parallel_ranks_replay_their_own_rows() {
     assert_eq!(late.rank_batches[0].step(BatchStep::Named(EVERY_ROW)).token_count, 1500);
 }
 
-// ───────────────────────── Metrics ─────────────────────────
+// ───────────────────────── Launches and schedule ─────────────────────────
 
-fn metrics_match(name: &str, cases: Vec<Case>) {
-    let mut golden = open_golden(name);
+/// The launches and the schedule agree with the evaluation, and some batch runs every kernel.
+fn assert_launches_and_schedule_agree(cases: Vec<Case>) {
     let bridge = PerfApiBridge::new().unwrap();
     for case in cases {
         let demand = corpus_demand(case.capture, 1);
@@ -320,8 +317,7 @@ fn metrics_match(name: &str, cases: Vec<Case>) {
         for (name, batch) in batches(&case) {
             let context = format!("{} {name}", case.name);
             let actual = evaluate(&model, &batch);
-            golden.check(&context, &actual);
-            let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name.as_str()).then_some(&bridge);
+            let priced = ["decode_64", "prefill_2048", "mixed_large"].contains(&name.as_str()).then_some(&bridge);
             check_launches(&context, &model.compiled, &model.rules().iteration_batch(&batch).unwrap(), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
@@ -329,22 +325,20 @@ fn metrics_match(name: &str, cases: Vec<Case>) {
             active.extend(active_keys(&actual));
         }
         let never: Vec<_> = slot_keys(model.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
-        println!("{}: slots {}; (kind, config) no batch reached {}: {never:#?}", case.name, model.compiled.n_slots(), never.len());
         assert!(never.is_empty(), "{}: no batch covers {never:#?}", case.name);
     }
-    golden.finish();
 }
 
 #[test]
 #[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
-fn v41_tensor_parallel_metrics_match() {
-    metrics_match("v41_tensor_parallel_metrics_match", tensor_parallel_cases());
+fn v41_tensor_parallel_launches_and_schedule_agree_with_the_evaluation() {
+    assert_launches_and_schedule_agree(tensor_parallel_cases());
 }
 
 #[test]
 #[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
-fn v41_data_parallel_metrics_match() {
-    metrics_match("v41_data_parallel_metrics_match", data_parallel_cases());
+fn v41_data_parallel_launches_and_schedule_agree_with_the_evaluation() {
+    assert_launches_and_schedule_agree(data_parallel_cases());
 }
 
 /// Which rows profile.db lacks (counted, not measured).

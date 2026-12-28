@@ -142,32 +142,14 @@ mod tests {
     use super::*;
     use crate::unison::batch::IterationBatch;
     use crate::contract::ArchGroupInput;
-    use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
+    use crate::contract::UnifiedArchInput;
     use crate::unison::batch::BatchPredicate;
-    use crate::model::test_support::{iterwise_answers, Evaluated};
-    use crate::model::golden::Golden;
 
     const GPU: &str = "NVIDIA H200";
-    const TP_SIZES: [u16; 4] = [1, 2, 4, 8];
 
     fn build_tp(tp_size: u16, bridge: &PerfApiBridge) -> UnisonIterwiseModel {
         let parallel = DenseTpParallel { tp_size, gpu_name: GPU.to_string() };
         build("llama".to_string(), &ModelCfg::llama3_8b(), &parallel, bridge).unwrap()
-    }
-
-    #[test]
-    fn slots_match_golden() {
-        let mut golden = Golden::open("llama3_dense_tp/slots");
-        let bridge = PerfApiBridge::structure_only();
-        for tp_size in TP_SIZES {
-            let model = build_tp(tp_size, &bridge);
-            let context = format!("tp={tp_size}");
-            golden.check_kernels(&context, model.forward.tree());
-            golden.check_answer(&context, iterwise_answers(&model));
-            // Slot by slot, with the names and the formulas behind the config values.
-            golden.check_answer(&format!("{context} slots"), model.cost_log_manifest().slots);
-        }
-        golden.finish();
     }
 
     #[test]
@@ -203,21 +185,6 @@ mod tests {
             ("prefill", group(vec![(0, 2048), (0, 700)], vec![])),
             ("mixed", group(vec![(4096, 512), (0, 300)], (0..24).map(|request| 1000 + 113 * request).collect())),
         ]
-    }
-
-    #[test]
-    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn metrics_match_golden() {
-        let mut golden = Golden::open("llama3_dense_tp/metrics");
-        let bridge = PerfApiBridge::new().unwrap();
-        for tp_size in TP_SIZES {
-            let model = build_tp(tp_size, &bridge);
-            for (batch_name, batch) in batches() {
-                let context = format!("tp={tp_size} {batch_name}");
-                golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
-            }
-        }
-        golden.finish();
     }
 
     /// The whole forward, including the composite op FlashInfer attention, inside `dsl::when`.

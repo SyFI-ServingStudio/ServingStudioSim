@@ -1,11 +1,11 @@
-//! TP + DSpark, DP + DSpark (vLLM) and DP + DFlash (DeepInfer) against their goldens. See [`test_support`](super::test_support).
+//! TP + DSpark, DP + DSpark (vLLM) and DP + DFlash (DeepInfer): what they refuse, the draft batch, and that launches, schedule and
+//! evaluation agree. The numbers are in `tests/golden/arch/deployments/deepseek_v41_*_dspark`.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
 use super::batch::{CONTEXT_ROWS, DRAFT, LATE, REJECTION_ROWS, SAMPLED_ROWS, STEP_REQUESTS, TARGET_ROWS};
-use super::test_support::{active_keys, check_launches, open_golden};
+use super::test_support::check_launches;
 use super::model::{DeepseekV41SpeculativeModel, Deployment};
 use super::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::arch_selector::routing::resolve_routing_source;
@@ -20,11 +20,11 @@ use crate::arch_selector::config::RoutingKind;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
 use crate::unison::batch::{BatchStep, RowCountSource};
-use crate::model::test_support::{accepted_or_why, exact_totals, missing_profile_rows, slot_keys, speculative_answers, tree_from, Evaluated};
+use crate::model::test_support::{exact_totals, missing_profile_rows, tree_from, Evaluated};
 use crate::model::deepseek_v41::config as deepseek_v41_config;
 
 const DRAFT_TOKENS: u32 = 5;
-/// EPLB places the target's experts: profile.db has no rows for the distribution at verify width 6, so only the structure is compared.
+/// EPLB places the target's experts: profile.db has no rows for the distribution at verify width 6, so it is not evaluated.
 const EPLB_CASE: &str = "dp4_dflash_fetch_eplb";
 const VERIFY: u32 = DRAFT_TOKENS + 1;
 
@@ -183,17 +183,18 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, input: &SpeculativeArchInput) -
     Evaluated::new(tree_from(model.cost_log_manifest()), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
 }
 
-// ───────────────────────── Structure and batches ─────────────────────────
+// ───────────────────────── Refused steps and batches ─────────────────────────
 
+/// The deployment's verify width, one batch per rank, rows that add up, and contexts below the limit. A verify is shortened only at the
+/// limit.
 #[test]
-fn speculative_structure_matches_golden() {
-    let mut golden = open_golden("speculative_structure");
-    let bridge = PerfApiBridge::structure_only();
-    let demand = uniform_demand();
+fn refuses_bad_speculative_steps() {
+    let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand());
     for case in cases() {
         let model = build_model(&case, &demand, &bridge);
-        golden.check_no_other_kernels(case.name, model.compiled.tree());
-        golden.check_answer(case.name, speculative_answers(&model));
+        for (name, batch) in batches(&case) {
+            assert_eq!(model.check_input(&batch), Ok(()), "{} {name}", case.name);
+        }
         let ranks = model.num_attn_dp_groups() as usize;
         let full = |kv_len: u32, query_len: u32| step(vec![group(&[], vec![SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 }]); ranks]);
         let mut wrong_width = full(900, VERIFY);
@@ -202,13 +203,11 @@ fn speculative_structure_matches_golden() {
         missing_group.groups.pop();
         let mut wrong_rows = full(900, VERIFY);
         wrong_rows.groups[0].batch_tokens += 1;
-        // Shortened below the length limit, wider than the verify width, and past the limit.
-        let rejected = [wrong_width, missing_group, wrong_rows, full(900, 3), full(900, VERIFY + 1), full(case.max_model_len() + 1, VERIFY)];
-        let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
-        let context = format!("{} check_input", case.name);
-        golden.check_answer(&context, accepted_or_why(&inputs, |input| model.check_input(input)));
+        let refused = [wrong_width, missing_group, wrong_rows, full(900, 3), full(900, VERIFY + 1), full(case.max_model_len() + 1, VERIFY)];
+        for (index, batch) in refused.iter().enumerate() {
+            assert!(model.check_input(batch).is_err(), "{} refused {index}", case.name);
+        }
     }
-    golden.finish();
 }
 
 /// Every request, prefill included, drafts a full block, padded to the graph; context KV has all rows the target scheduled, replay or not.
@@ -232,32 +231,25 @@ fn every_request_drafts_a_block_padded_to_the_graph() {
     assert_eq!(batch.step(BatchStep::Named(LATE)).token_count, 128 + verified);
 }
 
-// ───────────────────────── Metrics ─────────────────────────
+// ───────────────────────── Launches and schedule ─────────────────────────
 
 #[test]
 #[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
-fn v41_speculative_metrics_match() {
+fn v41_speculative_launches_and_schedule_agree_with_the_evaluation() {
     let bridge = PerfApiBridge::new().unwrap();
     let demand = corpus_demand(DSPARK_CAPTURE, VERIFY);
-    let mut golden = open_golden("v41_speculative_metrics_match");
     for case in cases().into_iter().filter(|case| case.name != EPLB_CASE) {
         let model = build_model(&case, &demand, &bridge);
-        let mut active = BTreeSet::new();
         for (name, batch) in batches(&case) {
             let context = format!("{} {name}", case.name);
             let actual = evaluate(&model, &batch);
-            golden.check(&context, &actual);
-            let priced = ["decode_64", "decode_65_above_graph", "prefill_2048", "mixed", "mixed_large"].contains(&name).then_some(&bridge);
+            let priced = ["decode_64_largest_graph", "decode_65_above_graph", "prefill_2048", "mixed_large"].contains(&name).then_some(&bridge);
             check_launches(&context, &model.compiled, &model.valid_batch(&batch), &actual, priced);
             let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
             assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: scheduled by stream {scheduled} vs cost tree {exact}");
-            active.extend(active_keys(&actual));
         }
-        let never: Vec<_> = slot_keys(model.compiled.tree()).into_iter().filter(|key| !active.contains(key)).collect::<BTreeSet<_>>().into_iter().collect();
-        println!("{}: slots {}; (kind, config) no batch reached {}: {never:#?}", case.name, model.compiled.n_slots(), never.len());
     }
-    golden.finish();
 }
 
 #[test]

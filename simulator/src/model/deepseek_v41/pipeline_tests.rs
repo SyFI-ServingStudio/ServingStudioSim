@@ -1,14 +1,10 @@
-//! Pipelines against their goldens: slots, totals, bytes between stages, input checks, KV layout. See [`test_support`](super::test_support).
+//! What the stages of a pipeline refuse. The bytes between stages are in [`hop_tests`](super::hop_tests), the numbers in
+//! `tests/golden/arch/deployments/deepseek_v41_vllm_pp`.
 
-use std::collections::BTreeSet;
-
-use serde_json::json;
-
-use super::test_support::{active_keys, open_golden};
 use super::pipeline::Pipeline;
 use crate::unison::config_constants::ConfigConstants;
-use crate::model::test_support::{accepted_or_why, golden_bridge, iterwise_answers, missing_profile_rows, slot_keys, tree_from};
-use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, evaluate, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
+use crate::model::test_support::missing_profile_rows;
+use super::tests::{corpus_demand, deepinfer_engine, deferred_groups, group, groups, input, median_us, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::model::deepseek_v41::engram_fetch::EngramFetch;
 use crate::model::deepseek_v41::data_parallel::DeepInferEngine;
@@ -95,77 +91,23 @@ fn batches(case: &Case) -> Vec<(String, UnifiedArchInput)> {
     batches
 }
 
+/// A folded split runs a prefill's front in one step and its back in a later one, so it refuses a prefill without a back pass.
 #[test]
-fn pipeline_structure_and_hop_bytes_match_golden() {
-    let mut golden = open_golden("pipeline_structure_and_hop_bytes");
-    let bridge = PerfApiBridge::structure_only();
-    let demand = uniform_demand();
+fn every_stage_refuses_what_the_pipeline_does_not_run() {
+    let (bridge, demand) = (PerfApiBridge::structure_only(), uniform_demand());
     for case in cases() {
         let model = build_model(&case, &demand, &bridge);
-        golden.check_answer(&case.name, json!([model.pp_size(), model.fork_accepts(), model.activation_bytes_per_token(), model.pipeline_kv_cache_layout(), format!("{:?}", model.pipeline_kv_shares())]));
-        let whole = format!("{} whole", case.name);
-        golden.check_answer(&whole, iterwise_answers(&model));
-        let mut largest = Vec::new();
-        for (index, stage) in model.stages().iter().enumerate() {
-            let context = format!("{} stage {index}", case.name);
-            golden.check_no_other_kernels(&context, &tree_from(stage.cost_log_manifest()));
-            golden.check_answer(&context, iterwise_answers(stage.as_ref()));
-            let mut hops = (0, 0);
+        let is_folded = !case.parallel.stage_layers.is_empty();
+        for stage in model.stages() {
             for (name, batch) in batches(&case) {
-                let hop = format!("{context} {name} (send, return) bytes");
-                let bytes = (stage.send_bytes(&batch), stage.return_bytes(&batch));
-                golden.check_answer(&hop, bytes);
-                hops = (hops.0.max(bytes.0.unwrap_or(0)), hops.1.max(bytes.1.unwrap_or(0)));
+                assert_eq!(stage.check_input(&batch), Ok(()), "{} {name}", case.name);
             }
-            largest.push(hops);
-            let few_rows = [group(&[(0, 10)], &[]), group(&[], &[]), group(&[(7, 0)], &[])].map(|group| input(vec![group], None));
-            let inputs: Vec<_> = batches(&case).into_iter().map(|(_, batch)| batch).chain(few_rows).collect();
-            let check_input = format!("{context} check_input");
-            golden.check_answer(&check_input, accepted_or_why(&inputs, |input| stage.check_input(input)));
+            let check = |prefills: &[(u32, u32)]| stage.check_input(&input(vec![group(prefills, &[])], None));
+            assert!(check(&[(7, 0)]).is_err(), "{}", case.name);
+            assert_eq!(check(&[(0, 10)]).is_err(), is_folded, "{}", case.name);
+            assert_eq!(check(&[]), Ok(()), "{}", case.name);
         }
-        println!("{}: slots {}; largest (sent, returned) bytes over the stages {largest:?}", case.name, model.cost_log_manifest().slots.len());
     }
-    golden.finish();
-}
-
-#[test]
-#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
-fn v41_pipeline_metrics_match() {
-    metrics_match("v41_pipeline_metrics_match", |case| case.parallel.deepinfer.is_none());
-}
-
-#[test]
-#[ignore = "needs profile.db, perf_api and the corpus; without the EP1 mega_moe row at num_tokens=192 only Inputs and counts compare"]
-fn v41_pipeline_deepinfer_metrics_match() {
-    metrics_match("v41_pipeline_deepinfer_metrics_match", |case| case.parallel.deepinfer.is_some());
-}
-
-fn metrics_match(name: &str, selected: impl Fn(&Case) -> bool) {
-    let mut golden = open_golden(name);
-    let demand = corpus_demand(DSPARK_CAPTURE, 1);
-    for case in cases().into_iter().filter(selected) {
-        let bridge = golden_bridge(&case.name, |bridge| drop(build_model(&case, &demand, bridge)));
-        let model = build_model(&case, &demand, &bridge);
-        let mut never = BTreeSet::new();
-        let mut parts: Vec<(String, &dyn IterwiseUnifiedModel)> = vec![("whole".into(), &model)];
-        for (index, stage) in model.stages().iter().enumerate() {
-            parts.push((format!("stage{index}"), stage.as_ref()));
-        }
-        for (part, part_model) in parts {
-            let mut idle: BTreeSet<_> = slot_keys(&tree_from(part_model.cost_log_manifest())).into_iter().collect();
-            let kinds = idle.len();
-            for (name, batch) in batches(&case) {
-                let context = format!("{} {part} {name}", case.name);
-                let actual = evaluate(part_model, &batch);
-                golden.check(&context, &actual);
-                active_keys(&actual).iter().for_each(|key| { idle.remove(key); });
-            }
-            assert!(idle.len() < kinds, "{} {part}: no batch ran any kernel, so nothing was compared", case.name);
-            never.extend(idle.into_iter().map(|key| format!("{part}: {key}")));
-        }
-        println!("{}: (stage, kind, config) no batch reached {}: {never:#?}", case.name, never.len());
-    }
-    golden.finish();
 }
 
 #[test]

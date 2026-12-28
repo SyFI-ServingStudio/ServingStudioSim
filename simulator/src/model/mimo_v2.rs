@@ -284,9 +284,8 @@ mod tests {
     use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
     use crate::model::test_support::{
-        call_configs, call_ran, config_file, contexts, group, hub_file, iteration, slot_multipliers, GoldenDeployment, Evaluated,
+        assert_refuses_bad_steps, call_configs, call_ran, config_file, contexts, group, hub_file, iteration, print_eval_time, slot_multipliers, Evaluated,
     };
-    use crate::model::golden::Golden;
 
     fn model() -> MimoV2ModelCfg {
         MimoV2ModelCfg::from_json(&config_file("mimo_v2_6_flash_rl.json")).unwrap()
@@ -296,36 +295,16 @@ mod tests {
         MimoV2VllmParallel { tp_size, max_model_len: 131_072, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes }
     }
 
-    fn compare(name: &str, parallel: &MimoV2VllmParallel, demand: &ExpertDemand, bridge: &PerfApiBridge) -> GoldenDeployment {
-        GoldenDeployment::new(name, build("mimo".into(), &model(), parallel, demand, bridge).unwrap())
-    }
-
     /// Capture sizes of the public preset.
     fn capture_sizes() -> Vec<u32> {
         [1, 2, 4, 100].into_iter().chain((8..=200).step_by(8)).collect()
     }
 
     /// The public preset (tp4, real routing from the corpus).
-    fn public(bridge: &PerfApiBridge) -> GoldenDeployment {
+    fn public(bridge: &PerfApiBridge) -> UnisonIterwiseModel {
         let corpus = hub_file("18506fd7afbaf925da2d31821287d079fffba5a6/mimo_v26_flash_rl/vllm/diverse_100/capture/20261007/manifest.json");
         let demand = ExpertDemand::corpus(&corpus, 1, 0..model().num_moe_layers() as usize).unwrap();
-        compare("公开 tp4 corpus", &parallel(4, capture_sizes()), &demand, bridge)
-    }
-
-    fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
-        vec![
-            ("decode 补齐 37→40", vec![group(&[], &contexts(37, 900))]),
-            ("decode 正好 100", vec![group(&[], &contexts(100, 3000))]),
-            ("decode 200（最大捕获）", vec![group(&[], &contexts(200, 100))]),
-            ("decode 201（eager）", vec![group(&[], &contexts(201, 100))]),
-            ("单 token", vec![group(&[], &[7])]),
-            ("prefill", vec![group(&[(0, 1500), (8192, 548)], &[])]),
-            ("混合", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))]),
-            ("只追加 1 个 token 的 prefill", vec![group(&[(6000, 1), (900, 1)], &contexts(9, 2000))]),
-            ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(9, 2000))]),
-            ("融合上限 4096", vec![group(&[(0, 4090)], &contexts(6, 2000))]),
-            ("融合上限 +1", vec![group(&[(0, 4091)], &contexts(6, 2000))]),
-        ]
+        build("mimo".into(), &model(), &parallel(4, capture_sizes()), &demand, bridge).unwrap()
     }
 
     fn build_tp4() -> UnisonIterwiseModel {
@@ -400,32 +379,8 @@ mod tests {
     }
 
     #[test]
-    fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("mimo_v2/kernels_and_layouts");
-        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
-        let bridge = PerfApiBridge::structure_only();
-        for tp_size in [1, 2, 4, 8] {
-            for sizes in [capture_sizes(), Vec::new()] {
-                compare(&format!("tp{tp_size} 捕获 {} 种", sizes.len()), &parallel(tp_size, sizes), &demand, &bridge).assert_same_structure(&mut golden);
-            }
-        }
-        golden.finish();
-    }
-
-    #[test]
-    fn rejects_bad_inputs() {
-        let mut golden = Golden::open("mimo_v2/rejected_inputs");
-        let demand = ExpertDemand::popularity(&RoutingDistribution::uniform(256), 7);
-        compare("tp4", &parallel(4, capture_sizes()), &demand, &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, 131_072);
-        golden.finish();
-    }
-
-    #[test]
-    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
-    fn mimo_v2_metrics_match_golden() {
-        let mut golden = Golden::open("mimo_v2/mimo_v2_metrics");
-        public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
-        golden.finish();
+    fn refuses_bad_steps() {
+        assert_refuses_bad_steps(&build_tp4(), 131_072);
     }
 
     #[test]
@@ -437,6 +392,7 @@ mod tests {
     #[test]
     #[ignore = "timing; run with --release"]
     fn mimo_v2_eval_time() {
-        public(&PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[6]]);
+        let batches = [("decode", vec![group(&[], &contexts(37, 900))]), ("mixed", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))])];
+        print_eval_time(&public(&PerfApiBridge::new().unwrap()), &batches);
     }
 }

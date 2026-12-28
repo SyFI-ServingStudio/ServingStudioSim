@@ -1,18 +1,10 @@
-//! How the tests compare with the goldens: rules in [`golden`](crate::model::golden), with two intended differences:
-//! - Inputs of slots that did not run are not compared: the golden holds a 1-row placeholder, the model the rows they would run. Slots
-//!   that never run (such as the vLLM-only norms under DeepInfer) are not in the model.
-//! - mega MoE compares totals: the golden has one slot per kind of layer (f32 weighted mean of their times), the model one per layer.
+//! Which kernels of a program ran, and whether the launches it reports agree with its evaluation.
 
 use crate::timing::{LeafMetrics, PerfApiBridge, SlotInput};
 use crate::unison::batch::IterationBatch;
 use crate::unison::compile::CompiledProgram;
 use crate::model::test_support::{slot_keys, Evaluated};
-use crate::model::golden::Golden;
 use crate::unison::trace::mixed_durations;
-
-pub fn open_golden(name: &str) -> Golden {
-    Golden::open(&format!("deepseek_v41/{name}")).ignoring_idle_slots().summing(&["mega_moe"])
-}
 
 /// A kernel that does not query the DB (structure_only) is zero even when it ran, but is marked as uncovered.
 fn ran(metrics: &LeafMetrics) -> bool {

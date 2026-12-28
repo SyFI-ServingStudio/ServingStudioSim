@@ -1,5 +1,5 @@
-//! Tests against the golden, by the rules in [`test_support`](crate::model::test_support). The Input of slots that did not
-//! run is not compared for the shared experts and the router: the golden has 0 rows there, the DSL logs the rows a run would use.
+//! What the model refuses, how the rank partitions split a step, and that schedule and evaluation agree. The numbers are in
+//! `tests/golden/arch/deployments/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -14,8 +14,7 @@ use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostTree, PerfApiBridge};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
-use crate::model::test_support::{accepted_or_why, exact_totals, missing_profile_rows, speculative_answers, Evaluated};
-use crate::model::golden::Golden;
+use crate::model::test_support::{exact_totals, missing_profile_rows, Evaluated};
 
 /// The two aligned deployments (`presets/alignment/kimi_k31_pro_nvfp4_*`).
 struct Deployment {
@@ -67,7 +66,7 @@ fn corpus_path(deployment: &Deployment) -> String {
         deployment.corpus)
 }
 
-/// Metrics need the corpus, since the rows in profile.db were sampled from it; the structure tests use uniform routing.
+/// Metrics need the corpus, since the rows in profile.db were sampled from it; the tests without profile.db use uniform routing.
 fn demand(deployment: &Deployment, model: &KimiK31ModelCfg, uses_corpus: bool) -> ExpertDemand {
     if !uses_corpus {
         return ExpertDemand::popularity(&RoutingDistribution::uniform(model.num_experts), 42);
@@ -93,19 +92,6 @@ fn build_model(deployment: &Deployment, uses_corpus: bool, bridge: &PerfApiBridg
     let (model, draft) = configs();
     let demand = demand(deployment, &model, uses_corpus);
     build("kimi".into(), &model, &draft, &parallel(deployment), &demand, &ConfigConstants::default(), LayerFolding::AllIdentical, bridge).unwrap()
-}
-
-/// The kernels (kind, config, count), the KV layout and the deployment facts of both deployments.
-#[test]
-fn structure_matches_golden() {
-    let mut golden = Golden::open("kimi_k31/structure");
-    let bridge = PerfApiBridge::structure_only();
-    for deployment in &DEPLOYMENTS {
-        let model = build_model(deployment, false, &bridge);
-        golden.check_kernels(deployment.name, model.forward_program().tree());
-        golden.check_answer(deployment.name, speculative_answers(&model));
-    }
-    golden.finish();
 }
 
 // ───────────────────────── Batches ─────────────────────────
@@ -175,13 +161,15 @@ fn batches(dp_size: u16) -> Vec<(&'static str, SpeculativeArchInput)> {
 
 // ───────────────────────── Input checks ─────────────────────────
 
-/// The same inputs are accepted and rejected as in the golden.
+/// One batch per DP group, rows that add up, the deployment's draft depth, no empty prefill or step, and contexts within the limit.
 #[test]
-fn check_input_matches_golden() {
-    let mut golden = Golden::open("kimi_k31/check_input");
+fn refuses_bad_steps() {
     let bridge = PerfApiBridge::structure_only();
     for deployment in &DEPLOYMENTS {
         let model = build_model(deployment, false, &bridge);
+        for (name, batch) in batches(deployment.dp_size) {
+            assert_eq!(model.check_input(&batch), Ok(()), "{} {name}", deployment.name);
+        }
         let decode = |kv_len| SpeculativeDecodeInput { kv_len, query_len: VERIFY, committed_rows: 1 };
         let single = |group: SpeculativeArchGroupInput| iteration(deployment.dp_size, &[group]);
         let mut wrong_rows = single(group(vec![(0, 10)], vec![]));
@@ -190,7 +178,7 @@ fn check_input_matches_golden() {
         wrong_draft.draft_tokens = 5;
         let mut missing_group = single(group(vec![(0, 10)], vec![]));
         missing_group.groups.pop();
-        let rejected = [
+        let refused = [
             wrong_rows, wrong_draft, missing_group,
             single(group(vec![(7, 0)], vec![])),
             single(group(vec![(131_072, 1)], vec![])),
@@ -198,10 +186,10 @@ fn check_input_matches_golden() {
             single(group(vec![], vec![decode(131_073)])),
             single(group(vec![], vec![])),
         ];
-        let inputs: Vec<_> = batches(deployment.dp_size).into_iter().map(|(_, batch)| batch).chain(rejected).collect();
-        golden.check_answer(deployment.name, accepted_or_why(&inputs, |input| model.check_input(input)));
+        for (index, batch) in refused.iter().enumerate() {
+            assert!(model.check_input(batch).is_err(), "{} refused {index}", deployment.name);
+        }
     }
-    golden.finish();
 }
 
 /// The two rank partitions cover the same tokens: each DP group's own rows, and the rows split evenly over the EP ranks.
@@ -218,11 +206,11 @@ fn rank_partitions_share_the_same_rows() {
     assert_eq!(partition(super::batch::DRAFT), [32 * 7, 13 * 7]);
 }
 
-// ───────────────────────── Metrics ─────────────────────────
+// ───────────────────────── With profile.db ─────────────────────────
 
 /// Neither deployment has a missing row in profile.db (both models are queried; rows are counted, not measured).
 #[test]
-#[ignore = "same environment as metrics_match_golden"]
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
 fn no_profile_rows_are_missing() {
     let (model, draft) = configs();
     for deployment in &DEPLOYMENTS {
@@ -236,10 +224,10 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, input: &Specul
     Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(input, slots, scratch, inputs))
 }
 
+/// The schedule by stream agrees with the cost tree, and some batch runs every kernel.
 #[test]
-#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache: PYTHONPATH=<worktree> cargo test --lib model::kimi_k31 -- --ignored"]
-fn metrics_match_golden() {
-    let mut golden = Golden::open("kimi_k31/metrics").ignoring_zero_row_inputs_of(&["gemm_fp32_output", "silu_and_mul", "single_gemm"]);
+#[ignore = "needs profile.db, Python perf_api and the corpus in the local HF cache"]
+fn the_schedule_agrees_with_the_evaluation() {
     let bridge = PerfApiBridge::new().unwrap();
     for deployment in &DEPLOYMENTS {
         let model = build_model(deployment, true, &bridge);
@@ -247,7 +235,6 @@ fn metrics_match_golden() {
         for (batch_name, batch) in batches(deployment.dp_size) {
             let context = format!("{} {batch_name}", deployment.name);
             let actual = evaluate(&model, model.forward_program().tree(), &batch);
-            golden.check(&context, &actual);
             never_run.retain(|&slot| actual.slots[slot].m.time_ms == 0.0);
             let exact_ms = exact_totals(&actual.tree.root, &actual.slots)[0];
             let scheduled_ms = model.forward_program().schedule_from_slots(&actual.slots).total_ms;
@@ -256,12 +243,11 @@ fn metrics_match_golden() {
         let never_run: Vec<&str> = never_run.into_iter().map(|slot| model.forward_program().tree().slots[slot].name.as_str()).collect();
         assert!(never_run.is_empty(), "{}: no batch runs {never_run:?}", deployment.name);
     }
-    golden.finish();
 }
 
 /// Median time per evaluation (run in release).
 #[test]
-#[ignore = "timing: same environment as metrics_match_golden, with --release"]
+#[ignore = "timing; needs profile.db, Python perf_api and the corpus in the local HF cache, and --release"]
 fn eval_time() {
     fn median_us(mut evaluate: impl FnMut()) -> f64 {
         let mut samples: Vec<f64> = (0..4001).map(|_| {

@@ -751,8 +751,7 @@ impl IterwiseUnifiedModel for UnisonGlm53FlashDpEpModel {
     }
 }
 
-/// Checks against the golden files. Folding and slot names may differ, so comparison is by (L1 kind, config values): each group's slot
-/// count (times its outer Scales) and time/flops/bytes totals, and the iteration's total.
+/// Rules the deployments of `tests/golden/arch/deployments/glm53_flash_*` do not reach.
 #[cfg(test)]
 pub(super) mod tests {
     use std::path::Path;
@@ -760,8 +759,7 @@ pub(super) mod tests {
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::timing::routing::RoutingDistribution;
-    use crate::model::test_support::{hub_file, iterwise_answers, Evaluated};
-    use crate::model::golden::Golden;
+    use crate::model::test_support::{assert_same_work, hub_file, Evaluated};
 
     pub(in super::super) fn model_cfg(name: &str) -> Glm53FlashModelCfg {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("model/config/{name}.json"));
@@ -785,7 +783,7 @@ pub(super) mod tests {
         hub_file("c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json")
     }
 
-    /// Metric tests use the corpus (profile.db's rows were sampled from it), structure tests a uniform distribution.
+    /// Tests with profile.db use the corpus (its rows were sampled from it), the others a uniform distribution.
     pub(in super::super) fn demand(model: &Glm53FlashModelCfg, verify_tokens: u32, uses_corpus: bool) -> ExpertDemand {
         if !uses_corpus {
             return ExpertDemand::popularity(&RoutingDistribution::uniform(288), 42);
@@ -793,30 +791,21 @@ pub(super) mod tests {
         ExpertDemand::corpus(&corpus_path(), verify_tokens, 0..model.num_moe_layers() as usize).unwrap()
     }
 
-    /// (checkpoint, dp).
-    const DEPLOYMENTS: [(&str, u16); 3] = [("glm53_flash", 4), ("glm53_flash", 8), ("glm53_flash_nvfp4", 4)];
-
-    const FOLDINGS: [LayerFolding; 2] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical];
-
     fn build_model(checkpoint: &str, dp_size: u16, folding: LayerFolding, uses_corpus: bool, bridge: &PerfApiBridge) -> UnisonGlm53FlashDpEpModel {
         let model = model_cfg(checkpoint);
         let demand = demand(&model, 1, uses_corpus);
         build("glm".to_string(), &model, &parallel(dp_size), &demand, &ConfigConstants::default(), folding, bridge).unwrap()
     }
 
+    /// The two foldings differ only in the shape of the cost tree.
     #[test]
-    fn kernel_counts_match_golden() {
-        let mut golden = Golden::open("glm53_flash_dp_ep/kernel_counts");
+    fn layer_folding_keeps_the_work() {
         let bridge = PerfApiBridge::structure_only();
-        for (checkpoint, dp_size) in DEPLOYMENTS {
-            for folding in FOLDINGS {
-                let model = build_model(checkpoint, dp_size, folding, false, &bridge);
-                let context = format!("{checkpoint} dp={dp_size}");
-                golden.check_kernels(&context, model.forward_program().tree());
-                golden.check_answer(&context, iterwise_answers(&model));
-            }
+        let [adjacent, all] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical].map(|folding| build_model("glm53_flash", 4, folding, false, &bridge));
+        for (_, batch) in batches(4) {
+            let evaluate = |model: &UnisonGlm53FlashDpEpModel| Evaluated::iterwise(model, model.forward_program().tree().clone(), &batch);
+            assert_same_work(&evaluate(&adjacent), &evaluate(&all));
         }
-        golden.finish();
     }
 
     fn rank(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>) -> ArchGroupInput {
@@ -856,7 +845,6 @@ pub(super) mod tests {
         recurrent_decode: bool,
     }
 
-    /// Checks that the batch really takes the path under test, so the comparison does not pass on another one.
     fn assert_path(context: &str, evaluated: &Evaluated, expected: &ExpectedPath) {
         for (kind, runs) in [("dsa_paged_mqa_logits_decode", expected.decode_indexer), ("dsa_persistent_topk_decode", expected.decode_indexer),
             ("kda_chunk_prefill", expected.chunk_prefill), ("kda_recurrent_decode", expected.recurrent_decode)] {
@@ -864,31 +852,17 @@ pub(super) mod tests {
         }
     }
 
-    /// Evaluates one batch and holds it to the golden file.
-    fn check_batch(golden: &mut Golden, context: &str, model: &UnisonGlm53FlashDpEpModel, batch: &UnifiedArchInput) -> Evaluated {
-        let actual = Evaluated::iterwise(model, model.forward_program().tree().clone(), batch);
-        golden.check(context, &actual);
-        // The cost tree is a reduction of the per-stream schedule: on the same slots both agree (f32 and f64 sums within 1e-5).
-        let scheduled_ms = model.forward_program().schedule_from_slots(&actual.slots).total_ms;
-        let tree_ms = f64::from(actual.total.m.time_ms);
-        assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{context} schedule {scheduled_ms} vs cost tree {tree_ms}");
-        actual
-    }
-
+    /// The cost tree is a reduction of the per-stream schedule: on the same slots both agree (f32 and f64 sums within 1e-5).
     #[test]
-    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn metrics_match_golden() {
-        let mut golden = Golden::open("glm53_flash_dp_ep/metrics").ignoring_idle_slots();
-        let bridge = PerfApiBridge::new().unwrap();
-        for (checkpoint, dp_size) in DEPLOYMENTS {
-            for folding in FOLDINGS {
-                let model = build_model(checkpoint, dp_size, folding, true, &bridge);
-                for (batch_name, batch) in batches(dp_size) {
-                    check_batch(&mut golden, &format!("{checkpoint} dp={dp_size} {batch_name}"), &model, &batch);
-                }
-            }
+    #[ignore = "needs profile.db and the Python perf_api"]
+    fn the_schedule_agrees_with_the_evaluation() {
+        let model = build_model("glm53_flash", 4, LayerFolding::AllIdentical, true, &PerfApiBridge::new().unwrap());
+        for (name, batch) in batches(4) {
+            let evaluated = Evaluated::iterwise(&model, model.forward_program().tree().clone(), &batch);
+            let scheduled_ms = model.forward_program().schedule_from_slots(&evaluated.slots).total_ms;
+            let tree_ms = f64::from(evaluated.total.m.time_ms);
+            assert!((scheduled_ms - tree_ms).abs() <= 1e-5 * tree_ms, "{name} schedule {scheduled_ms} vs cost tree {tree_ms}");
         }
-        golden.finish();
     }
 
     /// One-token appends to a prefix, which run as decodes, and decodes whose contexts are all within index_topk (2048). A rank skips the
@@ -907,17 +881,10 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib unison -- --ignored"]
-    fn short_decode_metrics_match_golden() {
-        let mut golden = Golden::open("glm53_flash_dp_ep/short_decode_metrics").ignoring_idle_slots();
-        let bridge = PerfApiBridge::new().unwrap();
-        for (checkpoint, dp_size) in DEPLOYMENTS {
-            let model = build_model(checkpoint, dp_size, LayerFolding::AllIdentical, true, &bridge);
-            for (batch_name, batch, expected_path) in short_batches(dp_size) {
-                let context = format!("{checkpoint} dp={dp_size} {batch_name}");
-                assert_path(&context, &check_batch(&mut golden, &context, &model, &batch), &expected_path);
-            }
+    fn short_batches_take_the_path_of_their_longest_request() {
+        let model = build_model("glm53_flash", 4, LayerFolding::AllIdentical, false, &PerfApiBridge::structure_only());
+        for (name, batch, expected_path) in short_batches(4) {
+            assert_path(name, &Evaluated::iterwise(&model, model.forward_program().tree().clone(), &batch), &expected_path);
         }
-        golden.finish();
     }
 }

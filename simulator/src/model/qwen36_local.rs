@@ -390,23 +390,21 @@ mod tests {
     use super::*;
     use crate::arch_selector::routing::resolve_routing_source;
     use crate::arch_selector::config::{ModelSpec, RoutingKind};
-    use crate::contract::ArchGroupInput;
-    use crate::model::test_support::{config_file, contexts, group as unified_group, hub_file, missing_profile_rows, GoldenDeployment};
-    use crate::model::golden::Golden;
+    use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+    use crate::model::test_support::{call_ran, config_file, contexts, group as unified_group, hub_file, missing_profile_rows, print_eval_time, step, tree_from, Evaluated};
 
-    fn compare(name: &str, num_layers: Option<u32>, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> GoldenDeployment {
+    fn build_with(routing: &RoutingDistribution, bridge: &PerfApiBridge) -> UnisonIterwiseModel {
         let path = config_file("qwen3_6_35b_a3b_fp8.json");
-        let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers, sim_num_layers: None, fp8: true };
+        let spec = ModelSpec { model_config: path.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
         let model = Qwen36ModelCfg::from_json(&path, &spec).unwrap();
-        let parallel = Qwen36LocalParallel { gpu_name: "NVIDIA H200".into() };
-        GoldenDeployment::new(name, build("qwen36".into(), &model, &parallel, routing, bridge).unwrap())
+        build("qwen36".into(), &model, &Qwen36LocalParallel { gpu_name: "NVIDIA H200".into() }, routing, bridge).unwrap()
     }
 
     /// The public preset (measured expert popularity from a profile).
-    fn public(bridge: &PerfApiBridge) -> GoldenDeployment {
+    fn public(bridge: &PerfApiBridge) -> UnisonIterwiseModel {
         let path = hub_file("c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen36_35b_a3b_fp8/vllm/ctx8k_out1k/capture/20260818/popularity.json");
         let routing = resolve_routing_source(RoutingKind::Popularity, None, 256, 1, 40, 8, Some(&path)).unwrap();
-        compare("公开部署 popularity", None, &routing, bridge)
+        build_with(&routing, bridge)
     }
 
     /// total_kv_len counts only the decode requests in this deployment.
@@ -414,49 +412,31 @@ mod tests {
         ArchGroupInput { total_kv_len: decodes.iter().sum(), ..unified_group(prefills, decodes) }
     }
 
-    fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
-        vec![
-            ("decode 37", vec![group(&[], &contexts(37, 900))]),
-            ("decode 8（不对齐）", vec![group(&[], &contexts(8, 900))]),
-            ("decode 9（开始对齐）", vec![group(&[], &contexts(9, 900))]),
-            ("单 token", vec![group(&[], &[7])]),
-            ("prefill，一个有前缀", vec![group(&[(0, 1500), (8192, 548)], &[])]),
-            ("prefill，都有前缀", vec![group(&[(4096, 333)], &[])]),
-            ("混合", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))]),
-            ("只追加 1 个 token 的 prefill", vec![group(&[(6000, 1), (900, 1)], &contexts(9, 2000))]),
-            ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(9, 2000))]),
-        ]
-    }
-
-    /// Layer prefixes shorter than one period, whole periods, and with a remainder.
+    /// This deployment has no source ranks, and its total_kv_len counts only the decode requests.
     #[test]
-    fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("qwen36_local/kernels_and_layouts");
-        let bridge = PerfApiBridge::structure_only();
-        for num_layers in [Some(2), Some(4), Some(7), None] {
-            compare(&format!("{num_layers:?} 层"), num_layers, &RoutingDistribution::uniform(256), &bridge).assert_same_structure(&mut golden);
+    fn refuses_bad_steps() {
+        let model = build_with(&RoutingDistribution::uniform(256), &PerfApiBridge::structure_only());
+        let good = step(&model, &[group(&[(0, 5)], &[9])]);
+        assert_eq!(model.check_input(&good), Ok(()));
+        let with_source_ranks = UnifiedArchInput { tokens_per_source_rank: vec![6], ..good };
+        let bad = [group(&[], &[]), group(&[(3, 0)], &[]), group(&[], &[0]), unified_group(&[(0, 5)], &[9]), ArchGroupInput { batch_tokens: 7, ..group(&[(0, 5)], &[9]) }];
+        for step in bad.into_iter().map(|group| step(&model, &[group])).chain([with_source_ranks]) {
+            assert!(model.check_input(&step).is_err(), "{step:?}");
         }
-        golden.finish();
     }
 
+    /// vLLM aligns the expert blocks from 9 rows on; the prefill kernels of both attentions run for prefill rows only.
     #[test]
-    fn rejects_bad_inputs() {
-        let deployment = compare("全部层", None, &RoutingDistribution::uniform(256), &PerfApiBridge::structure_only());
-        let good = deployment.batch(&[group(&[(0, 5)], &[9])]);
-        let with_source_ranks = crate::contract::UnifiedArchInput { tokens_per_source_rank: vec![6], ..good.clone() };
-        let bad = [group(&[], &[]), group(&[(3, 0)], &[]), group(&[], &[0]), unified_group(&[(0, 5)], &[9]), ArchGroupInput { batch_tokens: 7, ..group(&[(0, 5)], &[9]) }]
-            .map(|group| deployment.batch(&[group])).into_iter().chain([with_source_ranks]);
-        let mut golden = Golden::open("qwen36_local/rejected_inputs");
-        deployment.assert_same_acceptance(&mut golden, &[good].into_iter().chain(bad).collect::<Vec<_>>());
-        golden.finish();
-    }
-
-    #[test]
-    #[ignore = "needs profile.db, the Python perf_api and the popularity in the local HF cache"]
-    fn qwen36_metrics_match_golden() {
-        let mut golden = Golden::open("qwen36_local/qwen36_metrics");
-        public(&PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
-        golden.finish();
+    fn alignment_and_prefill_kernels_follow_the_rows() {
+        let model = build_with(&RoutingDistribution::uniform(256), &PerfApiBridge::structure_only());
+        let evaluate = |batch: ArchGroupInput| Evaluated::iterwise(&model, tree_from(model.cost_log_manifest()), &step(&model, &[batch]));
+        assert_eq!([8, 9].map(|rows| call_ran(&evaluate(group(&[], &contexts(rows, 900))), "moe.align_block_size")), [false, true]);
+        for (batch, has_prefill) in [(group(&[], &[900]), false), (group(&[(0, 700)], &[]), true), (group(&[(0, 700)], &[900]), true)] {
+            let evaluated = evaluate(batch);
+            for kind in ["gdn_causal_conv_prefill", "gdn_chunk_delta_rule", "gdn_prefill_post_conv", "flashinfer_attn_prefill"] {
+                assert_eq!(evaluated.kind_ran(kind), has_prefill, "{kind}");
+            }
+        }
     }
 
     #[test]
@@ -468,6 +448,7 @@ mod tests {
     #[test]
     #[ignore = "timing; run with --release"]
     fn qwen36_eval_time() {
-        public(&PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[6]]);
+        let batches = [("decode", vec![group(&[], &contexts(37, 900))]), ("mixed", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))])];
+        print_eval_time(&public(&PerfApiBridge::new().unwrap()), &batches);
     }
 }

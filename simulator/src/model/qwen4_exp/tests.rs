@@ -1,5 +1,5 @@
-//! Golden checks: every kernel's kind, config, launch count, Input and bit-exact result (and the Input recorded for slots that did not
-//! run); iteration totals are compared in f64. The rules are in `test_support`.
+//! What the model refuses, how it splits a step, and the kernel shapes and paths of the public deployment. The numbers are in
+//! `tests/golden/arch/deployments/qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative`.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -14,8 +14,7 @@ use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostNode, CoverageFlags, PerfApiBridge};
 use crate::unison::batch::BatchStep;
-use crate::model::test_support::{accepted, call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, speculative_answers, Evaluated};
-use crate::model::golden::Golden;
+use crate::model::test_support::{call_configs, call_inputs, call_ran, config_file, contexts, hub_file, missing_profile_rows, Evaluated};
 
 const MAX_MODEL_LEN: u32 = 131_072;
 /// The public preset's routing corpus.
@@ -73,16 +72,12 @@ impl Deployment {
         self.parallel.draft_tokens + 1
     }
 
-    /// Two deployments cannot be built on the real profile.db and are compared without it: a bf16 table looked up through host_uva (no
+    /// Two deployments cannot be built on the real profile.db: a bf16 table looked up through host_uva (no
     /// backend), and verify above 8 rows, the fused verify kernel's limit: building its cache for a wider one panics in `sweep_grid`.
     fn can_be_priced(&self) -> bool {
         let table_is_priced = self.model.ple_table_dtype != DType::Bf16 || self.parallel.ple_table_residency == PleTableResidency::Device;
         self.verify_width() <= 8 && table_is_priced
     }
-}
-
-fn evaluate(model: &UnisonQwen4ExpModel, batch: &SpeculativeArchInput) -> Evaluated {
-    Evaluated::new(model.forward_program().tree().clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs))
 }
 
 /// The public deployment, and one variant per option and structural branch.
@@ -189,37 +184,9 @@ fn batches(deployment: &Deployment) -> Vec<(&'static str, SpeculativeArchInput)>
 
 // ───────────────────────── Structure and batch rules ─────────────────────────
 
-/// Kernels (kind, config, count), KV layout and deployment facts of every deployment.
-#[test]
-fn kernels_and_layouts_match_golden() {
-    let mut golden = Golden::open("qwen4_exp/kernels_and_layouts");
-    let bridge = PerfApiBridge::structure_only();
-    for deployment in deployments() {
-        let model = deployment.build(false, &bridge);
-        golden.check_kernels(deployment.name, model.forward_program().tree());
-        golden.check_answer(deployment.name, speculative_answers(&model));
-    }
-    golden.finish();
-}
-
-/// Without profile.db: every kernel's Input, count and whether it ran, for all deployments and batches. Except the target's
-/// `logits_reduce` and the prefill parts of the single-row passes, every slot runs in at least one deployment.
-#[test]
-fn launches_match_golden() {
-    let mut golden = Golden::open("qwen4_exp/launches");
-    let bridge = PerfApiBridge::structure_only();
-    for deployment in deployments() {
-        let model = deployment.build(false, &bridge);
-        for (batch_name, batch) in batches(&deployment) {
-            golden.check(&format!("{} {batch_name}", deployment.name), &evaluate(&model, &batch));
-        }
-    }
-    golden.finish();
-}
-
 /// Bad inputs are rejected with these reasons; every batch used here is accepted.
 #[test]
-fn check_input_matches_golden() {
+fn check_input_gives_the_reason() {
     let bridge = PerfApiBridge::structure_only();
     let model = Deployment::public().build(false, &bridge);
     let decode = |kv_len, query_len| SpeculativeDecodeInput { kv_len, query_len, committed_rows: 1 };
@@ -231,7 +198,7 @@ fn check_input_matches_golden() {
     };
     let mut overflowing_context = step(3, &[(0, 5)], vec![]);
     overflowing_context.groups[0].prefill_chunk_pairs[0].0 = u32::MAX;
-    let (rejected, reasons): (Vec<SpeculativeArchInput>, Vec<&str>) = [
+    let rejected = [
         (changed(&|input| input.draft_tokens = 2), "input draft_tokens 2 must match model draft_tokens 3"),
         (changed(&|input| input.groups.clear()), "expected exactly one attention group, got 0"),
         (changed(&|input| input.groups.push(input.groups[0].clone())), "expected exactly one attention group, got 2"),
@@ -248,12 +215,9 @@ fn check_input_matches_golden() {
         // A shortened verify that is not at the context limit.
         (step(3, &[], vec![decode(900, 2)]), "decode request 0: a clipped verify row (2 of 4 queries) must end at max_model_len - 1 (131071), not kv_len 900"),
         (step(3, &[], vec![]), "an iteration must carry at least one token"),
-    ].into_iter().unzip();
-    let mut golden = Golden::open("qwen4_exp/check_input");
-    golden.check_answer("rejected inputs", accepted(&rejected, |input| model.check_input(input)));
-    golden.finish();
-    for (input, reason) in rejected.iter().zip(reasons) {
-        assert_eq!(model.check_input(input).unwrap_err(), reason);
+    ];
+    for (input, reason) in rejected {
+        assert_eq!(model.check_input(&input).unwrap_err(), reason);
     }
     assert_eq!(model.check_input(&good), Ok(()));
     for deployment in deployments() {
@@ -399,20 +363,7 @@ fn verify_past_the_fused_kernel_limits_takes_the_unfused_spec_path() {
     assert_eq!(batch.step(BatchStep::Named(super::batch::GDN)).resolve_row_count(super::batch::UNFUSED_VERIFY_REQUESTS), 3);
 }
 
-// ───────────────────────── Metrics ─────────────────────────
-
-/// Compares every batch of one deployment; returns how many.
-fn compare_metrics(deployment: &Deployment, bridge: &PerfApiBridge, golden: &mut Golden) -> usize {
-    let model = deployment.build(deployment.uses_corpus, bridge);
-    let batches = batches(deployment);
-    for (batch_name, batch) in &batches {
-        let context = format!("{} {batch_name}", deployment.name);
-        let evaluated = evaluate(&model, batch);
-        assert!(evaluated.slots.iter().all(|slot| !slot.coverage.contains(CoverageFlags::NO_COVERAGE)), "{context}: a slot has no profile row");
-        golden.check(&context, &evaluated);
-    }
-    batches.len()
-}
+// ───────────────────────── With profile.db ─────────────────────────
 
 fn missing_rows(deployment: &Deployment) -> Vec<String> {
     missing_profile_rows(|bridge| drop(deployment.build(deployment.uses_corpus, bridge)))
@@ -426,23 +377,6 @@ fn qwen4_exp_missing_profile_rows() {
         println!("{} missing rows: {:?}", deployment.name, missing_rows(deployment));
     }
     assert!(missing_rows(&Deployment::public()).is_empty());
-}
-
-#[test]
-#[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
-fn qwen4_exp_metrics_match_golden() {
-    let bridge = PerfApiBridge::new().unwrap();
-    let mut golden = Golden::open("qwen4_exp/qwen4_exp_metrics");
-    let mut compared = 0;
-    for deployment in deployments() {
-        if deployment.can_be_priced() && missing_rows(&deployment).is_empty() {
-            compared += compare_metrics(&deployment, &bridge, &mut golden);
-        } else {
-            println!("{}: missing profile rows or cannot be built; only Inputs are compared", deployment.name);
-        }
-    }
-    golden.finish();
-    println!("{compared} iterations in total");
 }
 
 /// Median time of one evaluation (us), `before` and `after`.

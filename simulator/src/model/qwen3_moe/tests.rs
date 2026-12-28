@@ -1,4 +1,4 @@
-//! Golden checks: the public presets' deployments, plus a few that only cover edge cases.
+//! Rules the deployments of `tests/golden/arch/deployments/qwen3_*` do not reach, and what the golden files compare of an AFD side.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use crate::contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArch
 use crate::arch_selector::config::RoutingKind;
 use crate::timing::routing::RoutingDistribution;
 use crate::timing::{CostManifestDoc, PerfApiBridge};
-use crate::model::test_support::{golden_bridge, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, missing_profile_rows, section_evaluated, tree_from, Evaluated};
+use crate::model::test_support::{call_ran, contexts, group, hub_file, iteration, median_eval_us, missing_profile_rows, section_evaluated, step, tree_from, Evaluated};
 use crate::model::golden::Golden;
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::config::{MoeModelCfg, Qwen3AttnParallel, Qwen3FfnMoeParallel, Qwen3Fp8FfnMoeParallel, Qwen3MoeFp8Parallel, Qwen3MoeParallel, Qwen3VllmMoeParallel};
@@ -88,41 +88,18 @@ fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
     ]
 }
 
-/// The most rows the vLLM deployment's fused all-reduce takes (4 GPUs, hidden 4096).
-const FUSED_ALL_REDUCE_MAX_ROWS: u32 = 256;
-
-/// Both sides of that limit (the vLLM deployment has a single group).
-fn batches_around_the_fused_limit() -> Vec<(String, Vec<ArchGroupInput>)> {
-    let limit = FUSED_ALL_REDUCE_MAX_ROWS;
-    [limit - 1, limit, limit + 1].map(|tokens| (format!("{tokens} 行（上限 {limit}）"), vec![group(&[(0, tokens - 5)], &contexts(5, 3000))])).to_vec()
-}
-
+/// vLLM's fused all-reduce, residual and norm takes at most 256 rows (4 GPUs, hidden 4096); past them the three run on their own.
 #[test]
-fn iterwise_kernels_and_layouts_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/iterwise_kernels_and_layouts");
-    for (name, model) in deployments(false, &PerfApiBridge::structure_only()) {
-        golden.check_kernels(&name, model.forward.tree());
-        golden.check_answer(&name, iterwise_answers(&model));
-    }
-    golden.finish();
-}
-
-#[test]
-#[ignore = "needs profile.db, the Python perf_api and the popularity in the local HF cache"]
-fn qwen3_moe_metrics_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/qwen3_moe_metrics");
-    for (name, model) in deployments(true, &PerfApiBridge::new().unwrap()) {
-        let mut batches: Vec<(String, Vec<ArchGroupInput>)> = batches().into_iter().map(|(batch_name, groups)| (batch_name.to_string(), groups)).collect();
-        if model.num_attn_dp_groups() == 1 {
-            batches.extend(batches_around_the_fused_limit());
-        }
-        for (batch_name, groups) in batches {
-            let batch = iteration(model.num_attn_dp_groups(), &groups);
-            let context = format!("{name} {batch_name}");
-            golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
+fn the_fused_all_reduce_stops_at_its_row_limit() {
+    let model = model(true);
+    let parallel = Qwen3VllmMoeParallel { attn_tp_size: 4, ep_size: 4, hp_size: 1, nvl_num_gpu: 4, gpu_name: GPU.to_string() };
+    let built = iterwise::build_vllm_fp8("qwen".into(), &model, &parallel, &uniform(&model), &PerfApiBridge::structure_only()).unwrap();
+    for rows in [255, 256, 257] {
+        let evaluated = Evaluated::iterwise(&built, built.forward.tree().clone(), &step(&built, &[group(&[(0, rows - 5)], &contexts(5, 3000))]));
+        for (all_reduce, fused) in [("attn_block.tp_allreduce", "attn_block.tp_allreduce_residual_norm"), ("moe_combine_allreduce", "moe_combine_allreduce_residual_norm")] {
+            assert_eq!((call_ran(&evaluated, all_reduce), call_ran(&evaluated, fused)), (rows > 256, rows <= 256), "{rows} rows");
         }
     }
-    golden.finish();
 }
 
 #[test]
@@ -198,66 +175,6 @@ fn compare_sections(golden: &mut Golden, context: &str, document: &CostManifestD
     }
 }
 
-#[test]
-fn layerwise_kernels_and_transfers_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/layerwise_kernels_and_transfers");
-    let bridge = PerfApiBridge::structure_only();
-    for (fp8, tp) in ATTENTION_DEPLOYMENTS {
-        let model = attention_model(fp8, tp, &bridge);
-        let context = format!("attn fp8={fp8} tp{tp}");
-        golden.check_answer(&context, attention_answers(&model));
-        compare_sections(&mut golden, &context, &model.cost_log_manifest());
-    }
-    for (fp8, tp, ep) in FFN_DEPLOYMENTS {
-        let model = ffn_model(fp8, tp, ep, false, &bridge);
-        let context = format!("ffn fp8={fp8} tp{tp} ep{ep}");
-        golden.check_answer(&context, ffn_answers(&model));
-        compare_sections(&mut golden, &context, &model.cost_log_manifest());
-    }
-    golden.finish();
-}
-
-#[test]
-#[ignore = "needs profile.db and the Python perf_api"]
-fn qwen3_layerwise_metrics_match_golden() {
-    let mut golden = Golden::open("qwen3_moe/qwen3_layerwise_metrics");
-    let bridge = PerfApiBridge::new().unwrap();
-    for (fp8, tp) in ATTENTION_DEPLOYMENTS {
-        let model = attention_model(fp8, tp, &bridge);
-        let document = model.cost_log_manifest();
-        for (name, groups) in batches() {
-            let batch = AttnArchInput { groups: groups[..1].to_vec() };
-            for layer in [0, 93] {
-                golden.check(&format!("attn fp8={fp8} tp{tp} {name} 第 {layer} 层"),
-                    &section_evaluated(&document.sections[0].manifest, |slots, scratch, inputs| model.attn_cost_with_inputs(layer, &batch, slots, scratch, inputs)));
-            }
-        }
-    }
-    for (fp8, tp, ep) in FFN_DEPLOYMENTS {
-        for random_routing in [false, true] {
-            let deployment = format!("ffn fp8={fp8} tp{tp} ep{ep} random={random_routing}");
-            let bridge = golden_bridge(&deployment, |bridge| drop(ffn_model(fp8, tp, ep, random_routing, bridge)));
-            let model = ffn_model(fp8, tp, ep, random_routing, &bridge);
-            let document = model.cost_log_manifest();
-            let last = model.num_layers() as usize - 1;
-            for tokens in [[64, 40], [2748, 1024], [917, 0], [1, 3], [16384, 9000]] {
-                let batch = FfnArchInput { tokens_per_group: (0..usize::from(ep / tp)).map(|group| tokens[group % 2]).collect() };
-                let context = format!("{deployment} {:?}", batch.tokens_per_group);
-                let section = |index: usize| &document.sections[index].manifest;
-                golden.check(&format!("{context} prologue"), &section_evaluated(section(0), |slots, scratch, inputs| model.prologue_cost_with_inputs(&batch, slots, scratch, inputs)));
-                for layer in [0, 1] {
-                    golden.check(&format!("{context} pre_attn 第 {layer} 层"), &section_evaluated(section(1), |slots, scratch, inputs| model.pre_attn_cost_with_inputs(layer, &batch, slots, scratch, inputs)));
-                }
-                for (index, layer) in [(2, 0), (2, last - 1), (3, last)] {
-                    golden.check(&format!("{context} post_attn 第 {layer} 层"), &section_evaluated(section(index), |slots, scratch, inputs| model.post_attn_cost_with_inputs(layer, &batch, slots, scratch, inputs)));
-                }
-                golden.check(&format!("{context} epilogue"), &section_evaluated(section(4), |slots, scratch, inputs| model.epilogue_cost_with_inputs(&batch, slots, scratch, inputs)));
-            }
-        }
-    }
-    golden.finish();
-}
-
 /// Everything the attention side of an AFD deployment answers.
 pub(crate) fn compare_attention_side(golden: &mut Golden, context: &str, model: &dyn AttnLayerwiseModel) {
     golden.check_answer(context, attention_answers(model));
@@ -310,6 +227,20 @@ fn qwen3_layerwise_eval_time() {
     let attention_model = attention_model(true, 4, &bridge);
     let attention_us = median(&mut || { std::hint::black_box(attention_model.attn_cost(0, &attention_batch, &mut slots, &mut scratch)); });
     println!("AFD fp8 tp4 ep8: post_attn {ffn_us:.2} us; attn {attention_us:.2} us");
+}
+
+/// The norm and QKV before the attention of a later layer are part of the layer before it, so `pre_attn` launches at layer 0 only.
+#[test]
+fn only_layer_0_has_a_pre_attention_section() {
+    let model = ffn_model(true, 4, 8, false, &PerfApiBridge::structure_only());
+    let batch = FfnArchInput { tokens_per_group: vec![64, 40] };
+    let slots_at = |layer| {
+        let mut slots = Vec::new();
+        model.pre_attn_cost(layer, &batch, &mut slots, &mut Vec::new());
+        slots.len()
+    };
+    assert!(slots_at(0) > 0);
+    assert_eq!(slots_at(1), 0);
 }
 
 /// Bytes an AFD pair moves per token at attention TP4: the attention output one way, the next layer's QKV back, and the KV cache.

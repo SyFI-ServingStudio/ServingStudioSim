@@ -11,6 +11,6 @@
 # consumed by the simulator; a human never reads a row of it.
 presets/alignment/*/*popularity.json -diff linguist-generated=true
 
-# Recorded numbers of the hand-written archs (tests/golden/arch/README.md).
+# Recorded numbers of the arch deployments (tests/golden/arch/README.md).
 tests/golden/arch/**/*.json.zst binary linguist-generated=true
 tests/golden/arch/deployments.json -diff linguist-generated=true

@@ -3,7 +3,7 @@
 //! A test opens one file (`tests/golden/arch/<name>.json.zst`), gives it what a program computed, and finishes it:
 //!
 //! ```ignore
-//! let mut golden = Golden::open("glm52/tensor_parallel_metrics");
+//! let mut golden = Golden::open("deployments/glm52_vllm_dsa_moe");
 //! golden.check(&context, &evaluated);
 //! golden.finish();
 //! ```
@@ -31,8 +31,6 @@ const SHOWN_LINES: usize = 24;
 const TOTAL_TOLERANCE: f64 = 1e-13;
 /// Rounding of an iteration's f32 total against the f64 sum of its slots, in units of f32::EPSILON.
 const TOTAL_ROUNDING: f64 = 16.0;
-/// A sum of a few f32 times in another order.
-const F32_SUM_TOLERANCE: f64 = 1e-6;
 /// A kind stored as a sum was averaged in f32 over its layers when the file was recorded.
 const MERGED_TOLERANCE: f64 = 8.0 * f32::EPSILON as f64;
 
@@ -431,12 +429,6 @@ impl Golden {
         self.recorder.as_ref().map(|recorder| &recorder.document).or(self.stored.as_ref()).unwrap()
     }
 
-    /// Leaves out the contexts of a deployment the simulator no longer builds. A recording drops them.
-    pub fn retired(&mut self, deployment: &str) {
-        let stored = self.stored.iter().flat_map(Document::contexts);
-        self.seen.extend(stored.filter(|context| context.contains(&format!(" of {deployment}"))));
-    }
-
     fn report(&mut self, context: &str, lines: Vec<String>) {
         if !lines.is_empty() {
             self.failures.push((context.to_string(), lines));
@@ -455,7 +447,8 @@ impl Golden {
         }
     }
 
-    fn hold_evaluation(&mut self, context: &str, evaluated: &Evaluated) {
+    /// What the program ran.
+    pub fn check(&mut self, context: &str, evaluated: &Evaluated) {
         let value = evaluation(evaluated, self.rules);
         let rules = self.rules;
         self.check_f32_total(context, &value, evaluated);
@@ -470,11 +463,6 @@ impl Golden {
         let lines = (0..3).filter(|&index| steps(index) > TOTAL_ROUNDING)
             .map(|index| format!("the returned total [time_ms, flops, bytes][{index}] is {}, its slots add up to {}", returned[index], value.total[index])).collect();
         self.report(context, lines);
-    }
-
-    /// What the program ran.
-    pub fn check(&mut self, context: &str, evaluated: &Evaluated) {
-        self.hold_evaluation(context, evaluated);
     }
 
     /// Every kernel the program builds, whether or not a batch runs it.
@@ -497,26 +485,8 @@ impl Golden {
 
     /// Any other answer of the contract.
     pub fn check_answer(&mut self, context: &str, answer: impl Serialize) {
-        self.hold_answer(context, answer);
-    }
-
-    fn hold_answer(&mut self, context: &str, answer: impl Serialize) {
         self.hold(ANSWER, context, exact_floats(serde_json::to_value(answer).unwrap()), |document| document.answers.get(context).cloned(),
             |recorder, value| { recorder.document.answers.insert(context.to_string(), value.clone()); }, answer_differences);
-    }
-
-    /// Times a model adds up in f32, in its own order.
-    pub fn check_times(&mut self, context: &str, times_ms: &[f64]) {
-        self.hold_times(context, times_ms);
-    }
-
-    fn hold_times(&mut self, context: &str, times_ms: &[f64]) {
-        let close = |expected: &Value, actual: &Value| relative(expected.as_f64().unwrap(), actual.as_f64().unwrap()) <= F32_SUM_TOLERANCE;
-        self.hold(ANSWER, context, Value::from(times_ms), |document| document.answers.get(context).cloned(),
-            |recorder, value| { recorder.document.answers.insert(context.to_string(), value.clone()); }, |expected, actual| {
-                let same = matches!((expected, actual), (Value::Array(expected), Value::Array(actual)) if expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| close(expected, actual)));
-                if same { Vec::new() } else { answer_differences(expected, actual) }
-            });
     }
 
     /// Panics with every difference found; a recording without any is written. Every test ends with it.

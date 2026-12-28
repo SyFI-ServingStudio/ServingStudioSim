@@ -1,15 +1,11 @@
-//! Test tools for checking a model against its golden file ([`golden`](super::golden)).
-//!
-//! An iteration's slots are summarized as a table of how many times each (kernel, Input, bit-exact result) is computed, which must equal
-//! the golden's table. Totals are compared too: f64 sums within 1e-13, f32 sums within rounding, since the order of addition and the
-//! folding differ. Slot names and order may differ.
+//! Test tools: evaluate a model on a batch, and read what its cost tree launched.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
 use crate::contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::model::golden::Golden;
 use crate::model::iterwise::UnisonIterwiseModel;
 use crate::timing::{CostManifest, CostNode, CostTree, CoverageFlags, FlatCostNode, LeafMetrics, PerfApiBridge, SlotInput};
 
@@ -35,9 +31,9 @@ impl Evaluated {
         Evaluated::new(tree, |slots, scratch, inputs| model.eval_iter_with_inputs(batch, slots, scratch, inputs))
     }
 
-    /// Whether any slot of this L1 kind took time.
+    /// Whether any slot of this L1 kind ran.
     pub fn kind_ran(&self, kind: &str) -> bool {
-        self.tree.slots.iter().zip(&self.slots).any(|(slot, metrics)| slot.kind == kind && metrics.m.time_ms > 0.0)
+        self.tree.slots.iter().zip(&self.slots).any(|(slot, metrics)| slot.kind == kind && ran(metrics))
     }
 }
 
@@ -106,77 +102,32 @@ pub fn speculative_answers(model: &dyn SpeculativeUnifiedModel) -> Value {
     })
 }
 
-/// For models built below `unison::deployment`, which attaches the weights: those are compared in `unison::deployment_tests`.
-pub fn without_weights(mut answers: Value) -> Value {
-    answers.as_object_mut().unwrap().remove("weight_layout");
-    answers
+/// The groups as one iteration, repeated to fill the model's. A deployment with one group names no source ranks (some models require
+/// the field to be empty).
+pub fn step(model: &dyn IterwiseUnifiedModel, groups: &[ArchGroupInput]) -> UnifiedArchInput {
+    let mut batch = iteration(model.num_attn_dp_groups(), groups);
+    if batch.groups.len() == 1 {
+        batch.tokens_per_source_rank.clear();
+    }
+    batch
 }
 
-/// Each input with whether `check_input` accepts it. The reasons are written for a reader and differ.
-pub fn accepted<Input: std::fmt::Debug>(inputs: &[Input], check_input: impl Fn(&Input) -> Result<(), String>) -> Value {
-    inputs.iter().map(|input| (format!("{input:?}"), Value::Bool(check_input(input).is_ok()))).collect::<serde_json::Map<_, _>>().into()
+/// A deployment with one group runs a prefill beside a decode, and refuses an empty iteration, a prefill that appends nothing, a decode
+/// without context, contexts past the limit, token counts that disagree with the requests, and a second group.
+pub fn assert_refuses_bad_steps(model: &dyn IterwiseUnifiedModel, max_model_len: u32) {
+    let good = group(&[(0, 5)], &[9]);
+    assert_eq!(model.check_input(&step(model, &[good.clone()])), Ok(()));
+    let bad = [group(&[], &[]), group(&[(3, 0)], &[]), group(&[], &[0]), group(&[], &[max_model_len + 1]), group(&[(max_model_len, 1)], &[]),
+        ArchGroupInput { batch_tokens: 7, ..good.clone() }, ArchGroupInput { prefill_tokens: 6, ..good.clone() }, ArchGroupInput { decode_tokens: 2, ..good.clone() }];
+    for step in bad.into_iter().map(|group| step(model, &[group])).chain([iteration(2, &[good])]) {
+        assert!(model.check_input(&step).is_err(), "{step:?}");
+    }
 }
 
-/// [`accepted`] with the reason of each rejection, for a program that gives the same reasons.
-pub fn accepted_or_why<Input: std::fmt::Debug>(inputs: &[Input], check_input: impl Fn(&Input) -> Result<(), String>) -> Value {
-    inputs.iter().map(|input| (format!("{input:?}"), check_input(input).err().map_or(Value::Bool(true), Value::String))).collect::<serde_json::Map<_, _>>().into()
-}
-
-/// An iter-wise deployment held to its golden file.
-pub struct GoldenDeployment {
-    pub name: String,
-    pub model: UnisonIterwiseModel,
-}
-
-impl GoldenDeployment {
-    pub fn new(name: &str, model: UnisonIterwiseModel) -> Self {
-        GoldenDeployment { name: name.to_string(), model }
-    }
-
-    /// Same kernels (kind, config, count), KV layout and deployment facts.
-    pub fn assert_same_structure(&self, golden: &mut Golden) {
-        golden.check_kernels(&self.name, self.model.forward.tree());
-        golden.check_answer(&self.name, iterwise_answers(&self.model));
-    }
-
-    /// Bit-exact kernels for every batch; the Inputs recorded for slots that did not run match too.
-    pub fn assert_same_metrics(&self, golden: &mut Golden, batches: &[(&str, Vec<ArchGroupInput>)]) {
-        for (batch_name, groups) in batches {
-            let evaluated = Evaluated::iterwise(&self.model, self.model.forward.tree().clone(), &self.batch(groups));
-            golden.check(&format!("{} {batch_name}", self.name), &evaluated);
-        }
-    }
-
-    /// Bad inputs of a deployment with one group.
-    pub fn assert_same_rejections(&self, golden: &mut Golden, max_model_len: u32) {
-        let good = group(&[(0, 5)], &[9]);
-        let wrong_total = ArchGroupInput { batch_tokens: 7, ..good.clone() };
-        let wrong_prefill = ArchGroupInput { prefill_tokens: 6, ..good.clone() };
-        let wrong_decode = ArchGroupInput { decode_tokens: 2, ..good.clone() };
-        let context_overflow = ArchGroupInput { prefill_chunk_pairs: vec![(u32::MAX, 5)], prefill_tokens: 5, batch_tokens: 5, ..group(&[(0, 5)], &[]) };
-        let groups = [good.clone(), group(&[], &[]), group(&[(3, 0)], &[]), group(&[], &[0]), group(&[], &[max_model_len + 1]), group(&[(max_model_len, 1)], &[]), context_overflow,
-            wrong_total, wrong_prefill, wrong_decode];
-        let inputs: Vec<_> = groups.into_iter().map(|group| self.batch(&[group])).chain([iteration(2, &[good])]).collect();
-        self.assert_same_acceptance(golden, &inputs);
-    }
-
-    pub fn assert_same_acceptance(&self, golden: &mut Golden, inputs: &[UnifiedArchInput]) {
-        golden.check_answer(&format!("{} check_input", self.name), accepted(inputs, |input| self.model.check_input(input)));
-    }
-
-    pub fn print_eval_time(&self, batches: &[&(&str, Vec<ArchGroupInput>)]) {
-        for (batch_name, groups) in batches {
-            println!("{} {batch_name}: {} slots, {:.2} us", self.name, self.model.forward.n_slots(), median_eval_us(&self.model, &self.batch(groups)));
-        }
-    }
-
-    /// A deployment with one group has no source ranks (some models require the field to be empty).
-    pub fn batch(&self, groups: &[ArchGroupInput]) -> UnifiedArchInput {
-        let mut batch = iteration(self.model.num_attn_dp_groups(), groups);
-        if batch.groups.len() == 1 {
-            batch.tokens_per_source_rank.clear();
-        }
-        batch
+/// Prints the median time of one evaluation of each batch.
+pub fn print_eval_time(model: &UnisonIterwiseModel, batches: &[(&str, Vec<ArchGroupInput>)]) {
+    for (batch_name, groups) in batches {
+        println!("{batch_name}: {} slots, {:.2} us", model.forward.n_slots(), median_eval_us(model, &step(model, groups)));
     }
 }
 
@@ -201,26 +152,6 @@ pub fn missing_profile_rows(build: impl FnOnce(&PerfApiBridge)) -> Vec<String> {
     missing.sort();
     missing.dedup();
     missing
-}
-
-/// Bridge for a golden test: queries profile.db if it has every row. Otherwise the test checks only which kernels run, their Inputs and counts,
-/// and prints the missing rows.
-pub fn golden_bridge(deployment: &str, build: impl FnOnce(&PerfApiBridge)) -> PerfApiBridge {
-    let missing = missing_profile_rows(build);
-    if missing.is_empty() {
-        return PerfApiBridge::new().unwrap();
-    }
-    println!("profile.db lacks rows, only the structure and the Inputs are compared: {deployment} {missing:?}");
-    PerfApiBridge::structure_only()
-}
-
-/// `build` on `bridge`; `None` means that it could not be built because profile.db lacks rows. Then without it: the kernels and their
-/// Inputs are still compared, and the golden file says `coverage=no_coverage`.
-pub fn priced_or_structure<Sides>(deployment: &str, bridge: &PerfApiBridge, build: impl Fn(&PerfApiBridge) -> Option<Sides>) -> Sides {
-    build(bridge).unwrap_or_else(|| {
-        println!("{deployment}: profile.db lacks rows, only the structure and the Inputs are compared");
-        build(&PerfApiBridge::structure_only()).unwrap()
-    })
 }
 
 /// Median time of one evaluation (us); run with --release.
@@ -321,6 +252,21 @@ fn is_slot_of(slot_name: &str, call: &str) -> bool {
     slot_name.strip_suffix(call).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
 }
 
+/// Holds two evaluations to the same work: every kernel at the same Inputs, as often, and the same totals. Their cost trees may differ.
+pub fn assert_same_work(left: &Evaluated, right: &Evaluated) {
+    let launches = |evaluated: &Evaluated| {
+        let mut launches = BTreeMap::new();
+        for ((slot, times), input) in evaluated.tree.slots.iter().zip(slot_multipliers(&evaluated.tree)).zip(&evaluated.inputs) {
+            *launches.entry(format!("{} {} {input}", slot.kind, config_values(&slot.kernel_config))).or_insert(0) += times;
+        }
+        launches
+    };
+    assert_eq!(launches(left), launches(right));
+    for (left, right) in exact_totals(&left.tree.root, &left.slots).into_iter().zip(exact_totals(&right.tree.root, &right.slots)) {
+        assert!((left - right).abs() <= 1e-9 * left.abs(), "{left} {right}");
+    }
+}
+
 /// These fields of the kernel configs of one call, Dims as plain numbers: one row per different config, in slot order.
 pub fn call_configs(tree: &CostTree, call: &str, fields: &[&str]) -> Value {
     let mut rows: Vec<Value> = Vec::new();
@@ -343,13 +289,17 @@ pub fn call_inputs(evaluated: &Evaluated, call: &str, field: &str) -> Vec<Value>
     values
 }
 
-/// Whether any slot of the call ran. Without a profile.db a slot that ran takes no time but is marked as not covered.
+/// Without a profile.db a slot that ran takes no time but is marked as not covered.
+fn ran(metrics: &LeafMetrics) -> bool {
+    metrics.m.time_ms > 0.0 || metrics.coverage.contains(CoverageFlags::NO_COVERAGE)
+}
+
+/// Whether any slot of the call ran.
 pub fn call_ran(evaluated: &Evaluated, call: &str) -> bool {
     ran_slots(evaluated, call).next().is_some()
 }
 
 fn ran_slots<'a>(evaluated: &'a Evaluated, call: &'a str) -> impl Iterator<Item = usize> + 'a {
     assert!(evaluated.tree.slots.iter().any(|slot| is_slot_of(&slot.name, call)), "no slot of call {call}");
-    let ran = |metrics: &LeafMetrics| metrics.m.time_ms > 0.0 || metrics.coverage.contains(CoverageFlags::NO_COVERAGE);
     (0..evaluated.slots.len()).filter(move |&index| is_slot_of(&evaluated.tree.slots[index].name, call) && ran(&evaluated.slots[index]))
 }

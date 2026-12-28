@@ -40,9 +40,8 @@ fn build(model_name: String, model: &ModelCfg, attention_tp: u16, ffn_tp: u16, g
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{ArchGroupInput, IterwiseUnifiedModel};
-    use crate::model::test_support::{contexts, group, iteration, iterwise_answers, median_eval_us, missing_profile_rows, Evaluated};
-    use crate::model::golden::Golden;
+    use crate::contract::IterwiseUnifiedModel;
+    use crate::model::test_support::{contexts, group, iteration, median_eval_us, missing_profile_rows};
 
     /// The public preset deploys 4 / 8; the others are edge cases of the same shape.
     const TP_SIZES: [(u16, u16); 4] = [(4, 8), (1, 8), (2, 4), (8, 8)];
@@ -54,49 +53,13 @@ mod tests {
 
     fn deployments(bridge: &PerfApiBridge) -> Vec<(String, UnisonIterwiseModel)> {
         let local = build_local("llama".to_string(), &model(), &DenseParallel { gpu_name: GPU.to_string() }, bridge).unwrap();
-        let mut deployments = vec![("单卡".to_string(), local)];
+        let mut deployments = vec![("one GPU".to_string(), local)];
         for (attn_tp_size, ffn_tp_size) in TP_SIZES {
             let parallel = DpAttnTpFfnParallel { attn_tp_size, ffn_tp_size, gpu_name: GPU.to_string() };
             let model = build_dp_attention_tp_ffn("llama".to_string(), &model(), &parallel, bridge).unwrap();
             deployments.push((format!("attn_tp={attn_tp_size} ffn_tp={ffn_tp_size}"), model));
         }
         deployments
-    }
-
-    fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
-        vec![
-            ("decode", vec![group(&[], &contexts(64, 512)), group(&[], &contexts(40, 900))]),
-            ("prefill", vec![group(&[(0, 2048), (0, 700)], &[]), group(&[(8192, 1024)], &[])]),
-            ("混合", vec![group(&[(4096, 512), (0, 300)], &contexts(24, 1000)), group(&[], &contexts(31, 700))]),
-            ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(17, 2000))]),
-            ("一个 rank 空", vec![group(&[(0, 900)], &contexts(8, 4000)), group(&[], &[])]),
-            ("单 token", vec![group(&[], &[100])]),
-        ]
-    }
-
-    #[test]
-    fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("llama3_dense/kernels_and_layouts");
-        for (deployment, model) in deployments(&PerfApiBridge::structure_only()) {
-            golden.check_kernels(&deployment, model.forward.tree());
-            golden.check_answer(&deployment, iterwise_answers(&model));
-        }
-        golden.finish();
-    }
-
-    #[test]
-    #[ignore = "needs profile.db and the Python perf_api"]
-    fn llama3_dense_metrics_match_golden() {
-        let mut golden = Golden::open("llama3_dense/llama3_dense_metrics");
-        let bridge = PerfApiBridge::new().unwrap();
-        for (deployment, model) in deployments(&bridge) {
-            for (name, groups) in batches() {
-                let batch = iteration(model.num_attn_dp_groups(), &groups);
-                let context = format!("{deployment} {name}");
-                golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
-            }
-        }
-        golden.finish();
     }
 
     #[test]
@@ -108,8 +71,9 @@ mod tests {
     #[test]
     #[ignore = "timing; run with --release"]
     fn llama3_dense_eval_time() {
+        let mixed = [group(&[(4096, 512), (0, 300)], &contexts(24, 1000)), group(&[], &contexts(31, 700))];
         for (deployment, model) in deployments(&PerfApiBridge::new().unwrap()) {
-            let batch = iteration(model.num_attn_dp_groups(), &batches()[2].1);
+            let batch = iteration(model.num_attn_dp_groups(), &mixed);
             println!("{deployment}: {:.2} us", median_eval_us(&model, &batch));
         }
     }

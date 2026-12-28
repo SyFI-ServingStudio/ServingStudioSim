@@ -112,9 +112,8 @@ a case must be one that does not launch there.
 ## 8. Goldens
 
 A golden is a file of recorded kernels, Inputs and results that later changes are
-compared with. Read `tests/golden/arch/README.md`. There are two kinds.
-
-**Deployments that a preset uses:**
+compared with. Read `tests/golden/arch/README.md`. Record every deployment that a
+preset uses:
 
 1. Add the tag to `arch_types!` in `simulator/src/unison/deployment_tests.rs`.
 2. Record:
@@ -125,29 +124,12 @@ just update-arch-golden deployment_tests
 uv run python tests/golden/arch/coverage.py
 ```
 
-A field value that no preset uses goes in `tests/golden/arch/options.json`, with the
-tag in `options!`.
+For an arch that no preset uses, add its deployment to `without_a_preset` in the same
+file.
 
-**Cases of your own**, in the model's tests: partitions, or batches at the edge of a
-path. Use `Golden` from `simulator/src/model/golden.rs`:
-
-```rust
-let mut golden = Golden::open("<model>/<test name>");
-golden.check_kernels("tp=2", model.forward.tree());
-golden.check_answer("tp=2", iterwise_answers(&model));
-golden.check("tp=2 decode", &Evaluated::iterwise(&model, tree, &batch));
-golden.finish();
-```
-
-| Method | Compares |
-|---|---|
-| `check_kernels` | The kernels the model builds |
-| `check_answer` | Anything else it answers: KV layout, weights, GPU count |
-| `check` | One priced batch: kernels, Inputs, results |
-
-End with `finish()`; the test fails without it. The first two work on
-`PerfApiBridge::structure_only()`. `check` needs `PerfApiBridge::new()`, so mark that
-test `#[ignore]`; the golden runner runs ignored tests too.
+What the deployments do not reach goes in the model's tests as a direct assertion that
+needs no golden: refused inputs, batches at the edge of a path, and that layer folding
+keeps the work (`assert_same_work` in `simulator/src/model/test_support.rs`).
 
 Record only what you have checked against the decision table: a golden keeps a wrong
 number as faithfully as a right one. Read the summary that the recording prints, then

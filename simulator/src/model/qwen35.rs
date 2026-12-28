@@ -385,50 +385,26 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
-    use crate::contract::ArchGroupInput;
     use crate::model::test_support::{
-        call_configs, call_inputs, call_ran, config_file, contexts, group, iteration, missing_profile_rows, GoldenDeployment, Evaluated,
+        assert_refuses_bad_steps, call_configs, call_inputs, call_ran, config_file, contexts, group, iteration, missing_profile_rows, print_eval_time, Evaluated,
     };
-    use crate::model::golden::Golden;
 
     const MAX_MODEL_LEN: u32 = 131_072;
 
-    fn build_config(config: &str) -> Result<UnisonIterwiseModel, BuildError> {
+    /// The public preset's deployment of a checkpoint.
+    fn build_config(config: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
         let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes: capture_sizes() };
-        build("qwen35".into(), &Qwen35ModelCfg::from_json(&config_file(config)).unwrap(), &parallel, &PerfApiBridge::structure_only())
-    }
-
-    /// The public preset's deployment; the full-graph capture sizes are an argument.
-    fn compare(cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> GoldenDeployment {
-        let name = format!("公开部署，捕获 {} 种", cudagraph_capture_sizes.len());
-        let model = Qwen35ModelCfg::from_json(&config_file("qwen3_8_27b_nvfp4.json")).unwrap();
-        let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes };
-        GoldenDeployment::new(&name, build("qwen35".into(), &model, &parallel, bridge).unwrap())
+        build("qwen35".into(), &Qwen35ModelCfg::from_json(&config_file(config)).unwrap(), &parallel, bridge)
     }
 
     fn capture_sizes() -> Vec<u32> {
         [1, 2, 4].into_iter().chain((8..=256).step_by(8)).chain((272..=2048).step_by(16)).collect()
     }
 
-    fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
-        vec![
-            ("decode 补齐 37→40", vec![group(&[], &contexts(37, 900))]),
-            ("decode 正好 40", vec![group(&[], &contexts(40, 900))]),
-            ("单 token", vec![group(&[], &[7])]),
-            ("prefill", vec![group(&[(0, 1500), (8192, 548)], &[])]),
-            ("prefill 补齐", vec![group(&[(0, 333)], &[])]),
-            ("混合", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))]),
-            ("只追加 1 个 token 的 prefill", vec![group(&[(6000, 1), (900, 1)], &contexts(9, 2000))]),
-            ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(9, 2000))]),
-            ("正好最大捕获 2048", vec![group(&[(0, 2039)], &contexts(9, 2000))]),
-            ("超过最大捕获 2049", vec![group(&[(0, 2040)], &contexts(9, 2000))]),
-        ]
-    }
-
     /// The kernel shapes the Qwen3.8-27B capture runs (they are the profiled rows).
     #[test]
     fn shapes_match_the_capture() {
-        let model = build_config("qwen3_8_27b_nvfp4.json").unwrap();
+        let model = build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap();
         let shapes = |call: &str, fields: &[&str]| call_configs(model.forward.tree(), call, fields);
         let sorted = |rows: Value| rows.as_array().unwrap().iter().map(Value::to_string).collect::<BTreeSet<_>>();
         // The capture's five norms: each stores only what its readers read. The first layer has no residual to add; a GDN layer also
@@ -460,13 +436,13 @@ mod tests {
     /// Qwen3.6-27B is all bf16; this network runs the NVFP4 checkpoint's kernels.
     #[test]
     fn an_unmodeled_precision_mix_is_refused() {
-        assert!(matches!(build_config("qwen3_6_27b.json"), Err(BuildError::FitFailed { .. })));
+        assert!(matches!(build_config("qwen3_6_27b.json", &PerfApiBridge::structure_only()), Err(BuildError::FitFailed { .. })));
     }
 
     /// The padded rows of a FULL graph exit the recurrence on PAD_SLOT_ID; the core's output buffer is still copied at the padded rows.
     #[test]
     fn a_full_graph_decode_prices_the_packed_core_at_the_real_rows() {
-        let model = build_config("qwen3_8_27b_nvfp4.json").unwrap();
+        let model = build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap();
         let input = iteration(1, &[group(&[], &[400; 5])]);
         let batch = (model.batch_rule)(&input).unwrap();
         assert_eq!([PACKED_DECODES, CORE_ROWS, MIXED_DECODES, PREFILL_REQUESTS].map(|rows| batch.resolve_row_count(rows)), [5, 8, 0, 0]);
@@ -479,7 +455,7 @@ mod tests {
     /// The piecewise graph pads only the rows inside the graph; the decode rows go through the prefill convolution, one token each.
     #[test]
     fn a_mixed_step_convolves_the_decode_rows_with_the_prefills() {
-        let model = build_config("qwen3_8_27b_nvfp4.json").unwrap();
+        let model = build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap();
         let input = iteration(1, &[group(&[(0, 629), (0, 805)], &[400; 4])]);
         let batch = (model.batch_rule)(&input).unwrap();
         assert_eq!([PACKED_DECODES, MIXED_DECODES, PREFILL_REQUESTS, PREFILL_TOKENS].map(|rows| batch.resolve_row_count(rows)), [0, 4, 2, 629 + 805]);
@@ -494,40 +470,20 @@ mod tests {
     }
 
     #[test]
-    fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("qwen35/kernels_and_layouts");
-        let bridge = PerfApiBridge::structure_only();
-        compare(capture_sizes(), &bridge).assert_same_structure(&mut golden);
-        compare(Vec::new(), &bridge).assert_same_structure(&mut golden);
-        golden.finish();
-    }
-
-    #[test]
-    fn rejects_bad_inputs() {
-        let mut golden = Golden::open("qwen35/rejected_inputs");
-        compare(capture_sizes(), &PerfApiBridge::structure_only()).assert_same_rejections(&mut golden, MAX_MODEL_LEN);
-        golden.finish();
-    }
-
-    #[test]
-    #[ignore = "needs profile.db and the Python perf_api"]
-    fn qwen35_metrics_match_golden() {
-        let mut golden = Golden::open("qwen35/qwen35_metrics");
-        let bridge = PerfApiBridge::new().unwrap();
-        compare(capture_sizes(), &bridge).assert_same_metrics(&mut golden, &batches());
-        compare(Vec::new(), &bridge).assert_same_metrics(&mut golden, &batches());
-        golden.finish();
+    fn refuses_bad_steps() {
+        assert_refuses_bad_steps(&build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap(), MAX_MODEL_LEN);
     }
 
     #[test]
     #[ignore = "needs profile.db and the Python perf_api"]
     fn qwen35_missing_profile_rows() {
-        println!("public deployment, missing rows: {:?}", missing_profile_rows(|bridge| drop(compare(capture_sizes(), bridge))));
+        println!("public deployment, missing rows: {:?}", missing_profile_rows(|bridge| drop(build_config("qwen3_8_27b_nvfp4.json", bridge))));
     }
 
     #[test]
     #[ignore = "timing; run with --release"]
     fn qwen35_eval_time() {
-        compare(capture_sizes(), &PerfApiBridge::new().unwrap()).print_eval_time(&[&batches()[0], &batches()[5]]);
+        let batches = [("decode", vec![group(&[], &contexts(37, 900))]), ("mixed", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))])];
+        print_eval_time(&build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::new().unwrap()).unwrap(), &batches);
     }
 }

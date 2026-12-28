@@ -1,9 +1,5 @@
-//! Checks of the speculative deployments against their golden files; see
-//! [`test_support`](crate::model::test_support) for the rules.
-//!
-//! The one intended difference: the DSL does not record kernels the deployment never launches (f_b / g_b once merged, glue placeholders
-//! when the fork's launches are listed one by one, launches a fused kernel replaces, the MoE main stream's second copy), while the golden
-//! has them as zero slots. So slots that did not run are not compared.
+//! What the speculative deployments refuse, that folding keeps their work, and one-rank rules. The numbers are in
+//! `tests/golden/arch/deployments/glm53_flash_*_dflash2`.
 
 use std::collections::BTreeSet;
 
@@ -15,8 +11,8 @@ use crate::model::glm53_flash_dp_ep::config::Glm53FlashDpAttnEpParallel;
 use crate::model::dflash2_draft::{DraftAttention, DraftTopk};
 use crate::timing::bridge::DType;
 use crate::timing::{CostTree, PerfApiBridge};
-use crate::model::test_support::{accepted, config_values, speculative_answers, without_weights, Evaluated};
 use crate::model::golden::Golden;
+use crate::model::test_support::{assert_same_work, config_values, Evaluated};
 use crate::unison::config_constants::ConfigConstants;
 use crate::unison::compile::LayerFolding;
 use crate::model::glm53_flash_config::KdaSpecVerify;
@@ -25,7 +21,8 @@ const GPU: &str = "NVIDIA B200";
 const DP_SIZE: u16 = 8;
 const MAX_MODEL_LEN: u32 = 1048576;
 
-/// A deployment and its name in the golden files.
+/// A deployment and its name.
+#[derive(Clone)]
 struct Case {
     name: String,
     deployment: Dflash2Deployment,
@@ -155,14 +152,14 @@ fn split_chunk(batch: &SpeculativeArchInput, owner: u16, pair_index: u32, scope:
 
 /// One and several roots, a root that runs none of its chunk, a one-token segment, prefix broadcast, mixes with plain prefill / decode /
 /// empty ranks, both scopes together.
-fn context_parallel_batches(width: u32, layer_scope: bool) -> Vec<(String, SpeculativeArchInput)> {
+fn context_parallel_batches(width: u32) -> Vec<(String, SpeculativeArchInput)> {
     let rank = |prefills: Vec<(u32, u32)>, requests: Vec<(u32, u32)>| rank(width, prefills, requests);
     let decodes = |count, first, step| decodes(width, count, first, step);
     let even = |tokens: u32| (0..DP_SIZE).map(|rank| (rank, tokens / u32::from(DP_SIZE))).collect::<Vec<_>>();
     let idle = || rank(vec![], vec![]);
     let one_owner = |prefills, requests| iteration(width, &[rank(prefills, requests), idle(), idle(), idle(), idle(), idle(), idle(), idle()]);
     let mut batches = Vec::new();
-    for scope in [DsaCpScope::Dsa, DsaCpScope::Layer].into_iter().take(if layer_scope { 2 } else { 1 }) {
+    for scope in [DsaCpScope::Dsa, DsaCpScope::Layer] {
         let mut add = |name: &str, mut batch: SpeculativeArchInput, chunks: &[(u16, u32, u32, Vec<(u16, u32)>)]| {
             batch.dsa_cp = chunks.iter().map(|(owner, pair, prefix, split)| split_chunk(&batch, *owner, *pair, scope, *prefix, split)).collect();
             batches.push((format!("{scope:?}_{name}"), batch));
@@ -171,8 +168,8 @@ fn context_parallel_batches(width: u32, layer_scope: bool) -> Vec<(String, Specu
         add("fits_graph", one_owner(vec![(0, 1600)], vec![]), &[(0, 0, 0, even(1600))]);
         add("with_decodes", iteration(width, &[rank(vec![(60000, 4096)], decodes(6, 9000, 971)), rank(vec![], decodes(12, 5000, 331)), rank(vec![], decodes(3, 700, 11)), idle()]),
             &[(0, 0, 0, vec![(0, 100), (1, 500), (2, 1496), (3, 2000)])]);
-        // The root runs none of the chunk and the last segment is not on it. It needs another request, because the golden's side cannot
-        // evaluate a rank with no DSA work.
+        // The root runs none of the chunk and the last segment is not on it. It needs another request, because a
+        // rank needs some work.
         add("owner_free", one_owner(vec![(30001, 3000)], decodes(1, 9000, 0)), &[(0, 0, 30001, vec![(1, 1500), (3, 1499), (6, 1)])]);
         // Two roots, one of which also has a plain chunk and a one-token append.
         add("two_owners", iteration(width, &[rank(vec![(512, 700), (40000, 4000), (6000, 1)], decodes(4, 9000, 97)), rank(vec![], decodes(9, 4000, 97)), rank(vec![(0, 4003)], vec![]), idle()]),
@@ -181,11 +178,9 @@ fn context_parallel_batches(width: u32, layer_scope: bool) -> Vec<(String, Specu
         add("two_chunks", one_owner(vec![(20000, 2000), (50000, 2000)], decodes(2, 3000, 5)), &[(0, 0, 20000, vec![(0, 1000), (1, 1000)]), (0, 1, 50000, vec![(2, 1500), (3, 500)])]);
         add("all_on_owner", one_owner(vec![(20000, 2000)], vec![]), &[(0, 0, 0, vec![(0, 2000)])]);
     }
-    if layer_scope {
-        let mut batch = iteration(width, &[rank(vec![(20000, 2000), (0, 3000)], decodes(2, 3000, 5)), idle()]);
-        batch.dsa_cp = vec![split_chunk(&batch, 0, 0, DsaCpScope::Layer, 20000, &[(0, 1000), (1, 1000)]), split_chunk(&batch, 2, 1, DsaCpScope::Dsa, 0, &[(2, 1000), (3, 2000)])];
-        batches.push(("both_scopes".into(), batch));
-    }
+    let mut batch = iteration(width, &[rank(vec![(20000, 2000), (0, 3000)], decodes(2, 3000, 5)), idle()]);
+    batch.dsa_cp = vec![split_chunk(&batch, 0, 0, DsaCpScope::Layer, 20000, &[(0, 1000), (1, 1000)]), split_chunk(&batch, 2, 1, DsaCpScope::Dsa, 0, &[(2, 1000), (3, 2000)])];
+    batches.push(("both_scopes".into(), batch));
     batches
 }
 
@@ -193,25 +188,16 @@ fn evaluate(model: &dyn SpeculativeUnifiedModel, tree: &CostTree, batch: &Specul
     Evaluated::new(tree.clone(), |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(batch, slots, scratch, inputs))
 }
 
-/// Without profile.db: the golden has every (kind, config) group of the DSL; KV layout and the speculative interface's answers match; both
-/// reject invalid batches.
 #[test]
-fn structure_and_interface_match_golden() {
-    let mut golden = Golden::open("glm53_flash_dp_ep/speculative_structure_and_interface");
+fn refuses_bad_steps() {
     let bridge = PerfApiBridge::structure_only();
-    for case in fork_cases().into_iter().chain(design_cases()).chain(context_parallel_cases()) {
-        for folding in [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical] {
-            let model = build_model(&case, folding, false, &bridge);
-            check_interface(&mut golden, &case.name, &model, case.deployment.draft_tokens + 1);
-        }
+    for case in [fork_cases(), design_cases(), context_parallel_cases()].concat() {
+        check_interface(&case, &build_model(&case, LayerFolding::AllIdentical, false, &bridge));
     }
-    golden.finish();
 }
 
-fn check_interface(golden: &mut Golden, name: &str, model: &UnisonGlm53FlashDflash2Model, width: u32) {
-    golden.check_no_other_kernels(name, model.forward_program().tree());
-    golden.check_answer(name, without_weights(speculative_answers(model)));
-
+fn check_interface(case: &Case, model: &UnisonGlm53FlashDflash2Model) {
+    let (name, width) = (&case.name, case.deployment.draft_tokens + 1);
     let valid = iteration(width, &[rank(width, vec![(0, 100)], decodes(width, 3, 500, 7))]);
     let changed = |change: &dyn Fn(&mut SpeculativeArchInput)| {
         let mut batch = valid.clone();
@@ -248,11 +234,61 @@ fn check_interface(golden: &mut Golden, name: &str, model: &UnisonGlm53FlashDfla
     for (what, batch, accepted) in &cases {
         assert_eq!(model.check_input(batch).is_ok(), *accepted, "{name} {what}");
     }
-    // Only the compiled scope is accepted.
-    let scopes = [DsaCpScope::Dsa, DsaCpScope::Layer].map(|scope| changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, scope, 0, &[(0, 50), (1, 50)])]));
-    let inputs: Vec<_> = cases.into_iter().map(|(_, batch, _)| batch).chain(scopes).collect();
-    let context = format!("{name} check_input");
-    golden.check_answer(&context, accepted(&inputs, |input| model.check_input(input)));
+    // A split chunk needs shapes compiled for it; the layer scope's include the DSA scope's.
+    let accepted_scopes: &[DsaCpScope] = match case.deployment.context_parallel {
+        None => &[],
+        Some(DsaCpScope::Dsa) => &[DsaCpScope::Dsa],
+        Some(DsaCpScope::Layer) => &[DsaCpScope::Dsa, DsaCpScope::Layer],
+    };
+    for scope in [DsaCpScope::Dsa, DsaCpScope::Layer] {
+        let split = changed(&|batch| batch.dsa_cp = vec![split_chunk(batch, 0, 0, scope, 0, &[(0, 50), (1, 50)])]);
+        assert_eq!(model.check_input(&split).is_ok(), accepted_scopes.contains(&scope), "{name} {scope:?}");
+    }
+}
+
+/// The two foldings differ only in the shape of the cost tree.
+#[test]
+fn layer_folding_keeps_the_work() {
+    let bridge = PerfApiBridge::structure_only();
+    for case in [fork_cases().swap_remove(0), design_case(4, MoeExchange::GatherScatter, 7, Some(DsaCpScope::Layer))] {
+        let width = case.deployment.draft_tokens + 1;
+        let mut batches = batches(width);
+        if case.deployment.context_parallel.is_some() {
+            batches.extend(context_parallel_batches(width));
+        }
+        let [adjacent, all] = [LayerFolding::AdjacentIdentical, LayerFolding::AllIdentical].map(|folding| build_model(&case, folding, false, &bridge));
+        for (name, batch) in batches {
+            println!("{} {name}", case.name);
+            let evaluate = |model: &UnisonGlm53FlashDflash2Model| evaluate(model, model.forward_program().tree(), &batch);
+            assert_same_work(&evaluate(&adjacent), &evaluate(&all));
+        }
+    }
+}
+
+/// The batches of `deployments/glm53_flash_*_dflash2` split no chunk over ranks; these do.
+#[test]
+#[ignore = "needs profile.db and the Python perf_api: just test-arch-golden split_chunks"]
+fn split_chunks_match_golden() {
+    let mut golden = Golden::open("deployments/glm53_flash_split_chunks").ignoring_idle_slots();
+    let case = design_case(4, MoeExchange::GatherScatter, 7, Some(DsaCpScope::Layer));
+    let model = build_model(&case, LayerFolding::AllIdentical, true, &PerfApiBridge::new().unwrap());
+    for (name, batch) in context_parallel_batches(case.deployment.draft_tokens + 1) {
+        golden.check(&name, &evaluate(&model, model.forward_program().tree(), &batch));
+    }
+    golden.finish();
+}
+
+/// The scheduler splits chunks by this time of one rank: none without work, longer with more rows or context.
+#[test]
+#[ignore = "needs profile.db and the Python perf_api"]
+fn a_rank_takes_longer_for_more_dsa_work() {
+    let model = build_model(&design_case(4, MoeExchange::GatherScatter, 7, Some(DsaCpScope::Dsa)), LayerFolding::AllIdentical, true, &PerfApiBridge::new().unwrap());
+    let time = |chunks: &[(u32, u32)], segments: &[(u32, u32)], contexts: &[u32]| model.dsa_rank_time_ms(chunks, segments, contexts);
+    assert_eq!(time(&[], &[], &[]), 0.0);
+    let (decode, prefill) = (time(&[], &[], &[7000]), time(&[(0, 3000)], &[], &[]));
+    assert!(decode > 0.0 && prefill > 0.0);
+    assert!(time(&[(0, 3000)], &[(20_000, 1500)], &[]) > prefill);
+    assert!(time(&[(0, 3000)], &[(20_000, 1500)], &[5000, 90_000]) > time(&[(0, 3000)], &[(20_000, 1500)], &[]));
 }
 
 /// One GPU runs every expert in one MegaMoE launch and no collective; the other exchanges and context parallel need a second rank.
@@ -285,53 +321,6 @@ fn one_rank_runs_mega_moe_alone() {
     let refusal = |case: Case| build_one(case).err().expect("refused").to_string();
     assert!(refusal(design_case(1, MoeExchange::GatherScatter, 7, None)).contains("DP 1 needs the mega_moe"));
     assert!(refusal(design_case(1, MoeExchange::MegaMoe, 7, Some(DsaCpScope::Dsa))).contains("dsa_context_parallel"));
-}
-
-fn compare_cases(golden_name: &str, cases: Vec<Case>) {
-    let mut golden = Golden::open(&format!("glm53_flash_dp_ep/{golden_name}")).ignoring_idle_slots();
-    let bridge = PerfApiBridge::new().unwrap();
-    for case in cases {
-        let width = case.deployment.draft_tokens + 1;
-        let mut named_batches = batches(width);
-        if let Some(scope) = case.deployment.context_parallel {
-            named_batches.extend(context_parallel_batches(width, scope == DsaCpScope::Layer));
-        }
-        let rank_loads = [
-            (vec![(0, 3000), (900, 1)], vec![(20000, 1500)], vec![5000, 90000]), (vec![], vec![(0, 1)], vec![]), (vec![], vec![], vec![7000]), (vec![], vec![], vec![]),
-        ];
-        let rank_times = |model: &dyn SpeculativeUnifiedModel| rank_loads.iter()
-            .map(|(pairs, segments, contexts)| model.dsa_rank_time_ms(pairs, segments, contexts)).collect::<Vec<_>>();
-        let splits_chunks = case.deployment.context_parallel.is_some();
-        let rank_time_context = format!("{} dsa_rank_time_ms", case.name);
-        for folding in [LayerFolding::AllIdentical, LayerFolding::AdjacentIdentical] {
-            let model = build_model(&case, folding, true, &bridge);
-            for (batch_name, batch) in &named_batches {
-                golden.check(&format!("{} {batch_name}", case.name), &evaluate(&model, model.forward_program().tree(), batch));
-            }
-            if splits_chunks {
-                golden.check_times(&rank_time_context, &rank_times(&model));
-            }
-        }
-    }
-    golden.finish();
-}
-
-#[test]
-#[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib dflash2_fork_metrics -- --ignored"]
-fn dflash2_fork_metrics_match_golden() {
-    compare_cases("dflash2_fork_metrics", fork_cases());
-}
-
-#[test]
-#[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib dflash2_design_metrics -- --ignored"]
-fn dflash2_design_metrics_match_golden() {
-    compare_cases("dflash2_design_metrics", design_cases());
-}
-
-#[test]
-#[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib dflash2_context_parallel_metrics -- --ignored"]
-fn dflash2_context_parallel_metrics_match_golden() {
-    compare_cases("dflash2_context_parallel_metrics", context_parallel_cases());
 }
 
 /// Time of one evaluation (including turning the scheduler's input into a batch): the median. Prints only,

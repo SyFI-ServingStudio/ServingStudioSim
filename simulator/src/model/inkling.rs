@@ -384,17 +384,12 @@ mod tests {
     use crate::contract::ArchGroupInput;
     use crate::timing::expert_demand::ExpertDemand;
     use crate::timing::routing::RoutingDistribution;
-    use crate::model::test_support::{call_configs, config_file, contexts, group, hub_file, iteration, missing_profile_rows, GoldenDeployment};
-    use crate::model::golden::Golden;
+    use crate::model::test_support::{assert_refuses_bad_steps, call_configs, config_file, contexts, group, hub_file, iteration, missing_profile_rows, print_eval_time};
 
     const MAX_MODEL_LEN: u32 = 131_072;
 
     fn model(config: &str) -> InklingModelCfg {
         InklingModelCfg::from_json(&config_file(config)).unwrap()
-    }
-
-    fn compare(name: &str, model: &InklingModelCfg, parallel: &InklingVllmParallel, demand: &InklingExpertDemand, bridge: &PerfApiBridge) -> GoldenDeployment {
-        GoldenDeployment::new(name, build("inkling".into(), model, parallel, demand, bridge).unwrap())
     }
 
     fn uniform() -> InklingExpertDemand {
@@ -415,28 +410,13 @@ mod tests {
         ("inkling_nvfp4.json", 8, "inkling_nvfp4/vllm/diverse_100/capture/20261009/manifest.json"),
     ];
 
-    /// The public preset (measured routing from the corpus); the full-graph capture sizes are an argument.
-    fn public(index: usize, cudagraph_capture_sizes: Vec<u32>, bridge: &PerfApiBridge) -> GoldenDeployment {
+    /// The public preset: its captured graph sizes and the routing recorded in the corpus.
+    fn public(index: usize, bridge: &PerfApiBridge) -> UnisonIterwiseModel {
         let (config, tp_size, corpus) = PUBLIC_DEPLOYMENTS[index];
         let (model, corpus) = (model(config), hub_file(&format!("a6959f415133a183260ecba335fbdb0fb12c3db8/{corpus}")));
         let demand = |precision| model.moe_layer_range(precision).unwrap().map(|layers| ExpertDemand::corpus(&corpus, 1, layers).unwrap());
         let demand = InklingExpertDemand { nvfp4: demand(InklingExpertPrecision::Nvfp4), bf16: demand(InklingExpertPrecision::Bf16) };
-        compare(&format!("公开 {config} tp{tp_size} corpus 捕获 {} 种", cudagraph_capture_sizes.len()), &model, &parallel(tp_size, true, cudagraph_capture_sizes), &demand, bridge)
-    }
-
-    fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
-        vec![
-            ("decode 补齐 37→40", vec![group(&[], &contexts(37, 900))]),
-            ("decode 256（aux stream 上限）", vec![group(&[], &contexts(256, 300))]),
-            ("decode 257→272（aux stream 上限外）", vec![group(&[], &contexts(257, 300))]),
-            ("单 token", vec![group(&[], &[7])]),
-            ("prefill", vec![group(&[(0, 1500), (8192, 548)], &[])]),
-            ("混合", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))]),
-            ("混合，行数在 aux stream 上限内", vec![group(&[(4096, 100)], &contexts(24, 1000))]),
-            ("只追加 1 个 token 的 prefill", vec![group(&[(6000, 1), (900, 1)], &contexts(9, 2000))]),
-            ("短 append", vec![group(&[(6000, 1), (9000, 3)], &contexts(9, 2000))]),
-            ("超过最大捕获 2049", vec![group(&[(0, 2040)], &contexts(9, 2000))]),
-        ]
+        build("inkling".into(), &model, &parallel(tp_size, true, capture_sizes()), &demand, bridge).unwrap()
     }
 
     fn build_small_tp4(cudagraph_capture_sizes: Vec<u32>) -> UnisonIterwiseModel {
@@ -505,54 +485,15 @@ mod tests {
     }
 
     #[test]
-    fn kernels_and_layouts_match_golden() {
-        let mut golden = Golden::open("inkling/kernels_and_layouts");
-        let bridge = PerfApiBridge::structure_only();
-        for config in ["inkling_small_nvfp4.json", "inkling_nvfp4.json"] {
-            let model = model(config);
-            for tp_size in [2, 4, 8] {
-                for enable_expert_parallel in [true, false] {
-                    for sizes in [capture_sizes(), Vec::new()] {
-                        let name = format!("{config} tp{tp_size} ep={enable_expert_parallel} 捕获 {} 种", sizes.len());
-                        compare(&name, &model, &parallel(tp_size, enable_expert_parallel, sizes), &uniform(), &bridge).assert_same_structure(&mut golden);
-                    }
-                }
-            }
-        }
-        golden.finish();
-    }
-
-    #[test]
-    fn rejects_bad_inputs() {
-        let mut golden = Golden::open("inkling/rejected_inputs");
-        let deployment = compare("tp4", &model("inkling_small_nvfp4.json"), &parallel(4, true, capture_sizes()), &uniform(), &PerfApiBridge::structure_only());
-        deployment.assert_same_rejections(&mut golden, MAX_MODEL_LEN);
-        golden.finish();
-    }
-
-    #[test]
-    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
-    fn inkling_metrics_match_golden() {
-        let mut golden = Golden::open("inkling/inkling_metrics");
-        let bridge = PerfApiBridge::new().unwrap();
-        (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| public(index, capture_sizes(), &bridge).assert_same_metrics(&mut golden, &batches()));
-        golden.finish();
-    }
-
-    /// Without any captured full graph (all eager), another set of conditions holds.
-    #[test]
-    #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
-    fn inkling_eager_metrics_match_golden() {
-        let mut golden = Golden::open("inkling/inkling_eager_metrics");
-        public(0, Vec::new(), &PerfApiBridge::new().unwrap()).assert_same_metrics(&mut golden, &batches());
-        golden.finish();
+    fn refuses_bad_steps() {
+        assert_refuses_bad_steps(&build_small_tp4(capture_sizes()), MAX_MODEL_LEN);
     }
 
     #[test]
     #[ignore = "needs profile.db, the Python perf_api and the corpus in the local HF cache"]
     fn inkling_missing_profile_rows() {
         for index in 0..PUBLIC_DEPLOYMENTS.len() {
-            println!("{} missing rows: {:?}", PUBLIC_DEPLOYMENTS[index].0, missing_profile_rows(|bridge| drop(public(index, capture_sizes(), bridge))));
+            println!("{} missing rows: {:?}", PUBLIC_DEPLOYMENTS[index].0, missing_profile_rows(|bridge| drop(public(index, bridge))));
         }
     }
 
@@ -560,6 +501,7 @@ mod tests {
     #[ignore = "timing; run with --release"]
     fn inkling_eval_time() {
         let bridge = PerfApiBridge::new().unwrap();
-        (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| public(index, capture_sizes(), &bridge).print_eval_time(&[&batches()[0], &batches()[5]]));
+        let batches = [("decode", vec![group(&[], &contexts(37, 900))]), ("mixed", vec![group(&[(4096, 700), (0, 90)], &contexts(24, 1000))])];
+        (0..PUBLIC_DEPLOYMENTS.len()).for_each(|index| print_eval_time(&public(index, &bridge), &batches));
     }
 }

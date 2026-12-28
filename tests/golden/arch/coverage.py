@@ -2,7 +2,7 @@
 
     uv run python tests/golden/arch/coverage.py
 
-One row per preset and deployment, then one per option no preset uses.
+One row per preset and deployment.
 """
 
 import json
@@ -22,8 +22,6 @@ def compared(golden: dict, name: str) -> tuple[str, int]:
     """How a deployment is compared, and the number of batches it runs."""
     answers = golden["answers"]
     batches = sum(context.startswith(f"{name} ") for context in golden["evaluations"])
-    if answers.get(f"{name} builds") is False:
-        return "refused", 0
     if f"{name} priced" not in answers:
         return "not built", 0
     return "priced" if answers[f"{name} priced"] else "structure only: profile.db lacks rows", batches
@@ -39,14 +37,6 @@ def main() -> None:
         if how == "not built":
             how += ": its capture is not published"
         lines += [f"{preset}\t{name}\tdeployments/{tag}\t{how}\t{batches}" for preset in deployment["presets"]]
-    for tag, arch in json.loads((HERE / "options.json").read_text())["archs"].items():
-        golden = read(HERE / "options" / f"{tag}.json.zst")
-        for option in arch["options"]:
-            name = f"{tag}: {json.dumps(option['set'], separators=(',', ':'))}"
-            how, batches = compared(golden, name)
-            if how == "refused":
-                how = "the arch refuses it"
-            lines.append(f"-\t{name}\toptions/{tag}\t{how}\t{batches}")
     (HERE / "coverage.tsv").write_text("\n".join(lines) + "\n")
     print(f"{len(lines) - 1} rows")
 

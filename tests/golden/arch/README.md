@@ -1,6 +1,6 @@
-# Model goldens
+# Arch goldens
 
-One golden file per model test, with the numbers the model gives: which kernels an iteration launches, their inputs, times and work, and what the
+One golden file per arch, with the numbers its deployments give: which kernels an iteration launches, their inputs, times and work, and what the
 model answers to the worker. A change that moves any of them fails the test until the golden is recorded again.
 
 ```bash
@@ -14,7 +14,7 @@ Both run the release test binary on the CPU, one process per test (`tests/golden
 
 ## What a file holds
 
-`<model>/<test>.json.zst` belongs to one test. To read it: `zstd -dc FILE | python -m json.tool`.
+`deployments/<name>.json.zst` belongs to one test. To read it: `zstd -dc FILE | python -m json.tool`.
 
 | Key | Holds |
 |---|---|
@@ -53,14 +53,14 @@ Only when the numbers are meant to change, for example after a `profile.db` row 
    the first differences. Only the kinds you meant to change should be listed.
 3. Commit the files with the change that caused them, and name the kinds in the message.
 
-## Deployments of the presets
+## What is covered
 
-Two directories build models the way a run does (`simulator/src/unison/deployment_tests.rs`):
+`simulator/src/unison/deployment_tests.rs` builds models the way a run does and gives each the same few batches:
 
-- `deployments/<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
-- `options/<arch type>.json.zst`: one selector field changed at a time from a preset, for values no preset uses. The list, `options.json`, is written
-  by hand. Its `retired` entries are options the arch no longer
-  has: their contexts stay in the file, unchecked, until it is recorded again.
+- `<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
+- `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp`, `ergo_vllm_mxfp4_tp_attn_ep_moe` and `minimax_m4_hisparse`: no preset uses them.
+
+`glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`model/glm53_flash_dp_ep/speculative_tests.rs`).
 
 `coverage.tsv` says for each preset which deployments it uses, which golden file holds them, how they are compared and with which batches. After a
 change under `presets/`:
@@ -71,15 +71,16 @@ just update-arch-golden deployment_tests
 uv run python tests/golden/arch/coverage.py      # writes coverage.tsv
 ```
 
-`deployments.py` needs the simulator binary and the captures. To cover a selector value no preset uses, add an entry to `options.json` and record
-`deployment_tests`.
+`deployments.py` needs the simulator binary and the captures.
 
-## Add a model test
+## Rules the deployments do not reach
 
-Open the golden of the test, check each evaluation under a context name that is unique in the file, then finish:
+Refused inputs, thresholds and other batches belong in the model's `tests.rs`, as direct assertions that need no golden. Only when the numbers
+themselves need holding, add a case to `deployment_tests.rs`, or a golden of its own. Give each evaluation a context name that is unique in the file,
+then finish:
 
 ```rust
-let mut golden = Golden::open("glm52/tensor_parallel_metrics");
+let mut golden = Golden::open("deployments/glm52_vllm_dsa_moe");
 golden.check(&context, &evaluated);
 golden.finish();
 ```

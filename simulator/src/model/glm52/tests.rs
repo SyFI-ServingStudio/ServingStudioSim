@@ -1,17 +1,17 @@
-//! Tests against the golden. Both models are built from the same expert demand and deployment parameters and evaluate the same batches.
-//! By the rules in `test_support`, the kernels that run match bit for bit and in count, and slots that did not run log the same Input.
+//! What the TP deployments refuse, the row limits their launches switch at, and the builders the other glm52 tests share. The numbers are
+//! in `tests/golden/arch/deployments/glm52_*` and `glm53_vllm_*`.
 
 use crate::arch_selector::routing::resolve_routing_source;
 use crate::arch_selector::config::RoutingKind;
-use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
+use crate::contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel};
 use crate::model::glm52::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::model::glm52::vllm_rules::Glm52VllmNvfp4DsaMoeParallel;
 use crate::timing::expert_demand::ExpertDemand;
 use crate::timing::PerfApiBridge;
+use crate::unison::batch::{IterationBatch, RowCountSource};
 use crate::unison::compile::LayerFolding;
-use crate::model::test_support::{accepted, golden_bridge, config_file, contexts, group, hub_file, iteration, iterwise_answers, median_eval_us, median_us, speculative_answers, Evaluated};
-use crate::model::golden::Golden;
-use crate::model::dflash2_draft::{Dflash2DraftChain, DraftAttention, DraftTopk};
+use crate::model::test_support::{call_inputs, config_file, contexts, group, hub_file, iteration, median_eval_us, median_us, Evaluated};
+use crate::model::dflash2_draft::Dflash2DraftChain;
 
 use super::tensor_parallel::{self, Dflash2Deployment, MtpDeployment, UnisonGlm52TpModel};
 
@@ -28,7 +28,7 @@ pub(super) fn model_cfg() -> Glm52ModelCfg {
 pub(super) enum Routing {
     Popularity(&'static str),
     Corpus(&'static str),
-    /// No capture: only the structure is compared.
+    /// No capture, for the tests without profile.db.
     Uniform,
 }
 
@@ -52,7 +52,6 @@ fn parallel(rank_count: u16, max_model_len: u32) -> Glm52VllmNvfp4DsaMoeParallel
 // ───────────────────────── Without speculation ─────────────────────────
 
 pub(super) const POPULARITY_LONG: &str = "glm52_nvfp4/vllm/c32_long/capture/20260824/popularity.json";
-pub(super) const POPULARITY_DIVERSE: &str = "glm52_nvfp4/vllm/diverse_100/capture/20260830/popularity.json";
 
 fn build_iterwise(rank_count: u16, max_model_len: u32, routing: Routing, bridge: &PerfApiBridge) -> UnisonGlm52TpModel {
     let (model, parallel) = (model_cfg(), parallel(rank_count, max_model_len));
@@ -60,93 +59,41 @@ fn build_iterwise(rank_count: u16, max_model_len: u32, routing: Routing, bridge:
     tensor_parallel::build("glm".to_string(), &model, &parallel, &demand, LayerFolding::AllIdentical, bridge).unwrap()
 }
 
+/// vLLM packs short prefills into one indexer launch and slices a long one by its 512 MB logits budget; SGLang launches once per request.
 #[test]
-fn tensor_parallel_structure_matches_golden() {
-    let mut golden = Golden::open("glm52/tensor_parallel_structure");
-    for (rank_count, max_model_len) in [(4, 8_192), (4, 1_048_576), (8, 131_072), (2, 65_536)] {
-        let model = build_iterwise(rank_count, max_model_len, Routing::Uniform, &PerfApiBridge::structure_only());
-        let context = format!("tp{rank_count} max_model_len={max_model_len}");
-        golden.check_kernels(&context, model.forward.tree());
-        golden.check_answer(&context, iterwise_answers(&model));
+fn indexer_launches_follow_the_engine() {
+    let batch = iteration(1, &[group(&[(500, 300), (260_000, 4_000), (7_000, 1_000), (100, 50)], &[])]);
+    let launches = |evaluated: Evaluated| call_inputs(&evaluated, "indexer.prefill_logits", "prefill_query_key_pairs");
+    let bridge = PerfApiBridge::structure_only();
+    let vllm = build_iterwise(4, 1_048_576, Routing::Uniform, &bridge);
+    // 2^27 / 264_000 = 508 rows in a slice.
+    let mut slices = vec![[300, 800]];
+    slices.extend((1..=7).map(|slice| [508, 260_000 + 508 * slice]));
+    slices.extend([[444, 264_000], [1_050, 7_674]]);
+    for pairs in launches(Evaluated::iterwise(&vllm, vllm.forward.tree().clone(), &batch)) {
+        assert_eq!(pairs, serde_json::json!(slices));
     }
-    golden.finish();
+    let sglang = super::sglang_tensor_parallel_tests::build(4, 1_048_576, Routing::Uniform, &bridge);
+    for pairs in launches(Evaluated::iterwise(&sglang, sglang.forward.tree().clone(), &batch)) {
+        assert_eq!(pairs, serde_json::json!([[300, 800], [4_000, 264_000], [1_000, 8_000], [50, 150]]));
+    }
 }
 
-/// Prefills `(prefix, append)` on both sides of vLLM's 512 MB indexer logits budget (2^27 rows x keys): requests packed into one
-/// launch, one request run in row slices, and a pack on each side of a sliced request.
-pub(super) fn indexer_split_prefills(max_model_len: u32) -> Vec<(&'static str, Vec<(u32, u32)>)> {
-    let cases = vec![
-        ("indexer packs", vec![(3_000, 1_000), (900, 700), (4_000, 2_000)]),
-        ("indexer packs twice", vec![(3_000, 1_000), (20_000, 2_000), (60_000, 1_500), (500, 300)]),
-        ("indexer fills the budget", vec![(63_488, 2_048)]),
-        ("indexer slices one request", vec![(232_311, 32_768)]),
-        ("indexer slices between packs", vec![(500, 300), (260_000, 4_000), (7_000, 1_000), (100, 50)]),
-    ];
-    cases.into_iter().filter(|(_, prefills)| prefills.iter().all(|&(prefix, append)| prefix + append <= max_model_len)).collect()
-}
-
+/// vLLM runs the shared experts beside the routed ones up to 256 rows.
 #[test]
-fn tensor_parallel_indexer_launches_match_golden() {
-    let mut golden = Golden::open("glm52/tensor_parallel_indexer_launches");
-    for max_model_len in [8_192, 131_072, 1_048_576] {
-        let model = build_iterwise(4, max_model_len, Routing::Uniform, &PerfApiBridge::structure_only());
-        for (batch_name, prefills) in indexer_split_prefills(max_model_len) {
-            let batch = iteration(1, &[group(&prefills, &[2_000])]);
-            let context = format!("tp4 max_model_len={max_model_len} {batch_name}");
-            golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
-        }
-    }
-    golden.finish();
+fn shared_experts_leave_the_aux_stream_past_256_rows() {
+    let overlap = super::ffn::MoeWeights::shared_experts_overlap(RowCountSource::Tokens);
+    assert_eq!([256, 257].map(|rows| overlap.is_met(&IterationBatch { token_count: rows, ..Default::default() })), [true, false]);
 }
 
-/// Decode only, prefill only, mixed, one-token appends, both sides of the all-reduce fusion limit and the shared-expert threshold.
-pub(super) fn batches(max_model_len: u32) -> Vec<(&'static str, crate::contract::ArchGroupInput)> {
-    let context = |value: u32| value.min(max_model_len);
-    let decode = |count: u32| contexts(count, 3_000).into_iter().map(context).collect::<Vec<_>>();
-    let indexer_splits = indexer_split_prefills(max_model_len).into_iter().map(|(name, prefills)| (name, group(&prefills, &[])));
-    let mut batches = vec![
-        ("decode ×1", group(&[], &[context(2_000)])),
-        ("decode ×32", group(&[], &decode(32))),
-        ("decode ×256（共享专家重叠）", group(&[], &decode(256))),
-        ("decode ×257", group(&[], &decode(257))),
-        ("prefill 1024", group(&[(0, 1024)], &[])),
-        ("prefill 带前缀 ×2", group(&[(4_096, 2_048), (100, 700)], &[])),
-        ("prefill 8192", group(&[(0, 8_192)], &[])),
-        ("混合", group(&[(2_000, 3_000), (0, 77)], &decode(40))),
-        ("短 append", group(&[(5_000, 1), (0, 1)], &decode(7))),
-        ("只有短 append", group(&[(5_000, 1)], &[])),
-        ("上下文到顶", group(&[(max_model_len - 9, 9)], &[max_model_len, 1])),
-    ];
-    batches.extend(indexer_splits);
-    batches
-}
-
-#[test]
-#[ignore = "needs profile.db"]
-fn tensor_parallel_metrics_match_golden() {
-    let mut golden = Golden::open("glm52/tensor_parallel_metrics");
-    let popularity = [(4, 8_192), (4, 65_536), (4, 131_072), (4, 262_144), (4, 524_288), (4, 1_048_576), (8, 131_072), (8, 1_048_576)];
-    for path in [POPULARITY_LONG, POPULARITY_DIVERSE] {
-        for (rank_count, max_model_len) in popularity {
-            let routing = Routing::Popularity(path);
-            let deployment = format!("tp{rank_count} max_model_len={max_model_len} {}", path.split('/').nth(2).unwrap());
-            let bridge = golden_bridge(&deployment, |bridge| drop(build_iterwise(rank_count, max_model_len, routing, bridge)));
-            let model = build_iterwise(rank_count, max_model_len, routing, &bridge);
-            for (batch_name, group) in batches(max_model_len) {
-                let batch = iteration(1, &[group]);
-                let context = format!("{deployment} {batch_name}");
-                golden.check(&context, &Evaluated::iterwise(&model, model.forward.tree().clone(), &batch));
-            }
-        }
-    }
-    golden.finish();
+/// The steps the timing tests run: 32 decodes, and prefills beside 40 decodes.
+pub(super) fn timed_batches() -> [(&'static str, ArchGroupInput); 2] {
+    [("decode x32", group(&[], &contexts(32, 3_000))), ("mixed", group(&[(2_000, 3_000), (0, 77)], &contexts(40, 3_000)))]
 }
 
 // ───────────────────────── MTP speculation ─────────────────────────
 
 const MTP_POPULARITY: &str = "glm52_nvfp4/vllm_mtp_k5/diverse_100/capture/20260922/popularity.json";
-const MTP_POPULARITY_EARLIER: &str = "glm52_nvfp4/vllm_mtp_k5/diverse_100/capture/20260902/popularity.json";
-const MTP_CORPUS: &str = "glm52_nvfp4/vllm_mtp_k5/quadrant_c48/capture/20260923/manifest.json";
 
 fn build_speculative(rank_count: u16, max_model_len: u32, draft_tokens: u32, mode: Glm52MtpMode, routing: Routing, bridge: &PerfApiBridge)
     -> UnisonGlm52TpModel {
@@ -180,28 +127,6 @@ pub(super) fn speculative_iteration(draft_tokens: u32, groups: Vec<SpeculativeAr
     SpeculativeArchInput { draft_tokens, tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, ..Default::default() }
 }
 
-/// As [`batches`], with width rows per decode request, plus verify requests shortened by max_model_len.
-pub(super) fn speculative_batches(max_model_len: u32, width: u32) -> Vec<(&'static str, SpeculativeArchGroupInput)> {
-    let decode = |count: u32| contexts(count, 3_000).into_iter().map(|context| (context.min(max_model_len - 1), width)).collect::<Vec<_>>();
-    let mut batches = vec![
-        ("verify ×1", speculative_group(&[], &decode(1))),
-        ("verify ×32", speculative_group(&[], &decode(32))),
-        ("verify ×100", speculative_group(&[], &decode(100))),
-        ("prefill 1024", speculative_group(&[(0, 1024)], &[])),
-        ("prefill 带前缀 ×2", speculative_group(&[(4_096, 2_048), (100, 700)], &[])),
-        ("prefill 8192", speculative_group(&[(0, 8_192.min(max_model_len))], &[])),
-        ("混合", speculative_group(&[(2_000, 3_000), (0, 77)], &decode(40))),
-        ("短 append", speculative_group(&[(5_000, 1), (0, 1)], &decode(7))),
-        ("只有短 append", speculative_group(&[(5_000, 1)], &[])),
-        ("上下文到顶", speculative_group(&[(max_model_len - 9, 9)], &[(max_model_len, width), (width, width)])),
-    ];
-    if width > 1 {
-        batches.push(("verify 被裁短", speculative_group(&[(10, 20)], &[(max_model_len - 1, width - 1), (4_000, width)])));
-        batches.push(("只有裁短的 verify", speculative_group(&[], &[(max_model_len - 1, 1)])));
-    }
-    batches
-}
-
 pub(super) fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, tree: crate::timing::CostTree, batch: &SpeculativeArchInput) -> Evaluated {
     assert_eq!(model.check_input(batch), Ok(()));
     Evaluated::new(tree, |slots, scratch, inputs| {
@@ -210,55 +135,16 @@ pub(super) fn evaluate_speculative(model: &dyn SpeculativeUnifiedModel, tree: cr
     })
 }
 
-#[test]
-fn mtp_structure_matches_golden() {
-    let mut golden = Golden::open("glm52/mtp_structure");
-    for mode in [Glm52MtpMode::FullIndex, Glm52MtpMode::IndexShare] {
-        for (rank_count, draft_tokens) in [(4, 1), (4, 2), (4, 5), (8, 5)] {
-            let model = build_speculative(rank_count, 131_072, draft_tokens, mode, Routing::Uniform, &PerfApiBridge::structure_only());
-            let context = format!("tp{rank_count} k={draft_tokens} {mode:?}");
-            golden.check_kernels(&context, model.forward.tree());
-            golden.check_answer(&context, speculative_answers(&model));
-        }
-    }
-    golden.finish();
-}
+// ───────────────────────── Refused steps ─────────────────────────
 
 #[test]
-#[ignore = "needs profile.db"]
-fn mtp_metrics_match_golden() {
-    let mut golden = Golden::open("glm52/mtp_metrics");
-    let full = Glm52MtpMode::FullIndex;
-    let popularity = Routing::Popularity(MTP_POPULARITY);
-    let mut deployments = vec![(4, 8_192, 5, Glm52MtpMode::IndexShare, popularity), (8, 131_072, 5, full, popularity), (4, 8_192, 1, full, popularity), (4, 8_192, 2, full, popularity),
-        (4, 131_072, 5, full, Routing::Popularity(MTP_POPULARITY_EARLIER))];
-    for max_model_len in [8_192, 65_536, 131_072, 262_144, 524_288, 1_048_576] {
-        deployments.push((4, max_model_len, 5, full, popularity));
-        deployments.push((4, max_model_len, 5, full, Routing::Corpus(MTP_CORPUS)));
-    }
-    for (rank_count, max_model_len, draft_tokens, mode, routing) in deployments {
-        let evidence = match routing { Routing::Corpus(_) => "corpus", Routing::Popularity(MTP_POPULARITY_EARLIER) => "popularity (earlier)", _ => "popularity" };
-        let deployment = format!("tp{rank_count} max_model_len={max_model_len} k={draft_tokens} {mode:?} {evidence}");
-        let bridge = golden_bridge(&deployment, |bridge| drop(build_speculative(rank_count, max_model_len, draft_tokens, mode, routing, bridge)));
-        let model = build_speculative(rank_count, max_model_len, draft_tokens, mode, routing, &bridge);
-        for (batch_name, group) in speculative_batches(max_model_len, draft_tokens + 1) {
-            let batch = speculative_iteration(draft_tokens, vec![group]);
-            let context = format!("{deployment} {batch_name}");
-            golden.check(&context, &evaluate_speculative(&model, model.forward.tree().clone(), &batch));
-        }
-    }
-    golden.finish();
-}
-
-// ───────────────────────── Input checks and timing ─────────────────────────
-
-#[test]
-fn rejects_the_same_inputs() {
+fn refuses_bad_steps() {
     let max_model_len = 8_192;
     let model = build_speculative(4, max_model_len, 5, Glm52MtpMode::FullIndex, Routing::Uniform, &PerfApiBridge::structure_only());
+    let check = |input: &SpeculativeArchInput| SpeculativeUnifiedModel::check_input(&model, input);
     let good = speculative_group(&[(10, 5)], &[(100, 6)]);
-    let inputs = [
-        speculative_iteration(5, vec![good.clone()]),
+    assert_eq!(check(&speculative_iteration(5, vec![good.clone()])), Ok(()));
+    let refused = [
         speculative_iteration(4, vec![good.clone()]),
         speculative_iteration(5, vec![good.clone(), good.clone()]),
         speculative_iteration(5, vec![speculative_group(&[(3, 0)], &[])]),
@@ -266,25 +152,17 @@ fn rejects_the_same_inputs() {
         speculative_iteration(5, vec![speculative_group(&[], &[(100, 3)])]),
         speculative_iteration(5, vec![speculative_group(&[], &[(max_model_len + 1, 6)])]),
         speculative_iteration(5, vec![SpeculativeArchGroupInput { batch_tokens: 9, ..good }]),
+        // TP has one group, so no idle rank has to run along.
+        speculative_iteration(5, vec![speculative_group(&[], &[])]),
     ];
-    let mut golden = Golden::open("glm52/rejects_the_same_inputs");
-    golden.check_answer("check_input", accepted(&inputs, |input| SpeculativeUnifiedModel::check_input(&model, input)));
-    golden.finish();
-    // An empty iteration is rejected: TP has one group, so no idle rank has to run along.
-    assert!(SpeculativeUnifiedModel::check_input(&model, &speculative_iteration(5, vec![speculative_group(&[], &[])])).is_err());
+    for (index, input) in refused.iter().enumerate() {
+        assert!(check(input).is_err(), "refused {index}");
+    }
 }
 
 // ───────────────────────── GLM-5.3 + DFlash2 ─────────────────────────
 
 pub(super) const DFLASH2_CORPUS: &str = "glm53_nvfp4/vllm_dflash2_k7/diverse_100/capture/20260922/manifest.json";
-
-pub(super) fn draft_chains() -> [Dflash2DraftChain; 3] {
-    [
-        Dflash2DraftChain::default(),
-        Dflash2DraftChain { attention: DraftAttention::Fa4Fp8NosplitFrom16, topk: DraftTopk::ThresholdSmallRows, ..Default::default() },
-        Dflash2DraftChain { attention: DraftAttention::Fa4Fp8Split32, topk: DraftTopk::Flashinfer, context_kv_store: true, qk_norm_rope_kv_write: true, conv_residual_norm: true },
-    ]
-}
 
 fn build_dflash2(rank_count: u16, max_model_len: u32, dflash2: &Dflash2Deployment, routing: Routing, bridge: &PerfApiBridge)
     -> UnisonGlm52TpModel {
@@ -294,51 +172,17 @@ fn build_dflash2(rank_count: u16, max_model_len: u32, dflash2: &Dflash2Deploymen
 }
 
 #[test]
-fn dflash2_structure_matches_golden() {
-    let mut golden = Golden::open("glm52/dflash2_structure");
-    for chain in draft_chains() {
-        for (rank_count, draft_tokens, sliding_window) in [(4, 7, 2048), (8, 7, 2048), (4, 3, 1024)] {
-            let model = build_dflash2(rank_count, 131_072, &Dflash2Deployment { draft_tokens, sliding_window, chain }, Routing::Uniform, &PerfApiBridge::structure_only());
-            let context = format!("tp{rank_count} dflash2 k={draft_tokens} {chain:?}");
-            golden.check_kernels(&context, model.forward.tree());
-            golden.check_answer(&context, speculative_answers(&model));
-        }
-    }
-    golden.finish();
-}
-
-#[test]
-#[ignore = "needs profile.db"]
-fn dflash2_metrics_match_golden() {
-    let mut golden = Golden::open("glm52/dflash2_metrics");
-    let mut deployments: Vec<_> = [8_192, 16_384, 131_072, 1_048_576].map(|max_model_len| (max_model_len, Dflash2DraftChain::default())).to_vec();
-    deployments.extend(draft_chains()[1..].iter().map(|&chain| (131_072, chain)));
-    for (max_model_len, chain) in deployments {
-        let dflash2 = Dflash2Deployment { draft_tokens: 7, sliding_window: 2048, chain };
-        let routing = Routing::Corpus(DFLASH2_CORPUS);
-        let deployment = format!("tp4 dflash2 max_model_len={max_model_len} {chain:?}");
-        let bridge = golden_bridge(&deployment, |bridge| drop(build_dflash2(4, max_model_len, &dflash2, routing, bridge)));
-        let model = build_dflash2(4, max_model_len, &dflash2, routing, &bridge);
-        for (batch_name, group) in speculative_batches(max_model_len, 8) {
-            let batch = speculative_iteration(7, vec![group]);
-            let context = format!("{deployment} {batch_name}");
-            golden.check(&context, &evaluate_speculative(&model, model.forward.tree().clone(), &batch));
-        }
-    }
-    golden.finish();
-}
-
-#[test]
 #[ignore = "needs profile.db; run with --release"]
 fn eval_time() {
     let bridge = PerfApiBridge::new().unwrap();
     let model = build_iterwise(4, 131_072, Routing::Popularity(POPULARITY_LONG), &bridge);
-    for (batch_name, group) in [batches(131_072).swap_remove(1), batches(131_072).swap_remove(7)] {
+    for (batch_name, group) in timed_batches() {
         let batch = iteration(1, &[group]);
         println!("tp4 {batch_name}: {:.2} us", median_eval_us(&model, &batch));
     }
     let print = |name: &str, model: &dyn SpeculativeUnifiedModel, draft_tokens: u32| {
-        for (batch_name, group) in [speculative_batches(131_072, draft_tokens + 1).swap_remove(1), speculative_batches(131_072, draft_tokens + 1).swap_remove(6)] {
+        let verifies = |count| contexts(count, 3_000).into_iter().map(|context| (context, draft_tokens + 1)).collect::<Vec<_>>();
+        for (batch_name, group) in [("verify x32", speculative_group(&[], &verifies(32))), ("mixed", speculative_group(&[(2_000, 3_000), (0, 77)], &verifies(40)))] {
             let batch = speculative_iteration(draft_tokens, vec![group]);
             println!("{name} {batch_name}: {:.2} us", median_us(|slots, scratch| model.eval_speculative_iter(&batch, slots, scratch)));
         }

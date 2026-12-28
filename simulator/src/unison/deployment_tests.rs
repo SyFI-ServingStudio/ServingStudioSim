@@ -1,7 +1,7 @@
 //! Every arch deployment a tracked preset uses (`tests/golden/arch/deployments.json`, written by `deployments.py` beside it), built
 //! through the entries a run builds it with.
 //!
-//! One golden file and one test per arch type. Each deployment is compared on the kernels it builds, on every answer of its contract,
+//! One golden file and one test per arch type; the archs and options no preset uses follow the list. Each deployment is compared on the kernels it builds, on every answer of its contract,
 //! on which batches it accepts and on what those batches run. Where profile.db lacks rows, the kernels and their Inputs are compared
 //! without their times, and the golden file says so.
 
@@ -42,38 +42,12 @@ struct Deployment {
 }
 
 fn listed() -> Listed {
-    let mut listed: Listed = golden_input("deployments.json");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/arch/deployments.json");
+    let mut listed: Listed = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     for deployment in listed.deployments.values_mut() {
         deployment.arch = opened(&deployment.arch, &listed.cudagraph_capture_sizes);
     }
     listed
-}
-
-fn golden_input<Content: serde::de::DeserializeOwned>(file: &str) -> Content {
-    serde_json::from_slice(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/arch").join(file)).unwrap()).unwrap()
-}
-
-/// `options.json`: options no preset uses, each on top of one deployment of its arch.
-#[derive(Deserialize)]
-struct ArchOptions {
-    cudagraph_capture_sizes: BTreeMap<String, Vec<u32>>,
-    archs: BTreeMap<String, Options>,
-}
-
-#[derive(Deserialize)]
-struct Options {
-    gpu: String,
-    arch: Map<String, Value>,
-    step_tokens: Option<u32>,
-    options: Vec<ArchOption>,
-    /// Options the arch no longer has: the golden file keeps their numbers until it is recorded again.
-    #[serde(default)]
-    retired: Vec<ArchOption>,
-}
-
-#[derive(Deserialize)]
-struct ArchOption {
-    set: Map<String, Value>,
 }
 
 /// The params with capture-size lists written out and files as this machine opens them.
@@ -286,43 +260,56 @@ fn compare_type(tag: &str) {
     golden.finish();
 }
 
-fn compare_options(tag: &str) {
-    let ArchOptions { cudagraph_capture_sizes, mut archs } = golden_input("options.json");
-    let Options { gpu, arch, step_tokens, options, retired } = archs.remove(tag).unwrap();
-    let mut golden = open_golden(tag, &format!("options/{tag}"));
-    for option in retired {
-        golden.retired(&format!("{tag}: {}", Value::Object(option.set)));
+/// Archs no preset uses. The Ergo one also runs the fused collectives, which no preset turns on.
+#[test]
+#[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
+fn without_a_preset() {
+    for (model_config, params) in [
+        ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4 })),
+        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp" })),
+        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "ep_fabric": "nvlink", "routing": "uniform", "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
+    ] {
+        let mut arch = params.as_object().unwrap().clone();
+        arch.insert("model_config".into(), local_file(&json!(model_config)));
+        let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, step_tokens: None, backends: None, presets: Vec::new() };
+        let tag = deployment.tag();
+        let mut golden = open_golden(tag, &format!("deployments/{tag}"));
+        compare(&mut golden, tag, &deployment);
+        golden.finish();
     }
-    for option in options {
-        let mut params = arch.clone();
-        params.extend(option.set.clone());
-        if params.get("routing") == Some(&json!("random")) {
-            params.remove("expert_popularity_file");
-        }
-        let deployment = Deployment { gpu: gpu.clone(), arch: opened(&params, &cudagraph_capture_sizes), step_tokens, backends: None, presets: Vec::new() };
-        let name = format!("{tag}: {}", Value::Object(option.set));
-        let refused = build_error(&deployment);
-        golden.check_answer(&format!("{name} builds"), refused.is_none());
-        match refused {
-            Some(error) => println!("note: {name}: refused: {error}"),
-            None => compare(&mut golden, &name, &deployment),
-        }
-    }
-    golden.finish();
 }
 
-/// Why a deployment cannot be built, prices aside.
-fn build_error(deployment: &Deployment) -> Option<String> {
-    let (bridge, gpu) = (PerfApiBridge::structure_only(), &deployment.gpu);
-    let error = match deployment.tag() {
-        "qwen3_attn_tp" => build_attn_model(&deployment.selector(), gpu, "afd", &bridge).err(),
-        "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => build_ffn_model(&deployment.selector(), gpu, "afd", &bridge).err(),
-        _ => {
+/// Values the schema allows and the arch does not build, each on top of a deployment that builds.
+#[test]
+fn archs_refuse_options_they_do_not_model() {
+    let listed = listed();
+    let bridge = PerfApiBridge::structure_only();
+    for (tag, param, value) in [
+        ("qwen3_vllm_moe_dp_attn_ep_ffn", "attn_tp_size", json!(2)),
+        ("qwen3_vllm_moe_dp_attn_ep_ffn", "hp_size", json!(2)),
+        ("glm52_vllm_nvfp4_dsa_moe", "mtp_mode", json!("full_index")),
+        ("glm52_vllm_nvfp4_dsa_moe", "mtp_mode", json!("index_share")),
+        ("glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2", "layer_context_parallel", json!(true)),
+        ("inkling_vllm_nvfp4_rel_attn_moe", "tp_size", json!(1)),
+    ] {
+        let preset = listed.deployments.values().find(|deployment| deployment.tag() == tag).unwrap();
+        // Uniform routing reads no capture.
+        let mut arch = preset.arch.clone();
+        arch.retain(|name, _| !["expert_popularity_file", "token_corpus_file"].contains(&name.as_str()));
+        arch.insert("routing".into(), json!("uniform"));
+        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, step_tokens: None, backends: None, presets: Vec::new() };
+        let builds = |deployment: &Deployment| {
             let selector: IterArchSel = deployment.selector();
-            if builds_speculative_model(&selector) { build_speculative_iter_model(&selector, gpu, "unified", &bridge).err() } else { build_iter_model(&selector, gpu, "unified", &bridge).err() }
-        }
-    };
-    error.map(|error| format!("{error:#}"))
+            if builds_speculative_model(&selector) {
+                build_speculative_iter_model(&selector, &deployment.gpu, "unified", &bridge).is_ok()
+            } else {
+                build_iter_model(&selector, &deployment.gpu, "unified", &bridge).is_ok()
+            }
+        };
+        assert!(builds(&deployment), "{tag}");
+        deployment.arch.insert(param.into(), value.clone());
+        assert!(!builds(&deployment), "{tag} {param}={value}");
+    }
 }
 
 macro_rules! arch_types {
@@ -386,77 +373,6 @@ arch_types! {
     qwen35_vllm_nvfp4_gdn_dense
     qwen36_local
     qwen3_attn_tp
-    qwen3_ffn_moe
-    qwen3_fp8_ffn_moe
-    qwen3_moe_dp_attn_ep_ffn
-    qwen3_moe_fp8_dp_attn_ep_ffn
-    qwen3_vllm_moe_dp_attn_ep_ffn
-    qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative
-}
-
-macro_rules! options {
-    ($($tag:ident)*) => {
-        mod options {
-            $(
-                #[test]
-                #[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
-                fn $tag() {
-                    super::compare_options(stringify!($tag));
-                }
-            )*
-
-            #[test]
-            fn every_listed_arch_type_has_a_test() {
-                let tested = std::collections::BTreeSet::from([$(stringify!($tag)),*]);
-                assert_eq!(super::golden_input::<super::ArchOptions>("options.json").archs.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), tested);
-            }
-        }
-    };
-}
-
-options! {
-    deepseek_v41_vllm
-    deepseek_v41_vllm_dp_attn_ep_moe
-    deepseek_v41_vllm_dp_attn_ep_moe_dspark
-    deepseek_v41_vllm_dspark
-    deepseek_v41_vllm_pp
-    deepseek_v41_vllm_serial_streams
-    deepseek_v4_vllm
-    deepseek_v4_vllm_serial_streams
-    ergo_vllm_mxfp4_pp
-    ergo_vllm_mxfp4_tp_attn_ep_moe
-    ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
-    glm52_sglang_nvfp4_tp_dsa_moe
-    glm52_vllm_dsa_moe
-    glm52_vllm_nvfp4_dp_attn_dsa_moe
-    glm52_vllm_nvfp4_dsa_moe
-    glm52_vllm_nvfp4_dsa_moe_speculative
-    glm52_vllm_nvfp4_pp_dsa_moe
-    glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2
-    glm53_flash_vllm_fp8_dp_attn_ep_moe
-    glm53_flash_vllm_fp8_kda_dsa_moe
-    glm53_flash_vllm_fp8_pp_kda_dsa_moe
-    glm53_flash_vllm_nvfp4_dp_attn_ep_moe
-    glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2
-    glm53_flash_vllm_nvfp4_kda_dsa_moe
-    glm53_flash_vllm_nvfp4_pp_kda_dsa_moe
-    glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2
-    glm53_vllm_nvfp4_dsa_moe_dflash2
-    inkling_vllm_nvfp4_rel_attn_moe
-    kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark
-    llama3_dense
-    llama3_dense_tp
-    llama3_dp_attn_tp_ffn
-    mimo_v2_vllm_fp8_swa_moe
-    minimax_m4_cp_prefill_ep_moe
-    minimax_m4_dp_attn_ep_moe_dspark
-    minimax_m4_official_dcp8
-    minimax_m4_official_tp7_batch
-    minimax_m4_owner_attn_ep_moe_dspark
-    minimax_m4_pp
-    minimax_m4_tp_attn_ep_moe_dspark
-    qwen35_vllm_nvfp4_gdn_dense
-    qwen36_local
     qwen3_ffn_moe
     qwen3_fp8_ffn_moe
     qwen3_moe_dp_attn_ep_ffn

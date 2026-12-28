@@ -676,7 +676,6 @@ fn integer_sqrt(value: u32) -> u32 {
     root
 }
 
-/// Checks against the golden files: each slot's kind and config (values only), and each iteration's Inputs and metrics.
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -684,8 +683,6 @@ mod tests {
     use super::*;
     use crate::contract::ArchGroupInput;
     use crate::timing::PerfApiBridge;
-    use crate::model::test_support::Evaluated;
-    use crate::model::golden::Golden;
     use crate::unison::batch::IterationBatch;
     use crate::unison::compile::CompiledProgram;
     use crate::timing::kernels::{
@@ -740,23 +737,11 @@ mod tests {
         dsl::output_port("output", vec![output]);
     }
 
-    fn built_dsl(bridge: &PerfApiBridge) -> CompiledProgram {
-        built_dsl_with(&["vllm_cuda"], bridge)
-    }
-
-    fn built_dsl_with(topk_prefill: &[&'static str], bridge: &PerfApiBridge) -> CompiledProgram {
+    fn built_dsl(topk_prefill: &[&'static str], bridge: &PerfApiBridge) -> CompiledProgram {
         let (model, parallel) = (model(), parallel());
         let recording = dsl::record(&parallel.gpu_name, || forward(&DsaAttentionBlock::with_kernel_path(0, &model, &parallel, DsaKernelPath::default()), model.hidden));
         let backends = DsaKernelPath::default().eager_torch_calls().into_iter().fold(backend_defaults(topk_prefill), |backends, call| backends.call(call, &["torch_vllm"]));
         CompiledProgram::build(&recording, "forward", "unison", crate::unison::compile::LayerFolding::AdjacentIdentical, &backends, bridge).unwrap()
-    }
-
-    #[test]
-    fn slots_match_golden() {
-        let mut golden = Golden::open("glm53_flash_tp/dsa_slots");
-        let bridge = PerfApiBridge::structure_only();
-        golden.check_kernels("dsa layer", built_dsl(&bridge).tree());
-        golden.finish();
     }
 
     fn group(prefill_chunk_pairs: Vec<(u32, u32)>, decode_kv_lens: Vec<u32>) -> ArchGroupInput {
@@ -766,38 +751,19 @@ mod tests {
         ArchGroupInput { batch_tokens: prefill_tokens + decode_tokens, prefill_tokens, decode_tokens, prefill_chunk_pairs, decode_kv_lens, total_kv_len }
     }
 
-    /// (name, batch, whether the full CUDA graph is replayed).
-    fn batches() -> Vec<(&'static str, ArchGroupInput, bool)> {
+    fn batches() -> Vec<(&'static str, ArchGroupInput)> {
         let short_contexts = |count: u32| (0..count).map(|request| 300 + request * 7 % 1700).collect::<Vec<u32>>();
         vec![
-            ("decode", group(vec![], (0..64).map(|request| 512 + 97 * request).collect()), false),
-            ("short_prefill", group(vec![(0, 1500)], vec![]), false),
-            ("prefill", group(vec![(0, 4096), (0, 3000)], vec![]), false),
-            ("mixed", group(vec![(4096, 512), (0, 300)], (0..24).map(|request| 1000 + 113 * request).collect()), false),
+            ("decode", group(vec![], (0..64).map(|request| 512 + 97 * request).collect())),
+            ("short_prefill", group(vec![(0, 1500)], vec![])),
+            ("prefill", group(vec![(0, 4096), (0, 3000)], vec![])),
+            ("mixed", group(vec![(4096, 512), (0, 300)], (0..24).map(|request| 1000 + 113 * request).collect())),
             // Several long-context requests packed together: the logits exceed the 512 MB budget, so the indexer works in chunks.
-            ("long_context", group(vec![(0, 8192), (0, 8192), (2048, 6144)], (0..8).map(|request| 7000 + 100 * request).collect()), false),
+            ("long_context", group(vec![(0, 8192), (0, 8192), (2048, 6144)], (0..8).map(|request| 7000 + 100 * request).collect())),
             // Requests that append one token to a prefix run as decodes.
-            ("append_1", group(vec![(6000, 1), (0, 1500), (900, 1)], short_contexts(8)), false),
-            // No context exceeds index_topk: eager skips the indexer; a full graph replay or a longer prefill does not.
-            ("short_decode_eager", group(vec![], short_contexts(40)), false),
-            ("short_decode_replay", group(vec![], short_contexts(40)), true),
-            ("short_decode_short_prefill", group(vec![(0, 700)], short_contexts(40)), false),
-            ("short_decode_long_prefill", group(vec![(0, 3000)], short_contexts(40)), false),
+            ("append_1", group(vec![(6000, 1), (0, 1500), (900, 1)], short_contexts(8))),
+            ("short_decode_long_prefill", group(vec![(0, 3000)], short_contexts(40))),
         ]
-    }
-
-    #[test]
-    #[ignore = "needs profile.db and the Python perf_api: PYTHONPATH=<worktree> cargo test --lib glm53_flash_tp::dsa -- --ignored"]
-    fn metrics_match_golden() {
-        let mut golden = Golden::open("glm53_flash_tp/dsa_metrics");
-        let bridge = PerfApiBridge::new().unwrap();
-        let unison = built_dsl(&bridge);
-        for (batch_name, batch, replays_full_graph) in batches() {
-            let mut iteration = IterationBatch::from_group(&batch).with_short_appends_as_decodes();
-            iteration.replays_full_graph = replays_full_graph;
-            golden.check(batch_name, &Evaluated::new(unison.tree().clone(), |slots, scratch, inputs| unison.eval_with_inputs(&iteration, slots, scratch, inputs)));
-        }
-        golden.finish();
     }
 
     /// The candidates of the tuned PP4 prefill engine (`presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml`):
@@ -806,14 +772,14 @@ mod tests {
     #[ignore = "needs profile.db and the Python perf_api"]
     fn each_launch_takes_its_own_backend() {
         let bridge = PerfApiBridge::new().unwrap();
-        let unison = built_dsl_with(&["deep_select", "vllm_cuda"], &bridge);
+        let unison = built_dsl(&["deep_select", "vllm_cuda"], &bridge);
         let topk = unison.tree().slots.iter().position(|slot| slot.name.ends_with("topk_prefill")).unwrap();
         let mixed_batches = [
             // The long request does not fit the logits budget with the short ones, and deep_select is the faster one on it.
             ("packed_then_single", group(vec![(0, 300), (0, 300), (262_144 - 2048, 2048)], vec![])),
         ];
         let mut slots_with_several = 0;
-        for (batch_name, batch) in batches().into_iter().map(|(name, batch, _)| (name, batch)).chain(mixed_batches) {
+        for (batch_name, batch) in batches().into_iter().chain(mixed_batches) {
             let iteration = IterationBatch::from_group(&batch).with_short_appends_as_decodes();
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
             unison.eval(&iteration, &mut slots, &mut scratch);

@@ -35,7 +35,7 @@ Most families have the same files. Small models keep all of it in one.
 | `model.rs` | The struct and its `#[program("forward")]` |
 | `attention.rs`, `moe.rs`, `ffn.rs` | The blocks |
 | `batch.rs` | The batch rule: worker input to `IterationBatch` |
-| `tests.rs` | Goldens, KV layout and graph checks |
+| `tests.rs` | Refused inputs, thresholds, KV layout and graph checks |
 
 ## Look at a program
 

@@ -1,8 +1,8 @@
-//! Which decode top-k kernel an iteration takes.
+//! Which decode top-k kernel an iteration takes, and where its shared experts run.
 
 use std::path::Path;
 
-use super::batch::{cooperative_topk, graph_topk, persistent_topk, BatchRules, ATTENTION_GROUPS};
+use super::batch::{cooperative_topk, graph_topk, persistent_topk, shared_experts_on_aux_stream, BatchRules, ATTENTION_GROUPS};
 use super::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel};
 use crate::common::Fabric;
 use crate::contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput};
@@ -64,4 +64,12 @@ fn decode_topk_kernel_follows_rows_and_graph() {
     assert_eq!(route(&uncaptured, step(vec![], 9)), (persistent, false));
     assert_eq!(route(rules, step(vec![(0, 200)], 9)), (persistent, false));
     assert_eq!(route(rules, step(vec![(0, 200)], 0)), ([false; 3], false));
+}
+
+/// The shared experts run beside the routed ones up to 256 padded rows per GPU.
+#[test]
+fn shared_experts_leave_the_aux_stream_past_256_rows() {
+    let rules = rules();
+    let on_aux_stream = |rows| shared_experts_on_aux_stream().is_met(&rules.iteration_batch(&step(vec![(0, rows)], 0)).unwrap());
+    assert_eq!([1, 256, 257].map(on_aux_stream), [true, true, false]);
 }
