@@ -699,7 +699,7 @@ def test_a_huge_decode_count_is_refused_before_the_simulator_runs(
 
 
 def test_the_decode_request_bound_is_the_simulators() -> None:
-    source = (Path(__file__).parents[1] / "simulator/src/timing_predict.rs").read_text()
+    source = (Path(__file__).parents[1] / "simulator/commands/timing_predict.rs").read_text()
     (bound,) = re.findall(r"pub const MAX_DECODE_REQUESTS: u32 = ([\d_]+);", source)
     assert int(bound) == predict.MAX_DECODE_REQUESTS
 

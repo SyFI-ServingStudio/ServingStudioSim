@@ -3,7 +3,7 @@
 Reads the forward's q, k, v, gate and beta, the output gradient and each segment's
 final-state gradient; writes the q, k, v, gate and beta gradients and each segment's
 initial-state gradient. num_sequences equal-length segments are packed into one call.
-Wire string and fields match Rust ``simulator/engine/src/timing/kernels/kda_chunk_train_backward.rs``.
+Wire string and fields match Rust ``simulator/kernel/kernels/kda_chunk_train_backward.rs``.
 """
 
 from __future__ import annotations

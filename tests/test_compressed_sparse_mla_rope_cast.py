@@ -213,7 +213,7 @@ def test_record_bytes_match_the_simulators() -> None:
 
     rust = (
         Path(__file__).resolve().parents[1]
-        / "simulator/engine/src/timing/kernels/compressed_sparse_mla_rope_cast.rs"
+        / "simulator/kernel/kernels/compressed_sparse_mla_rope_cast.rs"
     ).read_text()
     for name in ("MXFP8_RECORD_BYTES", "NVFP4_RECORD_BYTES"):
         (value,) = re.findall(rf"const {name}: u32 = (\d+);", rust)

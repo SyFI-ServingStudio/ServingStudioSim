@@ -13,10 +13,10 @@ publish = false
 
 [[bin]]
 name = "simulator"
-path = "simulator/src/main.rs"
+path = "simulator/main.rs"
 
 [lib]
-path = "simulator/src/lib.rs"
+path = "simulator/lib.rs"
 
 [dependencies]
 # Scratch log dirs for the structural commands (`probe_config` in main.rs) and
@@ -24,7 +24,7 @@ path = "simulator/src/lib.rs"
 tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 # `rc` enables Serialize/Deserialize for the `Arc<str>` name on `LookupResult`
-# (cheap clone on the hot lookup path — see timing/result.rs).
+# (cheap clone on the hot lookup path — see kernel/result.rs).
 serde = { version = "1", features = ["derive", "rc"] }
 # `preserve_order` keeps `Map` insertion order (it backs Value::Object with an
 # IndexMap instead of the default BTreeMap). Needed so `list-params` emits the
@@ -53,7 +53,7 @@ csv = "1"
 
 # Link-time distributed registry: each kernel registers a `KernelQueryEntry` so
 # the `kernel-query` subcommand maps a runtime `kind` -> builder with no central
-# match (see timing/kernels/engine.rs `register_kernel!`).
+# match (see kernel/kernels/engine.rs `register_kernel!`).
 inventory = "0.3"
 
 # Heap profiler, opt-in via `--features dhat-heap`. Off by default (zero cost in
@@ -72,9 +72,14 @@ parquet = { version = "54", default-features = false, features = ["arrow", "zstd
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# The common types, priced kernels, ops and the Unison compiler: everything the models are built on, without a model.
-engine = { path = "simulator/engine" }
-# One crate per model family. An edit in one rebuilds that crate and this one, not the engine or the other models.
+# The layers below this crate, one crate each (simulator/README.md).
+common = { path = "simulator/common" }
+contract = { path = "simulator/contract" }
+kernel = { path = "simulator/kernel" }
+language = { path = "simulator/language" }
+op = { path = "simulator/op" }
+model-shared = { path = "simulator/models/shared" }
+# One crate per model family. An edit in one rebuilds that crate and this one, not the layers below or the other models.
 model-deepseek-v4 = { path = "simulator/models/deepseek_v4" }
 model-deepseek-v41 = { path = "simulator/models/deepseek_v41" }
 model-ergo = { path = "simulator/models/ergo" }
@@ -95,7 +100,7 @@ cost-tree = { path = "simulator/cost-tree" }
 # In-tree proc-macro crate powering `#[derive(ParamStruct)]` / `#[derive(
 # ProviderSchema)]`, which generate the launcher `ParamDef` schema directly from
 # the config types so a field and its schema entry cannot drift (§11).
-schema-derive = { path = "simulator/schema-derive" }
+schema-derive = { path = "simulator/derive/schema-derive" }
 # Maps the parsed-trace cache (sim/frontend/cache.rs) read-only, so concurrent
 # runs share one copy of a large trace in the page cache.
 memmap2 = "0.9"
@@ -172,7 +177,7 @@ debug = false
 opt-level = 2
 
 [workspace]
-members = ["simulator/engine", "simulator/models/*", "simulator/testing", "simulator/cost-tree", "simulator/timing-kernel-derive", "simulator/schema-derive", "simulator/unison-derive", "analyzer/rust"]
+members = ["simulator/common", "simulator/contract", "simulator/cost-tree", "simulator/derive/*", "simulator/kernel", "simulator/language", "simulator/models/*/", "simulator/op", "simulator/testing", "analyzer/rust"]
 # req-frontend declares its own workspace so it can also be built standalone.
 # Nested workspace roots are an error unless the outer one excludes them; the
 # path dependency above still resolves.

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::time::Instant;
 
-use simulator::common::Time;
+use common::Time;
 use simulator::worker::{CostSource, GpuCluster, TransferId};
 
 fn main() -> anyhow::Result<()> {

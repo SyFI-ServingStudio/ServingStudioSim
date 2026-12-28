@@ -249,7 +249,7 @@ for tbk,tb,fr in sorted(rows, reverse=True)[:18]:
 `tbk` (blocks) ≈ malloc/free calls = the churn that shows as `_int_*` in perf;
 `tb` (bytes) flags large transient buffers. The recurring ServingStudio Sim finding is
 **per-iteration scratch `Vec`s** that should be reused buffers held on the
-worker (the `CostBuffers` pattern, `simulator/src/worker/cost_buffers.rs`), plus stray
+worker (the `CostBuffers` pattern, `simulator/worker/cost_buffers.rs`), plus stray
 `.clone()`s.
 
 ## Presenting results

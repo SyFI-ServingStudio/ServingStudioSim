@@ -230,7 +230,7 @@ class ConfigView:
 #: Expert compute split over expert-parallel ranks. The simulator folds each
 #: step's routed demand onto the EP ranks and orders the ranks by active
 #: experts, then routed rows (``fold_layerwise_expert_counts`` in
-#: ``simulator/engine/src/timing/routing.rs``); it builds one config per position in
+#: ``simulator/kernel/routing.rs``); it builds one config per position in
 #: that order (``folded_rank_position``), all from one ``expert_demand``.
 EP_RANKS_BY_LOAD = ConfigView(
     title="EP ranks by load",

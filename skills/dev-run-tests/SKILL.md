@@ -59,10 +59,10 @@ builds the release binary first: `uv run pytest -m presets -n 48 --dist loadgrou
 Raw pytest equivalents (when you need `-k` / `-x`): `uv run pytest -m gpu`,
 `uv run pytest -m "not gpu and not agent and not bench and not presets"`, `uv run pytest -m presets`, etc. Rust tests need
 the libpython dir on `LD_LIBRARY_PATH` (the recipes set it; do the same by hand:
-`` LD_LIBRARY_PATH="$(uv run python -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" uv run cargo test -p simulator -p engine -p 'model-*' --lib ``).
+`` LD_LIBRARY_PATH="$(uv run python -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" uv run cargo test -p common -p kernel -p contract -p language -p op -p 'model-*' -p simulator --lib --test compiler ``).
 
-The Rust tests are in several crates: `engine` (`simulator/engine/`), one per model family (`simulator/models/`), and
-`simulator` (the rest). While working on a model, `cargo test -p model-qwen35 --lib` builds neither the other models
+The Rust tests are in one crate per layer up to the models (`simulator/README.md`), one per model family (`simulator/models/`), and
+`simulator` (the rest). The compiler's tests call real ops, so they are an integration test of `language`: `--test compiler`. While working on a model, `cargo test -p model-qwen35 --lib` builds neither the other models
 nor the simulator.
 
 ## Arch goldens
@@ -169,5 +169,5 @@ registry behavior in shared infra tests.
 - Recipes: `justfile`. Worked example: `tests/test_throughput_regression.py`
   (+ `tests/fixtures/gen_throughput_trace.py`).
 - Structured run metrics: the simulator writes `<log_dir>/summary.json`
-  (`RunSummary` in `simulator/src/sim/run.rs`) — what the throughput test reads.
+  (`RunSummary` in `simulator/sim/run.rs`) — what the throughput test reads.
 - Agent tier details: `tests/skill_tests/README.md`.

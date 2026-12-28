@@ -29,7 +29,7 @@ The answer has two halves, and each comes from a different block of the config:
 | Max concurrency / KV tokens of a deployment | `uv run python -m launcher <preset> --kv-report` (`--kv-report-json` for the machine form). No profile.db, GPU or run. |
 | Intrinsic size, per-GPU size and amplification (replication across TP ranks, engine overhead) | the same `--kv-report`: the per-request table's `one copy` / `amplified` columns and the replication line; in JSON `result.one_copy_bytes_at_max_model_len` / `bytes_at_max_model_len` / `per_gpu_bytes_at_max_model_len`, `replication_at_max_model_len`, `amplification_at_max_model_len`, per part `request_parts[].one_copy_bytes` / `bytes` / `per_gpu_bytes`, and per entry `layout.parts[].one_copy_bytes_per_entry` / `bytes_per_entry` / `per_gpu_bytes_per_entry` with `placement`, and how each part is stored in `layout.parts[].precision.label`. Read these three sizes as given rather than dividing by `attention_shards`. `layout.parts` lists everything the model holds; a part whose `overhead.stored_in` is `own_pool` (a draft's own pool) or `preallocated_slots` (DeepInfer's state slots, in `engine.fixed_device_bytes`) is outside the per-request charge and the capacity. |
 | A what-if (budget, context, overhead mode, chunk size) | the same, with `--override`, e.g. `pools.main.groups.0.worker.attn_gpu_memory_gb=100`, `pools.main.groups.0.arch.max_model_len=131072`, `pools.main.groups.0.worker.kv_overhead=none` |
-| What a finished run used | `<log_dir>/raw/kv_cache.json` (fields: `simulator/src/log/README.md`) |
+| What a finished run used | `<log_dir>/raw/kv_cache.json` (fields: `simulator/log/README.md`) |
 | The arch's layout alone | `simulator cost-trees <blocks.json>` (a JSON list of `{gpu, arch}`): each build's `kv_cache {attention_shards, layout}`. Each part gives one entry's `one_copy_bytes_per_entry`, `per_gpu_bytes_per_entry` and `bytes_per_entry` (over the partition); read them as given. |
 
 Quote the printed numbers and the per-part split ("One request at max_model_len
@@ -44,7 +44,7 @@ answer by hand.
 ## New model: derive the layout
 
 The derivation becomes the model's `kv_cache_layout`
-(`simulator/engine/src/contract/kv_layout.rs`), so write it in that form.
+(`simulator/contract/kv_layout.rs`), so write it in that form.
 Show every step with substituted values. Mind the cache dtype, which is often not
 the weight dtype.
 

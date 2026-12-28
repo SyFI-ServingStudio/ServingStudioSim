@@ -541,7 +541,7 @@ python -m launcher pd_sweep.yaml \
 ```
 
 > `pd` execution is wired for the supported arch pairings listed in
-> `simulator/src/deployment/README.md`; this
+> `simulator/deployment/README.md`; this
 > example uses the first pairing. Schema validation, sweep expansion, cache
 > grouping, metadata, and the run path all share the same concrete config.
 
@@ -642,7 +642,7 @@ without building anything.
 After the kernel caches, `prebuild_trace_caches` runs `simulator
 build-trace-cache` once per distinct trace (trace files + input format + tags),
 up to 4 at once, so a sweep's runs map the parsed trace
-(`simulator/src/sim/frontend/cache.rs`) instead of each parsing it. A trace
+(`simulator/sim/frontend/cache.rs`) instead of each parsing it. A trace
 already cached costs one mapping; a build that fails is only reported (each run
 then parses the trace itself). `--rebuild-trace-cache` rewrites every trace's
 cache; `VIBESIM_TRACE_CACHE=off` turns the cache and this step off. A `--remote`
@@ -772,7 +772,7 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   For example, a sweep that reads only request metrics can drop the per-iteration
   cost log with `--override io.cost_log_mode=off`, or keep 1 in 16 iterations with
   `--override io.cost_log_mode=stride --override io.cost_log_stride_iterations=16`
-  (the same keys work under a preset's `io:`; see `simulator/src/log/README.md`).
+  (the same keys work under a preset's `io:`; see `simulator/log/README.md`).
 - `--dry-run` validates + expands + prints the resolved configs; spawns nothing.
 - `--cache-report` reports profile.db coverage per unique cache key, then exits.
 - `--kv-report` prints each KV pool's layout, what one request at `max_model_len`
@@ -784,7 +784,7 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   `{schema_version, reports: [{log_dirs, kv_cache}]}`, where `kv_cache` is the
   run's `raw/kv_cache.json`.
 - `--weight-report` prints each pool group's weights, from the compiled model
-  (`simulator/engine/src/contract/weight_layout.rs`, each model's `weight_layout()`), then exits
+  (`simulator/contract/weight_layout.rs`, each model's `weight_layout()`), then exits
   (`weight_report.py`). It runs the binary's `weights` subcommand: structure
   only, no profile.db, GPU or log_dir. Only the deployment and each group's
   `gpu`, `replicas` and `arch` split a report. `--weight-report-json` prints

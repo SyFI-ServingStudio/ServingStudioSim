@@ -14,7 +14,7 @@ How long does one kernel take on one GPU?
 
 - **Profiling (Python, `profiling/`)** launches the real kernel on a real GPU and stores a row in `profile.db`, keyed by kernel kind, GPU, backend and
   arguments. `profiling.perf_api` is its only entry point.
-- **Timing (Rust, `simulator/engine/src/timing/`)** loads the rows of a kernel once, builds an interpolating cache over them, and answers per-shape queries.
+- **Timing (Rust, `simulator/kernel/`)** loads the rows of a kernel once, builds an interpolating cache over them, and answers per-shape queries.
   It also holds the cost tree, which adds slot costs up to one total.
 
 *Sees:* a kernel config, a per-call shape, `profile.db`.
@@ -81,26 +81,25 @@ into the concrete orchestrator + workers L7 then drives.
 
 ## Module → layer map
 
-Which directory implements which layer. The Rust core is `simulator/src/` and the crates it is built on (`simulator/engine/`, `simulator/models/`); the
+Which directory implements which layer. The Rust core is `simulator/`, one folder per layer ([simulator/README.md](../simulator/README.md)); the
 Python profiling and the launcher live at the repo top level, and the analyzer is a
 standalone crate.
 
 | Directory | Layer | What it holds |
 |---|---|---|
 | `profiling/` | L1 (Python) | Kernel runners + `profile.db` + the `perf_api` facade; the only source of measured numbers. |
-| `simulator/engine/src/timing/`, `simulator/cost-tree/` | L1 (Rust) | Kernel caches, the PyO3 bridge, and the cost tree. |
-| `simulator/engine/src/op/` | L2 | Op functions and the kernels behind them; multi-kernel cost math in `op/compound/`. |
-| `simulator/models/`, `simulator/engine/src/model/`; `dsl.rs`, `batch.rs` in `simulator/engine/src/unison/` | L3 | The model programs, the recording language, and the batch symbols. |
-| `simulator/engine/src/unison/` (the rest) | L4 | Compiler, block DAG, listing, memory, traces, and `deployment.rs`, which maps a selector to a program. |
-| `simulator/src/arch_selector/` | L4 | The `arch:` block: the list of selector tags. A tag's parameters and its build are in `simulator/models/<name>/src/archs/<type>.rs`. |
-| `simulator/engine/src/contract/` | L4/L5 seam | What a worker asks a model: cost traits, KV cache layout, weight layout. |
-| `simulator/src/worker/` | L5 | KV/admission/execution components, concrete cadence shells, build recipes, and per-worker logging. |
-| `simulator/src/orchestrator/` | L6 | Deployment → pool → group → worker hierarchy; the `Flow` trait; pool-local vs inter-pool routing. |
-| `simulator/src/deployment/` | L6/L7 seam | The `Deployment` trait + `build_flow` dispatch: deployment tag to `Flow`. |
-| `simulator/src/sim/` | L7 | `run_sim` tick loop, the trace frontend, the run summary. |
-| `simulator/src/log/` | L7 | Streaming parquet writer, the cost-log + manifest sidecar. |
-| `simulator/src/schema/` | cross-cutting | The preset/config schema shared across layers. |
-| `simulator/engine/src/common/`, `simulator/src/introspect/` | cross-cutting | Shared helpers; the kernel-query / introspection subcommands. |
+| `simulator/kernel/`, `simulator/cost-tree/` | L1 (Rust) | Kernel caches, the PyO3 bridge, and the cost tree. |
+| `simulator/op/` | L2 | Op functions and the kernels behind them; multi-kernel cost math in `op/compound/`. |
+| `simulator/models/`, `simulator/language/recording/` | L3 | The model programs; the recording language and the batch symbols they are written in. |
+| `simulator/language/compile/` | L4 | Compiler, block DAG, listing, memory, traces, execution IR. |
+| `simulator/arch_selector/` | L4 | The `arch:` block: the list of selector tags, and `programs.rs`, from a selector to a compiled model. A tag's parameters and its build are in `simulator/models/<name>/archs/<type>.rs`. |
+| `simulator/contract/` | L4/L5 seam | What a worker asks a model: cost traits, KV cache layout, weight layout. |
+| `simulator/worker/` | L5 | KV/admission/execution components, concrete cadence shells, build recipes, and per-worker logging. |
+| `simulator/orchestrator/` | L6 | Deployment → pool → group → worker hierarchy; the `Flow` trait; pool-local vs inter-pool routing. |
+| `simulator/deployment/` | L6/L7 seam | The `Deployment` trait + `build_flow` dispatch: deployment tag to `Flow`. |
+| `simulator/sim/` | L7 | `run_sim` tick loop, the trace frontend, the run summary and reports. |
+| `simulator/log/` | L7 | Streaming parquet writer, the cost-log + manifest sidecar. Workers write to it, so it is below L5 in the code. |
+| `simulator/common/`, `simulator/commands/` | cross-cutting | Shared types and the parameter schema; the subcommands other than a simulation. |
 | `launcher/` (top level) | L7 run interface | Builds the release binary + PyO3 env, prewarms the cache, expands sweeps, validates presets. |
 | `gpu/spec.json` (top level) | cross-cutting | Per-GPU peaks, bandwidth, and the alias table every component normalizes GPU names against. |
 | `model/` (top level) | outside the stack | HF `config/*.json` (verbatim downloads) plus `work/`, an **independent** necessary-work accountant: theoretical-minimum FLOPs/bytes derived from a model config alone. |
@@ -129,7 +128,7 @@ The recording that prices a model also says what an engine has to launch:
 
 ## The cross-language boundary
 
-The only language seam is the PyO3 bridge inside L1, between `simulator/engine/src/timing/`
+The only language seam is the PyO3 bridge inside L1, between `simulator/kernel/`
 (Rust) and `profiling/` (Python). Identity is carried by a string that must stay
 equal on both sides: a kernel's `KernelSpec::KIND` equals its Python `profile.db`
 table name equals its Python facade stem, and the bridge derives the call name as

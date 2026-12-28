@@ -262,7 +262,7 @@ mixed-step gap as in `diverse_100`.
 
 | Change | Effect on other models |
 |---|---|
-| **`TpAllReduceRmsNormOp`** (`simulator/src/op/comm/tp_all_reduce_rms_norm.rs`, new shared op) | Only MiMo uses it. Its slots are pushed as zero when unused, so MiMo steps under the fused cap price exactly as before (cases 02, 10 and 11 bit-identical per iteration). |
+| **`TpAllReduceRmsNormOp`** (`simulator/op/comm/tp_all_reduce_rms_norm.rs`, new shared op) | Only MiMo uses it. Its slots are pushed as zero when unused, so MiMo steps under the fused cap price exactly as before (cases 02, 10 and 11 bit-identical per iteration). |
 | **o_proj rows** | The five `single_gemm` / `torch_linear_vllm` rows at n 4096, k 2048, m 1-16 changed on `main` (values in [PR.md](PR.md#dependencies)). They had come from the upstream 3f667d7 profiler image and were re-measured on the serving fork's image (job 6408). See below. |
 | **`fa4_varlen_projection.rs`** | `rel_bias_attention`'s batch projection moved behind an `Fa4VarlenCall` trait. It gained opt-in `whole_waves` and `context_breaks` hooks, which `rel_bias_attention` does not use. A differential test over 14,400 random batches (144 configs) is bit-identical, and Inkling timing-predict outputs are unchanged. |
 | **`Nvfp4MoeLocalWorklet.activation_format`** | Inkling and GLM-5.2 pass `None` and are unchanged. |

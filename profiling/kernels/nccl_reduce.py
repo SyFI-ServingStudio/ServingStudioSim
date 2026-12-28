@@ -1,7 +1,7 @@
 """One-root sum-reduce collective kernel kind.
 
 Wire string ``"nccl_reduce"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/nccl_reduce.rs`` and the facade stem
+``simulator/kernel/kernels/nccl_reduce.rs`` and the facade stem
 ``get_nccl_reduce_times`` / ``count_missing_nccl_reduce``.
 
 Every GPU of the ``num_gpus`` group holds a ``message_size_bytes`` buffer and

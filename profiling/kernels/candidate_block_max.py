@@ -1,7 +1,7 @@
 """DeepInfer's candidate block scores (``candidate_block_max``).
 
 Wire string: ``"candidate_block_max"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/candidate_block_max.rs``.
+``simulator/kernel/kernels/candidate_block_max.rs``.
 
 On the candidate source layer DeepInfer (``index_attn.py``
 ``_topk_candidate_block``) reduces each row's dense bf16 logits to one score

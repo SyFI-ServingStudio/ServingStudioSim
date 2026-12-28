@@ -65,11 +65,11 @@ defines *how many rounds and when*.
 3. **Bucket every changed file by module/layer.** For ServingStudio Sim map each path to:
    - **Launcher / user entry** (`launcher/`) — CLI flags, schema, sweep,
      validation: the invocation surface the user drives.
-   - **Deployment** (`simulator/src/deployment/`) — config + per-pool flow build.
+   - **Deployment** (`simulator/deployment/`) — config + per-pool flow build.
    - **Simulator core, by layer** — arch selectors (`arch_selector/`, a model's `archs/`), L4
-     (`unison/{compile,blocks,listing,export}.rs`, `unison/deployment.rs`, `contract/`),
+     (`language/compile/`, `arch_selector/programs.rs`, `contract/`),
      L3 model programs (`model/`), L2 ops (`op/`), L1 kernels
-     (`timing/kernels/`), bridge (`timing/bridge/`); and derive macros
+     (`kernel/kernels/`), bridge (`kernel/bridge/`); and derive macros
      (`simulator/*-derive/`).
    - **Analyzer** — Rust compute (`analyzer/rust/src/breakdown/…`) + Python render.
    - **Profiling / capability** (`profiling/`).

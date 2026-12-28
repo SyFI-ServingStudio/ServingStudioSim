@@ -5,7 +5,7 @@ string ``KIND``, the ``SingleGemmArgs`` schema, and the ``register(...)`` call
 that wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"single_gemm"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/single_gemm.rs`` and the Python facade stem used
+``simulator/kernel/kernels/single_gemm.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_single_gemm_times`` /
 ``count_missing_single_gemm``.
 

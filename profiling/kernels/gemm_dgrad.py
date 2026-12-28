@@ -3,7 +3,7 @@
 ``input_grad[m, k] = output_grad[m, n] · weight[n, k]``: both operands row-major,
 so the multiply is NN, a different cuBLAS layout than the forward ``single_gemm``
 (NT for ``F.linear``). Wire string and fields match Rust
-``simulator/engine/src/timing/kernels/gemm_dgrad.rs``.
+``simulator/kernel/kernels/gemm_dgrad.rs``.
 """
 
 from __future__ import annotations

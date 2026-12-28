@@ -16,8 +16,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-PACKAGES = ("simulator", "engine", "model-*")
-MODULES = ("unison::", "op::", "model::")
+PACKAGES = ("language", "op", "model-*", "simulator")
+MODULES = ("language::", "op::", "model::", "arch_selector::", "commands::export_case", "commands::trace_case")
 # Timing printouts and trace exports compare nothing; `eval_*` are manual evaluations of the exchange model.
 SKIPPED = ("time", "export", "::eval_")
 # Of a failing test's output: some tests print whole kernel configs.
@@ -27,7 +27,7 @@ MOST_LINES, LONGEST_LINE = 200, 600
 def build() -> dict[str, str]:
     """Each crate's test binary, by crate: optimized a little, because a debug one takes minutes for the priced tests."""
     packages = [word for package in PACKAGES for word in ("-p", package)]
-    command = ["cargo", "test", "--profile", "golden", *packages, "--lib", "--no-run", "--message-format=json-render-diagnostics"]
+    command = ["cargo", "test", "--profile", "golden", *packages, "--lib", "--test", "compiler", "--no-run", "--message-format=json-render-diagnostics"]
     done = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
     if done.returncode:
         sys.exit(done.returncode)
@@ -36,9 +36,9 @@ def build() -> dict[str, str]:
 
 
 def list_tests(crate: str, binary: str, env: dict[str, str]) -> list[tuple[str, str, str]]:
-    """(path, binary, name in it) of each test. The tests of the crate `model_x` have paths in `model::x`."""
+    """(path, binary, name in it) of each test. The tests of the crate `op` have paths in `op::`, those of `model_x` in `model::x::`."""
     listed = subprocess.run([binary, "--list"], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout
-    prefix = f"model::{crate.removeprefix('model_')}::" if crate.startswith("model_") else ""
+    prefix = {"simulator": "", "compiler": "language::"}.get(crate, crate.replace("model_", "model::", 1) + "::")
     return [(prefix + name, binary, name) for name in re.findall(r"^(\S+): test$", listed, re.M)]
 
 

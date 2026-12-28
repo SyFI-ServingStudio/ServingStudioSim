@@ -40,7 +40,7 @@ The `get_<kind>_times` / `count_missing_<kind>` names are **generated** — one
 pair per registered kernel kind (see "Adding a kernel"). Callers do not hand-write
 wrappers.
 
-**The Rust simulator** is the primary caller. `simulator/engine/src/timing/bridge`
+**The Rust simulator** is the primary caller. `simulator/kernel/bridge`
 imports `profiling.perf_api` over PyO3 and calls `get_{kind}_times(specs,
 backend=, gpu_name=)`, deriving the function name with `format!("get_{kind}_times")`.
 This is why `KernelKind` strings must match exactly across the boundary (below).
@@ -196,7 +196,7 @@ db/                L1b core: cache, registry, schema, scheduling.
 
 kernels/           One file per kernel kind. Each declares KIND + <Kind>Args and
                    calls register(...) at import. __init__ is the barrel that
-                   imports them all. Mirrors simulator/engine/src/timing/kernels/ for
+                   imports them all. Mirrors simulator/kernel/kernels/ for
                    every kind the simulator consumes; a kind may exist here
                    alone while it is still only being measured.
 

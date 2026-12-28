@@ -18,9 +18,9 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
-use simulator::timing::bridge::KernelMetrics;
-use simulator::timing::cache::{Cache, Cache1DDirect, Cache1DLinear, Cache2DLinear};
-use simulator::timing::{Axis, SweepGrid};
+use kernel::bridge::KernelMetrics;
+use kernel::cache::{Cache, Cache1DDirect, Cache1DLinear, Cache2DLinear};
+use kernel::{Axis, SweepGrid};
 
 fn sample(time_ms: f64) -> KernelMetrics {
     KernelMetrics {

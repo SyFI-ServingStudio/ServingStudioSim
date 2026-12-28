@@ -132,13 +132,13 @@ be estimates; `"off"` (quoted in YAML: bare `off` reads as `false`) when only
 request metrics, throughput and KV matter. The
 simulated results are identical in every mode; the analyzer marks sampled
 reports and reports `cost_log` subjects unavailable under `off` (see
-`simulator/src/log/README.md`).
+`simulator/log/README.md`).
 
 ## Per-kernel backend selection (optional)
 
 Every kernel picks its backend from a candidate set; best-of-N keeps the fastest
 at eval. The default set comes from the deployment's
-`BackendDefaults` (`simulator/engine/src/timing/backend_defaults.rs`). To tailor it per kernel:
+`BackendDefaults` (`simulator/kernel/backend_defaults.rs`). To tailor it per kernel:
 
 1. **Emit the skeleton** — enumerate the distinct kernels this preset touches
    (structural walk, NO GPU / profiling) and print a `backends:` skeleton, one

@@ -6,7 +6,7 @@ Add a kernel by creating ``profiling/kernels/<kind>.py`` with a ``KIND``
 constant, the ``<Kind>Args`` dataclass, and a ``register(...)`` call, then add
 ``from . import <kind>`` to this barrel.
 
-Symmetric with Rust ``simulator/engine/src/timing/kernels/<kind>.rs``: one file per
+Symmetric with Rust ``simulator/kernel/kernels/<kind>.rs``: one file per
 kernel kind owns its Python wire format and registry presence.
 """
 

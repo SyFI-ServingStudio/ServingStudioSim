@@ -1,7 +1,7 @@
 """GEMM that accumulates a bf16 product into an existing fp32 matrix.
 
 Wire string: ``"gemm_fp32_accumulate"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/gemm_fp32_accumulate.rs``.
+``simulator/kernel/kernels/gemm_fp32_accumulate.rs``.
 
 ``C[m, n] += A[m, k] · B[n, k]ᵀ`` with bf16 A and B and an fp32 C that is read
 and written. DeepInfer's DFlash head adds its Markov low-rank correction to

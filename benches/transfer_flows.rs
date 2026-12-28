@@ -7,7 +7,7 @@
 //! `cargo bench --bench transfer_flows`
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
-use simulator::common::Time;
+use common::Time;
 use simulator::worker::{CostSource, GpuCluster, TransferId};
 
 const SENDERS: u64 = 200;

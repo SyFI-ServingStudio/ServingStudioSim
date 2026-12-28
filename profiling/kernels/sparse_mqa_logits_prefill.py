@@ -1,7 +1,7 @@
 """DeepGEMM's FP4 candidate-restricted prefill indexer logits.
 
 Wire string: ``"sparse_mqa_logits_prefill"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/engine/src/timing/kernels/sparse_mqa_logits_prefill.rs``.
+``KernelSpec::KIND`` in ``simulator/kernel/kernels/sparse_mqa_logits_prefill.rs``.
 
 ``deep_gemm.fp8_fp4_sparse_mqa_logits(..., use_unaligned_ks=True)`` as
 DeepInfer's candidate consumer layers call it (``v4_modules/index_attn.py``

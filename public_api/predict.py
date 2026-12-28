@@ -42,7 +42,7 @@ from profiling.gpu_policy import GPU_DISABLED_MARKER
 from public_api.deployments import Member
 
 MAX_CASES = 64
-# The simulator's `MAX_DECODE_REQUESTS` (simulator/src/timing_predict.rs): the
+# The simulator's `MAX_DECODE_REQUESTS` (simulator/commands/timing_predict.rs): the
 # most decode requests one group holds. Checked here too, so a huge
 # `decode_count` is refused before the binary starts.
 MAX_DECODE_REQUESTS = 65_536

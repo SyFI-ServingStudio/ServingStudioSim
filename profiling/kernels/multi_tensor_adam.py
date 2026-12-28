@@ -5,7 +5,7 @@ Every element reads its fp32 gradient, master parameter and two moments and writ
 the parameter and moments back. Multi-tensor kernels walk the tensor list in fixed
 chunks, so the cost depends on the total element count, not on how it is split into
 tensors. Wire string and fields match Rust
-``simulator/engine/src/timing/kernels/multi_tensor_adam.rs``.
+``simulator/kernel/kernels/multi_tensor_adam.rs``.
 """
 
 from __future__ import annotations

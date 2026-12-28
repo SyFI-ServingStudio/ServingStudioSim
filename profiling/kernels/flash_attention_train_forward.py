@@ -1,6 +1,6 @@
 """Training attention forward (``flash_attention_train_forward``).
 
-Fields match Rust ``simulator/engine/src/timing/kernels/flash_attention_train_forward.rs``: the sequence
+Fields match Rust ``simulator/kernel/kernels/flash_attention_train_forward.rs``: the sequence
 length is
 part of the config and the number of equal-length sequences is the runtime input.
 """

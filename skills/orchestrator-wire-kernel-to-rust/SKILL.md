@@ -1,7 +1,7 @@
 ---
 name: orchestrator-wire-kernel-to-rust
 description: >-
-  Use when owning the Rust timing/cache wiring for a ServingStudio Sim L1 kernel
+  Use when owning the Rust kernel/cache wiring for a ServingStudio Sim L1 kernel
   after the Python profiling side is defined, either as the coordinator who
   briefs an implementer or as the agent a whole kernel was handed to. Turns a
   Python-to-Rust handoff into Rust steps, verifies KernelSpec/cache/bridge
@@ -12,7 +12,7 @@ description: >-
 # Orchestrator Wire Kernel To Rust
 
 This skill takes the Python-side facts for a kernel and turns them into the
-Rust timing/cache wiring steps under `simulator/engine/src/timing/`, each with
+Rust kernel/cache wiring steps under `simulator/kernel/`, each with
 completion criteria. It is written for the orchestrator who briefs an
 implementer. When a whole kernel was handed to you (`top-add-kernel`), you own
 it: do the steps yourself and run their checks yourself.
@@ -25,12 +25,12 @@ missing, return to `orchestrator-add-kernel-to-python-profile`.
 
 Before issuing tasks, read the current Rust timing implementation:
 
-- `simulator/engine/src/timing/README.md`
-- the closest `simulator/engine/src/timing/kernels/<kind>.rs`
-- `simulator/engine/src/timing/kernels/engine.rs`
-- `simulator/engine/src/timing/kernels/mod.rs`
-- `simulator/engine/src/timing/slot_input.rs`
-- `simulator/engine/src/timing/cache/mod.rs`
+- `simulator/kernel/README.md`
+- the closest `simulator/kernel/kernels/<kind>.rs`
+- `simulator/kernel/kernels/engine.rs`
+- `simulator/kernel/kernels/mod.rs`
+- `simulator/kernel/slot_input.rs`
+- `simulator/kernel/cache/mod.rs`
 - `skills/impl-validate-kernel-cache/SKILL.md` when interpolation or quantization
   fidelity matters.
 
@@ -86,7 +86,7 @@ already fit, there is no shape to decide: confirm the fit and go on to R.3.
 Otherwise, ask the implementer to propose the Rust `KernelSpec` shape before
 writing code:
 
-- new `simulator/engine/src/timing/kernels/<kind>.rs` or reuse/variant of an existing
+- new `simulator/kernel/kernels/<kind>.rs` or reuse/variant of an existing
   kind via `profile_kind()`;
 - `Config` fields: static identity, including `backends` and `gpu_name`;
 - `Input` fields: runtime query shape;
@@ -111,7 +111,7 @@ Things to verify:
 - Config fields and Input fields explain the model/kernel shape in stable terms;
 - cache axes are not confused with public query fields when a re-axis is used;
 - the proposal reports its feasible-coordinate count and it is at most 500;
-- `CacheKind` is one currently built in `timing/cache/mod.rs`, unless the user
+- `CacheKind` is one currently built in `kernel/cache/mod.rs`, unless the user
   explicitly approved adding a new cache variant;
 - the change stays in the kernel's own leaf and `slot_input.rs`. Changing the
   shared engine, bridge, or cache code to fit one kernel needs the user's
@@ -138,7 +138,7 @@ Things to verify:
 - focused Rust tests in the new kernel file cover Config identity,
   `describe_config`, Input coords, `sweep_grid`, `cache_kind`, and `enumerate`
   field shape;
-- `uv run cargo test -p engine --lib timing` passes;
+- `uv run cargo test -p kernel --lib` passes;
 - `uv run cargo build --release -p simulator` succeeds when a binary is needed;
 - `simulator kernel-query` `grid` works for a representative Config and returns
   `input_fields` / `grid_axes` without GPU profiling.

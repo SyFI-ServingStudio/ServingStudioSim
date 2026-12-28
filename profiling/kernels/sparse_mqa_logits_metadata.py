@@ -1,7 +1,7 @@
 """DeepGEMM's schedule for the candidate-restricted indexer logits.
 
 Wire string: ``"sparse_mqa_logits_metadata"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/engine/src/timing/kernels/sparse_mqa_logits_metadata.rs``.
+``KernelSpec::KIND`` in ``simulator/kernel/kernels/sparse_mqa_logits_metadata.rs``.
 
 ``deep_gemm.get_sparse_mqa_logits_metadata(ks, ke, num_kv_tokens,
 absolute_candidate_blocks, q_dtype, candidate_block_size,

@@ -1,0 +1,154 @@
+//! `type: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark`
+
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use model_shared::dspark_draft::DsparkConfig;
+use model_shared::routing::ExpertDemandSource;
+use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, ROUTING_KINDS};
+use kernel::PerfApiBridge;
+use language::compile::LayerFolding;
+use schema_derive::ParamStruct;
+use serde::Deserialize;
+
+use super::{ep_fabric, model_cfg};
+use crate::config::ErgoParallel;
+use crate::UnisonErgoModel;
+
+const fn default_tp_size() -> u16 {
+    8
+}
+
+const fn default_dp_size() -> u16 {
+    1
+}
+
+const fn default_max_model_len() -> u32 {
+    131_072
+}
+
+const fn default_max_batch_tokens() -> u32 {
+    8192
+}
+
+const fn default_draft_tokens() -> u32 {
+    8
+}
+
+const fn default_fused_ag_min_rows() -> u32 {
+    2048
+}
+
+const fn default_fused_rs_min_rows() -> u32 {
+    1024
+}
+
+/// Amazon Ergo MXFP4 (`ErgoForCausalLM`, 64 layers: 1 dense + 63 MoE)
+/// under vLLM (`amazon-fmr-ergo`, `deep_gemm_mega_moe`, sequence-parallel
+/// residual, FlashInfer + TRT-LLM attention) verifying the DSpark block
+/// proposer: TP{8,4,2,1} x DP{1,2,4,8} attention and L0 dense MLP, EP=TP*DP
+/// MegaMoE, BF16 SWA-512 + FP8 Global KV, DSpark k=8.
+#[derive(Debug, Clone, Deserialize, ParamStruct)]
+pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
+    #[serde(flatten)]
+    pub model: ModelSpec,
+    /// The DSpark checkpoint config (default `model/config/ergo_dspark.json`).
+    #[serde(default, alias = "draft_model_config")]
+    #[param(cache_key)]
+    pub draft_config: Option<String>,
+    #[serde(default = "default_tp_size")]
+    #[param(default = 8, cache_key)]
+    pub tp_size: u16,
+    #[serde(default = "default_dp_size")]
+    #[param(default = 1, cache_key)]
+    pub dp_size: u16,
+    /// Fabric of the EP MegaMoE exchange (`nvlink` or `infiniband`). Default `nvlink`.
+    #[serde(default)]
+    #[param(cache_key)]
+    pub ep_fabric: Option<String>,
+    #[serde(default = "default_max_model_len")]
+    #[param(default = 131072, cache_key)]
+    pub max_model_len: u32,
+    #[serde(default = "default_max_batch_tokens")]
+    #[param(default = 8192, cache_key)]
+    pub max_batch_tokens: u32,
+    #[serde(default = "default_draft_tokens")]
+    #[param(default = 8, cache_key)]
+    pub draft_tokens: u32,
+    #[serde(default = "default_fused_ag_min_rows")]
+    #[param(default = 2048, cache_key)]
+    pub fused_ag_min_rows: u32,
+    #[serde(default = "default_fused_rs_min_rows")]
+    #[param(default = 1024, cache_key)]
+    pub fused_rs_min_rows: u32,
+    #[serde(default)]
+    #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
+    pub routing: RoutingKind,
+    #[serde(default)]
+    #[param(cache_key)]
+    pub routing_seed: Option<u64>,
+    #[serde(default)]
+    #[param(cache_key)]
+    pub expert_popularity_file: Option<String>,
+    /// Recorded per-token routes (`routing = corpus`), 63 MoE layers.
+    #[serde(default)]
+    #[param(cache_key)]
+    pub token_corpus_file: Option<String>,
+    /// Graph token sizes (piecewise prefill and FULL verify): rows pad up
+    /// to the next one. Empty: eager.
+    #[serde(default)]
+    pub cudagraph_capture_sizes: Vec<u32>,
+}
+
+impl ErgoVllmMxfp4TpAttnEpMoeDspark {
+    pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<UnisonErgoModel> {
+        let model = model_cfg(&self.model)?;
+        let draft = DsparkConfig::from_json(Path::new(self.draft_config.as_deref().unwrap_or("model/config/ergo_dspark.json")))?;
+        ensure!(
+            self.draft_tokens == draft.block_size,
+            "DSpark drafts its whole block: draft_tokens must be {}, got {}",
+            draft.block_size,
+            self.draft_tokens
+        );
+        let ep_fabric = ep_fabric(self.ep_fabric.as_deref())?;
+        let source = ExpertDemandSource {
+            kind: self.routing,
+            seed: self.routing_seed,
+            num_experts: model.num_experts,
+            experts_per_token: model.num_experts_per_tok,
+            ep_size: self.tp_size * self.dp_size,
+            expert_popularity_file: self.expert_popularity_file.as_deref(),
+            token_corpus_file: self.token_corpus_file.as_deref(),
+            num_routed_layers: model.num_moe_layers(),
+        };
+        let demand = source.demand(0..model.num_moe_layers() as usize, self.draft_tokens + 1)?;
+        let parallel = ErgoParallel {
+            tp_size: self.tp_size,
+            dp_size: self.dp_size,
+            gpu_name: gpu.to_string(),
+            ep_fabric,
+            max_model_len: self.max_model_len,
+            max_batch_tokens: self.max_batch_tokens,
+            cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
+            draft_tokens: self.draft_tokens,
+            fused_ag_min_rows: self.fused_ag_min_rows,
+            fused_rs_min_rows: self.fused_rs_min_rows,
+            backends: Default::default(),
+        };
+        crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
+    }
+}
+
+impl ArchParams for ErgoVllmMxfp4TpAttnEpMoeDspark {
+    fn model(&self) -> &ModelSpec {
+        &self.model
+    }
+
+    fn max_model_len(&self) -> Result<u32> {
+        Ok(self.max_model_len)
+    }
+
+    fn draft_tokens(&self) -> Option<u32> {
+        Some(self.draft_tokens)
+    }
+}

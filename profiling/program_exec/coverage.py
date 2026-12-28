@@ -1,4 +1,4 @@
-"""How many ops in ``simulator/engine/src/op/`` can run on a GPU. CPU only, reads the source:
+"""How many ops in ``simulator/op/`` can run on a GPU. CPU only, reads the source:
 
     python -m profiling.program_exec.coverage [--json]
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from profiling.db.registry import known_backends
 from profiling.program_exec.adapters import ADAPTERS
 
-SOURCE = Path(__file__).resolve().parents[2] / "simulator" / "engine" / "src"
+SOURCE = Path(__file__).resolve().parents[2] / "simulator"
 _SPEC_KIND = re.compile(
     r"impl(?:<[^{]*?>)? KernelSpec for (\w+?)Spec\b[^{]*\{.*?const KIND: KernelKind =\s*\"(\w+)\"",
     re.S,
@@ -42,7 +42,7 @@ def _blocks(text: str) -> list[tuple[str, str]]:
 def kernel_kinds() -> dict[str, str]:
     """``Foo`` of ``FooSpec`` → kind."""
     kinds: dict[str, str] = {}
-    for path in sorted((SOURCE / "timing" / "kernels").rglob("*.rs")):
+    for path in sorted((SOURCE / "kernel" / "kernels").rglob("*.rs")):
         kinds.update(_SPEC_KIND.findall(path.read_text(encoding="utf-8")))
     return kinds
 

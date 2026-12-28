@@ -20,8 +20,8 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use simulator::timing::bridge::{ArgsPayload, DType, PerfApiError};
-use simulator::timing::PerfApiBridge;
+use kernel::bridge::{ArgsPayload, DType, PerfApiError};
+use kernel::PerfApiBridge;
 
 const KIND: &str = "single_gemm";
 const GPU: &str = "TestGPU";

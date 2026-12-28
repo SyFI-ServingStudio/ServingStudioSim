@@ -1,6 +1,6 @@
 """Training attention backward (``flash_attention_train_backward``).
 
-Fields match Rust ``simulator/engine/src/timing/kernels/flash_attention_train_backward.rs``: the sequence
+Fields match Rust ``simulator/kernel/kernels/flash_attention_train_backward.rs``: the sequence
 length is
 part of the config and the number of equal-length sequences is the runtime input.
 """

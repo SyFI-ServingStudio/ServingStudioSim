@@ -125,7 +125,7 @@ def path_exists(reference: str, document: str) -> bool:
     known = tracked_files() | tracked_directories()
     if reference in known:
         return True
-    for base in (Path(document).parent, Path("simulator/src"), Path("simulator/engine/src")):
+    for base in (Path(document).parent, Path("simulator")):
         if (ROOT / base / reference).exists():
             return True
     return any(name.endswith("/" + reference) for name in known)
@@ -173,7 +173,7 @@ def test_references_exist(document: str) -> None:
 
 def test_a_stale_reference_is_found() -> None:
     text = (
-        "`simulator/src/gone.rs` `just gone` `Gone::build` [link](gone.md)\n"
+        "`simulator/gone.rs` `just gone` `Gone::build` [link](gone.md)\n"
         "```bash\njust gone-too\n```\n"
     )
     assert sorted(missing_references("README.md", text)) == [
@@ -181,7 +181,7 @@ def test_a_stale_reference_is_found() -> None:
         "gone.md",
         "just gone",
         "just gone-too",
-        "simulator/src/gone.rs",
+        "simulator/gone.rs",
     ]
 
 

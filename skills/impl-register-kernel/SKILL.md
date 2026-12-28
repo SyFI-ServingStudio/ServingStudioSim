@@ -6,7 +6,7 @@ description: >-
   current profiling/ contracts: per-kind kernel module, co-located Args schema,
   lazy RunnerRef, BackendSupport, runner contract, tests, and no shared
   profile.db writes unless authorized. Does not cover Torch semantic reference
-  design, framework research, or Rust timing/cache wiring.
+  design, framework research, or Rust kernel/cache wiring.
 ---
 
 # Impl Register Kernel

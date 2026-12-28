@@ -28,7 +28,7 @@ For every part of the model, ask: is it measured, or built from things that are?
 One session with parallel subagents: `dev-parallelize-arch-addition`.
 
 Background: `doc/detailed_design/L2.md` (op), `doc/detailed_design/L3.md` (program),
-`doc/detailed_design/L4.md` (compiled model), `simulator/engine/src/unison/README.md` (code
+`doc/detailed_design/L4.md` (compiled model), `simulator/language/README.md` (code
 map).
 
 ## Modeling rules

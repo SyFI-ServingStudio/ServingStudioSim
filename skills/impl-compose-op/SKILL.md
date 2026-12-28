@@ -1,7 +1,7 @@
 ---
 name: impl-compose-op
 description: >-
-  Write an L2 op under simulator/engine/src/op/ over L1 kernels that already build.
+  Write an L2 op under simulator/op/ over L1 kernels that already build.
   Not for adding the kernel (top-add-kernel) or the model program (impl-compose-arch).
 ---
 
@@ -16,8 +16,8 @@ Read `doc/detailed_design/L2.md` first.
 ## 1. Look for an existing op
 
 ```bash
-grep -n "pub use" simulator/engine/src/op/mod.rs
-grep -rln "<KernelName>Kernel" simulator/engine/src/op/
+grep -n "pub use" simulator/op/lib.rs
+grep -rln "<KernelName>Kernel" simulator/op/
 ```
 
 Use an existing op when it launches the same kernels with the same Input. A
@@ -37,7 +37,7 @@ If no kernel measures the launch, stop and run `top-add-kernel`.
 
 ## 2. Write an atomic op
 
-Copy `simulator/engine/src/op/silu_and_mul.rs`. It has three parts.
+Copy `simulator/op/silu_and_mul.rs`. It has three parts.
 
 **The function the model calls**, `silu_and_mul(name, gate_up, intermediate)`:
 
@@ -48,7 +48,7 @@ Copy `simulator/engine/src/op/silu_and_mul.rs`. It has three parts.
 - Call `dsl::record_op(name, description, reads, new_outputs, in_place_writes)`. It
   returns the output tensors. List every tensor the launch reads, weights too.
   A buffer the launch updates goes in `in_place_writes`.
-- If `op/math.rs` has an `OpMath` variant for the operation, use
+- If `language/recording/math.rs` has an `OpMath` variant for the operation, use
   `dsl::record_op_with_math`, so the program report can state its formula.
 
 **The `OpDescription`**, what the recording keeps:
@@ -78,12 +78,12 @@ If the op is one launch with one rule for its Input, the helper
 `op/single_launch.rs` (`SingleLaunch`, `LaunchRule`) saves the two structs.
 
 A kernel whose Input type no op has used also needs a line in `log_inputs!` in
-`simulator/engine/src/timing/slot_input.rs`.
+`simulator/kernel/slot_input.rs`.
 
 ## 3. Write a compound op
 
-Use `simulator/engine/src/op/attention.rs` with
-`simulator/engine/src/op/compound/flashinfer_attention.rs` as the example. The first
+Use `simulator/op/attention.rs` with
+`simulator/op/compound/flashinfer_attention.rs` as the example. The first
 records the call and looks up the backends. The second holds the kernels and the
 cost math, with its own `build`, `compile` and `eval`.
 
@@ -101,7 +101,7 @@ because the engine never writes the score matrix.
 
 ## 4. Register it
 
-In `simulator/engine/src/op/mod.rs` add `mod <name>;` and
+In `simulator/op/lib.rs` add `mod <name>;` and
 `pub use <name>::<function>;`. A compound file also gets a `pub mod` line in
 `op/compound/mod.rs`.
 
@@ -111,8 +111,8 @@ Add the kernel kind and backend to `alignment/kernel_names.yaml` if they are mis
 ## 5. Test
 
 ```bash
-uv run cargo check -p engine --tests
-uv run cargo test --release -p engine --lib op
+uv run cargo check -p kernel -p language -p op --tests
+uv run cargo test --release -p op --lib
 ```
 
 - Test the Input math against numbers worked out by hand, including an empty batch

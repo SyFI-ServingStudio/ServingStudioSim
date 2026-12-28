@@ -1,7 +1,7 @@
 """FlashInfer MNNVL two-sided MoE all-to-all kernel kind.
 
 Wire string: ``"moe_alltoall"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/moe_alltoall.rs``.
+``simulator/kernel/kernels/moe_alltoall.rs``.
 
 This is the transfer vLLM actually runs for expert parallelism when started with
 ``--all2all-backend=flashinfer_nvlink_two_sided``: ``MnnvlMoe.mnnvl_moe_alltoallv``

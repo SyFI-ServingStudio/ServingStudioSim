@@ -1,7 +1,7 @@
 """DeepInfer's standalone mHC post (TileKernels ``mhc_post_fwd``).
 
 Wire string: ``"mhc_post"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/mhc_post.rs``.
+``simulator/kernel/kernels/mhc_post.rs``.
 
 One ``mhc_post_fwd_cuda_kernel`` launch: the finished sub-layer's output is
 mixed into the residual streams, ``streamⱼ ← postⱼ · x + Σᵢ combᵢⱼ · streamᵢ``.

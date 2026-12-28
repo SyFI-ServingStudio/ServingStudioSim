@@ -1,7 +1,7 @@
 """DeepGEMM's fused MoE router (``deep_gemm.bf16_mega_gate``).
 
 Wire string: ``"mega_gate"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/mega_gate.rs``.
+``simulator/kernel/kernels/mega_gate.rs``.
 
 One ``sm100_bf16_mega_gate_impl`` launch per MoE layer and GPU computes the
 router logits (bf16 hidden states times the bf16 gate weight, fp32

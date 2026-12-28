@@ -2,7 +2,7 @@
 one iteration, call by call in the recorded order.
 
 The preset is expanded as for a run, and one pool's arch goes to the binary's `unison-kernels`,
-which builds the program through the simulator's own entry (`unison::deployment`) and evaluates
+which builds the program through the simulator's own entry (`programs`) and evaluates
 one batch. Structure only: no profile.db and no GPU, so a kernel is listed with every backend it
 may run on, not the fastest one.
 """

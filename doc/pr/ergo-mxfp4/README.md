@@ -25,7 +25,7 @@
 Four new L1 kinds, two extended L1 kinds, and eight reused L1 kinds cover all 83 kernels (`6,393` specs, `0` missing on `NVIDIA B200`):
 
 - **New kinds (4):**
-  - `mega_moe_relu2_postnorm`: SM100 DeepGEMM MegaMoE fused dispatch + MXFP4 up-proj + ReLU^2 + MXFP4 down-proj + combine + post-norm (`profiling/kernels/mega_moe_relu2_postnorm.py`, `profiling/runners/moe/mega_moe_relu2_postnorm.py`, `simulator/src/timing/kernels/mega_moe_relu2_postnorm.rs`).
+  - `mega_moe_relu2_postnorm`: SM100 DeepGEMM MegaMoE fused dispatch + MXFP4 up-proj + ReLU^2 + MXFP4 down-proj + combine + post-norm (`profiling/kernels/mega_moe_relu2_postnorm.py`, `profiling/runners/moe/mega_moe_relu2_postnorm.py`, `simulator/timing/kernels/mega_moe_relu2_postnorm.rs`).
   - `fused_ag_gemm`: PyTorch SymmMem fused all-gather + GEMM (`vllm_symm_mem`, `M >= 2048` via `VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS=2048`) captured inside a CUDA graph with GPU-side rank sync (`torch.cuda._sleep` + 1-elem `all_reduce`).
   - `cute_gemm_rs`: CuTe-DSL fused GEMM + reduce-scatter (`vllm_cutedsl`, `M >= 1024` via `VLLM_ENABLE_GEMM_RS=1`) captured inside a CUDA graph with GPU-side rank sync.
   - `sandwich_gated_residual_rms_norm`: Ergo's Triton `_residual_norm_kernel` (`vllm_triton`).

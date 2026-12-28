@@ -5,7 +5,7 @@ string ``KIND``, the ``ElementwiseArgs`` schema, and the ``register(...)`` call
 that wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"elementwise"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/elementwise.rs`` and the Python facade stem used
+``simulator/kernel/kernels/elementwise.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_elementwise_times`` /
 ``count_missing_elementwise``.
 

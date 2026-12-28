@@ -2,7 +2,7 @@
 
 Wire string: ``"sparse_mla_norm_rope_cast_prefill"`` -- matches Rust
 ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/sparse_mla_norm_rope_cast_prefill.rs``.
+``simulator/kernel/kernels/sparse_mla_norm_rope_cast_prefill.rs``.
 
 One ``sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::fwd_kernel``
 launch per layer and GPU: FlashMLA's ``fused_norm_rope_attn_rope_cast.prefill``

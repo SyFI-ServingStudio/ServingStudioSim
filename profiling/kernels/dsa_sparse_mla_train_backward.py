@@ -4,7 +4,7 @@ MQA form: one latent KV head shared by every query head, each query attending to
 selected_k indexer-chosen keys. Reads q, the full-sequence latent kv, the selected
 indices, the forward output and logsumexp, and the output gradient; writes dq and dkv
 (keys selected by several queries accumulate). Wire string and fields match Rust
-``simulator/engine/src/timing/kernels/dsa_sparse_mla_train_backward.rs``.
+``simulator/kernel/kernels/dsa_sparse_mla_train_backward.rs``.
 """
 
 from __future__ import annotations

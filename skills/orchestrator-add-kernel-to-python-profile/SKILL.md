@@ -1,6 +1,6 @@
 ---
 name: orchestrator-add-kernel-to-python-profile
-description: Use when owning the Python-side ServingStudio Sim L1 profiling work for a new kernel kind or a new backend of an existing kind, either as the coordinator who writes implementer briefs or as the agent a whole kernel was handed to. Defines the steps, their completion checks, and the order of Torch reference work before framework backends. It does not cover Rust timing/cache wiring.
+description: Use when owning the Python-side ServingStudio Sim L1 profiling work for a new kernel kind or a new backend of an existing kind, either as the coordinator who writes implementer briefs or as the agent a whole kernel was handed to. Defines the steps, their completion checks, and the order of Torch reference work before framework backends. It does not cover Rust kernel/cache wiring.
 ---
 
 # Orchestrator Add Kernel To Python Profile
@@ -11,7 +11,7 @@ It is written for the orchestrator who briefs an implementer. When a whole
 kernel was handed to you (`top-add-kernel`), you own it: do the steps yourself
 and run their checks yourself.
 
-This skill deliberately stops before Rust timing/cache wiring. Any Rust
+This skill deliberately stops before Rust kernel/cache wiring. Any Rust
 `KernelSpec`, cache, bridge, or simulator integration belongs to a later skill.
 
 ## Verification Ownership

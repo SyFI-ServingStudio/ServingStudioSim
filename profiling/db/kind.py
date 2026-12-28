@@ -10,7 +10,7 @@ enum to extend — enumerate registered kinds via
 
 ``KernelKind`` is a type alias for ``str`` rather than a ``StrEnum`` so that
 adding a kernel does not require editing this file (symmetric with the Rust
-``pub type KernelKind = &'static str;`` in ``simulator/engine/src/timing/bridge``).
+``pub type KernelKind = &'static str;`` in ``simulator/kernel/bridge``).
 """
 
 from __future__ import annotations

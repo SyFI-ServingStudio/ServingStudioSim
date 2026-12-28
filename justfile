@@ -39,7 +39,7 @@ test-cpu workers="16": sync
     #!/usr/bin/env bash
     set -uo pipefail
     rust_log="$(mktemp "${TMPDIR:-/tmp}/test-cpu-rust.XXXXXX")"
-    LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync cargo test -p simulator -p engine -p 'model-*' --lib >"$rust_log" 2>&1 &
+    LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync cargo test -p common -p kernel -p contract -p language -p op -p 'model-*' -p simulator --lib --test compiler >"$rust_log" 2>&1 &
     rust_pid=$!
     uv run --no-sync pytest -m "not gpu and not agent and not bench and not presets" -n {{workers}}
     pytest_rc=$?
@@ -72,7 +72,7 @@ test-agent: sync
 # bench tier — separate perf step: sim-speed (warn-only) + Rust release microbenches (ignored).
 test-bench: build-release
     uv run --no-sync pytest -m bench
-    LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync cargo test -p simulator -p engine -p 'model-*' --release -- --ignored --nocapture
+    LD_LIBRARY_PATH="{{libdir}}:${LD_LIBRARY_PATH:-}" uv run --no-sync cargo test -p common -p kernel -p contract -p language -p op -p 'model-*' -p simulator --release -- --ignored --nocapture
 
 # Main correctness gate (cpu + presets + gpu). Full validation also runs `just test-bench`.
 test-all: test-cpu test-presets test-gpu

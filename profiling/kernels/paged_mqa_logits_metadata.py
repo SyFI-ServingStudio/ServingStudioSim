@@ -1,7 +1,7 @@
 """DeepGEMM's schedule for the dense paged decode indexer logits (SM100 varlen).
 
 Wire string: ``"paged_mqa_logits_metadata"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/engine/src/timing/kernels/paged_mqa_logits_metadata.rs``.
+``KernelSpec::KIND`` in ``simulator/kernel/kernels/paged_mqa_logits_metadata.rs``.
 
 ``deep_gemm.get_paged_mqa_logits_metadata(klen.unsqueeze(1), block_size,
 num_sms, indices=query_indices)``: one single-CTA

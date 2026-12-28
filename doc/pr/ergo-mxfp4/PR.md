@@ -18,10 +18,10 @@ What it adds:
 - **Archs and worklets.**
   - `ergo_vllm_mxfp4_tp_attn_ep_moe_dspark` and non-spec
     `ergo_vllm_mxfp4_tp_attn_ep_moe`
-    (`simulator/src/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs`, 85 CostTree
+    (`simulator/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs`, 85 CostTree
     leaves on DSpark k=8), supporting `dp_size >= 1` (`TP8/EP8`, `TP4xDP2/EP8`,
     `TP2xDP4/EP8`, `TP1xDP8/EP8`) across `unified` and `pd` deployments.
-  - `ergo_vllm_mxfp4_pp` (`simulator/src/arch/ergo_vllm_mxfp4_pp.rs`), 8-stage
+  - `ergo_vllm_mxfp4_pp` (`simulator/arch/ergo_vllm_mxfp4_pp.rs`), 8-stage
     pipeline-parallel (`PP8`, `TP=1/EP=1`, `deployment: pp`), splitting 64
     layers uniformly into 8 layers/stage (2 global NoPE + 6 SWA-512 per stage).
   - L3 worklets (`ergo_attn_tp.rs`, `ergo_dense_mlp_tp.rs`,
@@ -68,7 +68,7 @@ What it adds:
     `manifest.json`; 0 subsumptions, 0 conflicts) and measured decode
     (`1.0145`) / piecewise-prefill (`1.0542`) GPU duty-cycle multipliers.
 - **Supporting fixes.**
-  - `simulator/src/timing/kernels/elementwise.rs`: `MAX_ELEMENTWISE_TOTAL_BYTES`
+  - `simulator/timing/kernels/elementwise.rs`: `MAX_ELEMENTWISE_TOTAL_BYTES`
     (128 GiB) `infeasible_mask` guard so infeasible 160 GiB single-GPU sweep
     cells fail as infeasible instead of OOMing during profiling.
   - `profiling/container/enroot_build.py`: unlink `/etc/rc` after `enroot create`
@@ -189,7 +189,7 @@ Each gap is detailed in [`README.md`](README.md#known-gaps).
   support. Existing rows and other archs' predictions are unchanged.
 - `flashinfer_attn_rect` / `fa4_block_rect`: add BF16 support; existing FP8
   identities and rows are unchanged.
-- `simulator/src/timing/kernels/elementwise.rs`: add `infeasible_mask` for
+- `simulator/timing/kernels/elementwise.rs`: add `infeasible_mask` for
   specs whose single-GPU `input + output` buffer exceeds 128 GiB
   (`MAX_ELEMENTWISE_TOTAL_BYTES`). Feasible specs are unaffected.
 - `profiling/container/enroot_build.py`: unlink `/etc/rc` on `enroot create`

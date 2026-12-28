@@ -1,7 +1,7 @@
 ---
 name: impl-wire-kernel-to-rust
 description: >-
-  Use when implementing the Rust timing/cache wiring for a ServingStudio Sim L1 kernel
+  Use when implementing the Rust kernel/cache wiring for a ServingStudio Sim L1 kernel
   after the orchestrator has validated the Python profiling handoff and selected
   the Rust Config/Input/cache shape. Covers KernelSpec implementation,
   sweep/enumerate/cache wiring, mod.rs exports, slot_input logging, Rust tests,
@@ -11,8 +11,8 @@ description: >-
 
 # Impl Wire Kernel To Rust
 
-You are the implementer for Rust timing/cache wiring under
-`simulator/engine/src/timing/`. The orchestrator should provide the Python-to-Rust
+You are the implementer for Rust kernel/cache wiring under
+`simulator/kernel/`. The orchestrator should provide the Python-to-Rust
 handoff and the chosen Rust shape: `KIND`, backends, args fields, Config/Input
 split, dtype axes, sweep grid, cache kind, and any infeasible-mask decision.
 
@@ -22,21 +22,21 @@ Do not change Python profiling code in this skill.
 
 Read the local implementation before editing:
 
-- `simulator/engine/src/timing/README.md`
-- the closest `simulator/engine/src/timing/kernels/<kind>.rs`
-- `simulator/engine/src/timing/kernels/engine.rs`
-- `simulator/engine/src/timing/kernels/mod.rs`
-- `simulator/engine/src/timing/slot_input.rs`
-- `simulator/engine/src/timing/sweep.rs`
-- `simulator/engine/src/timing/cache/mod.rs`
+- `simulator/kernel/README.md`
+- the closest `simulator/kernel/kernels/<kind>.rs`
+- `simulator/kernel/kernels/engine.rs`
+- `simulator/kernel/kernels/mod.rs`
+- `simulator/kernel/slot_input.rs`
+- `simulator/kernel/sweep.rs`
+- `simulator/kernel/cache/mod.rs`
 
 ## Expected Write Scope
 
 Normally edit only:
 
-- `simulator/engine/src/timing/kernels/<kind>.rs`;
-- `simulator/engine/src/timing/kernels/mod.rs`;
-- `simulator/engine/src/timing/slot_input.rs` if the input can reach a cost-log leaf.
+- `simulator/kernel/kernels/<kind>.rs`;
+- `simulator/kernel/kernels/mod.rs`;
+- `simulator/kernel/slot_input.rs` if the input can reach a cost-log leaf.
 
 Stop and ask before adding a new cache variant, new derive behavior, bridge
 core behavior, central kind registry, or op that calls the kernel.
@@ -107,9 +107,9 @@ independent production operations still need distinct kinds/slots.
 Wire only the required Rust surfaces:
 
 - add `pub mod <kind>;` and `pub use ...` exports in
-  `simulator/engine/src/timing/kernels/mod.rs`;
+  `simulator/kernel/kernels/mod.rs`;
 - add `SlotInput` import and `log_inputs!` entry in
-  `simulator/engine/src/timing/slot_input.rs` when the kernel's Input can reach an
+  `simulator/kernel/slot_input.rs` when the kernel's Input can reach an
   evaluated leaf;
 - do not add a central kind enum or match for `kernel-query`; `register_kernel!`
   and `inventory` own discovery.
@@ -126,7 +126,7 @@ it catches.
 Run:
 
 ```bash
-uv run cargo test -p engine --lib timing
+uv run cargo test -p kernel --lib
 ```
 
 If a simulator binary is needed, build it:

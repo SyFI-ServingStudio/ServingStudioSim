@@ -5,7 +5,7 @@ string ``KIND``, the ``AllReduceArgs`` schema, and the ``register(...)`` calls
 that wire the ``nccl`` and ``nvshmem`` backends into ``profiling.db.registry``.
 
 Wire string: ``"all_reduce"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/all_reduce.rs`` and the Python facade stem used
+``simulator/kernel/kernels/all_reduce.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_all_reduce_times`` /
 ``count_missing_all_reduce``.
 

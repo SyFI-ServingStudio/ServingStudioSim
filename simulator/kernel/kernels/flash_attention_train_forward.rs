@@ -1,0 +1,103 @@
+//! `flash_attention_train_forward`: reads query/key/value, writes the output and, for the backward, the fp32 logsumexp per (token, head).
+//!
+//! Fixed-length causal attention for training (Megatron-LM through Transformer Engine, on FlashAttention / cuDNN). All
+//! sequences of a micro-batch have the same length, so the length is in the Config and the sequence count is the Input.
+//!
+//! The payload fields (backend, num_sequences, sequence_length, num_qo_heads, num_kv_heads, head_dim, causal, dtype) match
+//! the Python `FlashAttentionTrainForwardArgs`.
+
+use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::cache::CacheKind;
+use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::sweep::{Axis, SweepGrid};
+use crate::{Dim, KernelConfig, SweepCoords};
+
+#[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FlashAttentionTrainForwardKernelConfig {
+    #[serde(deserialize_with = "de_backends")]
+    pub backends: Vec<&'static str>,
+    pub gpu_name: String,
+    /// Query heads on this rank (after the TP split).
+    pub num_qo_heads: Dim,
+    /// Key/value heads on this rank (after the TP split).
+    pub num_kv_heads: Dim,
+    pub head_dim: Dim,
+    /// Tokens per sequence (the training sequence length).
+    pub sequence_length: u32,
+    pub causal: bool,
+    #[compute_dtype]
+    pub dtype: DType,
+}
+
+#[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
+pub struct FlashAttentionTrainForwardKernelInput {
+    /// Sequences in one micro-batch.
+    pub num_sequences: u32,
+}
+
+pub struct FlashAttentionTrainForwardSpec;
+
+impl KernelSpec for FlashAttentionTrainForwardSpec {
+    type Config = FlashAttentionTrainForwardKernelConfig;
+    type Input = FlashAttentionTrainForwardKernelInput;
+
+    const KIND: KernelKind = "flash_attention_train_forward";
+
+    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+        // 1 .. 512 sequences.
+        SweepGrid::new(vec![Axis::pow2(0, 9)])
+    }
+
+    fn cache_kind(_backend: &'static str) -> CacheKind {
+        CacheKind::Cache1DLinear
+    }
+
+    fn enumerate(config: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
+        grid.expand_1d(|num_sequences| {
+            ArgsPayload::new()
+                .with("backend", backend)
+                .with("num_sequences", num_sequences as u32)
+                .with("sequence_length", config.sequence_length)
+                .with("num_qo_heads", config.num_qo_heads.get())
+                .with("num_kv_heads", config.num_kv_heads.get())
+                .with("head_dim", config.head_dim.get())
+                .with("causal", config.causal)
+                .with("dtype", config.dtype.as_str())
+        })
+    }
+}
+
+register_kernel!(FlashAttentionTrainForwardKernel, FlashAttentionTrainForwardSpec);
+
+
+#[cfg(test)]
+mod tests {
+    use super::{FlashAttentionTrainForwardKernelConfig, FlashAttentionTrainForwardSpec};
+    use crate::kernels::engine::KernelSpec;
+    use crate::bridge::DType;
+    use crate::Dim;
+
+    fn config() -> FlashAttentionTrainForwardKernelConfig {
+        FlashAttentionTrainForwardKernelConfig { backends: vec!["placeholder"], gpu_name: "B200".to_string(), num_qo_heads: Dim::lit(16), num_kv_heads: Dim::lit(4), head_dim: Dim::lit(128), sequence_length: 8192, causal: true, dtype: DType::Bf16 }
+    }
+
+    #[test]
+    fn sweep_grid_has_expected_points() {
+        let grid = FlashAttentionTrainForwardSpec::sweep_grid(&config());
+        assert_eq!(grid.axes().len(), 1);
+        assert_eq!(grid.axes()[0].len(), 10);
+    }
+
+    /// These payload fields are the contract with the Python `FlashAttentionTrainForwardArgs`.
+    #[test]
+    fn enumerate_emits_contract_fields() {
+        let config = config();
+        let payloads = FlashAttentionTrainForwardSpec::enumerate(&config, &FlashAttentionTrainForwardSpec::sweep_grid(&config), "placeholder");
+        let mut fields: Vec<&str> = payloads[0].fields().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        let mut expected = vec!["backend", "num_sequences", "sequence_length", "num_qo_heads", "num_kv_heads", "head_dim", "causal", "dtype"];
+        expected.sort_unstable();
+        assert_eq!(fields, expected);
+        assert_eq!(payloads[0].backend(), Some("placeholder"));
+    }
+}

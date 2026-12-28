@@ -68,7 +68,7 @@ KIND = "compressed_sparse_mla_rope_cast"
 # q_pad_kv_rope_mxfp8_insert writes the window cache. mxfp8: 512 FP8 E4M3
 # values, then 16 UE8M0 scales (one per 32 dims). nvfp4: 512 E2M1 values
 # packed two per byte, then 32 scale bytes. Rust:
-# timing/kernels/compressed_sparse_mla_rope_cast.rs MXFP8_RECORD_BYTES and
+# kernel/kernels/compressed_sparse_mla_rope_cast.rs MXFP8_RECORD_BYTES and
 # NVFP4_RECORD_BYTES.
 MXFP8_RECORD_BYTES = 512 + 16
 NVFP4_RECORD_BYTES = 256 + 32

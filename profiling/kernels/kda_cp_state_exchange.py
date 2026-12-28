@@ -1,7 +1,7 @@
 """KDA context-parallel state exchange: a prefix scan of affine state maps over ranks.
 
 Wire string ``"kda_cp_state_exchange"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/kda_cp_state_exchange.rs`` and the facade stem
+``simulator/kernel/kernels/kda_cp_state_exchange.rs`` and the facade stem
 ``get_kda_cp_state_exchange_times``.
 
 A KDA layer split by context parallelism over ``num_gpus`` ranks runs each

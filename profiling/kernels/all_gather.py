@@ -5,7 +5,7 @@ string ``KIND``, the ``AllGatherArgs`` schema, and the ``register(...)`` call
 that wires the ``nccl`` backend into ``profiling.db.registry``.
 
 Wire string: ``"all_gather"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/all_gather.rs`` and the facade stem that
+``simulator/kernel/kernels/all_gather.rs`` and the facade stem that
 generates ``get_all_gather_times`` / ``count_missing_all_gather``.
 
 Training uses it for FSDP parameter all-gathers and context-parallel activation

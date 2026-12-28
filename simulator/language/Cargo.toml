@@ -1,0 +1,23 @@
+[package]
+name = "language"
+version = "0.1.0"
+edition = "2021"
+description = "L3 and L4: the Unison language (recording) and its compiler"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = "1"
+contract = { path = "../contract" }
+cost-tree = { path = "../cost-tree" }
+inventory = "0.3"
+kernel = { path = "../kernel" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+unison-derive = { path = "../derive/unison-derive" }
+
+[dev-dependencies]
+op = { path = "../op" }

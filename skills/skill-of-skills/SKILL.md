@@ -74,7 +74,7 @@ top-add-kernel - add an L1 kernel end to end; one kernel is one delegated task (
 ├── orchestrator-add-kernel-to-python-profile - plan and verify Python profiling
 │   ├── dev-explore-kernel - search vLLM/SGLang/FlashInfer for a source to wrap (shared)
 │   └── impl-register-kernel - register a Python profiler kind or backend
-└── orchestrator-wire-kernel-to-rust - plan and verify Rust timing/cache wiring
+└── orchestrator-wire-kernel-to-rust - plan and verify Rust kernel/cache wiring
     ├── impl-wire-kernel-to-rust - implement KernelSpec and cache wiring
     └── impl-validate-kernel-cache - measure Rust cache fidelity
 

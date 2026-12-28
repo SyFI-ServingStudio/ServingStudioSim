@@ -12,9 +12,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use simulator::timing::bridge::KernelMetrics;
-use simulator::timing::cache::{Cache, Cache1DDirect, Cache1DLinear, Cache2DLinear};
-use simulator::timing::{Axis, SweepGrid};
+use kernel::bridge::KernelMetrics;
+use kernel::cache::{Cache, Cache1DDirect, Cache1DLinear, Cache2DLinear};
+use kernel::{Axis, SweepGrid};
 
 const ITERS: u32 = 5_000_000;
 

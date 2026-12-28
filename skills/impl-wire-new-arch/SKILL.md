@@ -14,7 +14,7 @@ program from `impl-compose-arch`. `doc/detailed_design/L4.md` shows the path.
 Copy the closest existing model at every step. `llama3_dense_tp` is the smallest: search for
 `Llama3DenseTp` and `llama3_dense_tp`.
 
-## 1. Arch: `simulator/models/<name>/src/archs/<type>.rs`
+## 1. Arch: `simulator/models/<name>/archs/<type>.rs`
 
 One file per `arch` type, named after it. It holds:
 
@@ -29,7 +29,7 @@ One file per `arch` type, named after it. It holds:
 
 What several archs of the model share goes in `archs/mod.rs`. No forward code belongs here.
 
-## 2. Selector: `simulator/src/arch_selector/config.rs`
+## 2. Selector: `simulator/arch_selector/config.rs`
 
 Add `Variant(<name>::archs::Variant)` to the enum of your kind and to the match in `arch()`:
 
@@ -40,7 +40,7 @@ Add `Variant(<name>::archs::Variant)` to the enum of your kind and to the match 
 
 The tag is the variant name in snake case. The launcher reads its schema from this enum.
 
-## 3. Program: `simulator/src/unison/deployment.rs`
+## 3. Program: `simulator/arch_selector/programs.rs`
 
 Add an arm that calls `arch.build(name, gpu, bridge)`:
 
@@ -52,10 +52,10 @@ Add an arm that calls `arch.build(name, gpu, bridge)`:
 | `attention_side`, `ffn_side` | AFD |
 
 `iterwise`, `speculative` and `pipeline` end in a catch-all error, so a missing arm
-compiles and fails at run time. `simulator/src/arch_selector/build.rs` calls these
+compiles and fails at run time. `simulator/arch_selector/build.rs` calls these
 functions; it needs no arm for a model.
 
-## 4. Worker: `simulator/src/deployment/`
+## 4. Worker: `simulator/deployment/`
 
 | File | Add |
 |---|---|
@@ -114,7 +114,7 @@ A golden is a file of recorded kernels, Inputs and results that later changes ar
 compared with. Read `tests/golden/arch/README.md`. Record every deployment that a
 preset uses:
 
-1. Add the tag to `arch_types!` in `simulator/src/unison/deployment_tests.rs`.
+1. Add the tag to `arch_types!` in `simulator/arch_selector/deployment_tests.rs`.
 2. Record:
 
 ```bash
@@ -128,7 +128,7 @@ file.
 
 What the deployments do not reach goes in the model's tests as a direct assertion that
 needs no golden: refused inputs, batches at the edge of a path, and that layer folding
-keeps the work (`assert_same_work` in `simulator/testing/src/test_support.rs`).
+keeps the work (`assert_same_work` in `simulator/testing/test_support.rs`).
 
 Record only what you have checked against the decision table: a golden keeps a wrong
 number as faithfully as a right one. Read the summary that the recording prints, then

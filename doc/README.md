@@ -64,8 +64,8 @@ state first appears; L6–L7 are routing and run infrastructure.
 One companion source sits alongside this folder:
 
 - **Per-module `README.md` files** live next to the code
-  (`simulator/src/*/README.md` and `simulator/engine/src/*/README.md`, starting with
-  [`unison/`](../simulator/engine/src/unison/README.md) for models; `profiling/`, `launcher/`, `analyzer/`,
+  (`simulator/README.md`, then `simulator/*/README.md`, starting with
+  [`language/`](../simulator/language/README.md) for models; `profiling/`, `launcher/`, `analyzer/`,
   `model/work/`, `alignment/`). They are the finest-grained, code-matching
   reference; when a README disagrees with these docs, the code — and the README
   next to it — wins.

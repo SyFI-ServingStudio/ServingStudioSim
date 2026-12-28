@@ -1,7 +1,7 @@
 """DeepInfer's unfused shifted mHC pre (``_hc_pre`` with ``hc_shifted``, before the layer norm).
 
 Wire string: ``"mhc_shifted_pre"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/mhc_shifted_pre.rs``.
+``simulator/kernel/kernels/mhc_shifted_pre.rs``.
 
 Five launches (``v4_modules/mhc_ops.py``): ``mhc_pre_apply_mix_fwd`` (collapse
 the streams with the pre mix carried from the previous sub-layer), DeepGEMM

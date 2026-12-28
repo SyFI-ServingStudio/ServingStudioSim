@@ -6,7 +6,7 @@ A request family (text generation, text to image, ...) is a Rust type parameter,
 The frontend parses nine families. Only text generation has workers: `LoadedTrace::into_current_text_frontend` refuses every other family before the
 bridge or any model is built.
 
-Code: `simulator/engine/src/common/request.rs`, `simulator/engine/src/common/request_family/`, `simulator/src/sim/frontend/`.
+Code: `simulator/common/request.rs`, `simulator/common/request_family/`, `simulator/sim/frontend/`.
 
 ## A request
 
@@ -70,7 +70,7 @@ names, and one file holds one family. `req-frontend` checks and parses the rows,
 
 `ReplayScheduler` sees only release facts, so pacing cannot depend on the work a request asks for. It combines three independent choices: when a unit
 becomes eligible (`ArrivalSchedule`), how many units may be active (`CapacityLimit`), and whether a round waits for the round before it
-(`SessionDependency`, set by the trace). Their rules, with cross-session edges and idle caps: `simulator/src/sim/README.md`.
+(`SessionDependency`, set by the trace). Their rules, with cross-session edges and idle caps: `simulator/sim/README.md`.
 
 Where each tag goes, and who reads it:
 
@@ -93,9 +93,9 @@ only the requests that arrived or were admitted.
 
 ## Add a family
 
-1. Define `Definition`, `Progress` and the completion rule in `simulator/engine/src/common/request_family/<direction>.rs`. Keep family fields out of
+1. Define `Definition`, `Progress` and the completion rule in `simulator/common/request_family/<direction>.rs`. Keep family fields out of
    `common/request.rs`.
-2. Implement `TraceDefinition` for it in `simulator/src/sim/frontend/schema.rs`, and add its variant to `LoadedTrace`.
+2. Implement `TraceDefinition` for it in `simulator/sim/frontend/schema.rs`, and add its variant to `LoadedTrace`.
 3. Write the L5 workers and the L6 `Flow<Definition>` for that type.
 4. Narrow the `LoadedTrace` variant to that flow, as `into_current_text_frontend` does for text.
 

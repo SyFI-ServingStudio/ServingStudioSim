@@ -1,0 +1,37 @@
+//! The ways this model can be deployed: one file per `arch` type, with its parameters and how they become a built model.
+//! `qwen3_attn_tp` is the attention side of a deployment that separates attention and FFN (AFD); `qwen3_ffn_moe` and `qwen3_fp8_ffn_moe`
+//! are its FFN side.
+
+mod qwen3_attn_tp;
+mod qwen3_ffn_moe;
+mod qwen3_fp8_ffn_moe;
+mod qwen3_moe_dp_attn_ep_ffn;
+mod qwen3_moe_fp8_dp_attn_ep_ffn;
+mod qwen3_vllm_moe_dp_attn_ep_ffn;
+
+use std::path::Path;
+
+use anyhow::Result;
+use model_shared::spec::ModelSpec;
+
+pub use qwen3_attn_tp::Qwen3AttnTp;
+pub use qwen3_ffn_moe::Qwen3FfnMoe;
+pub use qwen3_fp8_ffn_moe::Qwen3Fp8FfnMoe;
+pub use qwen3_moe_dp_attn_ep_ffn::Qwen3MoeDpAttnEpFfn;
+pub use qwen3_moe_fp8_dp_attn_ep_ffn::Qwen3MoeFp8DpAttnEpFfn;
+pub use qwen3_vllm_moe_dp_attn_ep_ffn::Qwen3VllmMoeDpAttnEpFfn;
+
+use crate::config::MoeModelCfg;
+
+/// The `routing` choices of an FFN side, which takes no measured popularity.
+const SYNTHETIC_ROUTING_KINDS: [&str; 2] = ["uniform", "random"];
+
+/// The checkpoint's config with the layer count that `sim_num_layers` or `num_layers` asks for (the layers' shapes stay the same, so
+/// neither is a cache key), and the precision that `fp8` selects.
+fn model_cfg(spec: &ModelSpec) -> Result<MoeModelCfg> {
+    let mut cfg = MoeModelCfg::from_json(Path::new(&spec.model_config))?;
+    if let Some(n) = spec.sim_num_layers.or(spec.num_layers) {
+        cfg.num_layers = n;
+    }
+    Ok(cfg.with_fp8(spec.fp8))
+}

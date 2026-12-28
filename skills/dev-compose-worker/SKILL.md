@@ -1,7 +1,7 @@
 ---
 name: dev-compose-worker
 description: >-
-  Plan, implement, or review an L5 worker under `simulator/src/worker/`: KV stores, admission,
+  Plan, implement, or review an L5 worker under `simulator/worker/`: KV stores, admission,
   execution adapters, shells, and `build_*_worker` recipes. Not for model programs or kernel costs.
 ---
 
@@ -9,7 +9,7 @@ description: >-
 
 Apply these rules to production L5 worker changes. Treat
 `doc/detailed_design/L5.md` as the canonical design and
-`simulator/src/worker/README.md` as the production tree guide. Git history may
+`simulator/worker/README.md` as the production tree guide. Git history may
 explain behavior only when the canonical design and production code leave a
 detail unclear; it never overrides them.
 
@@ -21,8 +21,8 @@ when the two overlap.
 Before editing:
 
 1. Read `doc/detailed_design/L5.md` completely.
-2. Read `simulator/src/worker/README.md`.
-3. Read `simulator/src/worker/iter_worker.rs`.
+2. Read `simulator/worker/README.md`.
+3. Read `simulator/worker/iter_worker.rs`.
 4. Read the target component and concrete family shell completely.
 5. Read every `build_*_worker.rs` recipe and L6 caller affected by the change.
 

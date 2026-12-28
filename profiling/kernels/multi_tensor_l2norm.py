@@ -4,7 +4,7 @@ kernel.
 Every element of the fp32 gradient is read once and one norm comes out. Multi-tensor
 kernels walk the tensor list in fixed chunks, so the cost depends on the total element
 count, not on how it is split into tensors. Wire string and fields match Rust
-``simulator/engine/src/timing/kernels/multi_tensor_l2norm.rs``.
+``simulator/kernel/kernels/multi_tensor_l2norm.rs``.
 """
 
 from __future__ import annotations

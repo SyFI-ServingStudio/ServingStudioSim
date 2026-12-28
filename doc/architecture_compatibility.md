@@ -4,7 +4,7 @@ The `type` of an `arch:` block selects a model program. A tag names more than a 
 boundaries the program follows are part of it. Parameters of a tag vary the layout within what the program supports.
 
 An unknown tag is a configuration error. `uv run python -m launcher list-params` prints every tag with its parameters, `model/arch_catalog.yaml` has the
-display names, and `simulator/src/arch_selector/config.rs` lists them (each one's parameters: `simulator/models/<name>/src/archs/<type>.rs`).
+display names, and `simulator/arch_selector/config.rs` lists them (each one's parameters: `simulator/models/<name>/archs/<type>.rs`).
 
 **Worker** is what deployment `unified` accepts. `speculative` means the program verifies drafts. `pp` means the tag runs under deployment `pp`, one
 model per stage.
@@ -98,5 +98,5 @@ Sparse attention, NVFP4 experts in one MegaMoE launch, DSpark drafts. With `draf
 
 ## Prefill and decode on separate GPUs
 
-Deployment `pd` pairs a prefill selector with a decode selector. The pairs it builds are the match in `simulator/src/deployment/pd.rs`: Llama 3 TP to
+Deployment `pd` pairs a prefill selector with a decode selector. The pairs it builds are the match in `simulator/deployment/pd.rs`: Llama 3 TP to
 TP or to DP attention, Ergo, and a pipeline-parallel prefill with a speculative decode of the same model.

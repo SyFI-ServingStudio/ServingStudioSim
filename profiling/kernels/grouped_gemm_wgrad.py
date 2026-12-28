@@ -3,7 +3,7 @@
 For each local expert g, ``weight_grad_g = input_gᵀ · output_grad_g``, where the
 reduction dimension is the m_g token rows routed to that expert. One grouped launch
 covers every local expert. Wire string and fields match Rust
-``simulator/engine/src/timing/kernels/grouped_gemm_wgrad.rs``; the fields are the forward
+``simulator/kernel/kernels/grouped_gemm_wgrad.rs``; the fields are the forward
 ``grouped_gemm`` schema, with per_group_batches now the inner dimension.
 """
 

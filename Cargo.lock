@@ -744,6 +744,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "common"
+version = "0.1.0"
+dependencies = [
+ "req-frontend",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "compression-codecs"
 version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -779,6 +788,18 @@ dependencies = [
  "getrandom 0.2.17",
  "once_cell",
  "tiny-keccak",
+]
+
+[[package]]
+name = "contract"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "kernel",
+ "schema-derive",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1368,25 +1389,6 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
-
-[[package]]
-name = "engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cost-tree",
- "inventory",
- "pyo3",
- "req-frontend",
- "schema-derive",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "timing-kernel-derive",
- "tracing",
- "unison-derive",
-]
 
 [[package]]
 name = "equivalent"
@@ -1979,6 +1981,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "cost-tree",
+ "inventory",
+ "pyo3",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "timing-kernel-derive",
+ "tracing",
+]
+
+[[package]]
+name = "language"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "contract",
+ "cost-tree",
+ "inventory",
+ "kernel",
+ "op",
+ "serde",
+ "serde_json",
+ "unison-derive",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2176,8 +2209,13 @@ name = "model-deepseek-v4"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2188,8 +2226,13 @@ name = "model-deepseek-v41"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2200,8 +2243,13 @@ name = "model-ergo"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2212,8 +2260,13 @@ name = "model-glm52"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2225,9 +2278,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "common",
+ "contract",
  "cost-tree",
- "engine",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2239,9 +2297,14 @@ name = "model-inkling"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "common",
+ "contract",
  "cost-tree",
- "engine",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2252,8 +2315,13 @@ name = "model-kimi-k31"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2264,8 +2332,13 @@ name = "model-llama3"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2276,8 +2349,13 @@ name = "model-mimo-v2"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2288,8 +2366,13 @@ name = "model-minimax-m4"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2301,8 +2384,13 @@ name = "model-qwen3-moe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2313,8 +2401,13 @@ name = "model-qwen35"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2325,8 +2418,13 @@ name = "model-qwen36-local"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
@@ -2337,18 +2435,41 @@ name = "model-qwen4-exp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
  "model-testing",
+ "op",
  "schema-derive",
  "serde",
  "serde_json",
 ]
 
 [[package]]
+name = "model-shared"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "op",
+ "schema-derive",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "model-testing"
 version = "0.1.0"
 dependencies = [
- "engine",
+ "contract",
+ "kernel",
+ "model-shared",
  "serde",
  "serde_json",
  "zstd",
@@ -2516,6 +2637,18 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
+
+[[package]]
+name = "op"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ordered-float"
@@ -3151,12 +3284,15 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "clap",
+ "common",
+ "contract",
  "cost-tree",
  "criterion",
  "csv",
  "dhat",
- "engine",
  "inventory",
+ "kernel",
+ "language",
  "memmap2",
  "model-deepseek-v4",
  "model-deepseek-v41",
@@ -3172,7 +3308,9 @@ dependencies = [
  "model-qwen35",
  "model-qwen36-local",
  "model-qwen4-exp",
+ "model-shared",
  "model-testing",
+ "op",
  "parquet",
  "pyo3",
  "req-frontend",

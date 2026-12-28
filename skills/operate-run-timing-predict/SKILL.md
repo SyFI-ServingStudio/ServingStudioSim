@@ -11,7 +11,7 @@ Use timing-predict to cost explicit batch shapes without running the
 discrete-event simulator. It builds the selected model CostTree and evaluates
 each case once. There is no request trace, scheduler, simulation clock, or SLO.
 
-Read `launcher/timing_predict.py` and `simulator/src/timing_predict.rs` when the
+Read `launcher/timing_predict.py` and `simulator/commands/timing_predict.rs` when the
 config or cases grammar is unclear.
 
 ## 1. Choose the selector

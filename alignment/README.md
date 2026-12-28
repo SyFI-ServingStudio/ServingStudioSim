@@ -889,7 +889,7 @@ its critical child, and the optimality ladder's R2 rung folds `Max → mean` and
 labels the gap "imbalance". Two different computations sharing one GPU are none
 of those things — same-device overlap makes wall time ≥ max(children), not ≤ —
 so the cost tree has a node of its own for it, `CostNode::Parallel`
-(`simulator/engine/src/timing/COST_TREE.md`).
+(`simulator/kernel/COST_TREE.md`).
 
 ## Alignment execution status
 

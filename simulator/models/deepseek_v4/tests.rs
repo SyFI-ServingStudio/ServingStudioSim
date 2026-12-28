@@ -1,0 +1,182 @@
+//! What the model refuses, and that its launches, schedule and evaluation agree. The numbers are in
+//! `tests/golden/arch/deployments/deepseek_v4_*`.
+
+use std::time::Instant;
+
+use super::model::{DeepseekV4Model, Deployment};
+use model_shared::spec::ModelSpec;
+use contract::{ArchGroupInput, IterwiseUnifiedModel, UnifiedArchInput};
+use crate::config::{DeepseekV4ModelCfg, DeepseekV4VllmParallel};
+use kernel::routing::RoutingDistribution;
+use kernel::PerfApiBridge;
+use language::batch::IterationBatch;
+use language::compile::CompiledProgram;
+use model_testing::test_support::{config_file, exact_totals, missing_profile_rows, tree_from, Evaluated};
+use language::compile::trace::mixed_durations;
+
+fn model_cfg() -> DeepseekV4ModelCfg {
+    let config = config_file("deepseek_v4_flash_0731.json");
+    let spec = ModelSpec { model_config: config.to_str().unwrap().into(), num_layers: None, sim_num_layers: None, fp8: true };
+    DeepseekV4ModelCfg::from_json(&config, &spec).unwrap()
+}
+
+/// The two public presets (overlapped and serial streams, no limit on tokens per step) and the two public_sim presets (8192 per step).
+fn cases() -> Vec<(&'static str, DeepseekV4VllmParallel)> {
+    let parallel = |serialize_streams, max_num_batched_tokens| DeepseekV4VllmParallel { ep_size: 4, nvl_num_gpu: 4, gpu_name: "NVIDIA H200".into(), serialize_streams, max_num_batched_tokens };
+    vec![
+        ("streams", parallel(false, 1_048_576)),
+        ("serial_streams", parallel(true, 1_048_576)),
+        ("streams_step8192", parallel(false, 8192)),
+        ("serial_streams_step8192", parallel(true, 8192)),
+    ]
+}
+
+fn build_model(parallel: &DeepseekV4VllmParallel, routing: &RoutingDistribution, bridge: &PerfApiBridge) -> DeepseekV4Model {
+    DeepseekV4Model::build("v4", Deployment::new(&model_cfg(), parallel, routing).unwrap(), bridge).unwrap()
+}
+
+fn group(prefill: &[(u32, u32)], decode: &[u32]) -> ArchGroupInput {
+    let prefill_tokens: u32 = prefill.iter().map(|&(_, append)| append).sum();
+    ArchGroupInput {
+        prefill_chunk_pairs: prefill.to_vec(),
+        decode_kv_lens: decode.to_vec(),
+        prefill_tokens,
+        decode_tokens: decode.len() as u32,
+        batch_tokens: prefill_tokens + decode.len() as u32,
+        ..Default::default()
+    }
+}
+
+fn input(groups: Vec<ArchGroupInput>) -> UnifiedArchInput {
+    UnifiedArchInput { tokens_per_source_rank: groups.iter().map(|group| group.batch_tokens).collect(), groups, ..Default::default() }
+}
+
+fn contexts(count: u32, first: u32) -> Vec<u32> {
+    (0..count).map(|index| first + 397 * index % 40_000).collect()
+}
+
+fn batches() -> Vec<(&'static str, UnifiedArchInput)> {
+    let same = |group: ArchGroupInput| input(vec![group; 4]);
+    let idle = || group(&[], &[]);
+    vec![
+        ("decode_1", same(group(&[], &contexts(1, 900)))),
+        ("decode_inside_window", same(group(&[], &[0, 2, 3, 126, 127, 128]))),
+        ("decode_64", same(group(&[], &contexts(64, 1200)))),
+        ("prefill_1", same(group(&[(0, 1)], &[]))),
+        ("prefill_128", same(group(&[(0, 128)], &[]))),
+        ("prefill_2048", same(group(&[(8192, 2048)], &[]))),
+        ("prefill_many", same(group(&[(0, 300), (8192, 900), (512, 77), (60_000, 501), (3, 130)], &[]))),
+        ("short_append_mixed", same(group(&[(4000, 1), (9000, 3)], &contexts(4, 1500)))),
+        ("mixed", same(group(&[(1024, 1024)], &contexts(24, 7001)))),
+        ("uneven_decode", input(vec![group(&[], &contexts(3, 2500)), group(&[], &contexts(30, 9000)), group(&[], &contexts(12, 700)), idle()])),
+        ("prefill_beside_decode", input(vec![group(&[], &contexts(16, 5000)), idle(), group(&[(2048, 1500)], &[]), group(&[(0, 90)], &contexts(3, 800))])),
+        ("busiest_rank_tied", input(vec![group(&[(0, 8)], &[]), group(&[], &contexts(8, 800)), idle(), idle()])),
+        ("idle", same(idle())),
+    ]
+}
+
+fn evaluate(model: &dyn IterwiseUnifiedModel, input: &UnifiedArchInput) -> Evaluated {
+    Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), input)
+}
+
+/// The launches an op reports agree with its evaluation: exactly the slots with time launch, a single launch has the recorded Input,
+/// and with a bridge the launches priced one by one add up to the evaluated time. Elementwise calls past the profiled grid are
+/// extrapolated by bandwidth in the evaluation, so their per-launch prices are not compared.
+fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBatch, evaluated: &Evaluated, bridge: Option<&PerfApiBridge>) {
+    const ELEMENTWISE_GRID_EDGE: u64 = 65_536;
+    let launches = compiled.slot_launches(batch);
+    let summed = bridge.map(|bridge| mixed_durations(compiled, batch, bridge, |_| 0.0));
+    for (index, slot) in compiled.tree().slots.iter().enumerate() {
+        let time = evaluated.slots[index].m.time_ms;
+        assert_eq!(launches[index].is_some(), time > 0.0, "{context} {}: launched {}, time {time}", slot.name, launches[index].is_some());
+        let Some(launched) = &launches[index] else { continue };
+        let recorded = &evaluated.inputs[index];
+        if let [only] = &launched.inputs[..] {
+            assert_eq!(&serde_json::to_value(only).unwrap(), recorded, "{context} {}", slot.name);
+        }
+        let past_grid = slot.kind == "elementwise" && recorded["num_tokens"].as_u64().unwrap() > ELEMENTWISE_GRID_EDGE;
+        if let Some(summed) = summed.as_ref().filter(|_| !past_grid) {
+            assert_eq!(summed.slots[index].m.time_ms, time, "{context} {}: sum of the launches", slot.name);
+        }
+    }
+}
+
+/// One batch per rank, rows that add up, no empty prefill, and contexts below the limit.
+#[test]
+fn refuses_bad_steps() {
+    for (case, parallel) in cases() {
+        let model = build_model(&parallel, &RoutingDistribution::uniform(256), &PerfApiBridge::structure_only());
+        for (name, batch) in batches() {
+            assert_eq!(model.check_input(&batch), Ok(()), "{case} {name}");
+        }
+        let mut wrong_rows = input(vec![group(&[(0, 10)], &[]); 4]);
+        wrong_rows.groups[0].batch_tokens = 11;
+        let refused = [
+            input(vec![group(&[(0, 10)], &[]); 3]),
+            wrong_rows,
+            input(vec![group(&[(7, 0)], &[]); 4]),
+            input(vec![group(&[(1_048_576, 1)], &[]); 4]),
+            input(vec![group(&[], &[1_048_576]); 4]),
+        ];
+        for (index, batch) in refused.iter().enumerate() {
+            assert!(model.check_input(batch).is_err(), "{case} refused {index}");
+        }
+    }
+}
+
+/// The public presets' popularity file, from the local HF cache.
+fn popularity() -> RoutingDistribution {
+    let hub_cache = std::env::var("HF_HUB_CACHE")
+        .or_else(|_| std::env::var("HF_HOME").map(|home| format!("{home}/hub")))
+        .unwrap_or_else(|_| format!("{}/.cache/huggingface/hub", std::env::var("HOME").unwrap()));
+    let path = format!("{hub_cache}/datasets--UW-SyFI--servingstudio-workload/snapshots/c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v4_flash/vllm/shape_grid_128/capture/20260822/popularity.json");
+    model_shared::routing::resolve_routing_source(model_shared::spec::RoutingKind::Popularity, None, 256, 4, 43, 6, Some(&path)).unwrap()
+}
+
+#[test]
+#[ignore = "needs profile.db, Python perf_api and the popularity file in the local HF cache"]
+fn v4_launches_and_schedule_agree_with_the_evaluation() {
+    let bridge = PerfApiBridge::new().unwrap();
+    for (case, parallel) in cases() {
+        let model = build_model(&parallel, &popularity(), &bridge);
+        for (name, batch) in batches() {
+            let context = format!("{case} {name}");
+            let actual = evaluate(&model, &batch);
+            let priced = ["decode_64", "prefill_2048", "mixed"].contains(&name).then_some(&bridge);
+            check_launches(&context, &model.compiled, &model.valid_batch(&batch), &actual, priced);
+            let exact = exact_totals(&actual.tree.root, &actual.slots)[0];
+            let scheduled = model.compiled.schedule_from_slots(&actual.slots).total_ms;
+            assert!((scheduled - exact).abs() <= 1e-12 * exact, "{context}: scheduled by stream {scheduled} vs cost tree {exact}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs profile.db, Python perf_api and the popularity file in the local HF cache"]
+fn v4_missing_profile_rows() {
+    for (case, parallel) in cases() {
+        println!("{case}: missing rows {:?}", missing_profile_rows(|bridge| drop(build_model(&parallel, &popularity(), bridge))));
+    }
+}
+
+/// Median time per evaluation (release).
+#[test]
+#[ignore = "timing; needs profile.db, Python perf_api and the popularity file in the local HF cache, and --release"]
+fn v4_eval_time() {
+    fn median_us(mut evaluate: impl FnMut()) -> f64 {
+        let mut samples: Vec<f64> = (0..4001).map(|_| {
+            let start = Instant::now();
+            evaluate();
+            start.elapsed().as_secs_f64() * 1e6
+        }).collect();
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+    let bridge = PerfApiBridge::new().unwrap();
+    let model = build_model(&cases()[0].1, &popularity(), &bridge);
+    for (name, batch) in batches().into_iter().filter(|(name, _)| ["decode_64", "prefill_2048", "mixed"].contains(name)) {
+        let (mut slots, mut scratch) = (Vec::new(), Vec::new());
+        let eval_us = median_us(|| { std::hint::black_box(model.eval_iter(&batch, &mut slots, &mut scratch)); });
+        println!("{name}: slots {}  median {eval_us:.2} us", model.compiled.n_slots());
+    }
+}

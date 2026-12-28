@@ -25,8 +25,8 @@ boundary decision.
 ## Step 2: diff against the nearest reference
 
 Do not judge every op from scratch. ServingStudio Sim already has canonical decompositions —
-the dense GQA transformer in `simulator/models/llama3/src/dense_tp.rs`, with
-its blocks in `simulator/engine/src/model/gqa_blocks.rs`, is the worked example. To see
+the dense GQA transformer in `simulator/models/llama3/dense_tp.rs`, with
+its blocks in `simulator/models/shared/gqa_blocks.rs`, is the worked example. To see
 the launches of any existing model, run `python -m launcher export` on its preset
 (`impl-compose-arch`). Find the closest existing
 reference decomposition, reuse its verdicts wholesale, and only give the

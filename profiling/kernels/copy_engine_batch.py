@@ -1,7 +1,7 @@
 """Copy-engine batched copy: one ``cuMemcpyBatchAsync`` of N pieces of P bytes.
 
 Wire string ``"copy_engine_batch"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/copy_engine_batch.rs`` and the facade stem
+``simulator/kernel/kernels/copy_engine_batch.rs`` and the facade stem
 ``get_copy_engine_batch_times`` / ``count_missing_copy_engine_batch``.
 
 The operation is the KV pool mover's byte path (``pp-impl/ssengine/kvpool/mover.py``

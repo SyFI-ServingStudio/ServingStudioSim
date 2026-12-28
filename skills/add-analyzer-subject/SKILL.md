@@ -117,7 +117,7 @@ Read these first and cite the sections you use:
     `analyzer/python/throughput/segment_plot.py`, or the simpler
     `analyzer/rust/src/utilization/series.rs` +
     `analyzer/python/utilization/util_plot.py`.
-- The `cost_log` schema (`simulator/src/log/README.md`) if your source is `cost_log`.
+- The `cost_log` schema (`simulator/log/README.md`) if your source is `cost_log`.
 
 ## Decide before coding
 

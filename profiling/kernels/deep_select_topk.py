@@ -1,7 +1,7 @@
 """DeepSelect's bf16 row top-k as DeepInfer's prefill indexer calls it.
 
 Wire string: ``"deep_select_topk"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/engine/src/timing/kernels/deep_select_topk.rs``.
+``simulator/kernel/kernels/deep_select_topk.rs``.
 
 ``deep_select.interface.topk(scores, top_k, sorted=False, end=..., indices_type
 =int32, sorted_index=True, output_idx=..., idx_oob_fill_value=-1,

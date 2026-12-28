@@ -1,7 +1,7 @@
 """DeepGEMM's non-gated ReLU² + post-expert RMSNorm fused EP MoE layer.
 
 Wire string: ``"mega_moe_relu2_postnorm"`` -- matches Rust ``KernelSpec::KIND``
-in ``simulator/engine/src/timing/kernels/mega_moe_relu2_postnorm.rs``.
+in ``simulator/kernel/kernels/mega_moe_relu2_postnorm.rs``.
 
 One launch of ``sm100_fp8_fp4_mega_moe_impl`` (via
 ``deep_gemm.fp8_fp4_mega_moe(..., activation="relu2",
