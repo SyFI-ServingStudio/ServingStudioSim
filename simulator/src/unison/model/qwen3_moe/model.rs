@@ -59,7 +59,7 @@ impl<'a> Qwen3Moe<'a> {
         let layers = (0..num_layers).map(|layer| Qwen3MoeLayer {
             attention: GqaAttentionBlock::new(&format!("layers.{layer}.attn_block"), shape.clone()),
             post_attention_norm: dsl::parameter(&format!("layers.{layer}.post_attn_norm.weight"), vec![model.hidden.clone()], model.dtype),
-            router: Linear::new(&format!("layers.{layer}.router"), model.num_experts.clone(), model.hidden.clone(), model.compute_dtype()),
+            router: Linear::new(&format!("layers.{layer}.router"), model.num_experts.clone(), model.hidden.clone(), model.dtype),
             experts: (0..deployment.experts.rank_count()).map(|rank| deployment.experts.experts(&format!("layers.{layer}.experts"), model, rank)).collect(),
         }).collect();
         Qwen3Moe {
@@ -68,7 +68,7 @@ impl<'a> Qwen3Moe<'a> {
             embedding: dsl::parameter("embedding.weight", vec![model.vocab.clone(), model.hidden.clone()], model.dtype),
             layers,
             final_norm: dsl::parameter("final_norm.weight", vec![model.hidden.clone()], model.dtype),
-            lm_head: Linear::new("lm_head", model.vocab.clone(), model.hidden.clone(), model.compute_dtype()),
+            lm_head: Linear::new("lm_head", model.vocab.clone(), model.hidden.clone(), model.dtype),
         }
     }
 

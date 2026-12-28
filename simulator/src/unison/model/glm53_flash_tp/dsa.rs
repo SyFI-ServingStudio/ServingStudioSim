@@ -8,7 +8,7 @@
 //!   as in vLLM 5629b2614's `glm5next/nvidia/sparse_indexer.py`, and are also priced as elementwise.
 //! - Everything inside attention uses the real rows (no CUDA graph padding).
 
-use crate::unison::model::glm53_flash_config::{CACHE_BLOCK_SIZE, Glm53FlashModelCfg, Glm53FlashVllmParallel, SELECTED_K};
+use crate::unison::model::glm53_flash_config::{CACHE_BLOCK_SIZE, Glm53FlashModelCfg, Glm53FlashQuant, Glm53FlashVllmParallel, SELECTED_K};
 use crate::timing::bridge::DType;
 use crate::timing::Dim;
 use crate::unison::batch::{BatchPredicate, RowCountSource};
@@ -213,8 +213,12 @@ impl DsaAttentionBlock {
         let index_head_dim = Dim::param("index_head_dim", model.index_head_dim);
         let prefix = format!("layers.{layer}.dsa");
         let weight = |name: &str, shape: Vec<Dim>| dsl::parameter(&format!("{prefix}.{name}.weight"), shape, ACTIVATION_DTYPE);
-        // fp8 with block scales in the checkpoint; the engine restores bf16 when it loads them.
-        let dequantized = |name: &str, shape: Vec<Dim>| dsl::parameter_converted_from(&format!("{prefix}.{name}.weight"), shape, ACTIVATION_DTYPE, Some(DType::Fp8E4m3));
+        // The FP8 checkpoint has them in fp8 with block scales, and the engine restores bf16 when it loads them; the NVFP4 one in bf16.
+        let checkpoint_dtype = match model.quant {
+            Glm53FlashQuant::Fp8Block => DType::Fp8E4m3,
+            Glm53FlashQuant::Nvfp4 => DType::Bf16,
+        };
+        let dequantized = |name: &str, shape: Vec<Dim>| dsl::parameter_converted_from(&format!("{prefix}.{name}.weight"), shape, ACTIVATION_DTYPE, Some(checkpoint_dtype));
         // bf16 in the checkpoint; the engine converts them to fp32.
         let widened = |name: &str, shape: Vec<Dim>| dsl::parameter_converted_from(&format!("{prefix}.{name}"), shape, DType::Fp32, Some(DType::Bf16));
         let index_key_norm = |name: &str| widened(&format!("indexer.k_norm.{name}"), vec![index_head_dim.clone()]);

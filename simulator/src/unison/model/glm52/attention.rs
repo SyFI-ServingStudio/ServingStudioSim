@@ -142,7 +142,9 @@ impl SparseMlaBlock {
             o_proj: linear("o_proj", vec![hidden.clone(), heads.clone() * v_head]),
             indexer_weights: computes_index.then(|| IndexerWeights {
                 q_proj: linear("indexer.q_proj", vec![index_heads.clone() * index_head_dim.clone(), q_lora.clone()]),
-                key_and_weights: linear("indexer.key_and_weights", vec![index_head_dim.clone() + index_heads.clone(), hidden]),
+                // The engine fuses wk with the bf16 weights_proj, so it converts an fp8 wk to bf16 when it loads it.
+                key_and_weights: dsl::parameter_converted_from(&format!("layers.{layer}.attention.indexer.key_and_weights.weight"),
+                    vec![index_head_dim.clone() + index_heads.clone(), hidden], DType::Bf16, Some(path.linear_dtype)),
                 key_norm: weight("indexer.key_norm", vec![index_head_dim.clone()], DType::Bf16),
             }),
             scoring: TokenIndexer { heads: scoring_heads, ..indexer.clone() },
@@ -283,10 +285,8 @@ impl SparseMlaBlock {
         let indexer = &self.indexer;
         let (heads, head_dim) = (indexer.heads.clone(), indexer.head_dim.clone());
         let query = self.linear("indexer.q_proj", q_a, weights.q_proj);
-        // One projection gives the key and a weight per indexer head. It reads fused_qkv_a's input, already quantized there with fp8.
-        let projected_input = op::approximate_dtype("indexer.shared_input_quant", input, weights.key_and_weights.dtype(),
-            Approximation::PriceOnly("reuses the quantized input of fused_qkv_a, where the quantization is priced"));
-        let packed = op::gemm("indexer.key_and_weights", projected_input, weights.key_and_weights.transposed(), GemmOutput::New);
+        // One projection gives the key and a weight per indexer head.
+        let packed = op::gemm("indexer.key_and_weights", input, weights.key_and_weights.transposed(), GemmOutput::New);
         dsl::define_parts(packed, &[("key", head_dim.clone()), ("weights", heads.clone())]);
         let (key, query, head_weights) = match self.path.kernels {
             AttentionKernels::SglangFp8 => {

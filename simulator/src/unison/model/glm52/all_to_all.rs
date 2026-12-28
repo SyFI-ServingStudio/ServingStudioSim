@@ -223,7 +223,7 @@ impl ExpertShards {
     }
 }
 
-/// fp8: the checkpoint's linear layers and experts are fp8 (embedding, router, lm_head and the MTP layer's eh_proj stay bf16). Unless mtp_mode is Off, each decode request
+/// fp8: the checkpoint's linear layers and experts are fp8 (embedding, router, lm_head, the indexer's key projection and the MTP layer's eh_proj run in bf16). Unless mtp_mode is Off, each decode request
 pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoeParallel, routing: &RoutingDistribution, fp8: bool, mtp_mode: Glm52MtpMode, folding: LayerFolding,
     bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     let (ep_size, num_experts) = (u32::from(parallel.ep_size), model.num_experts.get());
@@ -262,7 +262,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(&[ROUTED_ROWS, BUSIEST_RANK_ROWS, BUSIEST_SENDER_ROWS, BUSIEST_RECEIVER_ROWS]);
-        let vocab_by_hidden = || vec![model.vocab_size.clone(), model.hidden_dim.clone()];
         let layers = (0..model.num_layers as usize).map(|layer| {
             let computes_index = model.full_index_layers.contains(&(layer as u32));
             if model.mlp_layer_types[layer] != "dense" {
@@ -274,15 +273,15 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
                 feed_forward: FeedForward::Dense(SwigluMlp::new(layer, "dense_ffn", &model.hidden_dim, model.dense_intermediate_dim.clone(), linear_dtype)),
             }
         }).collect();
-        let lm_head = dsl::parameter("lm_head.weight", vocab_by_hidden(), DType::Bf16);
+        let [embedding, lm_head] = ["embedding.weight", "lm_head.weight"].map(|name| dsl::parameter(name, vec![model.vocab_size.clone(), model.hidden_dim.clone()], DType::Bf16));
         let mtp_layer = model.num_layers as usize;
         Glm52AllToAll {
-            embedding: dsl::parameter("embedding.weight", vocab_by_hidden(), DType::Bf16),
+            embedding,
             layers,
             final_norm: dsl::parameter("final_norm.weight", vec![model.hidden_dim.clone()], DType::Bf16),
             lm_head,
             mtp: (mtp_mode != Glm52MtpMode::Off).then(|| Mtp {
-                ends: MtpEnds::new(mtp_layer, model, lm_head),
+                ends: MtpEnds::new(mtp_layer, model, embedding, lm_head),
                 layer: sparse_layer(mtp_layer, mtp_mode == Glm52MtpMode::FullIndex),
             }),
             exchange: ExpertAlltoall { ep_size, experts_per_token: model.router_top_k, num_experts, fabric: Fabric::Nvlink },

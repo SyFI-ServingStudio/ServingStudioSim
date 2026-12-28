@@ -189,9 +189,9 @@ struct MtpPass {
 }
 
 impl MtpPass {
-    fn new(layer: usize, model: &Glm52ModelCfg, rank_count: u32, demand: &ExpertDemand, computes_index: bool, path: &AttentionPath, lm_head: Tensor) -> Self {
+    fn new(layer: usize, model: &Glm52ModelCfg, rank_count: u32, demand: &ExpertDemand, computes_index: bool, path: &AttentionPath, target: &Target) -> Self {
         MtpPass {
-            ends: MtpEnds::new(layer, model, lm_head),
+            ends: MtpEnds::new(layer, model, target.embedding, target.lm_head),
             layer: DecoderLayer {
                 attention: SparseMlaBlock::new(layer, model, computes_index, path),
                 post_attention_norm: DecoderLayer::norm_weight(layer, model),
@@ -446,14 +446,13 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
         let target = Target::new(model, rank_count, demand, &path);
-        let lm_head = target.lm_head;
         let first_layer = model.num_layers as usize;
         let draft = match proposer {
             Proposer::None => Draft::None,
             Proposer::Mtp(mtp) => Draft::Mtp(MtpDraft {
-            first: MtpPass::new(first_layer, model, rank_count, &mtp.first_demand, true, &path, lm_head),
+            first: MtpPass::new(first_layer, model, rank_count, &mtp.first_demand, true, &path, &target),
             recurrent: (1..mtp.draft_tokens).map(|step| {
-                MtpPass::new(first_layer + step as usize, model, rank_count, &mtp.recurrent_demand, mtp.mode == Glm52MtpMode::FullIndex, &attention_path(parallel, 1), lm_head)
+                MtpPass::new(first_layer + step as usize, model, rank_count, &mtp.recurrent_demand, mtp.mode == Glm52MtpMode::FullIndex, &attention_path(parallel, 1), &target)
             }).collect(),
             }),
             Proposer::Dflash2(dflash2) => {

@@ -21,12 +21,13 @@ pub struct MtpEnds {
 }
 
 impl MtpEnds {
-    /// lm_head is the target's own, this rank's shard [vocab / tp, hidden]: vLLM shares it with the MTP layer.
-    pub fn new(layer: usize, model: &Glm52ModelCfg, lm_head: Tensor) -> Self {
+    /// embedding [vocab, hidden] and lm_head, this rank's shard [vocab / tp, hidden], are the target's own: both engines share them with
+    /// the MTP layer. With pipeline stages vLLM loads a second embedding, but no program here has both.
+    pub fn new(layer: usize, model: &Glm52ModelCfg, embedding: Tensor, lm_head: Tensor) -> Self {
         let hidden = model.hidden_dim.clone();
         let weight = |name: &str, shape: Vec<Dim>, dtype: DType| dsl::parameter(&format!("layers.{layer}.mtp.{name}.weight"), shape, dtype);
         MtpEnds {
-            embedding: weight("embedding", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16),
+            embedding,
             embedding_norm: weight("embedding_norm", vec![hidden.clone()], DType::Bf16),
             previous_hidden_norm: weight("previous_hidden_norm", vec![hidden.clone()], DType::Bf16),
             combine: weight("combine", vec![hidden.clone(), 2 * hidden.clone()], DType::Bf16),

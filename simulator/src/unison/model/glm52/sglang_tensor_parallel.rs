@@ -209,14 +209,15 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         dsl::provide_row_counts(super::batch::PROVIDED_ROW_COUNTS);
         let (hidden, mtp_layer) = (model.hidden_dim.clone(), model.num_layers as usize);
         let layers = (0..mtp_layer).map(|layer| decoder_layer(layer, model.full_index_layers.contains(&(layer as u32)), model.mlp_layer_types[layer] == "dense")).collect();
+        let embedding = dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16);
         let lm_head = dsl::parameter("lm_head.weight", vec![model.vocab_size.clone() / Dim::param("tp", tp_size), hidden.clone()], DType::Bf16);
         Glm52Sglang {
-            embedding: dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16),
+            embedding,
             layers,
             final_norm: dsl::parameter("final_norm.weight", vec![hidden], DType::Bf16),
             lm_head,
             mtp: (mtp_mode != Glm52MtpMode::Off).then(|| Mtp {
-                ends: MtpEnds::new(mtp_layer, model, lm_head),
+                ends: MtpEnds::new(mtp_layer, model, embedding, lm_head),
                 layer: decoder_layer(mtp_layer, mtp_mode == Glm52MtpMode::FullIndex, false),
             }),
             group: CommunicationGroup { rank_count: tp_size, fabric: Fabric::Nvlink },

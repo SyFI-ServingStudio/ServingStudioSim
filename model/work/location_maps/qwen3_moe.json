@@ -11,10 +11,10 @@
     {"calls": ["attn_block.attn.prefill"], "semantics": ["attn.prefill"]},
     {"calls": ["attn_block.attn.decode"], "semantics": ["attn.decode"]},
     {"calls": ["attn_block.o_proj.gemm"], "semantics": ["o"]},
-    {"calls": ["moe_router.router_gemm.gemm"], "semantics": ["router"]},
+    {"calls": ["moe_router.router_gemm"], "semantics": ["router"]},
     {"calls": ["moe_expert_compute.gate_up.gemm"], "semantics": ["expert_gate_up"]},
     {"calls": ["moe_expert_compute.down.gemm"], "semantics": ["expert_down"]},
-    {"calls": ["lm_head.gemm"], "semantics": ["lm_head"]}
+    {"calls": ["lm_head"], "semantics": ["lm_head"]}
   ],
   "no_work": [
     "attn_block.input_norm",
@@ -22,11 +22,9 @@
     "attn_block.qkv_proj.input_quant",
     "attn_block.tp_allreduce_fallback_norm",
     "final_norm",
-    "lm_head.input_quant",
     "moe_expert_compute.activation",
     "moe_expert_compute.down.input_quant",
     "moe_expert_compute.gate_up.input_quant",
-    "moe_finalize",
-    "moe_router.router_gemm.input_quant"
+    "moe_finalize"
   ]
 }

@@ -91,8 +91,9 @@ impl MoeModelCfg {
         })
     }
 
-    /// The compute dtype for GEMMs and prefill attention q/kv: FP8 in an FP8 run,
-    /// else the model's base `dtype`. In a non-FP8 run `compute_dtype() == dtype`.
+    /// The compute dtype for the attention and expert GEMMs and prefill attention
+    /// q/kv: FP8 in an FP8 run, else the model's base `dtype`, which the router
+    /// and the LM head always use. In a non-FP8 run `compute_dtype() == dtype`.
     pub fn compute_dtype(&self) -> DType {
         if self.fp8 {
             DType::Fp8E4m3
@@ -117,11 +118,11 @@ impl MoeModelCfg {
     /// The Qwen3-MoE decoder's weights on one replica of `ep` GPUs: attention
     /// cut over `attn_tp` ranks in `ep / attn_tp` DP groups, experts split
     /// over the `ep` ranks, router, norms, embedding and LM head whole on
-    /// every rank (the arches price the full LM head per rank). Every linear
-    /// layer is served in [`Self::compute_dtype`] — FP8 with 128x128 block
-    /// scales in an FP8 run, the arches' GEMM dtype for the router and LM head
-    /// too — and norms and the embedding table in the master dtype. Each layer
-    /// carries Qwen3's per-head `q_norm` / `k_norm`.
+    /// every rank (the arches price the full LM head per rank). The attention
+    /// and expert linears are served in [`Self::compute_dtype`] — FP8 with
+    /// 128x128 block scales in an FP8 run — and the router, LM head, norms and
+    /// embedding table in the master dtype, as the FP8 checkpoint keeps them.
+    /// Each layer carries Qwen3's per-head `q_norm` / `k_norm`.
     pub fn weight_layout(&self, attn_tp: u32, ep: u32) -> WeightLayout {
         let master = WeightFormat::of_master(self.dtype);
         let linear = if self.fp8 {
@@ -167,7 +168,7 @@ impl MoeModelCfg {
                         .placed(WeightPlacement::sharded(ep)),
                         WeightComponent::new(
                             WeightRole::Router,
-                            vec![WeightTensor::matrix("gate", experts, h, linear)],
+                            vec![WeightTensor::matrix("gate", experts, h, master)],
                         )
                         .placed(everywhere),
                         WeightComponent::new(
@@ -203,7 +204,7 @@ impl MoeModelCfg {
             outside.push(
                 WeightComponent::new(
                     WeightRole::LmHead,
-                    vec![WeightTensor::matrix("lm_head", vocab, h, linear)],
+                    vec![WeightTensor::matrix("lm_head", vocab, h, master)],
                 )
                 .placed(everywhere),
             );

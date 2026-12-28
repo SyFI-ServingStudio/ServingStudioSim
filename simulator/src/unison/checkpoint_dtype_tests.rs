@@ -140,7 +140,7 @@ const GLM52: &[Modules] = &[
     ("layers.N.attention.q_b.weight", &["layers.N.self_attn.q_b_proj"]),
     ("layers.N.attention.o_proj.weight", &["layers.N.self_attn.o_proj"]),
     ("layers.N.attention.indexer.q_proj.weight", &["layers.N.self_attn.indexer.wq_b"]),
-    // And weights_proj, which the checkpoint keeps in bf16 although its config does not list it.
+    // And weights_proj, which the checkpoint keeps in bf16 although its config does not list it. The engine runs both in bf16.
     ("layers.N.attention.indexer.key_and_weights.weight", &["layers.N.self_attn.indexer.wk"]),
     ("layers.N.dense_ffn.gate_up.weight", &["layers.N.mlp.gate_proj", "layers.N.mlp.up_proj"]),
     ("layers.N.dense_ffn.down.weight", &["layers.N.mlp.down_proj"]),
@@ -196,12 +196,9 @@ fn glm53_flash() {
     assert_matches(&Checkpoint {
         config: "glm53_flash.json", arch: json!({ "type": "glm53_flash_vllm_fp8_kda_dsa_moe", "fp8": true }), prefix: "model.", modules: GLM53_FLASH,
     });
-    let nvfp4 = Checkpoint {
+    assert_matches(&Checkpoint {
         config: "glm53_flash_nvfp4.json", arch: json!({ "type": "glm53_flash_vllm_nvfp4_kda_dsa_moe" }), prefix: "model.language_model.", modules: GLM53_FLASH,
-    };
-    // They run in bf16 either way; the program names the FP8 checkpoint's dtype for both checkpoints.
-    let named_fp8 = ["fused_qkv_a", "q_b_proj", "o_proj"].map(|weight| (format!("layers.N.dsa.{weight}.weight"), "fp8_e4m3"));
-    assert_eq!(mismatches(&nvfp4), BTreeSet::from(named_fp8));
+    });
 }
 
 #[test]
@@ -271,10 +268,9 @@ fn mimo_v2() {
     assert_eq!(mismatches(&checkpoint), BTreeSet::from([("layers.N.moe.router.weight".to_string(), "bf16"), ("lm_head.weight".to_string(), "bf16")]));
 }
 
-/// The router and lm_head are declared fp8, and the checkpoint keeps both in bf16.
 #[test]
 fn qwen3_moe() {
-    let checkpoint = Checkpoint {
+    assert_matches(&Checkpoint {
         config: "qwen3_235b_fp8.json", arch: json!({ "type": "qwen3_moe_fp8_dp_attn_ep_ffn", "fp8": true }), prefix: "model.",
         modules: &[
             ("layers.N.attn_block.qkv_proj.weight", &["layers.N.self_attn.q_proj", "layers.N.self_attn.k_proj", "layers.N.self_attn.v_proj"]),
@@ -284,8 +280,7 @@ fn qwen3_moe() {
             ("layers.N.experts.down.weight", &["layers.N.mlp.experts"]),
             ("lm_head.weight", &["lm_head"]),
         ],
-    };
-    assert_eq!(mismatches(&checkpoint), BTreeSet::from([("layers.N.router.weight".to_string(), "fp8_e4m3"), ("lm_head.weight".to_string(), "fp8_e4m3")]));
+    });
 }
 
 #[test]
