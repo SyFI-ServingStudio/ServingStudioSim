@@ -545,6 +545,7 @@ const INTER_FABRIC_CHOICES: [&str; 4] = ["infiniband", "roce", "ethernet", "pcie
 mod tests {
     use super::*;
     use crate::model::llama3::archs::{Llama3DenseTp, Llama3DpAttnTpFfn};
+    use crate::model::qwen3_moe::archs::{Qwen3AttnTp, Qwen3FfnMoe};
     use crate::orchestrator::PlacementPolicy;
 
     // A complete unified config (launcher writes complete configs — no defaults
@@ -785,14 +786,14 @@ pools:
         };
         assert_eq!(a.pools.attn.groups[0].replicas, 8);
         assert_eq!(a.pools.ffn.groups[0].replicas, 1);
-        let AttnArchSel::Qwen3AttnTp { attn_tp_size, .. } = &a.pools.attn.groups[0].arch;
+        let AttnArchSel::Qwen3AttnTp(Qwen3AttnTp { attn_tp_size, .. }) = &a.pools.attn.groups[0].arch;
         assert_eq!(*attn_tp_size, 4);
         match &a.pools.ffn.groups[0].arch {
-            FfnArchSel::Qwen3FfnMoe {
+            FfnArchSel::Qwen3FfnMoe(Qwen3FfnMoe {
                 attn_tp_size,
                 ep_size,
                 ..
-            } => {
+            }) => {
                 assert_eq!(*attn_tp_size, 4);
                 assert_eq!(*ep_size, 8);
             }

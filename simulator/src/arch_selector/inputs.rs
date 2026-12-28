@@ -7,10 +7,10 @@ use crate::model::deepseek_v41::engram_fetch::EngramFetch;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::arch_selector::config::{
-    AttnArchSel, FfnArchSel, IterArchSel, ModelSpec, RoutingKind,
+    IterArchSel, ModelSpec, RoutingKind,
 };
 use crate::arch_selector::config::{DsaHiddenGemmMode, DsaQLoraGemmMode, KdaStateDtype};
-use crate::model::routing::{resolve_routing, resolve_routing_source, ExpertDemandSource};
+use crate::model::routing::{resolve_routing_source, ExpertDemandSource};
 use crate::common::Fabric;
 use crate::contract::weight_layout::WeightLayout;
 use crate::timing::bridge::DType;
@@ -41,28 +41,9 @@ use crate::model::inkling::config::{InklingExpertDemand, InklingVllmParallel};
 use crate::model::inkling::config::{InklingExpertPrecision, InklingModelCfg};
 use crate::model::mimo_v2::config::MimoV2ModelCfg;
 use crate::model::mimo_v2::config::MimoV2VllmParallel;
-use crate::model::qwen3_moe::config::MoeModelCfg;
-use crate::model::qwen3_moe::config::Qwen3AttnParallel;
-use crate::model::qwen3_moe::config::Qwen3FfnMoeParallel;
-use crate::model::qwen3_moe::config::Qwen3Fp8FfnMoeParallel;
-use crate::model::qwen3_moe::config::Qwen3MoeFp8Parallel;
-use crate::model::qwen3_moe::config::Qwen3MoeParallel;
-use crate::model::qwen3_moe::config::Qwen3VllmMoeParallel;
 use crate::model::qwen4_exp::config as qwen4_exp_config;
 use crate::model::qwen4_exp::config::Qwen4ExpModelCfg;
 use crate::model::qwen4_exp::config::Qwen4ExpVllmParallel;
-
-/// `ModelSpec` → [`MoeModelCfg`].
-pub fn moe_model_cfg(model_spec: &ModelSpec) -> Result<MoeModelCfg> {
-    let mut cfg = MoeModelCfg::from_json(Path::new(&model_spec.model_config))?;
-    if let Some(n) = model_spec.sim_num_layers.or(model_spec.num_layers) {
-        cfg.num_layers = n;
-    }
-    // Fold the `fp8` selector in here — the single choke point every MoE builder
-    // (unified + both AFD sides) passes through — so FP8 backend/dtype selection
-    // is uniform across archs.
-    Ok(cfg.with_fp8(model_spec.fp8))
-}
 
 /// What an arch selector expands to before any kernel is priced.
 pub(crate) struct ArchInputs<Model, Parallel, Demand = ()> {
@@ -72,141 +53,6 @@ pub(crate) struct ArchInputs<Model, Parallel, Demand = ()> {
     pub demand: Demand,
     /// The weights it keeps, for an arch whose builder does not derive them.
     pub weights: Option<WeightLayout>,
-}
-
-pub(crate) fn qwen3_moe_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MoeModelCfg, Qwen3MoeParallel, RoutingDistribution>> {
-    let IterArchSel::Qwen3MoeDpAttnEpFfn {
-        model: model_spec,
-        attn_tp_size,
-        ep_size,
-        hp_size,
-        nvl_num_gpu,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen3_moe_dp_attn_ep_ffn");
-    };
-    let model = moe_model_cfg(model_spec)?;
-    let demand = resolve_routing_source(
-        *routing,
-        *routing_seed,
-        model.num_experts.get(),
-        *ep_size,
-        model.num_layers,
-        model.top_k,
-        expert_popularity_file.as_deref(),
-    )?;
-    let parallel = Qwen3MoeParallel {
-        attn_tp_size: *attn_tp_size,
-        ep_size: *ep_size,
-        hp_size: *hp_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    let weights = Some(model.weight_layout(u32::from(*attn_tp_size), u32::from(*ep_size)));
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights,
-    })
-}
-
-pub(crate) fn qwen3_moe_fp8_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MoeModelCfg, Qwen3MoeFp8Parallel, RoutingDistribution>> {
-    let IterArchSel::Qwen3MoeFp8DpAttnEpFfn {
-        model: model_spec,
-        attn_tp_size,
-        ep_size,
-        hp_size,
-        nvl_num_gpu,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen3_moe_fp8_dp_attn_ep_ffn");
-    };
-    let model = moe_model_cfg(model_spec)?;
-    let demand = resolve_routing_source(
-        *routing,
-        *routing_seed,
-        model.num_experts.get(),
-        *ep_size,
-        model.num_layers,
-        model.top_k,
-        expert_popularity_file.as_deref(),
-    )?;
-    let parallel = Qwen3MoeFp8Parallel {
-        attn_tp_size: *attn_tp_size,
-        ep_size: *ep_size,
-        hp_size: *hp_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    let weights = Some(model.weight_layout(u32::from(*attn_tp_size), u32::from(*ep_size)));
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights,
-    })
-}
-
-pub(crate) fn qwen3_vllm_moe_inputs(
-    sel: &IterArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MoeModelCfg, Qwen3VllmMoeParallel, RoutingDistribution>> {
-    let IterArchSel::Qwen3VllmMoeDpAttnEpFfn {
-        model: model_spec,
-        attn_tp_size,
-        ep_size,
-        hp_size,
-        nvl_num_gpu,
-        routing,
-        routing_seed,
-        expert_popularity_file,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen3_vllm_moe_dp_attn_ep_ffn");
-    };
-    let model = moe_model_cfg(model_spec)?;
-    let demand = resolve_routing_source(
-        *routing,
-        *routing_seed,
-        model.num_experts.get(),
-        *ep_size,
-        model.num_layers,
-        model.top_k,
-        expert_popularity_file.as_deref(),
-    )?;
-    // Without attention DP the attention group is the EP group.
-    ensure!(
-        attn_tp_size == ep_size && *hp_size == 1,
-        "qwen3_vllm_moe_dp_attn_ep_ffn needs attn_tp_size == ep_size and hp_size 1, got \
-         attn_tp_size {attn_tp_size}, ep_size {ep_size}, hp_size {hp_size}"
-    );
-    let parallel = Qwen3VllmMoeParallel {
-        attn_tp_size: *attn_tp_size,
-        ep_size: *ep_size,
-        hp_size: *hp_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    let weights = Some(model.weight_layout(u32::from(*attn_tp_size), u32::from(*ep_size)));
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights,
-    })
 }
 
 /// The one expert-parallel width the DeepSeek V4 selectors model, over one
@@ -1296,87 +1142,6 @@ pub(crate) fn glm53_flash_dflash2_knobs(
         },
         demand,
         weights: Some(target_weights.with_draft(draft_weights)),
-    })
-}
-
-pub(crate) fn qwen3_attn_inputs(
-    sel: &AttnArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MoeModelCfg, Qwen3AttnParallel>> {
-    let AttnArchSel::Qwen3AttnTp {
-        model: model_spec,
-        attn_tp_size,
-    } = sel;
-    Ok(ArchInputs {
-        model: moe_model_cfg(model_spec)?,
-        parallel: Qwen3AttnParallel {
-            attn_tp_size: *attn_tp_size,
-            gpu_name: gpu.to_string(),
-        },
-        demand: (),
-        weights: None,
-    })
-}
-
-pub(crate) fn qwen3_ffn_moe_inputs(
-    sel: &FfnArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MoeModelCfg, Qwen3FfnMoeParallel, RoutingDistribution>> {
-    let FfnArchSel::Qwen3FfnMoe {
-        model: model_spec,
-        attn_tp_size,
-        ep_size,
-        nvl_num_gpu,
-        routing,
-        routing_seed,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen3_ffn_moe");
-    };
-    let model = moe_model_cfg(model_spec)?;
-    let demand = resolve_routing(*routing, *routing_seed, model.num_experts.get())?;
-    let parallel = Qwen3FfnMoeParallel {
-        attn_tp_size: *attn_tp_size,
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
-    })
-}
-
-pub(crate) fn qwen3_fp8_ffn_moe_inputs(
-    sel: &FfnArchSel,
-    gpu: &str,
-) -> Result<ArchInputs<MoeModelCfg, Qwen3Fp8FfnMoeParallel, RoutingDistribution>> {
-    let FfnArchSel::Qwen3Fp8FfnMoe {
-        model: model_spec,
-        attn_tp_size,
-        ep_size,
-        nvl_num_gpu,
-        routing,
-        routing_seed,
-    } = sel
-    else {
-        bail!("{sel:?} is not qwen3_fp8_ffn_moe");
-    };
-    let model = moe_model_cfg(model_spec)?;
-    let demand = resolve_routing(*routing, *routing_seed, model.num_experts.get())?;
-    let parallel = Qwen3Fp8FfnMoeParallel {
-        attn_tp_size: *attn_tp_size,
-        ep_size: *ep_size,
-        nvl_num_gpu: *nvl_num_gpu,
-        gpu_name: gpu.to_string(),
-    };
-    Ok(ArchInputs {
-        model,
-        parallel,
-        demand,
-        weights: None,
     })
 }
 

@@ -25,11 +25,9 @@ use crate::unison::config_constants::ConfigConstants;
 use crate::model::deepseek_v4::{self, DeepseekV4Model};
 use crate::model::deepseek_v41::{self, model::{DeepseekV41Model, DeepseekV41SpeculativeModel}};
 use crate::model::glm53_flash::dp_ep::moe::{MoeExchange, MoeKernelPath};
-use crate::model::iterwise::UnisonIterwiseModel;
 use crate::model::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 use crate::model::{
-    ergo, glm53_flash, inkling, kimi_k31, mimo_v2, minimax_m4, qwen3_moe,
-    qwen4_exp,
+    ergo, glm53_flash, inkling, kimi_k31, mimo_v2, minimax_m4, qwen4_exp,
 };
 
 /// Non-adjacent identical layers also merge into one group: the fewest slots.
@@ -40,23 +38,13 @@ const FOLDING: LayerFolding = LayerFolding::AllIdentical;
 /// buffer by it use it (DeepSeek V4's mega MoE).
 pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<Arc<dyn IterwiseUnifiedModel>> {
     let name = name.to_string();
-    let with_weights = |model: UnisonIterwiseModel, weight_layout| Arc::new(UnisonIterwiseModel { weight_layout, ..model });
     Ok(match sel {
         IterArchSel::Llama3Dense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Llama3DenseTp(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Llama3DpAttnTpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::Qwen3MoeDpAttnEpFfn { .. } => {
-            let ArchInputs { model, parallel, demand, weights } = arch_build::qwen3_moe_inputs(sel, gpu)?;
-            with_weights(qwen3_moe::iterwise::build_bf16(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?, weights)
-        }
-        IterArchSel::Qwen3MoeFp8DpAttnEpFfn { .. } => {
-            let ArchInputs { model, parallel, demand, weights } = arch_build::qwen3_moe_fp8_inputs(sel, gpu)?;
-            with_weights(qwen3_moe::iterwise::build_fp8(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?, weights)
-        }
-        IterArchSel::Qwen3VllmMoeDpAttnEpFfn { .. } => {
-            let ArchInputs { model, parallel, demand, weights } = arch_build::qwen3_vllm_moe_inputs(sel, gpu)?;
-            with_weights(qwen3_moe::iterwise::build_vllm_fp8(name, &model, &parallel, &demand, bridge).context(BUILD_CONTEXT)?, weights)
-        }
+        IterArchSel::Qwen3MoeDpAttnEpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Qwen3MoeFp8DpAttnEpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Qwen3VllmMoeDpAttnEpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen36Local(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen35VllmNvfp4GdnDense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::InklingVllmNvfp4RelAttnMoe { .. } => {
@@ -210,25 +198,17 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
 
 /// The attention side of a deployment that separates attention and FFN (AFD).
 pub fn attention_side(sel: &AttnArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<UnisonQwen3AttnLayerwiseModel> {
-    let AttnArchSel::Qwen3AttnTp { .. } = sel;
-    let ArchInputs { model, parallel, .. } = arch_build::qwen3_attn_inputs(sel, gpu)?;
-    qwen3_moe::layerwise::build_attention(name.to_string(), &model, &parallel, bridge).context(BUILD_CONTEXT)
+    let AttnArchSel::Qwen3AttnTp(arch) = sel;
+    arch.build(name.to_string(), gpu, bridge)
 }
 
 /// The FFN side of AFD.
 pub fn ffn_side(sel: &FfnArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<UnisonQwen3FfnLayerwiseModel> {
     let name = name.to_string();
     match sel {
-        FfnArchSel::Qwen3FfnMoe { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::qwen3_ffn_moe_inputs(sel, gpu)?;
-            qwen3_moe::layerwise::build_ffn_bf16(name, &model, &parallel, &demand, bridge)
-        }
-        FfnArchSel::Qwen3Fp8FfnMoe { .. } => {
-            let ArchInputs { model, parallel, demand, .. } = arch_build::qwen3_fp8_ffn_moe_inputs(sel, gpu)?;
-            qwen3_moe::layerwise::build_ffn_fp8(name, &model, &parallel, &demand, bridge)
-        }
+        FfnArchSel::Qwen3FfnMoe(arch) => arch.build(name, gpu, bridge),
+        FfnArchSel::Qwen3Fp8FfnMoe(arch) => arch.build(name, gpu, bridge),
     }
-    .context(BUILD_CONTEXT)
 }
 
 fn minimax_m4(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::UnisonMinimaxM4Model> {
