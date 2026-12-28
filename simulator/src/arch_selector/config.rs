@@ -33,7 +33,7 @@ use schema_derive::ProviderSchema;
 pub use engine::model::spec::{ModelSpec, RoutingKind};
 use engine::model::spec::{ArchParams, MARGINAL_ROUTING_KINDS, ROUTING_KINDS};
 
-use crate::model::{glm52, inkling, mimo_v2, qwen35, qwen4_exp};
+use crate::model::{ergo, glm52, inkling, mimo_v2, qwen35, qwen4_exp};
 
 // ── iter-wise contract (unified, pd) ────────────────────────────────────────
 
@@ -1504,141 +1504,9 @@ pub enum IterArchSel {
     InklingVllmNvfp4RelAttnMoe(inkling::archs::InklingVllmNvfp4RelAttnMoe),
     MimoV2VllmFp8SwaMoe(mimo_v2::archs::MimoV2VllmFp8SwaMoe),
     Qwen35VllmNvfp4GdnDense(qwen35::archs::Qwen35VllmNvfp4GdnDense),
-    /// Amazon Ergo MXFP4 (`ErgoForCausalLM`, 64 layers: 1 dense + 47 SWA-512 MoE
-    /// + 16 Global NoPE MoE) under pure pipeline parallelism (`PP`, `TP=1, EP=1`),
-    /// aligned to vLLM on B200. Runs under `deployment: pp`.
-    ErgoVllmMxfp4Pp {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default = "default_ergo_tp_size")]
-        #[param(default = 8, cache_key)]
-        pp_size: u16,
-        #[serde(default = "default_ergo_max_model_len")]
-        #[param(default = 131_072, cache_key)]
-        max_model_len: u32,
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 16_384, cache_key)]
-        max_batch_tokens: u32,
-        #[serde(default)]
-        #[param(string, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        #[serde(default)]
-        #[param(cache_key)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
-
-    /// Amazon Ergo MXFP4 (`ErgoForCausalLM`, 64 layers: 1 dense + 63 MoE)
-    /// under vLLM (`amazon-fmr-ergo`, `deep_gemm_mega_moe`, sequence-parallel
-    /// residual, FlashInfer + TRT-LLM attention) WITHOUT speculative decoding
-    /// (`k=0`, `IterwiseUnifiedModel`): supports `TP{8,4,2,1} x DP{1,2,4,8}`
-    /// with `EP = TP * DP`, BF16 SWA-512 + FP8 Global KV, and `deployment: pd`.
-    ErgoVllmMxfp4TpAttnEpMoe {
-        #[serde(flatten)]
-        model: ModelSpec,
-        #[serde(default = "default_ergo_tp_size")]
-        #[param(default = 8, cache_key)]
-        tp_size: u16,
-        #[serde(default = "default_ergo_dp_size")]
-        #[param(default = 1, cache_key)]
-        dp_size: u16,
-        /// Fabric of the EP MegaMoE exchange (`nvlink` or `infiniband`). Default `nvlink`.
-        #[serde(default)]
-        #[param(cache_key)]
-        ep_fabric: Option<String>,
-        #[serde(default = "default_ergo_max_model_len")]
-        #[param(default = 131072, cache_key)]
-        max_model_len: u32,
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        #[serde(default = "default_ergo_fused_ag_min_rows")]
-        #[param(default = 2048, cache_key)]
-        fused_ag_min_rows: u32,
-        #[serde(default = "default_ergo_fused_rs_min_rows")]
-        #[param(default = 1024, cache_key)]
-        fused_rs_min_rows: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token routes (`routing = corpus`), 63 MoE layers.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// vLLM `--cudagraph-capture-sizes`. Empty: eager (no padding).
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
-    /// Amazon Ergo MXFP4 (`ErgoForCausalLM`, 64 layers: 1 dense + 63 MoE)
-    /// under vLLM (`amazon-fmr-ergo`, `deep_gemm_mega_moe`, sequence-parallel
-    /// residual, FlashInfer + TRT-LLM attention) verifying the DSpark block
-    /// proposer (`arch::ergo_vllm_mxfp4_tp_attn_ep_moe_dspark`): TP{8,4,2,1}
-    /// x DP{1,2,4,8} attention and L0 dense MLP, EP=TP*DP MegaMoE, BF16 SWA-512
-    /// + FP8 Global KV, DSpark k=8.
-    ErgoVllmMxfp4TpAttnEpMoeDspark {
-        #[serde(flatten)]
-        model: ModelSpec,
-        /// The DSpark checkpoint config (default `model/config/ergo_dspark.json`).
-        #[serde(default, alias = "draft_model_config")]
-        #[param(cache_key)]
-        draft_config: Option<String>,
-        #[serde(default = "default_ergo_tp_size")]
-        #[param(default = 8, cache_key)]
-        tp_size: u16,
-        #[serde(default = "default_ergo_dp_size")]
-        #[param(default = 1, cache_key)]
-        dp_size: u16,
-        /// Fabric of the EP MegaMoE exchange (`nvlink` or `infiniband`). Default `nvlink`.
-        #[serde(default)]
-        #[param(cache_key)]
-        ep_fabric: Option<String>,
-        #[serde(default = "default_ergo_max_model_len")]
-        #[param(default = 131072, cache_key)]
-        max_model_len: u32,
-        #[serde(default = "default_ergo_max_batch_tokens")]
-        #[param(default = 8192, cache_key)]
-        max_batch_tokens: u32,
-        #[serde(default = "default_ergo_draft_tokens")]
-        #[param(default = 8, cache_key)]
-        draft_tokens: u32,
-        #[serde(default = "default_ergo_fused_ag_min_rows")]
-        #[param(default = 2048, cache_key)]
-        fused_ag_min_rows: u32,
-        #[serde(default = "default_ergo_fused_rs_min_rows")]
-        #[param(default = 1024, cache_key)]
-        fused_rs_min_rows: u32,
-        #[serde(default)]
-        #[param(string, default = "uniform", choices = ROUTING_KINDS, cache_key)]
-        routing: RoutingKind,
-        #[serde(default)]
-        #[param(cache_key)]
-        routing_seed: Option<u64>,
-        #[serde(default)]
-        #[param(cache_key)]
-        expert_popularity_file: Option<String>,
-        /// Recorded per-token routes (`routing = corpus`), 63 MoE layers.
-        #[serde(default)]
-        #[param(cache_key)]
-        token_corpus_file: Option<String>,
-        /// Graph token sizes (piecewise prefill and FULL verify): rows pad up
-        /// to the next one. Empty: eager.
-        #[serde(default)]
-        cudagraph_capture_sizes: Vec<u32>,
-    },
+    ErgoVllmMxfp4Pp(ergo::archs::ErgoVllmMxfp4Pp),
+    ErgoVllmMxfp4TpAttnEpMoe(ergo::archs::ErgoVllmMxfp4TpAttnEpMoe),
+    ErgoVllmMxfp4TpAttnEpMoeDspark(ergo::archs::ErgoVllmMxfp4TpAttnEpMoeDspark),
     /// MiniMax's own eight-rank DCP8 decode graph for one request
     /// (`arch::minimax_m4_official`), on the `speculative` worker.
     MinimaxM4OfficialDcp8 {
@@ -2234,8 +2102,8 @@ impl IterArchSel {
             Self::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => arch.draft_tokens(),
             Self::Glm53VllmNvfp4DsaMoeDflash2(arch) => arch.draft_tokens(),
             Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => arch.draft_tokens(),
+            Self::ErgoVllmMxfp4TpAttnEpMoeDspark(arch) => arch.draft_tokens(),
             Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { draft_tokens, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { draft_tokens, .. }
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { draft_tokens, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { draft_tokens, .. }
             | Self::DeepseekV41VllmDspark { draft_tokens, .. }
@@ -2267,6 +2135,9 @@ impl IterArchSel {
             Self::InklingVllmNvfp4RelAttnMoe(arch) => arch.model(),
             Self::MimoV2VllmFp8SwaMoe(arch) => arch.model(),
             Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => arch.model(),
+            Self::ErgoVllmMxfp4Pp(arch) => arch.model(),
+            Self::ErgoVllmMxfp4TpAttnEpMoe(arch) => arch.model(),
+            Self::ErgoVllmMxfp4TpAttnEpMoeDspark(arch) => arch.model(),
             Self::Qwen36Local { model, .. }
             | Self::Llama3Dense { model }
             | Self::Llama3DenseTp { model, .. }
@@ -2291,9 +2162,6 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { model, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { model, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { model, .. }
-            | Self::ErgoVllmMxfp4Pp { model, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoe { model, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { model, .. }
             | Self::MinimaxM4OfficialDcp8 { model, .. }
             | Self::MinimaxM4OfficialTp7Batch { model, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { model, .. }
@@ -2322,6 +2190,9 @@ impl IterArchSel {
             Self::InklingVllmNvfp4RelAttnMoe(arch) => arch.max_model_len(),
             Self::MimoV2VllmFp8SwaMoe(arch) => arch.max_model_len(),
             Self::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => arch.max_model_len(),
+            Self::ErgoVllmMxfp4Pp(arch) => arch.max_model_len(),
+            Self::ErgoVllmMxfp4TpAttnEpMoe(arch) => arch.max_model_len(),
+            Self::ErgoVllmMxfp4TpAttnEpMoeDspark(arch) => arch.max_model_len(),
             Self::Glm53FlashVllmFp8KdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8PpKdaDsaMoe { max_model_len, .. }
             | Self::Glm53FlashVllmFp8DpAttnEpMoe { max_model_len, .. }
@@ -2331,9 +2202,6 @@ impl IterArchSel {
             | Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { max_model_len, .. }
             | Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { max_model_len, .. }
             | Self::KimiK31VllmNvfp4TpAttnEpMoeDspark { max_model_len, .. }
-            | Self::ErgoVllmMxfp4Pp { max_model_len, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoe { max_model_len, .. }
-            | Self::ErgoVllmMxfp4TpAttnEpMoeDspark { max_model_len, .. }
             | Self::MinimaxM4OfficialDcp8 { max_model_len, .. }
             | Self::MinimaxM4OfficialTp7Batch { max_model_len, .. }
             | Self::MinimaxM4TpAttnEpMoeDspark { max_model_len, .. }
@@ -3057,18 +2925,6 @@ const fn default_sparse_mla_shard_q_min_tokens() -> u32 {
     crate::model::query_shard::DEFAULT_MIN_PREFILL_TOKENS
 }
 
-fn default_ergo_tp_size() -> u16 {
-    8
-}
-
-fn default_ergo_dp_size() -> u16 {
-    1
-}
-
-fn default_ergo_max_model_len() -> u32 {
-    131072
-}
-
 fn default_ergo_max_batch_tokens() -> u32 {
     8192
 }
@@ -3108,16 +2964,4 @@ fn default_minimax_m4_max_model_len() -> u32 {
 
 const fn default_minimax_m4_draft_tokens() -> u32 {
     7
-}
-
-const fn default_ergo_draft_tokens() -> u32 {
-    8
-}
-
-const fn default_ergo_fused_ag_min_rows() -> u32 {
-    2048
-}
-
-const fn default_ergo_fused_rs_min_rows() -> u32 {
-    1024
 }

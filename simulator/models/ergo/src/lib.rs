@@ -4,7 +4,11 @@
 //!
 //! Source: `vllm/models/ergo/model.py` (`ErgoReluSquaredFeedForward`, `ErgoMoEFeedForward.forward_mega_moe`). Fused projections:
 //! `torch.ops.symm_mem.fused_all_gather_matmul` from 2048 rows, `Sm100GemmRsAr` from 1024. Attention: `flashinfer_trtllm_gen`.
+//!
+//! From a config to its forward: `arch.type` → the file of that name in [`archs`] → [`build`], or [`pipeline::Pipeline::build`] for the
+//! pipeline.
 
+pub mod archs;
 mod attention;
 pub(crate) mod batch;
 pub mod config;
