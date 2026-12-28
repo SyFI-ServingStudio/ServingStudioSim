@@ -20,7 +20,7 @@ const fn default_max_model_len() -> u32 {
 }
 
 const fn default_max_batch_tokens() -> u32 {
-    8192
+    16_384
 }
 
 /// Amazon Ergo MXFP4 (`ErgoForCausalLM`, 64 layers: 1 dense + 47 SWA-512 MoE

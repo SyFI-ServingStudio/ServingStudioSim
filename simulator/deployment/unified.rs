@@ -195,7 +195,21 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
         | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. } => {
             bail!("unified: a pipeline-parallel arch runs only under deployment `pp`: {arch:?}")
         }
-        speculative => unreachable!("{speculative:?} drafts, checked above"),
+        // These always draft, so they were checked above.
+        IterArchSel::DeepseekV41VllmDspark { .. }
+        | IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark { .. }
+        | IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2 { .. }
+        | IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative { .. }
+        | IterArchSel::Glm53VllmNvfp4DsaMoeDflash2 { .. }
+        | IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 { .. }
+        | IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 { .. }
+        | IterArchSel::ErgoVllmMxfp4TpAttnEpMoeDspark { .. }
+        | IterArchSel::MinimaxM4OfficialDcp8 { .. }
+        | IterArchSel::MinimaxM4OfficialTp7Batch { .. }
+        | IterArchSel::KimiK31VllmNvfp4TpAttnEpMoeDspark { .. }
+        | IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative { .. } => {
+            bail!("unified: this arch runs only as a speculative model, but gives no draft_tokens: {arch:?}")
+        }
     }
 }
 

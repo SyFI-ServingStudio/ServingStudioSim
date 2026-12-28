@@ -166,6 +166,7 @@ impl IterArchSel {
 mod iter_tests {
     use crate::models::glm52::config::Glm52MtpMode;
     use crate::arch_selector::config::*;
+    use common::schema::ParamDef;
 
     #[test]
     fn qwen36_local_selector_publishes_only_routing_beyond_the_model() {
@@ -370,25 +371,45 @@ mod iter_tests {
         assert!(tags.contains(&"glm52_vllm_dsa_moe"));
     }
 
-    /// `list-params` publishes the default draft depth; serde applies it. They are written separately on each field.
-    #[test]
-    fn published_draft_depths_are_the_ones_parsed() {
-        let mut checked = 0;
-        for (tag, params) in IterArchSel::SCHEMA {
-            let schema = serde_json::to_value(params).unwrap();
-            let schema = schema.as_array().unwrap();
-            let Some(depth) = schema.iter().find(|p| p["name"] == "draft_tokens").and_then(|p| p["default"].as_u64()) else {
-                continue;
-            };
-            let mut arch = serde_json::json!({"type": tag, "model_config": "unread", "fp8": false});
-            for param in schema.iter().filter(|p| p["required"] == true) {
-                arch[param["name"].as_str().unwrap()] = param["choices"].get(0).cloned().unwrap_or(1.into());
+    /// `list-params` publishes a default, which the launcher writes into every config; serde applies its own when a config leaves the
+    /// param out. They are written separately on each field.
+    fn check_published_defaults<Selector: serde::de::DeserializeOwned + std::fmt::Debug>(schema: &[(&str, &[ParamDef])]) -> Vec<String> {
+        let mut different = Vec::new();
+        for (tag, params) in schema {
+            let params = serde_json::to_value(params).unwrap();
+            let params = params.as_array().unwrap();
+            let mut full = serde_json::json!({"type": tag, "model_config": "unread", "fp8": false});
+            for param in params {
+                if let Some(default) = param.get("default") {
+                    full[param["name"].as_str().unwrap()] = default.clone();
+                } else if param["required"] == true {
+                    full[param["name"].as_str().unwrap()] = match (param["choices"].get(0), param["type"].as_str().unwrap()) {
+                        (Some(choice), _) => choice.clone(),
+                        (None, "int") => 1.into(),
+                        (None, _) => "unread".into(),
+                    };
+                }
             }
-            let parsed: IterArchSel = serde_json::from_value(arch).unwrap_or_else(|e| panic!("{tag}: {e}"));
-            assert_eq!(parsed.draft_tokens().map(u64::from), Some(depth), "{tag}");
-            checked += 1;
+            let parsed = |arch: &serde_json::Value| serde_json::from_value::<Selector>(arch.clone()).map(|selector| format!("{selector:?}"));
+            let published = parsed(&full).unwrap_or_else(|error| panic!("{tag}: {error}"));
+            for param in params.iter().filter(|param| param.get("default").is_some()) {
+                let mut without = full.clone();
+                without.as_object_mut().unwrap().remove(param["name"].as_str().unwrap());
+                // A param that serde has no default for is refused when left out.
+                if parsed(&without).is_ok_and(|selector| selector != published) {
+                    different.push(format!("{tag}: {} is published as {}", param["name"], param["default"]));
+                }
+            }
         }
-        assert!(checked > 0);
+        different
+    }
+
+    #[test]
+    fn published_defaults_are_the_ones_parsed() {
+        let mut different = check_published_defaults::<IterArchSel>(IterArchSel::SCHEMA);
+        different.extend(check_published_defaults::<AttnArchSel>(AttnArchSel::SCHEMA));
+        different.extend(check_published_defaults::<FfnArchSel>(FfnArchSel::SCHEMA));
+        assert!(different.is_empty(), "parsed otherwise when left out:\n{}", different.join("\n"));
     }
 
     #[test]

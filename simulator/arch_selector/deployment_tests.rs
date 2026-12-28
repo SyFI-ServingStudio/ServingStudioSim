@@ -17,7 +17,7 @@ use crate::models::test_support::{
 use crate::models::golden::Golden;
 use model_testing::layerwise::{compare_attention_side, compare_ffn_side};
 use crate::arch_selector::build::{build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model, builds_speculative_model};
-use crate::arch_selector::config::IterArchSel;
+use crate::arch_selector::config::{AttnArchSel, FfnArchSel, IterArchSel};
 use contract::{
     ArchGroupInput, IterwiseUnifiedModel, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
@@ -260,15 +260,19 @@ fn compare_type(tag: &str) {
     golden.finish();
 }
 
-/// Archs no preset uses. The Ergo one also runs the fused collectives, which no preset turns on.
-#[test]
-#[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
-fn without_a_preset() {
-    for (model_config, params) in [
+/// Archs no preset uses, with their model config. The Ergo one also runs the fused collectives, which no preset turns on.
+fn unlisted() -> [(&'static str, Value); 3] {
+    [
         ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4 })),
         ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp" })),
         ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "ep_fabric": "nvlink", "routing": "uniform", "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
-    ] {
+    ]
+}
+
+#[test]
+#[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
+fn without_a_preset() {
+    for (model_config, params) in unlisted() {
         let mut arch = params.as_object().unwrap().clone();
         arch.insert("model_config".into(), local_file(&json!(model_config)));
         let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, step_tokens: None, backends: None, presets: Vec::new() };
@@ -328,6 +332,16 @@ macro_rules! arch_types {
             let tested = std::collections::BTreeSet::from([$(stringify!($tag)),*]);
             let listed = listed();
             assert_eq!(listed.deployments.values().map(Deployment::tag).collect::<std::collections::BTreeSet<_>>(), tested);
+        }
+
+        /// An arch without a preset needs a line in [`unlisted`].
+        #[test]
+        fn every_arch_type_has_a_test() {
+            let unlisted = unlisted();
+            let mut tested = std::collections::BTreeSet::from([$(stringify!($tag)),*]);
+            tested.extend(unlisted.iter().map(|(_, params)| params["type"].as_str().unwrap()));
+            let tags = IterArchSel::SCHEMA.iter().chain(AttnArchSel::SCHEMA).chain(FfnArchSel::SCHEMA).map(|(tag, _)| *tag);
+            assert_eq!(tags.collect::<std::collections::BTreeSet<_>>(), tested);
         }
     };
 }
