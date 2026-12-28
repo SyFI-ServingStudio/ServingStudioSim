@@ -50,8 +50,8 @@ impl Pipeline {
         if parallel.tp_size != 1 || parallel.draft_tokens != 0 {
             return Err(invalid("a MiniMax-M4 PP stage runs the target alone under DP attention (tp_size 1)"));
         }
-        let whole = build(name.clone(), model, draft_config, parallel.clone(), demand, folding, bridge)?;
-        let deployment = Deployment::new(model, &parallel);
+        let whole = build(name.clone(), model, draft_config, parallel.clone(), demand, None, folding, bridge)?;
+        let deployment = Deployment::new(model, &parallel, None);
         let ranges = split_layers(model.num_hidden_layers, u32::from(stage_count));
         let stages = ranges.iter().enumerate()
             .map(|(index, layers)| {
@@ -65,7 +65,7 @@ impl Pipeline {
                 let dense = layers.end.min(model.num_dense_layers()).saturating_sub(layers.start);
                 let label = format!("minimax_m4 pipeline stage {index} of {stage_count} (MinimaxM4PpStage) [layers {}..{}: {dense} dense + {} MoE]",
                     layers.start, layers.end, layer_count - dense);
-                let stage = UnisonMinimaxM4Model { name: stage_name, rules: whole.rules.clone(), kv_cache_layout, weights: whole.weights.clone(), forward };
+                let stage = UnisonMinimaxM4Model { name: stage_name, rules: whole.rules.clone(), kv_cache_layout, host_kv: None, weights: whole.weights.clone(), forward };
                 Ok(Arc::new(PipelineModel { model: stage, stage_count: 1, hidden_size: model.hidden_size, weights: None, label: Some(label) }))
             })
             .collect::<Result<Vec<_>, BuildError>>()?;

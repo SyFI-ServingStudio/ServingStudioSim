@@ -39,6 +39,8 @@ pub struct Msa2AttentionBlock {
     projections: Projections,
     /// [hidden, heads·value_dim]。
     output_projection: Tensor,
+    /// The K/V slots per request on the GPU, when the cache is in host memory.
+    device_buffer: Option<Tensor>,
 }
 
 /// 输入侧的投影怎么分。
@@ -95,6 +97,7 @@ impl Msa2AttentionBlock {
             } else {
                 Projections::Packed(weight("qkv_index_proj.weight", query_width + cache_and_index_width))
             },
+            device_buffer: deployment.host_kv.as_ref().map(|host_kv| host_kv.device_buffer(layer, &Dim::param("head_dim", model.head_dim))),
             output_projection: dsl::parameter(&name("o_proj.weight"), vec![hidden, heads * value_dim], DType::Mxfp8E4m3),
             deployment: deployment.clone(),
         }
@@ -204,6 +207,13 @@ impl Msa2AttentionBlock {
         output
     }
 
+    /// The selected blocks this rank's buffers miss come from host memory, when the cache is there.
+    fn copy_missing_blocks(&self, blocks: Tensor) {
+        if let (Some(host_kv), Some(device_buffer)) = (&self.deployment.host_kv, self.device_buffer) {
+            host_kv.copy_missing_blocks(blocks, device_buffer);
+        }
+    }
+
     // ───── 头切在组内各 rank 上 ─────
 
     /// 一个 DP 组的头切在 tp 个 rank 上，KV 和 index cache 在每个 rank 上都有一份。
@@ -221,6 +231,7 @@ impl Msa2AttentionBlock {
             }
             _ => self.select_blocks(inputs.index_query),
         };
+        self.copy_missing_blocks(blocks);
         self.project_output(self.attend(query, blocks))
     }
 
@@ -279,7 +290,9 @@ impl Msa2AttentionBlock {
                 let projected = op::gemm("kv_index_proj", own_rows, cache_and_index.transposed(), GemmOutput::New);
                 let inputs = self.define_projection_parts(projected, None);
                 let query = self.write_caches(self.all_heads(own_heads), &inputs);
-                self.attend(query, self.select_blocks(inputs.index_query))
+                let blocks = self.select_blocks(inputs.index_query);
+                self.copy_missing_blocks(blocks);
+                self.attend(query, blocks)
             })
         });
         // 每个 owner 把自己行里各 rank 的头发给它们：流量同 all-gather。

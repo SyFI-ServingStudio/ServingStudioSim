@@ -17,6 +17,7 @@ use crate::unison::op::{self, CommunicationGroup, ExpertGroup, GemmOutput, Exper
 use super::attention::Msa2AttentionBlock;
 use super::batch::{has_rows, LOGITS_ROWS, REDISTRIBUTED_PREFIXES, SAMPLED_REQUESTS, SAMPLED_ROWS, SHARD_ROWS};
 use super::ffn::{DenseMlpBlock, MegaMoeBlock};
+use super::host_kv::HostKv;
 
 /// 录制时已知的部署：组的大小、一个 rank 上的宽度、profile 网格的上限。
 #[derive(Clone)]
@@ -31,10 +32,12 @@ pub struct Deployment {
     /// q 和 o 投影在一个 rank 上的头数。
     pub heads_per_rank: Dim,
     pub row_group: ExpertParallelGroup,
+    /// The K/V cache in host memory (`hisparse_*`); None keeps it on the GPU.
+    pub host_kv: Option<HostKv>,
 }
 
 impl Deployment {
-    pub fn new(model: &MinimaxM4ModelCfg, parallel: &MinimaxM4Parallel) -> Self {
+    pub fn new(model: &MinimaxM4ModelCfg, parallel: &MinimaxM4Parallel, host_kv: Option<HostKv>) -> Self {
         let (tensor_parallel_size, data_parallel_size) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
         let context_parallel = parallel.attention == AttentionPlacement::ContextParallel;
         // 一个投影组一次最多多少行：DP 组自己的预算；context parallel 是全体的一个批次，每组分到一份。
@@ -62,6 +65,7 @@ impl Deployment {
                 extra_total_tokens: context_parallel.then_some(max_total_tokens).into_iter().collect(),
                 max_rank_tokens_per_launch: None,
             },
+            host_kv,
         }
     }
 
@@ -217,6 +221,17 @@ impl MinimaxM4 {
         dsl::output_port("tokens", tokens);
         if let (Some(draft), Some(aux_hidden)) = (&self.draft, aux_hidden) {
             dsl::output_port("draft_tokens", self.per_group(|group| draft.forward(aux_hidden[group])));
+        }
+        if let Some(host_kv) = &deployment.host_kv {
+            // The ranks of a head-parallel group copy the same blocks, each over its own link; an owner copies its own requests'.
+            let owners = if deployment.parallel.attention == AttentionPlacement::RequestOwned { deployment.tensor_parallel_size } else { 1 };
+            dsl::per_rank_with_local_batch(deployment.data_parallel_size, |_group| {
+                if owners == 1 {
+                    host_kv.price_copies(deployment.rows_per_request);
+                } else {
+                    dsl::per_rank_with_local_batch(owners, |_owner| host_kv.price_copies(deployment.rows_per_request));
+                }
+            });
         }
     }
 

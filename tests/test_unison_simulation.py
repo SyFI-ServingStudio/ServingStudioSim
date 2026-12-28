@@ -219,6 +219,35 @@ def _glm53_pd() -> dict:
     }
 
 
+def _minimax_m4_hisparse(**arch_params) -> dict:
+    """The tracked MiniMax-M4 decode with its KV cache in host memory. The buffer is
+    shorter than most prompts and the misses are made up: the repository has no
+    table for this model."""
+    tree = _tracked("minimax_m4_study/decode/v31_owner_g8_k7.yaml")
+    pool = tree["pools"]["main"]
+    (group,) = pool["groups"]
+    group["arch"] |= {
+        "hisparse_buffer_tokens": 2048,
+        "hisparse_gpus_per_node": 8,
+        "hisparse_miss_table": {
+            "source": "synthetic, for tests",
+            "top_k": 2048,
+            "widths": [1, 8],
+            "ctx_points": [2048.0, 8192.0],
+            "buffers": [
+                {
+                    "buffer_tokens": 2048,
+                    "misses_per_layer": [[101.3, 307.9], [399.7, 1203.1]],
+                    "prefetchable_fraction": [[0.0, 0.0], [0.0, 0.0]],
+                }
+            ],
+        },
+        **arch_params,
+    }
+    group["arch"] = {key: value for key, value in group["arch"].items() if value is not None}
+    return {"deployment": tree["deployment"], "pools": {"main": pool}}
+
+
 def _llama_dp_decode() -> dict:
     """The tracked PD smoke with an attention-DP decode."""
     tree = _tracked("pd_smoke.yaml")
@@ -290,6 +319,14 @@ CASES = {
         {"type": "pipeline_chunked_prefill", "max_batch_tokens": 4096},
         pp_size=1,
     ),
+    "minimax_m4_owner_hisparse": _minimax_m4_hisparse,
+    "minimax_m4_dp8_hisparse_load_once": lambda: _minimax_m4_hisparse(
+        type="minimax_m4_dp_attn_ep_moe_dspark",
+        dp_size=8,
+        tp_size=None,
+        attention_prologue=None,
+        hisparse_prefill="load_once",
+    ),
     "llama_dp_decode": _llama_dp_decode,
 }
 
@@ -326,6 +363,11 @@ def _config(deployment: dict, directory: Path, unison: bool) -> dict:
     groups = [group for pool in tree["pools"].values() for group in pool["groups"]]
     for group in groups:
         group["arch"]["unison"] = unison
+        # A miss table written out in the deployment becomes the file the param names.
+        if isinstance(table := group["arch"].get("hisparse_miss_table"), dict):
+            path = directory / "hisparse_miss_table.json"
+            path.write_text(json.dumps(table))
+            group["arch"]["hisparse_miss_table"] = str(path)
     speculative = any("speculative" in group["worker"]["type"] for group in groups)
     trace = directory / "trace.csv"
     # These graphs run no prefill chunk.
@@ -389,7 +431,6 @@ def test_a_unison_run_equals_the_hand_written_one(name, sim_bin, tmp_path):
 
 # Options of a wired arch that only the hand-written build prices.
 UNSUPPORTED = {
-    "minimax_m4_hisparse": (lambda: _with_hisparse(_tracked("minimax_m4_smoke.yaml")), "HiSparse"),
     "glm52_plain_decode_with_mtp": (
         lambda: _public_variant(GLM52_TP, {"mtp_mode": "index_share"}),
         "mtp_mode",
@@ -403,12 +444,6 @@ UNSUPPORTED = {
         "mhc_fused_saving_us",
     ),
 }
-
-
-def _with_hisparse(tree: dict) -> dict:
-    (group,) = tree["pools"]["main"]["groups"]
-    group["arch"]["hisparse_buffer_tokens"] = 8192
-    return tree
 
 
 @pytest.mark.parametrize("name", UNSUPPORTED)

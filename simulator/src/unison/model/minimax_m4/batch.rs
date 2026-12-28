@@ -5,6 +5,7 @@
 //! 整个迭代
 //! ├─ rank_batches[g]      第 g 个投影组（head-parallel 时就是一个 DP 组）；组里各 rank 行不同的部署再带 rank_batches[r]
 //! ├─ EXPERT_RANKS         MoE 看的划分：rank_batches 是全部 EP rank，自己的 PaddedTokens 是行最多的 rank
+//! ├─ HOST_KV_READERS      on each attention DP group, with the K/V cache in host memory: its decode requests
 //! └─ REDISTRIBUTED_PREFIXES  prefixes copied to every rank: broadcast (context-parallel prefill) or read from the host tiers (TP prefill)
 //! ```
 
@@ -16,6 +17,9 @@ use crate::unison::model::dspark_draft::with_draft_rows;
 // ───── 批次名 ─────
 pub const EXPERT_RANKS: &str = "expert_ranks";
 pub const REDISTRIBUTED_PREFIXES: &str = "redistributed_prefixes";
+/// With the K/V cache in host memory: the decode requests of an attention DP group, whose selected blocks may have to be copied. A prefill
+/// chunk is not one, short or long: `hisparse_prefill` says how it gets its prefix.
+pub const HOST_KV_READERS: &str = "host_kv_readers";
 /// 组批次里：按 rank 切 indexer 行时，活最重的那个 rank 的请求。
 pub const INDEXER_SLICE: &str = "indexer_slice";
 /// 组批次里：decode context parallel 时，一个 rank 自己那片 cache 看到的上下文 / attention 实际读的块。
@@ -39,10 +43,12 @@ pub const OWN_CACHE_ROWS: RowCountSource = RowCountSource::Named("own_cache_rows
 pub const MERGED_CANDIDATES: RowCountSource = RowCountSource::Named("merged_candidates");
 /// EP rank 批次里：这个 rank 这次填满的 index key。
 pub const INDEX_KEYS: RowCountSource = RowCountSource::Named("index_keys");
+/// The requests of [`HOST_KV_READERS`].
+pub const HOST_KV_REQUESTS: RowCountSource = RowCountSource::Named("host_kv_requests");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     SHARD_ROWS, EVEN_GROUP_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS, INDEXER_SLICE_ROWS, OWN_CACHE_ROWS, MERGED_CANDIDATES,
-    INDEX_KEYS,
+    INDEX_KEYS, HOST_KV_REQUESTS,
 ];
 
 /// 当前批次有行（没有请求的组整段写零）。
@@ -58,6 +64,8 @@ pub struct BatchRules {
     pub selected_blocks: u32,
     pub index_pool_tokens: u32,
     pub draft_window: u32,
+    /// The K/V cache is in host memory (`hisparse_*`).
+    pub kv_in_host_memory: bool,
 }
 
 /// 一个投影组或一个 rank 的行：批次本身和 draft 要的平均上下文。
@@ -88,6 +96,9 @@ impl BatchRules {
         let redistributes = self.parallel.prefix_redistribution() != PrefixRedistribution::None;
         if let Some(read) = reads.iter().find(|&&read| !redistributes || read > longest) {
             return Err(format!("a tier read of {read} tokens fits no request's prefix, or this layout redistributes none"));
+        }
+        if self.kv_in_host_memory && !reads.is_empty() {
+            return Err("prefixes read from the host tiers under tensor parallelism are not modeled with hisparse_*: which bytes the ranks exchange is undecided".into());
         }
         Ok(batch.with_named_batch(REDISTRIBUTED_PREFIXES, prefixes(reads)))
     }
@@ -152,6 +163,10 @@ impl BatchRules {
             return Err("decode context parallelism runs decode rows only, got a prefill chunk".into());
         }
         let mut batch = batch;
+        if self.kv_in_host_memory {
+            let readers = IterationBatch { decode_requests: batch.decode_requests.clone(), ..IterationBatch::default() };
+            batch = batch.with_row_count(name(HOST_KV_REQUESTS), readers.decode_request_count()).with_named_batch(HOST_KV_READERS, readers);
+        }
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(self.rows_per_request()))));
         // 没有行的组不补齐：它什么都不跑。

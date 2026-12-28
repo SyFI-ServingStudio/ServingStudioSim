@@ -2,10 +2,10 @@
 //! 没有 L1 kernel，时间和字节按 [`HisparseConfig`] 的公式或拟合的 kernel 模型算。
 
 use crate::arch::hisparse::{push_rank_step, HisparseConfig, HisparseRankStep};
-use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, PerfApiBridge};
+use crate::timing::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Evaluator, LeafMetrics, PerfApiBridge};
 use crate::unison::batch::IterationBatch;
 use crate::unison::dsl;
-use crate::unison::op::{BuiltOp, OpDescription};
+use crate::unison::op::{BuiltOp, OpDescription, SlotLaunches};
 
 /// 当前批次的 decode 请求这一步要拷的全部行，layers 层合计；每行 row_bytes 字节，每个请求 verify_width 行 query。
 pub fn host_kv_miss_copy(name: &str, config: &HisparseConfig, row_bytes: u64, layers: u32, verify_width: u32) {
@@ -39,5 +39,11 @@ impl BuiltOp for HostKvMissCopy {
         let step = self.config.rank_step(&batch.decode_kv_lens(), self.verify_width, self.row_bytes, self.layers);
         // 没执行时不拷：时间和字节都是 0，请求数和缺失行数照记。
         push_rank_step(if active { step } else { HisparseRankStep { io_bytes: 0.0, exposed_ms: 0.0, ..step } }, evaluator);
+    }
+    /// The Input of the copy that runs: the one `eval` records when inactive has no bytes.
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<SlotLaunches> {
+        let (mut metrics, mut inputs) = ([LeafMetrics::ZERO], Vec::new());
+        self.eval(batch, true, &mut Evaluator::with_inputs(&mut metrics, &mut inputs));
+        Some(SlotLaunches { inputs, repeat: 1, restricted_backends: Vec::new() })
     }
 }

@@ -231,14 +231,14 @@ fn build_both(name: &str, parallel: &MinimaxM4Parallel, folding: LayerFolding, b
     let (model, draft) = (load_target(), load_draft());
     let demand = report_demand(&model, parallel.ep_size());
     let before = original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge);
-    let after = build(name.to_string(), &model, &draft, parallel.clone(), &demand, folding, bridge);
+    let after = build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge);
     match (before, after) {
         (Ok(before), Ok(after)) => Some((before, after)),
         // profile_db 缺行：原 arch 也建不出来，没有可对照的数。The two sides build their kernels in different orders, so the row each
         // reports first can differ: compare every row they ask for.
         (Err(BuildError::MissingEntry { kind: expected, backend, spec }), Err(BuildError::MissingEntry { .. })) => {
             let expected_rows = profile_requests(|bridge| original::build(name.to_string(), &model, &draft, parallel.clone(), &demand, bridge).map(drop).unwrap());
-            let actual_rows = profile_requests(|bridge| build(name.to_string(), &model, &draft, parallel.clone(), &demand, folding, bridge).map(drop).unwrap());
+            let actual_rows = profile_requests(|bridge| build(name.to_string(), &model, &draft, parallel.clone(), &demand, None, folding, bridge).map(drop).unwrap());
             let differences: Vec<_> = expected_rows.0.symmetric_difference(&actual_rows.0).map(|request| request.chars().take(700).collect::<String>()).collect();
             assert!(differences.is_empty(), "{name}: the two sides ask for different profile rows:\n{}", differences.join("\n"));
             assert_eq!(expected_rows.1, actual_rows.1, "{name}: (missing, total) profile rows");
@@ -716,7 +716,7 @@ fn rejects_what_the_original_rejects() {
     let demand = original::tests::demand(&model);
     for (index, parallel) in deployments.into_iter().enumerate() {
         let before = original::build("m4".into(), &model, &draft, parallel.clone(), &demand, &bridge);
-        let after = build("m4".into(), &model, &draft, parallel, &demand, LayerFolding::AllIdentical, &bridge);
+        let after = build("m4".into(), &model, &draft, parallel, &demand, None, LayerFolding::AllIdentical, &bridge);
         assert!(before.is_err() && after.is_err(), "部署 {index}: 原 {} 新 {}", before.is_err(), after.is_err());
     }
 }
@@ -793,3 +793,5 @@ fn evaluation_time() {
             || { std::hint::black_box(before.eval_speculative_iter(&input, &mut first.0, &mut first.1)); }, || { std::hint::black_box(after.eval_speculative_iter(&input, &mut second.0, &mut second.1)); });
     }
 }
+
+mod hisparse;

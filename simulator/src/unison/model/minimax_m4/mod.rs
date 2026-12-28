@@ -7,11 +7,12 @@
 //! - 层折叠由 [`LayerFolding`] 决定：原 arch 把第 0 层单列，`AllIdentical` 把它和其余 dense 层合成一组；
 //! - 原 arch 的 attention / dense FFN 比较融合与分开的 kernel 时不看缺覆盖，这里统一用 `op::fastest`，缺行的路不能赢。
 //!   只在 profile.db 缺行时不同；
-//! - HiSparse（`with_hisparse`）没有移植。
+//! - with the K/V cache in host memory ([`host_kv`]), a step that also read prefixes from the host tiers under TP is rejected.
 
 mod attention;
 mod batch;
 mod ffn;
+mod host_kv;
 mod model;
 pub mod official;
 pub mod pipeline;
@@ -21,8 +22,9 @@ mod tests;
 use std::ops::Range;
 
 use crate::arch::contract::{
-    IterwiseUnifiedModel, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
+    IterwiseUnifiedModel, KvHostOffload, PrefixRedistribution, SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput, SpeculativeUnifiedModel, UnifiedArchInput,
 };
+use crate::arch::hisparse::HisparseConfig;
 use crate::arch::kv_layout::{KvCacheLayout, KvGrowth, ModelRole};
 use crate::arch::minimax_m4_ep_moe_dspark::{kv_cache_layout_placed, AttentionPlacement, AttentionPrologue, MinimaxM4ModelCfg, MinimaxM4Parallel};
 use crate::arch::minimax_m4_weights::{dspark_draft_weights, MinimaxM4WeightPlacement};
@@ -44,6 +46,7 @@ use crate::unison::op::AllReducePath;
 use crate::worklet::minimax_m4_attn_tp::IndexerSplit;
 
 use self::batch::BatchRules;
+use self::host_kv::HostKv;
 use self::model::{Deployment, MinimaxM4};
 
 /// 部署：每个 kernel 的候选 backend，取自 `parallel.backends`，其余是原 arch 写死的值。
@@ -98,21 +101,27 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
 pub struct UnisonMinimaxM4Model {
     pub name: String,
     rules: BatchRules,
+    /// What the GPU keeps.
     kv_cache_layout: KvCacheLayout,
+    host_kv: Option<HostKv>,
     weights: WeightLayout,
     forward: CompiledProgram,
 }
 
-pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand, folding: LayerFolding,
-    bridge: &PerfApiBridge) -> Result<UnisonMinimaxM4Model, BuildError> {
-    check_deployment(model, draft_config, &parallel, demand).map_err(|reason| BuildError::InvalidProgram { program: name.clone(), reason })?;
-    let deployment = Deployment::new(model, &parallel);
+/// `hisparse` moves the K/V cache to host memory ([`host_kv`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfig, parallel: MinimaxM4Parallel, demand: &ExpertDemand,
+    hisparse: Option<HisparseConfig>, folding: LayerFolding, bridge: &PerfApiBridge) -> Result<UnisonMinimaxM4Model, BuildError> {
+    let invalid = |reason| BuildError::InvalidProgram { program: name.clone(), reason };
+    check_deployment(model, draft_config, &parallel, demand).map_err(invalid)?;
     let drafting = parallel.draft_tokens > 0;
     let decode_context_parallel = matches!(parallel.attention, AttentionPlacement::DecodeContextParallel { .. });
     let mut kv_cache_layout = kv_cache_layout_placed(model, draft_config, parallel.attn_shards(), decode_context_parallel);
     if !drafting {
         kv_cache_layout.parts.retain(|part| part.model != ModelRole::Draft);
     }
+    let host_kv = hisparse.map(|config| HostKv::new(model, parallel.attention, config, &kv_cache_layout)).transpose().map_err(invalid)?;
+    let deployment = Deployment::new(model, &parallel, host_kv.clone());
     let (tensor_parallel_size, data_parallel_size) = (deployment.tensor_parallel_size, deployment.data_parallel_size);
     let redundant = parallel.expert_placement.num_slots(model.n_routed_experts as usize) as u32 - model.n_routed_experts;
     let mut weights = model.weight_layout(&MinimaxM4WeightPlacement::tp_dp(tensor_parallel_size, data_parallel_size).redundant(redundant));
@@ -121,14 +130,18 @@ pub fn build(name: String, model: &MinimaxM4ModelCfg, draft_config: &DsparkConfi
     }
     let layers = 0..model.num_hidden_layers;
     let forward = compile_layers(&name, &deployment, draft_config, demand, layers, &kv_cache_layout, folding, bridge)?;
+    if let Some(host_kv) = &host_kv {
+        kv_cache_layout = host_kv.device_layout(&kv_cache_layout);
+    }
     let rules = BatchRules {
         block_tokens: model.sparse_block_size,
         selected_blocks: model.sparse_topk_blocks,
         index_pool_tokens: model.index_compress_ratio,
         draft_window: draft_config.sliding_window,
+        kv_in_host_memory: host_kv.is_some(),
         parallel,
     };
-    Ok(UnisonMinimaxM4Model { name, rules, kv_cache_layout, weights, forward })
+    Ok(UnisonMinimaxM4Model { name, rules, kv_cache_layout, host_kv, weights, forward })
 }
 
 /// 录制并编译网络的一段层：第 0 层前面的 embedding、最后一层后面的采样和 draft 跟着它们的层走。
@@ -262,6 +275,10 @@ impl IterwiseUnifiedModel for UnisonMinimaxM4Model {
         Some(self.weights.clone())
     }
 
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        self.host_kv.as_ref().map(|host_kv| host_kv.offload)
+    }
+
     fn gpus_per_replica(&self) -> u16 {
         self.rules.parallel.ep_size()
     }
@@ -300,6 +317,10 @@ impl SpeculativeUnifiedModel for UnisonMinimaxM4Model {
     /// PD 的 decode 收上下文时，draft 的滑窗是它自己建的一份固定状态（prefill 不送），按每个请求一整窗算。
     fn handoff_receiver_layout(&self) -> KvCacheLayout {
         let mut layout = self.kv_cache_layout.clone();
+        if let Some(host_kv) = &self.host_kv {
+            // The context's K/V lands in host memory, which holds every token.
+            layout = layout.with_part(host_kv.offloaded_part.clone());
+        }
         for part in &mut layout.parts {
             if let (ModelRole::Draft, KvGrowth::SlidingWindow { window_tokens }) = (part.model, part.growth) {
                 part.growth = KvGrowth::PerRequest;
@@ -311,6 +332,10 @@ impl SpeculativeUnifiedModel for UnisonMinimaxM4Model {
 
     fn weight_layout(&self) -> Option<WeightLayout> {
         Some(self.weights.clone())
+    }
+
+    fn kv_host_offload(&self) -> Option<KvHostOffload> {
+        self.host_kv.as_ref().map(|host_kv| host_kv.offload)
     }
 
     fn max_model_len(&self) -> u32 {

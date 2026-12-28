@@ -275,9 +275,9 @@ pub fn ffn_side(sel: &FfnArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge)
 }
 
 fn minimax_m4(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::UnisonMinimaxM4Model> {
-    ensure!(sel.minimax_m4_hisparse().map_err(anyhow::Error::msg)?.is_none(), "unison: true：MiniMax-M4 的 HiSparse（hisparse_*）没有 Unison 程序");
+    let hisparse = sel.minimax_m4_hisparse().map_err(anyhow::Error::msg)?;
     let ArchInputs { model: (model, draft), parallel, demand, .. } = arch_build::minimax_m4_inputs(sel, gpu)?;
-    minimax_m4::build(name, &model, &draft, parallel, &demand, FOLDING, bridge).context(BUILD_CONTEXT)
+    minimax_m4::build(name, &model, &draft, parallel, &demand, hisparse, FOLDING, bridge).context(BUILD_CONTEXT)
 }
 
 fn minimax_m4_pipeline(sel: &IterArchSel, gpu: &str, name: String, bridge: &PerfApiBridge) -> Result<minimax_m4::pipeline::Pipeline> {
